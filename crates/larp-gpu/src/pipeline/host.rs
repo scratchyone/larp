@@ -5,8 +5,9 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
+use std::borrow::Cow;
 use std::ffi::{CStr, CString};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -33,6 +34,7 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
+    described: OnceLock<String>,
 }
 
 impl Default for GraphicsState {
@@ -87,6 +89,7 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
+            described: OnceLock::new(),
         }
     }
 }
@@ -245,12 +248,49 @@ impl GraphicsState {
                 _ => return false,
             }
         }
+        self.described.take();
         true
     }
 
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
-    pub(crate) fn describe(&self) -> String {
+    /// Cached across calls for the current state.
+    pub(crate) fn describe(&self) -> &str {
+        self.described.get_or_init(|| self.format_description())
+    }
+
+    fn format_description(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(512);
+        let bounds = if self.depth_bounds { " depth-bounds" } else { "" };
+        let _ = write!(
+            out,
+            "{:?} {} {:?} {:?}{bounds} [",
+            self.blend, self.sample_mask, self.rasterizer, self.depth,
+        );
+        let mut input = String::with_capacity(64);
+        for (i, (e, name)) in self.inputs.iter().zip(&self.names).enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            input.clear();
+            let _ = write!(
+                input,
+                "{name:?} {} {} {} {} {} {}",
+                e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
+            );
+            let _ = write!(out, "{input:?}");
+        }
+        let _ = write!(
+            out,
+            "] {} {} {:?} {} {:?}",
+            self.strip_cut.0, self.topology.0, self.targets, self.depth_format.0, self.samples
+        );
+        out
+    }
+
+    #[cfg(test)]
+    fn describe_legacy(&self) -> String {
         let inputs: Vec<String> = self
             .inputs
             .iter()
@@ -363,7 +403,7 @@ pub(crate) struct Stage {
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
-    pub(crate) plan: Plan,
+    pub(crate) plan: Arc<Plan>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -419,7 +459,7 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
-    fn of(t: &Translated) -> Plan {
+    pub(super) fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -657,7 +697,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
-                plan: Plan::of(translated),
+                plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -893,7 +933,11 @@ impl HostPipeline {
         };
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
-        let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        let state: Cow<'_, str> = if quad {
+            Cow::Owned(format!("{} quad mask", g.describe()))
+        } else {
+            Cow::Borrowed(g.describe())
+        };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
@@ -2102,10 +2146,7 @@ fn root_signature(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        COMPILER_GIB, COMPILER_MIB, MIN_FREE_RAM_BYTES, acquire_parallel_slot, acquire_solo_slot,
-        compiler_mem_limit_bytes, compute_slots, default_compiler_children, free_ram_below_floor,
-    };
+    use super::*;
 
     #[test]
     fn queued_compute_takes_slots_whenever_children_make_it() {
@@ -2163,5 +2204,48 @@ mod tests {
         drop(p2);
         let solo = acquire_solo_slot();
         drop(solo);
+    }
+
+    fn push_input(g: &mut GraphicsState, name: &str, index: u32, format: DXGI_FORMAT, slot: u32, offset: u32) {
+        let cname = CString::new(name).unwrap();
+        g.names.push(cname);
+        let ptr = g.names.last().unwrap().as_ptr();
+        g.inputs.push(D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(ptr.cast()),
+            SemanticIndex: index,
+            Format: format,
+            InputSlot: slot,
+            AlignedByteOffset: offset,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        });
+    }
+
+    #[test]
+    fn graphics_state_describe_matches_legacy_format() {
+        let default_state = GraphicsState::default();
+        assert_eq!(default_state.describe(), default_state.describe_legacy());
+
+        let mut custom = GraphicsState::default();
+        custom.depth_bounds = true;
+        custom.sample_mask = 0x0F0F_00FF;
+        custom.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        custom.depth.DepthEnable = false.into();
+        custom.targets.NumRenderTargets = 2;
+        custom.targets.RTFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        custom.targets.RTFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        custom.depth_format = DXGI_FORMAT_D32_FLOAT;
+        custom.samples = DXGI_SAMPLE_DESC { Count: 4, Quality: 1 };
+        custom.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
+        custom.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        push_input(&mut custom, "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0);
+        assert_eq!(custom.describe(), custom.describe_legacy());
+
+        push_input(&mut custom, "TEXCOORD", 1, DXGI_FORMAT_R16G16_FLOAT, 1, 12);
+        push_input(&mut custom, "COLOR\"SPECIAL", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 24);
+        custom.described.take();
+        assert_eq!(custom.describe(), custom.describe_legacy());
+        // Cached pointer stays stable across repeated calls.
+        assert_eq!(custom.describe().as_ptr(), custom.describe().as_ptr());
     }
 }
