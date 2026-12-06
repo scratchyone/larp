@@ -529,6 +529,19 @@ pub(crate) fn reset_how() {
     HOW.set("not through the blob store");
 }
 
+/// A preload run (`LARP_PRELOAD`, as `make::preload_asked` takes it) makes
+/// every pipeline without its blob, even one whose blob is on disk: the
+/// driver keys its own cache to the executable and to whether a blob was
+/// given (pso-probe, RTX 5070 Ti, 621.24), so a new larp.exe finds nothing
+/// there until each pipeline has been made once without one.
+fn preload_run() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_PRELOAD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// `LARP_DRIVER_CACHE_KINDS`: the kinds (of [`KINDS`], comma separated)
 /// made without their blob, from the driver's own shader cache. On NVIDIA a
 /// mesh pipeline given its blob takes the blob's slower path (60 ms where
@@ -619,7 +632,11 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
-    if WARMING.get().0 && (super::ram_fix_enabled() || kind != "compute") && store.is_some_and(|store| store.on_disk(name)) {
+    if !preload_run()
+        && WARMING.get().0
+        && (super::ram_fix_enabled() || kind != "compute")
+        && store.is_some_and(|store| store.on_disk(name))
+    {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
@@ -628,7 +645,7 @@ fn pipeline_in<T>(
     // A kind the driver's own cache serves faster than its blob: made
     // without the blob when one is on disk (the entry stays, nothing is
     // written again).
-    if driver_cache_only(kind) && store.is_some_and(|store| store.on_disk(name)) {
+    if (driver_cache_only(kind) || preload_run()) && store.is_some_and(|store| store.on_disk(name)) {
         let created = Instant::now();
         let pso = {
             let _call = call("load", name);
