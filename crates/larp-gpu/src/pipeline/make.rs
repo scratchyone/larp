@@ -195,10 +195,16 @@ impl Pending {
         // later finds it released.
         // In resident mode an existing blob must still become a live D3D12
         // object during warmup, including for a quad-mask variant. Graphics
-        // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
-        // are also kept resident unless opted out or Windows commit headroom is low.
+        // and compute pipelines that draws or dispatches asked for in earlier
+        // runs (`drawn-pipelines.txt`) are also kept resident unless opted out
+        // or Windows commit headroom is low. A kept compute pipeline is made
+        // here, from its blob, not in a compiler child (`HostPipeline::new`
+        // sends only those made for their blob alone there): with the RAM
+        // fix, compute pipelines were otherwise all released, and the
+        // opening cutscene re-created about 500 from their blobs on first
+        // dispatch (a 37 s stall, then 0.2 to 5 fps).
         let compute = self.computes();
-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+        let keep_drawn = keep_drawn_pipeline(&self.key);
         let keep_resident = (!super::ram_fix_enabled() && compute) || keep_graphics_pipelines() || keep_drawn;
         let warming = self.needs_blob_only(keep_resident);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
@@ -223,7 +229,9 @@ impl Pending {
                 self.last_frame.store(crate::frame::current(), Ordering::Relaxed);
             }
             *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(made.map(Arc::new));
-            if has_pso {
+            // Kept because an earlier run used it: not among those the
+            // resident limit evicts (the commit guard bounds them instead).
+            if has_pso && !keep_drawn {
                 register_resident(self);
             }
         } else {
@@ -426,7 +434,7 @@ fn drawn_before(key: &str) -> bool {
             let drawn = super::created::drawn();
             tracing::info!(
                 count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+                "pipelines: graphics and compute pipelines draws and dispatches asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
             );
             drawn
         })
@@ -641,10 +649,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
         }
-        if !p.computes() {
-            // The next start keeps it resident once made ([`drawn_before`]).
-            super::created::note_drawn(&p.key);
-        }
+        // The next start keeps it resident once made ([`drawn_before`]).
+        super::created::note_drawn(&p.key);
     }
     if !p.is_made() {
         start(p, REQUESTED);
