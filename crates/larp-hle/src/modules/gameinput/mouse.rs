@@ -1835,6 +1835,13 @@ pub fn handle_window_message(
             }
             false
         }
+        wm::WM_SYSKEYDOWN => {
+            // On Windows, F10 delivers WM_SYSKEYDOWN rather than WM_KEYDOWN.
+            if wparam == 0x79 /* VK_F10 */ {
+                set_capture(hwnd, false);
+            }
+            false
+        }
         wm::WM_KEYDOWN => {
             // F10 releases mouse capture cleanly; F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,

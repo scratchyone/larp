@@ -42,6 +42,40 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// Upper bound on post-close / post-rebind input swallowing so a stuck key or
+/// button can never permanently lock out input devices (#1254).
+const SWALLOW_MAX: Duration = Duration::from_millis(500);
+
+/// Tracks the specific digital inputs held when closing the F10 menu (or
+/// finishing a key rebind) so only the closing press is swallowed. Analog
+/// stick/trigger drift or unrelated keys cannot hold input blocked (#1254).
+#[derive(Clone, Debug)]
+struct Swallow {
+    actions: u32,
+    pad_buttons: u32,
+    vks: Vec<u8>,
+    deadline: Instant,
+}
+
+impl Swallow {
+    fn start(actions: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> Self {
+        Self {
+            actions,
+            pad_buttons,
+            vks: raw_vks.to_vec(),
+            deadline: now + SWALLOW_MAX,
+        }
+    }
+
+    fn active(&self, held: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> bool {
+        if now >= self.deadline {
+            return false;
+        }
+        (held & self.actions) != 0
+            || (pad_buttons & self.pad_buttons) != 0
+            || self.vks.iter().any(|vk| raw_vks.contains(vk))
+    }
+}
 
 const COLUMNS: u16 = 76;
 /// Options shown at once; the list scrolls past them.
@@ -114,14 +148,18 @@ pub(super) struct Menu {
     edit: Option<usize>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
-    /// Ignore navigation keys until all keys are released after a rebind finishes.
-    rebind_swallow: bool,
+    /// Ignore navigation keys until the bound key is released after a rebind finishes.
+    rebind_swallow: Option<Swallow>,
     /// What was held at the last poll.
     held: u32,
+    /// Digital gamepad button bitmask from the current poll (for targeted close swallow).
+    last_pad_buttons: u32,
+    /// Raw keyboard virtual keys from the current poll (for targeted close swallow).
+    last_vks: Vec<u8>,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    /// Closed, and the title ignores only the closing key/buttons until released (bounded).
+    swallow: Option<Swallow>,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
     /// The menu's own file (style, console, see-through and the start
@@ -257,14 +295,25 @@ pub fn input(held: u32, anything: bool) -> bool {
     input_with_keys(held, anything, &[])
 }
 
-/// The menu's share of a poll of the input: `held` actions, `anything` pressed,
-/// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
+/// Legacy signature kept for callers/tests without digital gamepad button bitmask.
+#[allow(dead_code)]
+pub fn input_with_keys(held: u32, _anything: bool, raw_vks: &[u8]) -> bool {
+    input_with_state(held, 0, raw_vks)
+}
+
+/// The menu's share of a poll of the input: `held` menu actions, `pad_buttons`
+/// (OR of digital button bitmasks across connected pads, excluding analog
+/// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
 /// Returns true if the title is to get no input from this poll.
-pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    let now = Instant::now();
+    s.menu.last_pad_buttons = pad_buttons;
+    s.menu.last_vks.clear();
+    s.menu.last_vks.extend_from_slice(raw_vks);
     // While listening for a keybind press, capture the next keyboard key.
     if s.menu.open
         && let Some(mut rb) = s.menu.rebind
@@ -293,7 +342,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if let Some(vk) = key_vk {
             s.menu.rebind = None;
             mouse::set_capturing_rebind(false);
-            s.menu.rebind_swallow = true;
+            s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
             let meta = mouse::CONTROLS[rb.control_idx];
             if vk == 0x1B {
@@ -339,14 +388,16 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         return true;
     }
 
-    if s.menu.open && s.menu.rebind_swallow {
-        if !anything {
-            s.menu.rebind_swallow = false;
-            s.menu.held = 0;
+    if s.menu.open
+        && let Some(ref sw) = s.menu.rebind_swallow
+    {
+        if !sw.active(held, pad_buttons, raw_vks, now) {
+            s.menu.rebind_swallow = None;
+            s.menu.held = held;
         } else {
             s.menu.held = held;
+            return true;
         }
-        return true;
     }
 
     let pressed = held & !s.menu.held;
@@ -366,19 +417,20 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.open = true;
             super::set_menu_open(true);
-            s.menu.swallow = false;
+            s.menu.swallow = None;
             show(s);
         }
         return true;
     }
     if !s.menu.open {
-        if s.menu.swallow && anything {
-            return true;
+        if let Some(ref sw) = s.menu.swallow {
+            if sw.active(held, pad_buttons, raw_vks, now) {
+                return true;
+            }
+            s.menu.swallow = None;
         }
-        s.menu.swallow = false;
         return false;
     }
-    let now = Instant::now();
     let mut act = pressed;
     match s.menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
@@ -407,11 +459,16 @@ pub(super) fn close(s: &mut State) {
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
-    s.menu.rebind_swallow = false;
+    s.menu.rebind_swallow = None;
     mouse::set_capturing_rebind(false);
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
+    s.menu.swallow = Some(Swallow::start(
+        s.menu.held,
+        s.menu.last_pad_buttons,
+        &s.menu.last_vks,
+        Instant::now(),
+    ));
     overlay::hide();
 }
 
@@ -1252,4 +1309,47 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod swallow_tests {
+    use super::*;
+
+    #[test]
+    fn closing_swallow_ignores_unrelated_keys_and_analog_drift() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(20);
+        // Closed via Esc (0x1B) or gamepad B (bit 0x8):
+        let sw = Swallow::start(BACK, 0x8, &[0x1B], t0);
+        assert!(sw.active(BACK, 0x8, &[0x1B], t1));
+        assert!(sw.active(0, 0x8, &[], t1));
+        assert!(sw.active(0, 0, &[0x1B], t1));
+        // Once closing inputs are released, unrelated movement keys, other
+        // buttons, or analog stick drift (which does not set pad_buttons)
+        // must not keep input blocked (#1254).
+        assert!(!sw.active(0, 0, &[b'W'], t1));
+        assert!(!sw.active(0, 0x4, &[], t1));
+        assert!(!sw.active(0, 0, &[], t1));
+    }
+
+    #[test]
+    fn closing_swallow_holds_controller_chord_until_both_buttons_release() {
+        const VIEW: u32 = 0x2;
+        const MENU: u32 = 0x1;
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(20);
+        let sw = Swallow::start(TOGGLE, VIEW | MENU, &[], t0);
+        // Releasing View while Menu is still held keeps swallowing Menu so Pause does not leak.
+        assert!(sw.active(0, MENU, &[], t1));
+        // Once both buttons release, input resumes immediately.
+        assert!(!sw.active(0, 0, &[], t1));
+    }
+
+    #[test]
+    fn closing_swallow_expires_at_deadline_even_if_key_stays_stuck() {
+        let t0 = Instant::now();
+        let sw = Swallow::start(TOGGLE, 0, &[0x79], t0);
+        assert!(sw.active(TOGGLE, 0, &[0x79], t0 + Duration::from_millis(100)));
+        assert!(!sw.active(TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX));
+    }
 }
