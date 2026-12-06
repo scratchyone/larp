@@ -2171,7 +2171,7 @@ impl Module {
 }
 
 #[cfg(test)]
-mod tests {
+mod raw_tests {
     use super::*;
 
     struct RawHarness {
