@@ -138,6 +138,24 @@ pub(crate) fn know(device: &ID3D12Device, samplers: &[StaticSampler]) {
     make(device, &words, true);
 }
 
+/// As [`know`], for one of larp's own static samplers (its passes'
+/// root signatures: frame generation, planes, sharpening).
+pub(crate) fn know_desc(device: &ID3D12Device, d: &D3D12_STATIC_SAMPLER_DESC) {
+    know(
+        device,
+        &[StaticSampler {
+            filter: d.Filter.0 as u32,
+            address: [d.AddressU.0 as u32, d.AddressV.0 as u32, d.AddressW.0 as u32],
+            mip_lod_bias: d.MipLODBias,
+            max_anisotropy: d.MaxAnisotropy,
+            comparison: d.ComparisonFunc.0 as u32,
+            border: d.BorderColor.0 as u32,
+            min_lod: d.MinLOD,
+            max_lod: d.MaxLOD,
+        }],
+    );
+}
+
 /// Makes those of `given` this process has not made yet, in order, and with
 /// `add` writes them at the end of the list. How many samplers and pipelines
 /// this process has made in all.

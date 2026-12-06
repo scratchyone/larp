@@ -219,6 +219,7 @@ impl Shared {
                 .map_err(|e| format!("its root signature ({e})"))?;
             let blob = blob.ok_or("its root signature (no blob)")?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            crate::pipeline::samplers::know_desc(device, &sampler);
             let root: ID3D12RootSignature =
                 device.CreateRootSignature(0, bytes).map_err(|e| format!("its root signature ({e})"))?;
             let views: ID3D12DescriptorHeap = device
