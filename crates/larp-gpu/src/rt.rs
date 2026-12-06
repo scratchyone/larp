@@ -3135,11 +3135,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
+            let updating = flags & 0x20 != 0;
+            if updating {
+                // In-place AS updates must not re-flag ALLOW_COMPACTION or emit post-build
+                // compacted-size queries on NVIDIA Vulkan (VUID-vkCmdBuildAccelerationStructuresKHR-srcAccelerationStructure-04629),
+                // which triggers deterministic Xid 109 CTX SWITCH TIMEOUT hangs on updated/compacted BLASes.
+                flags &= !ALLOW_COMPACTION;
+            }
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
-            let updating = flags & 0x20 != 0;
             let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
