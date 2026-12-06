@@ -1100,7 +1100,13 @@ impl HostHeap {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
+            // The translator's FOLD drops the clamp of `units * 16` (plus a field's
+            // offset) on this promise: everything a word names lies within
+            // CONSTANTS_REACH of the view's start, so the sum cannot wrap.
+            (address >= start
+                && address + u64::from(size) <= end
+                && address + u64::from(size) - start <= larp_shader::emit::CONSTANTS_REACH
+                && (address - start).is_multiple_of(16))
                 .then(|| ((address - start) / 16) as u32)
         };
         // (The end is stored last: with it, the start is there.)
