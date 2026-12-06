@@ -550,13 +550,29 @@ fn half(v: f32) -> u16 {
 
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
 /// The colours are display values: stored as they are in the eight- and
-/// ten-bit formats (which the title's frame fills with display values),
-/// made linear for the float one.
+/// ten-bit formats of an SDR swap chain (which the title's frame fills with
+/// display values), made linear for the float one.
+///
+/// `hdr`: the swap chain presents HDR (`crate::hdr::hdr_active`) at this
+/// paper white in nits. The picture is then SDR content shown on it as the
+/// title's interface plane is (`crate::planes`): gamma 2.2 decoded, BT.709
+/// in BT.2020, the paper white's nits, PQ coded in the ten-bit format; in
+/// the float one (scRGB) linear with 1.0 at 80 nits.
 ///
 /// # Safety
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
 /// at least `picture.width * texel.bytes()`.
-pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
+pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize, hdr: Option<f32>) {
+    let pq = |rgb: [u8; 3], nits: f32| -> u32 {
+        let l = rgb.map(|v| (f32::from(v) / 255.0).powf(2.2) * nits);
+        let bt2020 = [
+            0.6274039 * l[0] + 0.3292830 * l[1] + 0.0433131 * l[2],
+            0.0690973 * l[0] + 0.9195404 * l[1] + 0.0113623 * l[2],
+            0.0163914 * l[0] + 0.0880133 * l[1] + 0.8955953 * l[2],
+        ];
+        let code = |nits: f32| -> u32 { (crate::hdr::nits_to_pq(nits) * 1023.0).round().clamp(0.0, 1023.0) as u32 };
+        code(bt2020[0]) | code(bt2020[1]) << 10 | code(bt2020[2]) << 20 | 3 << 30
+    };
     let linear = |v: u8| {
         let c = f32::from(v) / 255.0;
         if c <= 0.04045 {
@@ -583,11 +599,15 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .write_unaligned([b, g, r, 255]),
                     Texel::Rgb10a2 => {
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
-                        let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
+                        let v = match hdr {
+                            Some(nits) => pq([r, g, b], nits),
+                            None => ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30,
+                        };
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
+                        let k = hdr.map_or(1.0, |nits| nits / 80.0);
+                        let v = [half(linear(r) * k), half(linear(g) * k), half(linear(b) * k), half(1.0)];
                         out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
                     }
                 }
@@ -725,9 +745,12 @@ mod blend {
     use crate::host::{Host, transition};
 
     const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
-cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
+#define RS "RootConstants(num32BitConstants=9, b0), SRV(t0), SRV(t1)"
+cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; uint under_pitch; };
 ByteAddressBuffer picture : register(t0);
+// pq: the back buffer under the picture as it was before this draw
+// (R10G10B10A2 rows `under_pitch` bytes apart), blended with in linear light.
+ByteAddressBuffer under : register(t1);
 static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
 static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
 static const float3x3 BT709_TO_BT2020 = {
@@ -752,9 +775,22 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         c.rgb = lerp(hi, lo, step(c.rgb, 0.04045));
     }
     if (pq != 0) {
-        c.rgb = mul(BT709_TO_BT2020, pow(c.rgb, 2.2)) * (paper_white / 10000.0);
-        float3 q = pow(saturate(c.rgb), PQ_M1);
-        c.rgb = pow((PQ_C1 + PQ_C2 * q) / (1 + PQ_C3 * q), PQ_M2);
+        // SDR content over the HDR10 frame as the title's interface plane
+        // is laid (`crate::planes`): both in linear light, in nits of
+        // BT.2020, blended by the picture's alpha, then PQ coded; written
+        // whole (alpha 1), the blend state then keeping it as it is.
+        float3 over = mul(BT709_TO_BT2020, pow(saturate(c.rgb), 2.2)) * paper_white;
+        uint word_under = under.Load(p.y * under_pitch + p.x * 4);
+        float3 e = float3(word_under & 1023, (word_under >> 10) & 1023, (word_under >> 20) & 1023) / 1023.0;
+        float3 ep = pow(e, 1.0 / PQ_M2);
+        float3 below = pow(max(ep - PQ_C1, 0.0) / max(PQ_C2 - PQ_C3 * ep, 1e-6), 1.0 / PQ_M1) * 10000.0;
+        float3 nits = lerp(below, over, saturate(c.a));
+        float3 q = pow(saturate(nits / 10000.0), PQ_M1);
+        return float4(pow((PQ_C1 + PQ_C2 * q) / (1 + PQ_C3 * q), PQ_M2), 1.0);
+    }
+    if (linear_light == 2) {
+        // scRGB: 1.0 is 80 nits; SDR content at the paper white.
+        c.rgb *= paper_white / 80.0;
     }
     return c;
 }
@@ -857,29 +893,90 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         pitch: u32,
         at: (u32, u32),
         size: (u32, u32),
-    ) -> bool {
+    ) -> Option<Option<ID3D12Resource>> {
         if !takes(format) || at.0 >= width || at.1 >= height {
-            return false;
+            return None;
         }
-        let Some(pass) = pass(host) else { return false };
-        let Some(pipeline) = pipeline(host, pass, format) else { return false };
+        let pass = pass(host)?;
+        let pipeline = pipeline(host, pass, format)?;
         let rtv = host.rtv(0, Some(back), None);
-        let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
-        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
-        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
+        let hdr = crate::hdr::hdr_active();
+        let float = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let linear = if float && hdr { 2 } else { u32::from(float) };
+        let pq = format == DXGI_FORMAT_R10G10B10A2_UNORM && hdr;
         let rect = RECT {
             left: at.0 as i32,
             top: at.1 as i32,
             right: (at.0 + size.0).min(width) as i32,
             bottom: (at.1 + size.1).min(height) as i32,
         };
+        let region = ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
+        let under_pitch = (region.0 * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        // The frame under the picture, read by the shader under PQ.
+        let under = if pq {
+            Some(host.uav_buffer(crate::hostmem::Pool::Upload, u64::from(under_pitch) * u64::from(region.1))?)
+        } else {
+            None
+        };
+        let words = [
+            at.0,
+            at.1,
+            pitch,
+            linear,
+            size.0.max(1),
+            size.1.max(1),
+            u32::from(pq),
+            crate::hdr::paper_white().to_bits(),
+            under_pitch,
+        ];
         // SAFETY: an open list; live resources; the pass lives as long as the process.
         unsafe {
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            if let Some(under) = &under {
+                list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: a borrowed pointer the location never releases.
+                    pResource: std::mem::transmute_copy(under),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: format,
+                                Width: region.0,
+                                Height: region.1,
+                                Depth: 1,
+                                RowPitch: under_pitch,
+                            },
+                        },
+                    },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: as above.
+                    pResource: std::mem::transmute_copy(back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let area = D3D12_BOX {
+                    left: rect.left as u32,
+                    top: rect.top as u32,
+                    front: 0,
+                    right: rect.right as u32,
+                    bottom: rect.bottom as u32,
+                    back: 1,
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&area));
+                list.ResourceBarrier(&[
+                    transition(under, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                    transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                ]);
+            } else {
+                list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            }
             list.SetGraphicsRootSignature(&pass.root);
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
             list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
+            list.SetGraphicsRootShaderResourceView(2, under.as_ref().unwrap_or(picture).GetGPUVirtualAddress());
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.RSSetViewports(&[D3D12_VIEWPORT {
                 TopLeftX: 0.0,
@@ -894,7 +991,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             list.DrawInstanced(3, 1, 0, 0);
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
-        true
+        Some(under)
     }
 }
 
@@ -912,7 +1009,7 @@ mod copy {
     /// it. A changed panel is drawn into a new buffer; the one before lives
     /// on with the lists that copy from it.
     struct Drawn {
-        output: (u32, u32, i32, (u32, u32)),
+        output: (u32, u32, i32, (u32, u32), Option<u32>),
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         number: u64,
         /// How far the picture stands in from the output's edges (the
@@ -968,6 +1065,7 @@ mod copy {
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .flatten()
             .collect();
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -983,10 +1081,13 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<Vec<ID3D12Resource>> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
-        let output = (width, height, format.0, sq);
+        // Under HDR the panel is SDR content at the paper white
+        // ([`encode`]); a change of either draws it anew.
+        let hdr = crate::hdr::hdr_active().then(crate::hdr::paper_white);
+        let output = (width, height, format.0, sq, hdr.map(f32::to_bits));
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
@@ -1046,7 +1147,7 @@ mod copy {
             };
             // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
             // picture's rows, and nothing reads it yet.
-            unsafe { encode(&picture, texel, data, pitch as usize) };
+            unsafe { encode(&picture, texel, data, pitch as usize, hdr) };
             d.buffer = Some((resource, footprint));
             d.number = number;
             d.inset = inset;
@@ -1081,7 +1182,7 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        Some(vec![buffer.clone()])
     }
 
     /// The painted picture in `d`, blended over the middle of the output.
@@ -1093,21 +1194,46 @@ mod copy {
         width: u32,
         height: u32,
         d: &Drawn,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<Vec<ID3D12Resource>> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         if f.Width > width || f.Height > height {
             return None;
         }
         let at = ((width - f.Width) / 2, (height - f.Height) / 2);
-        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| buffer.clone())
+        let under = super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))?;
+        Some(std::iter::once(buffer.clone()).chain(under).collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Band, Panel, Row, Span, Tone};
+    use super::{Band, Panel, Picture, Row, Span, Tone, Texel, encode};
+
+    fn encoded(texel: Texel, rgb: [u8; 3], hdr: Option<f32>) -> [u8; 8] {
+        let picture = Picture { width: 1, height: 1, pixels: vec![rgb], rgba: None };
+        let mut out = [0u8; 8];
+        // SAFETY: one pixel of at most 8 bytes into 8 bytes.
+        unsafe { encode(&picture, texel, out.as_mut_ptr(), 8, hdr) };
+        out
+    }
+
+    #[test]
+    fn panels_on_an_hdr10_swap_chain_are_pq_coded_at_the_paper_white() {
+        let word = |b: [u8; 8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        // SDR: display values as they are.
+        assert_eq!(word(encoded(Texel::Rgb10a2, [255, 255, 255], None)) & 0x3ff, 1023);
+        // HDR at 280 nits: white is 280 nits in PQ (code 629 of 1023), not 10000.
+        let white = word(encoded(Texel::Rgb10a2, [255, 255, 255], Some(280.0)));
+        let expect = (crate::hdr::nits_to_pq(280.0) * 1023.0).round() as u32;
+        for channel in [white & 0x3ff, (white >> 10) & 0x3ff, (white >> 20) & 0x3ff] {
+            assert!(channel.abs_diff(expect) <= 1, "{channel} vs {expect}");
+        }
+        assert!((627..=631).contains(&expect), "{expect}");
+        // Black stays black.
+        assert_eq!(word(encoded(Texel::Rgb10a2, [0, 0, 0], Some(280.0))) & 0x3fff_ffff, 0);
+    }
+
 
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {

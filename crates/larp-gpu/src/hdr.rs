@@ -35,6 +35,13 @@ fn asked_on(value: &str) -> bool {
     value.trim() == "1"
 }
 
+/// Nits (0..=10000) as a PQ (SMPTE ST 2084) code value in 0..=1.
+pub(crate) fn nits_to_pq(nits: f32) -> f32 {
+    let y = (nits / 10000.0).clamp(0.0, 1.0);
+    let p = y.powf(0.159_301_76);
+    ((0.835_937_5 + 18.851_563 * p) / (1.0 + 18.6875 * p)).powf(78.84375)
+}
+
 /// Whether the swap chain is currently presenting HDR10 (PQ / BT.2020) or scRGB.
 pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
@@ -396,6 +403,14 @@ pub(crate) fn show_color_space(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq_codes_of_reference_levels() {
+        // ST 2084: 0 nits is 0, 100 nits 0.5081, 203 nits 0.5806, 1000 nits 0.7518, 10000 nits 1.
+        for (nits, code) in [(0.0, 0.0), (100.0, 0.5081), (203.0, 0.5806), (1000.0, 0.7518), (10000.0, 1.0)] {
+            assert!((nits_to_pq(nits) - code).abs() < 0.001, "{nits} nits: {}", nits_to_pq(nits));
+        }
+    }
 
     #[test]
     fn hdr_is_asked_for_by_1_with_spaces_around_it() {
