@@ -6120,11 +6120,13 @@ impl State {
 
     /// With frame generation (`crate::hudless`), before a draw into one
     /// colour target without depth: if the target is one the title
-    /// presents, the draw is told there, where the colour without the
-    /// interface is copied in front of the title's interface composite.
-    /// `triangle`: one triangle, one instance (the composite's shape).
-    /// Only copies and barriers are recorded; the target is moved back to
-    /// a render target by the draw's own preparation.
+    /// presents, the draw is told there, with its scissor — the hero
+    /// composite's is kept for the cinematic bars' repaint — and the
+    /// colour without the interface is copied in front of the title's
+    /// interface composite. `triangle`: one triangle, one instance (the
+    /// composite's shape). Only copies and barriers are recorded; the
+    /// target is moved back to a render target by the draw's own
+    /// preparation.
     fn before_shown_target(&self, list: &HostList, triangle: bool) {
         if self.depth != 0 {
             return;
@@ -6138,7 +6140,7 @@ impl State {
         if p.compute || p.mesh {
             return;
         }
-        crate::hudless::before_target_draw(list, target as This, p, triangle);
+        crate::hudless::before_target_draw(list, target as This, p, triangle, &self.scissors);
     }
 
     pub(crate) fn draw(
