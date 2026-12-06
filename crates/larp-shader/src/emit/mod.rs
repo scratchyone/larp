@@ -194,6 +194,8 @@ pub fn loop_report() -> bool {
 ///   offsets as one clamp and an add.
 ///   512 eliminates or narrows provably redundant `v_mul_legacy_f32`
 ///   zero-guards.
+///   1024 one instruction for a value several blocks compute, in the
+///   block above them all.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
