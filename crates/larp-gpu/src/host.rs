@@ -15488,15 +15488,30 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("larp");
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetDpiForSystem() -> u32;
+            fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32;
+        }
         let instance = GetModuleHandleW(None)?;
         let res_id = PCWSTR(1usize as *const u16);
+        let dpi = GetDpiForSystem().max(96);
+        let dpi_metric = |metric: SYSTEM_METRICS_INDEX, floor: i32| {
+            let scaled = GetSystemMetricsForDpi(metric.0, dpi);
+            let fallback = GetSystemMetrics(metric);
+            scaled.max(fallback).max(floor)
+        };
+        let cx_big = dpi_metric(SM_CXICON, 64);
+        let cy_big = dpi_metric(SM_CYICON, 64);
+        let cx_sm = dpi_metric(SM_CXSMICON, 32);
+        let cy_sm = dpi_metric(SM_CYSMICON, 32);
         let h_icon = LoadImageW(
             Some(instance.into()),
             res_id,
             IMAGE_ICON,
-            GetSystemMetrics(SM_CXICON),
-            GetSystemMetrics(SM_CYICON),
-            LR_SHARED,
+            cx_big,
+            cy_big,
+            LR_DEFAULTCOLOR | LR_SHARED,
         )
         .map(|h| HICON(h.0))
         .unwrap_or_default();
@@ -15504,9 +15519,9 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             Some(instance.into()),
             res_id,
             IMAGE_ICON,
-            GetSystemMetrics(SM_CXSMICON),
-            GetSystemMetrics(SM_CYSMICON),
-            LR_SHARED,
+            cx_sm,
+            cy_sm,
+            LR_DEFAULTCOLOR | LR_SHARED,
         )
         .map(|h| HICON(h.0))
         .unwrap_or_default();
