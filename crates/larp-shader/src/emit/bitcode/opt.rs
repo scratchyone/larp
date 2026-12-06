@@ -37,6 +37,24 @@
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
 //!
+//! - [`HOIST`]: one instruction for the values several blocks compute
+//!   that none of them runs before the others (the two sides of a branch,
+//!   blocks after one another below a branch): the first one moves to the
+//!   end of the block above all of them (their nearest common dominator)
+//!   where everything it reads is already made there, and the others give
+//!   its result. Only what has no effect and cannot fault wherever it runs:
+//!   integer and float arithmetic but division and remainder of integers,
+//!   compares, selects, casts, parts of results, handles of
+//!   bindings and of heap slots the index of which is clamped into the
+//!   heap, and reads of the stage's lists of view slots (`t<SLOT_TABLES>`:
+//!   a view of the scratch chunk that holds them, whose bounds make a read
+//!   past them zero, and no view of the title's lies in it, so no store
+//!   changes them). The value is the same wherever it is made: what it
+//!   reads is made in a block above the new place, and every path to an
+//!   old place passes the new one after the last time anything it reads
+//!   was made (else that path would not pass the new place at all). Wave,
+//!   quad and derivative operations stay where they are.
+//!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
@@ -61,13 +79,16 @@ pub const LOADS: u32 = 16;
 /// One read for one place of a buffer the program cannot change, over the
 /// blocks above it.
 pub const FIXED: u32 = 64;
+/// One instruction for a value several blocks compute, in the block above
+/// them all.
+pub const HOIST: u32 = 128;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -317,6 +338,17 @@ enum UsageCall {
     TypedLoad,
 }
 
+/// [`HOIST`]: what makes two instructions it may move one value.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Moved {
+    Bin(u8, Ty, V, V),
+    Cast(u8, Ty, V),
+    Cmp(u8, V, V),
+    Select(V, V, V),
+    Extract(V, u32),
+    Call(u32, Vec<V>),
+}
+
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
 struct Tree {
@@ -451,12 +483,15 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | HOIST) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
+                if passes & HOIST != 0 {
+                    changed |= self.hoist();
+                }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -492,6 +527,14 @@ impl Module {
             }
         }
         seen
+    }
+
+    /// The reached blocks in reverse postorder and each one's children in
+    /// the dominator tree.
+    #[cfg(test)]
+    pub(super) fn dominator_tree_for_tests(&self) -> (Vec<usize>, Vec<Vec<usize>>) {
+        let t = self.dominator_tree();
+        (t.order, t.children)
     }
 
     fn dominator_tree(&self) -> Tree {
@@ -947,6 +990,223 @@ impl Module {
             Some(tables.contains(&field(0)?) && field(2)? == u64::from(ROOT_CBV_SPACE) && field(3)? == 0)
         };
         binding().unwrap_or(false)
+    }
+
+    /// The handle `v` of the stage's lists of view slots
+    /// (`t<SLOT_TABLES>` in [`ROOT_CBV_SPACE`], an SRV), as
+    /// `Shader::root_srv_handle` makes it.
+    fn is_slot_tables(&self, v: V) -> bool {
+        let call = |v: V, name: &str| -> Option<&[V]> {
+            let V::Inst(a) = v else { return None };
+            let Op::Call(f, args) = &self.insts[a as usize].op else {
+                return None;
+            };
+            (self.funcs[*f as usize].name == name).then_some(&args[..])
+        };
+        let binding = || -> Option<bool> {
+            let annotated = call(v, "dx.op.annotateHandle")?;
+            let made = call(*annotated.get(1)?, "dx.op.createHandleFromBinding")?;
+            let V::Const(bind) = *made.get(1)? else {
+                return None;
+            };
+            let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+                return None;
+            };
+            let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+                Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+                _ => None,
+            };
+            Some(
+                field(0)? == u64::from(SLOT_TABLES)
+                    && field(1)? == u64::from(SLOT_TABLES)
+                    && field(2)? == u64::from(ROOT_CBV_SPACE)
+                    && field(3)? == 0,
+            )
+        };
+        binding().unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_slot_tables_for_tests(&self, v: V) -> bool {
+        self.is_slot_tables(v)
+    }
+
+    /// [`HOIST`]: whether `i` may run in a block above its own, on paths
+    /// that did not run it, and give the same value there.
+    fn movable(&self, effects: &[Effect], i: u32) -> bool {
+        let inst = &self.insts[i as usize];
+        match &inst.op {
+            Op::Bin(op, _, _) => {
+                self.int_bits(inst.ty).is_none() || !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem)
+            }
+            Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let Some(name) = name.strip_prefix("dx.op.") else {
+                    return false;
+                };
+                if name.starts_with("rawBufferLoad") {
+                    return args.get(1).is_some_and(|&h| self.is_slot_tables(h));
+                }
+                if effects[*f as usize] != Effect::Pure {
+                    return false;
+                }
+                let Some(code) = args.first().and_then(|&c| self.int_k(c)).map(|(_, k)| k) else {
+                    return false;
+                };
+                match code {
+                    // annotateHandle, createHandleFromBinding (no read of the
+                    // resource: a constant buffer's rows may lie past what the
+                    // title bound where the program does not read them)
+                    216 | 217 => true,
+                    // integer IMax, IMin, UMax, UMin; Bfrev, Countbits, FirstbitLo/Hi/SHi;
+                    // IMad, UMad, Ibfe, Ubfe, Bfi
+                    37..=40 | 30..=34 | 48 | 49 | 51..=53 => true,
+                    // createHandleFromHeap: only an index clamped below a
+                    // constant (`Shader::heap_handle`'s UMin), a slot of the heap.
+                    218 => args.get(1).is_some_and(|&x| {
+                        let V::Inst(m) = x else { return false };
+                        let Op::Call(g, a) = &self.insts[m as usize].op else {
+                            return false;
+                        };
+                        self.funcs[*g as usize].name == "dx.op.binary.i32"
+                            && a.first().and_then(|&c| self.int_k(c)).is_some_and(|(_, k)| k == 40)
+                            && a.get(2).and_then(|&c| self.int_k(c)).is_some()
+                    }),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// [`HOIST`]: what makes two movable instructions ([`Self::movable`])
+    /// the same value: the operation and its operands, integer sums,
+    /// products and bit operations whichever way round.
+    fn moved_key(&self, i: u32) -> Option<Moved> {
+        let inst = &self.insts[i as usize];
+        Some(match &inst.op {
+            Op::Bin(op, a, b) => {
+                let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                    && self.int_bits(inst.ty).is_some();
+                let (a, b) = if commutes && b < a { (*b, *a) } else { (*a, *b) };
+                Moved::Bin(*op as u8, inst.ty, a, b)
+            }
+            Op::Cast(op, v) => Moved::Cast(*op as u8, inst.ty, *v),
+            Op::Cmp(p, a, b) => Moved::Cmp(*p, *a, *b),
+            Op::Select(c, t, f) => Moved::Select(*c, *t, *f),
+            Op::Extract(a, n) => Moved::Extract(*a, *n),
+            Op::Call(f, args) => Moved::Call(*f, args.clone()),
+            _ => return None,
+        })
+    }
+
+    /// [`HOIST`]: one walk over the blocks, each after those above it.
+    /// Returns whether anything changed.
+    fn hoist(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let mut idom = vec![usize::MAX; n];
+        let mut depth = vec![0u32; n];
+        for &b in &tree.order {
+            for &c in &tree.children[b] {
+                idom[c] = b;
+                depth[c] = depth[b] + 1;
+            }
+        }
+        let above = |a: usize, mut b: usize| {
+            while depth[b] > depth[a] {
+                b = idom[b];
+            }
+            a == b
+        };
+        let meet = |mut a: usize, mut b: usize| {
+            while depth[a] > depth[b] {
+                a = idom[a];
+            }
+            while depth[b] > depth[a] {
+                b = idom[b];
+            }
+            while a != b {
+                a = idom[a];
+                b = idom[b];
+            }
+            a
+        };
+        let mut home = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                home[i as usize] = b;
+            }
+        }
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut moved: Vec<Vec<u32>> = vec![Vec::new(); n];
+        // Per value: the instructions that make it, one per group of blocks
+        // a block above them all could serve.
+        let mut made: std::collections::HashMap<Moved, Vec<u32>> = std::collections::HashMap::new();
+        let mut changed = false;
+        for &b in &tree.order {
+            for k in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[k];
+                map_operands(&mut self.insts[i as usize].op, |v| resolve(&repl, v));
+                if !self.movable(&effects, i) {
+                    continue;
+                }
+                let Some(key) = self.moved_key(i) else { continue };
+                let reps = made.entry(key).or_default();
+                let mut merged = false;
+                for &r in reps.iter() {
+                    let h = home[r as usize];
+                    let to = meet(h, b);
+                    if to != h {
+                        let mut ready = true;
+                        super::for_each_operand(&self.insts[i as usize].op, |v| {
+                            if let V::Inst(o) = v {
+                                let at = home[o as usize];
+                                ready &= at != usize::MAX && above(at, to);
+                            }
+                        });
+                        if !ready {
+                            continue;
+                        }
+                        home[r as usize] = to;
+                        moved[to].push(r);
+                    }
+                    repl[i as usize] = Some(V::Inst(r));
+                    merged = true;
+                    changed = true;
+                    break;
+                }
+                if !merged {
+                    reps.push(i);
+                }
+            }
+        }
+        if !changed {
+            return false;
+        }
+        for &b in &tree.order {
+            let keep = |i: &u32| repl[*i as usize].is_none() && home[*i as usize] == b;
+            let mut body: Vec<u32> = self.blocks[b].body.iter().copied().filter(keep).collect();
+            body.extend(moved[b].iter().copied().filter(keep));
+            self.blocks[b].body = body;
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
     }
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the

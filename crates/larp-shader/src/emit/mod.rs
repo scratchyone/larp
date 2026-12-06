@@ -187,7 +187,8 @@ pub fn loop_report() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it; 128 one instruction for a value several
+///   blocks compute, in the block above them all.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
