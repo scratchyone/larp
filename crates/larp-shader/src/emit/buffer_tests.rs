@@ -1491,6 +1491,8 @@ mod gpu {
             assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
+    }
+
     /// `v_cvt_pkrtz_f16_f32` lowered via hardware `dx.op.legacyF32ToF16`
     /// matches the software `f16_bits(f, true)` path bit for bit across zero,
     /// signed zero, rounding boundaries, overflow, infinities, subnormals, and
