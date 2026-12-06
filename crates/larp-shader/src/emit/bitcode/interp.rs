@@ -436,6 +436,26 @@ impl Machine<'_> {
             (s, 30) if s.starts_with("unary.i32") && bits32 => {
                 u64::from((int(1)? as u32).reverse_bits())
             }
+            (s, 130) if s.starts_with("legacyF32ToF16") && bits32 => {
+                // D3D12 legacyF32ToF16: IEEE binary16 RTZ conversion.
+                let x = int(1)? as u32;
+                let sign = (x >> 16) & 0x8000;
+                let abs = x & 0x7FFF_FFFF;
+                let bits = if abs > 0x7F80_0000 {
+                    0x7FFF
+                } else if abs == 0x7F80_0000 {
+                    sign | 0x7C00
+                } else if abs < 0x3880_0000 {
+                    let e = abs >> 23;
+                    let s = 126u32.saturating_sub(e).min(31);
+                    let mant = if e == 0 { 0 } else { (abs & 0x7F_FFFF) | 0x80_0000 };
+                    sign | (mant >> s)
+                } else {
+                    let normal = (abs - 0x3800_0000) >> 13;
+                    sign | normal.min(0x7BFF)
+                };
+                u64::from(bits)
+            }
             _ => return None,
         };
         Some(r)

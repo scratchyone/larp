@@ -20,6 +20,8 @@ mod cfg_tests;
 mod hoist_tests;
 #[cfg(test)]
 mod cut_tests;
+#[cfg(test)]
+mod bloat_tests;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -570,6 +572,33 @@ impl Module {
         V::Global(self.globals.len() as u32 - 1)
     }
 
+    /// Grows an array global's element count to `new_len` and updates every
+    /// `Op::Gep` addressing that global.
+    pub fn grow_global_array(&mut self, g: V, new_len: u32) {
+        let V::Global(gi) = g else {
+            panic!("grow_global_array on non-global");
+        };
+        let old_ty = self.globals[gi as usize].ty;
+        let space = self.globals[gi as usize].space;
+        let TypeDef::Array(old_len, elem) = self.types[old_ty.0 as usize] else {
+            panic!("grow_global_array on non-array global");
+        };
+        if new_len <= old_len {
+            return;
+        }
+        let new_arr = self.array(new_len, elem);
+        let new_ptr = self.ptr_in(new_arr, space);
+        self.globals[gi as usize].ty = new_arr;
+        self.globals[gi as usize].ptr = new_ptr;
+        for inst in &mut self.insts {
+            if let Op::Gep(arr_ty, base, _) = &mut inst.op
+                && *base == g
+            {
+                *arr_ty = new_arr;
+            }
+        }
+    }
+
     /// An internal constant global initialised with the constant `init`.
     pub fn constant_global(&mut self, name: &str, init: V) -> V {
         let V::Const(i) = init else {
@@ -586,6 +615,10 @@ impl Module {
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1
+    }
+
+    pub fn last_inst(&self, block: usize) -> Option<u32> {
+        self.blocks.get(block).and_then(|b| b.body.last().copied())
     }
 
     pub fn type_of(&self, v: V) -> Ty {
