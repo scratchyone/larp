@@ -266,6 +266,9 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // A child entity gone from memory: skipped, not called (build 1.0.2.1).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::crashguard::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
