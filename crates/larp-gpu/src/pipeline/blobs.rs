@@ -513,6 +513,28 @@ impl Timed {
 /// The kinds of pipeline [`pipeline`] is given.
 const KINDS: [&str; 3] = ["compute", "graphics", "mesh"];
 
+/// `LARP_DRIVER_CACHE_KINDS`: the kinds (of [`KINDS`], comma separated)
+/// made without their blob, from the driver's own shader cache. On NVIDIA a
+/// mesh pipeline given its blob takes the blob's slower path (60 ms where
+/// the driver's cache takes 3; pso-probe, RTX 5070 Ti, 621.24). Default:
+/// mesh. `none` gives every kind its blob.
+fn driver_cache_only(kind: usize) -> bool {
+    static KINDS_ON: OnceLock<[bool; 3]> = OnceLock::new();
+    KINDS_ON.get_or_init(|| {
+        let value = std::env::var("LARP_DRIVER_CACHE_KINDS").unwrap_or_else(|_| "mesh".to_owned());
+        let mut on = [false; 3];
+        for k in value.split(',').map(str::trim) {
+            if let Some(i) = KINDS.iter().position(|&n| n == k) {
+                on[i] = true;
+            }
+        }
+        if on.iter().any(|&b| b) {
+            tracing::info!(kinds = %value, "pipeline blobs: these kinds come from the driver's own cache, not their blobs");
+        }
+        on
+    })[kind]
+}
+
 struct Counts {
     /// Pipelines whose entry was not on disk, was damaged, or was refused
     /// by the host (and created without it).
@@ -587,6 +609,19 @@ fn pipeline_in<T>(
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    // A kind the driver's own cache serves faster than its blob: made
+    // without the blob when one is on disk (the entry stays, nothing is
+    // written again).
+    if driver_cache_only(kind) && store.is_some_and(|store| store.on_disk(name)) {
+        let created = Instant::now();
+        let pso = {
+            let _call = call("load", name);
+            create(None)?
+        };
+        COUNTS.with_blob[kind].add(created.elapsed());
+        LOADED.fetch_add(1, Relaxed);
+        return Ok(pso);
+    }
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
