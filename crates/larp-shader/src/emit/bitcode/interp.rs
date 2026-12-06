@@ -290,6 +290,58 @@ impl Machine<'_> {
         }
     }
 
+    /// The `dx.op` arithmetic the clean-up reasons about (clamps, bounds,
+    /// bit fields), as DXIL defines it; `None` for the rest, which stay
+    /// fixed functions of their arguments.
+    fn arithmetic(&self, short: &str, a: &[u64], ty: Ty) -> Option<u64> {
+        let int = |k: usize| a.get(k).map(|&x| x & 0xffff_ffff);
+        let s32 = |k: usize| a.get(k).map(|&x| x as u32 as i32);
+        let fl = |k: usize| a.get(k).map(|&x| f32::from_bits(x as u32));
+        let bits32 = self.bits(ty) == Some(32);
+        let f32ty = matches!(self.m.types[ty.0 as usize], TypeDef::Float);
+        let op = a.first()?;
+        let r = match (short, op) {
+            (s, 37) if s.starts_with("binary.i32") => s32(1)?.max(s32(2)?) as u32 as u64,
+            (s, 38) if s.starts_with("binary.i32") => s32(1)?.min(s32(2)?) as u32 as u64,
+            (s, 39) if s.starts_with("binary.i32") => int(1)?.max(int(2)?),
+            (s, 40) if s.starts_with("binary.i32") => int(1)?.min(int(2)?),
+            (s, 35) if s.starts_with("binary.f32") && f32ty => {
+                let (x, y) = (fl(1)?, fl(2)?);
+                u64::from(if x.is_nan() { y } else if y.is_nan() { x } else { x.max(y) }.to_bits())
+            }
+            (s, 36) if s.starts_with("binary.f32") && f32ty => {
+                let (x, y) = (fl(1)?, fl(2)?);
+                u64::from(if x.is_nan() { y } else if y.is_nan() { x } else { x.min(y) }.to_bits())
+            }
+            (s, 6) if s.starts_with("unary.f32") && f32ty => u64::from(fl(1)?.abs().to_bits()),
+            (s, 48) if s.starts_with("tertiary.i32") && bits32 => {
+                (s32(1)?.wrapping_mul(s32(2)?).wrapping_add(s32(3)?)) as u32 as u64
+            }
+            (s, 49) if s.starts_with("tertiary.i32") && bits32 => {
+                (int(1)? as u32).wrapping_mul(int(2)? as u32).wrapping_add(int(3)? as u32) as u64
+            }
+            (s, 52) if s.starts_with("tertiary.i32") && bits32 => {
+                // Ubfe(width, offset, value)
+                let (w, o, v) = ((int(1)? & 31) as u32, (int(2)? & 31) as u32, int(3)? as u32);
+                if w == 0 { 0 } else if w + o < 32 { u64::from((v << (32 - w - o)) >> (32 - w)) } else { u64::from(v >> o) }
+            }
+            (s, 51) if s.starts_with("tertiary.i32") && bits32 => {
+                let (w, o, v) = ((int(1)? & 31) as u32, (int(2)? & 31) as u32, s32(3)?);
+                if w == 0 { 0 } else if w + o < 32 { ((v << (32 - w - o)) >> (32 - w)) as u32 as u64 } else { (v >> o) as u32 as u64 }
+            }
+            (s, 53) if s.starts_with("quaternary.i32") && bits32 => {
+                // Bfi(width, offset, value, replaced)
+                let (w, o, v, r) = ((int(1)? & 31) as u32, (int(2)? & 31) as u32, int(3)? as u32, int(4)? as u32);
+                let mask = (((1u64 << w) - 1) as u32) << o;
+                u64::from(((v << o) & mask) | (r & !mask))
+            }
+            (s, 31) if s.starts_with("unaryBits") => u64::from((int(1)? as u32).count_ones()),
+            (s, 30) if s.starts_with("unary.i32") && bits32 => u64::from((int(1)? as u32).reverse_bits()),
+            _ => return None,
+        };
+        Some(r)
+    }
+
     fn note(&mut self, what: u64, args: Vec<u64>) {
         self.rec.effects.push((what, args));
     }
@@ -305,6 +357,9 @@ impl Machine<'_> {
         let nh = name_hash(&short);
         if short == "annotateHandle" {
             return self.get(args[1]);
+        }
+        if let Some(v) = self.arithmetic(&short, &a, ty) {
+            return Val::S(v);
         }
         let class = self.effects[f as usize];
         let h0 = |a: &[u64]| hash_all(nh, a);
