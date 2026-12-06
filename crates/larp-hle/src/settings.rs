@@ -309,10 +309,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "dynamic" | "on" => Some(1.0),
             _ => None,
         },
-        // Any frame rate from 20 to 1000, or the display's (0, "display").
+        // Any frame rate from 30 to 240, or the display's (0, "display").
         Target::FrameGenerationTarget => match text.trim() {
             t if t.eq_ignore_ascii_case("display") || t == "0" => Some(0.0),
-            t => t.parse::<f64>().ok().filter(|v| (20.0..=1000.0).contains(v)),
+            t => t.parse::<f64>().ok().filter(|v| (30.0..=240.0).contains(v)),
         },
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
         Target::OutputSize { .. } => {

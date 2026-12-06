@@ -13625,7 +13625,7 @@ impl Host {
                     // over it, no scaling): taken at every present, so no
                     // copy waits for a later frame's.
                     let hudless = crate::hudless::presented(texture).filter(|_| whole && over.is_empty());
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], hudless.as_ref());
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], hudless.as_ref(), p.hwnd);
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {

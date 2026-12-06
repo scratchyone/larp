@@ -699,6 +699,66 @@ static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 static HUDLESS_TAGGED: AtomicU64 = AtomicU64::new(0);
 
+/// The refresh rate of the display the window is on, in Hz (0: not known),
+/// looked at again every two seconds while the dynamic mode is asked for.
+static DISPLAY_HZ: AtomicU32 = AtomicU32::new(0);
+static DISPLAY_LOOKED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn look_at_display(window: windows::Win32::Foundation::HWND) {
+    let mut looked = DISPLAY_LOOKED.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if looked.is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(2)) {
+        return;
+    }
+    *looked = Some(now);
+    drop(looked);
+    let hz = refresh_hz(window).unwrap_or(0);
+    if DISPLAY_HZ.swap(hz, Relaxed) != hz {
+        tracing::info!(hz, "Streamline: the window's display refreshes at this rate (bounds the dynamic frame generation target)");
+    }
+}
+
+/// The current refresh rate of the display that holds `window`.
+fn refresh_hz(window: windows::Win32::Foundation::HWND) -> Option<u32> {
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MONITORINFOEXW, MonitorFromWindow,
+    };
+    // SAFETY: a window handle (a stale one gives the nearest display), and
+    // structures sized as the calls expect.
+    unsafe {
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()).as_bool() {
+            return None;
+        }
+        let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        if !EnumDisplaySettingsW(windows::core::PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool() {
+            return None;
+        }
+        Some(mode.dmDisplayFrequency).filter(|&hz| hz > 1)
+    }
+}
+
+/// The frame rate the dynamic mode is given: the one asked for, at most the
+/// display's refresh rate where that is known (a target above it would only
+/// make frames the display drops, or tear); 0 (the display's rate) as asked.
+fn dynamic_target() -> f32 {
+    let asked = crate::dlssfg::target_fps();
+    let hz = DISPLAY_HZ.load(Relaxed);
+    if asked > 0.0 && hz > 0 && asked > hz as f32 + 0.5 {
+        once!(
+            warn,
+            asked,
+            display_hz = hz,
+            "Streamline: the dynamic frame generation target is above the display's refresh rate; the refresh rate is aimed at"
+        );
+        return hz as f32;
+    }
+    asked
+}
+
 /// The state the colour without the interface is in at the present: the
 /// copy's destination it was written as (`crate::hudless`).
 const HUDLESS_STATE: u32 = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
@@ -712,9 +772,15 @@ const HUDLESS_STATE: u32 = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
 /// (`crate::hudless`), of the back buffer's size and laid on it as it is,
 /// tagged as DLSS-G's `HUDLessColor` so the interface is not moved with
 /// the scene; `None`: DLSS-G generates from the back buffer alone.
-pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12Resource>) {
+///
+/// `window`: the window shown in, whose display's refresh rate bounds
+/// the dynamic mode's target ([`display_hz`]).
+pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12Resource>, window: windows::Win32::Foundation::HWND) {
     if !live() {
         return;
+    }
+    if crate::dlssfg::dynamic_asked() {
+        look_at_display(window);
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
@@ -839,7 +905,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
     let dynamic = on && state.dynamic_offered && crate::dlssfg::dynamic_asked();
-    let target = if dynamic { crate::dlssfg::target_fps().to_bits() } else { 0 };
+    let target = if dynamic { dynamic_target().to_bits() } else { 0 };
     if on && !state.dynamic_offered && crate::dlssfg::dynamic_asked() {
         once!(
             warn,
@@ -1019,7 +1085,14 @@ pub(crate) fn status() -> Option<String> {
     let mut said = match state.as_ref() {
         Some(s) if s.on && s.dynamic => {
             let target = f32::from_bits(s.target);
-            let aim = if target > 0.0 { format!("{target:.0} fps") } else { "the display's refresh rate".to_owned() };
+            let asked = crate::dlssfg::target_fps();
+            let hz = DISPLAY_HZ.load(Relaxed);
+            let aim = match (target > 0.0, hz) {
+                (true, _) if asked > target + 0.5 => format!("{target:.0} fps (asked {asked:.0}; the display refreshes at {hz} Hz)"),
+                (true, _) => format!("{target:.0} fps"),
+                (false, 0) => "the display's refresh rate".to_owned(),
+                (false, hz) => format!("the display's refresh rate ({hz} Hz)"),
+            };
             format!("DLSS-G through Streamline: dynamic, aiming at {aim} (shown {}x).", FG_PER.load(Relaxed))
         }
         Some(s) if s.on => format!(
