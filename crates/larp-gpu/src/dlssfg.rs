@@ -91,7 +91,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
@@ -1125,6 +1127,7 @@ struct OwnList {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     sent: u64,
+    composer: Option<crate::planes::Composer>,
 }
 
 /// The pictures of ours a frame goes through: the title's own, kept until
@@ -1233,6 +1236,12 @@ struct Presenting {
     swap_chain: IDXGISwapChain3,
     /// The size and format of the swap chain's buffers.
     window: ([u32; 2], DXGI_FORMAT),
+    /// PresentX metadata of the title frame whose pictures are waiting.
+    /// Replaced only after the previous frame has been caught up.
+    placement: crate::planes::Placement,
+    scene_color_space: Option<u32>,
+    color_space: DXGI_COLOR_SPACE_TYPE,
+    overlay_metadata: Vec<(crate::planes::Placement, Option<u32>)>,
     fence: ID3D12Fence,
     /// The value last signalled behind a list of ours.
     sent: u64,
@@ -1286,6 +1295,10 @@ impl Presenting {
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
+            placement: crate::planes::Placement::WHOLE,
+            scene_color_space: None,
+            color_space: DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            overlay_metadata: Vec::new(),
             fence,
             sent: 0,
             lists: Vec::new(),
@@ -1308,7 +1321,11 @@ impl Presenting {
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
     /// not run.
-    fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+    fn run(
+        &mut self,
+        host: &Host,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &mut Option<crate::planes::Composer>) -> bool,
+    ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
@@ -1322,7 +1339,7 @@ impl Presenting {
                         let list: ID3D12GraphicsCommandList =
                             host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                         list.Close()?;
-                        Ok(OwnList { allocator, list, sent: 0 })
+                        Ok(OwnList { allocator, list, sent: 0, composer: None })
                     })()
                 };
                 match made {
@@ -1344,8 +1361,11 @@ impl Presenting {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
-                record(&own.list);
+                let recorded = record(&own.list, &mut own.composer);
                 own.list.Close()?;
+                if !recorded {
+                    return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+                }
                 host.run_own(&own.list, &self.fence, self.sent + 1)
             })()
         };
@@ -1383,12 +1403,39 @@ impl Presenting {
         let Ok(back) = back else { return };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size
+        let whole = pictures.over.is_empty()
+            && self.placement.is_whole(u64::from(pictures.made_for.0), pictures.made_for.1)
+            && self.scene_color_space.filter(|space| matches!(space, 0 | 1 | 12))
+                .is_none_or(|space| space == self.color_space.0 as u32)
+            && [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport(size).is_none();
+        let base = crate::planes::Plane {
+            texture: source,
+            format: DXGI_FORMAT(pictures.made_for.2),
+            placement: self.placement,
+            color_space: self.scene_color_space,
+        };
+        let overlays: Vec<_> = pictures.over.iter().zip(&self.overlay_metadata)
+            .map(|((texture, format), &(placement, color_space))| crate::planes::Plane {
+                texture,
+                format: *format,
+                placement,
+                color_space,
+            }).collect();
+        let color_space = self.color_space;
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run(host, |list| {
+        let ran = self.run(host, |list, composer| {
+            if !whole && composer.is_none() {
+                match crate::planes::Composer::new(&host.device) {
+                    Ok(made) => *composer = Some(made),
+                    Err(error) => {
+                        tracing::warn!(%error, "frame generation: could not create the display composer");
+                        return false;
+                    }
+                }
+            }
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1405,13 +1452,10 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if !whole || !pictures.over.is_empty() {
+                if !whole {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
-                    }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                    if !composer.as_mut().is_some_and(|c| c.record(host, list, &back, size, format, color_space, base, &overlays)) {
+                        return false;
                     }
                 }
                 if crate::overlay::shown() {
@@ -1420,6 +1464,7 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
+            true
         });
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
@@ -1637,6 +1682,8 @@ struct Evaluation<'a> {
     earlier_to_clip: [[f32; 4]; 4],
     reset: bool,
     count: u32,
+    /// Whether the scene input is PQ or scRGB.
+    hdr: bool,
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
     hudless: Option<&'a ID3D12Resource>,
@@ -1697,7 +1744,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
+    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.hdr));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
@@ -1738,7 +1785,12 @@ fn a_failed_evaluation_names_its_result() {
 
 /// A plane the title lays over its picture (a title texture's host copy)
 /// and the format it is read in.
-pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
+pub(crate) type Over<'a> = (
+    &'a crate::resource::HostTexture,
+    DXGI_FORMAT,
+    crate::planes::Placement,
+    Option<u32>,
+);
 
 /// `generator` goes off at the title's next present ([`switch`]) and stays
 /// off: what failed would fail again.
@@ -1994,14 +2046,16 @@ pub(crate) fn present(
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
+    placement: crate::planes::Placement,
+    scene_color_space: Option<u32>,
+    color_space: DXGI_COLOR_SPACE_TYPE,
     plain: bool,
+    hudless: Option<ID3D12Resource>,
 ) -> bool {
-    // The frame's colour without the interface: this present's texture joins the
-    // ring of textures the title presents, and the first copy submitted for it
-    // since its last present, if any, is it (`crate::hudless`). Consumed
-    // here whether or not this frame is generated: a copy of an earlier
-    // frame's composite is never taken for a later one's.
-    let hudless = crate::hudless::presented(&shown.texture);
+    let input_color_space = DXGI_COLOR_SPACE_TYPE(
+        scene_color_space.filter(|space| matches!(space, 0 | 1 | 12))
+            .map_or(color_space.0, |space| space as i32),
+    );
     // The rectangles the hero composite's scissor left unwritten (a
     // cinematic's bars), for the frames generated from it.
     let bars = crate::hudless::take_bars(shown.texture.as_raw() as usize, size);
@@ -2024,6 +2078,10 @@ pub(crate) fn present(
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
     p.window = (window, format);
+    p.placement = placement;
+    p.scene_color_space = scene_color_space;
+    p.color_space = color_space;
+    p.overlay_metadata = over.iter().map(|plane| (plane.2, plane.3)).collect();
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
@@ -2084,7 +2142,7 @@ pub(crate) fn present(
         flags: match generator {
             Generator::Dlss | Generator::Mvfg => 0,
             Generator::Fsr | Generator::Ditto => {
-                crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
+                crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, input_color_space)
             }
         },
     };
@@ -2110,7 +2168,7 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-    let ran = p.run(host, |list| {
+    let ran = p.run(host, |list, _| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -2167,6 +2225,7 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
+                            hdr: matches!(input_color_space.0, 1 | 12),
                             hudless: hudless.as_ref(),
                         };
                         for index in 1..=each {
@@ -2196,7 +2255,7 @@ pub(crate) fn present(
                             picture: bare.unwrap_or(&pictures.kept),
                             output: &pictures.generated[0],
                             size,
-                            format,
+                            color_space: input_color_space,
                             render: inputs.render,
                             jitter: inputs.jitter,
                             vectors_scale: inputs.vectors_scale,
@@ -2213,7 +2272,7 @@ pub(crate) fn present(
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
                             let generated = &pictures.generated[..1];
-                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
+                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format, input_color_space) {
                                 static SAID: AtomicBool = AtomicBool::new(false);
                                 if !SAID.swap(true, Relaxed) {
                                     tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
@@ -2238,6 +2297,7 @@ pub(crate) fn present(
                             outputs: &pictures.generated,
                             size,
                             format,
+                            color_space: input_color_space,
                             render: inputs.vectors_size,
                             vectors_scale: inputs.vectors_scale,
                             planes: inputs.planes,
@@ -2293,6 +2353,7 @@ pub(crate) fn present(
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
+        true
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));

@@ -50,6 +50,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
@@ -761,23 +762,108 @@ fn dynamic_target() -> f32 {
     asked
 }
 
-/// The state the colour without the interface is in at the present: the
-/// copy's destination it was written as (`crate::hudless`).
-const HUDLESS_STATE: u32 = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+/// The HUD-free picture in swap-chain coordinates. Each presenter list
+/// slot owns one and reuses it after its previous GPU submission finishes.
+#[derive(Default)]
+pub(crate) struct Hudless {
+    composer: Option<crate::planes::Composer>,
+    output: Option<([u32; 2], DXGI_FORMAT, ID3D12Resource)>,
+}
+
+impl Hudless {
+    /// Apply the scene's crop, placement, exposure and color space exactly
+    /// as in the presented picture. The caller supplies a pixel-readable
+    /// source and submits this list before tagging the result for Streamline.
+    /// The output rests in NON_PIXEL_SHADER_RESOURCE after this recording.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record(
+        &mut self,
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        output_color_space: DXGI_COLOR_SPACE_TYPE,
+        base: crate::planes::Plane<'_>,
+    ) -> Option<ID3D12Resource> {
+        if self.composer.is_none() {
+            self.composer = Some(crate::planes::Composer::new(&host.device)
+                .inspect_err(|error| once!(warn, %error, "Streamline: could not create the HUD-free composer"))
+                .ok()?);
+        }
+        let state = if self.output.as_ref().is_none_or(|(old_size, old_format, _)| (*old_size, *old_format) != (size, format)) {
+            let mut texture = None;
+            // SAFETY: a new render target owned by this completed list slot.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: u64::from(size[0]),
+                        Height: size[1],
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: format,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    None,
+                    &mut texture,
+                )
+            }
+            .inspect_err(|error| once!(warn, %error, "Streamline: could not allocate the HUD-free output"))
+            .ok()?;
+            let texture = texture?;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &texture);
+            self.output = Some((size, format, texture));
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        } else {
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        };
+        let (_, _, texture) = self.output.as_ref()?;
+        // SAFETY: this slot's output has the state left by its previous
+        // submitted recording, or the initial state when just allocated.
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(texture, state, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        }
+        let recorded = self.composer.as_mut()?.record(host, list, texture, size, format, output_color_space, base, &[]);
+        // SAFETY: the compositor leaves the output in render-target state.
+        // Restore its state even when no draw was recorded; the caller still
+        // submits the main presentation list when the optional tag is absent.
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(
+                texture, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+        }
+        recorded.then(|| texture.clone())
+    }
+}
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
-/// `size` (the back buffer's): the frame's constants and tags, and frame
-/// generation switched as the layer's setting asks. Call only on a swap
-/// chain that is Streamline's ([`live`]).
+/// `size` (the back buffer's): the frame's constants and tags (depth, motion
+/// vectors, and optional HUD-free / UI buffers), and frame generation
+/// switched as the layer's setting asks. Call only on a swap chain that is
+/// Streamline's ([`live`]).
 ///
-/// `hudless`: the frame's colour without the title's interface
-/// (`crate::hudless`), of the back buffer's size and laid on it as it is,
-/// tagged as DLSS-G's `HUDLessColor` so the interface is not moved with
-/// the scene; `None`: DLSS-G generates from the back buffer alone.
+/// `hudless`: the frame's colour without the title's interface, of the
+/// back buffer's size and encoding and laid on it as it is (with its
+/// resource state), tagged as DLSS-G's `HUDLessColor` so the interface is
+/// not moved with the scene; `None`: DLSS-G generates from the back buffer
+/// alone. `ui_color`: the interface plane, where it is one of the
+/// present's, tagged as `UIColorAndAlpha`.
 ///
 /// `window`: the window shown in, whose display's refresh rate bounds
 /// the dynamic mode's target ([`display_hz`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12Resource>, window: windows::Win32::Foundation::HWND) {
+pub(crate) fn before_present(
+    frame: u64,
+    size: [u32; 2],
+    hudless: Option<(ID3D12Resource, u32)>,
+    ui_color: Option<(ID3D12Resource, u32)>,
+    window: windows::Win32::Foundation::HWND,
+) {
     if !live() {
         return;
     }
@@ -806,6 +892,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    let has_hudless = hudless.is_some();
+    let has_ui = ui_color.is_some();
     let tagged = inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
@@ -816,17 +904,19 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-        let mut bare = hudless.map(|t| abi::Resource::texture(t.as_raw(), HUDLESS_STATE));
-        // A null HUD-less tag says this frame has none (a menu over
+        let mut bare = hudless.as_ref().map(|(t, state)| abi::Resource::texture(t.as_raw(), *state));
+        let mut ui = ui_color.as_ref().map(|(t, state)| abi::Resource::texture(t.as_raw(), *state));
+        // A null HUD-less or UI tag says this frame has none (a menu over
         // the frame, a copy not made): one tagged earlier is not used.
-        let bare_tag = match bare.as_mut() {
-            Some(r) => abi::ResourceTag::new(r, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
-            None => abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
+        let optional = |r: Option<&mut abi::Resource>, kind| match r {
+            Some(r) => abi::ResourceTag::new(r, kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
+            None => abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
         };
         let tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-            bare_tag,
+            optional(bare.as_mut(), abi::BUFFER_HUDLESS_COLOR),
+            optional(ui.as_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA),
         ];
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
@@ -840,6 +930,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
             render = ?f.render,
             motion_vectors = ?f.vectors_size,
             back_buffer = ?size,
+            hudless = has_hudless,
+            ui_color = has_ui,
             near = constants.camera_near,
             far = constants.camera_far,
             fov = constants.camera_fov,
@@ -848,7 +940,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
             mvec_scale = ?constants.mvec_scale,
             "Streamline: the first frame with depth and motion vectors tagged"
         );
-        if hudless.is_some() {
+        if has_hudless {
             HUDLESS_TAGGED.fetch_add(1, Relaxed);
             once!(info, back_buffer = ?size, "Streamline: the first frame with its colour without the interface tagged (HUDLessColor)");
         }
@@ -856,15 +948,20 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
-            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        let tags = [
+            abi::BUFFER_DEPTH,
+            abi::BUFFER_MOTION_VECTORS,
+            abi::BUFFER_HUDLESS_COLOR,
+            abi::BUFFER_UI_COLOR_AND_ALPHA,
+        ]
+        .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
-        if state.kept.len() > 4 {
+        state.kept.push(Box::new((f.keep, hudless, ui_color)));
+        while state.kept.len() > 4 {
             state.kept.remove(0);
         }
     }

@@ -62,6 +62,15 @@ const PASSES: usize = 8;
 const F_DEPTH_INVERTED: u32 = 1;
 const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
+const F_PQ: u32 = 512;
+
+fn color_flags(color_space: DXGI_COLOR_SPACE_TYPE) -> u32 {
+    match color_space.0 {
+        1 => F_HDR,
+        12 => F_PQ,
+        _ => 0,
+    }
+}
 
 /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
 /// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
@@ -118,6 +127,8 @@ pub(crate) struct Frame<'a> {
     pub outputs: &'a [ID3D12Resource],
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
+    /// The scene input's PresentX colour space.
+    pub color_space: DXGI_COLOR_SPACE_TYPE,
     /// The part of the depth and motion vectors in use, and the vectors' scale to its pixels.
     pub render: [u32; 2],
     pub vectors_scale: [f32; 2],
@@ -146,6 +157,12 @@ unsafe impl Sync for Shared {}
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+}
+
+fn compile(pass: usize) -> Result<Vec<u8>, String> {
+    let source = format!("#define PASS {pass}\n{SOURCE}");
+    crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        .map_err(|error| format!("its pass {pass} did not compile ({error})"))
 }
 
 impl Shared {
@@ -217,9 +234,7 @@ impl Shared {
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
-            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
+            let code = compile(pass)?;
             // SAFETY: the description points at the live code and root signature through the call.
             let pso = unsafe {
                 device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -432,12 +447,9 @@ impl Context {
             return Err("no copies of the frame before".to_owned());
         };
         let show_b = !history.valid || f.reset;
-        let mut flags = switches();
+        let mut flags = switches() | color_flags(f.color_space);
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
-        }
-        if read_format(f.format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
-            flags |= F_HDR;
         }
         if show_b {
             flags |= F_SHOW_B;
@@ -600,6 +612,7 @@ pub(crate) fn interface(
     outputs: &[ID3D12Resource],
     size: [u32; 2],
     format: DXGI_FORMAT,
+    color_space: DXGI_COLOR_SPACE_TYPE,
 ) -> Result<(), String> {
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
@@ -615,11 +628,7 @@ pub(crate) fn interface(
     if outputs.is_empty() {
         return Ok(());
     }
-    let mut flags = 0;
-    if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
-        flags |= F_HDR;
-    }
-    let constants = Constants { osz: size, flags, ..Default::default() };
+    let constants = Constants { osz: size, flags: color_flags(color_space), ..Default::default() };
     // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame; the pass reads no other.
     let first = shared.next.fetch_add(outputs.len() as u32, Relaxed);
     let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -670,4 +679,12 @@ pub(crate) fn interface(
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn mvfg_shaders_compile() {
+    for pass in 0..PASSES {
+        compile(pass).expect("MVFG shader compilation");
+    }
 }

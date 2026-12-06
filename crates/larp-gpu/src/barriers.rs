@@ -318,6 +318,29 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// Returns the legacy `D3D12_RESOURCE_STATES` bits matching `texture`'s rest
+/// layout when every subresource shares one known layout.
+pub(crate) fn uniform_d3d12_state(texture: &crate::resource::HostTexture) -> Option<u32> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let layouts = texture.layouts();
+    let first = layouts.first()?.1;
+    if !layouts.iter().all(|(_, l)| *l == first) {
+        return None;
+    }
+    Some(match first {
+        LAYOUT_COMMON | LAYOUT_DISPLAYED => D3D12_RESOURCE_STATE_COMMON.0 as u32,
+        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32,
+        LAYOUT_RENDER_TARGET => D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,
+        LAYOUT_UNORDERED_ACCESS => D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+        LAYOUT_SHADER_RESOURCE => {
+            (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0) as u32
+        }
+        LAYOUT_COPY_SOURCE => D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
+        LAYOUT_COPY_DEST => D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+        _ => return None,
+    })
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.

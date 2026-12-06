@@ -58,21 +58,45 @@ pub const INTERFACES: &[Interface] = &[
 type This = *const Object;
 
 /// 1: enabled (HDR10 when `LARP_HDR=1` and the display is in HDR), 2: disabled (SDR).
-extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut HdrModeInfo) -> u32 {
     if let Some([min, max, max_full]) = larp_gpu::hdr::display_info() {
         if !info.is_null() {
-            // XDisplayHdrModeInfo: { f32 minToneMapLuminance, maxToneMapLuminance, maxFullFrameToneMapLuminance }
-            // SAFETY: title-provided out struct of 3 f32s.
+            // SAFETY: the title passes room for XDisplayHdrModeInfo or null.
             unsafe {
-                let out = info.cast::<[f32; 3]>();
-                out.write([min, max, max_full]);
+                info.write(HdrModeInfo {
+                    min_tone_map_luminance: min,
+                    max_tone_map_luminance: max,
+                    max_full_frame_tone_map_luminance: max_full,
+                });
             }
         }
-        tracing::info!(preference, min, max, max_full, "HDR mode: enabled (HDR10)");
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(preference, min, max, max_full, "HDR mode: enabled (HDR10)");
+        }
         return 1;
     }
     tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");
+    if !info.is_null() {
+        // Darner's SDR range keeps the title's tone-map denominator nonzero.
+        // SAFETY: the title passes room for XDisplayHdrModeInfo or null.
+        unsafe {
+            info.write(HdrModeInfo {
+                min_tone_map_luminance: 0.0,
+                max_tone_map_luminance: 100.0,
+                max_full_frame_tone_map_luminance: 100.0,
+            });
+        }
+    }
     2
+}
+
+/// `XDisplayHdrModeInfo`, in nits.
+#[repr(C)]
+pub struct HdrModeInfo {
+    min_tone_map_luminance: f32,
+    max_tone_map_luminance: f32,
+    max_full_frame_tone_map_luminance: f32,
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app

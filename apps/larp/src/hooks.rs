@@ -103,14 +103,9 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
-/// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
-/// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
-/// remain unused in this pool (Issues #7 & #14).
-pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
-    ui_pool_bytes_for_layout((3840, 2160), (w, h))
-}
-
+/// The 2 MiB-aligned pool for two legacy UI surfaces and two output targets
+/// in RGBA8 `SW_64KB_D_X` (128x128 pixels per 64 KiB tile). The title checks
+/// at `+0x247AF2D` that at most `0x1FFFFF` bytes remain unused.
 pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -> u32 {
     let surface_64k = |(width, height): (u32, u32)| -> u64 {
         u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(128)) * 65_536
@@ -185,10 +180,20 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
     code
 }
 
-/// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
-/// and pool together before changing the mapped image or starting title threads.
-pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
-    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
+/// Darner's native output profile (GPL-3.0-or-later): keep the output and
+/// legacy UI dimensions together on every settings copy. The title already
+/// lists its five console sizes; only other sizes replace its last mode.
+/// Verify the mode, scale and pool before starting title threads.
+/// Returns whether the profile was installed. On unknown builds, preserve
+/// the upstream fallback except for the two native ultrawide modes.
+pub unsafe fn native_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<bool> {
+    if hash != RETAIL_BUILD {
+        anyhow::ensure!(!matches!(output, (3440, 1440) | (5120, 1440)),
+            "unsupported build for native output");
+        tracing::warn!(hash, width = output.0, height = output.1,
+            "native output profile unavailable for this build; using the title's existing display modes");
+        return Ok(false);
+    }
     let mode = base + 0x0615_c100;
     let scale = base + 0x028f_1e7e;
     let (pool, stock_pool) = if series_s {
@@ -212,8 +217,10 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
         let jump = settings_copy_bytes()?;
         anyhow::ensure!((cave as *const [u8; SETTINGS_CAVE_LEN]).read_unaligned() == [0xcc; SETTINGS_CAVE_LEN], "unexpected settings padding");
         let mut new_mode = stock_mode;
-        new_mode[..4].copy_from_slice(&output.0.to_le_bytes());
-        new_mode[4..8].copy_from_slice(&output.1.to_le_bytes());
+        if !matches!(output, (1280, 720) | (1664, 936) | (1920, 1080) | (2560, 1440) | (3840, 2160)) {
+            new_mode[..4].copy_from_slice(&output.0.to_le_bytes());
+            new_mode[4..8].copy_from_slice(&output.1.to_le_bytes());
+        }
         let mut new_pool = stock_pool;
         new_pool[1..].copy_from_slice(&ui_pool_bytes_for_layout(legacy, output).to_le_bytes());
         larp_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
@@ -238,55 +245,7 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
             larp_loader::patch(pool, &stock_pool, &new_pool)?;
         }
     }
-    Ok(())
-}
-
-/// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
-/// pool sizes in the retail build when a custom output resolution is requested,
-/// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
-pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
-    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
-    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
-    if blake3_hex != RETAIL_BUILD {
-        return;
-    }
-    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
-    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
-        return;
-    }
-    let pool = ui_pool_bytes_for(w, h);
-    let bytes = pool.to_le_bytes();
-    let (rva, expected, replacement) = if series_s {
-        (
-            UI_POOL_S,
-            [0xB8, 0x00, 0x00, 0x20, 0x05],
-            [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
-    } else {
-        (
-            UI_POOL_X,
-            [0xB9, 0x00, 0x00, 0x00, 0x04],
-            [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
-    };
-    // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
-    match unsafe { larp_loader::patch(base + rva, &expected, &replacement) } {
-        Ok(()) => {
-            tracing::info!(
-                width = w,
-                height = h,
-                pool_mb = pool >> 20,
-                "hook: UI memory pool patched for custom resolution"
-            );
-            println!(
-                "resolution     UI memory pool adjusted to {} MiB for {w}x{h}",
-                pool >> 20
-            );
-        }
-        Err(e) => {
-            tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
-        }
-    }
+    Ok(true)
 }
 
 /// Lets the retail build's per-object tint lookup (`+0x50EB750`) give up
@@ -339,7 +298,28 @@ pub fn tint_lookup_exit(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod ui_pool_tests {
-    use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
+    use super::{SETTINGS_CAVE, native_output, settings_cave_bytes, ui_pool_bytes_for_layout};
+
+    #[test]
+    fn unknown_builds_skip_native_output_for_non_native_ultrawide_modes() {
+        for series_s in [false, true] {
+            for output in [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160), (1600, 900)] {
+                // SAFETY: the fallback returns before reading the image;
+                // a null base verifies that boundary.
+                let installed = unsafe { native_output("unknown", 0, series_s, output, (3840, 2160)) };
+                assert!(!installed.unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_builds_still_require_support_for_ultrawide_modes() {
+        for output in [(3440, 1440), (5120, 1440)] {
+            // SAFETY: an unsupported build is rejected before any image access.
+            let installed = unsafe { native_output("unknown", 0, false, output, (3840, 2160)) };
+            assert!(installed.is_err());
+        }
+    }
 
     #[test]
     fn settings_copy_reads_the_shared_hud_size() {
@@ -354,6 +334,7 @@ mod ui_pool_tests {
 
     #[test]
     fn ui_pool_matches_known_console_and_1440p_sizes() {
+        let ui_pool_bytes_for = |w, h| ui_pool_bytes_for_layout((3840, 2160), (w, h));
         assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
         assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact Darner 1440p)
         assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
