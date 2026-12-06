@@ -513,6 +513,18 @@ impl Timed {
 /// The kinds of pipeline [`pipeline`] is given.
 const KINDS: [&str; 3] = ["compute", "graphics", "mesh"];
 
+thread_local! {
+    /// How this thread's last pipeline was made (`pipeline_in`).
+    static HOW: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+/// How this thread's last pipeline was made: "driver cache" (made without
+/// its blob, `driver_cache_only`), "blob", or "compiled" (no blob, or its
+/// blob refused).
+pub(crate) fn how_made() -> &'static str {
+    HOW.get()
+}
+
 /// `LARP_DRIVER_CACHE_KINDS`: the kinds (of [`KINDS`], comma separated)
 /// made without their blob, from the driver's own shader cache. On NVIDIA a
 /// mesh pipeline given its blob takes the blob's slower path (60 ms where
@@ -620,8 +632,10 @@ fn pipeline_in<T>(
         };
         COUNTS.with_blob[kind].add(created.elapsed());
         LOADED.fetch_add(1, Relaxed);
+        HOW.set("driver cache");
         return Ok(pso);
     }
+    HOW.set("compiled");
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
@@ -632,6 +646,7 @@ fn pipeline_in<T>(
             };
             match made {
                 Ok(pso) => {
+                    HOW.set("blob");
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);

@@ -879,14 +879,16 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     if long_in_play(waited, holding_input()) {
-        // Said for the first 16 and then at each power of two: which pipeline
-        // a frame of the world stood for, and whether this thread made it.
+        // Said for the first 4,096 (then at each power of two): which
+        // pipeline a frame of the world stood for, whether this thread made
+        // it, and how (`super::blobs::how_made`).
         static SAID: AtomicU64 = AtomicU64::new(0);
         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-        if nth <= 16 || nth.is_power_of_two() {
+        if nth <= 4096 || nth.is_power_of_two() {
             tracing::info!(
                 ms = waited.as_millis() as u64,
                 made_by_this_thread = here,
+                how = if here { super::blobs::how_made() } else { "on another thread" },
                 compute = p.computes(),
                 lasting = p.lasting(),
                 shaders = ?p.shaders,
