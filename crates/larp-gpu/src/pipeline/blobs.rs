@@ -799,6 +799,24 @@ fn send(job: Job) -> bool {
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
+/// Renames `tmp` over `path`, again a few times while another thread
+/// (a read of the entry) has it open and the system refuses to replace it.
+fn rename_over(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(tmp, path) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries < RENAME_TRIES => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Tries of [`rename_over`] after the first.
+const RENAME_TRIES: u32 = 25;
+
 /// Writes the entry named `name` (the writer's thread): to a temporary
 /// name beside it, renamed over it when whole.
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
@@ -818,7 +836,7 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
             file.write_all(&header(blob))?;
             file.write_all(blob)
         })
-        .and_then(|()| std::fs::rename(&tmp, &path));
+        .and_then(|()| rename_over(&tmp, &path));
     COUNTS.write.add(began.elapsed());
     match written {
         Ok(()) => {
