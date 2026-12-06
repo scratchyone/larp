@@ -246,7 +246,9 @@ impl Pending {
             !keep_drawn && !keep_compute && !keep_in_play && !keep_graphics_pipelines() && keep_proactive_mesh(mesh);
         let keep_resident =
             keep_compute || keep_graphics_pipelines() || keep_drawn || keep_in_play || keep_mesh;
-        let warming = self.needs_blob_only(keep_resident);
+        let warm_unique_ms =
+            mesh && self.base.is_none() && claim_unique_mesh_warm(&self.shaders, keep_resident);
+        let warming = self.needs_blob_only(keep_resident || warm_unique_ms);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             if self.release_if_unasked(keep_resident) {
@@ -613,6 +615,61 @@ fn keep_proactive_mesh(is_mesh: bool) -> bool {
     }
     let cap = keep_mesh_pipelines_cap();
     cap > 0 && KEPT_PROACTIVE_MESH.load(Ordering::Relaxed) < cap
+}
+
+/// Unique mesh shader hashes already warmed into the host driver's in-process
+/// shader cache during this run (`LARP_WARM_UNIQUE_MS`). On NVIDIA D3D12
+/// (measured RTX 5070 Ti UMD 32.0.16.2124), loading and immediately dropping
+/// one representative PSO per unique mesh shader warms `AUTOMATIC_INPROC_CACHE`
+/// at 0 MB retained PSO RAM and cuts subsequent unseen-PS mesh loads ~15x
+/// (302 ms -> 18-20 ms) even on a cold `.nvph`.
+static WARMED_MESH_SHADERS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+static WARMED_UNIQUE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn parse_warm_unique_ms(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+fn warm_unique_ms_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        let on = !crate::host::on_wine()
+            && !preload
+            && parse_warm_unique_ms(std::env::var("LARP_WARM_UNIQUE_MS").ok().as_deref());
+        tracing::info!(
+            warm_unique_ms = on,
+            preload,
+            "pipelines: startup unique-mesh-shader warm-and-drop configured (LARP_WARM_UNIQUE_MS=0 to disable)"
+        );
+        on
+    })
+}
+
+fn claim_unique_mesh_in(
+    seen: &Mutex<std::collections::HashSet<String>>,
+    ms_hash: &str,
+    keep_resident: bool,
+    enabled: bool,
+) -> bool {
+    let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let first = guard.insert(ms_hash.to_owned());
+    !keep_resident && enabled && first
+}
+
+fn claim_unique_mesh_warm(shaders: &[Arc<Shader>], keep_resident: bool) -> bool {
+    let Some(ms) = shaders.iter().find(|s| s.stage == "mesh") else {
+        return false;
+    };
+    let seen = WARMED_MESH_SHADERS.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let enabled = HOLD.load(Ordering::Relaxed) && warm_unique_ms_enabled();
+    let warm = claim_unique_mesh_in(seen, &ms.hash, keep_resident, enabled);
+    if warm {
+        WARMED_UNIQUE_MS.fetch_add(1, Ordering::Relaxed);
+    }
+    warm
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -1691,6 +1748,7 @@ fn progress() {
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
                         kept_proactive_mesh = KEPT_PROACTIVE_MESH.load(Ordering::Relaxed),
+                        warmed_unique_ms = WARMED_UNIQUE_MS.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
@@ -2787,5 +2845,29 @@ mod tests {
         drop(g2);
         drop(g3);
         assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn unique_mesh_warm_claims_once_per_shader_and_respects_kill_switch() {
+        assert!(parse_warm_unique_ms(None));
+        assert!(parse_warm_unique_ms(Some("1")));
+        assert!(parse_warm_unique_ms(Some("on")));
+        assert!(!parse_warm_unique_ms(Some("0")));
+        assert!(!parse_warm_unique_ms(Some("off")));
+        assert!(!parse_warm_unique_ms(Some("FALSE")));
+        assert!(!parse_warm_unique_ms(Some(" no ")));
+
+        let seen = Mutex::new(std::collections::HashSet::new());
+        // Resident PSO records its MS hash without triggering warm-and-drop.
+        assert!(!claim_unique_mesh_in(&seen, "ms_resident", true, true));
+        // Subsequent unasked PSO sharing that resident MS hash is skipped.
+        assert!(!claim_unique_mesh_in(&seen, "ms_resident", false, true));
+
+        // First unasked PSO for a new MS hash warms once; second is skipped.
+        assert!(claim_unique_mesh_in(&seen, "ms_unseen", false, true));
+        assert!(!claim_unique_mesh_in(&seen, "ms_unseen", false, true));
+
+        // Disabled kill switch never warms.
+        assert!(!claim_unique_mesh_in(&seen, "ms_disabled", false, false));
     }
 }
