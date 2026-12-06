@@ -39,6 +39,12 @@
 //! - [`COALESCE`]: merges contiguous intra-block scalar `rawBufferLoad.f32`
 //!   calls (`mask = 1`, `align = 4`) on the same `(handle, base, shift)` into
 //!   wide `mask = 3/7/15` loads (`Load2`/`Load3`/`Load4`).
+//! - [`WRAP`]: after [`COALESCE`], the carry of an add that cannot wrap (by
+//!   the upper bounds [`FOLD`] proves) is 0, so `shifted(off, shift)`
+//!   (`lower.rs`: `off + shift`, or `off` where that sum wraps) is the sum;
+//!   and a `shifted(off, shift)` clamped to `k < 2^31` with `shift <= k`
+//!   is `umin(off, k - shift) + shift`, the same value for every `off`
+//!   (see [`Module::unwrap_shifted`]).
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -69,13 +75,19 @@ pub const LOADS: u32 = 16;
 pub const FIXED: u32 = 64;
 /// Merges contiguous intra-block scalar `rawBufferLoad.f32` calls into wide loads.
 pub const COALESCE: u32 = 128;
+/// Carries of adds that cannot wrap, and clamped shifted offsets as one
+/// clamp and an add (after [`COALESCE`], whose patterns they are).
+pub const WRAP: u32 = 256;
+
+/// How deep [`WRAP`] follows operands for an upper bound.
+const WRAP_DEPTH: u32 = 8;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | COALESCE;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | COALESCE | WRAP;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -464,7 +476,7 @@ impl Module {
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
-                let mut changed = self.merge(passes);
+                let mut changed = self.merge(passes & !WRAP);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -475,7 +487,19 @@ impl Module {
         }
         if passes & COALESCE != 0 && self.coalesce_raw_loads() {
             if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                self.merge(passes);
+                self.merge(passes & !WRAP);
+            }
+        }
+        // The bounds come from FOLD's analysis, and the carries it folds
+        // only once FOLD runs.
+        if passes & WRAP != 0 && passes & FOLD != 0 {
+            self.unwrap_shifted();
+            for _ in 0..4 {
+                let mut changed = self.merge(passes);
+                changed |= self.prune();
+                if !changed {
+                    break;
+                }
             }
         }
         if passes & DEAD != 0 {
@@ -655,7 +679,7 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, changed: &mut bool, wrap: bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
@@ -749,6 +773,10 @@ impl Module {
                 }
                 if a == b {
                     return Some(self.bool(holds(0, 0, 32)));
+                }
+                // [`WRAP`]: the carry of an add that cannot wrap.
+                if wrap && let Some(carry) = self.carry(p, a, b) {
+                    return Some(self.bool(carry));
                 }
                 // A bit widened and tested again is the bit.
                 if p == pred::NE
@@ -935,6 +963,124 @@ impl Module {
         } else {
             None
         }
+    }
+
+    /// [`WRAP`]: the value of the comparison `p a b` where it asks whether
+    /// a 32-bit add wrapped (`x + y < y`, or `y > x + y`, either term) and
+    /// the terms' upper bounds say it cannot: false. None for anything else.
+    fn carry(&self, p: u8, a: V, b: V) -> Option<bool> {
+        let (sum, term) = match p {
+            pred::IULT => (a, b),
+            pred::IUGT => (b, a),
+            _ => return None,
+        };
+        let V::Inst(s) = sum else { return None };
+        let Op::Bin(Bin::Add, x, y) = self.insts[s as usize].op else {
+            return None;
+        };
+        if self.int_bits(self.type_of(sum)) != Some(32) || (term != x && term != y) {
+            return None;
+        }
+        self.max_u32_bound(x, WRAP_DEPTH)
+            .checked_add(self.max_u32_bound(y, WRAP_DEPTH))
+            .map(|_| false)
+    }
+
+    /// For a call `umin(shifted(off, shift), k)` (`dx.op.binary.i32`
+    /// opcode 40; `shifted` as `lower.rs` makes it: `select(off + shift <
+    /// shift, off, off + shift)`) with a constant `k < 2^31`, `shift` at
+    /// most `k` by its upper bound, and an add that may wrap (one that
+    /// cannot is [`Self::carry`]'s): the function, `off`, `shift` and `k`.
+    fn clamped_shift(&self, i: u32) -> Option<(u32, V, V, u32)> {
+        let Op::Call(f, ref args) = self.insts[i as usize].op else {
+            return None;
+        };
+        if args.len() != 3
+            || self.funcs[f as usize].name != "dx.op.binary.i32"
+            || self.int_k(args[0]) != Some((32, 40))
+        {
+            return None;
+        }
+        let (x, k) = match (self.int_k(args[1]), self.int_k(args[2])) {
+            (None, Some((32, k))) => (args[1], k),
+            (Some((32, k)), None) => (args[2], k),
+            _ => return None,
+        };
+        let k = u32::try_from(k).ok().filter(|&k| k < 1 << 31)?;
+        let V::Inst(sel) = x else { return None };
+        let Op::Select(cond, off, sum) = self.insts[sel as usize].op else {
+            return None;
+        };
+        let (V::Inst(c), V::Inst(s)) = (cond, sum) else {
+            return None;
+        };
+        let Op::Bin(Bin::Add, p, q) = self.insts[s as usize].op else {
+            return None;
+        };
+        let shift = if p == off {
+            q
+        } else if q == off {
+            p
+        } else {
+            return None;
+        };
+        let wraps = match self.insts[c as usize].op {
+            Op::Cmp(pred::IULT, a, b) => a == sum && b == shift,
+            Op::Cmp(pred::IUGT, a, b) => a == shift && b == sum,
+            _ => false,
+        };
+        if !wraps || self.int_bits(self.type_of(x)) != Some(32) {
+            return None;
+        }
+        let top = self.max_u32_bound(shift, WRAP_DEPTH);
+        if top > k || self.max_u32_bound(off, WRAP_DEPTH).checked_add(top).is_some() {
+            return None;
+        }
+        Some((f, off, shift, k))
+    }
+
+    /// [`WRAP`]: each `umin(shifted(off, shift), k)` of
+    /// [`Self::clamped_shift`] as `umin(off, k - shift) + shift`. The same
+    /// value for every `off`, given `shift <= k < 2^31`:
+    /// - `off <= k - shift`: `off + shift <= k` does not wrap, and both
+    ///   are `off + shift`.
+    /// - otherwise the new value is `k`. Where `off + shift` wraps, `off >=
+    ///   2^32 - shift >= 2^32 - k > k` and the old one is `umin(off, k) =
+    ///   k`; where it does not, `off + shift > k` and the old one is `k`.
+    ///
+    /// Three instructions for four, and `k - shift` is one value for every
+    /// access through the view ([`REUSE`]). Returns whether anything
+    /// changed.
+    fn unwrap_shifted(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let mut pos = 0;
+            while pos < self.blocks[b].body.len() {
+                let i = self.blocks[b].body[pos];
+                let Some((f, off, shift, k)) = self.clamped_shift(i) else {
+                    pos += 1;
+                    continue;
+                };
+                let ty = self.insts[i as usize].ty;
+                let kv = self.i32(k);
+                let code = self.i32(40);
+                let room = self.insts.len() as u32;
+                self.insts.push(Inst {
+                    ty,
+                    op: Op::Bin(Bin::Sub, kv, shift),
+                });
+                let min = room + 1;
+                self.insts.push(Inst {
+                    ty,
+                    op: Op::Call(f, vec![code, off, V::Inst(room)]),
+                });
+                self.insts[i as usize].op = Op::Bin(Bin::Add, V::Inst(min), shift);
+                self.blocks[b].body.splice(pos..pos, [room, min]);
+                pos += 3;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Upper bound on an unsigned 32-bit integer value (`u32::MAX` if unknown).
@@ -1295,7 +1441,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed)
+                    && let Some(v) = self.simplify(i, &mut changed, passes & WRAP != 0)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -2305,6 +2451,240 @@ mod tests {
             })
             .count();
         assert_eq!(umin_count, 1, "unbounded UMin must remain");
+    }
+
+    /// The identity [`Module::unwrap_shifted`] rests on, in `n`-bit words:
+    /// for every `k < 2^(n-1)`, `shift <= k` and `off`,
+    /// `umin(shifted(off, shift), k) == umin(off, k - shift) + shift`.
+    /// Checked for every value at 8 and 9 bits; the proof does not depend
+    /// on the width.
+    #[test]
+    fn unwrap_identity_holds_for_every_small_word() {
+        for n in [8u32, 9] {
+            let words = 1u64 << n;
+            let full = words - 1;
+            for k in 0..words / 2 {
+                for shift in 0..=k {
+                    for off in 0..words {
+                        let sum = (off + shift) & full;
+                        let old = if sum < shift { off } else { sum }.min(k);
+                        let new = off.min(k - shift) + shift;
+                        assert_eq!(old, new, "{n} bits: off {off} shift {shift} k {k}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The values a block computes, for a module of the harness's kind:
+    /// integer arithmetic, compares, selects, `dx.op.binary.i32` umin/umax,
+    /// inputs by function name; returns the byte offset of each dword the
+    /// `rawBufferLoad`s read, in order.
+    fn offsets_read(m: &Module, b: usize, inputs: &HashMap<&str, u32>) -> Vec<u32> {
+        let mut vals: HashMap<u32, u64> = HashMap::new();
+        let get = |vals: &HashMap<u32, u64>, v: V| -> u64 {
+            match v {
+                V::Inst(i) => vals[&i],
+                _ => m.int_k(v).map_or(0, |k| k.1),
+            }
+        };
+        let mut read = Vec::new();
+        for &i in &m.blocks[b].body {
+            let x = match &m.insts[i as usize].op {
+                Op::Bin(op, a, c) => {
+                    let (a, c) = (get(&vals, *a) as u32, get(&vals, *c) as u32);
+                    u64::from(match op {
+                        Bin::Add => a.wrapping_add(c),
+                        Bin::Sub => a.wrapping_sub(c),
+                        Bin::Mul => a.wrapping_mul(c),
+                        Bin::And => a & c,
+                        Bin::Or => a | c,
+                        Bin::Xor => a ^ c,
+                        Bin::Shl => a << c,
+                        Bin::LShr => a >> c,
+                        _ => unreachable!(),
+                    })
+                }
+                Op::Cmp(p, a, c) => {
+                    let (a, c) = (get(&vals, *a), get(&vals, *c));
+                    u64::from(match *p {
+                        pred::IULT => a < c,
+                        pred::IUGT => a > c,
+                        pred::IULE => a <= c,
+                        pred::IUGE => a >= c,
+                        pred::EQ => a == c,
+                        pred::NE => a != c,
+                        _ => unreachable!(),
+                    })
+                }
+                Op::Select(c, t, f) => {
+                    if get(&vals, *c) != 0 {
+                        get(&vals, *t)
+                    } else {
+                        get(&vals, *f)
+                    }
+                }
+                Op::Extract(..) => 0,
+                Op::Call(f, args) => match m.funcs[*f as usize].name.as_str() {
+                    "dx.op.binary.i32" => {
+                        let (a, c) = (get(&vals, args[1]), get(&vals, args[2]));
+                        match m.int_k(args[0]).unwrap().1 {
+                            39 => a.max(c),
+                            40 => a.min(c),
+                            _ => unreachable!(),
+                        }
+                    }
+                    "dx.op.rawBufferLoad.f32" => {
+                        // each dword the mask reads (a merged load reads several)
+                        let at = get(&vals, args[2]) as u32;
+                        let mask = m.int_k(args[4]).unwrap().1;
+                        read.extend((0..4).filter(|j| mask >> j & 1 != 0).map(|j| at.wrapping_add(4 * j)));
+                        0
+                    }
+                    name => inputs.get(name).copied().map_or(0, u64::from),
+                },
+                _ => 0,
+            };
+            vals.insert(i, x);
+        }
+        read
+    }
+
+    /// A harness block reading at `umin(shifted(off + k, shift), clamp)`
+    /// for each `k` of `offsets`, `shift` an input masked to `shift_mask`
+    /// (`None`: unmasked) and `off` one masked to `off_mask`.
+    fn shifted_reads(offsets: &[u32], off_mask: Option<u32>, shift_mask: Option<u32>, clamp: u32) -> RawHarness {
+        let mut h = mk_raw_harness();
+        let mut off = h.unknown_i32("off");
+        if let Some(mk) = off_mask {
+            let mk = h.m.i32(mk);
+            off = h.m.bin(h.b, Bin::And, off, mk);
+        }
+        let mut shift = h.unknown_i32("shift");
+        if let Some(mk) = shift_mask {
+            let mk = h.m.i32(mk);
+            shift = h.m.bin(h.b, Bin::And, shift, mk);
+        }
+        let clamp = h.m.i32(clamp);
+        let mut vals = Vec::new();
+        for &k in offsets {
+            let kv = h.m.i32(k);
+            let at = h.m.bin(h.b, Bin::Add, off, kv);
+            let sum = h.m.bin(h.b, Bin::Add, at, shift);
+            let wrapped = h.m.cmp(h.b, pred::IULT, sum, shift);
+            let sel = h.m.select(h.b, wrapped, at, sum);
+            let clamped = h.umin(sel, clamp);
+            let (_, v) = h.raw_load(clamped);
+            vals.push(v);
+        }
+        // (kept apart, so COALESCE has nothing to merge)
+        h.m.call(h.b, h.write_fn, vec![]);
+        for v in vals {
+            h.sink(v);
+        }
+        h
+    }
+
+    fn count_ops(h: &RawHarness, what: impl Fn(&Module, &Op) -> bool) -> usize {
+        h.m.blocks[h.b].body.iter().filter(|&&i| what(&h.m, &h.m.insts[i as usize].op)).count()
+    }
+
+    fn is_select(_: &Module, op: &Op) -> bool {
+        matches!(op, Op::Select(..))
+    }
+
+    fn is_umin(m: &Module, op: &Op) -> bool {
+        matches!(op, Op::Call(f, a) if m.funcs[*f as usize].name == "dx.op.binary.i32"
+            && m.int_k(a[0]) == Some((32, 40)))
+    }
+
+    /// Edge values of a 32-bit offset around the clamps, the wrap and 0.
+    fn edges(shift: u32, k: u32) -> Vec<u32> {
+        let mut v = vec![0, 1, 3, 4, 0x7fff_ffff, 0x8000_0000, 0x8000_0040, u32::MAX, u32::MAX - 3, 0xdead_beef];
+        for c in [k, k.wrapping_sub(shift), 0u32.wrapping_sub(shift), 0x7fff_ffc0, 0x07ff_ffff] {
+            for d in [-8i32, -4, -1, 0, 1, 4, 8] {
+                v.push(c.wrapping_add_signed(d));
+            }
+        }
+        v
+    }
+
+    /// Old and new modules read at the same offsets for every input tried.
+    fn same_reads(offsets: &[u32], off_mask: Option<u32>, shift_mask: Option<u32>, clamp: u32, shifts: &[u32]) -> (RawHarness, RawHarness) {
+        let old = shifted_reads(offsets, off_mask, shift_mask, clamp);
+        let mut new = shifted_reads(offsets, off_mask, shift_mask, clamp);
+        new.m.optimise(MODULE);
+        for &shift in shifts {
+            for off in edges(shift, clamp) {
+                let inputs = HashMap::from([("off", off), ("shift", shift)]);
+                let (a, b) = (offsets_read(&old.m, old.b, &inputs), offsets_read(&new.m, new.b, &inputs));
+                assert_eq!(a, b, "off {off:#x} shift {shift:#x}");
+            }
+        }
+        (old, new)
+    }
+
+    #[test]
+    fn wrap_unwraps_clamped_shifted_offsets() {
+        let shifts = [0, 4, 8, 12, 13, 15];
+        let (old, new) = same_reads(&[0, 16, 32, 0xffff_fffc], None, Some(15), 0x7fff_ffc0, &shifts);
+        assert_eq!(count_ops(&old, is_select), 4);
+        assert_eq!(count_ops(&new, is_select), 0, "every shifted offset is one clamp and an add");
+        assert_eq!(count_ops(&new, is_umin), 4);
+        // one `k - shift` for all four
+        let subs = count_ops(&new, |_, op| matches!(op, Op::Bin(Bin::Sub, ..)));
+        assert_eq!(subs, 1);
+    }
+
+    #[test]
+    fn wrap_unwraps_up_to_a_shift_of_the_clamp() {
+        // `shift` up to the clamp itself (a heap view's offset)
+        let k = 0x7fff_ffc0;
+        let shifts = [0, 4, 0x7fff_0000, k - 4, k];
+        same_reads(&[0, 8], None, Some(k), k, &shifts);
+    }
+
+    #[test]
+    fn wrap_folds_shifted_offsets_that_cannot_wrap() {
+        let (_, new) = same_reads(&[0, 4, 64], Some(0xffff), Some(15), 0x7fff_ffc0, &[0, 4, 12, 15]);
+        assert_eq!(count_ops(&new, is_select), 0);
+        assert_eq!(count_ops(&new, is_umin), 0, "offset + shift is below the clamp");
+    }
+
+    #[test]
+    fn wrap_keeps_shifted_offsets_it_cannot_bound() {
+        // A shift of no known bound (it may pass the clamp), and a clamp at
+        // 2^31 or more: left as they are.
+        let (_, new) = same_reads(&[0, 4], None, None, 0x7fff_ffc0, &[0, 12, 0x8000_0000, u32::MAX]);
+        assert_eq!(count_ops(&new, is_select), 2);
+        let (_, new) = same_reads(&[0, 4], None, Some(15), 0x8000_0000, &[0, 12, 15]);
+        assert_eq!(count_ops(&new, is_select), 2);
+    }
+
+    #[test]
+    fn wrap_waits_for_coalesce() {
+        // A bounded run COALESCE merges: WRAP runs after it, on the merged load.
+        let mut h = mk_raw_harness();
+        let raw_base = h.unknown_i32("base");
+        let raw_shift = h.unknown_i32("shift");
+        let m16 = h.m.i32(0xFFFF);
+        let base = h.m.bin(h.b, Bin::And, raw_base, m16);
+        let shift = h.m.bin(h.b, Bin::And, raw_shift, m16);
+        let mut vals = Vec::new();
+        for off in [0u32, 4] {
+            let k = h.m.i32(off);
+            let at = h.m.bin(h.b, Bin::Add, base, k);
+            let sum = h.m.bin(h.b, Bin::Add, at, shift);
+            let ovf = h.m.cmp(h.b, pred::IULT, sum, shift);
+            let sel = h.m.select(h.b, ovf, at, sum);
+            vals.push(h.raw_load(sel).1);
+        }
+        for v in vals {
+            h.sink(v);
+        }
+        h.m.optimise(MODULE);
+        assert_eq!(h.count_raw_loads(), vec![3]);
+        assert_eq!(count_ops(&h, is_select), 0);
     }
 }
 
