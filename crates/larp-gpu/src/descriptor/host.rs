@@ -1100,7 +1100,13 @@ impl HostHeap {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
+            // The translator's FOLD drops the clamp of `units * 16` (plus a field's
+            // offset) on this promise: everything a word names lies within
+            // CONSTANTS_REACH of the view's start, so the sum cannot wrap.
+            (address >= start
+                && address + u64::from(size) <= end
+                && address + u64::from(size) - start <= larp_shader::emit::CONSTANTS_REACH
+                && (address - start).is_multiple_of(16))
                 .then(|| ((address - start) / 16) as u32)
         };
         // (The end is stored last: with it, the start is there.)
@@ -1980,8 +1986,10 @@ impl HostHeap {
                 None
             } else if let Some(title) = super::structure_address(&view) {
                 // A structure view: the host top level at its address
-                // (`crate::rt`, programs that pick it from the heap).
-                crate::rt::show(handle, title, self.cpu(index)).map(|k| (Some(k), 0))
+                // (`crate::rt`, programs that pick it from the heap), its
+                // shift the mark those programs trace only a slot with.
+                crate::rt::show(handle, title, self.cpu(index))
+                    .map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
                 // A placed texture of the registry (every such record was
                 // judged above): the texture `crate::texevents::hold` found
