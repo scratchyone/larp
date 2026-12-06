@@ -2152,6 +2152,9 @@ fn create() -> windows::core::Result<Host> {
         let pix = native
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
         let device = create_host_device()?;
+        // Before anything else has a static sampler (`pipeline::samplers`):
+        // their places in the driver's table are then the same in every run.
+        crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
