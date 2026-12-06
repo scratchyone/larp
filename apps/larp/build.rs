@@ -41,8 +41,101 @@ fn main() {
         // its first use, after `agility::choose` set it in `main`.
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        embed_app_icon();
     }
     replacements();
+}
+
+/// Compiles `assets/gta6-logo.ico` into a standard Win32 binary `.res` file
+/// (`RT_ICON` 1..=N + `RT_GROUP_ICON` ID 1) and passes it to the MSVC linker
+/// (`link.exe` / `lld-link` / `cargo-xwin`), requiring no external `rc.exe`
+/// or `llvm-rc` tool.
+fn embed_app_icon() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ico_path = manifest_dir.join("assets").join("gta6-logo.ico");
+    println!("cargo:rerun-if-changed={}", ico_path.display());
+    let Ok(ico) = std::fs::read(&ico_path) else {
+        return;
+    };
+    let res = match build_icon_res(&ico) {
+        Ok(bytes) => bytes,
+        Err(msg) => panic!("invalid {}: {msg}", ico_path.display()),
+    };
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR not set"));
+    let res_path = out_dir.join("larp-icon.res");
+    std::fs::write(&res_path, res).expect("failed to write larp-icon.res");
+    println!("cargo:rustc-link-arg-bins={}", res_path.display());
+}
+
+fn build_icon_res(ico: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if ico.len() < 6 {
+        return Err("truncated ICONDIR header");
+    }
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let ico_type = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    if reserved != 0 || ico_type != 1 || count == 0 {
+        return Err("not a valid ICO file");
+    }
+    let dir_end = 6 + count * 16;
+    if ico.len() < dir_end {
+        return Err("truncated ICONDIRENTRY table");
+    }
+
+    let mut res = Vec::with_capacity(ico.len() + 512);
+    // Standard 32-byte empty Win32 .res file header.
+    append_res_entry(&mut res, 0, 0, 0, 0, &[]);
+
+    // RT_GROUP_ICON payload: GRPICONDIR (6 bytes) + count * GRPICONDIRENTRY (14 bytes).
+    let mut group = Vec::with_capacity(6 + count * 14);
+    group.extend_from_slice(&0u16.to_le_bytes());
+    group.extend_from_slice(&1u16.to_le_bytes());
+    group.extend_from_slice(&(count as u16).to_le_bytes());
+
+    for i in 0..count {
+        let entry = &ico[6 + i * 16..6 + (i + 1) * 16];
+        let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+        let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+        let end = offset.checked_add(size).ok_or("icon entry offset overflow")?;
+        if end > ico.len() {
+            return Err("icon entry exceeds file length");
+        }
+        let icon_id = (i + 1) as u16;
+        // RT_ICON = 3, MOVEABLE | DISCARDABLE = 0x1010, en-US = 0x0409.
+        append_res_entry(&mut res, 3, icon_id, 0x1010, 0x0409, &ico[offset..end]);
+        // First 12 bytes of ICONDIRENTRY match GRPICONDIRENTRY, followed by nId (u16).
+        group.extend_from_slice(&entry[..12]);
+        group.extend_from_slice(&icon_id.to_le_bytes());
+    }
+
+    // RT_GROUP_ICON = 14, ID = 1 (default app icon), MOVEABLE | PURE | DISCARDABLE = 0x1030.
+    append_res_entry(&mut res, 14, 1, 0x1030, 0x0409, &group);
+    Ok(res)
+}
+
+fn append_res_entry(
+    out: &mut Vec<u8>,
+    res_type: u16,
+    res_id: u16,
+    memory_flags: u16,
+    language_id: u16,
+    data: &[u8],
+) {
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // DataSize
+    out.extend_from_slice(&32u32.to_le_bytes()); // HeaderSize
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes()); // TYPE ordinal marker
+    out.extend_from_slice(&res_type.to_le_bytes()); // TYPE id
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes()); // NAME ordinal marker
+    out.extend_from_slice(&res_id.to_le_bytes()); // NAME id
+    out.extend_from_slice(&0u32.to_le_bytes()); // DataVersion
+    out.extend_from_slice(&memory_flags.to_le_bytes()); // MemoryFlags
+    out.extend_from_slice(&language_id.to_le_bytes()); // LanguageId
+    out.extend_from_slice(&0u32.to_le_bytes()); // Version
+    out.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
+    out.extend_from_slice(data);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
 }
 
 /// A replacement's stage names and dxc's target profiles.
