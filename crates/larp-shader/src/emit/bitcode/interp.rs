@@ -76,7 +76,7 @@ fn signed(bits: u32, x: u64) -> i64 {
     }
 }
 
-fn name_hash(s: &str) -> u64 {
+pub(crate) fn name_hash(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
     })
@@ -102,6 +102,8 @@ struct Machine<'a> {
     mem: HashMap<(u64, u64), u64>,
     rec: Record,
     effects: Vec<Effect>,
+    /// Kept bits of the values made up for calls and memory ([`run_narrow`]).
+    narrow: u64,
 }
 
 impl Machine<'_> {
@@ -131,8 +133,8 @@ impl Machine<'_> {
                     .map(|k| self.shaped(*e, mix(h, u64::from(k))))
                     .collect(),
             ),
-            TypeDef::Int(b) => Val::S(h & Self::mask(*b)),
-            TypeDef::Float => Val::S(h & 0xffff_ffff),
+            TypeDef::Int(b) => Val::S(h & self.narrow & Self::mask(*b)),
+            TypeDef::Float => Val::S(h & self.narrow & 0xffff_ffff),
             _ => Val::S(h),
         }
     }
@@ -662,7 +664,15 @@ impl Val {
 /// Runs `m`'s `main` as one thread, with memory and inputs made of `seed`,
 /// entering at most `limit` blocks.
 pub(crate) fn run(m: &Module, seed: u64, limit: usize) -> Record {
+    run_narrow(m, seed, limit, !0)
+}
+
+/// [`run`] with the values made up for calls and memory cut to the bits of
+/// `narrow`: small values take the branches that compare them with small
+/// constants (a lane index, a count, a flag) both ways.
+pub(crate) fn run_narrow(m: &Module, seed: u64, limit: usize, narrow: u64) -> Record {
     let mut mach = Machine {
+        narrow,
         m,
         seed,
         vals: vec![None; m.insts.len()],

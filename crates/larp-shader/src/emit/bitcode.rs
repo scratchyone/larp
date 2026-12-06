@@ -16,6 +16,8 @@ pub(crate) mod interp;
 pub(crate) mod ll;
 #[cfg(test)]
 mod hoist_tests;
+#[cfg(test)]
+mod cut_tests;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -456,6 +458,41 @@ impl Module {
             let mask = if store { self.int_value(*args.last()?) } else { None };
             Some((name, props, mask))
         })
+    }
+
+    /// Moves the signature accesses of every call to a `dx.op` function
+    /// whose name starts with one of `prefixes` (operands: opcode, element,
+    /// row, column, ...): `to(element, column)` gives the new element and
+    /// column, or `None` to remove the call (for calls whose result is
+    /// unused, like output stores).
+    pub fn move_signature_accesses(
+        &mut self,
+        prefixes: &[&str],
+        to: impl Fn(u32, u8) -> Option<(u32, u8)>,
+    ) {
+        let funcs: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| prefixes.iter().any(|p| f.name.starts_with(p)))
+            .collect();
+        for b in 0..self.blocks.len() {
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            body.retain(|&k| {
+                let Op::Call(f, args) = &self.insts[k as usize].op else { return true };
+                if !funcs[*f as usize] {
+                    return true;
+                }
+                let element = self.int_value(args[1]).expect("a constant element") as u32;
+                let col = self.int_value(args[3]).expect("a constant column") as u8;
+                let Some((element, col)) = to(element, col) else { return false };
+                let (element, col) = (self.i32(element), self.i8(col));
+                let Op::Call(_, args) = &mut self.insts[k as usize].op else { unreachable!() };
+                args[1] = element;
+                args[3] = col;
+                true
+            });
+            self.blocks[b].body = body;
+        }
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
