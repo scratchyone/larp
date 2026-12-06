@@ -358,6 +358,69 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+thread_local! {
+    /// The pixel inputs a mesh program's vertex outputs are cut to
+    /// ([`translate_mesh_for`]).
+    static PIXEL_INPUTS: std::cell::RefCell<Option<Vec<container::SigElement>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the mesh shader `dxil` (a translation's container) declares more
+/// output than D3D12 allows a mesh shader (32 KiB of vertex and primitive
+/// attributes at its maxima). False for other stages.
+pub fn mesh_outputs_over_limit(dxil: &[u8]) -> bool {
+    let Ok(c) = Container::parse(dxil) else {
+        return false;
+    };
+    let sig = |fourcc| c.part(fourcc).map_or(Ok(Vec::new()), |p| signature(p.data));
+    let (Some(psv), Ok(vertex), Ok(primitive)) =
+        (c.part(FourCC::PSV0), sig(FourCC::OSG1), sig(FourCC::PSG1))
+    else {
+        return false;
+    };
+    let info = psv.data.get(4..);
+    let half = |at: usize| info.and_then(|i| i.get(at..at + 2)).map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])));
+    // PSV0's stage, then the mesh state's maxima.
+    let mesh = psv.data.get(4 + 24) == Some(&13);
+    match (mesh, half(12), half(14)) {
+        (true, Some(v), Some(p)) => {
+            container::mesh_output_bytes(&vertex, &primitive, v, p) > container::MESH_OUTPUT_LIMIT
+        }
+        _ => false,
+    }
+}
+
+/// [`translate`] of a mesh program's container for a pipeline with the pixel
+/// stage `pixel` (that stage's translation's container; `None` for a pipeline
+/// without one): the vertex outputs that stage does not read are left out,
+/// and each read one is cut to the channels the pixel stage declares (D3D12
+/// links the stages by the pixel inputs' masks). For a mesh program whose
+/// full outputs pass D3D12's 32 KiB ([`mesh_outputs_over_limit`]); what the
+/// pixel stage reads is stored as by [`translate`].
+pub fn translate_mesh_for(container: &[u8], pixel: Option<&[u8]>) -> Result<HostShader, ShaderError> {
+    let inputs = match pixel {
+        Some(pixel) => match Container::parse(pixel)?.part(FourCC::ISG1) {
+            Some(part) => signature(part.data)?,
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PIXEL_INPUTS.with(|c| c.borrow_mut().take());
+        }
+    }
+    PIXEL_INPUTS.with(|c| *c.borrow_mut() = Some(inputs));
+    let _reset = Reset;
+    translate(container)
+}
+
+/// The pixel inputs [`translate_mesh_for`] set on this thread, if any.
+pub(super) fn pixel_inputs() -> Option<Vec<container::SigElement>> {
+    PIXEL_INPUTS.with(|c| c.borrow().clone())
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels

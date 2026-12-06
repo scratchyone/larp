@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// A mesh program's code cut to a pixel stage's inputs, by the BLAKE3
+    /// of that stage's code ([`Shader::mesh_code_for`]).
+    cuts: Mutex<HashMap<[u8; 32], Option<Arc<Vec<u8>>>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +115,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                cuts: Mutex::new(HashMap::new()),
             })
         })
         .clone()
@@ -255,6 +259,37 @@ impl Shader {
         )
     }
 
+    /// A mesh program's code for a pipeline whose pixel stage's code is
+    /// `pixel` (`None`: no pixel stage) when its translation declares more
+    /// vertex and primitive output than D3D12 allows a mesh shader (32 KiB):
+    /// the translation cut to what that pixel stage reads
+    /// (`larp_shader::emit::translate_mesh_for`), made once per pixel stage.
+    /// None (the translation's own code) for other programs, for one whose
+    /// code is a replacement's, and for a cut that does not translate.
+    pub(crate) fn mesh_code_for(&self, pixel: Option<&[u8]>) -> Option<Arc<Vec<u8>>> {
+        let t = self.translated()?;
+        if self.stage != "mesh" || t.replaced || !larp_shader::emit::mesh_outputs_over_limit(&t.host.dxil) {
+            return None;
+        }
+        let key = *blake3::hash(pixel.unwrap_or_default()).as_bytes();
+        let mut cuts = self.cuts.lock().unwrap_or_else(|e| e.into_inner());
+        cuts.entry(key)
+            .or_insert_with(|| {
+                let _zone = larp_tracy::zone!("shader translation (mesh outputs cut)", "{}", self.hash);
+                match larp_shader::emit::translate_mesh_for(&self.container, pixel) {
+                    Ok(h) => {
+                        tracing::debug!(hash = %self.hash, "mesh outputs over 32 KiB: cut to the pixel stage's inputs");
+                        Some(Arc::new(h.dxil))
+                    }
+                    Err(e) => {
+                        tracing::warn!(hash = %self.hash, error = %e, "mesh outputs over 32 KiB: the cut does not translate");
+                        None
+                    }
+                }
+            })
+            .clone()
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
@@ -380,6 +415,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        cuts: Mutex::new(HashMap::new()),
     }))
 }
 

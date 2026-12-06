@@ -763,7 +763,17 @@ impl HostPipeline {
             }
         };
         super::probe::root(&root_blob);
+        // A mesh program over D3D12's output limit, cut to what this
+        // pipeline's pixel stage reads.
+        let mesh_code = mesh.and_then(|ms| {
+            ms.mesh_code_for(stages.get(1).and_then(|&(s, _, quad)| translation(s, quad)).map(|t| t.host.dxil.as_slice()))
+        });
         let code = |i: usize| {
+            if i == 0
+                && let Some(c) = &mesh_code
+            {
+                return D3D12_SHADER_BYTECODE { pShaderBytecode: c.as_ptr().cast(), BytecodeLength: c.len() };
+            }
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {

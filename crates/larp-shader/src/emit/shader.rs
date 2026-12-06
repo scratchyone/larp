@@ -793,9 +793,97 @@ impl Shader {
     }
 
     /// The finished container.
+    /// Leaves the pixel inputs the program never reads out of its signature,
+    /// and ends each read one at its last read channel. D3D12 links a stage
+    /// to the pixel stage by the pixel inputs' masks, so the stage before may
+    /// then write less (a mesh shader's outputs count against 32 KiB,
+    /// `HostShader::mesh_for`), and an unread element no longer shares a
+    /// row with a read one of another interpolation mode.
+    fn drop_unread_inputs(&mut self) {
+        let keep: Vec<bool> = self
+            .inputs
+            .iter()
+            .map(|e| e.kind != 0 || e.usage != 0)
+            .collect();
+        if keep.contains(&false) {
+            let mut next = 0;
+            let ids: Vec<Option<u32>> = keep
+                .iter()
+                .map(|&k| {
+                    k.then(|| {
+                        next += 1;
+                        next - 1
+                    })
+                })
+                .collect();
+            self.m.move_signature_accesses(
+                &["dx.op.loadInput.", "dx.op.attributeAtVertex."],
+                |id, col| Some((ids[id as usize].expect("a read element"), col)),
+            );
+            let mut k = keep.iter();
+            self.inputs.retain(|_| *k.next().expect("one per element"));
+        }
+        for e in self.inputs.iter_mut().filter(|e| e.kind == 0) {
+            e.cols = 8 - e.usage.leading_zeros() as u8;
+        }
+    }
+
+    /// A mesh program's vertex outputs cut to the pixel stage's inputs
+    /// (`super::translate_mesh_for`): an arbitrary output that stage does not
+    /// declare is left out, its stores with it, and one it declares at the
+    /// same row within the output's channels is cut to those channels. What
+    /// the pixel stage reads is written as before.
+    fn cut_outputs(&mut self, inputs: &[SigElement]) {
+        let cuts: Vec<Option<(u8, u8)>> = self
+            .outputs
+            .iter()
+            .map(|o| {
+                if o.kind != 0 {
+                    return Some((o.col, o.cols));
+                }
+                let i = inputs.iter().find(|i| {
+                    i.kind == 0 && i.index == o.index && i.name.eq_ignore_ascii_case(&o.name)
+                })?;
+                let within = i.row == o.row && i.col >= o.col && i.col + i.cols <= o.col + o.cols;
+                Some(if within { (i.col, i.cols) } else { (o.col, o.cols) })
+            })
+            .collect();
+        let mut next = 0;
+        let ids: Vec<Option<u32>> = cuts
+            .iter()
+            .map(|c| {
+                c.map(|_| {
+                    next += 1;
+                    next - 1
+                })
+            })
+            .collect();
+        let starts: Vec<u8> = self.outputs.iter().map(|o| o.col).collect();
+        self.m.move_signature_accesses(&["dx.op.storeVertexOutput."], |id, col| {
+            let (start, cols) = cuts[id as usize]?;
+            let at = starts[id as usize] + col;
+            (at >= start && at < start + cols).then(|| (ids[id as usize].expect("kept"), at - start))
+        });
+        let mut k = cuts.iter();
+        self.outputs.retain_mut(|o| {
+            let Some((start, cols)) = *k.next().expect("one per element") else {
+                return false;
+            };
+            o.usage = (o.usage << o.col >> start) & ((1 << cols) - 1);
+            o.col = start;
+            o.cols = cols;
+            true
+        });
+    }
+
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        if self.mesh.is_some()
+            && let Some(inputs) = super::pixel_inputs()
+        {
+            self.cut_outputs(&inputs);
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
@@ -815,6 +903,9 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+        }
+        if self.pixel {
+            self.drop_unread_inputs();
         }
         let mut resources = None;
         let mut bindings = Vec::new();
