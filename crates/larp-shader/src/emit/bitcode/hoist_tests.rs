@@ -462,6 +462,11 @@ fn translations_compute_the_same() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8);
     let only = std::env::var("LARP_LL_ONLY").ok();
+    // the passes of the module compared with the original (`LARP_LL_PASSES`, default MODULE)
+    let passes: u32 = std::env::var("LARP_LL_PASSES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(MODULE);
     std::fs::create_dir_all(&out).unwrap();
     let mut names: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
@@ -493,8 +498,8 @@ fn translations_compute_the_same() {
             }
             _ => unreachable!(),
         };
-        base.optimise(MODULE & !HOIST);
-        new.optimise(MODULE);
+        base.optimise(passes & !HOIST);
+        new.optimise(passes);
         let (ib, tb) = count(&base);
         let (ih, th) = count(&new);
         let mut status = String::from("ok");

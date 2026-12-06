@@ -7,11 +7,13 @@
 //! that compute the same values and have the same effects give the same
 //! record for every seed; the integer and float arithmetic of LLVM's own
 //! instructions is done as LLVM defines it, so that branches go both ways.
+//! The host's own tables hold what the host writes there ([`host_contract`]).
 
 use std::collections::HashMap;
 
 use super::opt::{Effect, effect};
 use super::{Bin, Cast, Const, Module, Op, Term, Ty, TypeDef, V};
+use crate::emit::shader::{CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_TABLES};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Val {
@@ -47,6 +49,23 @@ fn mix(mut h: u64, x: u64) -> u64 {
 
 fn hash_all(seed: u64, xs: &[u64]) -> u64 {
     xs.iter().fold(seed, |h, &x| mix(h, x))
+}
+
+/// A handle of one of the host's own tables (`t<slot>` in ROOT_CBV_SPACE).
+const HOST_TABLE: u64 = 0xb0a7_0000_0000_0000;
+
+/// What the host writes in its own tables, of dword `x`: a list entry
+/// (`SLOT_TABLES`) with `CONSTANTS_IN_HEAP` set names an offset whose bytes
+/// (16 a unit) stay within `CONSTANTS_REACH`; a view's shift
+/// (`SLOT_SHIFTS`) is 0, 4, 8 or 12.
+fn host_contract(handle: u64, x: u64) -> u64 {
+    if handle == HOST_TABLE | u64::from(SLOT_TABLES) && x >> 31 != 0 {
+        0x8000_0000 | (x & 0x7fff_ffff) % ((CONSTANTS_REACH >> 4) + 1)
+    } else if handle == HOST_TABLE | u64::from(SLOT_SHIFTS) {
+        (x % 4) * 4
+    } else {
+        x
+    }
 }
 
 fn signed(bits: u32, x: u64) -> i64 {
@@ -307,36 +326,106 @@ impl Machine<'_> {
             (s, 40) if s.starts_with("binary.i32") => int(1)?.min(int(2)?),
             (s, 35) if s.starts_with("binary.f32") && f32ty => {
                 let (x, y) = (fl(1)?, fl(2)?);
-                u64::from(if x.is_nan() { y } else if y.is_nan() { x } else { x.max(y) }.to_bits())
+                u64::from(
+                    if x.is_nan() {
+                        y
+                    } else if y.is_nan() {
+                        x
+                    } else {
+                        x.max(y)
+                    }
+                    .to_bits(),
+                )
             }
             (s, 36) if s.starts_with("binary.f32") && f32ty => {
                 let (x, y) = (fl(1)?, fl(2)?);
-                u64::from(if x.is_nan() { y } else if y.is_nan() { x } else { x.min(y) }.to_bits())
+                u64::from(
+                    if x.is_nan() {
+                        y
+                    } else if y.is_nan() {
+                        x
+                    } else {
+                        x.min(y)
+                    }
+                    .to_bits(),
+                )
             }
-            (s, 6) if s.starts_with("unary.f32") && f32ty => u64::from(fl(1)?.abs().to_bits()),
+            (s, k)
+                if s.starts_with("unary.f32")
+                    && f32ty
+                    && matches!(k, 6 | 7 | 12 | 13 | 14 | 21..=29) =>
+            {
+                let x = fl(1)?;
+                let r = match k {
+                    6 => x.abs(),
+                    7 => {
+                        if x.is_nan() {
+                            0.0
+                        } else {
+                            x.clamp(0.0, 1.0)
+                        }
+                    }
+                    12 => x.cos(),
+                    13 => x.sin(),
+                    14 => x.tan(),
+                    21 => x.exp2(),
+                    22 => x - x.floor(),
+                    23 => x.log2(),
+                    24 => x.sqrt(),
+                    25 => 1.0 / x.sqrt(),
+                    26 => x.round_ties_even(),
+                    27 => x.floor(),
+                    28 => x.ceil(),
+                    _ => x.trunc(),
+                };
+                u64::from(r.to_bits())
+            }
+            (s, 46) if s.starts_with("tertiary.f32") && f32ty => {
+                u64::from((fl(1)? * fl(2)? + fl(3)?).to_bits())
+            }
             (s, 48) if s.starts_with("tertiary.i32") && bits32 => {
                 (s32(1)?.wrapping_mul(s32(2)?).wrapping_add(s32(3)?)) as u32 as u64
             }
-            (s, 49) if s.starts_with("tertiary.i32") && bits32 => {
-                (int(1)? as u32).wrapping_mul(int(2)? as u32).wrapping_add(int(3)? as u32) as u64
-            }
+            (s, 49) if s.starts_with("tertiary.i32") && bits32 => (int(1)? as u32)
+                .wrapping_mul(int(2)? as u32)
+                .wrapping_add(int(3)? as u32)
+                as u64,
             (s, 52) if s.starts_with("tertiary.i32") && bits32 => {
                 // Ubfe(width, offset, value)
                 let (w, o, v) = ((int(1)? & 31) as u32, (int(2)? & 31) as u32, int(3)? as u32);
-                if w == 0 { 0 } else if w + o < 32 { u64::from((v << (32 - w - o)) >> (32 - w)) } else { u64::from(v >> o) }
+                if w == 0 {
+                    0
+                } else if w + o < 32 {
+                    u64::from((v << (32 - w - o)) >> (32 - w))
+                } else {
+                    u64::from(v >> o)
+                }
             }
             (s, 51) if s.starts_with("tertiary.i32") && bits32 => {
                 let (w, o, v) = ((int(1)? & 31) as u32, (int(2)? & 31) as u32, s32(3)?);
-                if w == 0 { 0 } else if w + o < 32 { ((v << (32 - w - o)) >> (32 - w)) as u32 as u64 } else { (v >> o) as u32 as u64 }
+                if w == 0 {
+                    0
+                } else if w + o < 32 {
+                    ((v << (32 - w - o)) >> (32 - w)) as u32 as u64
+                } else {
+                    (v >> o) as u32 as u64
+                }
             }
             (s, 53) if s.starts_with("quaternary.i32") && bits32 => {
                 // Bfi(width, offset, value, replaced)
-                let (w, o, v, r) = ((int(1)? & 31) as u32, (int(2)? & 31) as u32, int(3)? as u32, int(4)? as u32);
+                let (w, o, v, r) = (
+                    (int(1)? & 31) as u32,
+                    (int(2)? & 31) as u32,
+                    int(3)? as u32,
+                    int(4)? as u32,
+                );
                 let mask = (((1u64 << w) - 1) as u32) << o;
                 u64::from(((v << o) & mask) | (r & !mask))
             }
             (s, 31) if s.starts_with("unaryBits") => u64::from((int(1)? as u32).count_ones()),
-            (s, 30) if s.starts_with("unary.i32") && bits32 => u64::from((int(1)? as u32).reverse_bits()),
+            (s, 30) if s.starts_with("unary.i32") && bits32 => {
+                u64::from((int(1)? as u32).reverse_bits())
+            }
             _ => return None,
         };
         Some(r)
@@ -357,6 +446,14 @@ impl Machine<'_> {
         let nh = name_hash(&short);
         if short == "annotateHandle" {
             return self.get(args[1]);
+        }
+        // The host's own tables in ROOT_CBV_SPACE, recognised by their reads below.
+        if short == "createHandleFromBinding"
+            && a.len() >= 5
+            && a[3] == u64::from(ROOT_CBV_SPACE)
+            && a[4] == 0
+        {
+            return Val::S(HOST_TABLE | a[1]);
         }
         if let Some(v) = self.arithmetic(&short, &a, ty) {
             return Val::S(v);
@@ -380,7 +477,7 @@ impl Machine<'_> {
                             .get(&(handle, place))
                             .copied()
                             .unwrap_or_else(|| hash_all(self.seed, &[handle, place]));
-                        out.push(Val::S(x & 0xffff_ffff));
+                        out.push(Val::S(host_contract(handle, x & 0xffff_ffff)));
                     }
                     out.push(Val::S(0));
                     return Val::A(out);
