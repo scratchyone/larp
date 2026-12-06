@@ -526,6 +526,8 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
+    /// Created on the first indirect dispatch that needs a group base.
+    pub(crate) split_signature: std::sync::OnceLock<Option<ID3D12CommandSignature>>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -866,6 +868,7 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
+                split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -932,6 +935,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
+                split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -1063,6 +1067,7 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
+            split_signature: std::sync::OnceLock::new(),
             card_name: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
