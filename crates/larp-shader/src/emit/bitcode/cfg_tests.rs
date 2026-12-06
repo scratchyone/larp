@@ -432,7 +432,8 @@ pub(super) fn same_effects(x: &Record, y: &Record) -> Result<(), String> {
                 .unwrap_or(x.effects.len().min(y.effects.len()));
             return Err(format!("effect {k} differs"));
         }
-    } else if !y.effects.starts_with(&x.effects) {
+    } else if !y.effects.starts_with(&x.effects[..x.effects.len().saturating_sub(1)]) {
+        // (an unfinished run's last record is its memory where it stopped)
         return Err("effects of an unfinished run differ".into());
     }
     // every call reading other lanes that is left is passed what it was
