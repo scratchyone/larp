@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use super::{
@@ -144,6 +144,107 @@ static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAP_OPEN_HINT: AtomicBool = AtomicBool::new(false);
 static LAST_MAP_POLL_US: AtomicU64 = AtomicU64::new(0);
 const MAP_HINT_MAX_AGE_US: u64 = 50_000;
+
+/// Presentation HWND recorded by `register_window` / `handle_window_message` so
+/// the input-poll thread can ask the window thread to hide the cursor immediately
+/// when controller input arrives.
+static PRESENTATION_HWND: AtomicUsize = AtomicUsize::new(0);
+/// True while the OS cursor is hidden due to controller input (`WM_SETCURSOR` ->
+/// `SetCursor(NULL)` over `HTCLIENT`). Never touches Win32's `ShowCursor` refcount.
+static PAD_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Coalesces pending `WM_APP_PAD_CURSOR_HIDE` messages from the poll thread.
+static PAD_HIDE_POSTED: AtomicBool = AtomicBool::new(false);
+/// Packed `(x: i32, y: i32)` client-space anchor where controller auto-hide engaged,
+/// or `u64::MAX` when unset. Prevents synthetic `WM_MOUSEMOVE` or 1-2px desk jitter
+/// from flickering the cursor back on.
+static PAD_HIDE_ANCHOR: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Minimum squared client-pixel displacement to show the cursor again (8 px).
+const PAD_UNHIDE_DIST_SQ: i32 = 8 * 8;
+/// Win32 `HTCLIENT` hit-test code (kept as a plain constant for cross-platform tests).
+const HTCLIENT_CODE: u16 = 1;
+
+#[cfg(windows)]
+const WM_APP_PAD_CURSOR_HIDE: u32 = 0x8000 + 0x4E;
+
+fn pack_cursor_anchor(x: i32, y: i32) -> u64 {
+    let x16 = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u64;
+    let y16 = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u64;
+    (x16 << 16) | y16
+}
+
+fn unpack_cursor_anchor(packed: u64) -> Option<(i32, i32)> {
+    if packed == u64::MAX {
+        return None;
+    }
+    let x = ((packed >> 16) as u16 as i16) as i32;
+    let y = (packed as u16 as i16) as i32;
+    Some((x, y))
+}
+
+fn mouse_moved_past_unhide_threshold(anchor: (i32, i32), x: i32, y: i32) -> bool {
+    let dx = x.saturating_sub(anchor.0);
+    let dy = y.saturating_sub(anchor.1);
+    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) >= PAD_UNHIDE_DIST_SQ
+}
+
+fn should_hide_cursor_on_setcursor(
+    pad_hidden: bool,
+    foreground: bool,
+    settings_open: bool,
+    hit_test: u16,
+) -> bool {
+    pad_hidden && foreground && !settings_open && hit_test == HTCLIENT_CODE
+}
+
+fn should_apply_pad_cursor_hide(
+    pad_hidden: bool,
+    foreground: bool,
+    settings_open: bool,
+) -> bool {
+    pad_hidden && foreground && !settings_open
+}
+
+fn clear_pad_cursor_hidden() {
+    PAD_CURSOR_HIDDEN.store(false, Ordering::Release);
+    PAD_HIDE_POSTED.store(false, Ordering::Release);
+    PAD_HIDE_ANCHOR.store(u64::MAX, Ordering::Release);
+}
+
+#[cfg(windows)]
+pub(crate) fn register_window(hwnd: windows_sys::Win32::Foundation::HWND) {
+    if !hwnd.is_null() {
+        PRESENTATION_HWND.store(hwnd as usize, Ordering::Release);
+    }
+}
+
+/// Called from the input-poll thread when a host controller reports input
+/// (button press, trigger, or stick past deadzone) while gameplay owns input.
+pub(super) fn on_pad_activity() {
+    let was_hidden = PAD_CURSOR_HIDDEN.swap(true, Ordering::AcqRel);
+    let still_captured = CAPTURED.load(Ordering::Relaxed);
+    if was_hidden && !still_captured {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let hwnd = PRESENTATION_HWND.load(Ordering::Acquire);
+        if hwnd != 0 && !PAD_HIDE_POSTED.swap(true, Ordering::AcqRel) {
+            use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+            let ok = unsafe {
+                PostMessageW(
+                    hwnd as windows_sys::Win32::Foundation::HWND,
+                    WM_APP_PAD_CURSOR_HIDE,
+                    0,
+                    0,
+                )
+            };
+            if ok == 0 {
+                PAD_HIDE_POSTED.store(false, Ordering::Release);
+            }
+        }
+    }
+}
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
@@ -1673,6 +1774,64 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
 }
 
 #[cfg(windows)]
+fn cursor_in_client_area(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, WindowFromPoint};
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt) == 0 {
+            return false;
+        }
+        if WindowFromPoint(pt) != hwnd {
+            return false;
+        }
+        let mut client_pt = pt;
+        if ScreenToClient(hwnd, &mut client_pt) == 0 {
+            return false;
+        }
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            return false;
+        }
+        client_pt.x >= rc.left
+            && client_pt.x < rc.right
+            && client_pt.y >= rc.top
+            && client_pt.y < rc.bottom
+    }
+}
+
+#[cfg(windows)]
+fn record_current_cursor_anchor(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+            PAD_HIDE_ANCHOR.store(pack_cursor_anchor(pt.x, pt.y), Ordering::Release);
+            return;
+        }
+    }
+    PAD_HIDE_ANCHOR.store(u64::MAX, Ordering::Release);
+}
+
+#[cfg(windows)]
+fn unhide_pad_cursor(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let was_hidden = PAD_CURSOR_HIDDEN.swap(false, Ordering::AcqRel);
+    PAD_HIDE_ANCHOR.store(u64::MAX, Ordering::Release);
+    if was_hidden && cursor_in_client_area(hwnd) {
+        unsafe {
+            let arrow = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
+            if !arrow.is_null() {
+                wm::SetCursor(arrow);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
@@ -1683,6 +1842,94 @@ pub fn handle_window_message(
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    if !hwnd.is_null() {
+        PRESENTATION_HWND.store(hwnd as usize, Ordering::Release);
+    }
+
+    // Controller-driven cursor auto-hide runs across all control modes (auto, mnk, pad).
+    match message {
+        WM_APP_PAD_CURSOR_HIDE => {
+            PAD_HIDE_POSTED.store(false, Ordering::Release);
+            let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
+            if should_apply_pad_cursor_hide(
+                PAD_CURSOR_HIDDEN.load(Ordering::Acquire),
+                foreground,
+                crate::settings::is_open(),
+            ) {
+                if CAPTURED.load(Ordering::Relaxed) {
+                    MAP_RELEASED.store(false, Ordering::Relaxed);
+                    set_capture(hwnd, false);
+                }
+                record_current_cursor_anchor(hwnd);
+                if cursor_in_client_area(hwnd) {
+                    unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                }
+            } else {
+                // Window wasn't focused (or settings overlay was open): reset so a later
+                // controller press after refocus posts a fresh hide request.
+                clear_pad_cursor_hidden();
+            }
+            return true;
+        }
+        wm::WM_SETCURSOR => {
+            let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
+            let hit_test = (lparam as u32 & 0xFFFF) as u16;
+            if should_hide_cursor_on_setcursor(
+                PAD_CURSOR_HIDDEN.load(Ordering::Acquire),
+                foreground,
+                crate::settings::is_open(),
+                hit_test,
+            ) {
+                unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                return true;
+            }
+            return false;
+        }
+        wm::WM_MOUSEMOVE => {
+            if PAD_CURSOR_HIDDEN.load(Ordering::Acquire) {
+                let x = (lparam as i16) as i32;
+                let y = ((lparam >> 16) as i16) as i32;
+                match unpack_cursor_anchor(PAD_HIDE_ANCHOR.load(Ordering::Acquire)) {
+                    None => {
+                        PAD_HIDE_ANCHOR.store(pack_cursor_anchor(x, y), Ordering::Release);
+                    }
+                    Some(anchor) if mouse_moved_past_unhide_threshold(anchor, x, y) => {
+                        unhide_pad_cursor(hwnd);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        wm::WM_LBUTTONDOWN
+        | wm::WM_RBUTTONDOWN
+        | wm::WM_MBUTTONDOWN
+        | wm::WM_XBUTTONDOWN
+        | wm::WM_MOUSEWHEEL => {
+            if PAD_CURSOR_HIDDEN.load(Ordering::Acquire) {
+                unhide_pad_cursor(hwnd);
+            }
+        }
+        wm::WM_KILLFOCUS => {
+            clear_pad_cursor_hidden();
+        }
+        wm::WM_ACTIVATE if (wparam & 0xFFFF) == 0 => {
+            clear_pad_cursor_hidden();
+        }
+        wm::WM_NCDESTROY => {
+            clear_pad_cursor_hidden();
+            let _ = PRESENTATION_HWND.compare_exchange(
+                hwnd as usize,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+        wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN if wparam == 0x79 /* VK_F10 */ => {
+            clear_pad_cursor_hidden();
+        }
+        _ => {}
+    }
 
     if !mnk_enabled() {
         if CAPTURED.load(Ordering::Relaxed) {
@@ -1715,22 +1962,25 @@ pub fn handle_window_message(
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
         }
-        if matches!(
-            message,
-            wm::WM_MOUSEMOVE
-                | wm::WM_LBUTTONDOWN
-                | wm::WM_LBUTTONUP
-                | wm::WM_RBUTTONDOWN
-                | wm::WM_RBUTTONUP
-                | wm::WM_MBUTTONDOWN
-                | wm::WM_MBUTTONUP
-                | wm::WM_XBUTTONDOWN
-                | wm::WM_MOUSEWHEEL
-        ) {
+        if !PAD_CURSOR_HIDDEN.load(Ordering::Acquire)
+            && matches!(
+                message,
+                wm::WM_MOUSEMOVE
+                    | wm::WM_LBUTTONDOWN
+                    | wm::WM_LBUTTONUP
+                    | wm::WM_RBUTTONDOWN
+                    | wm::WM_RBUTTONUP
+                    | wm::WM_MBUTTONDOWN
+                    | wm::WM_MBUTTONUP
+                    | wm::WM_XBUTTONDOWN
+                    | wm::WM_MOUSEWHEEL
+            )
+        {
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
     } else if MAP_RELEASED.load(Ordering::Relaxed)
+        && !PAD_CURSOR_HIDDEN.load(Ordering::Acquire)
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
         && !crate::settings::is_open()
     {
@@ -2756,5 +3006,43 @@ mod tests {
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pad_cursor_autohide_setcursor_gates_on_client_area_focus_and_settings() {
+        const HTCAPTION_CODE: u16 = 2;
+        const HTLEFT_CODE: u16 = 10;
+        assert!(should_hide_cursor_on_setcursor(true, true, false, HTCLIENT_CODE));
+        assert!(!should_hide_cursor_on_setcursor(false, true, false, HTCLIENT_CODE));
+        assert!(!should_hide_cursor_on_setcursor(true, false, false, HTCLIENT_CODE));
+        assert!(!should_hide_cursor_on_setcursor(true, true, true, HTCLIENT_CODE));
+        assert!(!should_hide_cursor_on_setcursor(true, true, false, HTCAPTION_CODE));
+        assert!(!should_hide_cursor_on_setcursor(true, true, false, HTLEFT_CODE));
+    }
+
+    #[test]
+    fn pad_cursor_autohide_apply_gates_on_focus_and_settings() {
+        assert!(should_apply_pad_cursor_hide(true, true, false));
+        assert!(!should_apply_pad_cursor_hide(false, true, false));
+        assert!(!should_apply_pad_cursor_hide(true, false, false));
+        assert!(!should_apply_pad_cursor_hide(true, true, true));
+    }
+
+    #[test]
+    fn pad_cursor_autohide_unhides_only_past_deliberate_mouse_threshold() {
+        assert_eq!(unpack_cursor_anchor(u64::MAX), None);
+        assert_eq!(unpack_cursor_anchor(pack_cursor_anchor(0, 0)), Some((0, 0)));
+        assert_eq!(unpack_cursor_anchor(pack_cursor_anchor(-1, -1)), Some((-1, -1)));
+        assert_eq!(unpack_cursor_anchor(pack_cursor_anchor(1920, 1080)), Some((1920, 1080)));
+
+        let anchor = (500, 400);
+        // Synthetic zero-move and small sensor jitter stay hidden.
+        assert!(!mouse_moved_past_unhide_threshold(anchor, 500, 400));
+        assert!(!mouse_moved_past_unhide_threshold(anchor, 503, 402));
+        assert!(!mouse_moved_past_unhide_threshold(anchor, 507, 400));
+        // Deliberate movement (>= 8 px) unhides the cursor.
+        assert!(mouse_moved_past_unhide_threshold(anchor, 508, 400));
+        assert!(mouse_moved_past_unhide_threshold(anchor, 492, 400));
+        assert!(mouse_moved_past_unhide_threshold(anchor, 506, 406));
     }
 }

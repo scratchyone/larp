@@ -245,7 +245,47 @@ fn hook(hwnd: HWND) {
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
     super::theme::apply(hwnd);
+    apply_app_icon(hwnd);
+    super::gameinput::mouse::register_window(hwnd);
     detach_ime(hwnd);
+}
+
+/// Applies the embedded `larp.exe` application icon (resource ID 1) to `hwnd`
+/// so the taskbar, title bar, and Alt-Tab show the crisp GTA VI logo instead
+/// of the generic Windows default executable icon.
+fn apply_app_icon(hwnd: HWND) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    // SAFETY: `hwnd` is a valid top-level window on this thread; `LoadImageW`
+    // with `LR_SHARED` returns a shared HICON owned by the system (no destroy).
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        if instance.is_null() {
+            return;
+        }
+        let res_id = 1usize as PCWSTR;
+        let big = wm::LoadImageW(
+            instance,
+            res_id,
+            wm::IMAGE_ICON,
+            wm::GetSystemMetrics(wm::SM_CXICON),
+            wm::GetSystemMetrics(wm::SM_CYICON),
+            wm::LR_SHARED,
+        );
+        if !big.is_null() {
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_BIG as usize, big as isize);
+        }
+        let small = wm::LoadImageW(
+            instance,
+            res_id,
+            wm::IMAGE_ICON,
+            wm::GetSystemMetrics(wm::SM_CXSMICON),
+            wm::GetSystemMetrics(wm::SM_CYSMICON),
+            wm::LR_SHARED,
+        );
+        if !small.is_null() {
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_SMALL as usize, small as isize);
+        }
+    }
 }
 
 /// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
@@ -304,7 +344,7 @@ extern "system" fn window_proc(
         return 0;
     }
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
-        return 0;
+        return if message == wm::WM_SETCURSOR { 1 } else { 0 };
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
