@@ -810,6 +810,8 @@ struct InputCopies {
 struct Inputs {
     copies: Arc<InputCopies>,
     render: [u32; 2],
+    /// Upscaled output dimensions of the dispatch (for display-aspect projection).
+    upscale: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
     vectors_scale: [f32; 2],
@@ -823,7 +825,33 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// Multi-frame ring of depth/MV copies (`sl::MAX_FRAMES_IN_FLIGHT == 6`), so
+/// frame N+1's `CopyResource` never overwrites frame N's tagged buffers while
+/// Streamline DLSS-G or NGX FG is still consuming them.
+const INPUT_RING_SLOTS: usize = 6;
+
+struct InputRing {
+    made_for: [(u64, u32, i32); 2],
+    slots: Vec<Arc<InputCopies>>,
+    next: usize,
+}
+
+static COPIES: Mutex<Option<InputRing>> = Mutex::new(None);
+
+fn pick_ring_slot(strong_counts: &[usize], next: &mut usize) -> usize {
+    let len = strong_counts.len();
+    debug_assert!(len > 0);
+    let start = *next % len;
+    for offset in 0..len {
+        let idx = (start + offset) % len;
+        if strong_counts[idx] <= 1 {
+            *next = (idx + 1) % len;
+            return idx;
+        }
+    }
+    *next = (start + 1) % len;
+    start
+}
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -885,14 +913,17 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
     }
 }
 
-/// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
+/// Our copies for a depth and a motion vector texture of the title: picks a
+/// free slot from the multi-frame ring if it fits, else allocates a new ring.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    let key = [depth_key, vectors_key];
+    let mut guard = held(&COPIES);
+    if let Some(ring) = guard.as_mut().filter(|r| r.made_for == key && !r.slots.is_empty()) {
+        let counts: Vec<usize> = ring.slots.iter().map(Arc::strong_count).collect();
+        let pick = pick_ring_slot(&counts, &mut ring.next);
+        return Some(ring.slots[pick].clone());
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -901,19 +932,26 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         desc
     };
-    let made = Arc::new(InputCopies {
-        depth: texture(&like(depth_desc), INPUT_REST)?,
-        vectors: texture(&like(vectors_desc), INPUT_REST)?,
-        made_for: [depth_key, vectors_key],
-    });
-    COPIES_MADE.fetch_add(1, Relaxed);
+    let depth_like = like(depth_desc);
+    let vectors_like = like(vectors_desc);
+    let mut slots = Vec::with_capacity(INPUT_RING_SLOTS);
+    for _ in 0..INPUT_RING_SLOTS {
+        slots.push(Arc::new(InputCopies {
+            depth: texture(&depth_like, INPUT_REST)?,
+            vectors: texture(&vectors_like, INPUT_REST)?,
+            made_for: key,
+        }));
+    }
+    COPIES_MADE.fetch_add(INPUT_RING_SLOTS as u64, Relaxed);
     tracing::debug!(
         depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
-        "frame generation: copies of the frame's depth and motion vectors made"
+        slots = INPUT_RING_SLOTS,
+        "frame generation: ring of depth and motion vector copies made"
     );
-    *slot = Some(made.clone());
-    Some(made)
+    let first = slots[0].clone();
+    *guard = Some(InputRing { made_for: key, slots, next: 1 % INPUT_RING_SLOTS });
+    Some(first)
 }
 
 /// The title's upscaler dispatch was answered on `list`, the host side of
@@ -953,6 +991,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let inputs = Inputs {
         copies,
         render: d.render,
+        upscale: d.upscale,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
         jitter: d.jitter,
@@ -2682,6 +2721,36 @@ fn streamline_projection_rejects_invalid_inputs() {
     assert!(StreamlineProjection::new([1.0, 20.0], 1.0, [0, 720], true).is_none());
 }
 
+#[cfg(test)]
+#[test]
+fn streamline_projection_uses_display_aspect_ratio() {
+    let projection = StreamlineProjection::new([10000.0, 0.15], 0.5, [3840, 2160], true).unwrap();
+    let expected = 3840.0 / 2160.0;
+    assert!((f64::from(projection.aspect) - expected).abs() < 1e-6);
+    assert!((f64::from(projection.to_clip[1][1] / projection.to_clip[0][0]) - expected).abs() < 1e-5);
+}
+
+#[cfg(test)]
+#[test]
+fn input_ring_skips_held_slots_before_wrapping() {
+    let mut next = 0;
+    let counts = [2, 2, 1, 2, 1, 1];
+    assert_eq!(pick_ring_slot(&counts, &mut next), 2);
+    assert_eq!(next, 3);
+    assert_eq!(pick_ring_slot(&counts, &mut next), 4);
+    assert_eq!(next, 5);
+    // When every slot is held, falls back to round-robin at `next`.
+    let all_held = [2, 2, 2, 2, 2, 2];
+    assert_eq!(pick_ring_slot(&all_held, &mut next), 5);
+    assert_eq!(next, 0);
+}
+
+/// Discards any submitted upscaler inputs across a Streamline swapchain resize
+/// so pre-resize depth/motion-vector frames are not tagged after resize.
+pub(crate) fn clear_streamline_history() {
+    let _ = held(&SUBMITTED).take();
+}
+
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
@@ -2697,7 +2766,8 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
         return None;
     }
-    let Some(projection) = StreamlineProjection::new(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted) else {
+    let aspect_size = if inputs.upscale.contains(&0) { inputs.render } else { inputs.upscale };
+    let Some(projection) = StreamlineProjection::new(inputs.planes, inputs.fov, aspect_size, inputs.depth_inverted) else {
         NO_CAMERA.fetch_add(1, Relaxed);
         return None;
     };

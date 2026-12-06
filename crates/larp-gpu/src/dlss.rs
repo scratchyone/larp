@@ -880,22 +880,39 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
+/// Parses `LARP_DLSS_PRESET` (a letter `A..=O` or numeric preset `0..=15`),
+/// returning `(preset, rejected_value)` when an invalid value falls back to
+/// [`PRESET_BY_MODE`].
+fn parse_preset(value: Option<&str>) -> (u32, Option<&str>) {
+    let Some(raw) = value else {
+        return (PRESET_BY_MODE, None);
+    };
+    let v = raw.trim();
+    if v.is_empty() {
+        return (PRESET_BY_MODE, None);
+    }
+    match v.parse::<u32>() {
+        Ok(n @ 0..=15) => (n, None),
+        Ok(_) => (PRESET_BY_MODE, Some(v)),
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => (u32::from(c - b'A') + 1, None),
+            _ => (PRESET_BY_MODE, Some(v)),
+        },
+    }
+}
+
 /// The preset asked for every mode (`LARP_DLSS_PRESET`: a letter or the
 /// number), else [`PRESET_BY_MODE`]: [`mode_preset`].
 fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_BY_MODE,
-                },
-            }
-        }
-        Err(_) => PRESET_BY_MODE,
+    let raw = std::env::var("LARP_DLSS_PRESET").ok();
+    let (picked, rejected) = parse_preset(raw.as_deref());
+    if let Some(bad) = rejected {
+        tracing::warn!(
+            value = bad,
+            "DLSS: LARP_DLSS_PRESET must be A..O or 0..15; falling back to per-mode preset (K/L/M)"
+        );
     }
+    picked
 }
 
 /// The newest model NVIDIA gives a mode (DLSS 310.5+ programming guide,
@@ -1415,7 +1432,7 @@ fn perf_quality(ratio: f32) -> i32 {
         r if r >= 0.98 => 5,  // DLAA
         r if r >= 0.65 => 2,  // MaxQuality (0.667)
         r if r >= 0.57 => 1,  // Balanced (0.58)
-        r if r >= 0.49 => 0,  // MaxPerf (0.5)
+        r if r >= 0.42 => 0,  // MaxPerf (0.5, plus exact-16:9 1792x1008 at 0.4667)
         _ => 3,               // UltraPerformance (0.333)
     }
 }
@@ -1728,11 +1745,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
             let safe_jitter = sanitize_jitter(jitter);
+            let safe_scale = sanitize_mv_scale(scale);
             let (safe_pre_exposure, safe_frame_ms) = sanitize_scalars(pre_exposure, frame_ms);
             map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+            map.set_f32(c"MV.Scale.X", safe_scale[0]);
+            map.set_f32(c"MV.Scale.Y", safe_scale[1]);
             map.set_i32(c"Reset", i32::from(reset));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
@@ -1794,7 +1812,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, sanitize_jitter, sanitize_scalars};
+    use super::{History, PRESET_BY_MODE, PRESET_K, PRESET_M, parse_preset, perf_quality, sanitize_jitter, sanitize_mv_scale, sanitize_scalars};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1843,6 +1861,12 @@ mod tests {
         assert_eq!(sanitize_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
         assert_eq!(sanitize_jitter([f32::NEG_INFINITY, 0.125]), [0.0, 0.125]);
 
+        assert_eq!(sanitize_mv_scale([1.0, 2.0]), [1.0, 2.0]);
+        assert_eq!(sanitize_mv_scale([-1.0, -0.5]), [-1.0, -0.5]);
+        assert_eq!(sanitize_mv_scale([0.0, -0.0]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NAN, f32::INFINITY]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NEG_INFINITY, -0.25]), [1.0, -0.25]);
+
         assert_eq!(sanitize_scalars(2.5, 8.3), (2.5, 8.3));
         assert_eq!(sanitize_scalars(1.0, 0.0), (1.0, 0.0));
         assert_eq!(sanitize_scalars(0.0, -1.0), (1.0, 16.667));
@@ -1850,11 +1874,35 @@ mod tests {
         assert_eq!(sanitize_scalars(f32::NAN, f32::INFINITY), (1.0, 16.667));
         assert_eq!(sanitize_scalars(f32::INFINITY, f32::NEG_INFINITY), (1.0, 16.667));
     }
+
+    #[test]
+    fn validates_dlss_preset_bounds_and_perf_quality_1008p() {
+        assert_eq!(parse_preset(None), (PRESET_BY_MODE, None));
+        assert_eq!(parse_preset(Some("M")), (PRESET_M, None));
+        assert_eq!(parse_preset(Some("k")), (PRESET_K, None));
+        assert_eq!(parse_preset(Some("0")), (0, None));
+        assert_eq!(parse_preset(Some("15")), (15, None));
+        assert_eq!(parse_preset(Some("16")), (PRESET_BY_MODE, Some("16")));
+        assert_eq!(parse_preset(Some("Z")), (PRESET_BY_MODE, Some("Z")));
+
+        assert_eq!(perf_quality(1280.0 / 3840.0), 3); // UltraPerformance
+        assert_eq!(perf_quality(1792.0 / 3840.0), 0); // MaxPerf (exact 16:9 1008p)
+        assert_eq!(perf_quality(1920.0 / 3840.0), 0); // MaxPerf (1080p)
+        assert_eq!(perf_quality(2048.0 / 3840.0), 0); // MaxPerf (exact 16:9 1152p)
+        assert_eq!(perf_quality(2560.0 / 3840.0), 2); // MaxQuality
+        assert_eq!(perf_quality(3840.0 / 3840.0), 5); // DLAA
+    }
 }
 
 /// Replaces non-finite jitter offsets with `0.0` before passing to NGX.
 fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
     jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+/// Replaces zero (`±0.0`) or non-finite motion-vector scale components with `1.0`
+/// before passing to NGX, preserving valid negative scales.
+fn sanitize_mv_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
 }
 
 /// Replaces non-positive/non-finite pre-exposure and negative/non-finite frame deltas.

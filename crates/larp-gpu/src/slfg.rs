@@ -722,6 +722,8 @@ struct State {
     /// DLSS-G offers Dynamic Multi Frame Generation here (asked with
     /// [`State::most`]).
     dynamic_offered: bool,
+    /// Whether `enable_user_interface_recomposition` was set on the last options call.
+    ui_recomp: bool,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
@@ -917,12 +919,12 @@ pub(crate) fn before_present(
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, size, [0, 0], false);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, size, [0, 0], false);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -952,6 +954,7 @@ pub(crate) fn before_present(
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             optional(bare.as_mut(), abi::BUFFER_HUDLESS_COLOR),
             optional(ui.as_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA),
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
         ];
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
@@ -970,6 +973,7 @@ pub(crate) fn before_present(
             near = constants.camera_near,
             far = constants.camera_far,
             fov = constants.camera_fov,
+            aspect = constants.camera_aspect_ratio,
             depth_inverted = constants.depth_inverted,
             jitter = ?constants.jitter_offset,
             mvec_scale = ?constants.mvec_scale,
@@ -988,25 +992,35 @@ pub(crate) fn before_present(
             abi::BUFFER_MOTION_VECTORS,
             abi::BUFFER_HUDLESS_COLOR,
             abi::BUFFER_UI_COLOR_AND_ALPHA,
+            abi::BUFFER_BACKBUFFER,
         ]
         .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
+    let mvec_depth = inputs.as_ref().map_or([0, 0], |f| f.render);
     if let Some(f) = inputs {
         state.kept.push(Box::new((f.keep, hudless, ui_color)));
         while state.kept.len() > 4 {
             state.kept.remove(0);
         }
     }
-    switch(functions, state, tagged, wanted, size);
+    switch(functions, state, tagged, wanted, size, mvec_depth, has_hudless && has_ui);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
 }
 
-fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+fn switch(
+    functions: &Functions,
+    state: &mut State,
+    on: bool,
+    wanted: u32,
+    size: [u32; 2],
+    mvec_depth: [u32; 2],
+    ui_recomp: bool,
+) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
@@ -1014,6 +1028,8 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
         options.num_back_buffers = buffers();
+        options.mvec_depth_width = mvec_depth[0];
+        options.mvec_depth_height = mvec_depth[1];
         options.color_width = size[0];
         options.color_height = size[1];
         let mut s = abi::DlssgState::default();
@@ -1041,6 +1057,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
     let dynamic = on && state.dynamic_offered && crate::dlssfg::dynamic_asked();
     let target = if dynamic { dynamic_target().to_bits() } else { 0 };
+    let ui_recomp = on && ui_recomp;
     if on && !state.dynamic_offered && crate::dlssfg::dynamic_asked() {
         once!(
             warn,
@@ -1049,7 +1066,12 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
              driver than 595.41, a card without multi frame generation, or an older Streamline); the fixed count generates"
         );
     }
-    if on == state.on && generated == state.generated && dynamic == state.dynamic && target == state.target {
+    if on == state.on
+        && generated == state.generated
+        && dynamic == state.dynamic
+        && target == state.target
+        && ui_recomp == state.ui_recomp
+    {
         return;
     }
     if on {
@@ -1062,8 +1084,11 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         options.dynamic_target_frame_rate = if mode == abi::DLSSG_DYNAMIC { f32::from_bits(target) } else { 0.0 };
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = buffers();
+        options.mvec_depth_width = mvec_depth[0];
+        options.mvec_depth_height = mvec_depth[1];
         options.color_width = size[0];
         options.color_height = size[1];
+        options.enable_user_interface_recomposition = abi::boolean(ui_recomp);
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
@@ -1092,6 +1117,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         state.generated = generated;
         state.dynamic = dynamic;
         state.target = target;
+        state.ui_recomp = ui_recomp;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -1136,6 +1162,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
                 state.generated = fallback;
                 state.dynamic = false;
                 state.target = 0;
+                state.ui_recomp = ui_recomp;
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
                 return;
@@ -1184,6 +1211,7 @@ pub(crate) fn resizing() {
     if !live() {
         return;
     }
+    crate::dlssfg::clear_streamline_history();
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = state.as_mut().filter(|s| s.on) {
@@ -1195,6 +1223,7 @@ pub(crate) fn resizing() {
         s.generated = 0;
         s.dynamic = false;
         s.target = 0;
+        s.ui_recomp = false;
         s.previous_sizes = None;
         FG_PER.store(1, Relaxed);
     }
