@@ -305,6 +305,93 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
     }
 }
 
+/// Saves 10-bit RGB rows (`R10G10B10A2`) as frame `n`: a 16-bit PNG at
+/// half size, the codes as they are (shifted to 16 bits). On an HDR10 swap
+/// chain (`pq`) the file is tagged PQ over BT.2020 (`cICP` 9/16/0/1), and
+/// the frame's light is measured from every pixel's PQ code and said in the
+/// log: the brightest and the 99th percentile pixel in nits, and the parts
+/// of the frame above SDR reference white (203 nits) and above 1000 nits.
+fn save_rgb10(n: u64, width: u32, height: u32, pitch: usize, rows: &[u8], pq: bool) {
+    let Some(folder) = folder() else { return };
+    let rows = rows.to_vec();
+    let path = folder.join(format!("frame-{n}.png"));
+    let write = move || {
+        let texel = |x: usize, y: usize| -> [u16; 3] {
+            let at = y * pitch + x * 4;
+            let v = u32::from_le_bytes(rows[at..at + 4].try_into().unwrap());
+            [(v & 0x3ff) as u16, ((v >> 10) & 0x3ff) as u16, ((v >> 20) & 0x3ff) as u16]
+        };
+        if pq {
+            let nits = |code: u16| -> f64 {
+                let e = f64::from(code) / 1023.0;
+                let p = e.powf(1.0 / 78.84375);
+                let num = (p - 0.8359375).max(0.0);
+                let den = 18.8515625 - 18.6875 * p;
+                10000.0 * (num / den).powf(1.0 / 0.1593017578125)
+            };
+            let lut: Vec<f64> = (0..1024u16).map(nits).collect();
+            let mut hist = vec![0u64; 1024];
+            let mut max_luma = 0f64;
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    let [r, g, b] = texel(x, y);
+                    let luma = 0.2627 * lut[r as usize] + 0.6780 * lut[g as usize] + 0.0593 * lut[b as usize];
+                    max_luma = max_luma.max(luma);
+                    hist[r.max(g).max(b) as usize] += 1;
+                }
+            }
+            let total = u64::from(width) * u64::from(height);
+            let at_or_above = |code: usize| hist[code..].iter().sum::<u64>() as f64 / total as f64;
+            let code_of = |target: f64| lut.iter().position(|&l| l >= target).unwrap_or(1023);
+            let mut seen = 0;
+            let p99 = (0..1024).find(|&c| {
+                seen += hist[c];
+                seen as f64 >= total as f64 * 0.99
+            });
+            let brightest = (0..1024).rev().find(|&c| hist[c] != 0).unwrap_or(0);
+            tracing::info!(
+                frame = n,
+                brightest_channel_nits = lut[brightest],
+                brightest_luma_nits = max_luma,
+                p99_channel_nits = p99.map_or(0.0, |c| lut[c]),
+                above_203_nits = at_or_above(code_of(203.0)),
+                above_1000_nits = at_or_above(code_of(1000.0)),
+                "capture: HDR10 frame measured from its PQ codes"
+            );
+        }
+        let (w, h) = ((width / 2).max(1), (height / 2).max(1));
+        let mut raw = Vec::with_capacity((w as usize * 6 + 1) * h as usize);
+        for y in 0..h as usize {
+            raw.push(0);
+            for x in 0..w as usize {
+                for c in texel((2 * x).min(width as usize - 1), (2 * y).min(height as usize - 1)) {
+                    raw.extend((c << 6 | c >> 4).to_be_bytes());
+                }
+            }
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = Vec::new();
+        header.extend(w.to_be_bytes());
+        header.extend(h.to_be_bytes());
+        header.extend([16, 2, 0, 0, 0]); // 16-bit RGB
+        chunk(&mut png, b"IHDR", &header);
+        if pq {
+            chunk(&mut png, b"cICP", &[9, 16, 0, 1]);
+        }
+        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+        let (idat, _) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
+        chunk(&mut png, b"IDAT", idat);
+        chunk(&mut png, b"IEND", &[]);
+        match std::fs::write(&path, png) {
+            Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
+            Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
+        tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+    }
+}
+
 fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     png.extend((data.len() as u32).to_be_bytes());
     let start = png.len();
@@ -420,6 +507,20 @@ pub(crate) fn save_read_back(
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+        DXGI_FORMAT_R10G10B10A2_UNORM => {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: as below.
+            unsafe {
+                if buffer.Map(0, None, Some(&mut data)).is_err() {
+                    return;
+                }
+                let len = f.RowPitch as usize * f.Height as usize;
+                let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+                save_rgb10(frame, f.Width, f.Height, f.RowPitch as usize, rows, crate::hdr::hdr_active());
+                buffer.Unmap(0, None);
+            }
+            return;
+        }
         other => {
             tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
             return;
