@@ -183,8 +183,34 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+/// A preload run (`LARP_PRELOAD=1`) makes the title's pipelines and leaves:
+/// it presents nothing anyone sees, so it runs without the upscalers, frame
+/// generators and sharpening. Those libraries make static samplers of their
+/// own, and in a preload run they would take places in the driver's table
+/// ahead of title samplers met later in the run; every later start primes
+/// the title's samplers first (`larp_gpu::pipeline::samplers`), so the
+/// pipelines compiled here would not match. Without them the table of a
+/// preload run is the list's order, as in every start after it.
+fn preload_plain() {
+    if std::env::var_os("LARP_PRELOAD").is_none_or(|v| v == "0") {
+        return;
+    }
+    for (var, value) in [
+        ("LARP_UPSCALER", "off"),
+        ("LARP_FRAME_GENERATION", "off"),
+        ("LARP_SHARPENING", "off"),
+        ("LARP_FG_BACKEND", "ngx"),
+        ("LARP_MFG_UNLOCKER", "0"),
+    ] {
+        // SAFETY: first thing in `main`, before any other thread exists.
+        unsafe { std::env::set_var(var, value) };
+    }
+    println!("preload        without upscalers, frame generation and sharpening (static sampler order)");
+}
+
 fn main() -> Result<()> {
     agility::choose();
+    preload_plain();
     if std::env::var_os("LARP_BLOB_COMPILER").is_some() {
         larp_hle::run_blob_compiler();
         return Ok(());
