@@ -1323,15 +1323,23 @@ fn default_compiler_children(logical: usize, avail_phys: Option<u64>) -> usize {
 /// Free RAM counted for each compiler child by default.
 const CHILD_RAM_SHARE: u64 = 2 * COMPILER_GIB;
 
-/// How many compute pipelines may be making at once while they are made
-/// in compiler children ([`compile_compute_isolated`]), or `None` when
-/// they are made in this process.
+/// How many queued compute pipelines may be making at once, or `None`
+/// when they are made in this process. Queued ones are asked for by
+/// nothing, so they are made for their blob alone (`make::Pending::make`),
+/// in compiler children ([`compile_compute_isolated`]) when the RAM fix
+/// is on. (Asked by `make::Queue::pop` between makes, so not by
+/// `blobs::warming_now`, which holds only on the thread during a make.)
 pub(crate) fn isolated_compute_slots() -> Option<usize> {
-    (super::ram_fix_enabled()
-        && super::blobs::warming_now()
-        && super::blobs::dir().is_some()
-        && !crate::host::on_wine())
-    .then(compiler_children_env)
+    compute_slots(
+        super::ram_fix_enabled(),
+        super::blobs::dir().is_some(),
+        crate::host::on_wine(),
+        compiler_children_env,
+    )
+}
+
+fn compute_slots(ram_fix: bool, blob_dir: bool, wine: bool, children: impl FnOnce() -> usize) -> Option<usize> {
+    (ram_fix && blob_dir && !wine).then(children)
 }
 
 fn compiler_mem_mb_env() -> Option<u64> {
@@ -2054,8 +2062,16 @@ fn root_signature(
 mod tests {
     use super::{
         COMPILER_GIB, COMPILER_MIB, MIN_FREE_RAM_BYTES, acquire_parallel_slot, acquire_solo_slot,
-        compiler_mem_limit_bytes, default_compiler_children, free_ram_below_floor,
+        compiler_mem_limit_bytes, compute_slots, default_compiler_children, free_ram_below_floor,
     };
+
+    #[test]
+    fn queued_compute_takes_slots_whenever_children_make_it() {
+        assert_eq!(compute_slots(true, true, false, || 6), Some(6));
+        assert_eq!(compute_slots(false, true, false, || 6), None);
+        assert_eq!(compute_slots(true, false, false, || 6), None);
+        assert_eq!(compute_slots(true, true, true, || 6), None);
+    }
 
     #[test]
     fn default_compiler_children_follow_free_ram_within_a_quarter_and_half_of_the_processors() {
