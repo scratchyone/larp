@@ -797,7 +797,7 @@ fn present_plane(parameters: *const Plane, index: usize) -> Option<(This, crate:
             placement.dest = Some(values);
         }
     }
-    Some((resource, crate::host::PresentPlane { texture, placement, color_space: Some(plane.colour_space) }))
+    Some((resource, crate::host::PresentPlane { texture, placement, color_space: Some(plane.colour_space), rest: plane._rest }))
 }
 
 /// Submission tagged with the frame it belongs to `(count, lists, frame
@@ -1103,7 +1103,18 @@ extern "system" fn present(
             let mut last = LAST_SPACES.lock().unwrap_or_else(|e| e.into_inner());
             if !last.iter().copied().eq(submitted.iter().map(|(_, plane)| plane.color_space)) {
                 let spaces: Vec<_> = submitted.iter().map(|(_, plane)| plane.color_space).collect();
-                tracing::info!(?spaces, scene_index, "present: title plane colour spaces and scene order");
+                let planes: Vec<_> = submitted
+                    .iter()
+                    .map(|(_, plane)| {
+                        // SAFETY: a live resource.
+                        let desc = unsafe { plane.texture.texture.GetDesc() };
+                        format!(
+                            "{}x{} format {} space {:?} placement {:?} rest {:08x?}",
+                            desc.Width, desc.Height, desc.Format.0, plane.color_space, plane.placement, plane.rest
+                        )
+                    })
+                    .collect();
+                tracing::info!(?spaces, scene_index, ?planes, frame, "present: title plane colour spaces and scene order");
                 *last = spaces;
             }
         }

@@ -12889,6 +12889,9 @@ pub(crate) struct PresentPlane {
     pub(crate) texture: std::sync::Arc<crate::resource::HostTexture>,
     pub(crate) placement: crate::planes::Placement,
     pub(crate) color_space: Option<u32>,
+    /// The plane's last words after its colour space, as the title gave
+    /// them (not read; said in the log when the planes change).
+    pub(crate) rest: [u32; 7],
 }
 
 struct Presenter {
@@ -13949,6 +13952,11 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The window the swap chain shows the picture in; null before there is one.
+pub(crate) fn shown_in() -> HWND {
+    HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _)
+}
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {

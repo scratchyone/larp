@@ -21,13 +21,18 @@ use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Whether HDR output was opted in via `LARP_HDR=1`.
+/// Whether HDR output was opted in via `LARP_HDR=1` (spaces around the
+/// value ignored: cmd's `set LARP_HDR=1 && ...` leaves `1 `; larp#982).
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("LARP_HDR").is_some_and(|v| v == "1")
-            || std::env::var_os("DARNER_HDR").is_some_and(|v| v == "1")
+        std::env::var("LARP_HDR").is_ok_and(|v| asked_on(&v))
+            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
     })
+}
+
+fn asked_on(value: &str) -> bool {
+    value.trim() == "1"
 }
 
 /// Whether the swap chain is currently presenting HDR10 (PQ / BT.2020) or scRGB.
@@ -35,54 +40,142 @@ pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
-/// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 80..=500, default 150).
+/// SDR interface brightness in nits on an HDR output: `LARP_HDR_PAPER_WHITE`
+/// (80..=500) when set, else the "SDR content brightness" Windows uses for
+/// the display the title is shown on (its SDR white level), so the title's
+/// SDR interface plane looks as SDR content does on that display. 150 when
+/// neither is known.
 pub fn paper_white() -> f32 {
     static NITS: OnceLock<f32> = OnceLock::new();
     *NITS.get_or_init(|| {
-        std::env::var("LARP_HDR_PAPER_WHITE")
+        let asked = std::env::var("LARP_HDR_PAPER_WHITE")
             .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
-            .clamp(80.0, 500.0)
+            .filter(|v| v.is_finite());
+        let (nits, from) = match asked {
+            Some(nits) => (nits, "LARP_HDR_PAPER_WHITE"),
+            None => match chosen_output().and_then(|d| sdr_white_level(&d.DeviceName)) {
+                Some(nits) => (nits, "Windows SDR content brightness"),
+                None => (150.0, "default"),
+            },
+        };
+        let nits = nits.clamp(80.0, 500.0);
+        tracing::info!(nits, from, "HDR: interface paper white");
+        nits
     })
 }
 
-/// The rendering adapter's output, with an HDR-first search across every
-/// adapter when the rendering GPU has no display (hybrid graphics).
-fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
-    // SAFETY: DXGI calls on interfaces held by the host or this function.
+/// The SDR white level Windows composes SDR content at on the display whose
+/// GDI name is `device` (`\\.\DISPLAYn`), in nits.
+fn sdr_white_level(device: &[u16; 32]) -> Option<f32> {
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+        GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    };
+    let end = device.iter().position(|&c| c == 0).unwrap_or(device.len());
+    let device = &device[..end];
+    // SAFETY: buffers sized by the call that names their sizes; packets
+    // whose headers state their own sizes.
     unsafe {
-        let own = crate::host::host()
-            .and_then(|host| host.adapter.as_ref())
-            .map(|adapter| adapter.EnumOutputs(0));
-        if let Some(Ok(output)) = &own
-            && let Some(desc) = output_description(output)
-        {
-            return Some(desc);
+        let (mut paths, mut modes) = (0u32, 0u32);
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes).ok().ok()?;
+        let mut path_info = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+        let mut mode_info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut paths,
+            path_info.as_mut_ptr(),
+            &mut modes,
+            mode_info.as_mut_ptr(),
+            None,
+        )
+        .ok()
+        .ok()?;
+        path_info.truncate(paths as usize);
+        for path in &path_info {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut source.header) != 0 {
+                continue;
+            }
+            let name = &source.viewGdiDeviceName;
+            let name = &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())];
+            if name != device {
+                continue;
+            }
+            let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                    size: size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                    adapterId: path.targetInfo.adapterId,
+                    id: path.targetInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut white.header) != 0 || white.SDRWhiteLevel == 0 {
+                return None;
+            }
+            // 1000 is 80 nits.
+            return Some(white.SDRWhiteLevel as f32 * 80.0 / 1000.0);
         }
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        None
+    }
+}
+
+/// The display the title is shown on: the one holding the window once it
+/// exists, else the primary display (where it opens). Found among every
+/// adapter's outputs by its monitor, so a virtual or second display on
+/// another adapter or at another output index is never taken for it. When
+/// no output matches, the rendering adapter's first output, then the first
+/// HDR output of any adapter (a hybrid laptop's GPU without a display).
+fn chosen_output() -> Option<DXGI_OUTPUT_DESC1> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow};
+    // SAFETY: DXGI and monitor queries on handles held by the host or here.
+    unsafe {
+        let window = crate::host::shown_in();
+        let monitor = if window.0.is_null() {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        } else {
+            MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY)
+        };
+        let factory: Option<IDXGIFactory1> = CreateDXGIFactory1().ok();
         let mut outputs = Vec::new();
-        for adapter_index in 0.. {
-            let Ok(adapter) = factory.EnumAdapters1(adapter_index) else { break };
-            for output_index in 0.. {
-                let Ok(output) = adapter.EnumOutputs(output_index) else { break };
-                outputs.extend(output_description(&output));
+        if let Some(factory) = &factory {
+            for adapter_index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(adapter_index) else { break };
+                for output_index in 0.. {
+                    let Ok(output) = adapter.EnumOutputs(output_index) else { break };
+                    outputs.extend(output_description(&output));
+                }
             }
         }
-        let selected = outputs
+        if let Some(desc) = outputs.iter().find(|d| !monitor.is_invalid() && d.Monitor == monitor) {
+            return Some(*desc);
+        }
+        let own = crate::host::host()
+            .and_then(|host| host.adapter.as_ref())
+            .and_then(|adapter| adapter.EnumOutputs(0).ok())
+            .and_then(|output| output_description(&output));
+        if own.is_some() {
+            return own;
+        }
+        tracing::info!(displays = outputs.len(), "HDR: the title's display not found by its monitor; taking the first HDR output");
+        outputs
             .iter()
             .find(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
             .or_else(|| outputs.first())
-            .copied();
-        if own.is_some() {
-            tracing::info!(
-                displays = outputs.len(),
-                "HDR: rendering adapter has no display; queried outputs on every adapter"
-            );
-        }
-        selected
+            .copied()
     }
 }
 
@@ -99,11 +192,14 @@ pub fn display_info() -> Option<[f32; 3]> {
         if !hdr_enabled() {
             return None;
         }
-        let Some(d) = output_desc() else {
+        let Some(d) = chosen_output() else {
             tracing::warn!("HDR: could not query DXGI output; falling back to SDR");
             return None;
         };
+        let name = String::from_utf16_lossy(&d.DeviceName);
         tracing::info!(
+            display = name.trim_end_matches('\0'),
+            bits = d.BitsPerColor,
             color_space = d.ColorSpace.0,
             min_nits = d.MinLuminance,
             max_nits = d.MaxLuminance,
@@ -300,6 +396,16 @@ pub(crate) fn show_color_space(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
+        for v in ["1", "1 ", " 1", "\t1\r\n"] {
+            assert!(asked_on(v), "{v:?} asks for HDR");
+        }
+        for v in ["", "0", " 0 ", "10", "on"] {
+            assert!(!asked_on(v), "{v:?} does not");
+        }
+    }
 
     #[test]
     fn failures_back_off_without_changing_the_applied_color_space() {

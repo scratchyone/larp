@@ -58,7 +58,13 @@ pub const INTERFACES: &[Interface] = &[
 type This = *const Object;
 
 /// 1: enabled (HDR10 when `LARP_HDR=1` and the display is in HDR), 2: disabled (SDR).
+///
+/// The title asks again during the run; the calls are counted and said at
+/// each power of two, so a log shows how often it asks.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut HdrModeInfo) -> u32 {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let calls = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let said = calls.is_power_of_two();
     if let Some([min, max, max_full]) = larp_gpu::hdr::display_info() {
         if !info.is_null() {
             // SAFETY: the title passes room for XDisplayHdrModeInfo or null.
@@ -70,23 +76,15 @@ extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut HdrModeIn
                 });
             }
         }
-        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::info!(preference, min, max, max_full, "HDR mode: enabled (HDR10)");
+        if said {
+            tracing::info!(preference, min, max, max_full, calls, "HDR mode: enabled (HDR10)");
         }
         return 1;
     }
-    tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");
-    if !info.is_null() {
-        // Darner's SDR range keeps the title's tone-map denominator nonzero.
-        // SAFETY: the title passes room for XDisplayHdrModeInfo or null.
-        unsafe {
-            info.write(HdrModeInfo {
-                min_tone_map_luminance: 0.0,
-                max_tone_map_luminance: 100.0,
-                max_full_frame_tone_map_luminance: 100.0,
-            });
-        }
+    // The out structure is left as the title gave it, as before HDR support:
+    // its SDR path is unchanged.
+    if said {
+        tracing::info!(preference, calls, "HDR mode: disabled (SDR presentation)");
     }
     2
 }
