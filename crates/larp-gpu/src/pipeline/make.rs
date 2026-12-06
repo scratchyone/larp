@@ -1557,6 +1557,11 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Queued compute pipelines being made while they are made in compiler
+    /// children (`super::host::isolated_compute_slots`): no more than there
+    /// are children, so the other workers make graphics pipelines instead
+    /// of waiting for a child.
+    compute_making: usize,
 }
 
 impl Queue {
@@ -1565,6 +1570,7 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            compute_making: 0,
         }
     }
 
@@ -1586,22 +1592,40 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    /// The next to make, and whether it holds one of the compute slots
+    /// (`slots`, [`Queue::compute_making`]) until [`Queue::compute_made`].
+    fn pop(&mut self, slots: Option<usize>) -> Option<(Arc<Pending>, bool)> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        if let Some(p) = requested {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some((p, false));
+        }
         // A queued entry can have been asked for since, and claimed.
-        let p = requested
-            .or_else(|| {
+        let compute = slots
+            .is_none_or(|n| self.compute_making < n)
+            .then(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
-            .or_else(|| {
+            .flatten();
+        let (p, slot) = match compute {
+            Some(p) => (p, slots.is_some()),
+            None => (
                 std::iter::from_fn(|| self.queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })?;
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?,
+                false,
+            ),
+        };
+        self.compute_making += usize::from(slot);
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, slot))
+    }
+
+    /// A compute pipeline that held a slot ([`Queue::pop`]) is made.
+    fn compute_made(&mut self) {
+        self.compute_making = self.compute_making.saturating_sub(1);
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -1630,10 +1654,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next() -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
+        if let Some(p) = queue.pop(super::host::isolated_compute_slots()) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -1772,7 +1796,7 @@ fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next();
+                        let (p, slot) = next();
                         // Below the title's own threads (loading, recording),
                         // but not while it is held at its menu, where it has
                         // little to do ([`raise_in_hold`]).
@@ -1790,6 +1814,10 @@ fn workers() -> bool {
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
+                        if slot {
+                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).compute_made();
+                            AVAILABLE.notify_all();
+                        }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
@@ -2015,7 +2043,39 @@ mod tests {
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {
-        std::iter::from_fn(|| queue.pop()).map(|p| p.shaders[0].hash.clone()).collect()
+        std::iter::from_fn(|| queue.pop(None)).map(|(p, _)| p.shaders[0].hash.clone()).collect()
+    }
+
+    #[test]
+    fn queue_makes_graphics_while_every_compute_slot_is_taken() {
+        let mut queue = Queue::new();
+        let [c1, c2, c3, v1, v2] = [
+            pending("compute", "c1"),
+            pending("compute", "c2"),
+            pending("compute", "c3"),
+            pending("vertex", "v1"),
+            pending("vertex", "v2"),
+        ];
+        for p in [&c1, &c2, &c3, &v1, &v2] {
+            queue.push(p, QUEUED);
+        }
+        let hash = |p: Option<(Arc<Pending>, bool)>| p.map(|(p, slot)| (p.shaders[0].hash.clone(), slot));
+        let got = |s: &str, slot: bool| Some((s.to_owned(), slot));
+        assert_eq!(hash(queue.pop(Some(2))), got("c1", true));
+        assert_eq!(hash(queue.pop(Some(2))), got("c2", true));
+        // Both children busy: the next worker makes a graphics pipeline.
+        assert_eq!(hash(queue.pop(Some(2))), got("v1", false));
+        queue.compute_made();
+        assert_eq!(hash(queue.pop(Some(2))), got("c3", true));
+        assert_eq!(hash(queue.pop(Some(2))), got("v2", false));
+        assert_eq!(hash(queue.pop(Some(2))), None);
+        // Made in this process: no slots, compute first as before.
+        let mut queue = Queue::new();
+        let [c4, v3] = [pending("compute", "c4"), pending("vertex", "v3")];
+        queue.push(&v3, QUEUED);
+        queue.push(&c4, QUEUED);
+        assert_eq!(hash(queue.pop(None)), got("c4", false));
+        assert_eq!(queue.compute_making, 0);
     }
 
     #[test]

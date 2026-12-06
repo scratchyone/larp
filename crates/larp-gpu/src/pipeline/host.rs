@@ -1290,13 +1290,48 @@ const MIN_FREE_RAM_BYTES: u64 = 4 * COMPILER_GIB;
 const MAX_DEFAULT_COMPILER_CHILDREN: usize = 8;
 
 fn compiler_children_env() -> usize {
-    let default = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4)
-        .clamp(1, MAX_DEFAULT_COMPILER_CHILDREN);
-    std::env::var("LARP_COMPILER_CHILDREN")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .map_or(default, |n| n.clamp(1, 32))
+    static CHILDREN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CHILDREN.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let children = std::env::var("LARP_COMPILER_CHILDREN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map_or_else(
+                || default_compiler_children(logical, crate::host::available_physical_ram()),
+                |n| n.clamp(1, 32),
+            );
+        tracing::info!(children, logical, "compute compiler: parallel children");
+        children
+    })
+}
+
+/// Children by default: one per [`CHILD_RAM_SHARE`] of the RAM free above
+/// [`MIN_FREE_RAM_BYTES`], between a quarter and half of the logical
+/// processors (at most [`MAX_DEFAULT_COMPILER_CHILDREN`]). The pipeline
+/// workers not waiting on a child make graphics pipelines meanwhile
+/// (`make::Queue::pop`).
+fn default_compiler_children(logical: usize, avail_phys: Option<u64>) -> usize {
+    let least = (logical / 4).clamp(1, MAX_DEFAULT_COMPILER_CHILDREN);
+    let most = (logical / 2).clamp(least, MAX_DEFAULT_COMPILER_CHILDREN);
+    let by_ram = avail_phys.map_or(least, |avail| {
+        (avail.saturating_sub(MIN_FREE_RAM_BYTES) / CHILD_RAM_SHARE) as usize
+    });
+    by_ram.clamp(least, most)
+}
+
+/// Free RAM counted for each compiler child by default.
+const CHILD_RAM_SHARE: u64 = 2 * COMPILER_GIB;
+
+/// How many compute pipelines may be making at once while they are made
+/// in compiler children ([`compile_compute_isolated`]), or `None` when
+/// they are made in this process.
+pub(crate) fn isolated_compute_slots() -> Option<usize> {
+    (super::ram_fix_enabled()
+        && super::blobs::warming_now()
+        && super::blobs::dir().is_some()
+        && !crate::host::on_wine())
+    .then(compiler_children_env)
 }
 
 fn compiler_mem_mb_env() -> Option<u64> {
@@ -2019,8 +2054,19 @@ fn root_signature(
 mod tests {
     use super::{
         COMPILER_GIB, COMPILER_MIB, MIN_FREE_RAM_BYTES, acquire_parallel_slot, acquire_solo_slot,
-        compiler_mem_limit_bytes, free_ram_below_floor,
+        compiler_mem_limit_bytes, default_compiler_children, free_ram_below_floor,
     };
+
+    #[test]
+    fn default_compiler_children_follow_free_ram_within_a_quarter_and_half_of_the_processors() {
+        assert_eq!(default_compiler_children(12, Some(25 * COMPILER_GIB)), 6);
+        assert_eq!(default_compiler_children(12, Some(9 * COMPILER_GIB)), 3);
+        assert_eq!(default_compiler_children(12, Some(2 * COMPILER_GIB)), 3);
+        assert_eq!(default_compiler_children(12, Some(12 * COMPILER_GIB)), 4);
+        assert_eq!(default_compiler_children(32, Some(60 * COMPILER_GIB)), 8);
+        assert_eq!(default_compiler_children(4, Some(60 * COMPILER_GIB)), 2);
+        assert_eq!(default_compiler_children(2, None), 1);
+    }
 
     #[test]
     fn compiler_mem_limit_defaults_to_half_ram_and_caps_at_free_minus_4gb() {
