@@ -21,6 +21,8 @@
 //! The driver keys its own disk cache by the executable, so a copy of this
 //! program under a new name starts with a cold driver cache.
 
+mod samplertest;
+
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -384,7 +386,7 @@ fn write_pack(path: &str, records: &[Record]) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "pso-probe <pack> caps|noblob|blob|capture <outpack>|libstore <file>|libload <file> [--repeat] [--nodisk] [--perturb N] [--reverse] [--limit N] [--only KIND]";
+    let usage = "pso-probe <pack> caps|samplertest write|read <dir>|noblob|blob|capture <outpack>|libstore <file>|libload <file> [--repeat] [--nodisk] [--perturb N] [--reverse] [--limit N] [--only KIND]";
     let (Some(pack), Some(mode)) = (args.get(1), args.get(2)) else {
         eprintln!("{usage}");
         std::process::exit(2);
@@ -406,6 +408,12 @@ fn main() {
         no_disk(&device);
     }
     if mode == "caps" {
+        return;
+    }
+    if mode == "samplertest" {
+        let slots = value("--perturb").and_then(|n| n.parse().ok()).and_then(|n| perturb(&device, n));
+        let rest: Vec<String> = args[3..].iter().take_while(|a| !a.starts_with("--")).cloned().collect();
+        samplertest::run(&device, &rest, slots);
         return;
     }
     let device2: ID3D12Device2 = device.cast().expect("ID3D12Device2");

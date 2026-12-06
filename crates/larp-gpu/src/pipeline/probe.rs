@@ -193,6 +193,20 @@ pub(super) fn graphics(name: &str, d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, cache
     });
 }
 
+fn shader(t: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) -> bool {
+    matches!(
+        t,
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS
+    )
+}
+
 /// A subobject type's data: its size and alignment in a stream.
 fn sized(ty: i32) -> Option<(usize, usize)> {
     let t = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(ty);
@@ -241,12 +255,12 @@ pub(super) unsafe fn stream<S>(kind: u8, name: &str, stream: &S, cached: Option<
             let t = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(ty);
             let out = if t == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE {
                 Vec::new()
-            } else if size == size_of::<D3D12_SHADER_BYTECODE>() && align == 8 {
-                // SAFETY: a bytecode subobject's data.
-                code(unsafe { &*payload.as_ptr().cast::<D3D12_SHADER_BYTECODE>() }).to_vec()
             } else if t == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT {
                 // SAFETY: an input layout subobject's data.
                 layout(unsafe { &*payload.as_ptr().cast::<D3D12_INPUT_LAYOUT_DESC>() })
+            } else if shader(t) {
+                // SAFETY: a bytecode subobject's data.
+                code(unsafe { &*payload.as_ptr().cast::<D3D12_SHADER_BYTECODE>() }).to_vec()
             } else {
                 payload.to_vec()
             };

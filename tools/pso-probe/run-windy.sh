@@ -20,7 +20,16 @@ run() { # name args...
   ./"probe-$n.exe" "$@" > "$OUT/$n.csv" 2>&1
   grep -E '^(summary|shader cache|disable|perturbed|library|records)' "$OUT/$n.csv" | tee -a "$OUT/steps.txt"
 }
-run a "$PACK" caps --nodisk
+run a "$PACK" caps
+# 0. sampler-order correctness on this GPU/driver (needs no pack): a writer
+#    process, then readers with the same and with a shifted static sampler order
+run s1 x samplertest write "$OUT/st"
+grep '^samplertest' "$OUT/s1.csv" | tee -a "$OUT/steps.txt"
+run s2 x samplertest read "$OUT/st"
+grep '^samplertest' "$OUT/s2.csv" | tee -a "$OUT/steps.txt"
+run s3 x samplertest read "$OUT/st" --perturb 10
+grep '^samplertest' "$OUT/s3.csv" | tee -a "$OUT/steps.txt"
+if [ ! -f "$PACK" ]; then echo "no pack at $PACK: stopping after the sampler test"; ls -l --time-style=full-iso "$dx" > "$OUT/dxcache-after.txt"; exit 0; fi
 # 1. cold compile without a blob, keeping the blobs this order makes
 run b "$PACK" capture "$OUT/own.bin"
 # 2. those blobs, same static sampler order, cold driver cache
