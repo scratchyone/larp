@@ -93,6 +93,12 @@ pub(crate) struct Record {
     pub finished: bool,
     /// Instructions run.
     pub steps: u64,
+    /// Every call that reads other lanes, by instruction, with the
+    /// arguments it passed: one thread run for every lane's state, so
+    /// these stand for what each lane gives the others.
+    pub lanes: Vec<(u32, Vec<u64>)>,
+    /// Integer divisions by zero (undefined), by instruction.
+    pub zero_divisions: Vec<u32>,
 }
 
 struct Machine<'a> {
@@ -101,6 +107,8 @@ struct Machine<'a> {
     vals: Vec<Option<Val>>,
     mem: HashMap<(u64, u64), u64>,
     rec: Record,
+    /// The instruction being run.
+    at: u32,
     effects: Vec<Effect>,
 }
 
@@ -461,7 +469,11 @@ impl Machine<'_> {
         let class = self.effects[f as usize];
         let h0 = |a: &[u64]| hash_all(nh, a);
         match class {
-            Effect::Pure | Effect::Lanes => self.shaped(ty, h0(&a)),
+            Effect::Pure => self.shaped(ty, h0(&a)),
+            Effect::Lanes => {
+                self.rec.lanes.push((self.at, a.clone()));
+                self.shaped(ty, h0(&a))
+            }
             Effect::Reads => {
                 // a[0] opcode, a[1] handle; the place is the rest but mask
                 // and alignment for raw loads
@@ -551,6 +563,12 @@ impl Machine<'_> {
                 let v = match &inst.op {
                     Op::Bin(op, a, c) => {
                         let (x, y) = (self.get(*a).s(), self.get(*c).s());
+                        if matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem)
+                            && let Some(bits) = self.bits(ty)
+                            && y & Self::mask(bits) == 0
+                        {
+                            self.rec.zero_divisions.push(i);
+                        }
                         Some(Val::S(self.bin(ty, *op, x, y)))
                     }
                     Op::Cast(op, a) => {
@@ -575,7 +593,10 @@ impl Machine<'_> {
                         Val::A(v) => Some(v[*n as usize].clone()),
                         Val::S(_) => panic!("extract of a scalar"),
                     },
-                    Op::Call(f, args) => Some(self.call(*f, args, ty)),
+                    Op::Call(f, args) => {
+                        self.at = i;
+                        Some(self.call(*f, args, ty))
+                    }
                     Op::Phi(_) => unreachable!(),
                     Op::Gep(_, p, idx) => {
                         let base = self.get(*p).s();
@@ -672,7 +693,10 @@ pub(crate) fn run(m: &Module, seed: u64, limit: usize) -> Record {
             blocks: 0,
             finished: false,
             steps: 0,
+            lanes: Vec::new(),
+            zero_divisions: Vec::new(),
         },
+        at: 0,
         effects: m.funcs.iter().map(effect).collect(),
     };
     mach.run(limit);
