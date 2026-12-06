@@ -1458,6 +1458,8 @@ fn progress() {
                     );
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);
+                    } else {
+                        super::blobs::flush_soon();
                     }
                 }
                 if !HOLD.load(Ordering::Relaxed) {
@@ -1986,6 +1988,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 /// hold at the menu is short. `LARP_PRELOAD_FLUSH_S` (default 120): how long
 /// it waits at most for the blob writer before leaving.
 fn preload_done(made: u64) {
+    super::blobs::flush();
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
     let limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));

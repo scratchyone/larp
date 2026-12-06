@@ -816,9 +816,10 @@ impl HostPipeline {
                     }
                 }
             }
-            let made = super::blobs::pipeline(
+            let made = super::blobs::pipeline_with_library(
                 &name,
                 "compute",
+                super::blobs::LibraryLoad::Compute(&host.device, &desc),
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
@@ -986,9 +987,10 @@ impl HostPipeline {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
-            super::blobs::pipeline(
+            super::blobs::pipeline_with_library(
                 name,
                 "graphics",
+                super::blobs::LibraryLoad::Graphics(&host.device, desc),
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
@@ -1125,10 +1127,12 @@ fn stream_pipeline<S>(
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
+    let device_base = device;
     let device = device.cast::<ID3D12Device2>()?;
-    super::blobs::pipeline(
+    super::blobs::pipeline_with_library(
         name,
         kind,
+        super::blobs::LibraryLoad::Stream(device_base, desc),
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
             None => unsafe { device.CreatePipelineState(&desc) },

@@ -313,3 +313,54 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
 }
+
+#[test]
+fn mesh_pipelines_use_explicit_blob_cache_by_default() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let calls = RefCell::new(Vec::<Call<Vec<u8>>>::new());
+    let run = |warmup: bool| {
+        let (result, skipped) = unless_on_disk(warmup, || {
+            pipeline_in(
+                Some(&store),
+                PSO,
+                "mesh",
+                |cached| {
+                    let mut c = calls.borrow_mut();
+                    match cached {
+                        Some(b) => c.push(Call::Accepted(b.to_vec())),
+                        None => c.push(Call::Compiled),
+                    }
+                    Ok(Arc::<[u8]>::from(BLOB_A))
+                },
+                |pso| Ok(pso.clone()),
+            )
+        });
+        if skipped {
+            assert_eq!(result.unwrap_err().code(), E_ABORT);
+        } else {
+            assert_eq!(&*result.unwrap(), BLOB_A);
+        }
+        skipped
+    };
+    assert!(!run(false));
+    assert_eq!(calls.take(), vec![Call::Compiled]);
+    await_persistence(&store, BLOB_A);
+
+    let reopened = disk(&scratch.0, A);
+    let (res, skipped) = unless_on_disk(false, || {
+        pipeline_in(
+            Some(&reopened),
+            PSO,
+            "mesh",
+            |cached| {
+                assert_eq!(cached, Some(BLOB_A), "mesh must receive its explicit cached blob");
+                Ok(Arc::<[u8]>::from(BLOB_A))
+            },
+            |pso| Ok(pso.clone()),
+        )
+    });
+    assert!(!skipped);
+    assert_eq!(&*res.unwrap(), BLOB_A);
+    assert_eq!(how_made(), "blob");
+}

@@ -1,0 +1,1294 @@
+//! Persistent native Windows `ID3D12PipelineLibrary1` cache (`compute.plib`
+//! and `graphics.plib`), storing driver-compiled PSOs in two memory-mapped
+//! files per adapter/driver/PIX identity instead of tens of thousands of
+//! per-PSO `VICBLOB1` files.
+//!
+//! File layout (`VICPLIB1`):
+//! - `[0..128]`  128-byte header:
+//!   - `0..8`:   magic `b"VICPLIB1"`
+//!   - `8..16`:  `d3d_blob_len: u64` (LE)
+//!   - `16..32`: `d3d_blob_blake3_128: [u8; 16]`
+//!   - `32..36`: `stored_count: u32` (LE)
+//!   - `36..40`: `warm_count: u32` (LE)
+//!   - `40..72`: `warm_stamp: [u8; 32]`
+//!   - `72..88`: `index_blake3_128: [u8; 16]`
+//!   - `88..128`: 40 zero reserved bytes
+//! - `[128..128 + d3d_blob_len]`  128-byte aligned D3D12 serialized library blob
+//!   inside a read-only `MapViewOfFile` (64 KiB aligned base).
+//! - `stored_names: [[u8; 16]; stored_count]`
+//! - `warm_keys: [[u8; 16]; warm_count]`
+
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{
+    D3D12_ERROR_ADAPTER_NOT_FOUND, D3D12_ERROR_DRIVER_VERSION_MISMATCH, D3D12_ERROR_INVALID_REDIST,
+    E_INVALIDARG, E_NOINTERFACE, ERROR_ALREADY_EXISTS,
+};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+};
+use windows::core::{HRESULT, Interface, PCWSTR};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
+    UnmapViewOfFile,
+};
+
+use super::blobs::{Found, LibraryLoad};
+
+#[cfg(test)]
+#[path = "library/tests.rs"]
+mod tests;
+
+const MAGIC: &[u8; 8] = b"VICPLIB1";
+const HEADER_SIZE: usize = 128;
+const COMPUTE_FILE: &str = "compute.plib";
+const GRAPHICS_FILE: &str = "graphics.plib";
+
+/// `LARP_PIPELINE_LIBRARY`: `0` or `off` disables the pipeline library and
+/// falls back to individual `VICBLOB1` entries.
+pub(super) fn library_switch(value: Option<&str>) -> bool {
+    !value
+        .map(str::trim)
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+fn library_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = library_switch(std::env::var("LARP_PIPELINE_LIBRARY").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "pipeline library: off (LARP_PIPELINE_LIBRARY=0), using individual blobs"
+            );
+        }
+        on
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct Header {
+    pub(super) d3d_blob_len: u64,
+    pub(super) d3d_blob_blake3_128: [u8; 16],
+    pub(super) stored_count: u32,
+    pub(super) warm_count: u32,
+    pub(super) warm_stamp: [u8; 32],
+    pub(super) index_blake3_128: [u8; 16],
+}
+
+pub(super) struct DecodedSlice<'a> {
+    pub(super) header: Header,
+    pub(super) d3d_blob: &'a [u8],
+    pub(super) stored_names: Vec<[u8; 16]>,
+    pub(super) warm_keys: Vec<[u8; 16]>,
+}
+
+pub(super) fn blake3_128(data: &[u8]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&blake3::hash(data).as_bytes()[..16]);
+    out
+}
+
+pub(super) fn encode_library(
+    d3d_blob: &[u8],
+    stored_names: &[[u8; 16]],
+    warm_keys: &[[u8; 16]],
+    warm_stamp: Option<[u8; 32]>,
+) -> Vec<u8> {
+    let (stamp_bytes, effective_warm): ([u8; 32], &[[u8; 16]]) = match warm_stamp {
+        Some(stamp) => (stamp, warm_keys),
+        None => ([0u8; 32], &[]),
+    };
+    let mut sorted_stored = stored_names.to_vec();
+    sorted_stored.sort_unstable();
+    sorted_stored.dedup();
+    let mut sorted_warm = effective_warm.to_vec();
+    sorted_warm.sort_unstable();
+    sorted_warm.dedup();
+
+    let mut index_hasher = blake3::Hasher::new();
+    for entry in &sorted_stored {
+        index_hasher.update(entry);
+    }
+    for entry in &sorted_warm {
+        index_hasher.update(entry);
+    }
+    let mut index_blake3_128 = [0u8; 16];
+    index_blake3_128.copy_from_slice(&index_hasher.finalize().as_bytes()[..16]);
+
+    let d3d_blob_blake3_128 = blake3_128(d3d_blob);
+    let stored_count = u32::try_from(sorted_stored.len()).unwrap_or(u32::MAX);
+    let warm_count = u32::try_from(sorted_warm.len()).unwrap_or(u32::MAX);
+
+    let total_len = HEADER_SIZE
+        + d3d_blob.len()
+        + sorted_stored.len() * 16
+        + sorted_warm.len() * 16;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&(d3d_blob.len() as u64).to_le_bytes());
+    out.extend_from_slice(&d3d_blob_blake3_128);
+    out.extend_from_slice(&stored_count.to_le_bytes());
+    out.extend_from_slice(&warm_count.to_le_bytes());
+    out.extend_from_slice(&stamp_bytes);
+    out.extend_from_slice(&index_blake3_128);
+    out.extend_from_slice(&[0u8; 40]);
+    debug_assert_eq!(out.len(), HEADER_SIZE);
+
+    out.extend_from_slice(d3d_blob);
+    for entry in &sorted_stored {
+        out.extend_from_slice(entry);
+    }
+    for entry in &sorted_warm {
+        out.extend_from_slice(entry);
+    }
+    out
+}
+
+pub(super) fn decode_library(bytes: &[u8]) -> Result<DecodedSlice<'_>, &'static str> {
+    if bytes.len() < HEADER_SIZE {
+        return Err("file shorter than 128-byte header");
+    }
+    if &bytes[..8] != MAGIC {
+        return Err("magic mismatch");
+    }
+    let d3d_blob_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let mut d3d_blob_blake3_128 = [0u8; 16];
+    d3d_blob_blake3_128.copy_from_slice(&bytes[16..32]);
+    let stored_count = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
+    let warm_count = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
+    let mut warm_stamp = [0u8; 32];
+    warm_stamp.copy_from_slice(&bytes[40..72]);
+    let mut index_blake3_128 = [0u8; 16];
+    index_blake3_128.copy_from_slice(&bytes[72..88]);
+    if bytes[88..128].iter().any(|&b| b != 0) {
+        return Err("non-zero reserved header bytes");
+    }
+
+    let d3d_len_usize =
+        usize::try_from(d3d_blob_len).map_err(|_| "d3d_blob_len exceeds address space")?;
+    let d3d_end = HEADER_SIZE
+        .checked_add(d3d_len_usize)
+        .ok_or("d3d_blob_len overflow")?;
+    let stored_bytes = (stored_count as usize)
+        .checked_mul(16)
+        .ok_or("stored_count overflow")?;
+    let warm_bytes = (warm_count as usize)
+        .checked_mul(16)
+        .ok_or("warm_count overflow")?;
+    let stored_end = d3d_end
+        .checked_add(stored_bytes)
+        .ok_or("stored_names offset overflow")?;
+    let total_len = stored_end
+        .checked_add(warm_bytes)
+        .ok_or("warm_keys offset overflow")?;
+
+    if bytes.len() < total_len {
+        return Err("truncated pipeline library payload");
+    }
+    if bytes.len() != total_len {
+        return Err("unexpected trailing bytes in pipeline library");
+    }
+
+    let d3d_blob = &bytes[HEADER_SIZE..d3d_end];
+    if blake3_128(d3d_blob) != d3d_blob_blake3_128 {
+        return Err("d3d_blob BLAKE3-128 checksum mismatch");
+    }
+    let index_slice = &bytes[d3d_end..total_len];
+    if blake3_128(index_slice) != index_blake3_128 {
+        return Err("index BLAKE3-128 checksum mismatch");
+    }
+
+    let mut stored_names = Vec::with_capacity(stored_count as usize);
+    for chunk in bytes[d3d_end..stored_end].chunks_exact(16) {
+        let mut entry = [0u8; 16];
+        entry.copy_from_slice(chunk);
+        stored_names.push(entry);
+    }
+    let mut warm_keys = Vec::with_capacity(warm_count as usize);
+    for chunk in bytes[stored_end..total_len].chunks_exact(16) {
+        let mut entry = [0u8; 16];
+        entry.copy_from_slice(chunk);
+        warm_keys.push(entry);
+    }
+
+    Ok(DecodedSlice {
+        header: Header {
+            d3d_blob_len,
+            d3d_blob_blake3_128,
+            stored_count,
+            warm_count,
+            warm_stamp,
+            index_blake3_128,
+        },
+        d3d_blob,
+        stored_names,
+        warm_keys,
+    })
+}
+
+/// Host capability bits included in `warm_stamp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HostStamp {
+    pub(super) mesh_shaders: bool,
+    pub(super) depth_bounds: bool,
+    pub(super) is_amd: bool,
+}
+
+impl HostStamp {
+    fn from_global_or_device(device: Option<&ID3D12Device>) -> Option<Self> {
+        if let Some(host) = crate::host::host() {
+            return Some(Self {
+                mesh_shaders: host.mesh_shaders(),
+                depth_bounds: host.depth_bounds(),
+                is_amd: host.is_amd(),
+            });
+        }
+        let device = device?;
+        Some(Self::from_device(device))
+    }
+
+    fn from_device(device: &ID3D12Device) -> Self {
+        let mut options7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        let mut options2 = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
+        // SAFETY: each feature query fills its own output struct of the exact size.
+        let (mesh_ok, bounds_ok) = unsafe {
+            let m = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS7,
+                    (&raw mut options7).cast(),
+                    size_of_val(&options7) as u32,
+                )
+                .is_ok()
+                && device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_SHADER_MODEL,
+                        (&raw mut model).cast(),
+                        size_of_val(&model) as u32,
+                    )
+                    .is_ok();
+            let b = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS2,
+                    (&raw mut options2).cast(),
+                    size_of_val(&options2) as u32,
+                )
+                .is_ok();
+            (m, b)
+        };
+        let mesh_shaders = mesh_ok
+            && options7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+            && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+        let depth_bounds = bounds_ok && options2.DepthBoundsTestSupported.as_bool();
+        // SAFETY: queries DXGI adapter vendor ID from the device's own LUID.
+        let is_amd = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1())
+                .is_ok_and(|d| d.VendorId == 0x1002)
+        };
+        Self {
+            mesh_shaders,
+            depth_bounds,
+            is_amd,
+        }
+    }
+}
+
+fn normalize_shader_list(value: &str) -> Vec<String> {
+    let mut items: Vec<String> = value
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect();
+    items.sort();
+    items.dedup();
+    items
+}
+
+pub(super) fn compute_warm_stamp(
+    translator: Option<[u8; 32]>,
+    replace_fingerprint: [u8; 32],
+    host: HostStamp,
+    leave_out: &str,
+    amd_glass_prepass: bool,
+    skip_pipelines: &str,
+) -> Option<[u8; 32]> {
+    let translator = translator?;
+    let mut h = blake3::Hasher::new();
+    h.update(b"VICPLIB1-WARM-STAMP-v1");
+    h.update(&translator);
+    h.update(&replace_fingerprint);
+    h.update(&[
+        u8::from(host.mesh_shaders),
+        u8::from(host.depth_bounds),
+        u8::from(host.is_amd),
+        u8::from(amd_glass_prepass),
+    ]);
+    for list in [normalize_shader_list(leave_out), normalize_shader_list(skip_pipelines)] {
+        h.update(&(list.len() as u64).to_le_bytes());
+        for item in list {
+            h.update(&(item.len() as u64).to_le_bytes());
+            h.update(item.as_bytes());
+        }
+    }
+    Some(*h.finalize().as_bytes())
+}
+
+fn current_warm_stamp(device: Option<&ID3D12Device>) -> Option<[u8; 32]> {
+    let host = HostStamp::from_global_or_device(device)?;
+    // Never key the pipeline library on the larp.exe binary; every entry in
+    // `stored_names` is keyed strictly by translated DXIL bytecode + root
+    // signature + pipeline state + GPU adapter/driver identity.
+    let translator: Option<[u8; 32]> = None;
+    let replace = crate::shader_replace::fingerprint();
+    let leave_out = std::env::var("LARP_LEAVE_OUT").unwrap_or_default();
+    let amd_glass_prepass =
+        std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
+    let skip_pipelines = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
+    compute_warm_stamp(
+        translator,
+        replace,
+        host,
+        &leave_out,
+        amd_glass_prepass,
+        &skip_pipelines,
+    )
+}
+
+/// Read-only memory-mapped view of a `.plib` file, kept alive for the lifetime
+/// of the `ID3D12PipelineLibrary` created from its `d3d_blob` slice.
+struct MappedFile {
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+    mapping: HANDLE,
+    _file: std::fs::File,
+}
+
+// SAFETY: opened with PAGE_READONLY and FILE_MAP_READ; immutable until Drop.
+unsafe impl Send for MappedFile {}
+// SAFETY: as above.
+unsafe impl Sync for MappedFile {}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        // SAFETY: `view` and `mapping` were created together in `MappedFile::open`.
+        unsafe {
+            let _ = UnmapViewOfFile(self.view);
+            let _ = CloseHandle(self.mapping);
+        }
+    }
+}
+
+impl MappedFile {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_ALL)
+            .open(path)?;
+        let len_u64 = file.metadata()?.len();
+        if len_u64 < HEADER_SIZE as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "pipeline library file shorter than 128-byte header",
+            ));
+        }
+        let len = usize::try_from(len_u64).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "pipeline library exceeds address space",
+            )
+        })?;
+        // SAFETY: `file` is open for reading; null security/name creates an anonymous mapping.
+        let mapping = unsafe {
+            CreateFileMappingW(
+                file.as_raw_handle(),
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if mapping.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: offset 0 maps the full file (64 KiB aligned base, so offset 128 is 128-byte aligned).
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+        if view.Value.is_null() {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: `mapping` was created above and has no view.
+            unsafe {
+                let _ = CloseHandle(mapping);
+            }
+            return Err(err);
+        }
+        Ok(Self {
+            view,
+            len,
+            mapping,
+            _file: file,
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `view.Value` is mapped read-only for `len` bytes and outlives `&self`.
+        unsafe { std::slice::from_raw_parts(self.view.Value.cast::<u8>(), self.len) }
+    }
+}
+
+struct LoadedMapping {
+    mapping: MappedFile,
+    d3d_end: usize,
+}
+
+impl LoadedMapping {
+    fn d3d_blob(&self) -> &[u8] {
+        &self.mapping.as_slice()[HEADER_SIZE..self.d3d_end]
+    }
+}
+
+enum PrewarmState {
+    Unloaded,
+    NoFile,
+    NeedsRebuild,
+    Mapped(LoadedMapping),
+}
+
+struct LiveLibrary {
+    lib1: Option<ID3D12PipelineLibrary1>,
+    lib: ID3D12PipelineLibrary,
+    // Declared last so `lib1` and `lib` are released BEFORE `_mapping` unmaps.
+    _mapping: Option<MappedFile>,
+}
+
+// SAFETY: D3D12 pipeline libraries are free-threaded; serialization is gated by
+// `Domain::serialize_gate`.
+unsafe impl Send for LiveLibrary {}
+// SAFETY: as above.
+unsafe impl Sync for LiveLibrary {}
+
+pub(super) struct Domain {
+    kind_name: &'static str,
+    file_name: &'static str,
+    dir: Option<PathBuf>,
+    is_graphics: bool,
+    fixed_warm_stamp: Option<Option<[u8; 32]>>,
+    cached_warm_stamp: OnceLock<Option<[u8; 32]>>,
+    serialize_gate: RwLock<()>,
+    stripes: [Mutex<()>; 256],
+    stored_names: RwLock<HashSet<[u8; 16]>>,
+    warm_keys: RwLock<HashSet<[u8; 16]>>,
+    has_warm_keys: AtomicBool,
+    dirty: AtomicBool,
+    prewarm: Mutex<PrewarmState>,
+    live: OnceLock<Option<LiveLibrary>>,
+    write_lock: Mutex<()>,
+    write_seq: AtomicU64,
+    pending_deletes: Mutex<Vec<PathBuf>>,
+}
+
+impl Drop for Domain {
+    fn drop(&mut self) {
+        // Drop live COM objects and their file mapping before removing `.old` files.
+        let _ = self.live.take();
+        *self.prewarm.get_mut().unwrap_or_else(|e| e.into_inner()) = PrewarmState::Unloaded;
+        let deletes = std::mem::take(
+            self.pending_deletes
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for path in deletes {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Domain {
+    fn new(
+        kind_name: &'static str,
+        file_name: &'static str,
+        dir: Option<PathBuf>,
+        is_graphics: bool,
+        fixed_warm_stamp: Option<Option<[u8; 32]>>,
+    ) -> Self {
+        Self {
+            kind_name,
+            file_name,
+            dir,
+            is_graphics,
+            fixed_warm_stamp,
+            cached_warm_stamp: OnceLock::new(),
+            serialize_gate: RwLock::new(()),
+            stripes: [const { Mutex::new(()) }; 256],
+            stored_names: RwLock::new(HashSet::new()),
+            warm_keys: RwLock::new(HashSet::new()),
+            has_warm_keys: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+            prewarm: Mutex::new(PrewarmState::Unloaded),
+            live: OnceLock::new(),
+            write_lock: Mutex::new(()),
+            write_seq: AtomicU64::new(0),
+            pending_deletes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn effective_warm_stamp(&self, device: Option<&ID3D12Device>) -> Option<[u8; 32]> {
+        if let Some(fixed) = self.fixed_warm_stamp {
+            return fixed;
+        }
+        if let Some(&cached) = self.cached_warm_stamp.get() {
+            return cached;
+        }
+        let stamp = current_warm_stamp(device);
+        if crate::host::host().is_some() || device.is_some() {
+            return *self.cached_warm_stamp.get_or_init(|| stamp);
+        }
+        stamp
+    }
+
+    fn load_file_into_prewarm(
+        &self,
+        prewarm: &mut PrewarmState,
+        device: Option<&ID3D12Device>,
+    ) {
+        if !matches!(prewarm, PrewarmState::Unloaded) {
+            return;
+        }
+        let Some(dir) = &self.dir else {
+            *prewarm = PrewarmState::NoFile;
+            return;
+        };
+        cleanup_stale_temps(dir, self.file_name);
+        let path = dir.join(self.file_name);
+        let mapping = match MappedFile::open(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *prewarm = PrewarmState::NoFile;
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    domain = self.kind_name,
+                    path = %path.display(),
+                    error = %e,
+                    "pipeline library: failed to map existing file, rebuilding"
+                );
+                *prewarm = PrewarmState::NeedsRebuild;
+                return;
+            }
+        };
+        let decoded = match decode_library(mapping.as_slice()) {
+            Ok(d) => d,
+            Err(reason) => {
+                tracing::warn!(
+                    domain = self.kind_name,
+                    path = %path.display(),
+                    reason,
+                    "pipeline library: corrupt or truncated file, rebuilding"
+                );
+                drop(mapping);
+                *prewarm = PrewarmState::NeedsRebuild;
+                return;
+            }
+        };
+        {
+            let mut stored = self.stored_names.write().unwrap_or_else(|e| e.into_inner());
+            stored.clear();
+            stored.extend(decoded.stored_names.iter().copied());
+        }
+        let warm_stamp = self.effective_warm_stamp(device);
+        if self.is_graphics {
+            let mut warm = self.warm_keys.write().unwrap_or_else(|e| e.into_inner());
+            warm.clear();
+            if let Some(expected_stamp) = warm_stamp {
+                if decoded.header.warm_stamp == expected_stamp {
+                    warm.extend(decoded.warm_keys.iter().copied());
+                } else if !decoded.warm_keys.is_empty() {
+                    tracing::info!(
+                        domain = self.kind_name,
+                        stored = decoded.stored_names.len(),
+                        cleared_warm = decoded.warm_keys.len(),
+                        "pipeline library: warm_stamp changed, clearing warm_keys while keeping stored_names"
+                    );
+                }
+            }
+            self.has_warm_keys
+                .store(!warm.is_empty(), Ordering::Release);
+        }
+        let d3d_end = HEADER_SIZE + decoded.d3d_blob.len();
+        *prewarm = PrewarmState::Mapped(LoadedMapping { mapping, d3d_end });
+    }
+
+    fn is_warm_key(&self, key: &[u8; 16]) -> bool {
+        if !self.is_graphics || self.dir.is_none() {
+            return false;
+        }
+        if self.live.get().is_none() {
+            let mut prewarm = self.prewarm.lock().unwrap_or_else(|e| e.into_inner());
+            self.load_file_into_prewarm(&mut prewarm, None);
+        }
+        if !self.has_warm_keys.load(Ordering::Acquire) {
+            return false;
+        }
+        self.warm_keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    }
+
+    fn open(&self, device: &ID3D12Device) -> Option<&LiveLibrary> {
+        self.dir.as_ref()?;
+        self.live
+            .get_or_init(|| {
+                let device1 = match device.cast::<ID3D12Device1>() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::warn!(
+                            domain = self.kind_name,
+                            error = %e,
+                            "pipeline library: ID3D12Device1 unavailable, falling back to blobs"
+                        );
+                        return None;
+                    }
+                };
+                let prewarm_state = {
+                    let mut prewarm = self.prewarm.lock().unwrap_or_else(|e| e.into_inner());
+                    self.load_file_into_prewarm(&mut prewarm, Some(device));
+                    std::mem::replace(&mut *prewarm, PrewarmState::NoFile)
+                };
+                match prewarm_state {
+                    PrewarmState::Mapped(loaded) => {
+                        let res = unsafe {
+                            device1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(loaded.d3d_blob())
+                        };
+                        match res {
+                            Ok(lib) => {
+                                let lib1 = lib.cast::<ID3D12PipelineLibrary1>().ok();
+                                let stored_count = self
+                                    .stored_names
+                                    .read()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .len();
+                                let warm_count = self
+                                    .warm_keys
+                                    .read()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .len();
+                                tracing::info!(
+                                    domain = self.kind_name,
+                                    stored_count,
+                                    warm_count,
+                                    has_lib1 = lib1.is_some(),
+                                    "pipeline library: opened"
+                                );
+                                Some(LiveLibrary {
+                                    lib1,
+                                    lib,
+                                    _mapping: Some(loaded.mapping),
+                                })
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    domain = self.kind_name,
+                                    reason = describe_open_error(e.code()),
+                                    error = %e,
+                                    "pipeline library: CreatePipelineLibrary refused blob, rebuilding clean library"
+                                );
+                                // Drop old mapping before creating a fresh empty library.
+                                drop(loaded);
+                                self.clear_indexes();
+                                self.dirty.store(true, Ordering::Release);
+                                Self::create_empty(&device1, self.kind_name)
+                            }
+                        }
+                    }
+                    PrewarmState::NeedsRebuild => {
+                        self.clear_indexes();
+                        self.dirty.store(true, Ordering::Release);
+                        Self::create_empty(&device1, self.kind_name)
+                    }
+                    PrewarmState::NoFile | PrewarmState::Unloaded => {
+                        Self::create_empty(&device1, self.kind_name)
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    fn create_empty(device1: &ID3D12Device1, kind_name: &'static str) -> Option<LiveLibrary> {
+        // SAFETY: empty slice creates a fresh empty pipeline library.
+        match unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[]) } {
+            Ok(lib) => {
+                let lib1 = lib.cast::<ID3D12PipelineLibrary1>().ok();
+                tracing::debug!(
+                    domain = kind_name,
+                    has_lib1 = lib1.is_some(),
+                    "pipeline library: created empty"
+                );
+                Some(LiveLibrary {
+                    lib1,
+                    lib,
+                    _mapping: None,
+                })
+            }
+            Err(e) => {
+                tracing::warn!(
+                    domain = kind_name,
+                    error = %e,
+                    "pipeline library: CreatePipelineLibrary(&[]) failed, disabling library"
+                );
+                None
+            }
+        }
+    }
+
+    fn clear_indexes(&self) {
+        self.stored_names
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.warm_keys
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.has_warm_keys.store(false, Ordering::Release);
+    }
+
+    fn has_stored(&self, name_id: &[u8; 16]) -> bool {
+        self.stored_names
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(name_id)
+    }
+
+    fn record_stored(&self, name_id: [u8; 16]) {
+        let mut stored = self.stored_names.write().unwrap_or_else(|e| e.into_inner());
+        if stored.insert(name_id) {
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    fn record_warm_key(&self, key: [u8; 16]) {
+        if !self.is_graphics {
+            return;
+        }
+        // Only record warm keys when warm_stamp is active (translator_stamp() is Some).
+        if self.effective_warm_stamp(None).is_none() {
+            return;
+        }
+        let mut warm = self.warm_keys.write().unwrap_or_else(|e| e.into_inner());
+        if warm.insert(key) {
+            self.has_warm_keys.store(true, Ordering::Release);
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
+    fn flush(&self) {
+        let Some(dir) = &self.dir else { return };
+        if !self.is_dirty() {
+            return;
+        }
+        let Some(Some(live)) = self.live.get() else {
+            return;
+        };
+
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_dirty() {
+            return;
+        }
+
+        // Snapshot serialized library + indexes under exclusive serialize_gate,
+        // then drop the gate BEFORE touching disk.
+        let (d3d_blob, stored_vec, warm_vec, warm_stamp) = {
+            let _gate = self
+                .serialize_gate
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            // SAFETY: exclusive `serialize_gate` prevents concurrent `StorePipeline`.
+            let size = unsafe { live.lib.GetSerializedSize() };
+            let mut buf = vec![0u8; size];
+            if size > 0 {
+                // SAFETY: `buf` has exact size reported by `GetSerializedSize`.
+                if let Err(e) = unsafe { live.lib.Serialize(&mut buf) } {
+                    tracing::warn!(
+                        domain = self.kind_name,
+                        error = %e,
+                        "pipeline library: Serialize failed"
+                    );
+                    return;
+                }
+            }
+            let stored_vec: Vec<[u8; 16]> = self
+                .stored_names
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .collect();
+            let warm_vec: Vec<[u8; 16]> = self
+                .warm_keys
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .collect();
+            let warm_stamp = self.effective_warm_stamp(None);
+            self.dirty.store(false, Ordering::Release);
+            (buf, stored_vec, warm_vec, warm_stamp)
+        };
+
+        let encoded = encode_library(&d3d_blob, &stored_vec, &warm_vec, warm_stamp);
+        if let Err(e) = self.write_atomic(dir, &encoded) {
+            self.dirty.store(true, Ordering::Release);
+            tracing::warn!(
+                domain = self.kind_name,
+                error = %e,
+                "pipeline library: failed to flush to disk"
+            );
+        } else {
+            tracing::debug!(
+                domain = self.kind_name,
+                stored = stored_vec.len(),
+                warm = if warm_stamp.is_some() { warm_vec.len() } else { 0 },
+                mb = format_args!("{:.1}", encoded.len() as f64 / 1e6),
+                "pipeline library: flushed"
+            );
+        }
+    }
+
+    fn write_atomic(&self, dir: &Path, encoded: &[u8]) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp = dir.join(format!("{}.{pid}.{seq}.tmp", self.file_name));
+        let plib = dir.join(self.file_name);
+        let default_old = dir.join(format!("{}.old", self.file_name));
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(encoded)?;
+            file.sync_data()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+
+        // Move any live `.plib` out of the way before swapping `.tmp` into place.
+        // If `default_old` is still memory-mapped by this process from an earlier
+        // flush, fall back to a unique `.old` name and track it for cleanup on Drop.
+        let moved_old = if plib.exists() {
+            let _ = std::fs::remove_file(&default_old);
+            if std::fs::rename(&plib, &default_old).is_ok() {
+                Some(default_old)
+            } else {
+                let unique_old = dir.join(format!("{}.{pid}.{seq}.old", self.file_name));
+                std::fs::rename(&plib, &unique_old)?;
+                Some(unique_old)
+            }
+        } else {
+            None
+        };
+
+        if let Err(e) = std::fs::rename(&tmp, &plib) {
+            if let Some(old) = &moved_old {
+                let _ = std::fs::rename(old, &plib);
+            }
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+
+        if let Some(old) = moved_old
+            && std::fs::remove_file(&old).is_err()
+        {
+            self.pending_deletes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(old);
+        }
+        Ok(())
+    }
+}
+
+fn cleanup_stale_temps(dir: &Path, file_name: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{file_name}.");
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name.starts_with(&prefix) && (name.ends_with(".tmp") || name.ends_with(".old")) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+pub(super) fn describe_open_error(code: HRESULT) -> &'static str {
+    if code == D3D12_ERROR_DRIVER_VERSION_MISMATCH {
+        "D3D12_ERROR_DRIVER_VERSION_MISMATCH"
+    } else if code == D3D12_ERROR_ADAPTER_NOT_FOUND {
+        "D3D12_ERROR_ADAPTER_NOT_FOUND"
+    } else if code == D3D12_ERROR_INVALID_REDIST {
+        "D3D12_ERROR_INVALID_REDIST"
+    } else if code == E_INVALIDARG {
+        "E_INVALIDARG"
+    } else {
+        "D3D12 CreatePipelineLibrary error"
+    }
+}
+
+/// Pair of independent `compute.plib` and `graphics.plib` domains for a single
+/// native Windows adapter/driver/mode directory (or `None` when identity is
+/// unavailable, meaning no disk access).
+pub(super) struct LibraryBackend {
+    compute: Domain,
+    graphics: Domain,
+}
+
+impl LibraryBackend {
+    pub(super) fn new(dir: Option<PathBuf>, fixed_warm_stamp: Option<Option<[u8; 32]>>) -> Self {
+        Self {
+            compute: Domain::new(
+                "compute",
+                COMPUTE_FILE,
+                dir.clone(),
+                false,
+                fixed_warm_stamp,
+            ),
+            graphics: Domain::new("graphics", GRAPHICS_FILE, dir, true, fixed_warm_stamp),
+        }
+    }
+
+    pub(super) fn warm_graphics_on_disk(&self, key: &[u8; 16]) -> bool {
+        self.graphics.is_warm_key(key)
+    }
+
+    pub(super) fn any_dirty(&self) -> bool {
+        self.compute.is_dirty() || self.graphics.is_dirty()
+    }
+
+    pub(super) fn flush(&self) {
+        self.compute.flush();
+        self.graphics.flush();
+    }
+}
+
+static BACKEND: OnceLock<Option<LibraryBackend>> = OnceLock::new();
+
+pub(super) fn backend() -> Option<&'static LibraryBackend> {
+    if !library_on() {
+        return None;
+    }
+    let dir = super::blobs::windows_library_dir()?;
+    BACKEND
+        .get_or_init(|| Some(LibraryBackend::new(Some(dir), None)))
+        .as_ref()
+}
+
+pub(super) fn has_stored_compute(name_id: &[u8; 16]) -> bool {
+    backend().is_some_and(|b| b.compute.has_stored(name_id))
+}
+
+#[allow(dead_code)]
+pub(crate) fn warm_graphics_on_disk(key: [u8; 16]) -> bool {
+    backend().is_some_and(|b| b.warm_graphics_on_disk(&key))
+}
+
+pub(crate) fn any_dirty() -> bool {
+    BACKEND
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(LibraryBackend::any_dirty)
+}
+
+pub(crate) fn flush() {
+    if let Some(Some(b)) = BACKEND.get() {
+        b.flush();
+    }
+}
+
+pub(crate) fn flush_soon() {
+    if !any_dirty() {
+        return;
+    }
+    static SENDER: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+    let sender = SENDER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let spawned = std::thread::Builder::new()
+            .name("larp-pipeline-library-flush".into())
+            .spawn(move || {
+                // SAFETY: plain priority adjustment on our own background thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                while rx.recv().is_ok() {
+                    flush();
+                }
+            });
+        match spawned {
+            Ok(_) => Some(tx),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "pipeline library: failed to start background flush thread"
+                );
+                None
+            }
+        }
+    });
+    if let Some(tx) = sender {
+        let _ = tx.try_send(());
+    }
+}
+
+pub(super) enum LibraryOutcome {
+    PassedOver,
+    LoadedFromLibrary {
+        pso: ID3D12PipelineState,
+        elapsed: Duration,
+    },
+    MigratedFromBlob {
+        pso: ID3D12PipelineState,
+        blob_len: usize,
+        elapsed: Duration,
+    },
+    Compiled {
+        pso: ID3D12PipelineState,
+        note: String,
+        refused_code: Option<i32>,
+        damaged_blob: bool,
+        absent_blob: bool,
+        elapsed: Duration,
+    },
+    Fallback,
+}
+
+pub(super) fn hex_utf16(id: &[u8; 16]) -> [u16; 33] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u16; 33];
+    for (i, &byte) in id.iter().enumerate() {
+        out[i * 2] = u16::from(HEX[usize::from(byte >> 4)]);
+        out[i * 2 + 1] = u16::from(HEX[usize::from(byte & 0xf)]);
+    }
+    out
+}
+
+pub(super) fn migrate_on_warm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = |name: &str| {
+            std::env::var(name).is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+            })
+        };
+        on("LARP_PRELOAD") || on("LARP_LIBRARY_MIGRATE")
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_with_library(
+    backend: &LibraryBackend,
+    name_id: [u8; 16],
+    name: &str,
+    kind: &str,
+    load: &LibraryLoad<'_>,
+    warming: bool,
+    pending_key: Option<[u8; 16]>,
+    read_legacy_blob: impl FnOnce() -> Found,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<LibraryOutcome> {
+    let domain = if kind == "compute" {
+        &backend.compute
+    } else {
+        &backend.graphics
+    };
+    let device = match load {
+        LibraryLoad::Compute(dev, _)
+        | LibraryLoad::Graphics(dev, _)
+        | LibraryLoad::Stream(dev, _) => *dev,
+    };
+    let Some(live) = domain.open(device) else {
+        return Ok(LibraryOutcome::Fallback);
+    };
+
+    let _gate = domain
+        .serialize_gate
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+
+    if warming && (super::ram_fix_enabled() || kind != "compute") && domain.has_stored(&name_id) {
+        if let Some(pk) = pending_key {
+            domain.record_warm_key(pk);
+        }
+        return Ok(LibraryOutcome::PassedOver);
+    }
+
+    let _stripe = domain.stripes[usize::from(name_id[0])]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let name_w = hex_utf16(&name_id);
+
+    if domain.has_stored(&name_id) {
+        let began = Instant::now();
+        let loaded = {
+            let _call = super::blobs::call("load", name);
+            match load {
+                LibraryLoad::Compute(_, desc) => unsafe {
+                    live.lib
+                        .LoadComputePipeline::<_, ID3D12PipelineState>(PCWSTR(name_w.as_ptr()), *desc)
+                },
+                LibraryLoad::Graphics(_, desc) => unsafe {
+                    live.lib.LoadGraphicsPipeline::<_, ID3D12PipelineState>(
+                        PCWSTR(name_w.as_ptr()),
+                        *desc,
+                    )
+                },
+                LibraryLoad::Stream(_, desc) => match &live.lib1 {
+                    Some(lib1) => unsafe {
+                        lib1.LoadPipeline::<_, ID3D12PipelineState>(PCWSTR(name_w.as_ptr()), desc)
+                    },
+                    None => Err(windows::core::Error::from(E_NOINTERFACE)),
+                },
+            }
+        };
+        match loaded {
+            Ok(pso) => {
+                if let Some(pk) = pending_key {
+                    domain.record_warm_key(pk);
+                }
+                return Ok(LibraryOutcome::LoadedFromLibrary {
+                    pso,
+                    elapsed: began.elapsed(),
+                });
+            }
+            Err(e) => {
+                if matches!(load, LibraryLoad::Stream(..)) && live.lib1.is_none() {
+                    return Ok(LibraryOutcome::Fallback);
+                }
+                tracing::debug!(
+                    domain = domain.kind_name,
+                    name,
+                    error = %e,
+                    "pipeline library: Load*Pipeline missed, recreating"
+                );
+            }
+        }
+    } else if matches!(load, LibraryLoad::Stream(..)) && live.lib1.is_none() {
+        return Ok(LibraryOutcome::Fallback);
+    }
+
+    let (refused_code, note, damaged_blob, absent_blob) = match read_legacy_blob() {
+        Found::Blob(blob) => {
+            let began = Instant::now();
+            let made = {
+                let _call = super::blobs::call("load", name);
+                create(Some(&blob))
+            };
+            match made {
+                Ok(pso) => {
+                    let stored = store_pipeline(&live.lib, &name_id, &name_w, &pso, domain);
+                    if stored && let Some(pk) = pending_key {
+                        domain.record_warm_key(pk);
+                    }
+                    return Ok(LibraryOutcome::MigratedFromBlob {
+                        pso,
+                        blob_len: blob.len(),
+                        elapsed: began.elapsed(),
+                    });
+                }
+                Err(e) => (
+                    Some(e.code().0),
+                    format!("its blob refused: {e}"),
+                    false,
+                    false,
+                ),
+            }
+        }
+        Found::Damaged => (None, "its blob damaged".to_owned(), true, false),
+        Found::Absent => (None, "no blob".to_owned(), false, true),
+    };
+
+    let began = Instant::now();
+    let pso = {
+        let _call = super::blobs::call("make", name);
+        create(None)?
+    };
+    let elapsed = began.elapsed();
+    let stored = store_pipeline(&live.lib, &name_id, &name_w, &pso, domain);
+    if stored && let Some(pk) = pending_key {
+        domain.record_warm_key(pk);
+    }
+    Ok(LibraryOutcome::Compiled {
+        pso,
+        note,
+        refused_code,
+        damaged_blob,
+        absent_blob,
+        elapsed,
+    })
+}
+
+fn store_pipeline(
+    lib: &ID3D12PipelineLibrary,
+    name_id: &[u8; 16],
+    name_w: &[u16; 33],
+    pso: &ID3D12PipelineState,
+    domain: &Domain,
+) -> bool {
+    // SAFETY: `name_w` is NUL-terminated UTF-16 and `pso` is a live COM object.
+    match unsafe { lib.StorePipeline(PCWSTR(name_w.as_ptr()), pso) } {
+        Ok(()) => {
+            domain.record_stored(*name_id);
+            true
+        }
+        Err(e) if e.code() == HRESULT::from(ERROR_ALREADY_EXISTS) => {
+            domain.record_stored(*name_id);
+            true
+        }
+        Err(e) if e.code() == E_INVALIDARG => {
+            tracing::trace!(
+                domain = domain.kind_name,
+                error = %e,
+                "pipeline library: StorePipeline returned E_INVALIDARG"
+            );
+            domain.has_stored(name_id)
+        }
+        Err(e) => {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    domain = domain.kind_name,
+                    error = %e,
+                    "pipeline library: StorePipeline failed"
+                );
+            }
+            false
+        }
+    }
+}

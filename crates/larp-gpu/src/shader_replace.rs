@@ -227,6 +227,77 @@ fn switched_off() -> bool {
     std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "none"))
 }
 
+/// Content fingerprint of the active shader replacements and the heap limit
+/// they were selected under. Never panics if [`open`] was never called.
+pub(crate) fn fingerprint() -> [u8; 32] {
+    static FINGERPRINT: OnceLock<[u8; 32]> = OnceLock::new();
+    *FINGERPRINT.get_or_init(|| {
+        let mut h = blake3::Hasher::new();
+        h.update(&[u8::from(switched_off())]);
+        h.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
+        if let Some(Ok(map)) = FOLDER.get() {
+            let mut entries: Vec<(&(String, &'static str), &File)> = map.iter().collect();
+            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            h.update(&(entries.len() as u64).to_le_bytes());
+            for ((hash, stage), file) in entries {
+                h.update(&(hash.len() as u64).to_le_bytes());
+                h.update(hash.as_bytes());
+                h.update(&(stage.len() as u64).to_le_bytes());
+                h.update(stage.as_bytes());
+                h.update(&(file.bytes.len() as u64).to_le_bytes());
+                h.update(&file.bytes);
+                h.update(&[u8::from(file.digest_set)]);
+                h.update(&(file.views.len() as u64).to_le_bytes());
+                for v in &file.views {
+                    h.update(&[v.k, v.slot]);
+                    h.update(&v.dword.to_le_bytes());
+                    h.update(&[u8::from(v.positions)]);
+                }
+                h.update(&[u8::from(file.heap)]);
+                match &file.interface {
+                    None => {
+                        h.update(&[0]);
+                    }
+                    Some(iface) => {
+                        h.update(&[1]);
+                        match iface.group_base {
+                            None => {
+                                h.update(&[0]);
+                            }
+                            Some(gb) => {
+                                h.update(&[1]);
+                                h.update(&gb.to_le_bytes());
+                            }
+                        }
+                        h.update(&[u8::from(iface.strides)]);
+                        h.update(&(iface.samplers.len() as u64).to_le_bytes());
+                        for &(words, compare) in &iface.samplers {
+                            for w in words {
+                                h.update(&w.to_le_bytes());
+                            }
+                            h.update(&[u8::from(compare)]);
+                        }
+                    }
+                }
+                match &file.wide {
+                    None => {
+                        h.update(&[0]);
+                    }
+                    Some(wide) => {
+                        h.update(&[1]);
+                        h.update(&(wide.bytes.len() as u64).to_le_bytes());
+                        h.update(&wide.bytes);
+                        h.update(&[u8::from(wide.digest_set)]);
+                    }
+                }
+            }
+        } else {
+            h.update(&0u64.to_le_bytes());
+        }
+        *h.finalize().as_bytes()
+    })
+}
+
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
@@ -1038,5 +1109,10 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
+
+    #[test]
+    fn fingerprint_without_open_does_not_panic() {
+        assert_eq!(super::fingerprint(), super::fingerprint());
     }
 }
