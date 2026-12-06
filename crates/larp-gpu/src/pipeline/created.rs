@@ -226,6 +226,12 @@ pub(crate) fn waiting() -> bool {
         })
 }
 
+pub(crate) fn noted_stats() -> Option<(usize, usize, usize, usize)> {
+    let guard = NOTED.try_lock().ok()?;
+    let n = guard.as_ref()?;
+    Some((n.keys.len(), n.fresh.len(), n.shaders.len(), n.fresh_shaders.len()))
+}
+
 /// The files as the saves of this run know them: the keys of the list's
 /// records, the hashes of the stored containers, each file's length up to
 /// its last whole record, the pipelines with a quad mask variant, and the

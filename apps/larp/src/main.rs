@@ -185,6 +185,10 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 
 fn main() -> Result<()> {
     agility::choose();
+    if std::env::var_os("LARP_BLOB_COMPILER").is_some() {
+        larp_hle::run_blob_compiler();
+        return Ok(());
+    }
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();

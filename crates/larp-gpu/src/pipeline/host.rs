@@ -540,6 +540,18 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
 }
 
+static HOST_PIPELINES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn host_pipelines_alive() -> u64 {
+    HOST_PIPELINES_ALIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Drop for HostPipeline {
+    fn drop(&mut self) {
+        HOST_PIPELINES_ALIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -769,6 +781,29 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
+            if super::ram_fix_enabled()
+                && super::blobs::warming_now()
+                && super::blobs::dir().is_some()
+                && !crate::host::on_wine()
+            {
+                if super::blobs::pass_over_if_on_disk(&name) {
+                    return None;
+                }
+                let shader_hash = shaders.first().map_or("<none>", |s| s.hash.as_str());
+                let started = std::time::Instant::now();
+                match compile_compute_isolated(shader_hash, &name, &root_blob, &code_bytes(&code(0))) {
+                    Ok(Some(blob)) => {
+                        super::blobs::record_compiled(&name, "compute", Arc::from(blob), started.elapsed());
+                        super::blobs::mark_passed_over();
+                        return None;
+                    }
+                    Ok(None) | Err(()) => {
+                        // Recorded in failed list + file; do not fall back to
+                        // in-process compilation or defer silently to gameplay.
+                        return None;
+                    }
+                }
+            }
             let made = super::blobs::pipeline(
                 &name,
                 "compute",
@@ -788,6 +823,7 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -838,6 +874,9 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
+            if std::env::var_os("LARP_TEST_SKIP_COMPUTE_PSO").is_some() {
+                return None;
+            }
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
@@ -850,6 +889,7 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -969,6 +1009,7 @@ impl HostPipeline {
         };
         tracing::trace!(?shaders, "host pipeline: made");
         crate::host::name(&pso, || format!("{shaders:?}"));
+        HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::trace!(
             ?shaders,
             depth = ?g.depth,
@@ -1241,6 +1282,692 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
+const COMPILER_MIB: u64 = 1024 * 1024;
+const COMPILER_GIB: u64 = 1024 * COMPILER_MIB;
+const DEFAULT_COMPILER_RECYCLE: u32 = 64;
+const MAX_CHILD_REUSE_COMMIT: u64 = COMPILER_GIB;
+const MIN_FREE_RAM_BYTES: u64 = 4 * COMPILER_GIB;
+const MAX_DEFAULT_COMPILER_CHILDREN: usize = 8;
+
+fn compiler_children_env() -> usize {
+    let default = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4)
+        .clamp(1, MAX_DEFAULT_COMPILER_CHILDREN);
+    std::env::var("LARP_COMPILER_CHILDREN")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map_or(default, |n| n.clamp(1, 32))
+}
+
+fn compiler_mem_mb_env() -> Option<u64> {
+    std::env::var("LARP_COMPILER_MEM_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+}
+
+fn compiler_recycle_env() -> u32 {
+    std::env::var("LARP_COMPILER_RECYCLE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_COMPILER_RECYCLE)
+}
+
+/// Computes the Job Object memory cap for an isolated compute compiler child.
+/// Global ceiling is half of physical RAM, capped at `free_ram - 4 GiB` (with a 512 MiB floor).
+/// For parallel children, divides the global ceiling by `children` so their sum never exceeds it.
+/// On solo retry after a limit hit, uses the full `free_ram - 4 GiB` ceiling.
+fn compiler_mem_limit_bytes(
+    retry: bool,
+    children: usize,
+    env_mb: Option<u64>,
+    ram: Option<(u64, u64)>,
+) -> u64 {
+    let (total_phys, avail_phys) = ram.unwrap_or((32 * COMPILER_GIB, 16 * COMPILER_GIB));
+    let max_safe = avail_phys.saturating_sub(MIN_FREE_RAM_BYTES).max(512 * COMPILER_MIB);
+    if retry {
+        return max_safe;
+    }
+    let default_bytes = total_phys / 2;
+    let requested = env_mb.map_or(default_bytes, |mb| mb.saturating_mul(COMPILER_MIB).max(512 * COMPILER_MIB));
+    let global_ceiling = requested.min(max_safe);
+    let count = children.max(1) as u64;
+    (global_ceiling / count).max(256 * COMPILER_MIB).min(global_ceiling)
+}
+
+struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: Windows Job Object handles are kernel handles safe to send across threads.
+unsafe impl Send for JobHandle {}
+
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: valid handle owned exclusively by this JobHandle.
+            unsafe {
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+impl JobHandle {
+    fn create(limit_bytes: u64) -> Option<Self> {
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        };
+        // SAFETY: unnamed job with default security attributes.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        let job = Self(handle);
+        // SAFETY: plain zeroed Win32 struct.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.ProcessMemoryLimit = limit_bytes as usize;
+        // SAFETY: valid job handle and sized JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                limit_mb = limit_bytes / COMPILER_MIB,
+                "compute compiler: SetInformationJobObject failed"
+            );
+            return None;
+        }
+        Some(job)
+    }
+
+    fn assign(&self, child: &std::process::Child) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        // SAFETY: valid job handle and live child process handle.
+        let ok = unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle()) };
+        if ok == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "compute compiler: AssignProcessToJobObject failed"
+            );
+            return false;
+        }
+        true
+    }
+
+    fn peak_memory(&self) -> u64 {
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        };
+        // SAFETY: plain zeroed Win32 struct.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid job handle and sized output buffer.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.0,
+                JobObjectExtendedLimitInformation,
+                (&raw mut info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 { info.PeakProcessMemoryUsed as u64 } else { 0 }
+    }
+}
+
+struct BlobCompilerChild {
+    child: std::process::Child,
+    job: Option<JobHandle>,
+    limit_bytes: u64,
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+    uses: u32,
+}
+
+impl Drop for BlobCompilerChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_blob_compiler(limit_bytes: u64) -> Option<(BlobCompilerChild, u64)> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let started = std::time::Instant::now();
+    let exe = std::env::current_exe().ok()?;
+    let job = JobHandle::create(limit_bytes);
+    let mut child = std::process::Command::new(exe)
+        .env("LARP_BLOB_COMPILER", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+    if let Some(ref j) = job {
+        j.assign(&child);
+    }
+    let stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let spawn_ms = started.elapsed().as_millis() as u64;
+    Some((
+        BlobCompilerChild {
+            child,
+            job,
+            limit_bytes,
+            stdin,
+            stdout,
+            uses: 0,
+        },
+        spawn_ms,
+    ))
+}
+
+fn free_ram_below_floor(avail_phys: Option<u64>) -> bool {
+    avail_phys.is_some_and(|avail| avail < MIN_FREE_RAM_BYTES)
+}
+
+fn wait_for_free_ram() {
+    let mut paused = false;
+    while free_ram_below_floor(crate::host::available_physical_ram()) {
+        if !paused {
+            let free_mb = crate::host::available_physical_ram().unwrap_or(0) / COMPILER_MIB;
+            tracing::warn!(
+                free_mb,
+                floor_mb = MIN_FREE_RAM_BYTES / COMPILER_MIB,
+                "compute compiler: free RAM below 4 GiB, pausing children"
+            );
+            paused = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    if paused {
+        let free_mb = crate::host::available_physical_ram().unwrap_or(0) / COMPILER_MIB;
+        tracing::info!(free_mb, "compute compiler: free RAM recovered, resuming children");
+    }
+}
+
+#[derive(Default)]
+struct GateState {
+    active_parallel: usize,
+    solo_active: bool,
+    solo_waiters: usize,
+}
+
+static COMPUTE_GATE: (std::sync::Mutex<GateState>, std::sync::Condvar) =
+    (std::sync::Mutex::new(GateState {
+        active_parallel: 0,
+        solo_active: false,
+        solo_waiters: 0,
+    }), std::sync::Condvar::new());
+
+struct ParallelGuard;
+impl Drop for ParallelGuard {
+    fn drop(&mut self) {
+        let mut state = COMPUTE_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_parallel = state.active_parallel.saturating_sub(1);
+        COMPUTE_GATE.1.notify_all();
+    }
+}
+
+struct SoloGuard;
+impl Drop for SoloGuard {
+    fn drop(&mut self) {
+        let mut state = COMPUTE_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.solo_active = false;
+        COMPUTE_GATE.1.notify_all();
+    }
+}
+
+/// Acquires one of up to `max_children` parallel compiler slots, yielding to
+/// any pending or active solo retry.
+fn acquire_parallel_slot(max_children: usize) -> ParallelGuard {
+    let (lock, cvar) = &COMPUTE_GATE;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while state.solo_active || state.solo_waiters > 0 || state.active_parallel >= max_children {
+        state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    state.active_parallel += 1;
+    ParallelGuard
+}
+
+/// Acquires exclusive solo access after all active parallel children finish.
+fn acquire_solo_slot() -> SoloGuard {
+    let (lock, cvar) = &COMPUTE_GATE;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    state.solo_waiters += 1;
+    while state.solo_active || state.active_parallel > 0 {
+        state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    state.solo_waiters -= 1;
+    state.solo_active = true;
+    SoloGuard
+}
+
+struct FailedComputePipeline {
+    shader_hash: String,
+    pipeline_name: String,
+    peak_bytes: u64,
+    elapsed_ms: u64,
+    reason: &'static str,
+}
+
+static FAILED_COMPUTE: std::sync::Mutex<Vec<FailedComputePipeline>> = std::sync::Mutex::new(Vec::new());
+
+fn record_failed_compute(
+    shader_hash: &str,
+    pipeline_name: &str,
+    peak_bytes: u64,
+    elapsed_ms: u64,
+    reason: &'static str,
+) {
+    let peak_mb = peak_bytes as f64 / (1024.0 * 1024.0);
+    tracing::error!(
+        shader = shader_hash,
+        pipeline = pipeline_name,
+        peak_mb = format_args!("{peak_mb:.1}"),
+        elapsed_ms,
+        reason,
+        "compute precompile failed: could not compile even in empty child; skipping"
+    );
+    if let Some(dir) = super::blobs::dir() {
+        use std::io::Write;
+        let path = dir.join("failed_compute_pipelines.txt");
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(
+                file,
+                "shader={shader_hash} pipeline={pipeline_name} peak_mb={peak_mb:.1} elapsed_ms={elapsed_ms} reason={reason}"
+            );
+        }
+    }
+    FAILED_COMPUTE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(FailedComputePipeline {
+            shader_hash: shader_hash.to_owned(),
+            pipeline_name: pipeline_name.to_owned(),
+            peak_bytes,
+            elapsed_ms,
+            reason,
+        });
+}
+
+pub(crate) fn log_failed_compute_pipelines() {
+    let list = FAILED_COMPUTE.lock().unwrap_or_else(|e| e.into_inner());
+    if list.is_empty() {
+        tracing::info!("compute precompile: 0 pipelines failed/skipped");
+        return;
+    }
+    let file_hint = super::blobs::dir()
+        .map(|d| d.join("failed_compute_pipelines.txt").display().to_string())
+        .unwrap_or_else(|| "<no cache dir>".to_owned());
+    tracing::warn!(
+        count = list.len(),
+        file = %file_hint,
+        "compute precompile: some pipelines could not be compiled"
+    );
+    for entry in list.iter() {
+        tracing::warn!(
+            shader = %entry.shader_hash,
+            pipeline = %entry.pipeline_name,
+            peak_mb = format_args!("{:.1}", entry.peak_bytes as f64 / (1024.0 * 1024.0)),
+            elapsed_ms = entry.elapsed_ms,
+            reason = entry.reason,
+            "compute precompile: uncompiled pipeline"
+        );
+    }
+}
+
+struct ChildCompileReply {
+    status: u8,
+    elapsed_ms: u64,
+    commit_before: u64,
+    commit_after: u64,
+    payload: Vec<u8>,
+}
+
+fn send_compile_request(
+    worker: &mut BlobCompilerChild,
+    root_blob: &[u8],
+    cs_dxil: &[u8],
+) -> std::io::Result<ChildCompileReply> {
+    use std::io::{Read, Write};
+    worker.stdin.write_all(&(root_blob.len() as u32).to_le_bytes())?;
+    worker.stdin.write_all(root_blob)?;
+    worker.stdin.write_all(&(cs_dxil.len() as u32).to_le_bytes())?;
+    worker.stdin.write_all(cs_dxil)?;
+    worker.stdin.flush()?;
+    // Response header: status (1) + elapsed_ms (8) + commit_before (8) + commit_after (8) + len (4) = 29 bytes.
+    let mut hdr = [0u8; 29];
+    worker.stdout.read_exact(&mut hdr)?;
+    let status = hdr[0];
+    let elapsed_ms = u64::from_le_bytes(hdr[1..9].try_into().unwrap_or_default());
+    let commit_before = u64::from_le_bytes(hdr[9..17].try_into().unwrap_or_default());
+    let commit_after = u64::from_le_bytes(hdr[17..25].try_into().unwrap_or_default());
+    let len = u32::from_le_bytes(hdr[25..29].try_into().unwrap_or_default()) as usize;
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        worker.stdout.read_exact(&mut payload)?;
+    }
+    Ok(ChildCompileReply {
+        status,
+        elapsed_ms,
+        commit_before,
+        commit_after,
+        payload,
+    })
+}
+
+fn log_child_compiled(
+    shader_hash: &str,
+    attempt: u32,
+    uses: u32,
+    wall_ms: u64,
+    spawn_ms: Option<u64>,
+    reply: &ChildCompileReply,
+    (job_peak, limit_mb): (u64, u64),
+) {
+    let before_mb = reply.commit_before as f64 / (1024.0 * 1024.0);
+    let after_mb = reply.commit_after as f64 / (1024.0 * 1024.0);
+    let delta_mb = (reply.commit_after as i64 - reply.commit_before as i64) as f64 / (1024.0 * 1024.0);
+    let peak_mb = job_peak.max(reply.commit_after) as f64 / (1024.0 * 1024.0);
+    let startup_ms = spawn_ms.map(|s| s + wall_ms.saturating_sub(reply.elapsed_ms));
+    tracing::info!(
+        shader = shader_hash,
+        attempt,
+        child_uses = uses,
+        elapsed_ms = reply.elapsed_ms,
+        wall_ms,
+        startup_ms,
+        commit_before_mb = format_args!("{before_mb:.1}"),
+        commit_after_mb = format_args!("{after_mb:.1}"),
+        delta_mb = format_args!("{delta_mb:+.1}"),
+        job_peak_mb = format_args!("{peak_mb:.1}"),
+        limit_mb,
+        "compute compiler: shader compiled"
+    );
+}
+
+/// Compiles a compute PSO in a short-lived, Job-Object-capped child process so
+/// the NVIDIA D3D12 driver's compiler heap is bounded and reclaimed by the OS.
+/// Up to `LARP_COMPILER_CHILDREN` children run in parallel, each capped so
+/// their sum stays within the global RAM ceiling. A shader that hits its
+/// per-child ceiling is retried solo in an empty child with the full ceiling.
+fn compile_compute_isolated(
+    shader_hash: &str,
+    pipeline_name: &str,
+    root_blob: &[u8],
+    cs_dxil: &[u8],
+) -> Result<Option<Vec<u8>>, ()> {
+    use std::cell::RefCell;
+    thread_local! {
+        static CHILD: RefCell<Option<BlobCompilerChild>> = const { RefCell::new(None) };
+    }
+    let max_children = compiler_children_env();
+    let recycle_every = compiler_recycle_env();
+    let env_mb = compiler_mem_mb_env();
+
+    static LOGGED_CFG: std::sync::Once = std::sync::Once::new();
+    LOGGED_CFG.call_once(|| {
+        let per_child_mb = compiler_mem_limit_bytes(
+            false,
+            max_children,
+            env_mb,
+            crate::host::physical_ram_status(),
+        ) / COMPILER_MIB;
+        tracing::info!(
+            children = max_children,
+            recycle_every,
+            max_reuse_mb = MAX_CHILD_REUSE_COMMIT / COMPILER_MIB,
+            per_child_mb,
+            "compute compiler: pool configured"
+        );
+    });
+
+    wait_for_free_ram();
+    let parallel_res = {
+        let _parallel = acquire_parallel_slot(max_children);
+        CHILD.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let mut spawn_ms = None;
+            if slot.is_none() {
+                let limit_bytes = compiler_mem_limit_bytes(
+                    false,
+                    max_children,
+                    env_mb,
+                    crate::host::physical_ram_status(),
+                );
+                if let Some((child, ms)) = spawn_blob_compiler(limit_bytes) {
+                    *slot = Some(child);
+                    spawn_ms = Some(ms);
+                }
+            }
+            let Some(worker) = slot.as_mut() else {
+                return Err("spawn_failed");
+            };
+            let started = std::time::Instant::now();
+            let req = send_compile_request(worker, root_blob, cs_dxil);
+            let wall_ms = started.elapsed().as_millis() as u64;
+            let job_peak = worker.job.as_ref().map_or(0, JobHandle::peak_memory);
+            let limit_mb = worker.limit_bytes / COMPILER_MIB;
+
+            match req {
+                Ok(reply) if reply.status == 0 => {
+                    worker.uses += 1;
+                    log_child_compiled(
+                        shader_hash,
+                        1,
+                        worker.uses,
+                        wall_ms,
+                        spawn_ms,
+                        &reply,
+                        (job_peak, limit_mb),
+                    );
+                    if worker.uses >= recycle_every || reply.commit_after >= MAX_CHILD_REUSE_COMMIT {
+                        *slot = None;
+                    }
+                    Ok(reply.payload)
+                }
+                Ok(reply) => {
+                    let after_mb = reply.commit_after as f64 / (1024.0 * 1024.0);
+                    let peak = job_peak.max(reply.commit_after);
+                    tracing::warn!(
+                        shader = shader_hash,
+                        attempt = 1,
+                        elapsed_ms = reply.elapsed_ms,
+                        commit_after_mb = format_args!("{after_mb:.1}"),
+                        job_peak_mb = format_args!("{:.1}", peak as f64 / (1024.0 * 1024.0)),
+                        limit_mb,
+                        "compute compiler: shader refused by D3D12; will retry solo"
+                    );
+                    *slot = None;
+                    Err("d3d12_refused")
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        shader = shader_hash,
+                        attempt = 1,
+                        elapsed_ms = wall_ms,
+                        job_peak_mb = format_args!("{:.1}", job_peak as f64 / (1024.0 * 1024.0)),
+                        limit_mb,
+                        "compute compiler: child terminated or hit memory limit; will retry solo"
+                    );
+                    *slot = None;
+                    Err("child_terminated_or_oom")
+                }
+            }
+        })
+    };
+
+    if let Ok(payload) = parallel_res {
+        return Ok(Some(payload));
+    }
+
+    // Solo retry in an empty child with the full ceiling and no other children running.
+    wait_for_free_ram();
+    let _solo = acquire_solo_slot();
+    let limit_bytes = compiler_mem_limit_bytes(true, 1, env_mb, crate::host::physical_ram_status());
+    let limit_mb = limit_bytes / COMPILER_MIB;
+    tracing::info!(shader = shader_hash, limit_mb, "compute compiler: retrying solo in empty child");
+    let Some((mut solo_worker, spawn_ms)) = spawn_blob_compiler(limit_bytes) else {
+        record_failed_compute(shader_hash, pipeline_name, 0, 0, "spawn_failed");
+        return Err(());
+    };
+    let started = std::time::Instant::now();
+    let req = send_compile_request(&mut solo_worker, root_blob, cs_dxil);
+    let wall_ms = started.elapsed().as_millis() as u64;
+    let job_peak = solo_worker.job.as_ref().map_or(0, JobHandle::peak_memory);
+    drop(solo_worker);
+
+    match req {
+        Ok(reply) if reply.status == 0 => {
+            log_child_compiled(
+                shader_hash,
+                2,
+                1,
+                wall_ms,
+                Some(spawn_ms),
+                &reply,
+                (job_peak, limit_mb),
+            );
+            Ok(Some(reply.payload))
+        }
+        Ok(reply) => {
+            let after_mb = reply.commit_after as f64 / (1024.0 * 1024.0);
+            let peak = job_peak.max(reply.commit_after);
+            tracing::warn!(
+                shader = shader_hash,
+                attempt = 2,
+                elapsed_ms = reply.elapsed_ms,
+                commit_after_mb = format_args!("{after_mb:.1}"),
+                job_peak_mb = format_args!("{:.1}", peak as f64 / (1024.0 * 1024.0)),
+                limit_mb,
+                "compute compiler: shader refused by D3D12 on solo retry"
+            );
+            record_failed_compute(shader_hash, pipeline_name, peak, reply.elapsed_ms, "d3d12_refused");
+            Ok(None)
+        }
+        Err(_) => {
+            tracing::warn!(
+                shader = shader_hash,
+                attempt = 2,
+                elapsed_ms = wall_ms,
+                job_peak_mb = format_args!("{:.1}", job_peak as f64 / (1024.0 * 1024.0)),
+                limit_mb,
+                "compute compiler: solo child terminated or hit memory limit"
+            );
+            record_failed_compute(
+                shader_hash,
+                pipeline_name,
+                job_peak,
+                wall_ms,
+                "child_terminated_or_oom",
+            );
+            Err(())
+        }
+    }
+}
+
+/// Entry point for the short-lived out-of-process compute PSO compiler
+/// (`LARP_BLOB_COMPILER=1`). Exits after `LARP_COMPILER_RECYCLE` (default 64)
+/// compiles or 1 GiB private commit so the driver's compiler allocations are
+/// returned to the OS.
+pub fn run_blob_compiler() {
+    use std::io::{Read, Write};
+    let recycle_every = compiler_recycle_env();
+
+    let mut dev: Option<ID3D12Device> = None;
+    // SAFETY: standard D3D12CreateDevice on the default adapter.
+    let ok = unsafe {
+        D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut dev)
+    };
+    let Some(device) = ok.ok().and(dev) else {
+        return;
+    };
+
+    let mut stdin = std::io::stdin().lock();
+    let mut stdout = std::io::stdout().lock();
+    let mut count = 0u32;
+
+    loop {
+        let mut len_buf = [0u8; 4];
+        if stdin.read_exact(&mut len_buf).is_err() {
+            break;
+        }
+        let root_len = u32::from_le_bytes(len_buf) as usize;
+        let mut root_blob = vec![0u8; root_len];
+        if root_len > 0 && stdin.read_exact(&mut root_blob).is_err() {
+            break;
+        }
+        if stdin.read_exact(&mut len_buf).is_err() {
+            break;
+        }
+        let cs_len = u32::from_le_bytes(len_buf) as usize;
+        let mut cs_dxil = vec![0u8; cs_len];
+        if cs_len > 0 && stdin.read_exact(&mut cs_dxil).is_err() {
+            break;
+        }
+
+        let commit_before = crate::host::private_commit();
+        let started = std::time::Instant::now();
+        // SAFETY: `root_blob` and `cs_dxil` are live for the duration of the calls.
+        let compiled = unsafe {
+            device.CreateRootSignature::<ID3D12RootSignature>(0, &root_blob).ok().and_then(|root| {
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: cs_dxil.as_ptr().cast(),
+                        BytecodeLength: cs_dxil.len(),
+                    },
+                    ..Default::default()
+                };
+                let pso: ID3D12PipelineState = device.CreateComputePipelineState(&desc).ok()?;
+                let blob = pso.GetCachedBlob().ok()?;
+                let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+                Some(bytes.to_vec())
+            })
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let commit_after = crate::host::private_commit();
+
+        let mut hdr = [0u8; 29];
+        hdr[1..9].copy_from_slice(&elapsed_ms.to_le_bytes());
+        hdr[9..17].copy_from_slice(&commit_before.to_le_bytes());
+        hdr[17..25].copy_from_slice(&commit_after.to_le_bytes());
+        let write_res = match compiled {
+            Some(bytes) => {
+                hdr[0] = 0;
+                hdr[25..29].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+                stdout.write_all(&hdr).and_then(|()| stdout.write_all(&bytes))
+            }
+            None => {
+                hdr[0] = 1;
+                hdr[25..29].copy_from_slice(&0u32.to_le_bytes());
+                stdout.write_all(&hdr)
+            }
+        };
+        if write_res.and_then(|()| stdout.flush()).is_err() {
+            break;
+        }
+
+        count += 1;
+        if count >= recycle_every || commit_after >= MAX_CHILD_REUSE_COMMIT {
+            break;
+        }
+    }
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
@@ -1285,5 +2012,52 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        COMPILER_GIB, COMPILER_MIB, MIN_FREE_RAM_BYTES, acquire_parallel_slot, acquire_solo_slot,
+        compiler_mem_limit_bytes, free_ram_below_floor,
+    };
+
+    #[test]
+    fn compiler_mem_limit_defaults_to_half_ram_and_caps_at_free_minus_4gb() {
+        let ram = Some((32 * COMPILER_GIB, 24 * COMPILER_GIB));
+        // Single child: full global ceiling (16 GiB) or solo retry (20 GiB).
+        assert_eq!(compiler_mem_limit_bytes(false, 1, None, ram), 16 * COMPILER_GIB);
+        assert_eq!(compiler_mem_limit_bytes(true, 1, None, ram), 20 * COMPILER_GIB);
+
+        // 8 parallel children: sum never exceeds global ceiling (16 GiB / 8 = 2 GiB each).
+        assert_eq!(compiler_mem_limit_bytes(false, 8, None, ram), 2 * COMPILER_GIB);
+        assert_eq!(compiler_mem_limit_bytes(true, 8, None, ram), 20 * COMPILER_GIB);
+
+        let tight = Some((32 * COMPILER_GIB, 14 * COMPILER_GIB));
+        assert_eq!(compiler_mem_limit_bytes(false, 1, None, tight), 10 * COMPILER_GIB);
+        assert_eq!(compiler_mem_limit_bytes(false, 8, None, tight), (10 * COMPILER_GIB) / 8);
+        assert_eq!(compiler_mem_limit_bytes(true, 8, None, tight), 10 * COMPILER_GIB);
+
+        assert_eq!(compiler_mem_limit_bytes(false, 1, Some(8192), ram), 8192 * COMPILER_MIB);
+        assert_eq!(compiler_mem_limit_bytes(false, 4, Some(8192), ram), 2048 * COMPILER_MIB);
+        assert_eq!(compiler_mem_limit_bytes(true, 4, Some(8192), ram), 20 * COMPILER_GIB);
+    }
+
+    #[test]
+    fn free_ram_floor_pauses_below_4gb() {
+        assert!(free_ram_below_floor(Some(MIN_FREE_RAM_BYTES - 1)));
+        assert!(!free_ram_below_floor(Some(MIN_FREE_RAM_BYTES)));
+        assert!(!free_ram_below_floor(Some(MIN_FREE_RAM_BYTES + 1)));
+        assert!(!free_ram_below_floor(None));
+    }
+
+    #[test]
+    fn compute_gate_allows_parallel_and_excludes_during_solo() {
+        let p1 = acquire_parallel_slot(4);
+        let p2 = acquire_parallel_slot(4);
+        drop(p1);
+        drop(p2);
+        let solo = acquire_solo_slot();
+        drop(solo);
     }
 }

@@ -409,6 +409,36 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     (made, passed)
 }
 
+pub(crate) fn warming_now() -> bool {
+    WARMING.get().0
+}
+
+pub(crate) fn mark_passed_over() {
+    WARMING.set((true, true));
+    PASSED_OVER.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn pass_over_if_on_disk(name: &str) -> bool {
+    if WARMING.get().0 && store().is_some_and(|store| store.on_disk(name)) {
+        mark_passed_over();
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn record_compiled(name: &str, kind: &str, blob: Arc<[u8]>, took: Duration) {
+    let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    COUNTS.absent.fetch_add(1, Relaxed);
+    COUNTS.without[kind_idx].add(took);
+    MADE.fetch_add(1, Relaxed);
+    if !blob.is_empty() {
+        if let Some(store) = store() {
+            keep(store, name, blob, false);
+        }
+    }
+}
+
 /// Whether [`pipeline`] passed over the creation it was last asked for on
 /// this thread ([`unless_on_disk`]): not a failure, and not to be tried
 /// another way.
@@ -491,8 +521,9 @@ struct Counts {
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
-    /// Entries in the writer's queue now, and the most at once.
+    /// Entries in the writer's queue now, their bytes, and the most at once.
     queue: AtomicU64,
+    queue_bytes: AtomicU64,
     queue_peak: AtomicU64,
     write: Timed,
     get_blob: Timed,
@@ -513,6 +544,7 @@ static COUNTS: Counts = Counts {
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
+    queue_bytes: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
     write: Timed::new(),
     get_blob: Timed::new(),
@@ -546,7 +578,7 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+    if WARMING.get().0 && (super::ram_fix_enabled() || kind != "compute") && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
@@ -657,21 +689,42 @@ enum Job {
     Created,
 }
 
+static QUEUE_DRAINED: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
+const QUEUE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const QUEUE_RESUME_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Publishes the blob for this process and, when scoped, for later runs.
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    if super::ram_fix_enabled() && store.entries.is_some() && COUNTS.queue_bytes.load(Relaxed) > QUEUE_MAX_BYTES {
+        let (lock, cvar) = &QUEUE_DRAINED;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let began = Instant::now();
+        while COUNTS.queue_bytes.load(Relaxed) > QUEUE_RESUME_BYTES && began.elapsed() < Duration::from_secs(5) {
+            guard = cvar
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+    let bytes = blob.len() as u64;
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
-    pending.insert(name.to_owned(), blob.clone());
+    let prev = pending.insert(name.to_owned(), blob.clone());
     let Some(dir) = &store.entries else { return };
-    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+    if let Some(prev) = prev {
+        COUNTS.queue_bytes.fetch_sub(prev.len() as u64, Relaxed);
+    } else {
+        COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+    }
+    COUNTS.queue_bytes.fetch_add(bytes, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
-        blob,
+        blob: blob.clone(),
         replace,
     }) {
-        pending.remove(name);
-        COUNTS.queue.fetch_sub(1, Relaxed);
+        drop(pending);
+        forget(&store.pending, name, &blob);
     }
 }
 
@@ -684,9 +737,25 @@ pub(crate) fn queued_writes() -> u64 {
 fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
     if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
-        pending.remove(name);
+        if let Some(removed) = pending.remove(name) {
+            let bytes = removed.len() as u64;
+            let prev = COUNTS.queue_bytes.fetch_sub(bytes, Relaxed);
+            COUNTS.queue.fetch_sub(1, Relaxed);
+            if prev.saturating_sub(bytes) <= QUEUE_RESUME_BYTES {
+                let (lock, cvar) = &QUEUE_DRAINED;
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                cvar.notify_all();
+            }
+        }
     }
-    COUNTS.queue.fetch_sub(1, Relaxed);
+}
+
+pub(crate) fn queue_stats() -> (u64, u64, u64) {
+    (
+        COUNTS.queue.load(Relaxed),
+        COUNTS.queue_bytes.load(Relaxed),
+        COUNTS.written.load(Relaxed),
+    )
 }
 
 /// Sends `job` to the writer, started on first use; whether it went.
@@ -695,11 +764,14 @@ fn send(job: Job) -> bool {
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
         let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            // Below the title's threads and ours that it waits for, unless
+            // draining the bounded queue during precompilation.
+            if !super::ram_fix_enabled() {
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
             }
             for job in jobs {
                 match job {

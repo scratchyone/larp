@@ -573,7 +573,7 @@ pub(crate) fn bound(this: This) {
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
-pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -585,7 +585,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// pixel stage that kills by the mask where it has none, and the sample mask
 /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
 /// `None` while it is being made, or if it cannot be made.
-pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn quad_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -995,6 +995,24 @@ pub fn holding_input() -> bool {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+pub use host::run_blob_compiler;
+
+/// Whether the pipeline RAM fix (isolated compute blob compilation during
+/// precompilation, bounded resident PSO LRU cache, and bounded blob writer
+/// queue) is enabled. Defaults to on; `LARP_PIPELINE_RAM_FIX=0` (or
+/// `false`/`off`) restores the previous behavior.
+pub(crate) fn ram_fix_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_ram_fix(std::env::var("LARP_PIPELINE_RAM_FIX").ok().as_deref()))
+}
+
+pub(crate) fn parse_ram_fix(raw: Option<&str>) -> bool {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "false" | "off" | "no") => false,
+        _ => true,
+    }
 }
 
 /// Before the host device is made (`blobs::prepare_host`).

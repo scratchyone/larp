@@ -72,6 +72,7 @@ pub use larp_gpu::streamed;
 pub use larp_gpu::tablefill;
 pub use larp_gpu::texevents;
 pub use larp_gpu::wcheap;
+pub use larp_gpu::pipeline::run_blob_compiler;
 
 use larp_loader::{ImportResolver, Provenance, Resolution};
 use larp_pe::ImportSymbol;
