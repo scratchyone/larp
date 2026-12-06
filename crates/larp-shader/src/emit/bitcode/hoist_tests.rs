@@ -5,7 +5,7 @@
 //! (`LARP_LL_DIR`, ignored by default).
 
 use super::interp::{check_dominance, run};
-use super::opt::{HOIST, MODULE};
+use super::opt::{CFG, HOIST, MODULE};
 use super::{Attr, Bin, Module, Term, Ty, V, pred};
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_TABLES};
 
@@ -353,10 +353,19 @@ fn hoisted_programs_compute_the_same() {
     let mut total_after = 0;
     for seed in 0..400u64 {
         let original = Gen::program(seed);
+        // [`CFG`] merges blocks (fewer entered); it has its own check below
+        // and in `cfg_tests`.
         let mut without = Gen::program(seed);
-        without.optimise(MODULE & !HOIST);
+        without.optimise(MODULE & !HOIST & !CFG);
         let mut with = Gen::program(seed);
-        with.optimise(MODULE);
+        with.optimise(MODULE & !CFG);
+        let mut full = Gen::program(seed);
+        full.optimise(MODULE);
+        check_dominance(&full).unwrap_or_else(|e| panic!("program {seed}: {e}"));
+        for s in 0..24 {
+            super::cfg_tests::same_effects(&run(&original, s, 4000), &run(&full, s, 4000))
+                .unwrap_or_else(|e| panic!("program {seed}: seed {s} (all passes): {e}"));
+        }
         check_dominance(&with).unwrap_or_else(|e| panic!("program {seed}: {e}"));
         same_runs(&original, &with, 24, 4000).unwrap_or_else(|e| panic!("program {seed}: {e}"));
         same_runs(&without, &with, 24, 4000).unwrap_or_else(|e| panic!("program {seed}: {e}"));
@@ -397,7 +406,7 @@ fn a_slot_read_on_both_sides_is_read_once() {
     let original_effects: Vec<_> = (0..8).map(|s| run(&g.m, s, 100)).collect();
     let mut m = g.m;
     let (_, before) = count(&m);
-    m.optimise(MODULE);
+    m.optimise(MODULE & !CFG);
     check_dominance(&m).unwrap();
     let (_, after) = count(&m);
     assert_eq!((before, after), (2, 1));
@@ -435,7 +444,7 @@ fn view_reads_stay_in_their_branch() {
     }
     g.m.terminate(j, Term::Ret);
     let mut m = g.m;
-    m.optimise(MODULE);
+    m.optimise(MODULE & !CFG);
     let reads_in = |b: usize| {
         m.blocks[b]
             .body
@@ -467,6 +476,11 @@ fn translations_compute_the_same() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(MODULE);
+    // the passes the base leaves out (`LARP_LL_BASE_OFF`, default HOIST)
+    let base_off: u32 = std::env::var("LARP_LL_BASE_OFF")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(HOIST);
     std::fs::create_dir_all(&out).unwrap();
     let mut names: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
@@ -498,7 +512,7 @@ fn translations_compute_the_same() {
             }
             _ => unreachable!(),
         };
-        base.optimise(passes & !HOIST);
+        base.optimise(passes & !base_off);
         new.optimise(passes);
         let (ib, tb) = count(&base);
         let (ih, th) = count(&new);
@@ -511,8 +525,17 @@ fn translations_compute_the_same() {
             for s in 0..seeds {
                 let (x, y) = (run(&original, s, 3000), run(&new, s, 3000));
                 finished += usize::from(x.finished);
-                if (x.effects != y.effects) || x.blocks != y.blocks || x.finished != y.finished {
-                    status = format!("seed {s} differs");
+                // [`CFG`] merges blocks: fewer entered, and a run the limit
+                // cut short may get further
+                let differs = if passes & CFG != 0 {
+                    super::cfg_tests::same_effects(&x, &y).err()
+                } else if (x.effects != y.effects) || x.blocks != y.blocks || x.finished != y.finished {
+                    Some(String::new())
+                } else {
+                    None
+                };
+                if let Some(e) = differs {
+                    status = format!("seed {s} differs {e}").replace(',', ";");
                     break;
                 }
             }
