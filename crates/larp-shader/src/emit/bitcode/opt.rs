@@ -45,6 +45,10 @@
 //!   and a `shifted(off, shift)` clamped to `k < 2^31` with `shift <= k`
 //!   is `umin(off, k - shift) + shift`, the same value for every `off`
 //!   (see [`Module::unwrap_shifted`]).
+//! - [`FINITE_MUL`]: eliminates or narrows `v_mul_legacy_f32` zero-guards
+//!   (`select(a == 0 || b == 0, +0.0, a * b)`) whenever sound float interval
+//!   analysis proves `0 * Inf` / `0 * NaN` cannot occur and `-0.0` is either
+//!   impossible or unobservable at every use.
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -81,13 +85,15 @@ pub const WRAP: u32 = 256;
 
 /// How deep [`WRAP`] follows operands for an upper bound.
 const WRAP_DEPTH: u32 = 8;
+/// Eliminates or narrows provably redundant `v_mul_legacy_f32` zero-guards.
+pub const FINITE_MUL: u32 = 512;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | COALESCE | WRAP;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | COALESCE | WRAP | FINITE_MUL;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -500,6 +506,11 @@ impl Module {
                 if !changed {
                     break;
                 }
+            }
+        }
+        if passes & FINITE_MUL != 0 && self.simplify_legacy_mul() {
+            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                self.merge(passes);
             }
         }
         if passes & DEAD != 0 {
@@ -2168,6 +2179,847 @@ impl Module {
 
         any_changed
     }
+
+    fn float_k(&self, v: V) -> Option<f32> {
+        let V::Const(i) = v else { return None };
+        let (_, Const::Float(bits)) = &self.consts[i as usize] else {
+            return None;
+        };
+        Some(f32::from_bits(*bits))
+    }
+
+    fn float_bits_k(&self, v: V) -> Option<u32> {
+        let V::Const(i) = v else { return None };
+        let (_, Const::Float(bits)) = &self.consts[i as usize] else {
+            return None;
+        };
+        Some(*bits)
+    }
+
+    /// [`FINITE_MUL`]: eliminates or narrows `v_mul_legacy_f32` zero-guards
+    /// (`select(a == 0 || b == 0, +0.0, a * b)`) whenever sound float interval
+    /// analysis proves `0 * Inf` / `0 * NaN` cannot occur and `-0.0` is either
+    /// impossible or unobservable at every use.
+    fn simplify_legacy_mul(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+
+        #[derive(Clone, Copy)]
+        struct FBound {
+            lo: f32,
+            hi: f32,
+            no_nan: bool,
+            /// Guaranteed not to hold the IEEE `-0.0` bit pattern (`0x8000_0000`).
+            no_neg_zero: bool,
+        }
+        impl FBound {
+            const UNKNOWN: Self = Self {
+                lo: f32::NEG_INFINITY,
+                hi: f32::INFINITY,
+                no_nan: false,
+                no_neg_zero: false,
+            };
+            fn exact_bits(bits: u32) -> Self {
+                let x = f32::from_bits(bits);
+                if x.is_nan() {
+                    Self {
+                        lo: f32::NEG_INFINITY,
+                        hi: f32::INFINITY,
+                        no_nan: false,
+                        no_neg_zero: true,
+                    }
+                } else {
+                    Self {
+                        lo: x,
+                        hi: x,
+                        no_nan: true,
+                        no_neg_zero: bits != 0x8000_0000,
+                    }
+                }
+            }
+            fn is_finite(self) -> bool {
+                self.no_nan && self.lo.is_finite() && self.hi.is_finite()
+            }
+            fn is_nonzero(self) -> bool {
+                // Require normal magnitude (`>= f32::MIN_POSITIVE`) so host FTZ
+                // flushing denormals to zero cannot make `fcmp oeq(x, 0.0)` true.
+                self.no_nan && (self.lo >= f32::MIN_POSITIVE || self.hi <= -f32::MIN_POSITIVE)
+            }
+            fn can_be_pos_zero(self) -> bool {
+                !self.no_nan || (self.lo <= 0.0 && self.hi >= 0.0)
+            }
+            fn can_be_neg_zero(self) -> bool {
+                !self.no_neg_zero && (!self.no_nan || (self.lo <= 0.0 && self.hi >= 0.0))
+            }
+            fn can_be_neg(self) -> bool {
+                !self.no_nan || self.lo < 0.0 || self.can_be_neg_zero()
+            }
+            fn can_be_pos(self) -> bool {
+                !self.no_nan || self.hi > 0.0 || self.can_be_pos_zero()
+            }
+            fn join(self, other: Self) -> Self {
+                Self {
+                    lo: self.lo.min(other.lo),
+                    hi: self.hi.max(other.hi),
+                    no_nan: self.no_nan && other.no_nan,
+                    no_neg_zero: self.no_neg_zero && other.no_neg_zero,
+                }
+            }
+        }
+
+        let tree = self.dominator_tree();
+        let n_insts = self.insts.len();
+        let mut bounds = vec![FBound::UNKNOWN; n_insts];
+        let mut computed = vec![false; n_insts];
+
+        let is_float_ty = |m: &Self, ty: Ty| {
+            matches!(m.types.get(ty.0 as usize), Some(TypeDef::Float))
+        };
+        let get_bound = |m: &Self, bounds: &[FBound], v: V| -> FBound {
+            match v {
+                V::Const(c) => match m.consts.get(c as usize).map(|x| &x.1) {
+                    Some(Const::Float(bits)) => FBound::exact_bits(*bits),
+                    _ => FBound::UNKNOWN,
+                },
+                V::Inst(i) => bounds[i as usize],
+                _ => FBound::UNKNOWN,
+            }
+        };
+
+        let mul_bound = |a: FBound, b: FBound| -> FBound {
+            if !(a.is_finite() && b.is_finite()) {
+                return FBound::UNKNOWN;
+            }
+            let corners = [
+                f64::from(a.lo) * f64::from(b.lo),
+                f64::from(a.lo) * f64::from(b.hi),
+                f64::from(a.hi) * f64::from(b.lo),
+                f64::from(a.hi) * f64::from(b.hi),
+            ];
+            let lo = corners.iter().copied().fold(f64::INFINITY, f64::min) as f32;
+            let hi = corners.iter().copied().fold(f64::NEG_INFINITY, f64::max) as f32;
+            if lo.is_finite() && hi.is_finite() {
+                let no_neg_zero = lo > 0.0
+                    || hi < 0.0
+                    || (!a.can_be_neg() && !b.can_be_neg())
+                    || (a.hi < 0.0 && b.hi < 0.0);
+                FBound {
+                    lo,
+                    hi,
+                    no_nan: true,
+                    no_neg_zero,
+                }
+            } else {
+                FBound::UNKNOWN
+            }
+        };
+
+        let add_bound = |a: FBound, b: FBound| -> FBound {
+            if !(a.is_finite() && b.is_finite()) {
+                return FBound::UNKNOWN;
+            }
+            let lo = (f64::from(a.lo) + f64::from(b.lo)) as f32;
+            let hi = (f64::from(a.hi) + f64::from(b.hi)) as f32;
+            if lo.is_finite() && hi.is_finite() {
+                // In IEEE 754 round-to-nearest-even, `x + y` is `-0.0` only when
+                // both `x == -0.0` and `y == -0.0`.
+                let no_neg_zero = lo > 0.0 || hi < 0.0 || a.no_neg_zero || b.no_neg_zero;
+                FBound {
+                    lo,
+                    hi,
+                    no_nan: true,
+                    no_neg_zero,
+                }
+            } else {
+                FBound::UNKNOWN
+            }
+        };
+
+        // Recognises `lower.rs::max_min`'s signed-zero fixup:
+        // `select(eq(and(or(ia, ib), 0x7fff_ffff), 0), bitcast(and|or(ia, ib)), FMax|FMin(a, b))`,
+        // including after `FOLD` simplifies `or(ia, 0) -> ia` and `bitcast(0) -> +0.0`.
+        let is_max_min_zero_fixup = |m: &Self, cond: V, t: V, f: V| -> Option<(bool, V, V)> {
+            let V::Inst(fi) = f else { return None };
+            let Op::Call(ff, ref fargs) = m.insts[fi as usize].op else {
+                return None;
+            };
+            if fargs.len() != 3 || m.funcs[ff as usize].name != "dx.op.binary.f32" {
+                return None;
+            }
+            let is_max = match m.int_k(fargs[0]) {
+                Some((_, 35)) => true,
+                Some((_, 36)) => false,
+                _ => return None,
+            };
+            let t_ok = match t {
+                V::Inst(ti) => matches!(m.insts[ti as usize].op, Op::Cast(Cast::Bitcast, _)),
+                _ => matches!(m.float_bits_k(t), Some(0 | 0x8000_0000)),
+            };
+            if !t_ok {
+                return None;
+            }
+            let V::Inst(ci) = cond else { return None };
+            let Op::Cmp(pred::EQ, lhs, rhs) = m.insts[ci as usize].op else {
+                return None;
+            };
+            let masked = if m.int_k(rhs) == Some((32, 0)) {
+                lhs
+            } else if m.int_k(lhs) == Some((32, 0)) {
+                rhs
+            } else {
+                return None;
+            };
+            let V::Inst(mi) = masked else { return None };
+            let Op::Bin(Bin::And, m1, m2) = m.insts[mi as usize].op else {
+                return None;
+            };
+            let inner = if m.int_k(m2) == Some((32, 0x7FFF_FFFF)) {
+                m1
+            } else if m.int_k(m1) == Some((32, 0x7FFF_FFFF)) {
+                m2
+            } else {
+                return None;
+            };
+            let matches_arg = |iv: V, fv: V| -> bool {
+                if let (Some((32, ibits)), Some(fbits)) = (m.int_k(iv), m.float_bits_k(fv)) {
+                    return ibits as u32 == fbits;
+                }
+                let V::Inst(bi) = iv else { return false };
+                matches!(m.insts[bi as usize].op, Op::Cast(Cast::Bitcast, src) if src == fv)
+            };
+            let matched = if let V::Inst(oi) = inner
+                && let Op::Bin(Bin::Or, ia, ib) = m.insts[oi as usize].op
+            {
+                (matches_arg(ia, fargs[1]) && matches_arg(ib, fargs[2]))
+                    || (matches_arg(ia, fargs[2]) && matches_arg(ib, fargs[1]))
+            } else {
+                // `FOLD` collapsed `or(ia, 0)` to `ia` when the other operand is `+0.0`.
+                (matches_arg(inner, fargs[1]) && m.float_bits_k(fargs[2]) == Some(0))
+                    || (matches_arg(inner, fargs[2]) && m.float_bits_k(fargs[1]) == Some(0))
+            };
+            if matched {
+                Some((is_max, fargs[1], fargs[2]))
+            } else {
+                None
+            }
+        };
+
+        // Pass 1: propagate sound float intervals in RPO.
+        for &b in &tree.order {
+            for &p in &self.blocks[b].phis {
+                let ty = self.insts[p as usize].ty;
+                if is_float_ty(self, ty)
+                    && let Op::Phi(ref inc) = self.insts[p as usize].op
+                    && !inc.is_empty()
+                {
+                    let mut acc: Option<FBound> = None;
+                    let mut all_ready = true;
+                    for &(v, _) in inc {
+                        if let V::Inst(vi) = v
+                            && !computed[vi as usize]
+                        {
+                            all_ready = false;
+                            break;
+                        }
+                        let vb = get_bound(self, &bounds, v);
+                        acc = Some(match acc {
+                            Some(cur) => cur.join(vb),
+                            None => vb,
+                        });
+                    }
+                    if all_ready && let Some(ab) = acc {
+                        bounds[p as usize] = ab;
+                    }
+                }
+                computed[p as usize] = true;
+            }
+            for &i in &self.blocks[b].body {
+                let ty = self.insts[i as usize].ty;
+                if is_float_ty(self, ty) {
+                    let bnd = match &self.insts[i as usize].op {
+                        Op::Cast(Cast::UiToFp, x) => match self.int_bits(self.type_of(*x)) {
+                            Some(bits) if bits <= 64 => {
+                                let hi = if bits == 64 {
+                                    u64::MAX as f32
+                                } else {
+                                    ((1u64 << bits) - 1) as f32
+                                };
+                                FBound {
+                                    lo: 0.0,
+                                    hi,
+                                    no_nan: true,
+                                    no_neg_zero: true,
+                                }
+                            }
+                            _ => FBound::UNKNOWN,
+                        },
+                        Op::Cast(Cast::SiToFp, x) => match self.int_bits(self.type_of(*x)) {
+                            Some(bits) if (1..=64).contains(&bits) => {
+                                let (lo, hi) = if bits == 64 {
+                                    (i64::MIN as f32, i64::MAX as f32)
+                                } else {
+                                    (-(1i64 << (bits - 1)) as f32, ((1i64 << (bits - 1)) - 1) as f32)
+                                };
+                                FBound {
+                                    lo,
+                                    hi,
+                                    no_nan: true,
+                                    no_neg_zero: true,
+                                }
+                            }
+                            _ => FBound::UNKNOWN,
+                        },
+                        Op::Bin(Bin::Add, a, b) => {
+                            add_bound(get_bound(self, &bounds, *a), get_bound(self, &bounds, *b))
+                        }
+                        Op::Bin(Bin::Sub, a, b) => {
+                            let ba = get_bound(self, &bounds, *a);
+                            let bb = get_bound(self, &bounds, *b);
+                            if self.float_bits_k(*a) == Some(0x8000_0000) {
+                                // Negation: -0.0 - x flips the sign bit of x.
+                                FBound {
+                                    lo: -bb.hi,
+                                    hi: -bb.lo,
+                                    no_nan: bb.no_nan,
+                                    no_neg_zero: bb.is_nonzero(),
+                                }
+                            } else {
+                                let neg_b = FBound {
+                                    lo: -bb.hi,
+                                    hi: -bb.lo,
+                                    no_nan: bb.no_nan,
+                                    no_neg_zero: bb.is_nonzero(),
+                                };
+                                add_bound(ba, neg_b)
+                            }
+                        }
+                        Op::Bin(Bin::Mul, a, b) => {
+                            mul_bound(get_bound(self, &bounds, *a), get_bound(self, &bounds, *b))
+                        }
+                        Op::Bin(Bin::SDiv, a, b) => {
+                            let ba = get_bound(self, &bounds, *a);
+                            let bb = get_bound(self, &bounds, *b);
+                            if ba.is_finite() && bb.is_finite() && bb.is_nonzero() {
+                                let corners = [
+                                    f64::from(ba.lo) / f64::from(bb.lo),
+                                    f64::from(ba.lo) / f64::from(bb.hi),
+                                    f64::from(ba.hi) / f64::from(bb.lo),
+                                    f64::from(ba.hi) / f64::from(bb.hi),
+                                ];
+                                let lo =
+                                    corners.iter().copied().fold(f64::INFINITY, f64::min) as f32;
+                                let hi = corners
+                                    .iter()
+                                    .copied()
+                                    .fold(f64::NEG_INFINITY, f64::max)
+                                    as f32;
+                                if lo.is_finite() && hi.is_finite() {
+                                    let no_neg_zero = lo > 0.0
+                                        || hi < 0.0
+                                        || (!ba.can_be_neg() && bb.lo > 0.0);
+                                    FBound {
+                                        lo,
+                                        hi,
+                                        no_nan: true,
+                                        no_neg_zero,
+                                    }
+                                } else {
+                                    FBound::UNKNOWN
+                                }
+                            } else {
+                                FBound::UNKNOWN
+                            }
+                        }
+                        Op::Select(cond, t, f) => {
+                            if let Some((is_max, a, b)) =
+                                is_max_min_zero_fixup(self, *cond, *t, *f)
+                            {
+                                // `zeros` holds iff both inputs are ±0.0, so the
+                                // numeric interval equals `FMax`/`FMin`'s own bound.
+                                let mut rb = get_bound(self, &bounds, *f);
+                                let ba = get_bound(self, &bounds, a);
+                                let bb = get_bound(self, &bounds, b);
+                                // `max_min(true, a, b)` avoids `-0.0` if its lower bound is
+                                // strictly positive, neither operand can be `-0.0`, or at
+                                // least one operand is guaranteed `>= +0.0` (so `max(x, +0.0)`
+                                // cannot return `-0.0`, whereas `max(x, -1.0)` can).
+                                // `max_min(false, a, b)` produces `-0.0` if either can be `-0.0`.
+                                rb.no_neg_zero = if is_max {
+                                    rb.lo >= f32::MIN_POSITIVE
+                                        || (ba.no_neg_zero && bb.no_neg_zero)
+                                        || (ba.no_neg_zero && ba.lo >= 0.0)
+                                        || (bb.no_neg_zero && bb.lo >= 0.0)
+                                } else {
+                                    rb.hi <= -f32::MIN_POSITIVE || (ba.no_neg_zero && bb.no_neg_zero)
+                                };
+                                rb
+                            } else {
+                                get_bound(self, &bounds, *t).join(get_bound(self, &bounds, *f))
+                            }
+                        }
+                        Op::Call(f, args) => {
+                            let name = self.funcs[*f as usize].name.as_str();
+                            let op = args.first().and_then(|&v| self.int_k(v)).map(|k| k.1);
+                            match (name, op) {
+                                // Saturate: always in [+0.0, 1.0], absorbs NaN/Inf.
+                                ("dx.op.unary.f32", Some(7)) => FBound {
+                                    lo: 0.0,
+                                    hi: 1.0,
+                                    no_nan: true,
+                                    no_neg_zero: true,
+                                },
+                                // FAbs: clears the sign bit.
+                                ("dx.op.unary.f32", Some(6)) if args.len() == 2 => {
+                                    let a = get_bound(self, &bounds, args[1]);
+                                    if !a.no_nan {
+                                        FBound {
+                                            lo: f32::NEG_INFINITY,
+                                            hi: f32::INFINITY,
+                                            no_nan: false,
+                                            no_neg_zero: true,
+                                        }
+                                    } else if a.lo >= 0.0 {
+                                        FBound {
+                                            no_neg_zero: true,
+                                            ..a
+                                        }
+                                    } else if a.hi <= 0.0 {
+                                        FBound {
+                                            lo: -a.hi,
+                                            hi: -a.lo,
+                                            no_nan: true,
+                                            no_neg_zero: true,
+                                        }
+                                    } else {
+                                        FBound {
+                                            lo: 0.0,
+                                            hi: (-a.lo).max(a.hi),
+                                            no_nan: true,
+                                            no_neg_zero: true,
+                                        }
+                                    }
+                                }
+                                // Cos / Sin of finite input: [-1, 1]
+                                ("dx.op.unary.f32", Some(12 | 13)) if args.len() == 2 => {
+                                    if get_bound(self, &bounds, args[1]).is_finite() {
+                                        FBound {
+                                            lo: -1.0,
+                                            hi: 1.0,
+                                            no_nan: true,
+                                            no_neg_zero: false,
+                                        }
+                                    } else {
+                                        FBound::UNKNOWN
+                                    }
+                                }
+                                // Exp (2^x): strictly positive (or +0.0 on underflow)
+                                ("dx.op.unary.f32", Some(21)) if args.len() == 2 => {
+                                    let a = get_bound(self, &bounds, args[1]);
+                                    if a.is_finite() && a.hi <= 126.0 {
+                                        let lo = a.lo.exp2();
+                                        let hi = a.hi.exp2();
+                                        if lo.is_finite() && hi.is_finite() {
+                                            FBound {
+                                                lo,
+                                                hi,
+                                                no_nan: true,
+                                                no_neg_zero: true,
+                                            }
+                                        } else {
+                                            FBound::UNKNOWN
+                                        }
+                                    } else {
+                                        FBound::UNKNOWN
+                                    }
+                                }
+                                // Frc (fract) of finite input: [+0.0, 1.0]
+                                ("dx.op.unary.f32", Some(22)) if args.len() == 2 => {
+                                    if get_bound(self, &bounds, args[1]).is_finite() {
+                                        FBound {
+                                            lo: 0.0,
+                                            hi: 1.0,
+                                            no_nan: true,
+                                            no_neg_zero: true,
+                                        }
+                                    } else {
+                                        FBound::UNKNOWN
+                                    }
+                                }
+                                // Log2 of strictly positive finite input
+                                ("dx.op.unary.f32", Some(23)) if args.len() == 2 => {
+                                    let a = get_bound(self, &bounds, args[1]);
+                                    if a.is_finite() && a.lo > 0.0 {
+                                        FBound {
+                                            lo: a.lo.log2(),
+                                            hi: a.hi.log2(),
+                                            no_nan: true,
+                                            no_neg_zero: true,
+                                        }
+                                    } else {
+                                        FBound::UNKNOWN
+                                    }
+                                }
+                                // Sqrt of non-negative finite input
+                                ("dx.op.unary.f32", Some(24)) if args.len() == 2 => {
+                                    let a = get_bound(self, &bounds, args[1]);
+                                    if a.is_finite() && a.lo >= 0.0 {
+                                        FBound {
+                                            lo: a.lo.sqrt(),
+                                            hi: a.hi.sqrt(),
+                                            no_nan: true,
+                                            no_neg_zero: a.no_neg_zero,
+                                        }
+                                    } else {
+                                        FBound::UNKNOWN
+                                    }
+                                }
+                                // Rsqrt of strictly positive finite input
+                                ("dx.op.unary.f32", Some(25)) if args.len() == 2 => {
+                                    let a = get_bound(self, &bounds, args[1]);
+                                    if a.is_finite() && a.lo > 0.0 {
+                                        let lo = 1.0 / a.hi.sqrt();
+                                        let hi = 1.0 / a.lo.sqrt();
+                                        if lo.is_finite() && hi.is_finite() {
+                                            FBound {
+                                                lo,
+                                                hi,
+                                                no_nan: true,
+                                                no_neg_zero: true,
+                                            }
+                                        } else {
+                                            FBound::UNKNOWN
+                                        }
+                                    } else {
+                                        FBound::UNKNOWN
+                                    }
+                                }
+                                // Rounding ops preserve finiteness.
+                                ("dx.op.unary.f32", Some(code @ 26..=29)) if args.len() == 2 => {
+                                    let a = get_bound(self, &bounds, args[1]);
+                                    if a.is_finite() {
+                                        let lo = a.lo.floor();
+                                        let hi = a.hi.ceil();
+                                        if lo.is_finite() && hi.is_finite() {
+                                            // `Round_ne` (26), `Round_pi` (28, ceil) and `Round_z`
+                                            // (29, trunc) map inputs in `(-1, 0)` to `-0.0`; only
+                                            // `Round_ni` (27, floor) preserves `no_neg_zero` for
+                                            // negative inputs.
+                                            let no_neg_zero = lo >= f32::MIN_POSITIVE
+                                                || hi <= -f32::MIN_POSITIVE
+                                                || (a.no_neg_zero && (code == 27 || a.lo >= 0.0));
+                                            FBound {
+                                                lo,
+                                                hi,
+                                                no_nan: true,
+                                                no_neg_zero,
+                                            }
+                                        } else {
+                                            FBound::UNKNOWN
+                                        }
+                                    } else {
+                                        FBound::UNKNOWN
+                                    }
+                                }
+                                // FMax (IEEE maxNum: skips NaN if other arg is non-NaN)
+                                ("dx.op.binary.f32", Some(35)) if args.len() == 3 => {
+                                    let a = get_bound(self, &bounds, args[1]);
+                                    let b = get_bound(self, &bounds, args[2]);
+                                    let no_nan = a.no_nan || b.no_nan;
+                                    let lo = match (a.no_nan, b.no_nan) {
+                                        (true, true) => a.lo.max(b.lo),
+                                        (true, false) => a.lo,
+                                        (false, true) => b.lo,
+                                        (false, false) => f32::NEG_INFINITY,
+                                    };
+                                    let hi = a.hi.max(b.hi);
+                                    let no_neg_zero = lo > 0.0 || (a.no_neg_zero && b.no_neg_zero);
+                                    FBound {
+                                        lo,
+                                        hi,
+                                        no_nan,
+                                        no_neg_zero,
+                                    }
+                                }
+                                // FMin (IEEE minNum: skips NaN if other arg is non-NaN)
+                                ("dx.op.binary.f32", Some(36)) if args.len() == 3 => {
+                                    let a = get_bound(self, &bounds, args[1]);
+                                    let b = get_bound(self, &bounds, args[2]);
+                                    let no_nan = a.no_nan || b.no_nan;
+                                    let hi = match (a.no_nan, b.no_nan) {
+                                        (true, true) => a.hi.min(b.hi),
+                                        (true, false) => a.hi,
+                                        (false, true) => b.hi,
+                                        (false, false) => f32::INFINITY,
+                                    };
+                                    let lo = a.lo.min(b.lo);
+                                    let no_neg_zero = hi < 0.0 || (a.no_neg_zero && b.no_neg_zero);
+                                    FBound {
+                                        lo,
+                                        hi,
+                                        no_nan,
+                                        no_neg_zero,
+                                    }
+                                }
+                                // FMad(a, b, c)
+                                ("dx.op.tertiary.f32", Some(46)) if args.len() == 4 => {
+                                    let a = get_bound(self, &bounds, args[1]);
+                                    let b = get_bound(self, &bounds, args[2]);
+                                    let c = get_bound(self, &bounds, args[3]);
+                                    add_bound(mul_bound(a, b), c)
+                                }
+                                _ => FBound::UNKNOWN,
+                            }
+                        }
+                        _ => FBound::UNKNOWN,
+                    };
+                    bounds[i as usize] = bnd;
+                }
+                computed[i as usize] = true;
+            }
+        }
+
+        // Pass 2: track downstream sink properties for each f32 instruction:
+        // - `all_nan_zero_sink`: every use maps NaN, -0.0 and +0.0 identically
+        //   (`Saturate(v)` or `FMax(v, k)` where `k > 0.0` is finite).
+        // - `all_neg_zero_insensitive`: every use produces bit-identical output
+        //   for `-0.0` and `+0.0` (so eliminating a guard only needs NaN safety).
+        let mut has_use = vec![false; n_insts];
+        let mut all_nan_zero_sink = vec![true; n_insts];
+        let mut all_neg_zero_insensitive = vec![true; n_insts];
+        for b in 0..self.blocks.len() {
+            for &p in &self.blocks[b].phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(s) = v {
+                        has_use[s as usize] = true;
+                        all_nan_zero_sink[s as usize] = false;
+                        all_neg_zero_insensitive[s as usize] = false;
+                    }
+                });
+            }
+            for &j in &self.blocks[b].body {
+                let op = &self.insts[j as usize].op;
+                let check_use = |target: u32| -> (bool, bool) {
+                    match op {
+                        // Float comparisons treat -0.0 and +0.0 identically.
+                        Op::Cmp(p, _, _) if *p <= pred::TRUE => (false, true),
+                        // IEEE 754 RNE: `(-0.0) + c == (+0.0) + c` iff `c != -0.0`.
+                        Op::Bin(Bin::Add, x, y) if is_float_ty(self, self.insts[j as usize].ty) => {
+                            let other = if *x == V::Inst(target) {
+                                Some(*y)
+                            } else if *y == V::Inst(target) {
+                                Some(*x)
+                            } else {
+                                None
+                            };
+                            let nz = other
+                                .is_some_and(|o| o != V::Inst(target) && get_bound(self, &bounds, o).no_neg_zero);
+                            (false, nz)
+                        }
+                        // `(-0.0) - c == (+0.0) - c` iff `c != +0.0` (i.e. `c` is nonzero);
+                        // `c - (-0.0) == c - (+0.0)` iff `c != -0.0`.
+                        Op::Bin(Bin::Sub, x, y) if is_float_ty(self, self.insts[j as usize].ty) => {
+                            let nz = if *x == V::Inst(target) && *y != V::Inst(target) {
+                                get_bound(self, &bounds, *y).is_nonzero()
+                            } else if *y == V::Inst(target) && *x != V::Inst(target) {
+                                get_bound(self, &bounds, *x).no_neg_zero
+                            } else {
+                                false
+                            };
+                            (false, nz)
+                        }
+                        Op::Call(f, args) => {
+                            let name = self.funcs[*f as usize].name.as_str();
+                            let code = args.first().and_then(|&v| self.int_k(v)).map(|k| k.1);
+                            match (name, code) {
+                                // Saturate: maps NaN, -0.0 and +0.0 to +0.0.
+                                ("dx.op.unary.f32", Some(7)) if args.len() == 2 => {
+                                    let m = args[1] == V::Inst(target);
+                                    (m, m)
+                                }
+                                // FAbs, Cos, Exp: identical on -0.0 and +0.0.
+                                ("dx.op.unary.f32", Some(6 | 12 | 21)) if args.len() == 2 => {
+                                    (false, args[1] == V::Inst(target))
+                                }
+                                // FMax(v, k) with strictly positive finite k:
+                                // maps NaN, -0.0 and +0.0 all to k.
+                                ("dx.op.binary.f32", Some(35)) if args.len() == 3 => {
+                                    let other = if args[1] == V::Inst(target) {
+                                        Some(args[2])
+                                    } else if args[2] == V::Inst(target) {
+                                        Some(args[1])
+                                    } else {
+                                        None
+                                    };
+                                    let pos = other.is_some_and(|o| {
+                                        self.float_k(o).is_some_and(|k| k.is_finite() && k > 0.0)
+                                    });
+                                    (pos, pos)
+                                }
+                                // FMad(a, b, c) where target is c and a*b cannot be -0.0.
+                                ("dx.op.tertiary.f32", Some(46)) if args.len() == 4 => {
+                                    let nz = args[3] == V::Inst(target)
+                                        && args[1] != V::Inst(target)
+                                        && args[2] != V::Inst(target)
+                                        && mul_bound(
+                                            get_bound(self, &bounds, args[1]),
+                                            get_bound(self, &bounds, args[2]),
+                                        )
+                                        .no_neg_zero;
+                                    (false, nz)
+                                }
+                                _ => (false, false),
+                            }
+                        }
+                        _ => (false, false),
+                    }
+                };
+                for_each_operand(op, |v| {
+                    if let V::Inst(s) = v {
+                        has_use[s as usize] = true;
+                        let (nan_sink, nz_insens) = check_use(s);
+                        if !nan_sink {
+                            all_nan_zero_sink[s as usize] = false;
+                        }
+                        if !nz_insens {
+                            all_neg_zero_insensitive[s as usize] = false;
+                        }
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(s), _, _)) = self.blocks[b].term {
+                has_use[s as usize] = true;
+                all_nan_zero_sink[s as usize] = false;
+                all_neg_zero_insensitive[s as usize] = false;
+            }
+        }
+
+        // Helper: matches `fcmp oeq float x, 0.0` (either operand order), returns `x`.
+        let is_zero_f32 = |m: &Self, v: V| -> bool {
+            m.float_k(v).is_some_and(|k| k == 0.0 && !k.is_nan())
+        };
+        let oeq_zero_of = |m: &Self, v: V| -> Option<V> {
+            let V::Inst(ci) = v else { return None };
+            let Op::Cmp(p, x, y) = m.insts[ci as usize].op else {
+                return None;
+            };
+            if p != pred::OEQ {
+                return None;
+            }
+            if is_zero_f32(m, y) {
+                Some(x)
+            } else if is_zero_f32(m, x) {
+                Some(y)
+            } else {
+                None
+            }
+        };
+
+        // Pass 3: simplify or eliminate provably redundant legacy_mul guards.
+        let mut repl: Vec<Option<V>> = vec![None; n_insts];
+        let mut changed = false;
+
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                let Op::Select(cond, t_v, f_v) = self.insts[i as usize].op else {
+                    continue;
+                };
+                // Only match `select(cond, +0.0, a * b)`.
+                if !is_float_ty(self, self.insts[i as usize].ty)
+                    || self.float_bits_k(t_v) != Some(0)
+                {
+                    continue;
+                }
+                let V::Inst(mi) = f_v else { continue };
+                let Op::Bin(Bin::Mul, a, b_op) = self.insts[mi as usize].op else {
+                    continue;
+                };
+
+                enum GuardKind {
+                    Both(V, V), // (cmp_a, cmp_b)
+                    SingleA,    // cond == oeq(a, 0)
+                    SingleB,    // cond == oeq(b_op, 0)
+                }
+                let guard = if let Some(x) = oeq_zero_of(self, cond) {
+                    if x == a {
+                        Some(GuardKind::SingleA)
+                    } else if x == b_op {
+                        Some(GuardKind::SingleB)
+                    } else {
+                        None
+                    }
+                } else if let V::Inst(oi) = cond
+                    && let Op::Bin(Bin::Or, c1, c2) = self.insts[oi as usize].op
+                    && let (Some(x1), Some(x2)) = (oeq_zero_of(self, c1), oeq_zero_of(self, c2))
+                {
+                    if x1 == a && x2 == b_op {
+                        Some(GuardKind::Both(c1, c2))
+                    } else if x1 == b_op && x2 == a {
+                        Some(GuardKind::Both(c2, c1))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let Some(guard) = guard else { continue };
+
+                let ba = get_bound(self, &bounds, a);
+                let bb = get_bound(self, &bounds, b_op);
+
+                // Can `a == 0` produce a different result from `a * b`?
+                // (Either `b` may be Inf/NaN -> `NaN != +0.0`, or `a * b` may be `-0.0`
+                // while a downstream user can observe `-0.0` vs `+0.0`.)
+                let nz_ok = has_use[i as usize] && all_neg_zero_insensitive[i as usize];
+                let a_zero_neg_zero =
+                    !nz_ok && ((ba.can_be_pos_zero() && bb.can_be_neg()) || (ba.can_be_neg_zero() && bb.can_be_pos()));
+                let b_zero_neg_zero =
+                    !nz_ok && ((bb.can_be_pos_zero() && ba.can_be_neg()) || (bb.can_be_neg_zero() && ba.can_be_pos()));
+
+                let a_zero_danger = !ba.is_nonzero() && (!bb.is_finite() || a_zero_neg_zero);
+                let b_zero_danger = !bb.is_nonzero() && (!ba.is_finite() || b_zero_neg_zero);
+                let sink_safe = has_use[i as usize] && all_nan_zero_sink[i as usize];
+
+                let fully_safe = sink_safe
+                    || (!a_zero_danger && !b_zero_danger)
+                    || matches!(guard, GuardKind::SingleA) && !a_zero_danger
+                    || matches!(guard, GuardKind::SingleB) && !b_zero_danger;
+
+                if fully_safe {
+                    repl[i as usize] = Some(f_v);
+                    changed = true;
+                } else if let GuardKind::Both(cmp_a, cmp_b) = guard {
+                    if !a_zero_danger {
+                        self.insts[i as usize].op = Op::Select(cmp_b, t_v, f_v);
+                        changed = true;
+                    } else if !b_zero_danger {
+                        self.insts[i as usize].op = Op::Select(cmp_a, t_v, f_v);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if changed && repl.iter().any(Option::is_some) {
+            for b in 0..self.blocks.len() {
+                for &p in &self.blocks[b].phis {
+                    map_operands(&mut self.insts[p as usize].op, |v| resolve(&repl, v));
+                }
+                for &i in &self.blocks[b].body {
+                    map_operands(&mut self.insts[i as usize].op, |v| resolve(&repl, v));
+                }
+                if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
+                    self.blocks[b].term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                }
+                self.blocks[b]
+                    .body
+                    .retain(|&i| repl[i as usize].is_none());
+            }
+        }
+
+        changed
+    }
 }
 
 #[cfg(test)]
@@ -3106,5 +3958,283 @@ mod tests {
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
         );
+    }
+}
+
+#[cfg(test)]
+mod finite_mul_tests {
+    use super::*;
+
+    fn mk_module() -> (Module, usize, Ty, Ty) {
+        let mut m = Module::default();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        m.blocks[b].term = Some(Term::Ret);
+        (m, b, f32t, i32t)
+    }
+
+    fn emit_legacy_mul(m: &mut Module, b: usize, a: V, bb: V) -> V {
+        let mul = m.bin(b, Bin::Mul, a, bb);
+        let zero = m.f32(0);
+        let az = m.cmp(b, pred::OEQ, a, zero);
+        let bz = m.cmp(b, pred::OEQ, bb, zero);
+        let z = m.bin(b, Bin::Or, az, bz);
+        m.select(b, z, zero, mul)
+    }
+
+    fn emit_unary_f32(m: &mut Module, b: usize, f32t: Ty, i32t: Ty, code: u32, x: V) -> V {
+        let ft = m.func_ty(f32t, vec![i32t, f32t]);
+        let fid = m.function("dx.op.unary.f32", ft, Some(Attr::ReadNone), false);
+        let op = m.i32(code);
+        m.call(b, fid, vec![op, x])
+    }
+
+    fn emit_sink(m: &mut Module, b: usize, f32t: Ty, v: V) {
+        let void = m.void();
+        let ft = m.func_ty(void, vec![f32t]);
+        let fid = m.function("sink", ft, None, false);
+        m.call(b, fid, vec![v]);
+    }
+
+    fn emit_unknown_f32(m: &mut Module, b: usize, f32t: Ty, name: &str) -> V {
+        let ft = m.func_ty(f32t, vec![]);
+        let fid = m.function(name, ft, Some(Attr::ReadOnly), false);
+        m.call(b, fid, vec![])
+    }
+
+    fn count_selects(m: &Module) -> usize {
+        m.blocks
+            .iter()
+            .flat_map(|blk| &blk.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+            .count()
+    }
+
+    #[test]
+    fn finite_mul_drops_guard_for_nonneg_finite_operands() {
+        let (mut m, b, f32t, i32t) = mk_module();
+        let u0 = emit_unknown_f32(&mut m, b, f32t, "u0");
+        let u1 = emit_unknown_f32(&mut m, b, f32t, "u1");
+        let a = emit_unary_f32(&mut m, b, f32t, i32t, 7, u0); // Saturate -> [+0.0, 1.0]
+        let bb = emit_unary_f32(&mut m, b, f32t, i32t, 7, u1); // Saturate -> [+0.0, 1.0]
+        let res = emit_legacy_mul(&mut m, b, a, bb);
+        emit_sink(&mut m, b, f32t, res);
+
+        assert_eq!(count_selects(&m), 1);
+        m.optimise(DEAD | FOLD | FINITE_MUL);
+        assert_eq!(count_selects(&m), 0, "both inputs are finite non-negative");
+    }
+
+    #[test]
+    fn finite_mul_keeps_guard_when_neg_zero_observable() {
+        let (mut m, b, f32t, i32t) = mk_module();
+        let u0 = emit_unknown_f32(&mut m, b, f32t, "u0");
+        let a = emit_unary_f32(&mut m, b, f32t, i32t, 7, u0); // [+0.0, 1.0]
+        let neg2 = m.f32((-2.0f32).to_bits());
+        let res = emit_legacy_mul(&mut m, b, a, neg2);
+        emit_sink(&mut m, b, f32t, res);
+
+        m.optimise(DEAD | FOLD | FINITE_MUL);
+        // `a == +0.0` gives `+0.0` under legacy_mul vs `-0.0` under plain mul,
+        // and `sink` may inspect raw bits: guard must stay on `a`.
+        assert_eq!(count_selects(&m), 1);
+    }
+
+    #[test]
+    fn finite_mul_drops_guard_when_neg_zero_unobservable_in_fadd() {
+        let (mut m, b, f32t, i32t) = mk_module();
+        let u0 = emit_unknown_f32(&mut m, b, f32t, "u0");
+        let a = emit_unary_f32(&mut m, b, f32t, i32t, 7, u0); // [+0.0, 1.0]
+        let neg2 = m.f32((-2.0f32).to_bits());
+        let prod = emit_legacy_mul(&mut m, b, a, neg2);
+        let one = m.f32(1.0f32.to_bits());
+        let sum = m.bin(b, Bin::Add, prod, one); // (-0.0) + 1.0 == (+0.0) + 1.0
+        emit_sink(&mut m, b, f32t, sum);
+
+        m.optimise(DEAD | FOLD | FINITE_MUL);
+        assert_eq!(count_selects(&m), 0);
+    }
+
+    #[test]
+    fn finite_mul_narrows_one_sided_guard_for_finite_times_unknown() {
+        let (mut m, b, f32t, i32t) = mk_module();
+        let u0 = emit_unknown_f32(&mut m, b, f32t, "u0");
+        let u1 = emit_unknown_f32(&mut m, b, f32t, "u1");
+        let a = emit_unary_f32(&mut m, b, f32t, i32t, 7, u0); // [+0.0, 1.0]
+        let prod = emit_legacy_mul(&mut m, b, a, u1);
+        let one = m.f32(1.0f32.to_bits());
+        let sum = m.bin(b, Bin::Add, prod, one);
+        emit_sink(&mut m, b, f32t, sum);
+
+        m.optimise(DEAD | FOLD | FINITE_MUL);
+        // `a` is finite so `u1 == 0` cannot cause `0 * Inf`; only `a == 0` guard remains.
+        assert_eq!(count_selects(&m), 1);
+        let or_count = m
+            .blocks
+            .iter()
+            .flat_map(|blk| &blk.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Or, ..)))
+            .count();
+        assert_eq!(or_count, 0, "two-sided `or` should narrow to single `oeq(a, 0)`");
+    }
+
+    #[test]
+    fn finite_mul_preserves_guard_for_unknown_times_unknown() {
+        let (mut m, b, f32t, _i32t) = mk_module();
+        let u0 = emit_unknown_f32(&mut m, b, f32t, "u0");
+        let u1 = emit_unknown_f32(&mut m, b, f32t, "u1");
+        let prod = emit_legacy_mul(&mut m, b, u0, u1);
+        emit_sink(&mut m, b, f32t, prod);
+
+        m.optimise(DEAD | FOLD | FINITE_MUL);
+        assert_eq!(count_selects(&m), 1);
+        let or_count = m
+            .blocks
+            .iter()
+            .flat_map(|blk| &blk.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Or, ..)))
+            .count();
+        assert_eq!(or_count, 1, "unknown * unknown must keep full 0*Inf guard");
+    }
+
+    #[test]
+    fn finite_mul_drops_guard_feeding_saturate_sink() {
+        let (mut m, b, f32t, i32t) = mk_module();
+        let u0 = emit_unknown_f32(&mut m, b, f32t, "u0");
+        let u1 = emit_unknown_f32(&mut m, b, f32t, "u1");
+        let prod = emit_legacy_mul(&mut m, b, u0, u1);
+        let sat = emit_unary_f32(&mut m, b, f32t, i32t, 7, prod);
+        emit_sink(&mut m, b, f32t, sat);
+
+        m.optimise(DEAD | FOLD | FINITE_MUL);
+        assert_eq!(count_selects(&m), 0, "Saturate absorbs NaN and -0.0 to +0.0");
+    }
+
+    #[test]
+    fn finite_mul_tracks_max_min_zero_fixup_bounds() {
+        let (mut m, b, f32t, i32t) = mk_module();
+        let u0 = emit_unknown_f32(&mut m, b, f32t, "u0");
+        let bin_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let bin_fn = m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
+        let emit_max_min = |m: &mut Module, is_max: bool, a: V, bb: V| -> V {
+            let op = m.i32(if is_max { 35 } else { 36 });
+            let r = m.call(b, bin_fn, vec![op, a, bb]);
+            let ia = m.cast(b, Cast::Bitcast, a, i32t);
+            let ib = m.cast(b, Cast::Bitcast, bb, i32t);
+            let either = m.bin(b, Bin::Or, ia, ib);
+            let mag = m.i32(0x7FFF_FFFF);
+            let either = m.bin(b, Bin::And, either, mag);
+            let iz = m.i32(0);
+            let zeros = m.cmp(b, pred::EQ, either, iz);
+            let sign = m.bin(b, if is_max { Bin::And } else { Bin::Or }, ia, ib);
+            let signed = m.cast(b, Cast::Bitcast, sign, f32t);
+            m.select(b, zeros, signed, r)
+        };
+        let zero = m.f32(0);
+        let one = m.f32(1.0f32.to_bits());
+        let clamped_lo = emit_max_min(&mut m, true, u0, zero);
+        let clamped = emit_max_min(&mut m, false, clamped_lo, one);
+        let two = m.f32(2.0f32.to_bits());
+        let res = emit_legacy_mul(&mut m, b, clamped, two);
+        emit_sink(&mut m, b, f32t, res);
+
+        // Before: 2 max_min selects + 1 legacy_mul select = 3.
+        assert_eq!(count_selects(&m), 3);
+        m.optimise(DEAD | FOLD | FINITE_MUL);
+        // After: legacy_mul select is gone; only the 2 max_min selects remain.
+        assert_eq!(count_selects(&m), 2);
+    }
+
+    #[test]
+    fn finite_mul_keeps_guard_when_max_min_neg_const_can_return_neg_zero() {
+        // `t = legacy_mul(saturate(x), sin(saturate(y)))` can produce `-0.0`
+        // under plain `fmul`; `max(u, -1.0)` can return `-0.0` when `u == -0.0`,
+        // so `t + max(u, -1.0)` CAN observe `-0.0` vs `+0.0` and must keep the guard.
+        let (mut m, b, f32t, i32t) = mk_module();
+        let x = emit_unknown_f32(&mut m, b, f32t, "x");
+        let y = emit_unknown_f32(&mut m, b, f32t, "y");
+        let u = emit_unknown_f32(&mut m, b, f32t, "u");
+        let bin_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let bin_fn = m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
+        let neg1 = m.f32((-1.0f32).to_bits());
+        let op = m.i32(35);
+        let r = m.call(b, bin_fn, vec![op, u, neg1]);
+        let ia = m.cast(b, Cast::Bitcast, u, i32t);
+        let ib = m.cast(b, Cast::Bitcast, neg1, i32t);
+        let either = m.bin(b, Bin::Or, ia, ib);
+        let mag = m.i32(0x7FFF_FFFF);
+        let either = m.bin(b, Bin::And, either, mag);
+        let iz = m.i32(0);
+        let zeros = m.cmp(b, pred::EQ, either, iz);
+        let sign = m.bin(b, Bin::And, ia, ib);
+        let signed = m.cast(b, Cast::Bitcast, sign, f32t);
+        let max_neg1 = m.select(b, zeros, signed, r);
+
+        let sx = emit_unary_f32(&mut m, b, f32t, i32t, 7, x); // [+0.0, 1.0]
+        let sy = emit_unary_f32(&mut m, b, f32t, i32t, 7, y);
+        let sin_y = emit_unary_f32(&mut m, b, f32t, i32t, 13, sy); // [-1.0, 1.0]
+        let t = emit_legacy_mul(&mut m, b, sx, sin_y);
+        let sum = m.bin(b, Bin::Add, t, max_neg1);
+        emit_sink(&mut m, b, f32t, sum);
+
+        // Before: 1 max_min select + 1 legacy_mul select = 2.
+        assert_eq!(count_selects(&m), 2);
+        m.optimise(DEAD | FOLD | FINITE_MUL);
+        // Both selects must remain.
+        assert_eq!(count_selects(&m), 2, "max(u, -1.0) can be -0.0 so legacy_mul guard must stay");
+    }
+
+    #[test]
+    fn finite_mul_keeps_guard_when_rounding_can_create_neg_zero() {
+        // `frc(sat(u)) - 0.5` has `no_neg_zero = true` and range `[-0.5, 0.5]`,
+        // but `round_ne`/`ceil`/`trunc` of inputs in `(-0.5, 0)` produce `-0.0`.
+        for code in [26u32, 28, 29] {
+            let (mut m, b, f32t, i32t) = mk_module();
+            let x = emit_unknown_f32(&mut m, b, f32t, "x");
+            let u = emit_unknown_f32(&mut m, b, f32t, "u");
+            let sx = emit_unary_f32(&mut m, b, f32t, i32t, 7, x); // [+0.0, 1.0]
+            let neg2 = m.f32((-2.0f32).to_bits());
+            let t = emit_legacy_mul(&mut m, b, sx, neg2);
+
+            let su = emit_unary_f32(&mut m, b, f32t, i32t, 7, u);
+            let fr = emit_unary_f32(&mut m, b, f32t, i32t, 22, su); // [+0.0, 1.0], no_neg_zero
+            let half = m.f32(0.5f32.to_bits());
+            let centered = m.bin(b, Bin::Sub, fr, half); // [-0.5, 0.5], no_neg_zero = true
+            let rounded = emit_unary_f32(&mut m, b, f32t, i32t, code, centered);
+            let sum = m.bin(b, Bin::Add, t, rounded);
+            emit_sink(&mut m, b, f32t, sum);
+
+            m.optimise(DEAD | FOLD | FINITE_MUL);
+            assert_eq!(
+                count_selects(&m),
+                1,
+                "rounding op {code} can produce -0.0 so legacy_mul guard must stay"
+            );
+        }
+    }
+
+    #[test]
+    fn finite_mul_keeps_guard_when_nonzero_bound_is_subnormal() {
+        let (mut m, b, f32t, i32t) = mk_module();
+        let u0 = emit_unknown_f32(&mut m, b, f32t, "u0");
+        let u1 = emit_unknown_f32(&mut m, b, f32t, "u1");
+        let sat = emit_unary_f32(&mut m, b, f32t, i32t, 7, u0); // [0.0, 1.0]
+        let c140 = m.f32(140.0f32.to_bits());
+        let exp_in = m.bin(b, Bin::Sub, sat, c140); // [-140.0, -139.0]
+        // 2^[-140, -139] lies strictly in positive f32 subnormals (may FTZ to 0).
+        let subnorm = emit_unary_f32(&mut m, b, f32t, i32t, 21, exp_in);
+        let prod = emit_legacy_mul(&mut m, b, subnorm, u1);
+        let one = m.f32(1.0f32.to_bits());
+        let sum = m.bin(b, Bin::Add, prod, one);
+        emit_sink(&mut m, b, f32t, sum);
+
+        m.optimise(DEAD | FOLD | FINITE_MUL);
+        // `subnorm` is finite so `u1 == 0` guard can drop, but `subnorm` is
+        // subnormal (< f32::MIN_POSITIVE) so `oeq(subnorm, 0)` MUST stay.
+        assert_eq!(count_selects(&m), 1);
     }
 }

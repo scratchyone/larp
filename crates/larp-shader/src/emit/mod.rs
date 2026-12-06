@@ -192,6 +192,8 @@ pub fn loop_report() -> bool {
 ///   wide loads.
 ///   256 carries of adds that cannot wrap, and clamped shifted buffer
 ///   offsets as one clamp and an add.
+///   512 eliminates or narrows provably redundant `v_mul_legacy_f32`
+///   zero-guards.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
