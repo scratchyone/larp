@@ -101,6 +101,8 @@
         "look.start.fixed_by": "Fixé par {0} : le choix du menu n’est pas utilisé.",
         "look.start.graphics_preset.about": "Applique un préréglage graphique réversible : mise à l’échelle Ultra Performance et textures deux niveaux plus bas. La résolution, la génération d’images, les budgets mémoire et les autres réglages restent inchangés. Appuyez sur A pour appliquer ou restaurer les valeurs précédentes.",
         "look.start.graphics_preset.label": "Préréglage de performances",
+        "look.start.hdr.about": "Active la sortie HDR10 native. Nécessite un écran compatible HDR et le HDR activé dans Windows ; prend effet au redémarrage du jeu.",
+        "look.start.hdr.label": "Sortie HDR",
         "look.start.invert_y.about": "Pousser la souris vers l’avant regarde vers le bas.",
         "look.start.invert_y.label": "Inverser l’axe Y de la souris",
         "look.start.mfg_unlocker.about": "Charge le déblocage de génération multi-images (winmm.dll dans le dossier mfg), pour les cartes sans génération multi-images DLSS. Nécessite les fichiers NVIDIA Streamline (sl.interposer.dll et ses plugins) dans le dossier streamline.",

@@ -101,6 +101,8 @@
         "look.start.fixed_by": "已由 {0} 固定：不使用菜单中的选择。",
         "look.start.graphics_preset.about": "应用可撤销的图形性能预设：超高性能缩放，并将纹理细节降低两级。不会更改分辨率、帧生成、显存预算或其他设置。按 A 应用预设或恢复之前的数值。",
         "look.start.graphics_preset.label": "性能预设",
+        "look.start.hdr.about": "启用原生 HDR10 输出。需要支持 HDR 的显示器，并在 Windows 中开启 HDR；重新启动游戏后生效。",
+        "look.start.hdr.label": "HDR 输出",
         "look.start.invert_y.about": "向前移动鼠标会向下看。",
         "look.start.invert_y.label": "反转鼠标 Y 轴",
         "look.start.mfg_unlocker.about": "加载多帧生成解锁器（mfg 文件夹中的 winmm.dll），用于不支持 DLSS 多帧生成的显卡。需要在 streamline 文件夹中放入 NVIDIA Streamline 的文件（sl.interposer.dll 及其插件）。",

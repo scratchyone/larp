@@ -79,6 +79,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
         first: Some("LARP_DISPLAY_MODE"),
     },
+    Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LARP_HDR") },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
     Start {
         key: "stream_budget",
@@ -458,6 +459,17 @@ mod tests {
             );
             assert!(super::super::parse(setting, value).is_some(), "{key} must offer {value}");
         }
+    }
+
+    #[test]
+    fn hdr_is_a_persistent_start_option() {
+        let hdr = STARTS
+            .iter()
+            .find(|o| o.key == "hdr")
+            .expect("HDR start option");
+        assert_eq!(hdr.store, Store::Menu);
+        assert_eq!(hdr.values, OFF_ON);
+        assert_eq!(hdr.first, Some("LARP_HDR"));
     }
 
     #[test]

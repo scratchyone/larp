@@ -97,6 +97,8 @@
         "look.start.fixed_by": "Ustawione przez {0}: wybór z menu nie jest używany.",
         "look.start.graphics_preset.about": "Włącza odwracalny profil wydajności: skalowanie Ultra Performance i tekstury o dwa poziomy niżej. Nie zmienia rozdzielczości, generowania klatek, limitów pamięci ani innych ustawień. Naciśnij A, aby zastosować profil lub przywrócić poprzednie wartości.",
         "look.start.graphics_preset.label": "Profil wydajności",
+        "look.start.hdr.about": "Włącza natywne wyjście HDR10. Wymaga ekranu HDR i włączonego HDR w Windows; zmiana zacznie działać po ponownym uruchomieniu gry.",
+        "look.start.hdr.label": "Wyjście HDR",
         "look.start.invert_y.about": "Ruch myszy do przodu patrzy w dół.",
         "look.start.invert_y.label": "Odwróć oś Y myszy",
         "look.start.mfg_unlocker.about": "Wczytuje odblokowanie generowania wielu klatek (winmm.dll w folderze mfg), dla kart bez DLSS MFG. Wymaga plików NVIDIA Streamline (sl.interposer.dll i jego wtyczek) w folderze streamline.",

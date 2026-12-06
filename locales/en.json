@@ -98,6 +98,8 @@
         "look.start.fixed_by": "Fixed by {0}: the menu’s choice is not used.",
         "look.start.graphics_preset.about": "Applies a reversible graphics preset: ultra-performance upscaling and textures two levels down. It leaves resolution, frame generation, memory budgets and other settings unchanged. Press A to apply or restore the previous values.",
         "look.start.graphics_preset.label": "Performance preset",
+        "look.start.hdr.about": "Enables native HDR10 output. Requires an HDR-capable display and HDR enabled in Windows; takes effect after restarting the game.",
+        "look.start.hdr.label": "HDR output",
         "look.start.invert_y.about": "Moving the mouse forward looks down.",
         "look.start.invert_y.label": "Invert mouse Y axis",
         "look.start.mfg_unlocker.about": "Enables the built-in multi-frame generation unlocker (2x to 6x on RTX 40/50) and loads an external mfg\\ DLL if present (RTX 30/20, needs NVIDIA Streamline's files in the streamline folder).",
