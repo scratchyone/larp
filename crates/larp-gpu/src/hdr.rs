@@ -31,8 +31,27 @@ pub fn hdr_enabled() -> bool {
     })
 }
 
+/// Whether a `LARP_HDR` value asks for HDR10: `1`, the spaces around it
+/// left out (a cmd line's `set LARP_HDR=1 && ...` leaves `1 `, which kept
+/// HDR off with nothing said), as `LARP_HDR_PAPER_WHITE` is read.
 fn asked_on(value: &str) -> bool {
     value.trim() == "1"
+}
+
+#[cfg(test)]
+mod asked_on_tests {
+    use super::asked_on;
+
+    #[test]
+    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
+        // `set LARP_HDR=1 && larp.exe ...` in cmd leaves `1 `.
+        for v in ["1", "1 ", " 1", "\t1\r\n"] {
+            assert!(asked_on(v), "{v:?} asks for HDR");
+        }
+        for v in ["", "0", " 0 ", "10", "on"] {
+            assert!(!asked_on(v), "{v:?} does not");
+        }
+    }
 }
 
 /// Nits (0..=10000) as a PQ (SMPTE ST 2084) code value in 0..=1.
