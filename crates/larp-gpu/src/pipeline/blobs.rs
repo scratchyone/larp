@@ -525,6 +525,10 @@ pub(crate) fn how_made() -> &'static str {
     HOW.get()
 }
 
+pub(crate) fn reset_how() {
+    HOW.set("not through the blob store");
+}
+
 /// `LARP_DRIVER_CACHE_KINDS`: the kinds (of [`KINDS`], comma separated)
 /// made without their blob, from the driver's own shader cache. On NVIDIA a
 /// mesh pipeline given its blob takes the blob's slower path (60 ms where
