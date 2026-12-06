@@ -2307,7 +2307,7 @@ pub(crate) fn present(
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
                             if let Err(why) =
-                                crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
+                                crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format, input_color_space)
                             {
                                 static SAID: AtomicBool = AtomicBool::new(false);
                                 if !SAID.swap(true, Relaxed) {
