@@ -291,16 +291,73 @@ pub fn answers() -> bool {
     wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
 }
 
-/// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
-pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExactAspect {
+    Off,
+    Up,
+    Down,
+}
+
+fn parse_exact_aspect(value: Option<&str>) -> ExactAspect {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes" | "up") => ExactAspect::Up,
+        Some("down") => ExactAspect::Down,
+        _ => ExactAspect::Off,
+    }
+}
+
+fn exact_aspect_mode() -> ExactAspect {
+    static MODE: OnceLock<ExactAspect> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_exact_aspect(std::env::var("LARP_UPSCALER_EXACT_ASPECT").ok().as_deref());
+        if mode != ExactAspect::Off {
+            tracing::info!(?mode, "upscaler: LARP_UPSCALER_EXACT_ASPECT active");
+        }
+        mode
+    })
+}
+
+fn gcd_i32(mut a: i32, mut b: i32) -> i32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.abs()
+}
+
+fn render_size_for(width: i32, height: i32, scale: f64, exact: ExactAspect) -> (i32, i32) {
+    if exact != ExactAspect::Off && width > 0 && height > 0 && width % GRID == 0 && height % GRID == 0 {
+        let g = gcd_i32(width / GRID, height / GRID);
+        // Only snap to exact aspect steps when the grid has fine enough steps
+        // (e.g. 3840x2160 has g=15 -> 256x144 steps; 2560x1440 has g=10 -> 256x144 steps).
+        if g >= 8 {
+            let exact_k = f64::from(g) * scale;
+            let k = match exact {
+                ExactAspect::Up => (exact_k + 0.5).floor() as i32,
+                ExactAspect::Down => (exact_k - 0.5).ceil() as i32,
+                ExactAspect::Off => unreachable!(),
+            };
+            let k = k.clamp(1, g);
+            return ((width / g) * k, (height / g) * k);
+        }
+    }
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
     (side(width), side(height))
+}
+
+/// The render size on the path DLSS or FSR answers for an output of `width` x
+/// `height`: each side the scale taken of the output's, to the nearest
+/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// When `LARP_UPSCALER_EXACT_ASPECT` is `1`/`up` or `down`, snaps to exact
+/// output-aspect multiples of [`GRID`] (e.g. `2048x1152` or `1792x1008` at
+/// 4K `scale=0.5`, eliminating the 8-row `1088` vs `1080` aspect mismatch).
+pub fn render_size(width: i32, height: i32) -> (i32, i32) {
+    let scale = f64::from(f32::from_bits(taken() as u32));
+    render_size_for(width, height, scale, exact_aspect_mode())
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -1573,6 +1630,64 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     crate::resource::host_resource(resource)
 }
 
+fn bias_mask_on_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
+/// Opt-in bias-current-color mask (`LARP_DLSS_BIAS_MASK=1`): feeds the title's
+/// FidelityFX reactive mask (`0xD8`) to NGX as `DLSS.Input.Bias.Current.Color.Mask`.
+/// Off by default per NVIDIA DLSS 310.9.16 §3.15 (Transformer presets K/L/M do
+/// not use it; legacy Preset F only).
+fn bias_mask_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| bias_mask_on_from(std::env::var("LARP_DLSS_BIAS_MASK").ok().as_deref()))
+}
+
+const FFX_LEGACY_STATE_MAP: [(u32, u32); 9] = [
+    (1 << 0, 0),                              // FFX_API_RESOURCE_STATE_COMMON
+    (crate::ffx::STATE_UNORDERED_ACCESS, 0x8),
+    (crate::ffx::STATE_COMPUTE_READ, 0x40),
+    (1 << 3, 0x80),                           // pixel read
+    (1 << 4, 0x800),                          // copy source
+    (1 << 5, 0x400),                          // copy destination
+    (1 << 6, 0x200),                          // indirect argument
+    (1 << 8, 0x4),                            // render target
+    (1 << 9, 0x10),                           // depth attachment
+];
+
+const FFX_SUPPORTED_STATE_MASK: u32 = {
+    let mut mask = 0u32;
+    let mut i = 0;
+    while i < FFX_LEGACY_STATE_MAP.len() {
+        mask |= FFX_LEGACY_STATE_MAP[i].0;
+        i += 1;
+    }
+    mask
+};
+
+fn plan_reactive_transition(enabled: bool, has_host_side: bool, state: u32) -> Option<u32> {
+    if !enabled || !has_host_side || state & crate::ffx::STATE_COMPUTE_READ != 0 {
+        return None;
+    }
+    let unknown_bits = state & !FFX_SUPPORTED_STATE_MASK;
+    if unknown_bits != 0 {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                state = format_args!("{state:#x}"),
+                unknown_bits = format_args!("{unknown_bits:#x}"),
+                "DLSS: reactive mask resource has unsupported FFX state bits; skipping transition (said once)"
+            );
+        }
+        return None;
+    }
+    let legacy = FFX_LEGACY_STATE_MAP
+        .iter()
+        .filter(|(bit, _)| state & bit != 0)
+        .fold(0, |s, (_, l)| s | l);
+    Some(legacy)
+}
+
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
@@ -1594,9 +1709,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let ctx = unsafe { &*ctx.cast::<Context>() };
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
+    // `0xD8` (reactive mask) is opt-in via `LARP_DLSS_BIAS_MASK=1`; `0x108`
+    // (transparency & composition mask) is FFX-only and unused by DLSS 4/4.5.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    let reactive = resource(0xD8);
+    let reactive_state: u32 = read(desc, 0x100);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1725,6 +1844,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
+        let reactive_on = bias_mask_on();
+        let bias_move = plan_reactive_transition(
+            reactive_on,
+            !reactive.is_null() && crate::resource::host_resource(reactive).is_some(),
+            reactive_state,
+        );
+        const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+        if let Some(initial) = bias_move {
+            crate::barriers::title_transition(list, reactive as usize, u32::MAX, initial, NON_PIXEL_SHADER_RESOURCE);
+        }
+        let bias_mask = if reactive_on { input(list, reactive) } else { None };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let (result, reset) = {
             let _held = lock();
@@ -1744,6 +1874,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            if reactive_on {
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", bias_mask.unwrap_or(std::ptr::null_mut()));
+            }
             let safe_jitter = sanitize_jitter(jitter);
             let safe_scale = sanitize_mv_scale(scale);
             let (safe_pre_exposure, safe_frame_ms) = sanitize_scalars(pre_exposure, frame_ms);
@@ -1763,6 +1896,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature.history.evaluated(dispatch, result);
             (result, reset)
         };
+        if let Some(initial) = bias_move {
+            crate::barriers::title_transition(list, reactive as usize, u32::MAX, NON_PIXEL_SHADER_RESOURCE, initial);
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
@@ -1812,7 +1948,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, PRESET_BY_MODE, PRESET_K, PRESET_M, parse_preset, perf_quality, sanitize_jitter, sanitize_mv_scale, sanitize_scalars};
+    use super::{
+        ExactAspect, History, PRESET_BY_MODE, PRESET_K, PRESET_M, bias_mask_on_from, parse_exact_aspect, parse_preset,
+        perf_quality, plan_reactive_transition, render_size_for, sanitize_jitter, sanitize_mv_scale, sanitize_scalars,
+    };
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1891,6 +2030,34 @@ mod tests {
         assert_eq!(perf_quality(2048.0 / 3840.0), 0); // MaxPerf (exact 16:9 1152p)
         assert_eq!(perf_quality(2560.0 / 3840.0), 2); // MaxQuality
         assert_eq!(perf_quality(3840.0 / 3840.0), 5); // DLAA
+    }
+
+    #[test]
+    fn exact_aspect_snaps_4k_to_exact_16_9_grid_multiples() {
+        assert_eq!(parse_exact_aspect(None), ExactAspect::Off);
+        assert_eq!(parse_exact_aspect(Some("1")), ExactAspect::Up);
+        assert_eq!(parse_exact_aspect(Some("down")), ExactAspect::Down);
+
+        // Default preserves existing 1920x1088 behavior.
+        assert_eq!(render_size_for(3840, 2160, 0.5, ExactAspect::Off), (1920, 1088));
+        // Exact-aspect eliminates the 8-row bottom padding strip.
+        assert_eq!(render_size_for(3840, 2160, 0.5, ExactAspect::Up), (2048, 1152));
+        assert_eq!(render_size_for(3840, 2160, 0.5, ExactAspect::Down), (1792, 1008));
+        assert_eq!(render_size_for(3840, 2160, 2.0 / 3.0, ExactAspect::Up), (2560, 1440));
+        // Coarse ultrawide (3440x1440, gcd=5 < 8) keeps independent 16-px rounding.
+        assert_eq!(render_size_for(3440, 1440, 0.5, ExactAspect::Up), (1728, 720));
+    }
+
+    #[test]
+    fn reactive_mask_is_opt_in_and_plans_safe_barriers() {
+        assert!(!bias_mask_on_from(None));
+        assert!(!bias_mask_on_from(Some("0")));
+        assert!(bias_mask_on_from(Some("1")));
+        assert_eq!(plan_reactive_transition(false, true, crate::ffx::STATE_UNORDERED_ACCESS), None);
+        assert_eq!(plan_reactive_transition(true, false, crate::ffx::STATE_UNORDERED_ACCESS), None);
+        assert_eq!(plan_reactive_transition(true, true, crate::ffx::STATE_COMPUTE_READ), None);
+        assert_eq!(plan_reactive_transition(true, true, crate::ffx::STATE_UNORDERED_ACCESS), Some(0x8));
+        assert_eq!(plan_reactive_transition(true, true, 1 << 31), None);
     }
 }
 
