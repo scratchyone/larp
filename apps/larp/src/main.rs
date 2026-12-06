@@ -192,7 +192,10 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 /// pipelines compiled here would not match. Without them the table of a
 /// preload run is the list's order, as in every start after it.
 fn preload_plain() {
-    if std::env::var_os("LARP_PRELOAD").is_none_or(|v| v == "0") {
+    // The values `larp_gpu`'s preload takes (`make::preload_asked`).
+    let asked = std::env::var("LARP_PRELOAD")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    if !asked {
         return;
     }
     for (var, value) in [
