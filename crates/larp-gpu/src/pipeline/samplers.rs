@@ -1,5 +1,4 @@
-//! Static samplers given to the host's driver in one order in every run,
-//! under Wine (vkd3d-proton) only.
+//! Static samplers given to the host's driver in one order in every run.
 //!
 //! Adapted from Darner's static-sampler order (TrustNo1/Darner,
 //! GPL-3.0-or-later, `crates/darner-gpu/src/pipeline/samplers.rs`), which
@@ -42,8 +41,9 @@
 //! the next start on.
 //!
 //! `LARP_SAMPLER_ORDER=0`: in the order the pipelines happen to be made, as
-//! before. On native Windows nothing changes: this was neither seen nor
-//! measured there.
+//! before. On native Windows the blobs of a fixed order are kept in folders
+//! of their own (`super::blobs`: `-so1`), since those made in a random order
+//! hold other places.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -85,9 +85,13 @@ fn wanted() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_SAMPLER_ORDER").is_none_or(|v| v != "0"))
 }
 
-/// Under Wine, unless turned off.
-fn on() -> bool {
-    crate::host::on_wine() && wanted()
+/// Unless turned off, under Wine and on native Windows alike: NVIDIA's
+/// native D3D12 driver also bakes each static sampler's place in its table
+/// into the pipelines it compiles (and into their cached blobs), so there a
+/// different order means pipelines compiled again, or blobs that sample
+/// through the wrong samplers (xcl-dev/xcl#3044).
+pub(crate) fn on() -> bool {
+    wanted()
 }
 
 fn path() -> Option<PathBuf> {
@@ -98,11 +102,7 @@ fn path() -> Option<PathBuf> {
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
     if !on() {
-        if crate::host::on_wine() {
-            tracing::info!(
-                "static samplers: in the order pipelines are made (LARP_SAMPLER_ORDER=0)"
-            );
-        }
+        tracing::info!("static samplers: in the order pipelines are made (LARP_SAMPLER_ORDER=0)");
         return;
     }
     let began = Instant::now();

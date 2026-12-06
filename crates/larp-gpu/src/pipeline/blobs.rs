@@ -106,6 +106,9 @@ impl Store {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
                 let mode = if identity.pix { "pix" } else { "plain" };
+                // Blobs made with static samplers in a fixed order
+                // (`super::samplers`) apart from those of a random one.
+                let mode = if super::samplers::on() { format!("{mode}-so1") } else { mode.to_owned() };
                 Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
             }
             Scope::NativeWindows(None) => None,
