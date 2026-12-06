@@ -152,7 +152,13 @@ impl Stream {
     }
 }
 
-fn build_stream(rec: &Record, root: &ID3D12RootSignature, cached: Option<&[u8]>) -> Stream {
+struct StreamOpts {
+    no_topo: bool,
+    with_empty_as: bool,
+    node_mask: bool,
+}
+
+fn build_stream(rec: &Record, root: &ID3D12RootSignature, cached: Option<&[u8]>, opts: &StreamOpts) -> Stream {
     let mut bytes: Vec<u8> = Vec::new();
     let mut names = Vec::new();
     let mut elements = Vec::new();
@@ -167,7 +173,14 @@ fn build_stream(rec: &Record, root: &ID3D12RootSignature, cached: Option<&[u8]>)
         bytes.extend_from_slice(payload);
     };
     let ptr_bytes = |p: *const std::ffi::c_void| (p as usize as u64).to_le_bytes();
+    let mut has_as = false;
     for s in &rec.subs {
+        if opts.no_topo && s.kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY.0 {
+            continue;
+        }
+        if s.kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS.0 {
+            has_as = true;
+        }
         if s.kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE.0 {
             put(&mut bytes, s.kind, 8, &ptr_bytes(root.as_raw()));
         } else if is_shader(s.kind) {
@@ -203,6 +216,13 @@ fn build_stream(rec: &Record, root: &ID3D12RootSignature, cached: Option<&[u8]>)
         } else {
             put(&mut bytes, s.kind, 4, &s.data);
         }
+    }
+    if opts.with_empty_as && !has_as {
+        put(&mut bytes, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS.0, 8, &[0u8; 16]);
+    }
+    if opts.node_mask {
+        put(&mut bytes, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK.0, 4, &0u32.to_le_bytes());
+        put(&mut bytes, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS.0, 4, &0u32.to_le_bytes());
     }
     if let Some(blob) = cached {
         let mut p = Vec::new();
@@ -384,9 +404,38 @@ fn write_pack(path: &str, records: &[Record]) {
     std::fs::write(path, out).expect("writing the pack");
 }
 
+fn read_aligned_128(path: &str) -> &'static [u8] {
+    let raw = std::fs::read(path).expect("reading the library");
+    let len = raw.len();
+    if len == 0 {
+        return &[];
+    }
+    let layout = std::alloc::Layout::from_size_align(len, 128).expect("aligned layout");
+    // SAFETY: leaked read-only buffer kept alive for the ID3D12PipelineLibrary1's lifetime.
+    let ptr = unsafe { std::alloc::alloc(layout) };
+    assert!(!ptr.is_null(), "allocating aligned library buffer");
+    unsafe {
+        std::ptr::copy_nonoverlapping(raw.as_ptr(), ptr, len);
+        std::slice::from_raw_parts(ptr, len)
+    }
+}
+
+fn fnv1a64(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for p in parts {
+        for &b in *p {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "pso-probe <pack> caps|samplertest write|read <dir>|noblob|blob|capture <outpack>|libstore <file>|libload <file> [--repeat] [--nodisk] [--perturb N] [--reverse] [--limit N] [--only KIND]";
+    let usage = "pso-probe <pack> caps|samplertest write|read <dir>|noblob|blob|capture <outpack>|libstore <file>|libload <file> [--repeat] [--nodisk] [--drop] [--noblob] [--fromblob] [--no-topo] [--with-empty-as] [--node-mask] [--perturb N] [--reverse] [--limit N] [--only KIND]";
     let (Some(pack), Some(mode)) = (args.get(1), args.get(2)) else {
         eprintln!("{usage}");
         std::process::exit(2);
@@ -396,13 +445,19 @@ fn main() {
     let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
     let limit: usize = value("--limit").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
     let only = value("--only");
+    let drop_pso = flag("--drop");
+    let opts = StreamOpts {
+        no_topo: flag("--no-topo"),
+        with_empty_as: flag("--with-empty-as"),
+        node_mask: flag("--node-mask"),
+    };
 
     let mut dev: Option<ID3D12Device> = None;
     // SAFETY: the default adapter.
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.expect("D3D12CreateDevice");
     let device = dev.expect("a device");
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-    println!("exe,{exe}");
+    println!("exe,{exe},tag={}", option_env!("PSO_PROBE_TAG").unwrap_or("default"));
     caps(&device);
     if flag("--nodisk") {
         no_disk(&device);
@@ -434,7 +489,7 @@ fn main() {
         "libstore" => Some(empty_library(&device)),
         "libload" => {
             let file = lib_file.as_ref().unwrap();
-            let bytes = Box::leak(std::fs::read(file).expect("reading the library").into_boxed_slice());
+            let bytes = read_aligned_128(file);
             let t = Instant::now();
             let lib = unsafe { device.cast::<ID3D12Device1>().unwrap().CreatePipelineLibrary::<ID3D12PipelineLibrary1>(bytes) };
             println!("library opened,{},{:.2} ms,{} MB", hr_of(&lib), t.elapsed().as_secs_f64() * 1e3, bytes.len() / 1_000_000);
@@ -447,6 +502,11 @@ fn main() {
     let started_private = private_bytes();
     let mut kept = Vec::new();
     let (mut ok, mut total_ms) = (0usize, 0f64);
+    let mut seen_s0_root = std::collections::HashSet::<u64>::new();
+    let mut seen_ps_root = std::collections::HashSet::<u64>::new();
+    let mut first_s0_ms = Vec::<f64>::new();
+    let mut seen_s0_new_ps_ms = Vec::<f64>::new();
+    let mut seen_both_ms = Vec::<f64>::new();
     for (i, rec) in records.iter().enumerate() {
         // SAFETY: a serialized root signature from the same host.
         let root: ID3D12RootSignature = match unsafe { device.CreateRootSignature(0, &rec.root) } {
@@ -456,10 +516,24 @@ fn main() {
                 continue;
             }
         };
+        let s0 = rec.subs.iter().find(|s| {
+            s.kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0
+                || s.kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS.0
+                || s.kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS.0
+        }).map(|s| s.data.as_slice()).unwrap_or(&[]);
+        let ps = rec.subs.iter().find(|s| s.kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS.0)
+            .map(|s| s.data.as_slice()).unwrap_or(&[]);
+        let s0_key = fnv1a64(&[s0, &rec.root]);
+        let ps_key = fnv1a64(&[ps, &rec.root]);
+        let s0_was_seen = seen_s0_root.contains(&s0_key);
+        let ps_was_seen = ps.is_empty() || seen_ps_root.contains(&ps_key);
         let passes = if flag("--repeat") { 2 } else { 1 };
         for pass in 1..=passes {
-            let cached = matches!(mode.as_str(), "blob" | "libstore").then_some(&rec.blob[..]).filter(|b| !b.is_empty());
-            let mut stream = build_stream(rec, &root, cached);
+            let with_blob = mode == "blob"
+                || (mode == "libstore" && !flag("--noblob"))
+                || (mode == "capture" && flag("--fromblob"));
+            let cached = with_blob.then_some(&rec.blob[..]).filter(|b| !b.is_empty());
+            let mut stream = build_stream(rec, &root, cached, &opts);
             let desc = stream.desc();
             let wide = HSTRING::from(rec.name.as_str());
             let before = private_bytes();
@@ -481,6 +555,17 @@ fn main() {
                 if pass == 1 {
                     ok += 1;
                     total_ms += ms;
+                    if !s0_was_seen {
+                        first_s0_ms.push(ms);
+                    } else if !ps_was_seen {
+                        seen_s0_new_ps_ms.push(ms);
+                    } else {
+                        seen_both_ms.push(ms);
+                    }
+                    seen_s0_root.insert(s0_key);
+                    if !ps.is_empty() {
+                        seen_ps_root.insert(ps_key);
+                    }
                 }
                 if mode == "capture" && pass == 1 {
                     if let Ok(b) = unsafe { pso.GetCachedBlob() } {
@@ -492,16 +577,26 @@ fn main() {
                         println!("{i},store,{:#010x}", e.code().0 as u32);
                     }
                 }
-                kept.push(pso);
+                if !drop_pso {
+                    kept.push(pso);
+                }
             }
         }
     }
+    let mean = |v: &[f64]| if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 };
+    let maxv = |v: &[f64]| v.iter().copied().fold(0.0f64, f64::max);
     let private_mb = (private_bytes() as i64 - started_private as i64) as f64 / 1e6;
     println!(
         "summary,{mode},made {ok} of {},mean {:.2} ms,private +{private_mb:.1} MB,{:.3} MB per pipeline kept",
         records.len(),
         if ok > 0 { total_ms / ok as f64 } else { 0.0 },
         if kept.is_empty() { 0.0 } else { private_mb / kept.len() as f64 }
+    );
+    println!(
+        "breakdown,{mode},first_s0={} mean {:.2} ms max {:.2} ms,seen_s0_new_ps={} mean {:.2} ms max {:.2} ms,seen_both={} mean {:.2} ms",
+        first_s0_ms.len(), mean(&first_s0_ms), maxv(&first_s0_ms),
+        seen_s0_new_ps_ms.len(), mean(&seen_s0_new_ps_ms), maxv(&seen_s0_new_ps_ms),
+        seen_both_ms.len(), mean(&seen_both_ms),
     );
     if mode == "capture" {
         let out: Vec<Record> = records
