@@ -46,6 +46,13 @@ pub enum Target {
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
+    /// How DLSS frame generation picks that count (`larp_gpu::dlssfg`
+    /// `ask_dynamic`): 0 fixed, 1 dynamic (DLSS 4.5 Dynamic Multi Frame
+    /// Generation, through Streamline).
+    FrameGenerationMode,
+    /// The frame rate dynamic frame generation aims for
+    /// (`larp_gpu::dlssfg` `ask_target_fps`): 0 the display's refresh rate.
+    FrameGenerationTarget,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
     /// The levels below the title's choice every streamed texture is asked
@@ -81,6 +88,8 @@ impl Target {
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
+            Target::FrameGenerationMode => Some("dynamic where DLSS-G offers it, else fixed"),
+            Target::FrameGenerationTarget => Some("display refresh rate"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
@@ -102,6 +111,8 @@ impl Target {
             | Target::HudScale
             | Target::Exposure
             | Target::FrameGeneration
+            | Target::FrameGenerationMode
+            | Target::FrameGenerationTarget
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
@@ -370,11 +381,42 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; 5x and 6x need an RTX 50 card and DLSS 310.6+; FSR and DittoSR make one). With dynamic DLSS frame generation this only switches it on, and is the count used where dynamic is not offered. Needs DLSS, FSR or DittoSR upscaling.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
+    },
+    Setting {
+        key: "frame_generation_mode",
+        page: Page::Picture,
+        label: "Frame generation mode",
+        about: "DLSS frame generation through Streamline (LARP_FG_BACKEND=streamline): dynamic lets DLSS 4.5 Dynamic Multi Frame Generation pick 2x to 6x frame by frame to reach the target frame rate (RTX 50, driver 595.41+); fixed always generates the count above. Where dynamic is not offered, fixed generates.",
+        target: Target::FrameGenerationMode,
+        choices: &[c("fixed", 0.0), c("dynamic", 1.0)],
+        when: When::Now,
+        env: Some("LARP_FG_MODE"),
+    },
+    Setting {
+        key: "frame_generation_target",
+        page: Page::Picture,
+        label: "Frame generation target",
+        about: "The frame rate dynamic frame generation aims for. Display: the monitor's refresh rate. Ignored while V-Sync is forced on in the driver (DLSS-G then aims at the refresh rate).",
+        target: Target::FrameGenerationTarget,
+        choices: &[
+            c("display", 0.0),
+            c("60", 60.0),
+            c("72", 72.0),
+            c("90", 90.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("180", 180.0),
+            c("240", 240.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FG_TARGET_FPS"),
     },
     Setting {
         key: "frame_generator",

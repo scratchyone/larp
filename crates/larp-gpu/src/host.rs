@@ -13620,7 +13620,12 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    // The frame's colour without the interface, where the
+                    // back buffer is the picture as it is (no planes laid
+                    // over it, no scaling): taken at every present, so no
+                    // copy waits for a later frame's.
+                    let hudless = crate::hudless::presented(texture).filter(|_| whole && over.is_empty());
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], hudless.as_ref());
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {

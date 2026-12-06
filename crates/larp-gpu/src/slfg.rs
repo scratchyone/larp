@@ -679,6 +679,13 @@ struct State {
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
     stepped_down: bool,
+    /// Dynamic Multi Frame Generation on, and the frame rate it was given
+    /// (an `f32`'s bits; 0 the display's refresh rate).
+    dynamic: bool,
+    target: u32,
+    /// DLSS-G offers Dynamic Multi Frame Generation here (asked with
+    /// [`State::most`]).
+    dynamic_offered: bool,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
 }
@@ -690,12 +697,22 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+static HUDLESS_TAGGED: AtomicU64 = AtomicU64::new(0);
+
+/// The state the colour without the interface is in at the present: the
+/// copy's destination it was written as (`crate::hudless`).
+const HUDLESS_STATE: u32 = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+///
+/// `hudless`: the frame's colour without the title's interface
+/// (`crate::hudless`), of the back buffer's size and laid on it as it is,
+/// tagged as DLSS-G's `HUDLessColor` so the interface is not moved with
+/// the scene; `None`: DLSS-G generates from the back buffer alone.
+pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12Resource>) {
     if !live() {
         return;
     }
@@ -728,9 +745,21 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             }
             let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
             let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+            let mut bare = hudless.map(|t| abi::Resource::texture(t.as_raw(), HUDLESS_STATE));
+            // A null HUD-less tag says this frame has none (a menu over
+            // the frame, a copy not made): one tagged earlier is not used.
+            let bare_tag = match bare.as_mut() {
+                Some(r) => abi::ResourceTag::new(r, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
+                None => abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
+            };
+            if hudless.is_some() {
+                HUDLESS_TAGGED.fetch_add(1, Relaxed);
+                once!(info, back_buffer = ?size, "Streamline: the first frame with its colour without the interface tagged (HUDLessColor)");
+            }
             let tags = [
                 abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
                 abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+                bare_tag,
             ];
             // SAFETY: tags of live textures of ours in their state of rest;
             // the lists that wrote them were submitted before this present.
@@ -758,7 +787,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             if state.on {
                 // No upscaling this frame (a menu, a load): what was tagged
                 // may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
                     .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
                 // SAFETY: null tags.
                 unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -793,7 +822,15 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
-        tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+        state.dynamic_offered = code == 0 && s.is_dynamic_mfg_supported == abi::TRUE;
+        tracing::info!(
+            most = state.most,
+            native_most,
+            dynamic = state.dynamic_offered,
+            code,
+            "Streamline: DLSS Frame Generation: most frames generated to each on this card, and whether Dynamic Multi \
+             Frame Generation is offered (Streamline 2.11+, driver 595.41+, a multi frame generation card)"
+        );
     } else if on && state.native_most != 0 && !state.stepped_down {
         let refreshed = crate::mfg::effective_max_generated(state.native_most).clamp(1, 5);
         if refreshed != state.most {
@@ -801,15 +838,27 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    if on == state.on && generated == state.generated {
+    let dynamic = on && state.dynamic_offered && crate::dlssfg::dynamic_asked();
+    let target = if dynamic { crate::dlssfg::target_fps().to_bits() } else { 0 };
+    if on && !state.dynamic_offered && crate::dlssfg::dynamic_asked() {
+        once!(
+            warn,
+            fixed = generated + 1,
+            "Streamline: Dynamic Multi Frame Generation asked for but not offered here (DLSS-G's state says so: an older \
+             driver than 595.41, a card without multi frame generation, or an older Streamline); the fixed count generates"
+        );
+    }
+    if on == state.on && generated == state.generated && dynamic == state.dynamic && target == state.target {
         return;
     }
     if on {
         crate::mfg::try_unlock_loaded_providers();
     }
-    let try_set = |enable: bool, gen_count: u32| -> i32 {
-        let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
+    let try_set = |mode: u32, gen_count: u32| -> i32 {
+        let mut options = abi::DlssgOptions::new(mode);
+        // Ignored by the dynamic mode, which picks its own count.
         options.num_frames_to_generate = gen_count.max(1);
+        options.dynamic_target_frame_rate = if mode == abi::DLSSG_DYNAMIC { f32::from_bits(target) } else { 0.0 };
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = buffers();
         options.color_width = size[0];
@@ -818,15 +867,30 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
+    let mode = match (on, dynamic) {
+        (false, _) => abi::DLSSG_OFF,
+        (true, true) => abi::DLSSG_DYNAMIC,
+        (true, false) => abi::DLSSG_ON,
+    };
     let was_on = state.on;
-    let code = try_set(on, generated);
-    tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+    let code = try_set(mode, generated);
+    tracing::info!(
+        on,
+        dynamic,
+        target_fps = if dynamic { format!("{}", f32::from_bits(target)) } else { "-".to_owned() },
+        times = if on { generated + 1 } else { 1 },
+        code,
+        result = abi::result_name(code),
+        "Streamline: DLSS Frame Generation switched (times: the fixed count, or the fallback while dynamic)"
+    );
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         if on && !was_on {
             crate::mfg::try_unlock_loaded_providers();
         }
         state.on = on;
         state.generated = generated;
+        state.dynamic = dynamic;
+        state.target = target;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -840,6 +904,13 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
         return;
     }
+    if dynamic {
+        // Refused in the dynamic mode: the fixed count from the next present
+        // (which steps down from there as below if that is refused too).
+        tracing::warn!(code, "Streamline: DLSS-G refused Dynamic Multi Frame Generation; the fixed count generates from the next present");
+        state.dynamic_offered = false;
+        return;
+    }
     if on && generated > 1 {
         let mut fallbacks = Vec::with_capacity(2);
         let native = state.native_most.clamp(1, 5);
@@ -851,7 +922,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             fallbacks.push(1);
         }
         for fallback in fallbacks {
-            let code = try_set(true, fallback);
+            let code = try_set(abi::DLSSG_ON, fallback);
             tracing::warn!(
                 requested_times = generated + 1,
                 fallback_times = fallback + 1,
@@ -862,6 +933,8 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
                 state.on = true;
                 state.generated = fallback;
+                state.dynamic = false;
+                state.target = 0;
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
                 return;
@@ -919,6 +992,8 @@ pub(crate) fn resizing() {
         unsafe { set_options(&viewport, &options) };
         s.on = false;
         s.generated = 0;
+        s.dynamic = false;
+        s.target = 0;
         FG_PER.store(1, Relaxed);
     }
 }
@@ -942,7 +1017,17 @@ pub(crate) fn status() -> Option<String> {
     }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut said = match state.as_ref() {
-        Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
+        Some(s) if s.on && s.dynamic => {
+            let target = f32::from_bits(s.target);
+            let aim = if target > 0.0 { format!("{target:.0} fps") } else { "the display's refresh rate".to_owned() };
+            format!("DLSS-G through Streamline: dynamic, aiming at {aim} (shown {}x).", FG_PER.load(Relaxed))
+        }
+        Some(s) if s.on => format!(
+            "DLSS-G through Streamline: {}x{} (shown {}x).",
+            s.generated + 1,
+            if crate::dlssfg::dynamic_asked() { ", fixed: dynamic not offered here" } else { "" },
+            FG_PER.load(Relaxed)
+        ),
         _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
     };
     drop(state);
@@ -964,9 +1049,10 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     tracing::debug!(
-        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}",
+        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged ({} with HUDLessColor), {} without inputs, {} frames shown by DLSS-G, status {:#x}",
         presents as f64 / frames.max(1.0),
         TAGGED.swap(0, Relaxed),
+        HUDLESS_TAGGED.swap(0, Relaxed),
         UNTAGGED.swap(0, Relaxed),
         SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),

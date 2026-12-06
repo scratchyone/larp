@@ -329,8 +329,17 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the first transformer model, the
+/// default for DLAA, Quality and Balanced (DLSS 310.2+).
+const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_L`: the second-generation transformer
+/// model made for Ultra Performance (DLSS 4.5, 310.5+).
+const PRESET_L: u32 = 12;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the second-generation transformer
+/// model made for Performance (DLSS 4.5, 310.5+).
 const PRESET_M: u32 = 13;
+/// No preset asked: each mode's own, as NVIDIA's guide gives them.
+const PRESET_BY_MODE: u32 = 0;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -871,7 +880,8 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
+/// The preset asked for every mode (`LARP_DLSS_PRESET`: a letter or the
+/// number), else [`PRESET_BY_MODE`]: [`mode_preset`].
 fn preset() -> u32 {
     match std::env::var("LARP_DLSS_PRESET") {
         Ok(v) => {
@@ -880,16 +890,43 @@ fn preset() -> u32 {
                 Ok(n) => n,
                 Err(_) => match v.to_ascii_uppercase().as_bytes() {
                     [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
+                    _ => PRESET_BY_MODE,
                 },
             }
         }
-        Err(_) => PRESET_M,
+        Err(_) => PRESET_BY_MODE,
+    }
+}
+
+/// The newest model NVIDIA gives a mode (DLSS 310.5+ programming guide,
+/// `nvsdk_ngx_defs.h`): M for Performance, L for Ultra Performance, K for
+/// the others; `preset` where one was asked for every mode.
+fn mode_preset(preset: u32, hint: &std::ffi::CStr) -> u32 {
+    if preset != PRESET_BY_MODE {
+        return preset;
+    }
+    match hint.to_bytes() {
+        b"DLSS.Hint.Render.Preset.Performance" => PRESET_M,
+        b"DLSS.Hint.Render.Preset.UltraPerformance" => PRESET_L,
+        _ => PRESET_K,
+    }
+}
+
+/// The preset hint NGX reads for a perf-quality value ([`perf_quality`]).
+fn hint_of(quality: i32) -> &'static std::ffi::CStr {
+    match quality {
+        0 => c"DLSS.Hint.Render.Preset.Performance",
+        1 => c"DLSS.Hint.Render.Preset.Balanced",
+        2 => c"DLSS.Hint.Render.Preset.Quality",
+        3 => c"DLSS.Hint.Render.Preset.UltraPerformance",
+        4 => c"DLSS.Hint.Render.Preset.UltraQuality",
+        _ => c"DLSS.Hint.Render.Preset.DLAA",
     }
 }
 
 fn preset_name(preset: u32) -> String {
     match preset {
+        PRESET_BY_MODE => "by mode (K; M for Performance, L for Ultra Performance)".to_owned(),
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
         n => n.to_string(),
     }
@@ -1437,7 +1474,7 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, mode_preset(ngx.preset, hint));
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1462,7 +1499,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(mode_preset(ngx.preset, hint_of(quality))),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );

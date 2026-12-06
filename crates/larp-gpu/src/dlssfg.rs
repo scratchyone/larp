@@ -102,7 +102,8 @@ use crate::object::This;
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 
-/// The most frames generated to one of the title's (a 6x rate).
+/// The most frames generated to one of the title's (a 6x rate: DLSS 310.6
+/// and later on a card whose driver offers it, `DLSSG.MultiFrameCountMax`).
 const MOST_GENERATED: u32 = 5;
 
 /// The state our input copies are in between the lists that use them.
@@ -168,6 +169,17 @@ impl Generator {
 /// The count last given to [`ask`].
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
+/// Dynamic Multi Frame Generation asked for ([`ask_dynamic`]): DLSS-G picks
+/// the frames generated to each of the title's, frame by frame, to reach
+/// [`target_fps`]. On by default; taken only where DLSS-G offers it
+/// (Streamline 2.11 and later, driver 595.41 and later, a card with multi
+/// frame generation); elsewhere the fixed count of [`ask`] generates.
+static ASKED_DYNAMIC: AtomicBool = AtomicBool::new(true);
+
+/// The frame rate Dynamic Multi Frame Generation aims for, as an `f32`'s
+/// bits; 0: the display's refresh rate.
+static TARGET_FPS: AtomicU32 = AtomicU32::new(0);
+
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
 /// 4 DittoSR, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
@@ -225,7 +237,7 @@ fn chosen() -> Generator {
 }
 
 /// The generator that generates when frames are asked for, and the most
-/// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
+/// frames it can generate to one of the title's (DLSS 1 to 5, FSR 1); or
 /// why there is no frame generation in this run (no upscaler of the
 /// layer's, no camera hook, an old driver, no AMD runtime, given up after
 /// failures, ...).
@@ -247,6 +259,33 @@ pub fn offered() -> Result<(Generator, u32), String> {
 pub fn ask(count: u32) -> u32 {
     ASKED.store(count.min(MOST_GENERATED), Relaxed);
     wanted().1
+}
+
+/// Asks for Dynamic Multi Frame Generation (`true`) or the fixed count of
+/// [`ask`] (`false`), from any thread at any time; taken at the next
+/// present. With dynamic generation the count of [`ask`] still says whether
+/// frames are generated at all, and is what generates where DLSS-G does not
+/// offer the dynamic mode.
+pub fn ask_dynamic(dynamic: bool) {
+    ASKED_DYNAMIC.store(dynamic, Relaxed);
+}
+
+/// Dynamic Multi Frame Generation is asked for.
+pub fn dynamic_asked() -> bool {
+    ASKED_DYNAMIC.load(Relaxed)
+}
+
+/// Asks for the frame rate Dynamic Multi Frame Generation aims for (0 or
+/// less: the display's refresh rate).
+pub fn ask_target_fps(fps: f64) {
+    let fps = if fps.is_finite() && fps > 0.0 { fps as f32 } else { 0.0 };
+    TARGET_FPS.store(fps.to_bits(), Relaxed);
+}
+
+/// The frame rate Dynamic Multi Frame Generation aims for (0: the display's
+/// refresh rate).
+pub fn target_fps() -> f32 {
+    f32::from_bits(TARGET_FPS.load(Relaxed))
 }
 
 /// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
@@ -301,6 +340,9 @@ pub fn status() -> String {
     {
         said.push(' ');
         said.push_str(&note);
+    }
+    if generator == Generator::Dlss && dynamic_asked() {
+        said.push_str(" Dynamic frame generation is Streamline's (LARP_FG_BACKEND=streamline): the fixed count generates here.");
     }
     said
 }

@@ -304,6 +304,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        Target::FrameGenerationMode => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "fixed" | "off" => Some(0.0),
+            "1" | "dynamic" | "on" => Some(1.0),
+            _ => None,
+        },
+        // Any frame rate from 20 to 1000, or the display's (0, "display").
+        Target::FrameGenerationTarget => match text.trim() {
+            t if t.eq_ignore_ascii_case("display") || t == "0" => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (20.0..=1000.0).contains(v)),
+        },
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
         Target::OutputSize { .. } => {
             let key = output_size_alias(&text);
@@ -355,6 +365,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
+        Target::FrameGenerationMode => larp_gpu::dlssfg::ask_dynamic(value.is_none_or(|v| v >= 0.5)),
+        Target::FrameGenerationTarget => larp_gpu::dlssfg::ask_target_fps(value.unwrap_or(0.0)),
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
@@ -411,6 +423,7 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
+        Target::FrameGenerationMode | Target::FrameGenerationTarget => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
@@ -827,6 +840,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HudScale
             | Target::Exposure
             | Target::FrameGeneration
+            | Target::FrameGenerationMode
+            | Target::FrameGenerationTarget
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
@@ -873,6 +888,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HudScale
             | Target::Exposure
             | Target::FrameGeneration
+            | Target::FrameGenerationMode
+            | Target::FrameGenerationTarget
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
