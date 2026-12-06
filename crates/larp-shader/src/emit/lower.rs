@@ -4927,6 +4927,9 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if !rtz {
+            return self.f16_bits_nearest(f);
+        }
         let c = self.cur;
         // On NVIDIA, D3D12 `dx.op.legacyF32ToF16` rounds toward zero in a
         // single hardware `F2F.F16.F32.RZ` instruction, matching `f16_bits`
@@ -5022,6 +5025,58 @@ impl<'a> Lower<'a> {
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
         let r = self.s.m.select(c, small, den, normal);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+        self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// [`Self::f16_bits`] to nearest even, with the rounding done by the host's f32 add:
+    /// `(|f| + c) - c` with `c` = 2^(e + 13), e the exponent of |f| but at least -14, rounds
+    /// |f| to a multiple of its f16 quantum, to nearest even (the sum's quantum is 2^(e - 10)
+    /// and c adds an even number of them; D3D's f32 add rounds to nearest even, and no
+    /// operand or result here is an f32 denormal), and the difference is exact. The rounded
+    /// value is an f16 by its bits: a normal one rebased, below 2^-14 its count of 2^-24.
+    /// Past the largest half (from 65520, infinity too) the rebased bits exceed 0x7C00 and
+    /// are clamped to it. Equal to the bit rounding for each of the 2^32 inputs, with f32
+    /// denormals flushed or not.
+    fn f16_bits_nearest(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let i32t = self.s.t.i32;
+        let k16 = k(self, 16);
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let m = k(self, 0x7F80_0000);
+        let e = self.s.m.bin(c, Bin::And, a, m);
+        let least = k(self, 0x3880_0000);
+        let e = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[e, least]);
+        let k13 = k(self, 13 << 23);
+        let e = self.s.m.bin(c, Bin::Add, e, k13);
+        let magic = self.as_float(e);
+        let af = self.as_float(a);
+        let up = self.s.m.bin(c, Bin::Add, af, magic);
+        let r = self.s.m.bin(c, Bin::Sub, up, magic);
+        let rb = self.as_int(r);
+        let bias = k(self, 0x3800_0000);
+        let rebased = self.s.m.bin(c, Bin::Sub, rb, bias);
+        let k13 = k(self, 13);
+        let normal = self.s.m.bin(c, Bin::LShr, rebased, k13);
+        let units = self.s.m.f32(16_777_216.0f32.to_bits());
+        let units = self.s.m.bin(c, Bin::Mul, r, units);
+        let den = self.s.m.cast(c, Cast::FpToUi, units, i32t);
+        let small = self.s.m.cmp(c, pred::IULT, rb, least);
+        let r = self.s.m.select(c, small, den, normal);
+        let inf = k(self, 0x7C00);
+        let r = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[r, inf]);
+        let infinity = k(self, 0x7F80_0000);
         let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
         let payload = self.s.m.bin(c, Bin::LShr, a, k13);
         let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
