@@ -188,6 +188,10 @@ pub fn loop_report() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   128 merges contiguous intra-block scalar `rawBufferLoad.f32` calls into
+///   wide loads.
+///   256 carries of adds that cannot wrap, and clamped shifted buffer
+///   offsets as one clamp and an add.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
