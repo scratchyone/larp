@@ -10,6 +10,12 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
 mod pairs;
+#[cfg(test)]
+pub(crate) mod interp;
+#[cfg(test)]
+pub(crate) mod ll;
+#[cfg(test)]
+mod hoist_tests;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
