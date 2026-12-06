@@ -833,7 +833,7 @@ void comp_main()
                                     {
                                         RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                         RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                        rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _973, rq_ray);
+                                        rq.TraceRayInline(scene0, (RAY_FLAG_CULL_BACK_FACING_TRIANGLES) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _973, rq_ray);
                                         while (rq.Proceed())
                                         {
                                             // The title's stop (console 0x1F24, v_cmp_le_u32 s66, v21; s66 = cb +0x1AC, _1177): a lane whose count has
@@ -2532,7 +2532,7 @@ void comp_main()
                                     {
                                         RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                         RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                        rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _973, rq_ray);
+                                        rq.TraceRayInline(scene0, (RAY_FLAG_CULL_BACK_FACING_TRIANGLES) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _973, rq_ray);
                                         while (rq.Proceed())
                                         {
                                             // The title's stop (console 0x368C, v_cmp_le_u32 s66, v21; s66 = cb +0x1AC, _1177): a lane whose count has
@@ -5305,7 +5305,7 @@ void comp_main()
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                             RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                            rq.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
+                                            rq.TraceRayInline(scene1, (RAY_FLAG_FORCE_NON_OPAQUE) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, rq_ray);
                                             while (rq.Proceed())
                                             {
                                                 // The title's stop (console 0x6294, v_cmp_le_u32 s66, v32; s66 = cb +0x1AC, _1177): a lane whose count has

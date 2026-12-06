@@ -596,7 +596,7 @@ void comp_main()
                                 bool _5158 = false;
                                 if (ray_valid(_ray1))
                                 {
-                                    _q1.TraceRayInline(_scene0, 17u, 192u, _ray1);
+                                    _q1.TraceRayInline(_scene0, (17u) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 192u, _ray1);
                                     while (_q1.Proceed())
                                     {
                                     }
