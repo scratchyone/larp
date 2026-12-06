@@ -761,6 +761,7 @@ impl HostPipeline {
                 return None;
             }
         };
+        super::probe::root(&root_blob);
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -810,6 +811,7 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
+                    super::probe::compute(&name, &desc.CS, cached);
                     host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                 },
             );
@@ -979,6 +981,7 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
+                    super::probe::graphics(name, desc, cached);
                     host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
                 },
             )
@@ -1119,6 +1122,11 @@ fn stream_pipeline<S>(
             // SAFETY: the stream holds whole subobjects pointing at live data.
             None => unsafe { device.CreatePipelineState(&desc) },
             Some(_) => {
+                // SAFETY: the stream's pointers are live for the creation.
+                unsafe {
+                    let kind = if kind == "mesh" { super::probe::MESH } else { super::probe::GRAPHICS_BOUNDS };
+                    super::probe::stream(kind, name, &*stream, cached);
+                }
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
                     // pointers, copied bit for bit and never dropped.
