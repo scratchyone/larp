@@ -2343,6 +2343,7 @@ extern "system" fn execute_indirect(
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
+    let mut masked_out = false;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2350,9 +2351,21 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-            if kind != DISPATCH {
-                s.queried(list, ran);
+            match s.execute_indirect(list, (kind, stride, max), address, counter) {
+                crate::draw::Prepare::Ready => {
+                    ran = true;
+                    if kind != DISPATCH {
+                        s.queried(list, true);
+                    }
+                }
+                crate::draw::Prepare::MaskedOut => {
+                    masked_out = true;
+                }
+                crate::draw::Prepare::Dropped => {
+                    if kind != DISPATCH {
+                        s.queried(list, false);
+                    }
+                }
             }
         });
     } else {
@@ -2363,7 +2376,7 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
-    if ran {
+    if ran || masked_out {
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

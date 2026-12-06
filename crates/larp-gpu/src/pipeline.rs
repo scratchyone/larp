@@ -616,6 +616,17 @@ pub(crate) fn host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     make::ready(&pipeline(this).host)
 }
 
+/// Non-blocking peek of a title pipeline's host pipeline: returns `Some` only
+/// if it is already made, without queuing, waiting, or advancing ask/drop
+/// tracking. Used by read-only draw probes so a single draw call never invokes
+/// [`make::ready`] twice before `prepare`.
+pub(crate) fn peek_host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
+    if this.is_null() {
+        return None;
+    }
+    make::peek(&pipeline(this).host)
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
@@ -627,6 +638,29 @@ pub(crate) fn quad_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     }
     let p = pipeline(this);
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+}
+
+/// For a quad-masked draw with a title pipeline whose host pipeline is not
+/// made yet: starts its quad mask variant on a worker before the drawing
+/// thread waits for the base pipeline ([`make::ask_ahead`]), so both are made
+/// side by side instead of serially. Uses `GraphicsState::quad_mask_needs_variant`
+/// to avoid speculative builds when `mask` enables all samples (`Quad::Whole`)
+/// or disables every pixel (`Quad::Pixels(0)`).
+pub(crate) fn quad_pipeline_ahead(this: This, mask: u64) {
+    if this.is_null() {
+        return;
+    }
+    let p = pipeline(this);
+    if p.builder || make::is_made(&p.host) {
+        return;
+    }
+    let Some(graphics) = p.host.graphics.as_deref() else {
+        return;
+    };
+    if !graphics.quad_mask_needs_variant(mask) {
+        return;
+    }
+    make::ask_ahead(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))));
 }
 
 /// Host pipelines queued and not made yet.

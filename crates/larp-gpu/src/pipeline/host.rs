@@ -151,6 +151,20 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Whether `mask` (from `State::set_quad_mask`) leaves out some — but not
+    /// all — pixels of the 2x2 quad relative to this pipeline's sample count
+    /// and sample mask, matching `draw::State::quad_class_of` before the host
+    /// pipeline is created.
+    pub(crate) fn quad_mask_needs_variant(&self, mask: u64) -> bool {
+        let samples = self.samples.Count.max(1);
+        let all = if samples >= 16 { 0xffff } else { (1u32 << samples) - 1 };
+        let fields = [0, 1, 2, 3].map(|i| (mask >> (16 * i)) as u32 & all);
+        if fields.iter().all(|&f| f == self.sample_mask & all) {
+            return false;
+        }
+        fields.iter().any(|&f| f != 0)
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///

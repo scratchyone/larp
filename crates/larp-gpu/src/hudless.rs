@@ -206,7 +206,8 @@ pub(crate) fn before_target_draw(
     };
     let Some(copy) = hudless_texture(texture, id) else { return };
     // To a layout that holds the copy's read, the copy, back to the layout
-    // the draw's own preparation finds it in.
+    // the draw uses (`before_shown_target` runs after `prepare`, and
+    // `targets_used` emits no barriers for title-owned presented textures).
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,

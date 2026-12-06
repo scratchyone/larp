@@ -38,11 +38,17 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+/// Atomic mirror of `Pending::made` for lock-free `is_made` / `peek` fast paths.
+const MADE_NONE: u8 = 0;
+const MADE_SOME: u8 = 1;
+const MADE_FAILED: u8 = 2;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
+    made_state: AtomicU8,
     made: Mutex<Option<Option<Arc<HostPipeline>>>>,
     /// Monotonic tick of the last draw/dispatch that used this pipeline.
     last_used: AtomicU64,
@@ -54,6 +60,17 @@ pub(crate) struct Pending {
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
+    /// Whether a draw or dispatch has already noted this pipeline in
+    /// `drawn-pipelines.txt` / `quad-pipelines.txt` ([`ready`]). Kept separate
+    /// from [`asked`] so speculative [`ask_ahead`] keeps the pipeline resident
+    /// once made without recording it until an actual draw asks for it.
+    noted: AtomicBool,
+    /// Created by the title during live gameplay (after render phases built)
+    /// and therefore retained resident instead of released via
+    /// [`release_if_unasked`].
+    retain_in_play: AtomicBool,
+    /// Currently counted against [`KEPT_PROACTIVE_MESH`].
+    proactive_mesh: AtomicBool,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
@@ -85,12 +102,16 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            made_state: AtomicU8::new(MADE_NONE),
             made: Mutex::new(None),
             last_used: AtomicU64::new(0),
             last_frame: AtomicU64::new(0),
             in_resident: AtomicBool::new(false),
             key,
             asked: AtomicU64::new(u64::MAX),
+            noted: AtomicBool::new(false),
+            retain_in_play: AtomicBool::new(false),
+            proactive_mesh: AtomicBool::new(false),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -107,12 +128,16 @@ impl Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            made_state: AtomicU8::new(MADE_NONE),
             made: Mutex::new(None),
             last_used: AtomicU64::new(0),
             last_frame: AtomicU64::new(0),
             in_resident: AtomicBool::new(false),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
+            noted: AtomicBool::new(false),
+            retain_in_play: AtomicBool::new(false),
+            proactive_mesh: AtomicBool::new(false),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -127,10 +152,13 @@ impl Pending {
     }
 
     fn is_made(&self) -> bool {
-        self.made.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        self.made_state.load(Ordering::Acquire) != MADE_NONE
     }
 
     fn get_made(&self) -> Option<Arc<HostPipeline>> {
+        if self.made_state.load(Ordering::Acquire) != MADE_SOME {
+            return None;
+        }
         self.made
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -138,17 +166,28 @@ impl Pending {
             .and_then(|opt| opt.as_ref().cloned())
     }
 
+    fn set_made(&self, val: Option<Arc<HostPipeline>>) {
+        let state = if val.is_some() { MADE_SOME } else { MADE_FAILED };
+        let mut guard = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(val);
+        self.made_state.store(state, Ordering::Release);
+    }
+
     fn evict(&self) {
-        if !self.in_resident.swap(false, Ordering::Relaxed) {
-            return;
-        }
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if self.queue_state.load(Ordering::Relaxed) == REQUESTED {
+            return;
+        }
+        if !self.in_resident.swap(false, Ordering::Relaxed) {
             return;
         }
         let mut guard = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(&*guard, Some(Some(_))) {
             *guard = None;
+            self.made_state.store(MADE_NONE, Ordering::Release);
+            if self.proactive_mesh.swap(false, Ordering::Relaxed) {
+                KEPT_PROACTIVE_MESH.fetch_sub(1, Ordering::Relaxed);
+            }
             self.warmed.store(true, Ordering::Relaxed);
             self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         }
@@ -167,7 +206,7 @@ impl Pending {
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
+            self.set_made(None);
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
@@ -185,27 +224,28 @@ impl Pending {
                 made
             }
         };
-        // A graphics pipeline (and, with the RAM fix on, an unasked compute
-        // pipeline) nothing has asked for is made only for its blob (released
-        // below), so not at all when its blob is there already
-        // (`super::blobs::unless_on_disk`): at a start after the first, the
-        // listed ones were all read and created from their blobs and released
-        // again, 102,687 in 43 to 47 s of the menu's hold (two runs: 17 GB of
-        // blobs read). A draw asking for it since makes it now; one asking
-        // later finds it released.
-        // In resident mode an existing blob must still become a live D3D12
-        // object during warmup, including for a quad-mask variant. Graphics
-        // and compute pipelines that draws or dispatches asked for in earlier
-        // runs (`drawn-pipelines.txt`) are also kept resident unless opted out
-        // or Windows commit headroom is low. A kept compute pipeline is made
-        // here, from its blob, not in a compiler child (`HostPipeline::new`
-        // sends only those made for their blob alone there): with the RAM
-        // fix, compute pipelines were otherwise all released, and the
-        // opening cutscene re-created about 500 from their blobs on first
-        // dispatch (a 37 s stall, then 0.2 to 5 fps).
+        // A graphics pipeline nothing has asked for is made only for its blob
+        // (released below) unless retained by one of our memory-bounded
+        // residency policies:
+        // - `keep_drawn`: pipelines draws/dispatches used in earlier runs (`drawn-pipelines.txt`),
+        //   guarded by `DRAWN_COMMIT_LOW` (4 GiB commit floor).
+        // - `keep_compute`: compute pipelines (guarded by `DRAWN_COMMIT_LOW`, disabled in
+        //   `LARP_PRELOAD=1`), avoiding 37 s opening-cutscene stalls even when `ram_fix` is on.
+        // - `keep_in_play`: pipelines created by the title during live gameplay (after render
+        //   phases built), preventing workers from compiling a streaming pipeline only to drop
+        //   it immediately before first draw.
+        // - `keep_mesh`: load-time mesh/amplification pipelines (`LARP_KEEP_MESH_PIPELINES`),
+        //   capped by RAM tier and guarded live by both Windows commit (8 GiB floor) and
+        //   available physical RAM (6 GiB floor).
         let compute = self.computes();
+        let mesh = self.is_mesh();
         let keep_drawn = keep_drawn_pipeline(&self.key);
-        let keep_resident = (!super::ram_fix_enabled() && compute) || keep_graphics_pipelines() || keep_drawn;
+        let keep_compute = compute && keep_compute_pipeline();
+        let keep_in_play = self.retain_in_play.load(Ordering::Relaxed) && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+        let keep_mesh =
+            !keep_drawn && !keep_compute && !keep_in_play && !keep_graphics_pipelines() && keep_proactive_mesh(mesh);
+        let keep_resident =
+            keep_compute || keep_graphics_pipelines() || keep_drawn || keep_in_play || keep_mesh;
         let warming = self.needs_blob_only(keep_resident);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
@@ -222,16 +262,25 @@ impl Pending {
             if has_pso {
                 let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
                 let prev = kept.fetch_add(1, Ordering::Relaxed);
-                if keep_drawn && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+                if (keep_drawn || keep_compute || keep_in_play)
+                    && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
+                {
                     refresh_drawn_commit_guard();
+                }
+                if keep_mesh && !self.proactive_mesh.swap(true, Ordering::Relaxed) {
+                    let mesh_kept = KEPT_PROACTIVE_MESH.fetch_add(1, Ordering::Relaxed) + 1;
+                    if mesh_kept.is_multiple_of(PROACTIVE_MEM_CHECK_STRIDE) {
+                        refresh_proactive_mem_guard();
+                    }
                 }
                 self.last_used.store(USE_TICK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
                 self.last_frame.store(crate::frame::current(), Ordering::Relaxed);
             }
-            *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(made.map(Arc::new));
-            // Kept because an earlier run used it: not among those the
-            // resident limit evicts (the commit guard bounds them instead).
-            if has_pso && !keep_drawn {
+            self.set_made(made.map(Arc::new));
+            // Pipelines kept by commit/RAM-bounded policies (`keep_drawn`,
+            // `keep_compute`, `keep_mesh`) are governed by their headroom
+            // guards rather than evicted by the hold-time resident LRU limit.
+            if has_pso && !keep_drawn && !keep_compute && !keep_mesh {
                 register_resident(self);
             }
         } else {
@@ -277,6 +326,30 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    /// Whether it is a mesh/amplification graphics pipeline.
+    fn is_mesh(&self) -> bool {
+        self.shaders.iter().any(|s| s.stage == "mesh" || s.stage == "amplification")
+    }
+
+    /// Eviction protection tier (higher is protected ahead of lower):
+    /// 0 = unasked VS/PS graphics pipeline,
+    /// 1 = unasked proactively-retained mesh pipeline,
+    /// 2 = asked by a draw/dispatch or created during live gameplay,
+    /// 3 = compute or `lasting()` pipeline.
+    fn eviction_tier(&self) -> u8 {
+        if self.computes() || self.lasting() {
+            3
+        } else if self.asked.load(Ordering::Relaxed) != u64::MAX
+            || self.retain_in_play.load(Ordering::Relaxed)
+        {
+            2
+        } else if self.is_mesh() {
+            1
+        } else {
+            0
+        }
     }
 
 
@@ -441,8 +514,105 @@ fn drawn_before(key: &str) -> bool {
         .contains(key)
 }
 
+/// Stop proactively retaining unasked mesh pipelines once Windows commit
+/// headroom drops below 8 GiB or available physical RAM drops below 6 GiB,
+/// preserving headroom above the 4 GiB floor used for drawn/active pipelines.
+const PROACTIVE_LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
+const PROACTIVE_LOW_AVAIL_PHYS_BYTES: u64 = 6 << 30;
+const PROACTIVE_MEM_CHECK_STRIDE: usize = 32;
+
+static PROACTIVE_MEM_LOW: AtomicBool = AtomicBool::new(false);
+static PROACTIVE_MEM_WARNED: AtomicBool = AtomicBool::new(false);
+static KEPT_PROACTIVE_MESH: AtomicUsize = AtomicUsize::new(0);
+static PHASES_DONE: AtomicBool = AtomicBool::new(false);
+
 fn keep_drawn_pipeline(key: &str) -> bool {
     keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+}
+
+fn keep_compute_pipeline() -> bool {
+    static PRELOAD: OnceLock<bool> = OnceLock::new();
+    let preload = *PRELOAD.get_or_init(|| preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()));
+    if preload {
+        return false;
+    }
+    !super::ram_fix_enabled() || !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+}
+
+fn default_mesh_resident_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 0,
+        Some(gb) if gb <= 24 => 1_024,
+        Some(gb) if gb <= 32 => 3_072,
+        Some(gb) if gb <= 64 => 12_288,
+        Some(_) => usize::MAX,
+        None => 1_024,
+    }
+}
+
+fn parse_keep_mesh_pipelines(value: Option<&str>, ram_gib: Option<u64>) -> usize {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "auto" | "1" | "on" | "true" | "yes") => default_mesh_resident_cap(ram_gib),
+        Some("0" | "off" | "false" | "no") => 0,
+        Some("all" | "max") => usize::MAX,
+        Some(raw) => raw.parse::<usize>().map_or_else(|_| default_mesh_resident_cap(ram_gib), |n| n.min(1_000_000)),
+    }
+}
+
+fn keep_mesh_pipelines_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        let cap = if preload {
+            0
+        } else {
+            parse_keep_mesh_pipelines(std::env::var("LARP_KEEP_MESH_PIPELINES").ok().as_deref(), total_ram_gib())
+        };
+        if cap > 0 {
+            refresh_proactive_mem_guard();
+        }
+        tracing::info!(
+            proactive_mesh_cap = cap,
+            preload,
+            "pipelines: load-time mesh retention configured (LARP_KEEP_MESH_PIPELINES=0 to disable)"
+        );
+        cap
+    })
+}
+
+fn proactive_memory_low(commit_headroom: Option<u64>, avail_phys: Option<u64>) -> bool {
+    commit_headroom.is_some_and(|h| h < PROACTIVE_LOW_COMMIT_HEADROOM_BYTES)
+        || avail_phys.is_some_and(|a| a < PROACTIVE_LOW_AVAIL_PHYS_BYTES)
+}
+
+fn refresh_proactive_mem_guard() {
+    if PROACTIVE_MEM_LOW.load(Ordering::Relaxed) {
+        return;
+    }
+    let commit = SystemCommit::sample();
+    let avail_phys = crate::host::available_physical_ram();
+    if proactive_memory_low(commit.as_ref().map(SystemCommit::headroom), avail_phys) {
+        PROACTIVE_MEM_LOW.store(true, Ordering::Relaxed);
+        if !PROACTIVE_MEM_WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                commit_headroom_mib = commit.as_ref().map(|c| c.headroom() >> 20),
+                avail_phys_mib = avail_phys.map(|a| a >> 20),
+                kept_proactive_mesh = KEPT_PROACTIVE_MESH.load(Ordering::Relaxed),
+                "pipelines: memory headroom reached proactive floor; pausing additional unasked mesh retention"
+            );
+        }
+    }
+}
+
+fn keep_proactive_mesh(is_mesh: bool) -> bool {
+    if !is_mesh
+        || PROACTIVE_MEM_LOW.load(Ordering::Relaxed)
+        || DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    let cap = keep_mesh_pipelines_cap();
+    cap > 0 && KEPT_PROACTIVE_MESH.load(Ordering::Relaxed) < cap
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -576,9 +746,13 @@ fn select_eviction_victims(
         return Vec::new();
     }
     list.sort_unstable_by(|a, b| {
-        b.last_used
-            .load(Ordering::Relaxed)
-            .cmp(&a.last_used.load(Ordering::Relaxed))
+        b.eviction_tier()
+            .cmp(&a.eviction_tier())
+            .then_with(|| {
+                b.last_used
+                    .load(Ordering::Relaxed)
+                    .cmp(&a.last_used.load(Ordering::Relaxed))
+            })
     });
     let tail = list.split_off(max);
     let Some(min_keep_frame) = protect_recent_from else {
@@ -638,13 +812,26 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Non-blocking peek of `p`'s host pipeline: returns `Some` only if already
+/// made, without queuing, waiting, marking `asked`/`noted`, or touching wait
+/// budgets. Lock-free when `p` is cold or evicted (`made_state != MADE_SOME`).
+pub(crate) fn peek(p: &Pending) -> Option<Arc<HostPipeline>> {
+    p.get_made()
+}
+
+/// Whether `p`'s host pipeline is made (or known not to be makeable).
+pub(crate) fn is_made(p: &Pending) -> bool {
+    p.is_made()
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
+    if p.asked.load(Ordering::Relaxed) == u64::MAX {
+        let _ = p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    if !p.noted.load(Ordering::Relaxed) && !p.noted.swap(true, Ordering::Relaxed) {
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -693,6 +880,30 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
         p.last_frame.store(frame, Ordering::Relaxed);
     }
     out
+}
+
+/// Starts making `p` for a draw about to ask for it ([`ready`]), without
+/// waiting: a boosted worker makes it while the asking thread makes or waits
+/// for what it needs first (for example a quad-masked draw's base pipeline).
+/// Marked as asked so a worker keeps it once made rather than releasing it
+/// ([`Pending::make`]); written down in `drawn-pipelines.txt` /
+/// `quad-pipelines.txt` only when a real draw calls [`ready`].
+pub(crate) fn ask_ahead(p: &Arc<Pending>) {
+    if marked_ahead(p, crate::frame::current()) && workers() {
+        start(p, REQUESTED);
+    }
+}
+
+/// [`ask_ahead`]'s part before the queue: marks `p` asked in `frame`, not
+/// noted; returns whether it should be queued on workers.
+fn marked_ahead(p: &Pending, frame: u64) -> bool {
+    if p.is_made() {
+        return false;
+    }
+    if p.asked.load(Ordering::Relaxed) == u64::MAX {
+        let _ = p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -891,7 +1102,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 made_by_this_thread = here,
                 how = if here { super::blobs::how_made() } else { "on another thread" },
                 compute = p.computes(),
+                mesh = p.is_mesh(),
                 lasting = p.lasting(),
+                warmed = p.warmed.load(Ordering::Relaxed),
                 shaders = ?p.shaders,
                 nth,
                 "pipeline: a draw or dispatch waited for its pipeline in play"
@@ -1237,6 +1450,18 @@ fn queue(p: &Arc<Pending>) {
     }
 }
 
+/// Eagerly hands `p` to background workers even if an earlier warmup marked it
+/// `warmed` and released its host PSO, so pipelines created during live
+/// gameplay or retained world-load mesh pipelines compile before their first draw.
+fn queue_eager(p: &Arc<Pending>) {
+    if p.is_made() {
+        return;
+    }
+    if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
+        start(p, QUEUED);
+    }
+}
+
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
@@ -1244,7 +1469,15 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    let in_play = PHASES_DONE.load(Ordering::Relaxed);
+    if in_play && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+        p.retain_in_play.store(true, Ordering::Relaxed);
+        queue_eager(&p);
+    } else if !holding_input() && keep_proactive_mesh(p.is_mesh()) {
+        queue_eager(&p);
+    } else {
+        queue(&p);
+    }
     p
 }
 
@@ -1348,8 +1581,10 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
+        kept_proactive_mesh = KEPT_PROACTIVE_MESH.load(Ordering::Relaxed),
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
@@ -1382,6 +1617,7 @@ fn finished() {
             host_alive = super::host::host_pipelines_alive(),
             kept_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+            kept_proactive_mesh = KEPT_PROACTIVE_MESH.load(Ordering::Relaxed),
             released = RELEASED.load(Ordering::Relaxed),
             evicted = EVICTED.load(Ordering::Relaxed),
             blob_q = q_len,
@@ -1420,7 +1656,7 @@ fn progress() {
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
+            if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled() || keep_mesh_pipelines_cap() > 0)
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
                 last_commit_sample = Instant::now();
@@ -1435,6 +1671,9 @@ fn progress() {
                     if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
                         refresh_drawn_commit_guard();
                     }
+                }
+                if keep_mesh_pipelines_cap() > 0 {
+                    refresh_proactive_mem_guard();
                 }
             }
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -1451,6 +1690,7 @@ fn progress() {
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                        kept_proactive_mesh = KEPT_PROACTIVE_MESH.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
@@ -1599,6 +1839,10 @@ struct Queue {
     /// lane in the order queued: largest shaders first took a quarter
     /// longer, 2,164 s against 1,731 s for the whole set made anew.)
     compute_queued: VecDeque<Arc<Pending>>,
+    /// Graphics/mesh pipelines drawn in earlier runs (`drawn-pipelines.txt`)
+    /// or created during live gameplay (`retain_in_play`): loaded before
+    /// unasked listed pipelines so they claim RAM/commit headroom first.
+    drawn_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     /// Queued compute pipelines being made while they are made in compiler
@@ -1612,6 +1856,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             compute_queued: VecDeque::new(),
+            drawn_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
             compute_making: 0,
@@ -1630,6 +1875,8 @@ impl Queue {
             self.requested.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
+        } else if p.retain_in_play.load(Ordering::Relaxed) || keep_drawn_pipeline(&p.key) {
+            self.drawn_queued.push_back(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
@@ -1656,11 +1903,15 @@ impl Queue {
             .flatten();
         let (p, slot) = match compute {
             Some(p) => (p, slots.is_some()),
-            None => (
-                std::iter::from_fn(|| self.queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?,
-                false,
-            ),
+            None => {
+                let drawn = std::iter::from_fn(|| self.drawn_queued.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED);
+                let next = drawn.or_else(|| {
+                    std::iter::from_fn(|| self.queued.pop_front())
+                        .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+                })?;
+                (next, false)
+            }
         };
         self.compute_making += usize::from(slot);
         p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -1821,6 +2072,38 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
+/// Maximum concurrent workers temporarily raised to `THREAD_PRIORITY_NORMAL`
+/// while building draw-requested (`asked != u64::MAX`) pipelines during play.
+/// Capping at 4 avoids `BELOW_NORMAL` priority inversion against DirectStorage
+/// and background threads on critical-path PSOs (including `ask_ahead` quad
+/// variants) while leaving remaining workers at `BELOW_NORMAL` so background
+/// compilation cannot starve recording threads.
+const MAX_BOOSTED_REQUESTED: usize = 4;
+static BOOSTED_REQUESTED: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII lease for one `THREAD_PRIORITY_NORMAL` worker slot; releases on drop
+/// even if `Pending::make` unwinds.
+struct BoostGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> BoostGuard<'a> {
+    fn try_acquire(counter: &'a AtomicUsize, cap: usize) -> Option<Self> {
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < cap).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self { counter })
+    }
+}
+
+impl Drop for BoostGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -1842,9 +2125,14 @@ fn workers() -> bool {
                         let asked = Instant::now();
                         let (p, slot) = next();
                         // Below the title's own threads (loading, recording),
-                        // but not while it is held at its menu, where it has
-                        // little to do ([`raise_in_hold`]).
-                        let raise = raised_now(holding_input(), raise_in_hold());
+                        // except while held at the menu (`raise_in_hold`), or
+                        // for up to `MAX_BOOSTED_REQUESTED` workers serving a
+                        // draw-requested pipeline during gameplay.
+                        let hold_raise = raised_now(holding_input(), raise_in_hold());
+                        let boost = (!hold_raise && p.asked.load(Ordering::Relaxed) != u64::MAX)
+                            .then(|| BoostGuard::try_acquire(&BOOSTED_REQUESTED, MAX_BOOSTED_REQUESTED))
+                            .flatten();
+                        let raise = hold_raise || boost.is_some();
                         if raised != Some(raise) {
                             raised = Some(raise);
                             // SAFETY: a plain call on our own thread.
@@ -1863,6 +2151,7 @@ fn workers() -> bool {
                             AVAILABLE.notify_all();
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                        drop(boost);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
@@ -2334,5 +2623,168 @@ mod tests {
             BudgetedWait::Wait(Duration::from_millis(8))
         );
         assert_eq!(budgeted_wait(false, false, true, b), BudgetedWait::DefaultPath);
+    }
+
+    #[test]
+    fn a_quad_variant_asked_ahead_goes_to_a_worker_while_the_drawing_thread_makes_its_base() {
+        let base = pending("mesh", "b");
+        let quad = Arc::new(Pending::quad_of(&base));
+        let mut queue = Queue::new();
+        queue.push(&base, QUEUED);
+        base.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        base.warmed.store(true, Ordering::Relaxed);
+
+        assert!(marked_ahead(&quad, 7));
+        assert_eq!(quad.asked.load(Ordering::Relaxed), 7);
+        assert!(!quad.noted.load(Ordering::Relaxed));
+        assert!(!quad.needs_blob_only(false));
+        assert_eq!(queue.push(&quad, REQUESTED), Some(true));
+
+        // The draw asks for its base: it is requested, and the drawing
+        // thread claims it while a worker takes the variant.
+        assert_eq!(queue.push(&base, REQUESTED), Some(true));
+        let (taken, _) = queue.pop(None).unwrap();
+        assert!(Arc::ptr_eq(&taken, &quad));
+        assert_eq!(quad.queue_state.load(Ordering::Relaxed), MAKING);
+        assert_eq!(base.queue_state.load(Ordering::Relaxed), REQUESTED);
+        base.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(queue.pop(None).is_none());
+
+        // Asked for again, being made: nothing is queued twice.
+        assert_eq!(queue.push(&quad, REQUESTED), None);
+        quad.set_made(None);
+        assert!(!marked_ahead(&quad, 8));
+        assert_eq!(quad.asked.load(Ordering::Relaxed), 7);
+    }
+
+    #[test]
+    fn quad_mask_needs_variant_distinguishes_whole_zero_and_partial() {
+        let g = GraphicsState::default();
+        // Default 1-sample target with sample_mask = u32::MAX:
+        // all-ones and bit-0-per-pixel both match Quad::Whole -> no variant.
+        assert!(!g.quad_mask_needs_variant(u64::MAX));
+        assert!(!g.quad_mask_needs_variant(0x0001_0001_0001_0001));
+        // Zero mask disables all 4 pixels -> Quad::Pixels(0) -> no speculative variant.
+        assert!(!g.quad_mask_needs_variant(0));
+        // Partial pixel enable masks genuinely require the quad-mask variant.
+        assert!(g.quad_mask_needs_variant(0x0000_0001_0000_0001));
+        assert!(g.quad_mask_needs_variant(0x0000_0000_0000_0001));
+    }
+
+    #[test]
+    fn peek_is_lock_free_on_cold_and_never_mutates_ask_or_queue_state() {
+        let p = pending("mesh", "cold_peek");
+        assert!(peek(&p).is_none());
+        assert!(!is_made(&p));
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+        assert!(!p.noted.load(Ordering::Relaxed));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
+        p.set_made(None);
+        assert!(is_made(&p));
+        assert!(peek(&p).is_none());
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+        assert!(!p.noted.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn proactive_mesh_cap_scales_with_ram_and_parses_overrides() {
+        assert_eq!(parse_keep_mesh_pipelines(None, Some(16)), 0);
+        assert_eq!(parse_keep_mesh_pipelines(None, Some(24)), 1_024);
+        assert_eq!(parse_keep_mesh_pipelines(None, Some(31)), 3_072);
+        assert_eq!(parse_keep_mesh_pipelines(None, Some(64)), 12_288);
+        assert_eq!(parse_keep_mesh_pipelines(None, Some(128)), usize::MAX);
+        assert_eq!(parse_keep_mesh_pipelines(None, None), 1_024);
+        assert_eq!(parse_keep_mesh_pipelines(Some("off"), Some(64)), 0);
+        assert_eq!(parse_keep_mesh_pipelines(Some("0"), Some(64)), 0);
+        assert_eq!(parse_keep_mesh_pipelines(Some("all"), Some(16)), usize::MAX);
+        assert_eq!(parse_keep_mesh_pipelines(Some("2048"), Some(16)), 2_048);
+
+        // Proactive memory guard triggers below 8 GiB commit headroom or 6 GiB avail phys.
+        assert!(!proactive_memory_low(Some(8 << 30), Some(6 << 30)));
+        assert!(proactive_memory_low(Some((8 << 30) - 1), Some(16 << 30)));
+        assert!(proactive_memory_low(Some(16 << 30), Some((6 << 30) - 1)));
+        assert!(!proactive_memory_low(None, None));
+    }
+
+    #[test]
+    fn pending_is_mesh_and_eviction_tiers_protect_active_mesh_and_compute() {
+        let vs = pending("vertex", "v1");
+        let ms = pending("mesh", "m1");
+        let amp = pending("amplification", "a1");
+        let cs = pending("compute", "c1");
+        assert!(!vs.is_mesh());
+        assert!(ms.is_mesh());
+        assert!(amp.is_mesh());
+        assert!(!cs.is_mesh());
+
+        assert_eq!(vs.eviction_tier(), 0);
+        assert_eq!(ms.eviction_tier(), 1);
+        assert_eq!(cs.eviction_tier(), 3);
+
+        // Asking or marking retain_in_play elevates to tier 2 (protected ahead of unasked mesh & VS/PS).
+        let drawn_vs = pending("vertex", "v_drawn");
+        drawn_vs.asked.store(10, Ordering::Relaxed);
+        let in_play_vs = pending("vertex", "v_in_play");
+        in_play_vs.retain_in_play.store(true, Ordering::Relaxed);
+        assert_eq!(drawn_vs.eviction_tier(), 2);
+        assert_eq!(in_play_vs.eviction_tier(), 2);
+
+        // Build 20 items (max=4, slack=16 -> threshold 20, push 21 to trigger):
+        // 17 unasked VS/PS with newer ticks, plus 1 mesh, 1 asked VS, 1 in-play VS, 1 compute with older ticks.
+        let mut list = Vec::new();
+        for i in 0..17u64 {
+            let p = pending("vertex", &format!("vs_{i}"));
+            p.last_used.store(1000 + i, Ordering::Relaxed);
+            p.last_frame.store(1, Ordering::Relaxed);
+            list.push(p);
+        }
+        ms.last_used.store(10, Ordering::Relaxed);
+        drawn_vs.last_used.store(5, Ordering::Relaxed);
+        in_play_vs.last_used.store(4, Ordering::Relaxed);
+        cs.last_used.store(1, Ordering::Relaxed);
+        list.push(ms.clone());
+        list.push(drawn_vs.clone());
+        list.push(in_play_vs.clone());
+        list.push(cs.clone());
+
+        let victims = select_eviction_victims(&mut list, 4, None);
+        assert_eq!(victims.len(), 17);
+        assert!(victims.iter().all(|v| v.eviction_tier() == 0));
+        assert_eq!(list.len(), 4);
+        assert!(list.iter().all(|v| v.eviction_tier() >= 1));
+    }
+
+    #[test]
+    fn in_play_created_pipelines_queue_ahead_of_unasked_listed_pipelines() {
+        let mut queue = Queue::new();
+        let unasked = pending("vertex", "u1");
+        let in_play = pending("mesh", "ip1");
+        in_play.retain_in_play.store(true, Ordering::Relaxed);
+        let comp = pending("compute", "c1");
+        let req = pending("mesh", "r1");
+
+        assert_eq!(queue.push(&unasked, QUEUED), Some(true));
+        assert_eq!(queue.push(&in_play, QUEUED), Some(true));
+        assert_eq!(queue.push(&comp, QUEUED), Some(true));
+        assert_eq!(queue.push(&req, REQUESTED), Some(true));
+
+        // Expected order: requested -> compute -> drawn/in-play -> unasked.
+        assert_eq!(drained(&mut queue), ["r1", "c1", "ip1", "u1"]);
+    }
+
+    #[test]
+    fn boost_guard_enforces_cap_and_releases_on_drop() {
+        let counter = AtomicUsize::new(0);
+        let g1 = BoostGuard::try_acquire(&counter, 2).expect("slot 1");
+        let g2 = BoostGuard::try_acquire(&counter, 2).expect("slot 2");
+        assert!(BoostGuard::try_acquire(&counter, 2).is_none());
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+        drop(g1);
+        let g3 = BoostGuard::try_acquire(&counter, 2).expect("reacquired slot");
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+        drop(g2);
+        drop(g3);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 }
