@@ -50,7 +50,9 @@ use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
     V, for_each_operand, pred, successors,
 };
-use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+use crate::emit::shader::{
+    CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
+};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -884,6 +886,57 @@ impl Module {
         }
     }
 
+    /// If `v` is a dword read from one of the host's own root SRV tables
+    /// (`SLOT_TABLES` or `SLOT_SHIFTS` in `ROOT_CBV_SPACE`, SRV class 0),
+    /// returns that table's register slot.
+    fn host_table_slot(&self, v: V) -> Option<u8> {
+        let V::Inst(bc) = v else { return None };
+        let Op::Cast(Cast::Bitcast, ext) = self.insts[bc as usize].op else {
+            return None;
+        };
+        let V::Inst(ei) = ext else { return None };
+        let Op::Extract(V::Inst(load), 0) = self.insts[ei as usize].op else {
+            return None;
+        };
+        let Op::Call(f, args) = &self.insts[load as usize].op else {
+            return None;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        if !name.starts_with("dx.op.rawBufferLoad.") {
+            return None;
+        }
+        let call = |val: V, want: &str| -> Option<&[V]> {
+            let V::Inst(a) = val else { return None };
+            let Op::Call(cf, cargs) = &self.insts[a as usize].op else {
+                return None;
+            };
+            (self.funcs[*cf as usize].name == want).then_some(&cargs[..])
+        };
+        let annotated = call(*args.get(1)?, "dx.op.annotateHandle")?;
+        let made = call(*annotated.get(1)?, "dx.op.createHandleFromBinding")?;
+        let V::Const(bind) = *made.get(1)? else {
+            return None;
+        };
+        let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+            return None;
+        };
+        let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+            Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+            _ => None,
+        };
+        if field(2)? != u64::from(ROOT_CBV_SPACE) || field(3)? != 0 {
+            return None;
+        }
+        let slot = field(0)?;
+        if slot == u64::from(SLOT_SHIFTS) {
+            Some(SLOT_SHIFTS)
+        } else if slot == u64::from(SLOT_TABLES) {
+            Some(SLOT_TABLES)
+        } else {
+            None
+        }
+    }
+
     /// Upper bound on an unsigned 32-bit integer value (`u32::MAX` if unknown).
     fn max_u32_bound(&self, v: V, depth: u32) -> u32 {
         if let Some((_, k)) = self.int_k(v) {
@@ -892,10 +945,18 @@ impl Module {
         if depth == 0 {
             return u32::MAX;
         }
+        // Host contract (`shader.rs` `SLOT_SHIFTS`): view shifts are 0, 4, 8 or 12.
+        if self.host_table_slot(v) == Some(SLOT_SHIFTS) {
+            return 12;
+        }
         let V::Inst(i) = v else {
             return u32::MAX;
         };
         match &self.insts[i as usize].op {
+            Op::Bin(Bin::Add | Bin::Or, x, y) => self
+                .max_u32_bound(*x, depth - 1)
+                .checked_add(self.max_u32_bound(*y, depth - 1))
+                .unwrap_or(u32::MAX),
             Op::Bin(Bin::And, x, y) => {
                 self.max_u32_bound(*x, depth - 1).min(self.max_u32_bound(*y, depth - 1))
             }
@@ -926,8 +987,42 @@ impl Module {
                 Some(b) if b < 32 => (1u32 << b) - 1,
                 _ => u32::MAX,
             },
-            Op::Select(_, t, f) => {
-                self.max_u32_bound(*t, depth - 1).max(self.max_u32_bound(*f, depth - 1))
+            Op::Select(cond, t, f) => {
+                // Host contract (`shader.rs` `CONSTANTS_REACH`): when bit 31 of a
+                // `SLOT_TABLES` entry is set (`in_heap`), `entry << 4 <= CONSTANTS_REACH`.
+                let is_in_heap_offset = |c: V, arm: V| -> bool {
+                    let V::Inst(ci) = c else { return false };
+                    let Op::Cmp(pred::NE, lhs, rhs) = self.insts[ci as usize].op else {
+                        return false;
+                    };
+                    let flag = if self.int_k(rhs) == Some((32, 0)) {
+                        lhs
+                    } else if self.int_k(lhs) == Some((32, 0)) {
+                        rhs
+                    } else {
+                        return false;
+                    };
+                    let V::Inst(fi) = flag else { return false };
+                    let Op::Bin(Bin::LShr, entry, top) = self.insts[fi as usize].op else {
+                        return false;
+                    };
+                    if self.int_k(top) != Some((32, 31))
+                        || self.host_table_slot(entry) != Some(SLOT_TABLES)
+                    {
+                        return false;
+                    }
+                    let V::Inst(ai) = arm else { return false };
+                    matches!(
+                        self.insts[ai as usize].op,
+                        Op::Bin(Bin::Shl, e2, sh) if e2 == entry && self.int_k(sh) == Some((32, 4))
+                    )
+                };
+                if is_in_heap_offset(*cond, *t) {
+                    (CONSTANTS_REACH as u32).max(self.max_u32_bound(*f, depth - 1))
+                } else {
+                    self.max_u32_bound(*t, depth - 1)
+                        .max(self.max_u32_bound(*f, depth - 1))
+                }
             }
             Op::Call(f, args)
                 if args.len() == 3
@@ -1559,6 +1654,7 @@ impl Module {
             shift: Option<V>,
             base: Option<V>,
             offset: u32,
+            clamped: bool,
         }
 
         let effects = self.effects();
@@ -1611,6 +1707,7 @@ impl Module {
             let mut cur = raw_addr;
 
             // Unwrap optional UMin(x, 0x7fff_ffc0) inserted by Shader::bound.
+            let mut clamped = false;
             if let V::Inst(u) = cur
                 && let Op::Call(uf, ref uargs) = m.insts[u as usize].op
                 && uargs.len() == 3
@@ -1619,8 +1716,10 @@ impl Module {
             {
                 if m.int_k(uargs[2]) == Some((32, 0x7fff_ffc0)) {
                     cur = uargs[1];
+                    clamped = true;
                 } else if m.int_k(uargs[1]) == Some((32, 0x7fff_ffc0)) {
                     cur = uargs[2];
+                    clamped = true;
                 }
             }
 
@@ -1649,12 +1748,14 @@ impl Module {
                 }
             }
 
-            // Decompose cur into (base, constant byte offset).
+            // Decompose cur into (base, non-wrapping constant byte offset).
             let mut base_v = cur;
             let mut offset: u32 = 0;
             for _ in 0..4 {
                 if let Some((32, k)) = m.int_k(base_v) {
-                    offset = offset.wrapping_add(k as u32);
+                    let Some(total) = offset.checked_add(k as u32) else {
+                        return None;
+                    };
                     return Some(RawLoadInfo {
                         inst: inst_idx,
                         pos,
@@ -1662,30 +1763,25 @@ impl Module {
                         raw_addr,
                         shift,
                         base: None,
-                        offset,
+                        offset: total,
+                        clamped,
                     });
                 }
-                if let V::Inst(bi) = base_v {
-                    match m.insts[bi as usize].op {
-                        Op::Bin(Bin::Add, x, y) => {
-                            if let Some((32, k)) = m.int_k(y) {
-                                offset = offset.wrapping_add(k as u32);
-                                base_v = x;
-                                continue;
-                            } else if let Some((32, k)) = m.int_k(x) {
-                                offset = offset.wrapping_add(k as u32);
-                                base_v = y;
-                                continue;
-                            }
-                        }
-                        Op::Bin(Bin::Sub, x, y) => {
-                            if let Some((32, k)) = m.int_k(y) {
-                                offset = offset.wrapping_sub(k as u32);
-                                base_v = x;
-                                continue;
-                            }
-                        }
-                        _ => {}
+                if let V::Inst(bi) = base_v
+                    && let Op::Bin(Bin::Add, x, y) = m.insts[bi as usize].op
+                {
+                    if let Some((32, k)) = m.int_k(y)
+                        && let Some(total) = offset.checked_add(k as u32)
+                    {
+                        offset = total;
+                        base_v = x;
+                        continue;
+                    } else if let Some((32, k)) = m.int_k(x)
+                        && let Some(total) = offset.checked_add(k as u32)
+                    {
+                        offset = total;
+                        base_v = y;
+                        continue;
                     }
                 }
                 break;
@@ -1698,6 +1794,7 @@ impl Module {
                 shift,
                 base: Some(base_v),
                 offset,
+                clamped,
             })
         };
 
@@ -1744,17 +1841,25 @@ impl Module {
                     }
                 }
 
-                for ((_, base, _), mut loads) in groups {
+                for ((_, base, shift), mut loads) in groups {
                     if loads.len() < 2 {
                         continue;
                     }
                     loads.sort_by_key(|l| (l.offset, l.pos));
 
-                    // Collapse duplicate offsets into entries.
+                    // Sound unsigned upper bounds: only coalesce when the entire
+                    // widened byte range (including any unwrapped `shifted()` sum
+                    // and `UMin(..., 0x7fff_ffc0)` clamp) is provably non-wrapping
+                    // and stays below any active clamp ceiling.
+                    let base_max: u64 = base.map_or(0, |bv| u64::from(self.max_u32_bound(bv, 4)));
+                    let shift_max: u64 = shift.map_or(0, |sv| u64::from(self.max_u32_bound(sv, 4)));
+
+                    // Collapse duplicate offsets into entries (same offset & clamp state).
                     let mut entries: Vec<(u32, RawLoadInfo, Vec<u32>)> = Vec::new();
                     for l in loads {
                         if let Some(last) = entries.last_mut()
                             && last.0 == l.offset
+                            && last.1.clamped == l.clamped
                         {
                             last.2.push(l.inst);
                         } else {
@@ -1766,6 +1871,7 @@ impl Module {
                     while idx < entries.len() {
                         let start_off = entries[idx].0;
                         let mut end = idx + 1;
+                        let mut any_clamped = entries[idx].1.clamped;
                         while end < entries.len() && (end - idx) < 4 {
                             let step = 4 * (end - idx) as u32;
                             let Some(expected) = start_off.checked_add(step) else {
@@ -1774,9 +1880,16 @@ impl Module {
                             if entries[end].0 != expected {
                                 break;
                             }
-                            if base.is_none() && expected > 0x7fff_ffc0 {
+                            let clamped_here = any_clamped || entries[end].1.clamped;
+                            let limit: u64 = if clamped_here {
+                                0x7fff_ffc0
+                            } else {
+                                u64::from(u32::MAX)
+                            };
+                            if base_max + u64::from(expected) + shift_max > limit {
                                 break;
                             }
+                            any_clamped = clamped_here;
                             end += 1;
                         }
                         let run_len = end - idx;
@@ -2019,9 +2132,11 @@ mod tests {
     }
 
     #[test]
-    fn coalesce_merges_out_of_order_clamped_loads_into_load4() {
+    fn coalesce_merges_out_of_order_bounded_loads_into_load4() {
         let mut h = mk_raw_harness();
-        let base = h.unknown_i32("base");
+        let raw_base = h.unknown_i32("base");
+        let mask = h.m.i32(0xFFFF);
+        let base = h.m.bin(h.b, Bin::And, raw_base, mask); // provably <= 0xFFFF
         let clamp = h.m.i32(0x7FFF_FFC0);
         // Emit offsets +8, +0, +12, +4 out of order, each wrapped in UMin(..., 0x7FFFFFC0).
         let mut vals = Vec::new();
@@ -2038,13 +2153,96 @@ mod tests {
 
         assert_eq!(h.count_raw_loads(), vec![1, 1, 1, 1]);
         h.m.optimise(DEAD | FOLD | REUSE | COALESCE);
-        assert_eq!(h.count_raw_loads(), vec![15], "4 contiguous loads should merge into mask=15");
+        assert_eq!(h.count_raw_loads(), vec![15], "4 contiguous bounded loads should merge into mask=15");
+    }
+
+    #[test]
+    fn coalesce_skips_unbounded_dynamic_base_that_can_wrap() {
+        let mut h = mk_raw_harness();
+        // Dynamic base with no upper bound could be e.g. 0xFFFF_FFFC, where
+        // scalar `base + 0` and `base + 4` wrap independently.
+        let base = h.unknown_i32("base");
+        let k0 = h.m.i32(0);
+        let k4 = h.m.i32(4);
+        let a0 = h.m.bin(h.b, Bin::Add, base, k0);
+        let a4 = h.m.bin(h.b, Bin::Add, base, k4);
+        let (_, v0) = h.raw_load(a0);
+        let (_, v4) = h.raw_load(a4);
+        h.sink(v0);
+        h.sink(v4);
+
+        h.m.optimise(DEAD | FOLD | REUSE | COALESCE);
+        assert_eq!(
+            h.count_raw_loads(),
+            vec![1, 1],
+            "unbounded dynamic base must stay scalar to preserve 32-bit wrap semantics"
+        );
+    }
+
+    #[test]
+    fn coalesce_skips_shifted_run_when_later_offset_can_overflow() {
+        let mut h = mk_raw_harness();
+        // `shift = 0xFFFF_FFFE` with `off = 0` and `off = 4`: first `off + shift`
+        // stays in range (`0xFFFF_FFFE`), second wraps and falls back to `4`.
+        let shift = h.m.i32(0xFFFF_FFFE);
+        let emit_shifted = |h: &mut RawHarness, off: u32| -> V {
+            let off_v = h.m.i32(off);
+            let sum = h.m.bin(h.b, Bin::Add, off_v, shift);
+            let ovf = h.m.cmp(h.b, pred::IULT, sum, shift);
+            h.m.select(h.b, ovf, off_v, sum)
+        };
+        let a0 = emit_shifted(&mut h, 0);
+        let a4 = emit_shifted(&mut h, 4);
+        let (_, v0) = h.raw_load(a0);
+        let (_, v4) = h.raw_load(a4);
+        h.sink(v0);
+        h.sink(v4);
+
+        // Run COALESCE without FOLD so the shifted() pattern stays intact.
+        h.m.optimise(DEAD | COALESCE);
+        assert_eq!(
+            h.count_raw_loads(),
+            vec![1, 1],
+            "shifted run where a later offset overflows must not coalesce"
+        );
+    }
+
+    #[test]
+    fn coalesce_merges_bounded_shifted_run() {
+        let mut h = mk_raw_harness();
+        let raw_base = h.unknown_i32("base");
+        let raw_shift = h.unknown_i32("shift");
+        let m16 = h.m.i32(0xFFFF);
+        let base = h.m.bin(h.b, Bin::And, raw_base, m16);
+        let shift = h.m.bin(h.b, Bin::And, raw_shift, m16);
+        let emit_shifted = |h: &mut RawHarness, off: u32| -> V {
+            let k = h.m.i32(off);
+            let off_v = h.m.bin(h.b, Bin::Add, base, k);
+            let sum = h.m.bin(h.b, Bin::Add, off_v, shift);
+            let ovf = h.m.cmp(h.b, pred::IULT, sum, shift);
+            h.m.select(h.b, ovf, off_v, sum)
+        };
+        let a0 = emit_shifted(&mut h, 0);
+        let a4 = emit_shifted(&mut h, 4);
+        let (_, v0) = h.raw_load(a0);
+        let (_, v4) = h.raw_load(a4);
+        h.sink(v0);
+        h.sink(v4);
+
+        h.m.optimise(DEAD | FOLD | REUSE | COALESCE);
+        assert_eq!(
+            h.count_raw_loads(),
+            vec![3],
+            "bounded base + bounded shift cannot overflow and should merge into mask=3"
+        );
     }
 
     #[test]
     fn coalesce_does_not_cross_write_barrier() {
         let mut h = mk_raw_harness();
-        let base = h.unknown_i32("base");
+        let raw_base = h.unknown_i32("base");
+        let mask = h.m.i32(0xFFFF);
+        let base = h.m.bin(h.b, Bin::And, raw_base, mask);
         let k0 = h.m.i32(0);
         let k4 = h.m.i32(4);
         let a0 = h.m.bin(h.b, Bin::Add, base, k0);
