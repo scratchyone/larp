@@ -23,7 +23,7 @@
 //! generated from the texture.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
@@ -94,12 +94,58 @@ static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
+const HUD_RING_SLOTS: usize = 6;
+
+/// One slot of the HUD-less capture ring: kept busy until its copy submission
+/// has completed on the host queue (`submitted_fence <= host::finished()`).
+struct HudlessSlot {
+    texture: ID3D12Resource,
+    submitted_fence: u64,
+}
+
 /// The textures the copies go to in turn (a present reads one while later
 /// lists may already be recorded), with their size and format.
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    slots: [HudlessSlot; HUD_RING_SLOTS],
+}
+
+fn parse_composite_hashes(value: Option<&str>) -> Option<[String; 2]> {
+    let raw = value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut parts = raw.split(',').map(str::trim).filter(|s| !s.is_empty());
+    let a = parts.next()?;
+    let b = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some([a.to_ascii_lowercase(), b.to_ascii_lowercase()])
+}
+
+/// Optional extra interface-composite hash pair (`LARP_FG_HUDLESS_HASHES=vs,ps`)
+/// for testing HDR interface composites without rebuilding.
+fn extra_composite_hashes() -> Option<&'static [String; 2]> {
+    static EXTRA: OnceLock<Option<[String; 2]>> = OnceLock::new();
+    EXTRA
+        .get_or_init(|| {
+            let parsed = parse_composite_hashes(std::env::var("LARP_FG_HUDLESS_HASHES").ok().as_deref());
+            if let Some(pair) = &parsed {
+                tracing::info!(hashes = ?pair, "hudless: LARP_FG_HUDLESS_HASHES active");
+            }
+            parsed
+        })
+        .as_ref()
+}
+
+fn is_interface_composite(pipeline: &HostPipeline) -> bool {
+    let matches_pair = |a: &str, b: &str| {
+        pipeline.stages.iter().any(|s| s.shader.hash == a) && pipeline.stages.iter().any(|s| s.shader.hash == b)
+    };
+    matches_pair(INTERFACE_COMPOSITE[0], INTERFACE_COMPOSITE[1])
+        || extra_composite_hashes().is_some_and(|pair| matches_pair(&pair[0], &pair[1]))
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
@@ -162,8 +208,7 @@ pub(crate) fn before_target_draw(
     {
         hero_scissor(shown, scissors);
     }
-    let composite =
-        triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
+    let composite = triangle && is_interface_composite(pipeline);
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
         static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -388,10 +433,11 @@ fn complement(scissors: &[RECT], size: [u32; 2]) -> Vec<RECT> {
     free
 }
 
-/// One of the four textures the colour without the interface is copied to
+/// One of the six textures the colour without the interface is copied to
 /// (the first of them, from `id` on, that no pending or submitted copy
-/// still names), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown, or all four
+/// still names and whose last submission fence has completed on the host
+/// queue), made like `target` in the swap chain's format; `None` if
+/// `target` is no plain 2D texture of a format that is shown, or all six
 /// are in use.
 fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     // SAFETY: a live texture.
@@ -415,30 +461,40 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let mut slot = lock(&HUD_TEXTURES);
-    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+    let mut ring = lock(&HUD_TEXTURES);
+    if ring.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
         let mut ours = desc;
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
+        let slots = (0..HUD_RING_SLOTS)
+            .map(|_| {
+                Some(HudlessSlot {
+                    texture: crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?,
+                    submitted_fence: 0,
+                })
+            })
             .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
-        *slot = Some(HudlessTextures { size, format: format.0, textures });
+        let slots: [HudlessSlot; HUD_RING_SLOTS] = slots.try_into().ok()?;
+        *ring = Some(HudlessTextures { size, format: format.0, slots });
     }
-    let textures = &slot.as_ref()?.textures;
-    // A texture a copy still to be presented names is not written over.
+    let slots = &ring.as_ref()?.slots;
+    let finished = crate::host::finished();
+    // A texture a copy still to be presented names — or whose previous GPU
+    // submission has not completed yet — is not written over.
     let pending = lock(&HUD_PENDING);
     let submitted = lock(&HUD_SUBMITTED);
-    let busy = |t: &ID3D12Resource| {
-        let at = t.as_raw() as usize;
+    let busy = |slot: &HudlessSlot| {
+        if slot.submitted_fence > finished {
+            return true;
+        }
+        let at = slot.texture.as_raw() as usize;
         pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
     };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
-        if !busy(&textures[pick]) {
-            return Some(textures[pick].clone());
+    for i in 0..HUD_RING_SLOTS {
+        let pick = (id as usize + i) % HUD_RING_SLOTS;
+        if !busy(&slots[pick]) {
+            return Some(slots[pick].texture.clone());
         }
     }
     drop((pending, submitted));
@@ -447,8 +503,9 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
-/// is submitted (in submission order, before the present that follows it).
-pub(crate) fn submitted(id: u64) {
+/// is submitted at `submission_fence` (in submission order, before the
+/// present that follows it).
+pub(crate) fn submitted(id: u64, submission_fence: u64) {
     if id == 0 {
         return;
     }
@@ -458,6 +515,16 @@ pub(crate) fn submitted(id: u64) {
         at.map(|i| pending.swap_remove(i))
     };
     if let Some(copied) = copied {
+        let tex_addr = copied.texture.as_raw() as usize;
+        if submission_fence != 0 {
+            let mut ring = lock(&HUD_TEXTURES);
+            if let Some(slot) = ring
+                .as_mut()
+                .and_then(|r| r.slots.iter_mut().find(|s| s.texture.as_raw() as usize == tex_addr))
+            {
+                slot.submitted_fence = slot.submitted_fence.max(submission_fence);
+            }
+        }
         let mut submitted = lock(&HUD_SUBMITTED);
         if submitted.len() >= 8 {
             submitted.remove(0);
@@ -506,4 +573,21 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+#[cfg(test)]
+mod composite_hash_tests {
+    use super::parse_composite_hashes;
+
+    #[test]
+    fn parses_two_comma_separated_hashes() {
+        assert_eq!(
+            parse_composite_hashes(Some(" 8652CE3974DDE3C4 , 76cf21306691cd0c ")),
+            Some(["8652ce3974dde3c4".to_owned(), "76cf21306691cd0c".to_owned()])
+        );
+        assert_eq!(parse_composite_hashes(None), None);
+        assert_eq!(parse_composite_hashes(Some("")), None);
+        assert_eq!(parse_composite_hashes(Some("onlyone")), None);
+        assert_eq!(parse_composite_hashes(Some("a,b,c")), None);
+    }
 }
