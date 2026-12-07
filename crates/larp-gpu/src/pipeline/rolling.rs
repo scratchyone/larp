@@ -13,7 +13,8 @@
 //!   `abi_hash`-compatible previous-gen PSO exists (from `rolling-fallback.bin`
 //!   or an O(1) probe of a legacy `95bc573`/`bb09b20` shader cache), we load the
 //!   old-gen PSO immediately (~0.2 ms), enqueue the pipeline on a lowest-priority
-//!   background upgrade lane (actively-drawn first), and atomically swap
+//!   background upgrade lane (actively-drawn first, hottest by
+//!   draw/dispatch hit count first), and atomically swap
 //!   `Arc<HostPipeline>` live once the new PSO finishes compiling.
 //! - **Kill switch:** `LARP_ROLLING_SHADERS=0` (or `off`) disables Layer 2
 //!   fallback & background upgrades and restores strict synchronous compilation.
@@ -63,29 +64,43 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
-/// Default concurrent background rolling-upgrade workers during gameplay (1 = single
-/// lowest-priority lane to avoid D3D12/NVIDIA driver compiler lock contention).
-pub(crate) const DEFAULT_ROLLING_CONCURRENCY: usize = 1;
-/// Default breather (ms) after each background rolling PSO compile to leave a
-/// lock-free window for gameplay D3D12 submits/presents.
-pub(crate) const DEFAULT_ROLLING_PACE_MS: u64 = 50;
+/// Upper bound on concurrent background rolling-upgrade workers, for both the
+/// default and `LARP_ROLLING_CONCURRENCY`.
+pub(crate) const MAX_ROLLING_CONCURRENCY: usize = 4;
+/// Default breather (ms) after each background rolling PSO compile: a short
+/// window for gameplay D3D12 submits/presents between the idle-priority
+/// workers' driver compiles.
+pub(crate) const DEFAULT_ROLLING_PACE_MS: u64 = 5;
 
-pub(crate) fn parse_rolling_concurrency(value: Option<&str>) -> usize {
+/// Default concurrent background rolling-upgrade workers for `logical`
+/// processors: half of them, 1 to [`MAX_ROLLING_CONCURRENCY`]. They run at
+/// `THREAD_PRIORITY_IDLE`, so they only take cycles gameplay leaves unused.
+pub(crate) fn default_rolling_concurrency(logical: usize) -> usize {
+    (logical / 2).clamp(1, MAX_ROLLING_CONCURRENCY)
+}
+
+pub(crate) fn parse_rolling_concurrency(value: Option<&str>, logical: usize) -> usize {
     value
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(DEFAULT_ROLLING_CONCURRENCY, |n| n.min(4))
+        .map_or_else(
+            || default_rolling_concurrency(logical),
+            |n| n.min(MAX_ROLLING_CONCURRENCY),
+        )
 }
 
 pub(crate) fn bg_concurrency() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let cap = parse_rolling_concurrency(std::env::var("LARP_ROLLING_CONCURRENCY").ok().as_deref());
-        if cap != DEFAULT_ROLLING_CONCURRENCY {
-            tracing::info!(
-                concurrency = cap,
-                "rolling shaders: LARP_ROLLING_CONCURRENCY override active"
-            );
-        }
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let env = std::env::var("LARP_ROLLING_CONCURRENCY").ok();
+        let cap = parse_rolling_concurrency(env.as_deref(), logical);
+        tracing::info!(
+            concurrency = cap,
+            logical,
+            overridden = env.is_some(),
+            pace_ms = pace_ms(),
+            "rolling shaders: idle-priority upgrade workers, hottest drawn pipelines first"
+        );
         cap
     })
 }

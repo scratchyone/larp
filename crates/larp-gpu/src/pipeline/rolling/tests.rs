@@ -933,14 +933,37 @@ fn startup_old_gen_plib_hit_invokes_zero_new_gen_translations() {
 
 #[test]
 fn rolling_concurrency_and_pace_defaults_and_clamping() {
-    assert_eq!(parse_rolling_concurrency(None), DEFAULT_ROLLING_CONCURRENCY);
-    assert_eq!(parse_rolling_concurrency(Some("0")), 0);
-    assert_eq!(parse_rolling_concurrency(Some("2")), 2);
-    assert_eq!(parse_rolling_concurrency(Some("99")), 4);
-    assert_eq!(parse_rolling_concurrency(Some("bad")), DEFAULT_ROLLING_CONCURRENCY);
+    assert_eq!(parse_rolling_concurrency(None, 32), 4);
+    assert_eq!(parse_rolling_concurrency(None, 16), 4);
+    assert_eq!(parse_rolling_concurrency(None, 6), 3);
+    assert_eq!(parse_rolling_concurrency(None, 4), 2);
+    assert_eq!(parse_rolling_concurrency(None, 1), 1);
+    assert_eq!(
+        parse_rolling_concurrency(None, 12),
+        default_rolling_concurrency(12)
+    );
+    assert_eq!(parse_rolling_concurrency(Some("0"), 32), 0);
+    assert_eq!(parse_rolling_concurrency(Some("1"), 32), 1);
+    assert_eq!(parse_rolling_concurrency(Some("2"), 32), 2);
+    assert_eq!(
+        parse_rolling_concurrency(Some("99"), 32),
+        MAX_ROLLING_CONCURRENCY
+    );
+    assert_eq!(
+        parse_rolling_concurrency(Some("bad"), 32),
+        default_rolling_concurrency(32)
+    );
 
+    assert_eq!(DEFAULT_ROLLING_PACE_MS, 5);
     assert_eq!(parse_rolling_pace_ms(None), DEFAULT_ROLLING_PACE_MS);
     assert_eq!(parse_rolling_pace_ms(Some("0")), 0);
+    assert_eq!(parse_rolling_pace_ms(Some("50")), 50);
     assert_eq!(parse_rolling_pace_ms(Some("250")), 250);
     assert_eq!(parse_rolling_pace_ms(Some("99999")), 5_000);
+}
+
+#[test]
+fn rolling_upgrades_keep_plib_periodic_flushes_batched() {
+    assert!(super::super::library::PERIODIC_FLUSH_MIN_STORES >= 256);
+    assert!(super::super::library::PERIODIC_FLUSH_MAX_INTERVAL_MS >= 5 * 60 * 1000);
 }

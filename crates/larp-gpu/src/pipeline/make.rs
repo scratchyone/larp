@@ -103,6 +103,10 @@ pub(crate) struct Pending {
     rolling_state: AtomicU8,
     /// Whether this pipeline was counted in `ROLLING_DRAWN_QUEUED`.
     rolling_counted_drawn: AtomicBool,
+    /// Draws and dispatches that used it while it awaited a rolling upgrade
+    /// ([`ready`]): lock-free, and the order the drawn rolling tier upgrades in
+    /// (hottest first, [`take_hottest`]).
+    rolling_hits: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -138,6 +142,7 @@ impl Pending {
             rolling_stale: AtomicBool::new(false),
             rolling_state: AtomicU8::new(ROLLING_NONE),
             rolling_counted_drawn: AtomicBool::new(false),
+            rolling_hits: AtomicU64::new(0),
             base: None,
         }
     }
@@ -167,6 +172,7 @@ impl Pending {
             rolling_stale: AtomicBool::new(false),
             rolling_state: AtomicU8::new(ROLLING_NONE),
             rolling_counted_drawn: AtomicBool::new(false),
+            rolling_hits: AtomicU64::new(0),
             base: Some(base.clone()),
         }
     }
@@ -1034,6 +1040,9 @@ pub(crate) fn is_made(p: &Pending) -> bool {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
+    if p.rolling_stale.load(Ordering::Relaxed) {
+        p.rolling_hits.fetch_add(1, Ordering::Relaxed);
+    }
     if p.asked.load(Ordering::Relaxed) != u64::MAX
         && p.noted.load(Ordering::Relaxed)
         && let Some(hp) = p.get_made()
@@ -2168,9 +2177,11 @@ struct Queue {
     /// Lowest-priority post-load rolling shader/PSO upgrade lanes
     /// (`LARP_ROLLING_SHADERS`): strictly behind `requested`, `compute_queued`,
     /// `drawn_queued`, and `queued`, drained only after `PHASES_DONE` at
-    /// `THREAD_PRIORITY_LOWEST` with capped concurrency (1-2 idle cores).
-    /// Drawn/in-play pipelines upgrade first, then proactive mesh/compute, then
-    /// long-tail unasked pipelines.
+    /// `THREAD_PRIORITY_IDLE` with capped concurrency
+    /// ([`super::rolling::bg_concurrency`], [`rolling_cap_for`]).
+    /// Drawn/in-play pipelines upgrade first, hottest by draw/dispatch hits
+    /// first ([`take_hottest`]), then proactive mesh/compute, then long-tail
+    /// unasked pipelines.
     bg_rolling_drawn: VecDeque<Arc<Pending>>,
     bg_rolling_mesh_compute: VecDeque<Arc<Pending>>,
     bg_rolling_long_tail: VecDeque<Arc<Pending>>,
@@ -2311,11 +2322,7 @@ impl Queue {
             return None;
         }
         if bg_rolling_cap > 0 && self.bg_rolling_making < bg_rolling_cap {
-            let next_rolling = std::iter::from_fn(|| self.bg_rolling_drawn.pop_front())
-                .find(|p| {
-                    p.rolling_stale.load(Ordering::Acquire)
-                        && p.rolling_state.load(Ordering::Relaxed) == ROLLING_DRAWN
-                })
+            let next_rolling = take_hottest(&mut self.bg_rolling_drawn)
                 .map(|p| (p, true))
                 .or_else(|| {
                     std::iter::from_fn(|| self.bg_rolling_mesh_compute.pop_front())
@@ -2360,6 +2367,26 @@ impl Queue {
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+/// Takes the drawn rolling upgrade with the most draw/dispatch hits so far
+/// (the earliest queued among equals), dropping entries that were upgraded,
+/// promoted or abandoned since they were queued. Counts keep growing while
+/// pipelines wait, so each pop re-ranks the drawn tier (a few thousand
+/// atomic loads at most, once per background compile).
+fn take_hottest(drawn: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
+    drawn.retain(|p| {
+        p.rolling_stale.load(Ordering::Acquire)
+            && p.rolling_state.load(Ordering::Relaxed) == ROLLING_DRAWN
+    });
+    let mut best: Option<(usize, u64)> = None;
+    for (i, p) in drawn.iter().enumerate() {
+        let hits = p.rolling_hits.load(Ordering::Relaxed);
+        if best.is_none_or(|(_, most)| hits > most) {
+            best = Some((i, hits));
+        }
+    }
+    drawn.remove(best?.0)
+}
+
 static BG_ROLLING_STARTED: OnceLock<Instant> = OnceLock::new();
 static BG_ROLLING_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -2503,6 +2530,12 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     cpu_target.min(memory_cap(ram_gib)).max(2)
 }
 
+/// Concurrent rolling upgrades with `steady` workers: `asked`, leaving at
+/// least one worker free for pipelines gameplay asks for meanwhile.
+fn rolling_cap_for(asked: usize, steady: usize) -> usize {
+    asked.min(steady.saturating_sub(1).max(1))
+}
+
 /// The most workers a PC's memory lets compile at once.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     // (A PC sold with n GiB reports a little under it: 31 for 32.)
@@ -2589,9 +2622,10 @@ fn workers() -> bool {
             Normal,
             BelowNormal,
             Lowest,
+            Idle,
         }
         let (steady, while_held) = worker_count();
-        let bg_rolling_cap = super::rolling::bg_concurrency();
+        let bg_rolling_cap = rolling_cap_for(super::rolling::bg_concurrency(), steady);
         let bg_rolling_pace_ms = super::rolling::pace_ms();
         let bg_warm_cap = bg_warm_concurrency(steady);
         for i in 0..while_held {
@@ -2611,6 +2645,7 @@ fn workers() -> bool {
                                     WorkerPrio::Normal => THREAD_PRIORITY_NORMAL,
                                     WorkerPrio::BelowNormal => THREAD_PRIORITY_BELOW_NORMAL,
                                     WorkerPrio::Lowest => THREAD_PRIORITY_LOWEST,
+                                    WorkerPrio::Idle => THREAD_PRIORITY_IDLE,
                                 };
                                 let _ = SetThreadPriority(GetCurrentThread(), p);
                             }
@@ -2653,9 +2688,9 @@ fn workers() -> bool {
                                 finished();
                             }
                             Work::BgRollingUpgrade { p, is_drawn } => {
-                                // Lowest-priority post-load rolling PSO upgrade: never competes
+                                // Idle-priority post-load rolling PSO upgrade: never competes
                                 // with gameplay CPU, never touches WAITING or progress overlay.
-                                set_prio(&mut prio, WorkerPrio::Lowest);
+                                set_prio(&mut prio, WorkerPrio::Idle);
                                 let (upgraded, swapped) = p.upgrade_rolling_once();
                                 if upgraded && bg_rolling_pace_ms > 0 {
                                     std::thread::sleep(Duration::from_millis(bg_rolling_pace_ms));
@@ -3645,5 +3680,71 @@ mod tests {
         }
         let _ = queue.bg_warm_done();
         assert!(queue.pop_with_bg(None, true, 1, 2).is_none());
+    }
+
+    #[test]
+    fn bg_rolling_drawn_tier_upgrades_hottest_first_with_up_to_four_idle_workers() {
+        let mut queue = Queue::new();
+        let names = [
+            "cold", "warm", "hottest", "hot", "tied_a", "tied_b", "upgraded",
+        ];
+        let all: Vec<_> = names.iter().map(|n| pending("vertex", n)).collect();
+        for p in &all {
+            p.rolling_stale.store(true, Ordering::Release);
+            assert_eq!(queue.push_bg_rolling(p, ROLLING_DRAWN), Some(true));
+        }
+        let tail = pending("vertex", "tail");
+        tail.rolling_stale.store(true, Ordering::Release);
+        tail.rolling_hits.store(1_000_000, Ordering::Relaxed);
+        assert_eq!(queue.push_bg_rolling(&tail, ROLLING_LONG_TAIL), Some(true));
+
+        for (p, hits) in all.iter().zip([0u64, 40, 90_000, 7_000, 15, 15, 1_000_000]) {
+            p.rolling_hits.store(hits, Ordering::Relaxed);
+        }
+        // Upgraded (no longer stale) entries are dropped however hot they were.
+        all[6].rolling_stale.store(false, Ordering::Release);
+
+        let pop = |queue: &mut Queue, cap: usize| match queue.pop_with_bg(None, true, cap, 0) {
+            Some(Work::BgRollingUpgrade { p, is_drawn }) => {
+                assert!(is_drawn || p.shaders[0].hash == "tail");
+                Some(p.shaders[0].hash.clone())
+            }
+            Some(_) => panic!("expected a rolling upgrade"),
+            None => None,
+        };
+
+        // Four idle workers take the four hottest at once; equal counts keep queue order.
+        let first: Vec<_> = (0..4).map_while(|_| pop(&mut queue, 4)).collect();
+        assert_eq!(first, ["hottest", "hot", "warm", "tied_a"]);
+        assert_eq!(queue.bg_rolling_making, 4);
+        assert!(
+            pop(&mut queue, 4).is_none(),
+            "cap of 4 concurrent rolling upgrades"
+        );
+
+        // Counts keep growing while waiting: `cold` overtakes `tied_b`.
+        all[0].rolling_hits.store(500, Ordering::Relaxed);
+        let _ = queue.bg_rolling_done();
+        assert_eq!(pop(&mut queue, 4).as_deref(), Some("cold"));
+        let _ = queue.bg_rolling_done();
+        assert_eq!(pop(&mut queue, 4).as_deref(), Some("tied_b"));
+        let _ = queue.bg_rolling_done();
+        // The long tail only after every drawn pipeline, whatever its count.
+        assert_eq!(pop(&mut queue, 4).as_deref(), Some("tail"));
+        for _ in 0..5 {
+            let _ = queue.bg_rolling_done();
+        }
+        assert!(pop(&mut queue, 4).is_none());
+        assert_eq!(queue.bg_rolling_len(), 0);
+    }
+
+    #[test]
+    fn rolling_cap_leaves_a_worker_for_gameplay_pipelines() {
+        assert_eq!(rolling_cap_for(4, 24), 4);
+        assert_eq!(rolling_cap_for(4, 4), 3);
+        assert_eq!(rolling_cap_for(3, 3), 2);
+        assert_eq!(rolling_cap_for(2, 2), 1);
+        assert_eq!(rolling_cap_for(1, 2), 1);
+        assert_eq!(rolling_cap_for(0, 24), 0);
     }
 }
