@@ -207,6 +207,9 @@ pub fn loop_report() -> bool {
 ///   65536 native SM 6.2+ 16-bit types (`half` / `i16`, `Native16BitOps`) when supported by host.
 ///   131072 unified bitcast-carrier (`Phi`+`Select`) retyping, `rawBufferLoad.f32`->`.i32`
 ///   retyping, `Select` boolean canonicalization, and single-use `lshr+and`->`Ubfe` fusion.
+///   262144 exact min-cut bitcast-carrier (`Phi`+`Select`+`WaveReadLane*`) retyping,
+///   cost-based `rawBufferLoad.f32`->`.i32` retyping, and float bit-pattern folding
+///   (`isnan`/`ord`/`FAbs`/`|x|==0`).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

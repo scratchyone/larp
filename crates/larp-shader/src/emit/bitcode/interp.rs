@@ -624,7 +624,13 @@ impl Machine<'_> {
         for &x in args {
             self.get(x).flat(&mut a);
         }
-        let nh = name_hash(&short);
+        let nh = if short.starts_with("waveReadLaneAt.") {
+            name_hash("waveReadLaneAt")
+        } else if short.starts_with("waveReadLaneFirst.") {
+            name_hash("waveReadLaneFirst")
+        } else {
+            name_hash(&short)
+        };
         if short == "annotateHandle" {
             return self.get(args[1]);
         }
