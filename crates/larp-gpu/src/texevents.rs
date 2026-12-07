@@ -506,9 +506,8 @@ pub(crate) struct Hosted {
     /// the texture meanwhile waits for that making, not makes another
     /// ([`Hosted::make_early`], [`Hosted::texture`]).
     early: Early<(ID3D12Resource, u64)>,
-    /// Where making it early stands ([`EARLY_GIVEN`], [`EARLY_UNDRAINED`],
-    /// [`EARLY_DONE`]; 0: not given).
-    early_state: std::sync::atomic::AtomicU8,
+    /// Where making it early stands, for [`UNDRAINED`].
+    early_state: EarlyTrack,
     /// The state each drain leaves it in, where every slot showing it reads
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
@@ -605,20 +604,97 @@ pub(crate) enum MadeEarly {
     Already,
 }
 
-/// [`Hosted::early_state`]: given to be made early, made early and not
-/// drained yet, and dealt with.
+/// Things made early and not drained yet: now, and the most since the
+/// start.
+#[derive(Default)]
+pub(crate) struct Undrained {
+    now: AtomicU64,
+    most: AtomicU64,
+}
+
+impl Undrained {
+    pub(crate) const fn new() -> Self {
+        Undrained { now: AtomicU64::new(0), most: AtomicU64::new(0) }
+    }
+
+    /// Now, and the most since the start.
+    pub(crate) fn get(&self) -> (u64, u64) {
+        (self.now.load(Relaxed), self.most.load(Relaxed))
+    }
+}
+
+/// Textures made early and not drained yet (`crate::mips` holds making
+/// early back past a limit).
+static UNDRAINED: Undrained = Undrained::new();
+
+/// [`UNDRAINED`]'s now and most.
+pub(crate) fn early_undrained() -> (u64, u64) {
+    UNDRAINED.get()
+}
+
+/// Where making one thing early stands, for an [`Undrained`]: not given
+/// (0), given to be made early, made early and not drained yet, and dealt
+/// with. One made early is counted from its making on
+/// ([`EarlyTrack::made`], under its [`Early`]'s lock, before a drain can
+/// take it) until its drain ([`EarlyTrack::drained`]), whichever thread
+/// gets there first after.
+#[derive(Default)]
+pub(crate) struct EarlyTrack(std::sync::atomic::AtomicU8);
+
 const EARLY_GIVEN: u8 = 1;
 const EARLY_UNDRAINED: u8 = 2;
 const EARLY_DONE: u8 = 3;
-/// Textures made early and not drained yet, now and at most since the
-/// start ([`early_undrained`]).
-static EARLY_UNDRAINED_NOW: AtomicU64 = AtomicU64::new(0);
-static EARLY_UNDRAINED_MOST: AtomicU64 = AtomicU64::new(0);
 
-/// Textures made early and not drained yet: now, and the most since the
-/// start (`crate::mips` holds making early back past a limit).
-pub(crate) fn early_undrained() -> (u64, u64) {
-    (EARLY_UNDRAINED_NOW.load(Relaxed), EARLY_UNDRAINED_MOST.load(Relaxed))
+impl EarlyTrack {
+    /// Given to be made early: `false` if it was before (and not handed
+    /// back by [`EarlyTrack::not_given`]).
+    pub(crate) fn give(&self) -> bool {
+        self.0.compare_exchange(0, EARLY_GIVEN, Relaxed, Relaxed).is_ok()
+    }
+
+    /// Not made early after all (no room for it): it may be given again.
+    pub(crate) fn not_given(&self) {
+        let _ = self.0.compare_exchange(EARLY_GIVEN, 0, Relaxed, Relaxed);
+    }
+
+    /// Made early: counted in `undrained` until its drain. Called before
+    /// what was made can be taken.
+    pub(crate) fn made(&self, undrained: &Undrained) {
+        if self.0.compare_exchange(EARLY_GIVEN, EARLY_UNDRAINED, Relaxed, Relaxed).is_ok() {
+            let now = undrained.now.fetch_add(1, Relaxed) + 1;
+            undrained.most.fetch_max(now, Relaxed);
+        }
+    }
+
+    /// What was given was dealt with, made early ([`EarlyTrack::made`]
+    /// counted it) or not: not given again.
+    pub(crate) fn dealt_with(&self) {
+        let _ = self.0.compare_exchange(EARLY_GIVEN, EARLY_DONE, Relaxed, Relaxed);
+    }
+
+    /// It had its drain, or went without one (dropped).
+    pub(crate) fn drained(&self, undrained: &Undrained) {
+        if self.0.compare_exchange(EARLY_UNDRAINED, EARLY_DONE, Relaxed, Relaxed).is_ok() {
+            undrained.now.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+/// Makes a thing early into `early` with `make`, counting it in
+/// `undrained` (`track`) under `early`'s lock, before one that needs it
+/// can take it: a drain that takes it and is done before the maker
+/// returns finds it counted, and counts it off ([`Hosted::make_early`]).
+pub(crate) fn make_early_counted<T>(
+    early: &Early<T>,
+    track: &EarlyTrack,
+    undrained: &Undrained,
+    make: impl FnOnce() -> Option<T>,
+) -> MadeEarly {
+    early.make(|| {
+        let made = make()?;
+        track.made(undrained);
+        Some(made)
+    })
 }
 
 /// `mutex`'s lock, whether or not a thread panicked holding it.
@@ -783,7 +859,7 @@ impl Hosted {
         if self.tiled.is_some() || self.made.get().is_some() {
             return MadeEarly::Already;
         }
-        let made = self.early.make(|| self.make_texture(Maker::Thread));
+        let made = make_early_counted(&self.early, &self.early_state, &UNDRAINED, || self.make_texture(Maker::Thread));
         if made == MadeEarly::Made {
             // Into `made`, unless a drain has taken it there already.
             let _ = self.texture(Maker::Thread);
@@ -791,34 +867,27 @@ impl Hosted {
         made
     }
 
-    /// It is given to be made early: `false` if it was before (and not
-    /// handed back by [`Hosted::not_given_early`]).
+    /// It is given to be made early: `false` if it was before
+    /// ([`EarlyTrack::give`]).
     pub(crate) fn give_early(&self) -> bool {
-        self.early_state.compare_exchange(0, EARLY_GIVEN, Relaxed, Relaxed).is_ok()
+        self.early_state.give()
     }
 
     /// It was not made early after all (no room for it): it may be given
     /// again.
     pub(crate) fn not_given_early(&self) {
-        let _ = self.early_state.compare_exchange(EARLY_GIVEN, 0, Relaxed, Relaxed);
+        self.early_state.not_given();
     }
 
-    /// What was given to be made early was dealt with: made, and so not
-    /// drained yet (counted in [`early_undrained`] until it is), or not.
-    pub(crate) fn early_dealt_with(&self, made: bool) {
-        if made && self.early_state.compare_exchange(EARLY_GIVEN, EARLY_UNDRAINED, Relaxed, Relaxed).is_ok() {
-            let now = EARLY_UNDRAINED_NOW.fetch_add(1, Relaxed) + 1;
-            EARLY_UNDRAINED_MOST.fetch_max(now, Relaxed);
-        } else {
-            let _ = self.early_state.compare_exchange(EARLY_GIVEN, EARLY_DONE, Relaxed, Relaxed);
-        }
+    /// What was given to be made early was dealt with (one made early was
+    /// counted at its making, [`Hosted::make_early`]).
+    pub(crate) fn early_dealt_with(&self) {
+        self.early_state.dealt_with();
     }
 
     /// One made early had its drain, or went without one.
     fn early_drained(&self) {
-        if self.early_state.compare_exchange(EARLY_UNDRAINED, EARLY_DONE, Relaxed, Relaxed).is_ok() {
-            EARLY_UNDRAINED_NOW.fetch_sub(1, Relaxed);
-        }
+        self.early_state.drained(&UNDRAINED);
     }
 
     /// Makes the texture (`by`: who asks), for [`Hosted::texture`] and
@@ -5323,7 +5392,7 @@ mod tests {
 
 #[cfg(test)]
 mod early_tests {
-    use super::{Early, MadeEarly};
+    use super::{Early, EarlyTrack, MadeEarly, Undrained, make_early_counted};
     use std::sync::{Arc, OnceLock, mpsc};
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -5351,6 +5420,63 @@ mod early_tests {
         assert_eq!(early.make(|| Some(4)), MadeEarly::Already);
         assert_eq!(early.close(), Some(3));
         assert_eq!(early.close(), None);
+    }
+
+    /// The maker is held after its making returns and before it says the
+    /// thing dealt with; meanwhile a drain takes it and is done with it.
+    /// The count goes back to 0 and stays there: one drained is not left
+    /// counted against the limit.
+    #[test]
+    fn a_drain_done_before_the_maker_says_so_leaves_none_counted() {
+        let early = Arc::new(Early::new());
+        let track = Arc::new(EarlyTrack::default());
+        let undrained = Arc::new(Undrained::new());
+        assert!(track.give());
+        let (returned, has_returned) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let maker = {
+            let (early, track, undrained) = (early.clone(), track.clone(), undrained.clone());
+            std::thread::spawn(move || {
+                let made = make_early_counted(&early, &track, &undrained, || Some(5u32));
+                returned.send(made).unwrap();
+                wait.recv().unwrap();
+                track.dealt_with();
+            })
+        };
+        assert_eq!(has_returned.recv().unwrap(), MadeEarly::Made);
+        assert_eq!(undrained.get(), (1, 1), "counted at its making");
+        // The drain takes it and is done, before the maker says so.
+        assert_eq!(early.close(), Some(5));
+        track.drained(&undrained);
+        assert_eq!(undrained.get().0, 0);
+        go.send(()).unwrap();
+        maker.join().unwrap();
+        assert_eq!(undrained.get(), (0, 1), "not counted again after its drain");
+        assert!(!track.give(), "not given again");
+        // The limit stays usable: another is counted and counted off.
+        let (early, track) = (Early::new(), EarlyTrack::default());
+        assert!(track.give());
+        assert_eq!(make_early_counted(&early, &track, &undrained, || Some(6u32)), MadeEarly::Made);
+        track.dealt_with();
+        assert_eq!(undrained.get().0, 1);
+        assert_eq!(early.close(), Some(6));
+        track.drained(&undrained);
+        assert_eq!(undrained.get(), (0, 1));
+    }
+
+    /// One whose making early fails, or that was made already, is not
+    /// counted; nor is one dropped before it was made.
+    #[test]
+    fn only_one_made_early_is_counted() {
+        let undrained = Undrained::new();
+        let (early, track) = (Early::<u32>::new(), EarlyTrack::default());
+        assert!(track.give());
+        assert_eq!(make_early_counted(&early, &track, &undrained, || None), MadeEarly::NotMade);
+        track.dealt_with();
+        assert_eq!(early.close(), None);
+        assert_eq!(make_early_counted(&early, &track, &undrained, || Some(1)), MadeEarly::Already);
+        track.drained(&undrained);
+        assert_eq!(undrained.get(), (0, 0));
     }
 
     /// A drain that asks while one is made early waits for that making and

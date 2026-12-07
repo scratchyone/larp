@@ -1254,7 +1254,7 @@ fn make_early(hosted: Arc<Hosted>) {
     // any more needs none.)
     if Arc::strong_count(&hosted) <= 1 {
         add(EARLY_UNHELD, 1);
-        hosted.early_dealt_with(false);
+        hosted.early_dealt_with();
         return;
     }
     // (As many made early wait for their drain already: the drain makes
@@ -1273,7 +1273,7 @@ fn make_early(hosted: Arc<Hosted>) {
         },
         1,
     );
-    hosted.early_dealt_with(made == MadeEarly::Made);
+    hosted.early_dealt_with();
 }
 
 /// Textures that wait to be made early, or made early wait for their
