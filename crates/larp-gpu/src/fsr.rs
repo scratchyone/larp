@@ -408,9 +408,18 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             .filter(|&i| title.resources[i].state & needs(i) == 0)
             .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
             .collect();
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-        }
+        let transitions = |back: bool| -> Vec<crate::barriers::Transition> {
+            moved
+                .iter()
+                .map(|&(i, from, to)| crate::barriers::Transition {
+                    resource: named[i] as usize,
+                    subresource: u32::MAX,
+                    before: if back { to } else { from },
+                    after: if back { from } else { to },
+                })
+                .collect()
+        };
+        crate::barriers::title_transitions(list, &transitions(false));
         let host: Vec<_> = (0..7)
             .map(|i| match i {
                 OUTPUT => crate::dlss::output_resource(list, named[i]),
@@ -453,9 +462,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
-        }
+        crate::barriers::title_transitions(list, &transitions(true));
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);

@@ -1418,18 +1418,66 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
+    title_transitions(list, &[Transition { resource, subresource, before, after }]);
+}
+
+/// A legacy transition of the title's: title texture, subresource (or
+/// `u32::MAX`), state before and after ([`title_transition`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Transition {
+    pub(crate) resource: usize,
+    pub(crate) subresource: u32,
+    pub(crate) before: u32,
+    pub(crate) after: u32,
+}
+
+/// The legacy transitions `transitions` of one title call, in order, as
+/// [`title_transition`] records each, but as few `Barrier` calls as
+/// [`transition_runs`] allows: each a full wait (sync ALL to ALL), so one
+/// call of N entries instead of N calls of one.
+pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
+    if transitions.is_empty() {
+        return;
+    }
     let compute = list.is_compute();
-    let record = TextureRecord {
-        sync: [SYNC_ALL, SYNC_ALL],
-        access: [ACCESS_COMMON, ACCESS_COMMON],
-        layout: [state_layout_for(before, compute), state_layout_for(after, compute)],
-        resource,
-        sub: [subresource, 0, 0, 0, 0, 0],
-        flags: 0,
-        _pad: 0,
-    };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
-    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    let mut records: Vec<TextureRecord> = Vec::with_capacity(transitions.len().min(MOST_RECORDS as usize));
+    for run in transition_runs(transitions) {
+        records.clear();
+        records.extend(run.iter().map(|t| TextureRecord {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            layout: [state_layout_for(t.before, compute), state_layout_for(t.after, compute)],
+            resource: t.resource,
+            sub: [t.subresource, 0, 0, 0, 0, 0],
+            flags: 0,
+            _pad: 0,
+        }));
+        let group = Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() };
+        title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    }
+}
+
+/// `transitions` cut, in order, into runs that each name a texture at most
+/// once and hold at most [`MOST_RECORDS`]: the entries of one `Barrier`
+/// call are not ordered among themselves, so a texture named again (A to B,
+/// then B to C) starts a new call, behind the one before.
+fn transition_runs(transitions: &[Transition]) -> impl Iterator<Item = &[Transition]> {
+    let mut rest = transitions;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut end = 1;
+        while end < rest.len()
+            && end < MOST_RECORDS as usize
+            && !rest[..end].iter().any(|t| t.resource == rest[end].resource)
+        {
+            end += 1;
+        }
+        let (run, tail) = rest.split_at(end);
+        rest = tail;
+        Some(run)
+    })
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -2128,5 +2176,31 @@ mod tests {
         read.kept.push(a);
         read.dedup_kept();
         assert_eq!(read.kept, vec![a]);
+    }
+
+    fn t(resource: usize) -> Transition {
+        Transition { resource, subresource: u32::MAX, before: 0, after: 0x80 }
+    }
+
+    #[test]
+    fn transition_runs_batch_distinct_textures_into_one_call() {
+        let all = [t(1), t(2), t(3)];
+        let runs: Vec<&[Transition]> = transition_runs(&all).collect();
+        assert_eq!(runs, vec![&all[..]]);
+    }
+
+    #[test]
+    fn transition_runs_cut_where_a_texture_is_named_again() {
+        let all = [t(1), t(2), t(1), t(3), t(2), t(2)];
+        let runs: Vec<&[Transition]> = transition_runs(&all).collect();
+        assert_eq!(runs, vec![&all[..2], &all[2..5], &all[5..]]);
+        assert!(transition_runs(&[]).next().is_none());
+    }
+
+    #[test]
+    fn transition_runs_hold_at_most_most_records() {
+        let all: Vec<Transition> = (0..MOST_RECORDS as usize + 5).map(t).collect();
+        let runs: Vec<usize> = transition_runs(&all).map(<[Transition]>::len).collect();
+        assert_eq!(runs, vec![MOST_RECORDS as usize, 5]);
     }
 }
