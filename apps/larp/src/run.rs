@@ -482,22 +482,13 @@ fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
     let setting = std::env::var("LARP_DLSS_RR_DENOISERS")
         .or_else(|_| std::env::var("LARP_TITLE_DENOISERS"))
         .unwrap_or_default();
-    let setting = setting.trim();
-    let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "1" {
-        if rr_active {
-            println!("dlss           Ray Reconstruction: title denoisers kept intact (LARP_DLSS_RR_DENOISERS/LARP_TITLE_DENOISERS=1)");
-        }
-        ("", &[])
-    } else if setting == "0" {
-        ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
-    } else if rr_active {
-        ("Ray Reconstruction", &[build.denoiser_filters])
-    } else {
-        ("", &[])
-    };
+    if setting.trim() == "1" && rr_active {
+        println!("dlss           Ray Reconstruction: title denoisers kept intact (LARP_DLSS_RR_DENOISERS/LARP_TITLE_DENOISERS=1)");
+    }
+    let (why, lists) = build.select_denoiser_patches(&setting, rr_active);
     let mut patched = 0usize;
     for list in lists {
-        for p in *list {
+        for p in list {
             // SAFETY: checked `expect` bytes inside the mapped title image before title threads start.
             match unsafe { larp_loader::patch(base + p.rva, p.expect, p.write) } {
                 Ok(()) => patched += 1,

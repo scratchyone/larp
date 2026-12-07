@@ -2085,15 +2085,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
         let mut rr_converted = false;
         let mut evaluated_rr = false;
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags) {
+        let eval_aspect = eval_render[0] as f32 / eval_render[1].max(1) as f32;
+        let live_view = if crate::rr::ready() {
+            crate::dlssfg::read_camera()
+                .and_then(|cam| crate::rr::note_camera(&cam, planes, fov, eval_aspect))
+                .or_else(crate::rr::view)
+        } else {
+            None
+        };
+        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, live_view) {
             rr_converted = guides.converted;
             let (rr_feature, made_rr) = ensure_rr_feature(ngx, ctx, raw, eval_render, wanted_render, upscale, auto_exposure, guides.packed);
             if let Some(rr_feature) = rr_feature {
                 crate::cardzones::own(list, "layer: upscaler (DLSS-RR)");
                 let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
                 let rr_reset = reset || crate::rr::switching(true);
-                let wtv = crate::rr::view().map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, eval_render[0] as f32 / eval_render[1].max(1) as f32, depth_inverted);
+                let wtv = live_view.map(|v| v.world_to_view);
+                let vtc = view_to_clip(planes, fov, eval_aspect, depth_inverted);
                 let (result, rr_reset) = {
                     let _held = lock();
                     if rr_feature.history.skipped(dispatch) && !rr_reset {
@@ -2131,7 +2139,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     static FIRST_RR: AtomicBool = AtomicBool::new(false);
                     if !FIRST_RR.swap(true, Relaxed) {
                         tracing::info!(
-                            render = format_args!("{}x{}", render[0], render[1]),
+                            render = format_args!("{}x{}", eval_render[0], eval_render[1]),
+                            texture = format_args!("{}x{}", render[0], render[1]),
                             output = format_args!("{}x{}", upscale[0], upscale[1]),
                             preset = crate::rr::preset_name(crate::rr::preset()),
                             packed_roughness,

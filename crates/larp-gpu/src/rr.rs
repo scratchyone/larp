@@ -377,6 +377,97 @@ impl View {
         world_to_view[3][3] = 1.0;
         Some(View { world_to_view, view_to_world: inverse, position, scale })
     }
+
+    /// Builds a validated [`View`] directly from the title's live viewport
+    /// camera (`dlssfg::Camera`, read on the upscaler dispatch thread) checked
+    /// against the dispatch's projection planes and vertical FOV.
+    pub(crate) fn from_camera(
+        camera: &crate::dlssfg::Camera,
+        planes: [f32; 2],
+        fov: f32,
+        aspect_fallback: f32,
+    ) -> Option<View> {
+        let m = camera.matrix;
+        let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
+        let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        if ![right, up, back, at].iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        let unit = |a: [f64; 3]| (dot(a, a) - 1.0).abs() < 0.02;
+        let square = |a: [f64; 3], b: [f64; 3]| dot(a, b).abs() < 0.02;
+        if !(unit(right) && unit(up) && unit(back) && square(right, up) && square(up, back) && square(back, right)) {
+            return None;
+        }
+        let (near, far) = (f64::from(camera.near.min(camera.far)), f64::from(camera.near.max(camera.far)));
+        let cam_fov = f64::from(camera.fov_degrees).to_radians();
+        if !(near > 0.0 && far > near && far.is_finite() && cam_fov > 0.01 && cam_fov < 3.1) {
+            return None;
+        }
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
+        if !(close(near, least) && close(far, most) && close(cam_fov, f64::from(fov))) {
+            return None;
+        }
+        let aspect = if camera.aspect.is_finite() && camera.aspect > 0.1 && camera.aspect < 10.0 {
+            f64::from(camera.aspect)
+        } else if aspect_fallback.is_finite() && aspect_fallback > 0.1 && aspect_fallback < 10.0 {
+            f64::from(aspect_fallback)
+        } else {
+            return None;
+        };
+        let tan_half = (cam_fov / 2.0).tan();
+        let scale = [(1.0 / (tan_half * aspect)) as f32, (1.0 / tan_half) as f32];
+        if !scale.iter().all(|s| s.is_finite() && *s > 0.0) {
+            return None;
+        }
+        let view_to_world = [
+            [right[0] as f32, right[1] as f32, right[2] as f32, 0.0],
+            [up[0] as f32, up[1] as f32, up[2] as f32, 0.0],
+            [back[0] as f32, back[1] as f32, back[2] as f32, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        // Row-vector convention (`v_row * M`, per NVIDIA DLSS-RR Guide §3.4.9):
+        // transpose of rotation in rows 0..3, `-at * R` in row 3.
+        let world_to_view = [
+            [right[0] as f32, up[0] as f32, back[0] as f32, 0.0],
+            [right[1] as f32, up[1] as f32, back[1] as f32, 0.0],
+            [right[2] as f32, up[2] as f32, back[2] as f32, 0.0],
+            [-dot(at, right) as f32, -dot(at, up) as f32, -dot(at, back) as f32, 1.0],
+        ];
+        Some(View {
+            world_to_view,
+            view_to_world,
+            position: [at[0] as f32, at[1] as f32, at[2] as f32],
+            scale,
+        })
+    }
+}
+
+pub(crate) fn note_camera(
+    camera: &crate::dlssfg::Camera,
+    planes: [f32; 2],
+    fov: f32,
+    aspect_fallback: f32,
+) -> Option<View> {
+    if env_camera() == Some(false) {
+        return None;
+    }
+    let mut v = View::from_camera(camera, planes, fov, aspect_fallback)?;
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::info!(
+            forward = ?v.view_to_world[2],
+            position = ?v.position,
+            scale = ?v.scale,
+            "Ray Reconstruction: using live RAGE viewport camera for WorldToViewMatrix and per-pixel N·V"
+        );
+    }
+    *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    if env_translation() == Some(false) {
+        v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
+    }
+    Some(v)
 }
 
 pub(crate) fn note_view(words: &[u32]) {
@@ -505,7 +596,7 @@ fn prepared_texture(
     Ok(tex.clone())
 }
 
-pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32) -> Option<Guides> {
+pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32, live_view: Option<View>) -> Option<Guides> {
     if !ready() {
         return None;
     }
@@ -607,7 +698,7 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32) -> Option<Gu
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             // SAFETY: live D3D12 resource pinned in `held`.
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), view()) {
+        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), live_view.or_else(view)) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
@@ -794,5 +885,65 @@ mod tests {
         words[48] = 0.0f32.to_bits();
         words[0] = 2.0f32.to_bits();
         assert!(View::of_constants(&words).is_none());
+    }
+
+    #[test]
+    fn view_from_camera_maps_position_to_origin_and_forward_to_neg_z() {
+        // 90-deg yaw around Z: right=(0,1,0), up=(-1,0,0), back=(0,0,1)
+        let pos = [12.5f32, -34.25, 7.75];
+        let cam = crate::dlssfg::Camera {
+            matrix: [
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [pos[0], pos[1], pos[2], 1.0],
+            ],
+            near: 0.15,
+            far: 10_000.0,
+            fov_degrees: 60.0,
+            aspect: 16.0 / 9.0,
+        };
+        let fov = 60.0f32.to_radians();
+        let view = View::from_camera(&cam, [10_000.0, 0.15], fov, 16.0 / 9.0).expect("valid viewport camera");
+        let mul = |p: [f32; 4]| -> [f32; 4] {
+            std::array::from_fn(|j| (0..4).map(|i| p[i] * view.world_to_view[i][j]).sum())
+        };
+        let origin = mul([pos[0], pos[1], pos[2], 1.0]);
+        for (a, e) in origin.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
+            assert!((a - e).abs() < 1e-4, "origin got {origin:?}");
+        }
+        // Camera looks down -back = (0, 0, -1), so pos - back maps to (0, 0, -1, 1) in view space.
+        let ahead = mul([pos[0], pos[1], pos[2] - 1.0, 1.0]);
+        for (a, e) in ahead.iter().zip([0.0f32, 0.0, -1.0, 1.0]) {
+            assert!((a - e).abs() < 1e-4, "ahead got {ahead:?}");
+        }
+        let expected_sy = 1.0 / (fov / 2.0).tan();
+        let expected_sx = expected_sy / (16.0 / 9.0);
+        assert!((view.scale[0] - expected_sx).abs() < 1e-4);
+        assert!((view.scale[1] - expected_sy).abs() < 1e-4);
+    }
+
+    #[test]
+    fn view_from_camera_rejects_mismatched_projection_or_bad_axes() {
+        let mut cam = crate::dlssfg::Camera {
+            matrix: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            near: 0.15,
+            far: 10_000.0,
+            fov_degrees: 60.0,
+            aspect: 16.0 / 9.0,
+        };
+        let fov = 60.0f32.to_radians();
+        // Mismatched FOV
+        assert!(View::from_camera(&cam, [0.15, 10_000.0], 45.0f32.to_radians(), 16.0 / 9.0).is_none());
+        // Mismatched near plane
+        assert!(View::from_camera(&cam, [1.0, 10_000.0], fov, 16.0 / 9.0).is_none());
+        // Non-unit axis
+        cam.matrix[0][0] = 2.0;
+        assert!(View::from_camera(&cam, [0.15, 10_000.0], fov, 16.0 / 9.0).is_none());
     }
 }
