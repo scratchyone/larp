@@ -73,10 +73,13 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
    - **Adaptive Triggers** (`LARP_DS_TRIGGERS=1`, default auto): byte-accurate PS5 trigger effects (`Weapon`, `Feedback`, `MultiFeedback`, `Slope`, `Vibration`, `MultiVibration`) on L2 & R2 over USB and Bluetooth. Active triggers are automatically released (`0x05`) and rumble motors stopped when the game exits so triggers do not stay stiff.
    - **R2 Vehicle Throttle Notch** & **PS5 Rumble Curve**: authentic PS5 70% R2 car throttle bump and PS5 dual-motor rumble split.
    - **Dynamic Light Bar**: follows the title's live PS5 light bar effects (e.g. flashing red/blue police lights) unless overridden via `LARP_DS_LIGHTBAR`.
-   - **USB Audio Haptics (`PadHaptics`)** (`LARP_DS_HAPTICS=1`, default auto): streams the title's `PadHaptics` submix to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint when connected over USB. Channels 1–2 are zeroed, so the **DualSense built-in speaker stays silent**.
+   - **USB Audio Haptics (`PadHaptics` + Fused Rumble)** (`LARP_DS_HAPTICS=1`, default auto): streams the title's native `PadHaptics` 48 kHz submix fused with synthesized `SetRumbleState` VCM waveforms (sidechain-ducked and soft-limited) to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint when connected over USB, while keeping HID rumble flags cleared so the controller hardware never mutes channels 3–4. Channels 1–2 are zeroed, so the **DualSense built-in speaker stays silent**. Make sure Windows Sound Settings has `"Speakers (DualSense Wireless Controller)"` enabled and unmuted.
 5. **Optional Customization** (in `Larp\bin\launch.ps1`):
    - `$env:LARP_DS_LIGHTBAR = 'FF0080'` (override dynamic light bar with a fixed hex RGB color, `'off'`, or `red`/`amber`/`magenta`/`white`)
    - `$env:LARP_HAPTICS_GAIN_DB = '8.0'` (adjust USB actuator haptics gain in dB; set `LARP_DS_HAPTICS = '0'` to disable)
+   - `$env:LARP_HAPTICS_RUMBLE_MIX = '0.65'` (scale synthesized `SetRumbleState` waveform fusion into USB haptics; `'0'` for pure `PadHaptics` only)
+   - `$env:LARP_DS_RUMBLE_V1 = '1'` (legacy pre-2.24 DualSense firmware rumble emulation; default uses firmware >= 2.24 improved rumble)
+   - `$env:LARP_DS_HAPTICS_BT = '1'` (experimental Bluetooth HID report `0x32` 3 kHz haptics streaming when no USB endpoint is open)
    - `$env:LARP_DS_TRIGGER_RUMBLE = 'wall'` (use rigid wall instead of 28–80 Hz vibration for scalar trigger rumble fallback)
    - `$env:LARP_PROMPTS = 'xbox'` (if you prefer Xbox ABXY icons on a PlayStation pad)
 
