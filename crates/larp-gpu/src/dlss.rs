@@ -354,6 +354,51 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     render_size_for(width, height, scale, exact_aspect_mode())
 }
 
+fn crop_padding_on_from(value: Option<&str>) -> bool {
+    !value
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn crop_padding_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crop_padding_on_from(std::env::var("LARP_DLSS_CROP_PADDING").ok().as_deref());
+        if !on {
+            tracing::info!("DLSS: LARP_DLSS_CROP_PADDING=0; keeping padded render subrect");
+        }
+        on
+    })
+}
+
+/// Crops 1..16-pixel `GRID`-alignment padding off `render` when the title's render target
+/// rounds slightly past the exact output aspect ratio (e.g. `1920x1088` for `3840x2160` ->
+/// `1920x1080`), preventing DLSS SR/RR and Streamline FG from sampling the unrendered bottom
+/// padding strip (`y=1080..1088`) without bumping render resolution.
+fn crop_grid_padding(render: [u32; 2], upscale: [u32; 2]) -> [u32; 2] {
+    let [rw, rh] = render;
+    let [uw, uh] = upscale;
+    if rw == 0 || rh == 0 || uw == 0 || uh == 0 {
+        return render;
+    }
+    let pad_max = GRID as u32;
+    let num_h = u64::from(rw) * u64::from(uh);
+    if num_h % u64::from(uw) == 0 {
+        let exact_h = (num_h / u64::from(uw)) as u32;
+        if exact_h > 0 && rh > exact_h && rh - exact_h <= pad_max {
+            return [rw, exact_h];
+        }
+    }
+    let num_w = u64::from(rh) * u64::from(uw);
+    if num_w % u64::from(uh) == 0 {
+        let exact_w = (num_w / u64::from(uh)) as u32;
+        if exact_w > 0 && rw > exact_w && rw - exact_w <= pad_max {
+            return [exact_w, rh];
+        }
+    }
+    render
+}
+
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
 const FFX_OK: u32 = 0;
 const FFX_ERROR: u32 = 1;
@@ -2002,7 +2047,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
         let raw = list.list.as_raw();
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        let eval_render = if crop_padding_on() {
+            crop_grid_padding(render, upscale)
+        } else {
+            render
+        };
+        if eval_render != render {
+            static LOGGED_CROP: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_CROP.swap(true, Relaxed) {
+                tracing::info!(
+                    texture = format_args!("{}x{}", render[0], render[1]),
+                    subrect = format_args!("{}x{}", eval_render[0], eval_render[1]),
+                    output = format_args!("{}x{}", upscale[0], upscale[1]),
+                    "DLSS: cropping 16-px tile padding to exact-aspect render subrect"
+                );
+            }
+        }
+        let max_eval = if crop_padding_on() {
+            crop_grid_padding(ctx.max_render, upscale)
+        } else {
+            ctx.max_render
+        };
+        let wanted_render = [max_eval[0].max(eval_render[0]), max_eval[1].max(eval_render[1])];
         let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
         let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
         let fov: f32 = read(desc, 0x1A4);
@@ -2012,13 +2078,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut evaluated_rr = false;
         if let Some(guides) = crate::rr::gather(list, render, ctx.flags) {
             rr_converted = guides.converted;
-            let (rr_feature, made_rr) = ensure_rr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure, guides.packed);
+            let (rr_feature, made_rr) = ensure_rr_feature(ngx, ctx, raw, eval_render, wanted_render, upscale, auto_exposure, guides.packed);
             if let Some(rr_feature) = rr_feature {
                 crate::cardzones::own(list, "layer: upscaler (DLSS-RR)");
                 let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
                 let rr_reset = reset || crate::rr::switching(true);
                 let wtv = crate::rr::view().map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+                let vtc = view_to_clip(planes, fov, eval_render[0] as f32 / eval_render[1].max(1) as f32, depth_inverted);
                 let (result, rr_reset) = {
                     let _held = lock();
                     if rr_feature.history.skipped(dispatch) && !rr_reset {
@@ -2031,7 +2097,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         }
                     }
                     let rr_reset = rr_feature.history.needs_reset(dispatch, rr_reset);
-                    set_eval_common(&map, color, out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, rr_reset);
+                    set_eval_common(&map, color, out, depth, vectors, exposure, jitter, scale, eval_render, frame_ms, pre_exposure, rr_reset);
                     map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
                     map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
                     map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
@@ -2093,7 +2159,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let idle_rr = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take();
                 drop(idle_rr);
             }
-            let (feature, made_here) = ensure_sr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure);
+            let (feature, made_here) = ensure_sr_feature(ngx, ctx, raw, eval_render, wanted_render, upscale, auto_exposure);
             let Some(feature) = feature else {
                 if made_here || rr_converted {
                     state.after_foreign(list);
@@ -2127,7 +2193,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     }
                 }
                 let sr_reset = feature.history.needs_reset(dispatch, sr_reset);
-                set_eval_common(&map, color, out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, sr_reset);
+                set_eval_common(&map, color, out, depth, vectors, exposure, jitter, scale, eval_render, frame_ms, pre_exposure, sr_reset);
                 if reactive_on {
                     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", bias_mask.unwrap_or(std::ptr::null_mut()));
                 }
@@ -2163,7 +2229,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 &crate::dlssfg::Dispatched {
                     depth: title_depth,
                     vectors: title_vectors,
-                    render,
+                    render: eval_render,
                     upscale,
                     vectors_scale: scale,
                     jitter,
@@ -2194,9 +2260,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 #[cfg(test)]
 mod tests {
     use super::{
-        ExactAspect, History, PRESET_BY_MODE, PRESET_K, PRESET_M, bias_mask_on_from, jitter_phase_count,
-        parse_exact_aspect, parse_preset, perf_quality, plan_reactive_transition, render_size_for, sanitize_jitter,
-        sanitize_mv_scale, sanitize_scalars, view_to_clip,
+        ExactAspect, History, PRESET_BY_MODE, PRESET_K, PRESET_M, bias_mask_on_from, crop_grid_padding,
+        crop_padding_on_from, jitter_phase_count, parse_exact_aspect, parse_preset, perf_quality,
+        plan_reactive_transition, render_size_for, sanitize_jitter, sanitize_mv_scale, sanitize_scalars, view_to_clip,
     };
 
     const NGX_SUCCESS: u32 = 1;
@@ -2312,6 +2378,23 @@ mod tests {
         assert_eq!(render_size_for(3840, 2160, 2.0 / 3.0, ExactAspect::Up), (2560, 1440));
         // Coarse ultrawide (3440x1440, gcd=5 < 8) keeps independent 16-px rounding.
         assert_eq!(render_size_for(3440, 1440, 0.5, ExactAspect::Up), (1728, 720));
+    }
+
+    #[test]
+    fn crop_grid_padding_strips_16px_bottom_overhang_without_bumping_render_res() {
+        assert!(crop_padding_on_from(None));
+        assert!(crop_padding_on_from(Some("1")));
+        assert!(!crop_padding_on_from(Some("0")));
+        assert!(!crop_padding_on_from(Some("off")));
+
+        // 4K Performance: 1920x1088 -> exact 16:9 1920x1080 (drops 8 padding rows).
+        assert_eq!(crop_grid_padding([1920, 1088], [3840, 2160]), [1920, 1080]);
+        // Exact-aspect sizes are untouched.
+        assert_eq!(crop_grid_padding([2560, 1440], [3840, 2160]), [2560, 1440]);
+        assert_eq!(crop_grid_padding([2048, 1152], [3840, 2160]), [2048, 1152]);
+        assert_eq!(crop_grid_padding([3840, 2160], [3840, 2160]), [3840, 2160]);
+        // Large intentional aspect difference (> 16 px) is NOT cropped.
+        assert_eq!(crop_grid_padding([1920, 1200], [3840, 2160]), [1920, 1200]);
     }
 
     #[test]
