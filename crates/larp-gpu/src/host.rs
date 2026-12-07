@@ -10488,13 +10488,29 @@ impl Host {
     /// tiles. Either way the send is marked, so that every compute submission
     /// from here on goes behind it ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
+        Self::send_tile_mappings(
+            unmaps,
+            || self.behind_copies(crate::queues::GRAPHICS),
+            || self.graphics_send(crate::queues::SEND_TILES, |_| false),
+            || self.sends_made.store(true, Ordering::Relaxed),
+            || crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS])),
+        );
+    }
+
+    fn send_tile_mappings(
+        unmaps: bool,
+        wait_for_copies: impl FnOnce(),
+        order_graphics_send: impl FnOnce(),
+        mark_graphics_send: impl FnOnce(),
+        send: impl FnOnce(),
+    ) {
         if unmaps {
-            self.behind_copies(crate::queues::GRAPHICS);
-            self.graphics_send(crate::queues::SEND_TILES, |_| false);
+            wait_for_copies();
+            order_graphics_send();
         } else {
-            self.sends_made.store(true, Ordering::Relaxed);
+            mark_graphics_send();
         }
-        crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
+        send();
     }
 
     /// A send mapped chunks of the pieces' buffers on the graphics queue
@@ -18343,6 +18359,30 @@ mod mip_copy_planner_tests {
 mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn sparse_tile_mappings_wait_only_before_unmaps() {
+        let operations = |unmaps| {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let record = |name| calls.borrow_mut().push(name);
+            Host::send_tile_mappings(
+                unmaps,
+                || record("wait for copies"),
+                || record("order graphics after compute"),
+                || record("mark graphics send"),
+                || record("update tile mappings"),
+            );
+            calls.into_inner()
+        };
+        assert_eq!(
+            operations(true),
+            ["wait for copies", "order graphics after compute", "update tile mappings"]
+        );
+        assert_eq!(
+            operations(false),
+            ["mark graphics send", "update tile mappings"]
+        );
+    }
 
     fn linear_push_declared(out: &mut Vec<(usize, Vec<(usize, usize)>)>, key: usize, range: (usize, usize)) {
         match out.iter_mut().find(|(k, _)| *k == key) {
