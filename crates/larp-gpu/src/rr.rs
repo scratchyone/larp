@@ -114,21 +114,32 @@ pub fn status() -> String {
     }
 }
 
-fn parse_preset(raw: &str) -> u32 {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "default" | "0" => 0,
-        "a" | "1" => 1,
-        "b" | "2" => 2,
-        "c" | "3" => 3,
-        "d" | "4" => 4,
-        "e" | "5" => 5,
-        "f" | "6" => 6,
-        "g" | "7" => 7,
-        "j" | "10" => 10,
-        "k" | "11" => 11,
-        "l" | "12" => 12,
-        "m" | "13" => 13,
-        _ => 6,
+/// `NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default`: whatever the
+/// loaded `nvngx_dlssd.dll` picks (F, RR2, in 310.9).
+const PRESET_NGX_DEFAULT: u32 = 0;
+/// `_Preset_D`: the first transformer model.
+const PRESET_D: u32 = 4;
+/// `_Preset_E`: the latest first-generation transformer model, as fast and
+/// as small as D (DLSS-RR guide 310.9 tables 2 and 4: 5.49 ms against F's
+/// 5.84 ms on an RTX 5070 at 4K Performance, 468 MB against 579 MB).
+const PRESET_E: u32 = 5;
+/// `_Preset_F`: RR2, the second-generation transformer (the DLL's default).
+const PRESET_F: u32 = 6;
+/// What is asked without `LARP_DLSS_RR_PRESET`.
+const PRESET_UNSET: u32 = PRESET_E;
+
+/// Parses `LARP_DLSS_RR_PRESET`: `default`/`0`, `D`/`4`, `E`/`5` or `F`/`6`
+/// (310.4 removed A..C; G..O revert to the DLL's default). Anything else is
+/// returned as rejected, with [`PRESET_UNSET`] in its place.
+fn parse_preset(raw: &str) -> (u32, Option<&str>) {
+    let v = raw.trim();
+    match v.to_ascii_lowercase().as_str() {
+        "" => (PRESET_UNSET, None),
+        "default" | "0" => (PRESET_NGX_DEFAULT, None),
+        "d" | "4" => (PRESET_D, None),
+        "e" | "5" => (PRESET_E, None),
+        "f" | "6" => (PRESET_F, None),
+        _ => (PRESET_UNSET, Some(v)),
     }
 }
 
@@ -136,7 +147,14 @@ pub(crate) fn preset() -> u32 {
     static PRESET: OnceLock<u32> = OnceLock::new();
     *PRESET.get_or_init(|| {
         let raw = first_env(&["LARP_DLSS_RR_PRESET", "LARP_RR_PRESET"]).unwrap_or_default();
-        parse_preset(&raw)
+        let (picked, rejected) = parse_preset(&raw);
+        if let Some(bad) = rejected {
+            tracing::warn!(
+                value = bad,
+                "DLSS: LARP_DLSS_RR_PRESET must be default, D, E or F; using Ray Reconstruction preset E"
+            );
+        }
+        picked
     })
 }
 
@@ -694,14 +712,19 @@ mod tests {
     }
 
     #[test]
-    fn parse_preset_defaults_to_f_and_parses_overrides() {
-        assert_eq!(parse_preset(""), 6);
-        assert_eq!(parse_preset("default"), 0);
-        assert_eq!(parse_preset("d"), 4);
-        assert_eq!(parse_preset("E"), 5);
-        assert_eq!(parse_preset("f"), 6);
-        assert_eq!(parse_preset("unknown"), 6);
+    fn parse_preset_defaults_to_e_and_parses_overrides() {
+        assert_eq!(parse_preset(""), (5, None));
+        assert_eq!(parse_preset("default"), (0, None));
+        assert_eq!(parse_preset("0"), (0, None));
+        assert_eq!(parse_preset("d"), (4, None));
+        assert_eq!(parse_preset("E"), (5, None));
+        assert_eq!(parse_preset(" f "), (6, None));
+        assert_eq!(parse_preset("6"), (6, None));
+        assert_eq!(parse_preset("unknown"), (5, Some("unknown")));
+        assert_eq!(parse_preset("a"), (5, Some("a")));
+        assert_eq!(parse_preset("K"), (5, Some("K")));
         assert_eq!(preset_name(0), "default");
+        assert_eq!(preset_name(5), "E");
         assert_eq!(preset_name(6), "F");
     }
 
