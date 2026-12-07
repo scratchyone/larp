@@ -1635,7 +1635,13 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
+        let end = at.saturating_add(n).min(self.dynamic) as usize;
+        // A list's slots keep nothing (the list holds what they show): what
+        // another user of the slots kept goes here, not when the slot is
+        // next written. It is taken while the slots still read taken and
+        // `next` is held: once they read free, another taker may get them and
+        // keep its own resources there, which a later take would retire.
+        let old = self.kept.release_range(at, end as u32);
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
             let given = slots.iter().filter(|taken| **taken).count() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
@@ -1643,10 +1649,7 @@ impl HostHeap {
             slots.fill(false);
         }
         drop(guard);
-        // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written.
-        for old in self.kept.release_range(at, end as u32) {
+        for old in old {
             crate::host::retire(old);
         }
     }
