@@ -87,6 +87,16 @@ pub(crate) fn vrs() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_spin_park() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_SPIN_PARK",
+        "park sustained Sleep(0) fence-poll loops after 32 yields",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

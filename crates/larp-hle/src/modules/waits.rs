@@ -19,7 +19,9 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     // reads as one.
     let place = runtime::main_image().and_then(|base| caller.checked_sub(base)).unwrap_or(0);
     // SAFETY: plain wait.
-    larp_gpu::framewaits::title_sleep(place, ms, || unsafe { windows_sys::Win32::System::Threading::Sleep(ms) });
+    larp_gpu::framewaits::title_sleep(place, ms, |asked| unsafe {
+        windows_sys::Win32::System::Threading::Sleep(asked)
+    });
 }
 
 pub(crate) fn module() -> HleModule {
