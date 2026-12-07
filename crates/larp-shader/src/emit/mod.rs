@@ -214,6 +214,11 @@ pub fn loop_report() -> bool {
 ///   native DXIL fusion (`FMad`/`IMad`/`IMin`/`IMax`/`UMin`/`UMax`/`Ubfe`/`Ibfe`/`Bfi`),
 ///   shared-condition nested-select merging, exact `fneg`/`icmp(select)` folds,
 ///   pure `waveGetLaneIndex`, and `-0.0` sink refinements.
+///   1048576 hot Mesh + Pixel shader optimizations (`quadReadLaneAt`/`quadOp`
+///   min-cut carrier retyping, const-index `createHandleFromHeap` & pure float
+///   DXIL op hoisting, pure `isHelperLane`, `FAbs`-aware & loop-`Phi` fixpoint
+///   `FMax`/`FMin` zero-fixup elimination, `fcmp(select)` & `add(add(x,c1),c2)`
+///   folding, and `rawBufferLoad.i32` coalescing).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

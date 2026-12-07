@@ -628,6 +628,10 @@ impl Machine<'_> {
             name_hash("waveReadLaneAt")
         } else if short.starts_with("waveReadLaneFirst.") {
             name_hash("waveReadLaneFirst")
+        } else if short.starts_with("quadReadLaneAt.") {
+            name_hash("quadReadLaneAt")
+        } else if short.starts_with("quadOp.") {
+            name_hash("quadOp")
         } else {
             name_hash(&short)
         };
