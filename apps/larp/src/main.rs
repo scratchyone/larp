@@ -25,6 +25,12 @@ mod ziplogs;
 
 use std::path::PathBuf;
 
+// Microsoft's mimalloc for every allocation (feature `mimalloc`); a
+// diagnostics build counts its blocks with its own allocator instead.
+#[cfg(all(feature = "mimalloc", not(feature = "diagnostics")))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 

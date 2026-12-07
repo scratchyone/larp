@@ -23,6 +23,7 @@ walkdir.workspace = true
 larp-tracy.workspace = true
 tracing.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+mimalloc = { workspace = true, optional = true }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
@@ -40,6 +41,9 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# Microsoft's mimalloc for every allocation of the process (`--features
+# mimalloc`); a diagnostics build keeps its counting allocator instead.
+mimalloc = ["dep:mimalloc"]
 
 [lints]
 workspace = true
