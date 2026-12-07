@@ -92,7 +92,7 @@ use crate::host::HostList;
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
-const SYNC_COMPUTE_SHADING: u32 = 0x80;
+pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
@@ -357,6 +357,42 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
+    ]
+}
+
+/// Transitions all subresources of a Ray Reconstruction guide texture into
+/// `LAYOUT_UNORDERED_ACCESS` for compute conversion and then into
+/// `LAYOUT_SHADER_RESOURCE` for NGX evaluation.
+///
+/// Committed guide textures start in `LAYOUT_COMMON` (`D3D12_RESOURCE_STATE_COMMON`),
+/// so the first use transitions from `LAYOUT_COMMON` while subsequent frames transition
+/// from `LAYOUT_SHADER_RESOURCE`.
+pub(crate) fn rr_guide_around(texture: &ID3D12Resource, first_use: bool) -> [Texture; 2] {
+    use windows::core::Interface;
+    let resource = texture.as_raw();
+    let sub = [u32::MAX, 0, 0, 0, 0, 0];
+    let (before_sync, before_access, before_layout) = if first_use {
+        (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_COMMON)
+    } else {
+        (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE)
+    };
+    [
+        Texture {
+            sync: [before_sync, SYNC_COMPUTE_SHADING],
+            access: [before_access, ACCESS_UNORDERED_ACCESS],
+            layout: [before_layout, LAYOUT_UNORDERED_ACCESS],
+            resource,
+            sub,
+            flags: 0,
+        },
+        Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            resource,
+            sub,
+            flags: 0,
+        },
     ]
 }
 
