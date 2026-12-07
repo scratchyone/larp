@@ -1020,6 +1020,29 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Collapses redundant global barriers in a single `Barrier` call: `FULL`
+    /// subsumes every other global barrier, and otherwise exact `(sync, access)`
+    /// duplicates are deduplicated in place preserving first-seen order.
+    fn dedup_kept(&mut self) {
+        if self.kept.len() <= 1 {
+            return;
+        }
+        if self.kept.contains(&FULL) {
+            self.kept.truncate(1);
+            self.kept[0] = FULL;
+            return;
+        }
+        let mut write = 0;
+        for read_idx in 0..self.kept.len() {
+            let item = self.kept[read_idx];
+            if !self.kept[..write].contains(&item) {
+                self.kept[write] = item;
+                write += 1;
+            }
+        }
+        self.kept.truncate(write);
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1308,6 +1331,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.dedup_kept();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -2073,5 +2097,36 @@ mod tests {
         assert_eq!(state_layout_for(0x20 | 0x40, false), LAYOUT_DIRECT_GENERIC_READ);
         assert_eq!(state_layout_for(0x20 | 0x40, true), LAYOUT_GENERIC_READ);
         assert!(is_compute_legal_layout(state_layout_for(0x20 | 0x40, true)));
+    }
+
+    #[test]
+    fn dedup_kept_removes_exact_duplicates_preserving_order() {
+        let a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let b = Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] };
+        let mut read = Read::default();
+        read.kept = vec![a, b, a, b, a];
+        read.dedup_kept();
+        assert_eq!(read.kept, vec![a, b]);
+    }
+
+    #[test]
+    fn dedup_kept_collapses_to_full_when_present() {
+        let a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let mut read = Read::default();
+        read.kept = vec![a, FULL, a];
+        read.dedup_kept();
+        assert_eq!(read.kept, vec![FULL]);
+    }
+
+    #[test]
+    fn dedup_kept_keeps_empty_and_single() {
+        let a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let mut read = Read::default();
+        read.dedup_kept();
+        assert!(read.kept.is_empty());
+
+        read.kept.push(a);
+        read.dedup_kept();
+        assert_eq!(read.kept, vec![a]);
     }
 }
