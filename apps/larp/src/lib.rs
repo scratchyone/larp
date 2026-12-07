@@ -275,18 +275,25 @@ fn run_cli_code() -> Result<i32> {
             card_budget,
             title_args,
         } => {
-            // First thing on the execute path, before anything that can load a
-            // DLL: `menu_choices` below queries NVIDIA's API, and `nvapi64.dll`
-            // pulls in a `winmm.dll` proxy beside larp.exe as its own
-            // dependency. A proxy or mod reads the process' name once, in its
+            // Save the real profile name, then apply the mod alias before
+            // querying the driver. Loading `nvapi64.dll` can pull in a
+            // `winmm.dll` proxy beside larp.exe as its own dependency.
+            // A proxy or mod reads the process' name once, in its
             // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
             // be in place by then, or a patch gated on that name stays off.
+            #[cfg(windows)]
+            let own = nvprofile::own_name();
             let host = execute.then(host_name::apply);
+            #[cfg(windows)]
+            let heap = nvprofile::query_heap_mb(&own);
+            #[cfg(not(windows))]
+            let heap = None;
+            larp_hle::settings::shader_heap_is(heap);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check();
+                advisor::check(heap);
                 mods::load_all(host);
             }
             run::run(
@@ -304,10 +311,7 @@ fn run_cli_code() -> Result<i32> {
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
-            let own = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-            let names = nvprofile::exe_names(own.as_deref(), &exes);
+            let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
             if remove {
                 nvprofile::remove()
             } else if let Some(mb) = mb {
