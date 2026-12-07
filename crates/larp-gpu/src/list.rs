@@ -277,8 +277,13 @@ unsafe impl Send for Idle {}
 /// thrown away after its run: a hundred a frame in gameplay, each two
 /// command allocators and two lists, and for four in ten a budget and an
 /// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
-/// graphics kernel's time to free them).
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+/// graphics kernel's time to free them), split by host list kind
+/// (`0` = direct, `1` = compute) so direct and compute lists never cross.
+static IDLE: std::sync::Mutex<[(Vec<Idle>, u64); 2]> = std::sync::Mutex::new([(Vec::new(), 0), (Vec::new(), 0)]);
+
+fn idle_slot_for_title(title_kind: u32) -> usize {
+    usize::from(crate::queues::allocator_kind_for_title(title_kind) == crate::allocators::COMPUTE)
+}
 
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
@@ -303,9 +308,11 @@ fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
-/// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<crate::host::HostList> {
-    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+/// A host list that has run and was given back ([`IDLE`]), matching `title_kind`.
+fn idle_list(title_kind: u32) -> Option<crate::host::HostList> {
+    let slot = idle_slot_for_title(title_kind);
+    let mut pools = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let idle = &mut pools[slot];
     let Idle(list, bytes) = idle.0.pop()?;
     idle.1 -= bytes;
     Some(list)
@@ -313,13 +320,13 @@ fn idle_list() -> Option<crate::host::HostList> {
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+fn fresh_list(title_kind: u32) -> Option<crate::host::HostList> {
+    match idle_list(title_kind) {
         Some(list) => {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| h.new_list_for(title_kind).ok()),
     }
 }
 
@@ -327,12 +334,12 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok()))
+fn spare_list(title_kind: u32) -> Option<crate::host::HostList> {
+    idle_list(title_kind).or_else(|| crate::host::host().and_then(|h| h.new_closed_list_for(title_kind).ok()))
 }
 
 /// The host sides of lists whose submission has run (submissions are
-/// waited for; `ran` names the ones it ran, by their place in `lists`):
+/// waited for; `ran` names the ones it ran, by their place in `lists`):\n
 /// what they held is let go, as before, and the host lists are given back
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
@@ -340,8 +347,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
-        let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
-        let mut projected = idle_len;
+        let mut projected = {
+            let pools = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            [pools[0].0.len(), pools[1].0.len()]
+        };
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
                 state.clear();
@@ -353,15 +362,16 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
             }
-            if projected >= IDLE_MOST.0 {
+            let slot = usize::from(host.is_compute());
+            if projected[slot] >= IDLE_MOST.0 {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
             }
             host.release();
             let bytes = host.scratch_kept();
-            to_idle.push((host, bytes));
-            projected += 1;
+            to_idle.push((slot, host, bytes));
+            projected[slot] += 1;
         }
         if !states.is_empty() {
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
@@ -374,8 +384,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         if !to_idle.is_empty() {
-            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            for (host, bytes) in to_idle {
+            let mut pools = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            for (slot, host, bytes) in to_idle {
+                let idle = &mut pools[slot];
                 if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
                     idle.0.push(Idle(host, bytes));
                     idle.1 += bytes;
@@ -403,7 +414,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let slot = usize::from(host.is_compute());
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner())[slot].0.len() >= IDLE_MOST.0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
@@ -412,7 +424,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes; and its allocators' leases.
         host.release();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pools = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = &mut pools[slot];
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
@@ -460,7 +473,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(list.kind) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -555,7 +568,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(list.kind) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -649,12 +662,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(fresh) = spare_list(list.kind) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -744,12 +757,12 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(fresh) = spare_list(list.kind) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -859,10 +872,10 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().and_then(|h| match h.new_list_for(kind) {
             Ok(list) => Some(list),
             Err(e) => {
-                tracing::warn!(error = %e, "command lists: no host command list");
+                tracing::warn!(error = %e, kind, "command lists: no host command list");
                 None
             }
         }),
@@ -1627,6 +1640,7 @@ extern "system" fn resolve(
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve");
     if let Some(list) = host_list(this)
+        && !list.is_compute()
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -1699,6 +1713,9 @@ extern "system" fn clear_rtv(
     else {
         return;
     };
+    if list.is_compute() {
+        return;
+    }
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -1750,6 +1767,9 @@ extern "system" fn clear_dsv(
     else {
         return;
     };
+    if list.is_compute() {
+        return;
+    }
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -1868,14 +1888,18 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
-    if let Some(host) = host_list(this) {
+    if let Some(host) = host_list(this)
+        && !host.is_compute()
+    {
         crate::query::begin(host, heap, kind, index);
     }
 }
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
-    if let Some(host) = host_list(this) {
+    if let Some(host) = host_list(this)
+        && !host.is_compute()
+    {
         crate::query::end(host, heap, kind, index);
     }
 }
@@ -2075,6 +2099,30 @@ mod state {
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
+    /// `ID3D12GraphicsCommandList5::RSSetShadingRate(baseShadingRate, combiners)`.
+    pub(super) extern "system" fn shading_rate(
+        this: This,
+        base_rate: u32,
+        combiners: *const [u32; 2],
+    ) {
+        // SAFETY: the title passes either null (default PASSTHROUGH combiners)
+        // or a pointer to 2 `D3D12_SHADING_RATE_COMBINER` dwords.
+        let combiners = unsafe { combiners.as_ref().copied() };
+        with_state(this, |list, s| s.set_shading_rate(list, base_rate, combiners));
+    }
+    /// `ID3D12GraphicsCommandList5::RSSetShadingRateImage(shadingRateImage)`.
+    pub(super) extern "system" fn shading_rate_image(this: This, image: This) {
+        with_state(this, |list, s| s.set_shading_rate_image(list, image));
+    }
+    /// Xbox-specific `ID3D12GraphicsCommandList5::RSSetShadingRateX`: logged once
+    /// and ignored cleanly (void return) while standard VRS Tier 2 methods run on
+    /// slots 124/125 (newer 126/127).
+    pub(super) extern "system" fn shading_rate_x(_this: This, _settings: *const u8) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::debug!("vrs: Xbox-specific RSSetShadingRateX called; ignored cleanly (said once)");
+        });
+    }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
@@ -2251,7 +2299,9 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
-            s.draw(list, vertices, instances, first, first_instance)
+            if !list.is_compute() {
+                s.draw(list, vertices, instances, first, first_instance)
+            }
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
@@ -2273,7 +2323,11 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| {
+            if !list.is_compute() {
+                s.dispatch_mesh(list, x);
+            }
+        });
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2292,7 +2346,11 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| {
+            if !list.is_compute() {
+                s.dispatch_mesh(list, x);
+            }
+        });
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2305,7 +2363,9 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
-            s.draw_indexed(list, indices, instances, first, base, first_instance)
+            if !list.is_compute() {
+                s.draw_indexed(list, indices, instances, first, base, first_instance)
+            }
         });
     }
 }
@@ -2675,7 +2735,7 @@ fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, byt
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2726,8 +2786,10 @@ const METHODS: [(usize, *const ()); 52] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
-    (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
+    (124, state::shading_rate as *const ()),       // 0x3e0 (newer 0x3f0) RSSetShadingRate
+    (125, state::shading_rate_image as *const ()), // 0x3e8 (newer 0x3f8) RSSetShadingRateImage
+    (126, state::shading_rate_x as *const ()),     // 0x3f0 (newer 0x400) RSSetShadingRateX
+    (127, state::dispatch_mesh as *const ()),      // 0x3f8 (newer 0x408) mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
@@ -2798,3 +2860,23 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod vrs_slot_tests {
+    use super::*;
+
+    #[test]
+    fn vrs_slots_wired_on_older_and_newer_tables() {
+        let older = list_table(false);
+        assert_eq!(older[124], state::shading_rate as *const ());
+        assert_eq!(older[125], state::shading_rate_image as *const ());
+        assert_eq!(older[126], state::shading_rate_x as *const ());
+        assert_eq!(older[127], state::dispatch_mesh as *const ());
+
+        let newer = list_table(true);
+        assert_eq!(newer[126], state::shading_rate as *const ());
+        assert_eq!(newer[127], state::shading_rate_image as *const ());
+        assert_eq!(newer[128], state::shading_rate_x as *const ());
+        assert_eq!(newer[129], state::dispatch_mesh as *const ());
+    }
+}

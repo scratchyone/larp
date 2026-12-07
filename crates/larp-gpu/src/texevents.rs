@@ -601,22 +601,35 @@ impl Hosted {
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
+        if crate::perf_flags::copy_queue_mips() {
+            hosted.rest = D3D12_RESOURCE_STATE_COMMON;
+        }
+        Some(Arc::new(hosted))
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
-    /// [`Hosted::for_handle`], resting in the shader-read and copy-source
-    /// states together, which a view and a copy out of it both read with
-    /// no move (`crate::mips::level_image`).
+    /// [`Hosted::for_handle`], resting in `COMMON` when uploaded on the copy
+    /// queue (compatible with shader reads and copy reads on every queue), or
+    /// in the shader-read and copy-source states together when on graphics.
     pub(crate) fn for_loaded(shape: &Shape) -> Option<Arc<Hosted>> {
         let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
-        hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        hosted.rest = if crate::perf_flags::copy_queue_mips() {
+            D3D12_RESOURCE_STATE_COMMON
+        } else {
+            D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0)
+        };
         Some(Arc::new(hosted))
     }
 
     /// The state each drain leaves it in ([`Hosted::rest`]).
     pub(crate) fn rest(&self) -> D3D12_RESOURCE_STATES {
         self.rest
+    }
+
+    /// Whether a drain already published this texture to readers (`set_sent`).
+    pub(crate) fn was_sent(&self) -> bool {
+        self.sent.load(Relaxed) != 0
     }
 
     /// The host's description of it.
@@ -655,7 +668,12 @@ impl Hosted {
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let made_tex = if self.kind == MIP_HANDLE && crate::perf_flags::copy_queue_mips() {
+                    crate::resource::placed_host_texture_in_state(&self.title, 0)
+                } else {
+                    crate::resource::placed_host_texture(&self.title)
+                };
+                let Some(texture) = made_tex else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };

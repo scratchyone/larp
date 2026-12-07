@@ -396,6 +396,8 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    vrs_rate: Option<(u32, Option<[u32; 2]>)>,
+    vrs_image: Option<usize>,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
     /// four pixels of the quad. A host list that continues this one after a
@@ -2095,6 +2097,8 @@ impl State {
             blend,
             stencil,
             depth_bounds,
+            vrs_rate,
+            vrs_image,
             quad_mask,
             quad_classed,
             quad_bits,
@@ -2154,6 +2158,8 @@ impl State {
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
+        *vrs_rate = None;
+        *vrs_image = None;
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
@@ -2631,6 +2637,44 @@ impl State {
         crate::draw::depth_bounds(list, min, max);
     }
 
+    pub(crate) fn set_shading_rate(&mut self, list: &HostList, base_rate: u32, combiners: Option<[u32; 2]>) {
+        self.vrs_rate = Some((base_rate, combiners));
+        crate::vrs::set_shading_rate(list, base_rate, combiners);
+    }
+
+    pub(crate) fn set_shading_rate_image(&mut self, list: &HostList, resource: crate::object::This) {
+        let addr = resource as usize;
+        self.vrs_image = Some(addr);
+        self.apply_shading_rate_image(list, addr);
+    }
+
+    fn active_rt_size(&self) -> Option<(u32, u32)> {
+        self.viewports.first().and_then(|vp| {
+            let w = vp.Width.round() as i64;
+            let h = vp.Height.round() as i64;
+            (w > 0 && h > 0).then_some((w as u32, h as u32))
+        })
+    }
+
+    fn apply_shading_rate_image(&mut self, list: &HostList, resource_addr: usize) {
+        let host_tex = if resource_addr == 0 {
+            None
+        } else {
+            crate::resource::host_side(resource_addr as crate::object::This).map(|(copy, _)| copy)
+        };
+        if let Some(copy) = &host_tex {
+            const SHADING_RATE_SOURCE: u32 = 0x100_0000;
+            list.uses(resource_addr as crate::object::This, copy, SHADING_RATE_SOURCE);
+        }
+        let rt_size = self.active_rt_size();
+        if crate::vrs::set_shading_rate_image(list, host_tex.as_ref(), rt_size) {
+            // GPU tile downsample altered descriptor heap, compute root signature, and PSO.
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            self.host_heaps = [0; 2];
+        }
+    }
+
     /// Work of the layer's recorded on the host list set its own compute root signature and
     /// pipeline (`crate::rt`): the next dispatch sets the title's again.
     pub(crate) fn host_compute_lost(&mut self) {
@@ -2672,6 +2716,11 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        // Compute command lists have no graphics fixed-function state;
+        // `OMSetRenderTargets` and RS/IA/OM setters are Direct-only in D3D12.
+        if list.is_compute() {
+            return;
+        }
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2698,6 +2747,12 @@ impl State {
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+        }
+        if let Some((rate, combiners)) = self.vrs_rate {
+            crate::vrs::set_shading_rate(list, rate, combiners);
+        }
+        if let Some(image_addr) = self.vrs_image {
+            self.apply_shading_rate_image(list, image_addr);
         }
     }
 
@@ -7565,30 +7620,45 @@ impl CastUse {
     }
 }
 
-/// Fixed-function state, straight onto the host list.
+/// Fixed-function state, straight onto the host list (Direct-only; ignored on compute lists).
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-    // SAFETY: an open list.
+    if list.is_compute() {
+        return;
+    }
+    // SAFETY: an open direct list.
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
-    // SAFETY: an open list.
+    if list.is_compute() {
+        return;
+    }
+    // SAFETY: an open direct list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
-    // SAFETY: an open list.
+    if list.is_compute() {
+        return;
+    }
+    // SAFETY: an open direct list.
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
+    if list.is_compute() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
-    // SAFETY: an open list.
+    // SAFETY: an open direct list.
     unsafe { list.list.OMSetStencilRef(reference) };
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
+    if list.is_compute() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
@@ -7596,7 +7666,7 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     if crate::host::host().is_some_and(|h| h.depth_bounds())
         && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
     {
-        // SAFETY: an open list on a device that supports depth bounds.
+        // SAFETY: an open direct list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
     }
 }

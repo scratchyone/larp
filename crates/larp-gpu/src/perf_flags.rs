@@ -57,6 +57,36 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn async_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_ASYNC_COMPUTE",
+        "native D3D12_COMMAND_LIST_TYPE_COMPUTE async compute queue",
+    )
+}
+
+#[inline]
+pub(crate) fn copy_queue_mips() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_COPY_QUEUE_MIPS",
+        "copy-queue streamed mip texture uploads",
+    )
+}
+
+#[inline]
+pub(crate) fn vrs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_VRS",
+        "hardware Tier 2 Variable Rate Shading (VRS)",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

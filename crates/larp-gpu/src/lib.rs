@@ -119,6 +119,7 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
+mod vrs;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
