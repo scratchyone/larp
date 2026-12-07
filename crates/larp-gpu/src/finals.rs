@@ -442,7 +442,44 @@ fn has_overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) ->
     map.range(..to).next_back().is_some_and(|(_, f)| f.end > from)
 }
 
+/// Overlapping finals stored inline for the common 1–2 range case without heap allocation.
+enum OverlappingFinals {
+    One([Arc<Final>; 1]),
+    Two([Arc<Final>; 2]),
+    Many(Vec<Arc<Final>>),
+}
+
+impl OverlappingFinals {
+    #[inline]
+    fn as_slice(&self) -> &[Arc<Final>] {
+        match self {
+            Self::One(a) => a,
+            Self::Two(a) => a,
+            Self::Many(v) => v,
+        }
+    }
+}
+
+/// The final ranges sharing a byte with `[from, to)`, in address order,
+/// avoiding heap allocation when 1 or 2 ranges overlap.
+fn overlapping_small(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Option<OverlappingFinals> {
+    // Ranges do not overlap, so their ends rise with their starts.
+    let mut it = map.range(..to).rev().take_while(|(_, f)| f.end > from).map(|(_, f)| f.clone());
+    let last = it.next()?;
+    let Some(prev) = it.next() else {
+        return Some(OverlappingFinals::One([last]));
+    };
+    let Some(third) = it.next() else {
+        return Some(OverlappingFinals::Two([prev, last]));
+    };
+    let mut v = vec![last, prev, third];
+    v.extend(it);
+    v.reverse();
+    Some(OverlappingFinals::Many(v))
+}
+
 /// The final ranges sharing a byte with `[from, to)`, in address order.
+#[cfg(any(test, feature = "diagnostics"))]
 fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec<Arc<Final>> {
     // Ranges do not overlap, so their ends rise with their starts.
     let mut v: Vec<Arc<Final>> =
@@ -633,6 +670,22 @@ impl Held {
         merge_interval(&mut entry.1, a, b);
     }
 
+    /// Marks every uploaded `(a, b, f)` range as held at `f`'s generation under
+    /// one lock acquisition, merging intervals in place.
+    fn mark_batch(&self, uploaded: &[(usize, usize, &Arc<Final>)]) {
+        if uploaded.is_empty() {
+            return;
+        }
+        let mut held = self.lock();
+        for &(a, b, f) in uploaded {
+            let entry = held.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
+            if entry.0 != f.generation {
+                continue;
+            }
+            merge_interval(&mut entry.1, a, b);
+        }
+    }
+
     /// Diagnostics: how many bytes of `[a, b)` of `f` the copy holds at
     /// `f`'s generation.
     #[cfg(feature = "diagnostics")]
@@ -640,7 +693,9 @@ impl Held {
         let held = self.lock();
         match held.get(&f.start) {
             Some((generation, parts)) if *generation == f.generation => {
-                (b - a) - missing(parts, a, b).iter().map(|r| r.1 - r.0).sum::<usize>()
+                let mut absent = 0usize;
+                for_each_missing(parts, a, b, |x, y| absent += y - x);
+                (b - a) - absent
             }
             _ => 0,
         }
@@ -680,9 +735,10 @@ fn merge_interval(parts: &mut Vec<(usize, usize)>, a: usize, b: usize) {
     parts.truncate(write + 1);
 }
 
-/// `[a, b)` without `parts` (in order, apart).
-fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+/// Visits every sub-interval of `[a, b)` not covered by `parts` (in order, apart)
+/// without allocating a temporary `Vec`.
+#[inline]
+fn for_each_missing(parts: &[(usize, usize)], a: usize, b: usize, mut emit: impl FnMut(usize, usize)) {
     let mut at = a;
     for &(x, y) in parts {
         if y <= at {
@@ -692,16 +748,23 @@ fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> 
             break;
         }
         if x > at {
-            out.push((at, x));
+            emit(at, x);
         }
         at = at.max(y);
         if at >= b {
-            break;
+            return;
         }
     }
     if at < b {
-        out.push((at, b));
+        emit(at, b);
     }
+}
+
+/// `[a, b)` without `parts` (in order, apart).
+#[cfg(test)]
+fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for_each_missing(parts, a, b, |x, y| out.push((x, y)));
     out
 }
 
@@ -734,10 +797,8 @@ pub(crate) fn refresh(
     if !touches(from, to) {
         return None;
     }
-    let finals = overlapping(&finals().map, from, to);
-    if finals.is_empty() {
-        return None;
-    }
+    let found = overlapping_small(&finals().map, from, to)?;
+    let finals = found.as_slice();
     let mut plain = Vec::new();
     let mut upload: Vec<(usize, usize, &Arc<Final>)> = Vec::new();
     #[cfg(feature = "diagnostics")]
@@ -747,30 +808,53 @@ pub(crate) fn refresh(
     {
         let mut h = held.lock();
         // Entries of ranges no longer final, inside what is asked: gone.
-        h.retain(|&start, (generation, _)| {
-            !(from <= start && start < to)
-                || finals.iter().any(|f| f.start == start && f.generation == *generation)
-        });
+        // Scoped to `from..to` with binary search against sorted `finals`
+        // instead of scanning the entire `Held` map.
+        let mut stale_first: Option<usize> = None;
+        let mut stale_rest: Vec<usize> = Vec::new();
+        for (&start, &(generation, _)) in h.range(from..to) {
+            let live = finals
+                .binary_search_by_key(&start, |f| f.start)
+                .is_ok_and(|idx| finals[idx].generation == generation);
+            if !live {
+                if stale_first.is_none() {
+                    stale_first = Some(start);
+                } else {
+                    stale_rest.push(start);
+                }
+            }
+        }
+        if let Some(first) = stale_first {
+            h.remove(&first);
+            for start in stale_rest {
+                h.remove(&start);
+            }
+        }
         let mut at = from;
-        for f in &finals {
+        for f in finals {
             let (a, b) = (f.start.max(from), f.end.min(to));
             if at < a {
                 plain.push((at, a));
             }
             let entry = h.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
             if entry.0 != f.generation {
-                *entry = (f.generation, Vec::new());
+                entry.0 = f.generation;
+                entry.1.clear();
             }
-            let wanted = missing(&entry.1, a, b);
             #[cfg(feature = "diagnostics")]
-            {
-                let taking: usize = wanted.iter().map(|r| r.1 - r.0).sum();
-                if taking < b - a {
-                    skipped[f.class as usize] += b - a - taking;
-                    passed.push(f);
+            let mut taking = 0usize;
+            for_each_missing(&entry.1, a, b, |x, y| {
+                #[cfg(feature = "diagnostics")]
+                {
+                    taking += y - x;
                 }
+                upload.push((x, y, f));
+            });
+            #[cfg(feature = "diagnostics")]
+            if taking < b - a {
+                skipped[f.class as usize] += b - a - taking;
+                passed.push(f);
             }
-            upload.extend(wanted.into_iter().map(|(x, y)| (x, y, f)));
             at = b;
         }
         if at < to {
@@ -780,18 +864,18 @@ pub(crate) fn refresh(
     let mut copied = 0;
     for &(a, b, f) in &upload {
         copied += copy(a, b);
-        held.mark(f, a, b);
         #[cfg(feature = "diagnostics")]
         {
             counts::uploaded(f.class, path, b - a);
             check::taken(f);
         }
     }
+    held.mark_batch(&upload);
     #[cfg(feature = "diagnostics")]
     {
         let nothing_else = upload.is_empty() && plain.is_empty();
         let mut met = [false; CLASSES];
-        for f in &finals {
+        for f in finals {
             met[f.class as usize] = true;
         }
         for class in [Class::Streamed, Class::WcHeap] {
