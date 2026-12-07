@@ -7164,7 +7164,18 @@ impl Host {
         if pre_barriers.is_empty() && pre_twins_in.is_empty() {
             return post;
         }
-        self.graphics_send(crate::queues::SEND_COPIES, |_| false);
+        let mut tex_keys: Vec<usize> = Vec::with_capacity(pre_barriers.len() + pre_twins_in.len() * 3);
+        for d in &pre_barriers {
+            tex_keys.push(std::sync::Arc::as_ptr(&d.texture) as usize);
+        }
+        for (depth, twin, _) in &pre_twins_in {
+            tex_keys.push(std::sync::Arc::as_ptr(depth) as usize);
+            tex_keys.push(std::sync::Arc::as_ptr(&twin.colour) as usize);
+            if let Some(plane) = &twin.plane {
+                tex_keys.push(std::sync::Arc::as_ptr(plane) as usize);
+            }
+        }
+        self.graphics_send_matching(|t| tex_keys.iter().any(|k| t.textures.contains_key(k)));
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no direct list for pre-compute Direct-only barriers"));
         };
@@ -9862,6 +9873,21 @@ impl Host {
             if self.order(crate::queues::GRAPHICS, latest, why) && !named {
                 crate::queues::untold_send(kind);
             }
+        }
+    }
+
+    /// Texture-scoped variant of [`Host::graphics_send`] for Direct-only
+    /// pre-compute barriers and depth-twin-in copies whose exact touched
+    /// textures are known: orders `GRAPHICS` behind only the latest live
+    /// `COMPUTE` flight that actually touches one of those textures (or has
+    /// no tracked `Touch`), avoiding false stalls on disjoint compute flights.
+    fn graphics_send_matching(&self, touches: impl Fn(&Touch) -> bool) {
+        self.sends_made.store(true, Ordering::Relaxed);
+        let target = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
+            select_matching_compute_wait(flights, waited, &touches)
+        });
+        if let Some(Some(fence)) = target {
+            self.order(crate::queues::GRAPHICS, fence, crate::queues::WHY_SHARED);
         }
     }
 
@@ -16681,4 +16707,51 @@ mod safe_stamp_tests {
             assert_eq!(safe_stamp(), 12);
         }
     }
+
+    #[test]
+    fn direct_pre_skips_disjoint_compute_flights_and_waits_on_touching_or_unknown() {
+        let mut t1 = Touch::default();
+        t1.textures.insert(0x1000, TexUse { write: true, bracket: false });
+        let mut t2 = Touch::default();
+        t2.textures.insert(0x2000, TexUse { write: false, bracket: false });
+        let mut t3 = Touch::default();
+        t3.textures.insert(0x3000, TexUse { write: true, bracket: false });
+
+        let flights = [(10, Some(&t1)), (11, Some(&t2)), (12, Some(&t3))];
+        // Disjoint texture 0x9999: no compute flight needs to stall GRAPHICS.
+        assert_eq!(
+            select_matching_compute_wait(&flights, 9, &|t| t.textures.contains_key(&0x9999)),
+            None
+        );
+        // Texture 0x2000: wait on flight 11 only, not newer disjoint flight 12.
+        assert_eq!(
+            select_matching_compute_wait(&flights, 9, &|t| t.textures.contains_key(&0x2000)),
+            Some(11)
+        );
+        // Already waited past 11: no wait needed for 0x2000.
+        assert_eq!(
+            select_matching_compute_wait(&flights, 11, &|t| t.textures.contains_key(&0x2000)),
+            None
+        );
+        // Unknown Touch (None) must wait conservatively.
+        let with_unknown = [(10, Some(&t1)), (11, None), (12, Some(&t3))];
+        assert_eq!(
+            select_matching_compute_wait(&with_unknown, 9, &|t| t.textures.contains_key(&0x9999)),
+            Some(11)
+        );
+    }
+}
+
+/// Returns the latest live compute flight (`fence > waited`) that either has no
+/// tracked `Touch` (`None`) or satisfies `touches(t)`.
+fn select_matching_compute_wait(
+    flights: &[(u64, Option<&Touch>)],
+    waited: u64,
+    touches: &impl Fn(&Touch) -> bool,
+) -> Option<u64> {
+    flights
+        .iter()
+        .rev()
+        .find(|&&(fence, touch)| fence > waited && touch.is_none_or(touches))
+        .map(|&(fence, _)| fence)
 }

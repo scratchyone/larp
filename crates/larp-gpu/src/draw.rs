@@ -398,6 +398,7 @@ pub(crate) struct State {
     depth_bounds: Option<[f32; 2]>,
     vrs_rate: Option<(u32, Option<[u32; 2]>)>,
     vrs_image: Option<usize>,
+    vrs_bound_host: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
     /// four pixels of the quad. A host list that continues this one after a
@@ -2210,6 +2211,7 @@ impl State {
             depth_bounds,
             vrs_rate,
             vrs_image,
+            vrs_bound_host,
             quad_mask,
             quad_classed,
             quad_bits,
@@ -2271,6 +2273,7 @@ impl State {
         *depth_bounds = None;
         *vrs_rate = None;
         *vrs_image = None;
+        *vrs_bound_host = None;
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
@@ -2813,6 +2816,21 @@ impl State {
     }
 
     fn active_rt_size(&self) -> Option<(u32, u32)> {
+        let bound = self
+            .targets
+            .iter()
+            .copied()
+            .find(|&a| a != 0)
+            .or_else(|| (self.depth != 0).then_some(self.depth));
+        if let Some(addr) = bound
+            && let Some((tex, _)) = crate::resource::host_side(addr as crate::object::This)
+        {
+            // SAFETY: plain query on a live D3D12 resource.
+            let d = unsafe { tex.texture.GetDesc() };
+            if d.Width > 0 && d.Height > 0 && d.Width <= u64::from(u32::MAX) {
+                return Some((d.Width as u32, d.Height));
+            }
+        }
         self.viewports.first().and_then(|vp| {
             let w = vp.Width.round() as i64;
             let h = vp.Height.round() as i64;
@@ -2831,7 +2849,9 @@ impl State {
             list.uses(resource_addr as crate::object::This, copy, SHADING_RATE_SOURCE);
         }
         let rt_size = self.active_rt_size();
-        if crate::vrs::set_shading_rate_image(list, host_tex.as_ref(), rt_size) {
+        let (altered, bound) = crate::vrs::set_shading_rate_image(list, host_tex.as_ref(), rt_size);
+        self.vrs_bound_host = bound;
+        if altered {
             // GPU tile downsample altered descriptor heap, compute root signature, and PSO.
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
@@ -2937,7 +2957,9 @@ impl State {
         if let Some((rate, combiners)) = self.vrs_rate {
             crate::vrs::set_shading_rate(list, rate, combiners);
         }
-        if let Some(image_addr) = self.vrs_image {
+        if let Some(ref dst) = self.vrs_bound_host {
+            crate::vrs::rebind_shading_rate_image(list, dst);
+        } else if let Some(image_addr) = self.vrs_image {
             self.apply_shading_rate_image(list, image_addr);
         }
     }
