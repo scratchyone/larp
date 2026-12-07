@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -25,6 +25,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+pub mod steam_haptics;
 mod haptics;
 mod taps;
 mod playstation;
@@ -77,16 +78,18 @@ pub fn install_dualsense_triggers() {
     {
         playstation::install_hook();
         haptics::install();
+        steam_haptics::install();
         install_console_ctrl_handler();
     }
 }
 
 /// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
-/// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
+/// connected PlayStation and XInput pads, and stops USB/Steam PadHaptics streaming.
 /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
 pub fn shutdown() {
     #[cfg(windows)]
     {
+        steam_haptics::stop();
         haptics::stop();
         playstation::stop_rumble();
         host::stop_xinput_rumble();
@@ -255,6 +258,27 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     assert!(activity.maps_keys(Auto, true, 610_001));
     assert!(!activity.maps_keys(Pad, true, 610_001));
 }
+
+#[cfg(test)]
+#[test]
+fn mixed_input_adds_gyro_stick_delta_without_overwriting_right_stick() {
+    let coarse = PadState {
+        right_x: 0.4,
+        right_y: -0.25,
+        left_x: -0.8,
+        left_trigger: 0.9,
+        ..Default::default()
+    };
+    let fused = add_mixed_right_stick(coarse, (0.35, 0.5));
+    assert!((fused.right_x - 0.75).abs() < 1e-6);
+    assert!((fused.right_y - 0.25).abs() < 1e-6);
+    assert!((fused.left_x - (-0.8)).abs() < 1e-6);
+    assert!((fused.left_trigger - 0.9).abs() < 1e-6);
+    // Clamps cleanly at [-1.0, 1.0]
+    let clamped = add_mixed_right_stick(coarse, (0.9, -0.9));
+    assert_eq!(clamped.right_x, 1.0);
+    assert_eq!(clamped.right_y, -1.0);
+}
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
@@ -376,6 +400,16 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
         right_x: or(pad.right_x, keys.right_x),
         right_y: or(pad.right_y, keys.right_y),
     }
+}
+
+/// Adds mixed-input gyro/trackpad stick fallback `(mx, my)` onto `pad`'s right
+/// stick without overwriting coarse stick input.
+fn add_mixed_right_stick(mut pad: PadState, (mx, my): (f32, f32)) -> PadState {
+    if mx != 0.0 || my != 0.0 {
+        pad.right_x = (pad.right_x + mx).clamp(-1.0, 1.0);
+        pad.right_y = (pad.right_y + my).clamp(-1.0, 1.0);
+    }
+    pad
 }
 
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
@@ -553,7 +587,7 @@ impl Device {
             // adaptive triggers are not explicitly disabled (allows late-connected
             // PlayStation pads to receive trigger rumble fallback too).
             rumble_motors: if index < PADS {
-                if playstation::hooks_enabled() { 0xF } else { 0x3 }
+                if playstation::hooks_enabled() || steam_haptics::enabled() { 0xF } else { 0x3 }
             } else {
                 0
             },
@@ -695,6 +729,9 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    /// True once host XInput/SDL rumble has been zeroed while Steam Controller
+    /// native HID haptics owns the controller's LRAs.
+    steam_rumble_muted: AtomicBool,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -727,6 +764,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            steam_rumble_muted: AtomicBool::new(false),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
@@ -775,6 +813,21 @@ impl Hub {
     /// Sets on the host the motor levels the title asked for since the last
     /// time, the newest per pad.
     fn rumble(&self) {
+        if steam_haptics::is_streaming() {
+            // Drain queued rumble updates and clear XInput/SDL once so Steam Input
+            // never emits competing 0x80 rumble reports against our native HID stream.
+            for wanted in &self.rumble {
+                wanted.swap(0, Ordering::Relaxed);
+            }
+            if !self.steam_rumble_muted.swap(true, Ordering::AcqRel) {
+                let mut rumbler = lock(&self.rumbler);
+                for slot in 0..PADS {
+                    rumbler(slot, 0, 0);
+                }
+            }
+            return;
+        }
+        self.steam_rumble_muted.store(false, Ordering::Release);
         for (slot, wanted) in self.rumble.iter().enumerate() {
             let wanted = wanted.swap(0, Ordering::Relaxed);
             if wanted & RUMBLE_SET != 0 {
@@ -873,12 +926,20 @@ impl State {
         }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
-        if std::mem::replace(&mut self.mapped, mapped) != mapped {
+        let mixed = !blocked && any_pad && mouse::mixed_input_active_now();
+        if std::mem::replace(&mut self.mapped, mapped) != mapped && !mixed {
             // Relative mouse packets received during the other device's turn
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        // When mixed input is active while `mapped` is false (pad active), fold any
+        // non-direct-camera gyro/trackpad delta additively onto the right stick.
+        let mixed_rs = if !mapped && mixed {
+            mouse::mixed_right_stick_delta()
+        } else {
+            (0.0, 0.0)
+        };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
@@ -888,7 +949,7 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
+            let pad = pad.map(|p| add_mixed_right_stick(with_keys(p, &keys), mixed_rs));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -1387,6 +1448,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         playstation::set_levels(left_trigger, right_trigger);
     }
     haptics::set_rumble(low, high);
+    steam_haptics::set_rumble(low, high, left_trigger, right_trigger);
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls

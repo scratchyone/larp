@@ -85,6 +85,20 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
 
 ---
 
+## 2b. New Steam Controller (2026 / Triton) & Steam Deck — HD LRA Haptics + Mixed-Input Gyro/Trackpad
+
+Launch `larp.exe` through Steam with Steam Input enabled (presenting a standard Xbox controller + **Mouse** output on Gyro & Right Trackpad) and set:
+
+```powershell
+$env:LARP_STEAM_HAPTICS = '1'
+$env:LARP_PROMPTS = 'xbox'
+```
+
+- **Native HD LRA Haptics (`LARP_STEAM_HAPTICS=1`):** Opens Valve's vendor HID collection (`UsagePage 0xFF00`) in shared mode (`FILE_SHARE_READ | FILE_SHARE_WRITE`), coexisting with Steam Input while suppressing duplicate XInput rumble so Steam Input never fights the stream. Routes GTA VI's isolated 48 kHz `PadHaptics` submix fused with all 4 Xbox rumble motors (`low`, `high`, `left_trigger`, `right_trigger`) as native 8 kHz stereo PCM (`0x86`/`0x88` s16 over USB `28DE:1302`, G.711 mu-law over Proteus/Nereid 2.4 GHz Puck `28DE:1304`/`1305`), falling back automatically to 4-actuator `0x83` LFO-tone synthesis on Bluetooth LE (`28DE:1303`) or `0xEA` Feature Reports on Steam Deck (`28DE:1205`). Override any hardware PID with `LARP_STEAM_HID_PID`.
+- **Clean Mixed-Input Gyro & Trackpad (`LARP_MIXED_INPUT=auto|1|0`):** Auto-enabled alongside `LARP_STEAM_HAPTICS=1` (and active automatically in `auto` mode whenever pad + mouse deltas overlap). Routes Steam Input gyro/trackpad mouse deltas directly into GTA VI's 1:1 `LookInputBlock` camera hook (`LARP_MOUSE_CAMERA=direct`, additive with the right stick, zero deadzone), keeps the Windows cursor hidden across gyro/trackpad sweeps, and locks Xbox prompts cleanly (`LARP_PROMPTS=xbox`). Optional tuning: `LARP_GYRO_SENS`, `LARP_GYRO_SMOOTH_MS`, `LARP_GYRO_DEADZONE`.
+
+---
+
 ## 3. Other Controllers via SDL3 (Switch Pro, 8BitDo, Generic Bluetooth/USB Pads)
 
 Without extra files, `larp.exe` reads pads through **XInput**, which only sees Xbox controllers (and pads that pretend to be one). A Nintendo Switch Pro Controller, 8BitDo pads in Switch/Android mode, or a generic Bluetooth gamepad can work everywhere else in Windows and still do nothing in the game.

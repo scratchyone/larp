@@ -651,10 +651,12 @@ impl LoaderLock {
 fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     use larp_hle::modules::gameinput::{self, mouse::ControlsMode};
     let mode = gameinput::mouse::controls_mode();
+    let steam_or_mixed =
+        gameinput::steam_haptics::enabled() || gameinput::mouse::mixed_input_forced();
     let style = pick_prompt_style(
         mode,
         gameinput::playstation_pad_present,
-        gameinput::xinput_pad_present,
+        || steam_or_mixed || gameinput::xinput_pad_present(),
     );
     tracing::info!(
         controls = match mode {
@@ -728,6 +730,14 @@ mod prompt_style_tests {
             || panic!("XInput check asked"),
         );
         assert_eq!(style, Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn steam_controller_mixed_input_keeps_xbox_prompts_locked() {
+        // Steam Controller / mixed-input forces XInput-equivalent Xbox prompts even
+        // if the pad wakes up after launch; explicit LARP_PROMPTS=xbox always returns None.
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), None);
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || true), None);
     }
 }
 

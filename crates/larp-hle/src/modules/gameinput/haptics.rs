@@ -81,6 +81,7 @@ const BT_DECIMATE_FACTOR: usize = 16;
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
+static DS_WANTED: AtomicBool = AtomicBool::new(false);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STREAMING: AtomicBool = AtomicBool::new(false);
@@ -147,6 +148,11 @@ fn parse_rumble_mix(raw: Option<&str>) -> f32 {
 
 fn rumble_mix_from_env() -> f32 {
     parse_rumble_mix(std::env::var("LARP_HAPTICS_RUMBLE_MIX").ok().as_deref())
+}
+
+/// Shared `LARP_HAPTICS_RUMBLE_MIX` scalar (used by both DualSense and Steam Controller haptics).
+pub(super) fn rumble_mix() -> f32 {
+    rumble_mix_from_env()
 }
 
 /// Experimental Bluetooth report `0x32` haptics streaming (`LARP_DS_HAPTICS_BT=1`, default off).
@@ -582,7 +588,7 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
 
 /// In front of the mixer's per-group output step.
 unsafe extern "system" fn output_step(group: usize) -> usize {
-    if ACTIVE.load(Ordering::Relaxed) {
+    if ACTIVE.load(Ordering::Relaxed) || super::steam_haptics::is_capturing() {
         let base = IMAGE.load(Ordering::Relaxed);
         // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
         unsafe {
@@ -627,8 +633,13 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
-            ring.push(left, right);
+        if ACTIVE.load(Ordering::Relaxed) {
+            if let Some(ring) = lock().as_mut() {
+                ring.push(left, right);
+            }
+        }
+        if super::steam_haptics::is_capturing() {
+            super::steam_haptics::push_pad_haptics(left, right);
         }
     }
 }
@@ -667,7 +678,10 @@ fn start_player() {
 /// unplugged at startup.
 #[cfg(windows)]
 pub(super) fn on_playstation_connected() {
-    if HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
+    if HOOKED.load(Ordering::Acquire)
+        && DS_WANTED.load(Ordering::Acquire)
+        && !STOPPING.load(Ordering::Acquire)
+    {
         start_player();
     }
 }
@@ -713,16 +727,16 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
-    match setting {
-        HapticsSetting::Off => {
-            tracing::debug!("haptics: disabled by LARP_DS_HAPTICS=0");
-            return;
-        }
-        HapticsSetting::Auto if super::playstation::mode() == super::playstation::Mode::Off => {
-            tracing::debug!("haptics: skipped because LARP_DUALSENSE=0");
-            return;
-        }
-        HapticsSetting::Auto | HapticsSetting::ForceOn => {}
+    let ds_wanted = match setting {
+        HapticsSetting::Off => false,
+        HapticsSetting::Auto => super::playstation::mode() != super::playstation::Mode::Off,
+        HapticsSetting::ForceOn => true,
+    };
+    let steam_wanted = super::steam_haptics::enabled();
+    DS_WANTED.store(ds_wanted, Ordering::Release);
+    if !ds_wanted && !steam_wanted {
+        tracing::debug!("haptics: disabled (LARP_DS_HAPTICS=0 / LARP_DUALSENSE=0 and LARP_STEAM_HAPTICS off)");
+        return;
     }
     LOG.store(super::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
     if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
@@ -799,8 +813,12 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         let _ = FlushInstructionCache(GetCurrentProcess(), at as *const _, patch.len());
     }
     HOOKED.store(true, Ordering::Release);
-    if setting == HapticsSetting::ForceOn || super::playstation::present() {
+    if ds_wanted && (setting == HapticsSetting::ForceOn || super::playstation::present()) {
         start_player();
+    } else if steam_wanted {
+        tracing::info!(
+            "haptics: mixer hook active for Steam Controller LRA haptics (LARP_STEAM_HAPTICS)"
+        );
     } else {
         tracing::info!(
             "haptics: mixer hook ready in standby (will start automatically when a PlayStation pad connects; LARP_DS_HAPTICS=0 disables)"

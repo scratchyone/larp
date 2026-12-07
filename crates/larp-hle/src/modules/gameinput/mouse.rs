@@ -163,6 +163,176 @@ static PAD_HIDE_ANCHOR: AtomicU64 = AtomicU64::new(u64::MAX);
 const PAD_UNHIDE_DIST_SQ: i32 = 8 * 8;
 /// Win32 `HTCLIENT` hit-test code (kept as a plain constant for cross-platform tests).
 const HTCLIENT_CODE: u16 = 1;
+/// How long after the most recent controller input `LARP_MIXED_INPUT=auto` keeps
+/// mixed-input gyro/trackpad mouse deltas active and prevents cursor popups (2 s).
+const MIXED_PAD_GRACE_US: u64 = 2_000_000;
+/// Timestamp (us, from `super::now()`) of the most recent host gamepad input.
+static LAST_PAD_ACTIVITY_US: AtomicU64 = AtomicU64::new(0);
+
+/// Mixed-input mode (`LARP_MIXED_INPUT=auto|1|0`): simultaneous gamepad +
+/// mouse-delta gyro/right-trackpad (Steam Controller / Steam Deck via Steam Input).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixedInputMode {
+    /// Legacy mutually-exclusive pad/M&K hand-off (HOME-2579 default behavior).
+    Off,
+    /// Automatically active while pad input occurred within `MIXED_PAD_GRACE_US`,
+    /// returning to normal M&K cursor unhiding once the pad is set down.
+    Auto,
+    /// Always active (also auto-selected when `LARP_STEAM_HAPTICS=1`).
+    On,
+}
+
+pub fn parse_mixed_input_mode(raw: Option<&str>, steam_haptics_on: bool) -> MixedInputMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => MixedInputMode::Off,
+        Some("1" | "on" | "true" | "yes" | "mixed") => MixedInputMode::On,
+        Some("auto") => MixedInputMode::Auto,
+        None | Some("") => {
+            if steam_haptics_on {
+                MixedInputMode::On
+            } else {
+                MixedInputMode::Auto
+            }
+        }
+        Some(_) => MixedInputMode::Auto,
+    }
+}
+
+pub fn mixed_input_mode() -> MixedInputMode {
+    static MODE: OnceLock<MixedInputMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        parse_mixed_input_mode(
+            std::env::var("LARP_MIXED_INPUT").ok().as_deref(),
+            super::steam_haptics::enabled(),
+        )
+    })
+}
+
+/// True when mixed input was explicitly opted in (`LARP_MIXED_INPUT=1` or `LARP_STEAM_HAPTICS=1`).
+pub fn mixed_input_forced() -> bool {
+    mixed_input_mode() == MixedInputMode::On
+}
+
+pub(crate) fn is_mixed_input_active(mode: MixedInputMode, now_us: u64, last_pad_us: u64) -> bool {
+    match mode {
+        MixedInputMode::Off => false,
+        MixedInputMode::On => true,
+        MixedInputMode::Auto => {
+            last_pad_us != 0 && now_us.saturating_sub(last_pad_us) <= MIXED_PAD_GRACE_US
+        }
+    }
+}
+
+pub fn mixed_input_active_now() -> bool {
+    is_mixed_input_active(
+        mixed_input_mode(),
+        super::now(),
+        LAST_PAD_ACTIVITY_US.load(Ordering::Acquire),
+    )
+}
+
+/// Optional gyro/trackpad raw-mouse polish (`LARP_GYRO_SENS`, `LARP_GYRO_SMOOTH_MS`,
+/// `LARP_GYRO_DEADZONE`). Defaults to exact 1:1 passthrough (`1.0`, `0.0`, `0.0`).
+#[derive(Clone, Copy, Debug)]
+struct MixedMotionConfig {
+    sens: f32,
+    smooth_ms: f32,
+    deadzone: f32,
+}
+
+fn parse_gyro_sens(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.1, 10.0))
+        .unwrap_or(1.0)
+}
+
+fn parse_gyro_smooth_ms(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 50.0))
+        .unwrap_or(0.0)
+}
+
+fn parse_gyro_deadzone(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 10.0))
+        .unwrap_or(0.0)
+}
+
+fn mixed_motion_config() -> MixedMotionConfig {
+    static CFG: OnceLock<MixedMotionConfig> = OnceLock::new();
+    *CFG.get_or_init(|| MixedMotionConfig {
+        sens: parse_gyro_sens(std::env::var("LARP_GYRO_SENS").ok().as_deref()),
+        smooth_ms: parse_gyro_smooth_ms(std::env::var("LARP_GYRO_SMOOTH_MS").ok().as_deref()),
+        deadzone: parse_gyro_deadzone(std::env::var("LARP_GYRO_DEADZONE").ok().as_deref()),
+    })
+}
+
+/// Sub-count-preserving gyro/trackpad delta filter (exact passthrough when default).
+struct MixedMotionFilter {
+    fx: f32,
+    fy: f32,
+    rem_x: f32,
+    rem_y: f32,
+    last_us: u64,
+}
+
+impl MixedMotionFilter {
+    const fn new() -> Self {
+        Self {
+            fx: 0.0,
+            fy: 0.0,
+            rem_x: 0.0,
+            rem_y: 0.0,
+            last_us: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.fx = 0.0;
+        self.fy = 0.0;
+        self.rem_x = 0.0;
+        self.rem_y = 0.0;
+        self.last_us = 0;
+    }
+
+    fn process(&mut self, dx: i32, dy: i32, now_us: u64, cfg: MixedMotionConfig) -> (i32, i32) {
+        if cfg.sens == 1.0 && cfg.smooth_ms == 0.0 && cfg.deadzone == 0.0 {
+            return (dx, dy);
+        }
+        let mag = (dx as f32).hypot(dy as f32);
+        let (sx, sy) = if cfg.deadzone > 0.0 && mag <= cfg.deadzone {
+            (0.0, 0.0)
+        } else {
+            (dx as f32 * cfg.sens, dy as f32 * cfg.sens)
+        };
+        let (out_x, out_y) = if cfg.smooth_ms > 0.0 {
+            let dt_ms = if self.last_us == 0 {
+                4.0
+            } else {
+                (now_us.saturating_sub(self.last_us) as f32 * 0.001).clamp(0.5, 40.0)
+            };
+            self.last_us = now_us;
+            let alpha = 1.0 - (-dt_ms / cfg.smooth_ms).exp();
+            self.fx += alpha * (sx - self.fx);
+            self.fy += alpha * (sy - self.fy);
+            (self.fx, self.fy)
+        } else {
+            (sx, sy)
+        };
+        let total_x = out_x + self.rem_x;
+        let total_y = out_y + self.rem_y;
+        let ix = total_x.trunc() as i32;
+        let iy = total_y.trunc() as i32;
+        self.rem_x = total_x - ix as f32;
+        self.rem_y = total_y - iy as f32;
+        (ix, iy)
+    }
+}
+
+static MIXED_FILTER: Mutex<MixedMotionFilter> = Mutex::new(MixedMotionFilter::new());
 
 #[cfg(windows)]
 const WM_APP_PAD_CURSOR_HIDE: u32 = 0x8000 + 0x4E;
@@ -205,6 +375,39 @@ fn should_apply_pad_cursor_hide(
     pad_hidden && foreground && !settings_open
 }
 
+/// True when `WM_MOUSEMOVE` should unhide the pad-hidden OS cursor.
+/// Never unhides while mixed-input gyro/trackpad is active or mouse is captured,
+/// so Steam Controller gyro/trackpad micro-deltas never pop the Windows cursor.
+fn should_unhide_pad_cursor_on_mousemove(
+    anchor: (i32, i32),
+    x: i32,
+    y: i32,
+    mixed_active: bool,
+    captured: bool,
+) -> bool {
+    if mixed_active || captured {
+        return false;
+    }
+    mouse_moved_past_unhide_threshold(anchor, x, y)
+}
+
+/// True when `WM_APP_PAD_CURSOR_HIDE` should release active 1x1 cursor capture.
+/// Preserves capture in mixed-input mode so gyro/trackpad aiming never drops.
+fn should_release_capture_on_pad_hide(captured: bool, mixed_active: bool) -> bool {
+    captured && !mixed_active
+}
+
+/// True when `WM_INPUT` relative mouse packets should feed camera/stick motion.
+fn should_accept_raw_mouse(
+    captured: bool,
+    mixed_active: bool,
+    foreground: bool,
+    settings_open: bool,
+    on_map: bool,
+) -> bool {
+    captured || (mixed_active && foreground && !settings_open && !on_map)
+}
+
 fn clear_pad_cursor_hidden() {
     PAD_CURSOR_HIDDEN.store(false, Ordering::Release);
     PAD_HIDE_POSTED.store(false, Ordering::Release);
@@ -221,9 +424,13 @@ pub(crate) fn register_window(hwnd: windows_sys::Win32::Foundation::HWND) {
 /// Called from the input-poll thread when a host controller reports input
 /// (button press, trigger, or stick past deadzone) while gameplay owns input.
 pub(super) fn on_pad_activity() {
+    LAST_PAD_ACTIVITY_US.store(super::now(), Ordering::Release);
     let was_hidden = PAD_CURSOR_HIDDEN.swap(true, Ordering::AcqRel);
-    let still_captured = CAPTURED.load(Ordering::Relaxed);
-    if was_hidden && !still_captured {
+    let release_capture = should_release_capture_on_pad_hide(
+        CAPTURED.load(Ordering::Relaxed),
+        mixed_input_active_now(),
+    );
+    if was_hidden && !release_capture {
         return;
     }
     #[cfg(windows)]
@@ -1605,6 +1812,30 @@ pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+/// True when direct-camera `mousehook` should consume accumulated raw mouse deltas:
+/// either full mouse capture OR active mixed-input gyro/trackpad in gameplay.
+pub fn camera_motion_active() -> bool {
+    if CAPTURED.load(Ordering::Relaxed) {
+        return true;
+    }
+    mixed_input_active_now()
+        && !crate::settings::is_open()
+        && !MAP_OPEN_HINT.load(Ordering::Relaxed)
+}
+
+/// Consumes accumulated raw mouse deltas for additive right-stick fallback when
+/// mixed-input is active and `mousehook::camera_live()` is false (stick mode,
+/// weapon wheel, or minigames).
+pub(super) fn mixed_right_stick_delta() -> (f32, f32) {
+    if !mixed_input_active_now() || crate::mousehook::camera_live() {
+        return (0.0, 0.0);
+    }
+    let dx = RAW_DX.swap(0, Ordering::AcqRel) as f32;
+    let dy = RAW_DY.swap(0, Ordering::AcqRel) as f32;
+    let sens = camera_look_sensitivity();
+    smooth_mouse_stick(dx, dy, sens, INVERT_Y.load(Ordering::Relaxed))
+}
+
 pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
@@ -1614,6 +1845,7 @@ pub(super) fn discard_motion() {
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
     crate::mousehook::clear_motion();
+    MIXED_FILTER.lock().unwrap_or_else(|e| e.into_inner()).reset();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
     f.vy = 0.0;
@@ -1857,7 +2089,8 @@ pub fn handle_window_message(
                 foreground,
                 crate::settings::is_open(),
             ) {
-                if CAPTURED.load(Ordering::Relaxed) {
+                let mixed = mixed_input_active_now();
+                if should_release_capture_on_pad_hide(CAPTURED.load(Ordering::Relaxed), mixed) {
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     set_capture(hwnd, false);
                 }
@@ -1890,14 +2123,28 @@ pub fn handle_window_message(
             if PAD_CURSOR_HIDDEN.load(Ordering::Acquire) {
                 let x = (lparam as i16) as i32;
                 let y = ((lparam >> 16) as i16) as i32;
+                let mixed = mixed_input_active_now();
+                let captured = CAPTURED.load(Ordering::Relaxed);
                 match unpack_cursor_anchor(PAD_HIDE_ANCHOR.load(Ordering::Acquire)) {
                     None => {
                         PAD_HIDE_ANCHOR.store(pack_cursor_anchor(x, y), Ordering::Release);
                     }
-                    Some(anchor) if mouse_moved_past_unhide_threshold(anchor, x, y) => {
+                    Some(anchor)
+                        if should_unhide_pad_cursor_on_mousemove(
+                            anchor,
+                            x,
+                            y,
+                            mixed,
+                            captured,
+                        ) =>
+                    {
                         unhide_pad_cursor(hwnd);
                     }
-                    Some(_) => {}
+                    Some(_) => {
+                        if mixed && cursor_in_client_area(hwnd) {
+                            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                        }
+                    }
                 }
             }
         }
@@ -1931,7 +2178,7 @@ pub fn handle_window_message(
         _ => {}
     }
 
-    if !mnk_enabled() {
+    if !mnk_enabled() && !mixed_input_forced() {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
         }
@@ -2132,7 +2379,16 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-            if !CAPTURED.load(Ordering::Relaxed) {
+            let captured = CAPTURED.load(Ordering::Relaxed);
+            let mixed = mixed_input_active_now();
+            let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
+            if !should_accept_raw_mouse(
+                captured,
+                mixed,
+                foreground,
+                crate::settings::is_open(),
+                on_map,
+            ) {
                 return false;
             }
             let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
@@ -2151,15 +2407,25 @@ pub fn handle_window_message(
                 if raw.header.dwType == RIM_TYPEMOUSE as u32 {
                     let m = unsafe { raw.data.mouse };
                     if (m.usFlags & 1) == 0 {
-                        // Relative motion
-                        RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
-                        RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
-                        if m.lLastX != 0 || m.lLastY != 0 {
+                        let (dx, dy) = if !captured && mixed {
+                            // Keep cursor hidden & optionally polish gyro/trackpad deltas.
+                            PAD_CURSOR_HIDDEN.store(true, Ordering::Release);
+                            let cfg = mixed_motion_config();
+                            MIXED_FILTER
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .process(m.lLastX, m.lLastY, super::now(), cfg)
+                        } else {
+                            (m.lLastX, m.lLastY)
+                        };
+                        RAW_DX.fetch_add(dx, Ordering::Relaxed);
+                        RAW_DY.fetch_add(dy, Ordering::Relaxed);
+                        if dx != 0 || dy != 0 {
                             crate::vehicle::note_mouse_motion();
                         }
                         // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
                         if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                            crate::mousehook::add_motion(m.lLastX, m.lLastY);
+                            crate::mousehook::add_motion(dx, dy);
                         }
                     }
                 }
@@ -3044,5 +3310,70 @@ mod tests {
         assert!(mouse_moved_past_unhide_threshold(anchor, 508, 400));
         assert!(mouse_moved_past_unhide_threshold(anchor, 492, 400));
         assert!(mouse_moved_past_unhide_threshold(anchor, 506, 406));
+    }
+
+    #[test]
+    fn mixed_input_mode_and_cursor_stability_prevent_gyro_popups() {
+        assert_eq!(parse_mixed_input_mode(None, false), MixedInputMode::Auto);
+        assert_eq!(parse_mixed_input_mode(None, true), MixedInputMode::On);
+        assert_eq!(parse_mixed_input_mode(Some("1"), false), MixedInputMode::On);
+        assert_eq!(parse_mixed_input_mode(Some("0"), true), MixedInputMode::Off);
+
+        // Auto mode stays active within 2 s of pad activity, then hands back to M&K.
+        assert!(!is_mixed_input_active(MixedInputMode::Off, 1000, 999));
+        assert!(is_mixed_input_active(MixedInputMode::On, 10_000_000, 0));
+        assert!(!is_mixed_input_active(MixedInputMode::Auto, 1000, 0));
+        assert!(is_mixed_input_active(MixedInputMode::Auto, 1_500_000, 1_000_000));
+        assert!(!is_mixed_input_active(MixedInputMode::Auto, 4_000_000, 1_000_000));
+
+        let anchor = (500, 400);
+        // Large gyro/trackpad sweep MUST NOT unhide cursor while mixed input or capture is active.
+        assert!(!should_unhide_pad_cursor_on_mousemove(anchor, 700, 600, true, false));
+        assert!(!should_unhide_pad_cursor_on_mousemove(anchor, 700, 600, false, true));
+        // Once pad is set down (mixed=false, captured=false), >=8px mouse movement unhides.
+        assert!(should_unhide_pad_cursor_on_mousemove(anchor, 508, 400, false, false));
+        assert!(!should_unhide_pad_cursor_on_mousemove(anchor, 504, 402, false, false));
+
+        // Pad hide releases capture only when NOT in mixed-input mode.
+        assert!(should_release_capture_on_pad_hide(true, false));
+        assert!(!should_release_capture_on_pad_hide(true, true));
+        assert!(!should_release_capture_on_pad_hide(false, false));
+
+        // Raw mouse deltas accepted during mixed-input gameplay without capture, blocked in map/F10/background.
+        assert!(should_accept_raw_mouse(false, true, true, false, false));
+        assert!(!should_accept_raw_mouse(false, true, false, false, false));
+        assert!(!should_accept_raw_mouse(false, true, true, true, false));
+        assert!(!should_accept_raw_mouse(false, true, true, false, true));
+        assert!(!should_accept_raw_mouse(false, false, true, false, false));
+        assert!(should_accept_raw_mouse(true, false, true, false, false));
+    }
+
+    #[test]
+    fn mixed_motion_filter_preserves_subcounts_and_applies_deadzone_and_smoothing() {
+        let passthrough = MixedMotionConfig { sens: 1.0, smooth_ms: 0.0, deadzone: 0.0 };
+        let mut f = MixedMotionFilter::new();
+        assert_eq!(f.process(3, -5, 1000, passthrough), (3, -5));
+
+        // Fractional sensitivity (0.5) must accumulate remainders so micro-deltas never vanish.
+        let half = MixedMotionConfig { sens: 0.5, smooth_ms: 0.0, deadzone: 0.0 };
+        let mut f2 = MixedMotionFilter::new();
+        assert_eq!(f2.process(1, 0, 1000, half), (0, 0));
+        assert_eq!(f2.process(1, 0, 5000, half), (1, 0));
+
+        // Deadzone filters 1-count sensor noise while passing intentional motion.
+        let dz = MixedMotionConfig { sens: 1.0, smooth_ms: 0.0, deadzone: 1.5 };
+        let mut f3 = MixedMotionFilter::new();
+        assert_eq!(f3.process(1, 1, 1000, dz), (0, 0));
+        assert_eq!(f3.process(3, 0, 5000, dz), (3, 0));
+
+        // Smoothing converges smoothly without dropping total displacement.
+        let sm = MixedMotionConfig { sens: 1.0, smooth_ms: 8.0, deadzone: 0.0 };
+        let mut f4 = MixedMotionFilter::new();
+        let mut sum_x = 0;
+        for i in 0..20 {
+            let (dx, _) = f4.process(10, 0, i * 4000, sm);
+            sum_x += dx;
+        }
+        assert!(sum_x > 150 && sum_x <= 200, "smoothed sum should track input cleanly: {sum_x}");
     }
 }

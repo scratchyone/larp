@@ -39,6 +39,16 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_DS_RUMBLE_V1` | `0`, `1` | `0` | Use legacy pre-2.24 DualSense firmware rumble emulation (`valid_flag0 = 0x03`) instead of Sony's firmware >= 2.24 improved rumble (`valid_flag2 = 0x04`) when audio haptics is not streaming. |
 | `LARP_DS_HAPTICS_BT` | `0`, `1` | `0` | Experimental: stream decimated 3 kHz `PadHaptics` + synthesized rumble over Bluetooth HID output report `0x32` when a DualSense is on Bluetooth and no USB 4-channel endpoint is active. |
 | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
+| `LARP_STEAM_HAPTICS` | `0`, `1`, `pcm`, `tone`, `pulse` | `0` | Opt-in Steam Controller (2026 / Triton) & Steam Deck HD LRA haptics: routes GTA VI's 48 kHz `PadHaptics` submix + 4-motor `SetRumbleState` directly to Valve vendor HID (`UsagePage 0xFF00`, shared-access safe alongside Steam Input). Auto selects 8 kHz s16 PCM (`0x86`/`0x88`) on USB (`28DE:1302`), 8 kHz G.711 mu-law PCM on Proteus/Nereid 2.4 GHz Puck (`28DE:1304`/`1305`), 4-actuator `0x83` LFO-tone synthesis on BLE (`28DE:1303`), and `0xEA` Feature Reports on Steam Deck (`28DE:1205`). Suppresses redundant `XInputSetState` rumble while streaming. |
+| `LARP_STEAM_HID_PID` | `<hex>` or `<VID>:<PID>` | auto (`28DE:1302/1303/1304/1305/1205`) | 1-line hardware PID override for Valve Steam Controller revisions (e.g. `0x1304` or `28DE:1304`). |
+| `LARP_STEAM_HID_SLOT` | `0..3` | auto (`mi_02` preferred) | Pins the Proteus/Nereid 2.4 GHz Puck bond slot (`mi_02`..`mi_05`) when multiple controllers are paired. |
+| `LARP_STEAM_HAPTICS_LPF_HZ` | `80..1500` | `250` | 4th-order Butterworth low-pass cutoff (Hz) before 6:1 downsampling (`48 kHz -> 8 kHz`) on Triton PCM streams. |
+| `LARP_STEAM_HAPTICS_TARGET` | `both`, `grips`, `trackpads` | `both` | Actuator pairs armed for Triton `0x86` PCM streaming (`2` = grips, `5` = trackpads). |
+| `LARP_STEAM_HAPTICS_RATE_HZ` | `25..250` | `125` | Packet cadence (Hz) for `0x83` / `0xEA` / `0x8F` tone/pulse synthesis (BLE respects 40 ms hardware cadence). |
+| `LARP_MIXED_INPUT` | `auto`, `1`, `0` | `auto` (`1` when `LARP_STEAM_HAPTICS=1`) | Clean simultaneous gamepad + mouse-delta gyro/right-trackpad support: keeps `LARP_MOUSE_CAMERA=direct` active alongside XInput pad input, prevents HOME-2579 cursor auto-hide from popping visible on gyro/trackpad deltas, and adds stick fallback additively without overwriting right stick. |
+| `LARP_GYRO_SENS` | `0.1..10.0` | `1.0` | Optional sensitivity multiplier for mixed-input gyro/trackpad mouse deltas (sub-count remainder preserved). |
+| `LARP_GYRO_SMOOTH_MS` | `0.0..50.0` | `0.0` (raw 1:1) | Optional exponential smoothing time constant (ms) for mixed-input gyro/trackpad deltas. |
+| `LARP_GYRO_DEADZONE` | `0.0..10.0` | `0.0` | Optional per-packet micro-jitter deadzone (raw counts) for mixed-input gyro/trackpad deltas. |
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
 
 ### Display, HDR, Upscaling & Frame Generation
