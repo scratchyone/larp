@@ -472,36 +472,42 @@ impl Stream {
         let (input, input_length) = (command.input, command.input_length);
         let (output, output_length) = (command.output, command.output_length);
         (result.input, result.input_length, result.output) = (input, input_length, output);
-        if input.is_null() || output.is_null() {
+        if output.is_null() || (input_length > 0 && input.is_null()) {
             result.error = E_INVALIDARG;
             return;
         }
-        // SAFETY: the title's input in its connection memory.
-        let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
         let unconverted_before = converter.input.len() / channels;
-        // Straight into the converter's input, which keeps its memory.
-        let added = match &mut self.decoder {
-            Some(decoder) => {
-                let pcm = &mut scratch[..MAX_FRAMES * channels];
-                let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, pcm) else {
-                    result.error = BAD_PACKET;
-                    return;
-                };
-                let first = (command.first_frame as usize).min(decoded);
-                let count = (decoded - first).min(command.frame_count as usize);
-                converter.input.extend_from_slice(&pcm[first * channels..(first + count) * channels]);
-                count
-            }
-            None => {
-                let samples = bytes.as_chunks::<4>().0;
-                let sample = |i: usize| f32::from_le_bytes(samples[i]);
-                let count = samples.len() / channels;
-                if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
-                    converter.input.extend((0..count).flat_map(|i| [sample(i), sample(count + i)]));
-                } else {
-                    converter.input.extend((0..count * channels).map(sample));
+        // Straight into the converter's input, which keeps its memory. A
+        // drain or `FLUSH` without input decodes nothing: an empty Opus
+        // packet would be concealed loss, frames made up.
+        let added = if input_length == 0 {
+            0
+        } else {
+            // SAFETY: non-null `input` of `input_length` bytes in the title's connection memory.
+            let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
+            match &mut self.decoder {
+                Some(decoder) => {
+                    let pcm = &mut scratch[..MAX_FRAMES * channels];
+                    let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, pcm) else {
+                        result.error = BAD_PACKET;
+                        return;
+                    };
+                    let first = (command.first_frame as usize).min(decoded);
+                    let count = (decoded - first).min(command.frame_count as usize);
+                    converter.input.extend_from_slice(&pcm[first * channels..(first + count) * channels]);
+                    count
                 }
-                count
+                None => {
+                    let samples = bytes.as_chunks::<4>().0;
+                    let sample = |i: usize| f32::from_le_bytes(samples[i]);
+                    let count = samples.len() / channels;
+                    if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
+                        converter.input.extend((0..count).flat_map(|i| [sample(i), sample(count + i)]));
+                    } else {
+                        converter.input.extend((0..count * channels).map(sample));
+                    }
+                    count
+                }
             }
         };
         let used = converter.run(command.target_pitch, command.pitch_ramp);
@@ -815,6 +821,87 @@ mod tests {
             processing_length: 0,
             processing: std::ptr::null_mut(),
         }
+    }
+
+    #[test]
+    fn decode_convert_opus_drains_and_flushes_empty_input_without_plc() {
+        let tone: Vec<f32> = (0..960)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+
+        let (handle, base) = connect(DECODE_CONVERT_OPUS, 256, 0);
+        let start = activate(1, 1, 1.0);
+        let error = run(handle, (&raw const start).cast()).error;
+        assert_eq!(error, S_OK);
+        // SAFETY: inside the connection memory.
+        unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, n) };
+        let mut command = Process {
+            id: id(PROCESS, 1),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: u32::MAX,
+            input_length: n as u32,
+            input: base,
+            output_length: 256 * 4,
+            output: base.wrapping_add(0x1_0000),
+        };
+        // First call decodes 960 frames: emits 256, keeps 703 (1 frame held for interpolation).
+        let first = run(handle, (&raw const command).cast());
+        let (error, frames, state, kept_after_first) = (
+            first.error,
+            first.frames,
+            first.state,
+            (first.state_data & 0xffff) as u32,
+        );
+        assert_eq!((error, frames), (S_OK, 256));
+        assert_ne!(state & MORE_OUTPUT_AVAILABLE, 0);
+        assert!(kept_after_first >= 512, "expected multiple buffered chunks, got {kept_after_first}");
+
+        // Drain with null input and `input_length == 0` must succeed without `E_INVALIDARG` or PLC.
+        command.input = std::ptr::null();
+        command.input_length = 0;
+        let drain_null = run(handle, (&raw const command).cast());
+        let (error, frames, kept_after_second) = (
+            drain_null.error,
+            drain_null.frames,
+            (drain_null.state_data & 0xffff) as u32,
+        );
+        assert_eq!((error, frames), (S_OK, 256));
+        assert_eq!(kept_after_second, kept_after_first - 256);
+
+        // Drain with non-null input and `input_length == 0` must NOT invoke Opus PLC.
+        command.input = base;
+        let drain_empty = run(handle, (&raw const command).cast());
+        let (error, frames, kept_after_third) = (
+            drain_empty.error,
+            drain_empty.frames,
+            (drain_empty.state_data & 0xffff) as u32,
+        );
+        assert_eq!((error, frames), (S_OK, 256));
+        assert_eq!(kept_after_third, kept_after_second - 256);
+
+        // FLUSH with null empty input drains the exact tail and leaves 0 buffered frames.
+        command.id.options = FLUSH;
+        command.input = std::ptr::null();
+        let flushed = run(handle, (&raw const command).cast());
+        let (error, frames, left) = (
+            flushed.error,
+            flushed.frames,
+            (flushed.state_data & 0xffff) as u32,
+        );
+        assert_eq!((error, frames, left), (S_OK, kept_after_third, 0));
+
+        // Non-zero length with null input is still rejected.
+        command.id.options = 0;
+        command.input_length = 4;
+        let bad = run(handle, (&raw const command).cast());
+        assert_eq!({ bad.error }, E_INVALIDARG);
+
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 
     /// Float PCM converted at pitch 1 comes out in whole outputs of the
