@@ -1165,6 +1165,7 @@ mod created;
 pub(crate) mod host;
 pub(crate) mod library;
 mod make;
+mod manifest;
 mod probe;
 mod rolling;
 pub(crate) mod samplers;

@@ -94,6 +94,20 @@ pub(crate) fn on() -> bool {
     wanted()
 }
 
+/// What the static samplers' order adds to the identity of the pipelines'
+/// warm manifest (`super::manifest`): the list's order (append-only, so a
+/// blob made under it stays valid) or the order pipelines happen to be made.
+pub(crate) fn identity() -> &'static [u8] {
+    if on() { b"sampler list order" } else { b"unordered" }
+}
+
+/// Whether a name made on this thread holds this run's own sampler places,
+/// so that its blob is never read in a later run: never here, since a blob's
+/// name does not hold its samplers' places (the list fixes them across runs).
+pub(crate) fn take_run_own() -> bool {
+    false
+}
+
 fn path() -> Option<PathBuf> {
     super::blobs::dir().map(|d| d.join(FILE))
 }

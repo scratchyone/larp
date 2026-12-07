@@ -413,7 +413,7 @@ fn windows_identity_none_never_touches_disk_and_store_index_skips_unindexed_io()
     let untouched = scratch.0.join("must-not-be-created");
 
     // Scope::NativeWindows(None) + LibraryBackend::new(None, ...) must never touch disk.
-    let store_none = Store::new(&untouched, Scope::NativeWindows(None));
+    let store_none = Store::new(&untouched, Scope::NativeWindows(None), blobs::RETAINED_TEST_CAP);
     let lib_none = LibraryBackend::new(None, Some(Some([0x99; 32])));
     assert!(!lib_none.warm_graphics_on_disk(&[0x11; 16]));
     lib_none.flush();
@@ -430,7 +430,7 @@ fn windows_identity_none_never_touches_disk_and_store_index_skips_unindexed_io()
         pix: false,
     };
     let cold_root = scratch.0.join("cold-root");
-    let cold_store = Store::new(&cold_root, Scope::NativeWindows(Some(identity)));
+    let cold_store = Store::new(&cold_root, Scope::NativeWindows(Some(identity)), blobs::RETAINED_TEST_CAP);
     assert!(
         !cold_root.exists(),
         "Store::new scan must not create missing cache directories"
@@ -465,7 +465,7 @@ fn windows_identity_none_never_touches_disk_and_store_index_skips_unindexed_io()
     fs::write(&b_path, vec![0u8; 32]).unwrap(); // == HEADER (not > HEADER)
 
     // Fresh Store::new scans 00..ff and indexes only key_a (len > HEADER).
-    let scanned = Store::new(&cold_root, Scope::NativeWindows(Some(identity)));
+    let scanned = Store::new(&cold_root, Scope::NativeWindows(Some(identity)), blobs::RETAINED_TEST_CAP);
     assert!(scanned.on_disk(key_a));
     assert!(
         matches!(blobs::read(&scanned, key_a), Found::Blob(ref b) if &**b == b"driver blob payload A")
@@ -1041,7 +1041,7 @@ fn native_windows_pipeline_library_roundtrip_migration_and_concurrency() {
     // -------------------------------------------------------------------------
     let mig_scratch = Scratch::new("hw-migrate");
     {
-        let legacy_store = Store::new(&mig_scratch.0, Scope::NativeWindows(Some(identity)));
+        let legacy_store = Store::new(&mig_scratch.0, Scope::NativeWindows(Some(identity)), blobs::RETAINED_TEST_CAP);
         let _pso = pipeline_in(
             Some(&legacy_store),
             &cs_name,
@@ -1060,7 +1060,7 @@ fn native_windows_pipeline_library_roundtrip_migration_and_concurrency() {
     }
     let mig_scoped = blobs::native_windows_dir(&mig_scratch.0, identity);
     {
-        let legacy_store = Store::new(&mig_scratch.0, Scope::NativeWindows(Some(identity)));
+        let legacy_store = Store::new(&mig_scratch.0, Scope::NativeWindows(Some(identity)), blobs::RETAINED_TEST_CAP);
         assert!(legacy_store.on_disk(&cs_name));
         let mig_backend = LibraryBackend::new(Some(mig_scoped.clone()), Some(Some(stamp)));
         let migrated = execute_with_library(
