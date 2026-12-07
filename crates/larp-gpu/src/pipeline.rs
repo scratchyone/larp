@@ -68,6 +68,14 @@ pub(crate) struct Shader {
     /// A mesh program's code cut to a pixel stage's inputs, by the BLAKE3
     /// of that stage's code ([`Shader::mesh_code_for`]).
     cuts: Mutex<HashMap<[u8; 32], Option<Arc<Vec<u8>>>>>,
+    /// Cached legacy `95bc573` `VSH1` host shader + cache key (loaded from disk at most once
+    /// per unique shader, zero CPU translation).
+    legacy_host: OnceLock<Option<(Arc<larp_shader::emit::HostShader>, [u8; 32])>>,
+    legacy_quad_host: OnceLock<Option<(Arc<larp_shader::emit::HostShader>, [u8; 32])>>,
+    /// Lazily constructed `Translated` wrapper for `legacy_host` (used only when serving a live
+    /// old-gen `HostPipeline`, zero GCN->DXIL CPU translation).
+    legacy_translated: OnceLock<Option<Arc<Translated>>>,
+    legacy_quad_translated: OnceLock<Option<Arc<Translated>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -118,6 +126,10 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 cuts: Mutex::new(HashMap::new()),
+                legacy_host: OnceLock::new(),
+                legacy_quad_host: OnceLock::new(),
+                legacy_translated: OnceLock::new(),
+                legacy_quad_translated: OnceLock::new(),
             })
         })
         .clone()
@@ -158,6 +170,71 @@ impl Shader {
     /// Raw console DXBC container bytes for this shader.
     pub(crate) fn container(&self) -> &[u8] {
         &self.container
+    }
+
+    /// Returns `true` if this shader's new-gen translation is already in RAM or cached on disk
+    /// in `shaders/` (O(1), zero CPU translation).
+    pub(crate) fn is_new_gen_cached(&self, quad: bool) -> bool {
+        let in_ram = if quad {
+            self.quad.get().is_some()
+        } else {
+            self.translated.get().is_some()
+        };
+        in_ram || crate::shader_cache::has_current_cached(&self.container, quad)
+    }
+
+    /// O(1) cached probe for this shader's legacy `95bc573` `HostShader` (with `shader_replace`
+    /// applied). Reads from `shaders/` at most once per unique shader; never runs the translator.
+    pub(crate) fn legacy_95bc573_host(
+        &self,
+        quad: bool,
+    ) -> Option<(Arc<larp_shader::emit::HostShader>, [u8; 32])> {
+        let cell = if quad {
+            &self.legacy_quad_host
+        } else {
+            &self.legacy_host
+        };
+        cell.get_or_init(|| {
+            let (mut h, key) =
+                crate::shader_cache::legacy_95bc573_host_shader(&self.container, quad)?;
+            let _ = crate::shader_replace::apply(&self.hash, self.stage, &mut h);
+            Some((Arc::new(h), key))
+        })
+        .clone()
+    }
+
+    /// Lazily constructs a `Translated` wrapper from an old-gen `HostShader` without running
+    /// the GCN->DXIL CPU translator (parses container `native_programs` only).
+    pub(crate) fn translated_from_old_host(
+        &self,
+        host: larp_shader::emit::HostShader,
+        cache_key: [u8; 32],
+    ) -> Arc<Translated> {
+        use larp_shader::{Container, FourCC};
+        let programs = Container::parse(&self.container)
+            .ok()
+            .and_then(|c| c.part(FourCC::DXIL).and_then(|p| larp_shader::native_programs(p.data).ok()))
+            .unwrap_or_default();
+        if self.stage == "compute" {
+            let _ = self
+                .builder_spilled
+                .set(programs.iter().any(larp_shader::spill::is_spilled));
+        }
+        Arc::new(native_half(host, programs, Some(cache_key)))
+    }
+
+    /// Cached `Translated` wrapper for `legacy_95bc573_host` (zero GCN->DXIL CPU translation).
+    pub(crate) fn legacy_95bc573_translated(&self, quad: bool) -> Option<Arc<Translated>> {
+        let cell = if quad {
+            &self.legacy_quad_translated
+        } else {
+            &self.legacy_translated
+        };
+        cell.get_or_init(|| {
+            let (h, key) = self.legacy_95bc573_host(quad)?;
+            Some(self.translated_from_old_host((*h).clone(), key))
+        })
+        .clone()
     }
     /// Returns whether this compute shader has a spilled user-data table
     /// (indicating the console's ray-tracing structure builder).
@@ -457,6 +534,10 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         quad: OnceLock::new(),
         cuts: Mutex::new(HashMap::new()),
+        legacy_host: OnceLock::new(),
+        legacy_quad_host: OnceLock::new(),
+        legacy_translated: OnceLock::new(),
+        legacy_quad_translated: OnceLock::new(),
     }))
 }
 

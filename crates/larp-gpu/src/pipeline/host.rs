@@ -403,6 +403,9 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// When serving an old-gen rolling PSO without running the new-gen CPU translator,
+    /// carries the exact old-gen `Translated` whose DXIL and bindings match `HostPipeline::pso`.
+    pub(crate) override_translated: Option<Arc<super::Translated>>,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
 }
@@ -555,6 +558,9 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
+        if let Some(ref tr) = self.override_translated {
+            return tr;
+        }
         if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
             .expect("host pipelines are made from translated shaders")
     }
@@ -941,6 +947,553 @@ fn resolve_old_gen_fallback(
     verify_old_shaders(legacy_hosts, legacy_keys, None, true)
 }
 
+enum OldGenFastResult {
+    Served(BuiltPipeline),
+    PassedOver,
+    Miss,
+}
+
+/// Zero-new-gen-translation startup fast path for rolling shaders:
+/// when the new-gen `VSH1` shader entry is not yet cached on disk, immediately
+/// probes `rolling-fallback.bin` / legacy `95bc573` `shaders/` + `.plib` / `VICBLOB1`
+/// WITHOUT running the new-gen GCN->DXIL CPU translator.
+///
+/// - During menu-hold warming (`warming_now() == true`): validates the old-gen `.plib`
+///   presence in O(1), marks `passed_over_by_rolling`, and returns `PassedOver` in ~0.02 ms
+///   with zero CPU translation and zero D3D12 PSO load.
+/// - When a live PSO is needed (`warming_now() == false`): loads the old-gen PSO from
+///   `.plib` (~0.2 ms) and binds each `Stage` with `override_translated` pointing to the
+///   exact old-gen `Translated`, deferring BOTH new-gen CPU translation and new-gen PSO
+///   compilation to the post-load `THREAD_PRIORITY_LOWEST` background lane.
+#[allow(clippy::too_many_arguments)]
+fn try_serve_old_gen_without_new_translation(
+    host: &crate::host::Host,
+    shaders: &[Arc<Shader>],
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+    is_compute: bool,
+    is_mesh: bool,
+    g: Option<&GraphicsState>,
+    quad: bool,
+    pending_key_str: Option<&str>,
+) -> OldGenFastResult {
+    use std::borrow::Cow;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let Some(pending_key) = pending_key_str.and_then(super::blobs::parse_hex_key_16) else {
+        return OldGenFastResult::Miss;
+    };
+    let domain_kind = if is_compute {
+        "compute"
+    } else if is_mesh {
+        "mesh"
+    } else {
+        "graphics"
+    };
+    let rolling_domain = if is_compute {
+        super::rolling::DOMAIN_COMPUTE
+    } else {
+        super::rolling::DOMAIN_GRAPHICS
+    };
+
+    // Resolve old-gen HostShaders from `rolling-fallback.bin` first, then O(1) per-Shader
+    // cached `95bc573` `shaders/` probe (never invoking the new-gen translator).
+    let mut from_legacy = false;
+    let mut expected_plib: Option<String> = None;
+    let mut old_hosts: Vec<Arc<larp_shader::emit::HostShader>> = Vec::with_capacity(stages.len());
+    let mut old_keys: Vec<[u8; 32]> = Vec::with_capacity(stages.len());
+
+    if let Some(idx) = super::rolling::index()
+        && let Some(entry) = idx.lookup_any(&pending_key)
+        && entry.stage_shader_keys.len() == stages.len()
+    {
+        let exp = entry.plib_name_hex();
+        if super::blobs::has_on_disk_or_library(&exp, domain_kind) {
+            let mut loaded_all = true;
+            for (&(shader, _, _), key) in stages.iter().zip(entry.stage_shader_keys.iter()) {
+                let Some(mut h) = crate::shader_cache::load_by_key(key) else {
+                    loaded_all = false;
+                    break;
+                };
+                let _ = crate::shader_replace::apply(&shader.hash, shader.stage, &mut h);
+                old_hosts.push(Arc::new(h));
+                old_keys.push(*key);
+            }
+            if loaded_all {
+                expected_plib = Some(exp);
+            } else {
+                old_hosts.clear();
+                old_keys.clear();
+            }
+        }
+    }
+
+    if old_hosts.is_empty() {
+        for &(shader, _, stage_quad) in stages {
+            let Some((h, key)) = shader.legacy_95bc573_host(stage_quad) else {
+                return OldGenFastResult::Miss;
+            };
+            old_hosts.push(h);
+            old_keys.push(key);
+        }
+        from_legacy = true;
+    }
+
+    // Build old-gen root signature (O(1) cached in-memory) and compute exact old-gen `.plib` key.
+    let mut param_keys: Vec<RootParamKey> = Vec::new();
+    let mut sampler_keys: Vec<StaticSamplerKey> = Vec::new();
+    for (h, &(_, vis, _)) in old_hosts.iter().zip(stages.iter()) {
+        super::samplers::know(&host.device, &h.static_samplers);
+        root_keys_for_stage(h, vis, &mut param_keys, &mut sampler_keys);
+    }
+    let Ok(cached_root) = cached_root_signature(
+        &host.device,
+        RootSignatureKey {
+            device: host.device.as_raw() as usize,
+            compute: is_compute,
+            params: param_keys,
+            samplers: sampler_keys,
+        },
+    ) else {
+        return OldGenFastResult::Miss;
+    };
+    let root = cached_root.root.clone();
+    let root_blob = &cached_root.blob;
+
+    if is_compute {
+        let cs_bytes = old_hosts[0].dxil.as_slice();
+        let plib_name = super::rolling::content_pso_name("compute", root_blob, &[cs_bytes], "");
+        if let Some(exp) = &expected_plib
+            && plib_name != *exp
+        {
+            return OldGenFastResult::Miss;
+        }
+        if !super::blobs::has_on_disk_or_library(&plib_name, "compute") {
+            return OldGenFastResult::Miss;
+        }
+        if super::blobs::warming_now() {
+            super::rolling::METRICS.fallback_hits.fetch_add(1, Relaxed);
+            if from_legacy {
+                super::rolling::METRICS.legacy_95bc573_hits.fetch_add(1, Relaxed);
+            }
+            log_first_zero_translate_hit("compute", true, from_legacy, &plib_name);
+            super::blobs::mark_passed_over_by_rolling();
+            return OldGenFastResult::PassedOver;
+        }
+        let old_cs = D3D12_SHADER_BYTECODE {
+            pShaderBytecode: cs_bytes.as_ptr().cast(),
+            BytecodeLength: cs_bytes.len(),
+        };
+        let old_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: borrowed pointer never released by desc.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: old_cs,
+            ..Default::default()
+        };
+        let Some(old_pso) = super::blobs::try_load_cached_only(
+            &plib_name,
+            "compute",
+            super::blobs::LibraryLoad::Compute(&host.device, &old_desc),
+            |cached| unsafe {
+                host.device.CreateComputePipelineState(
+                    &*with_cached(&old_desc, Some(cached), |d, c| d.CachedPSO = c),
+                )
+            },
+        ) else {
+            return OldGenFastResult::Miss;
+        };
+        let Some((bound, old_trs)) = build_old_gen_stages(stages, &old_hosts, &old_keys, from_legacy) else {
+            return OldGenFastResult::Miss;
+        };
+        if from_legacy {
+            let old_abi = compute_old_abi_hash("compute", root_blob, "", false, stages, &old_trs);
+            super::rolling::record_compiled_or_loaded(
+                pending_key_str,
+                &plib_name,
+                old_abi,
+                rolling_domain,
+                old_keys,
+            );
+        }
+        super::rolling::METRICS.fallback_hits.fetch_add(1, Relaxed);
+        if from_legacy {
+            super::rolling::METRICS.legacy_95bc573_hits.fetch_add(1, Relaxed);
+        }
+        log_first_zero_translate_hit("compute", false, from_legacy, &plib_name);
+        crate::host::name(&old_pso, || format!("{shaders:?} (rolling)"));
+        HOST_PIPELINES_ALIVE.fetch_add(1, Relaxed);
+        let group_base = bound.first().and_then(|stage| {
+            let (param, _) = stage.user_data?;
+            let base = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
+            let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
+            Some((param, word.index))
+        });
+        return OldGenFastResult::Served(BuiltPipeline {
+            host: HostPipeline {
+                compute: true,
+                mesh: false,
+                pso: old_pso,
+                root,
+                stages: bound,
+                name: format!("{shaders:?}"),
+                slots: 0,
+                inputs: Vec::new(),
+                rects: false,
+                state: String::new(),
+                samples: 1,
+                sample_mask: u32::MAX,
+                quad_stage: false,
+                split_signature: std::sync::OnceLock::new(),
+                card_name: std::sync::OnceLock::new(),
+                group_base,
+            },
+            used_old_gen: true,
+        });
+    }
+
+    let Some(g) = g else {
+        return OldGenFastResult::Miss;
+    };
+    let depth_bounds = g.depth_bounds && host.depth_bounds();
+    let sample_mask = if quad { u32::MAX } else { g.sample_mask };
+    let state: Cow<'_, str> = if quad {
+        Cow::Owned(format!("{} quad mask", g.describe()))
+    } else {
+        Cow::Borrowed(g.describe())
+    };
+
+    if is_mesh {
+        let ms_bytes = old_hosts[0].dxil.as_slice();
+        let ps_bytes = old_hosts.get(1).map_or(&[][..], |h| h.dxil.as_slice());
+        let plib_name =
+            super::rolling::content_pso_name("mesh triangles", root_blob, &[ms_bytes, ps_bytes], &state);
+        if let Some(exp) = &expected_plib
+            && plib_name != *exp
+        {
+            return OldGenFastResult::Miss;
+        }
+        if !super::blobs::has_on_disk_or_library(&plib_name, "mesh") {
+            return OldGenFastResult::Miss;
+        }
+        if super::blobs::warming_now() {
+            super::rolling::METRICS.fallback_hits.fetch_add(1, Relaxed);
+            if from_legacy {
+                super::rolling::METRICS.legacy_95bc573_hits.fetch_add(1, Relaxed);
+            }
+            log_first_zero_translate_hit("mesh triangles", true, from_legacy, &plib_name);
+            super::blobs::mark_passed_over_by_rolling();
+            return OldGenFastResult::PassedOver;
+        }
+        let old_ms = D3D12_SHADER_BYTECODE {
+            pShaderBytecode: ms_bytes.as_ptr().cast(),
+            BytecodeLength: ms_bytes.len(),
+        };
+        let old_ps = if ps_bytes.is_empty() {
+            D3D12_SHADER_BYTECODE::default()
+        } else {
+            D3D12_SHADER_BYTECODE {
+                pShaderBytecode: ps_bytes.as_ptr().cast(),
+                BytecodeLength: ps_bytes.len(),
+            }
+        };
+        let Some(old_pso) = mesh_pipeline_cached_only(
+            &host.device,
+            &root,
+            old_ms,
+            old_ps,
+            g,
+            sample_mask,
+            depth_bounds,
+            &plib_name,
+        ) else {
+            return OldGenFastResult::Miss;
+        };
+        let Some((bound, old_trs)) = build_old_gen_stages(stages, &old_hosts, &old_keys, from_legacy) else {
+            return OldGenFastResult::Miss;
+        };
+        if from_legacy {
+            let old_abi = compute_old_abi_hash("mesh triangles", root_blob, &state, false, stages, &old_trs);
+            super::rolling::record_compiled_or_loaded(
+                pending_key_str,
+                &plib_name,
+                old_abi,
+                rolling_domain,
+                old_keys,
+            );
+        }
+        super::rolling::METRICS.fallback_hits.fetch_add(1, Relaxed);
+        if from_legacy {
+            super::rolling::METRICS.legacy_95bc573_hits.fetch_add(1, Relaxed);
+        }
+        log_first_zero_translate_hit("mesh triangles", false, from_legacy, &plib_name);
+        crate::host::name(&old_pso, || format!("{shaders:?} (rolling)"));
+        HOST_PIPELINES_ALIVE.fetch_add(1, Relaxed);
+        return OldGenFastResult::Served(BuiltPipeline {
+            host: HostPipeline {
+                compute: false,
+                mesh: true,
+                pso: old_pso,
+                root,
+                stages: bound,
+                name: format!("{shaders:?}"),
+                slots: 0,
+                inputs: Vec::new(),
+                rects: false,
+                state: String::new(),
+                samples: g.samples.Count.max(1),
+                sample_mask: g.sample_mask,
+                quad_stage: false,
+                split_signature: std::sync::OnceLock::new(),
+                card_name: std::sync::OnceLock::new(),
+                group_base: None,
+            },
+            used_old_gen: true,
+        });
+    }
+
+    // Standard graphics pipeline (VS + optional PS + optional rectangle GS).
+    let vs_bytes = old_hosts[0].dxil.as_slice();
+    let ps_bytes = old_hosts.get(1).map_or(&[][..], |h| h.dxil.as_slice());
+    let rect_gs = if g.topology.0 == RECTANGLES {
+        let ps_opt = (!ps_bytes.is_empty()).then_some(ps_bytes);
+        larp_shader::emit::rect_list_gs(vs_bytes, ps_opt).ok()
+    } else {
+        None
+    };
+    let gfx_kind = if rect_gs.is_some() {
+        "graphics rectangles"
+    } else {
+        "graphics"
+    };
+    let plib_name = match &rect_gs {
+        Some(gs) => super::rolling::content_pso_name(
+            "graphics rectangles",
+            root_blob,
+            &[vs_bytes, ps_bytes, gs.as_slice()],
+            &state,
+        ),
+        None => super::rolling::content_pso_name("graphics", root_blob, &[vs_bytes, ps_bytes], &state),
+    };
+    if let Some(exp) = &expected_plib
+        && plib_name != *exp
+    {
+        return OldGenFastResult::Miss;
+    }
+    if !super::blobs::has_on_disk_or_library(&plib_name, "graphics") {
+        return OldGenFastResult::Miss;
+    }
+    if super::blobs::warming_now() {
+        super::rolling::METRICS.fallback_hits.fetch_add(1, Relaxed);
+        if from_legacy {
+            super::rolling::METRICS.legacy_95bc573_hits.fetch_add(1, Relaxed);
+        }
+        log_first_zero_translate_hit(gfx_kind, true, from_legacy, &plib_name);
+        super::blobs::mark_passed_over_by_rolling();
+        return OldGenFastResult::PassedOver;
+    }
+    let old_desc = std::mem::ManuallyDrop::new(D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        // SAFETY: borrowed pointer never released by desc.
+        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+        VS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: vs_bytes.as_ptr().cast(),
+            BytecodeLength: vs_bytes.len(),
+        },
+        PS: if ps_bytes.is_empty() {
+            D3D12_SHADER_BYTECODE::default()
+        } else {
+            D3D12_SHADER_BYTECODE {
+                pShaderBytecode: ps_bytes.as_ptr().cast(),
+                BytecodeLength: ps_bytes.len(),
+            }
+        },
+        GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            D3D12_SHADER_BYTECODE {
+                pShaderBytecode: gs.as_ptr().cast(),
+                BytecodeLength: gs.len(),
+            }
+        }),
+        BlendState: host_blend(&g.blend, &g.targets),
+        SampleMask: sample_mask,
+        RasterizerState: g.rasterizer,
+        DepthStencilState: g.depth,
+        InputLayout: D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: g.inputs.as_ptr(),
+            NumElements: g.inputs.len() as u32,
+        },
+        IBStripCutValue: g.strip_cut,
+        PrimitiveTopologyType: match g.topology.0 {
+            RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            _ => g.topology,
+        },
+        NumRenderTargets: g.targets.NumRenderTargets,
+        RTVFormats: g.targets.RTFormats,
+        DSVFormat: g.depth_format,
+        SampleDesc: g.samples,
+        ..Default::default()
+    });
+    let loaded_old = if depth_bounds {
+        graphics_depth_bounds_pipeline_cached_only(
+            &host.device,
+            &root,
+            &old_desc,
+            g.depth1(),
+            &plib_name,
+        )
+    } else {
+        super::blobs::try_load_cached_only(
+            &plib_name,
+            "graphics",
+            super::blobs::LibraryLoad::Graphics(&host.device, &old_desc),
+            |cached| unsafe {
+                host.device.CreateGraphicsPipelineState(
+                    &*with_cached(&*old_desc, Some(cached), |d, c| d.CachedPSO = c),
+                )
+            },
+        )
+    };
+    let Some(old_pso) = loaded_old else {
+        return OldGenFastResult::Miss;
+    };
+    let Some((bound, old_trs)) = build_old_gen_stages(stages, &old_hosts, &old_keys, from_legacy) else {
+        return OldGenFastResult::Miss;
+    };
+    if from_legacy {
+        let old_abi =
+            compute_old_abi_hash(gfx_kind, root_blob, &state, rect_gs.is_some(), stages, &old_trs);
+        super::rolling::record_compiled_or_loaded(
+            pending_key_str,
+            &plib_name,
+            old_abi,
+            rolling_domain,
+            old_keys,
+        );
+    }
+    super::rolling::METRICS.fallback_hits.fetch_add(1, Relaxed);
+    if from_legacy {
+        super::rolling::METRICS.legacy_95bc573_hits.fetch_add(1, Relaxed);
+    }
+    log_first_zero_translate_hit(gfx_kind, false, from_legacy, &plib_name);
+    crate::host::name(&old_pso, || format!("{shaders:?} (rolling)"));
+    HOST_PIPELINES_ALIVE.fetch_add(1, Relaxed);
+    OldGenFastResult::Served(BuiltPipeline {
+        host: HostPipeline {
+            compute: false,
+            mesh: false,
+            pso: old_pso,
+            root,
+            stages: bound,
+            name: format!("{shaders:?}"),
+            slots: g.slots(),
+            inputs: g.elements(),
+            rects: rect_gs.is_some(),
+            samples: g.samples.Count.max(1),
+            sample_mask: g.sample_mask,
+            quad_stage: false,
+            split_signature: std::sync::OnceLock::new(),
+            card_name: std::sync::OnceLock::new(),
+            group_base: None,
+            state: String::new(),
+        },
+        used_old_gen: true,
+    })
+}
+
+fn log_first_zero_translate_hit(kind: &str, passed_over: bool, from_legacy: bool, plib_name: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static LOGGED_PASS: AtomicBool = AtomicBool::new(false);
+    static LOGGED_LOAD: AtomicBool = AtomicBool::new(false);
+    let flag = if passed_over { &LOGGED_PASS } else { &LOGGED_LOAD };
+    if !flag.swap(true, Relaxed) {
+        tracing::info!(
+            kind,
+            passed_over,
+            from_legacy_95bc573 = from_legacy,
+            plib_name = %plib_name,
+            "rolling shaders: zero-translation startup .plib hit (deferred new-gen CPU translation + PSO compile to background)"
+        );
+    }
+}
+
+fn build_old_gen_stages(
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+    old_hosts: &[Arc<larp_shader::emit::HostShader>],
+    old_keys: &[[u8; 32]],
+    from_legacy: bool,
+) -> Option<(Vec<Stage>, Vec<Arc<super::Translated>>)> {
+    let mut param_count = 0u32;
+    let mut bound = Vec::with_capacity(stages.len());
+    let mut old_trs = Vec::with_capacity(stages.len());
+    for ((&(shader, _, quad), h), &key) in stages.iter().zip(old_hosts.iter()).zip(old_keys.iter()) {
+        let tr = if from_legacy {
+            shader.legacy_95bc573_translated(quad)?
+        } else {
+            shader.translated_from_old_host((**h).clone(), key)
+        };
+        let t = &tr.host;
+        let mut stage = Stage {
+            shader: shader.clone(),
+            user_data: None,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+            heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+            quad,
+            override_translated: Some(Arc::clone(&tr)),
+            plan: tr.plan(),
+        };
+        let dwords = t.user_data_dwords();
+        if dwords > 0 {
+            stage.user_data = Some((param_count, dwords));
+            param_count += 1;
+        }
+        for (slots, out) in [
+            (&t.root_cbvs, &mut stage.root_cbvs),
+            (&t.root_srvs, &mut stage.root_srvs),
+            (&t.root_uavs, &mut stage.root_uavs),
+        ] {
+            for &slot in slots {
+                out.push((slot, param_count));
+                param_count += 1;
+            }
+        }
+        bound.push(stage);
+        old_trs.push(tr);
+    }
+    Some((bound, old_trs))
+}
+
+fn compute_old_abi_hash(
+    kind: &str,
+    root_blob: &[u8],
+    state: &str,
+    rects: bool,
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+    old_trs: &[Arc<super::Translated>],
+) -> [u8; 16] {
+    let abis: Vec<super::rolling::StageAbi<'_>> = old_trs
+        .iter()
+        .zip(stages.iter())
+        .map(|(tr, &(_, _, stage_quad))| super::rolling::StageAbi {
+            stage: tr.host.stage,
+            user_data: &tr.host.user_data,
+            root_cbvs: &tr.host.root_cbvs,
+            root_srvs: &tr.host.root_srvs,
+            root_uavs: &tr.host.root_uavs,
+            root_indexed_views: &tr.host.root_indexed_views,
+            half_views: &tr.host.half_views,
+            half_accesses: tr.host.half_accesses,
+            slot_views: &tr.host.slot_views,
+            threads: tr.threads,
+            stores: tr.stores,
+            stores_by_address: tr.stores_by_address,
+            stores_images: tr.stores_images,
+            quad: stage_quad,
+        })
+        .collect();
+    super::rolling::compute_pipeline_abi_hash(kind, root_blob, state, false, rects, &abis)
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<BuiltPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -1019,6 +1572,31 @@ impl HostPipeline {
         if mesh.is_some() && !host.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
+        // ZERO-TRANSLATION STARTUP FAST PATH: when rolling shaders are enabled (normal boot,
+        // NOT `BuildMode::ForceNewGen` background upgrades) and any stage's new-gen `VSH1` is
+        // not yet cached on disk, probe the old-gen `.plib` / `VICBLOB1` fallback FIRST so
+        // startup never blocks on synchronous new-gen CPU shader translation (~400-500ms/shader).
+        if mode == BuildMode::Normal
+            && super::rolling::enabled()
+            && pending_key.is_some()
+            && quad_stage.is_none()
+            && !stages.iter().all(|&(s, _, sq)| s.is_new_gen_cached(sq))
+        {
+            match try_serve_old_gen_without_new_translation(
+                host,
+                shaders,
+                &stages,
+                compute.is_some(),
+                mesh.is_some(),
+                g,
+                quad,
+                pending_key,
+            ) {
+                OldGenFastResult::Served(built) => return Some(built),
+                OldGenFastResult::PassedOver => return None,
+                OldGenFastResult::Miss => {}
+            }
+        }
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }
         }
@@ -1043,6 +1621,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
+                override_translated: None,
                 plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();

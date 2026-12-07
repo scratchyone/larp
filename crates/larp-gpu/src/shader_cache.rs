@@ -127,6 +127,37 @@ pub(crate) fn host_shader_quad_masked_with_key(
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// Returns `true` if the current-gen `VSH1` shader entry is already present on
+/// disk in `shaders/` (O(1) `is_file()` check, zero CPU translation).
+pub(crate) fn has_current_cached(container: &[u8], quad: bool) -> bool {
+    let Some(cache) = CACHE.get() else {
+        return false;
+    };
+    let id = if quad { "shader-quad-mask.dxil" } else { "shader.dxil" };
+    has_current_cached_in(
+        cache,
+        id,
+        build(),
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::differs_by_diagnostics(container),
+        &larp_shader::emit::rules_for(container),
+        container,
+    )
+}
+
+pub(crate) fn has_current_cached_in(
+    cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+) -> bool {
+    let key = cache_key_for(id, build, wave32, diagnostics, rules, container);
+    cache.path_for_bytes(key).is_file()
+}
+
 /// Loads a previously cached `VSH1` [`HostShader`] directly by its 32-byte
 /// `larp_pipeline::CacheKey` without invoking the translator.
 pub(crate) fn load_by_key(key: &[u8; 32]) -> Option<HostShader> {

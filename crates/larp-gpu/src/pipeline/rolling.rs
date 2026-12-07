@@ -399,6 +399,17 @@ impl FallbackIndex {
         }
     }
 
+    /// Returns the stored fallback entry for `pending_key` regardless of new-gen `abi_hash`.
+    /// Used by the zero-translation startup fast path, which binds `Stage` directly from the
+    /// old-gen `Translated` matching the old-gen PSO.
+    pub(crate) fn lookup_any(&self, pending_key: &[u8; 16]) -> Option<FallbackEntry> {
+        self.entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(pending_key)
+            .cloned()
+    }
+
     pub(crate) fn lookup(
         &self,
         pending_key: &[u8; 16],

@@ -3008,6 +3008,10 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             cuts: Default::default(),
+            legacy_host: OnceLock::new(),
+            legacy_quad_host: OnceLock::new(),
+            legacy_translated: OnceLock::new(),
+            legacy_quad_translated: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }

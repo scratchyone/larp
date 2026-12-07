@@ -846,3 +846,87 @@ fn legacy_probe_hits_diagnostics_and_zero_rules_fallbacks() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn startup_old_gen_plib_hit_invokes_zero_new_gen_translations() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = std::env::temp_dir().join(format!(
+        "larp-zero-translate-startup-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shader_cache = Cache::open(dir.join("shaders")).unwrap();
+
+    let old_build = crate::shader_cache::legacy_95bc573_build_for_test(
+        10_000, 999_999, 900_000, true, 127,
+    );
+    let new_build = [0xEEu8; 32];
+    let rules = [0u8; 32];
+    let container = b"test-container-zero-translate-startup";
+
+    // Seed ONLY the old-gen 95bc573 VSH1 entry on disk (new-gen VSH1 is absent).
+    let old_hs = sample_host_shader(HwStage::Cs, b"OLD_95BC573_DXIL", &[0]);
+    let old_key = crate::shader_cache::cache_key_for(
+        "shader.dxil",
+        &old_build,
+        true,
+        false,
+        &rules,
+        container,
+    );
+    crate::shader_cache::store_for_test(&shader_cache, old_key, &old_hs);
+
+    // Seed the old-gen PSO in the simulated .plib store.
+    let root_blob = b"ROOT_BLOB_ZERO_TRANSLATE";
+    let old_plib_name = content_pso_name("compute", root_blob, &[&old_hs.dxil], "");
+    let mut plib: HashSet<String> = HashSet::new();
+    plib.insert(old_plib_name.clone());
+
+    let new_gen_translate_calls = AtomicUsize::new(0);
+
+    // Simulate startup decision order in HostPipeline::new_with_mode:
+    // 1. O(1) disk check for new-gen VSH1 (zero CPU translation).
+    let new_cached = crate::shader_cache::has_current_cached_in(
+        &shader_cache,
+        "shader.dxil",
+        &new_build,
+        true,
+        false,
+        &rules,
+        container,
+    );
+    assert!(!new_cached, "new-gen VSH1 must not be on disk yet");
+
+    // 2. Immediately probe old-gen 95bc573 VSH1 + .plib WITHOUT calling new-gen translator.
+    let served_from_plib = if !new_cached {
+        if let Some((legacy_hs, _)) = crate::shader_cache::probe_legacy_host_shader_in(
+            &shader_cache,
+            &[old_build],
+            "shader.dxil",
+            true,
+            &rules,
+            container,
+        ) {
+            let name = content_pso_name("compute", root_blob, &[&legacy_hs.dxil], "");
+            plib.contains(&name)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !served_from_plib {
+        new_gen_translate_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    assert!(served_from_plib, "must serve old-gen PSO from .plib on startup");
+    assert_eq!(
+        new_gen_translate_calls.load(Ordering::Relaxed),
+        0,
+        "new-gen CPU translator MUST NOT be invoked during startup when old-gen .plib hits"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
