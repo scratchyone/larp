@@ -7912,7 +7912,15 @@ impl Host {
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
-        if crate::perf_flags::copy_queue_mips() {
+        let needs_graphics = ops.iter().any(|op| {
+            matches!(
+                op,
+                crate::mips::Op::MapTiles { .. }
+                    | crate::mips::Op::GpuDetile { .. }
+                    | crate::mips::Op::UnmapMips { .. }
+            )
+        });
+        if crate::perf_flags::copy_queue_mips() && !needs_graphics {
             self.mips_send_copy_queue(number, ops);
             return;
         }
@@ -7939,7 +7947,7 @@ impl Host {
         // writes into a texture that was already made visible to shaders.
         let overwrites_published = ops.iter().any(|op| match op {
             Op::Upload { into, .. } | Op::Copy { into, .. } => into.was_sent(),
-            Op::Shows { .. } => false,
+            Op::Shows { .. } | Op::MapTiles { .. } | Op::GpuDetile { .. } | Op::UnmapMips { .. } => false,
         });
         if overwrites_published {
             self.copies_behind_queues();
@@ -8013,6 +8021,9 @@ impl Host {
                         Op::Shows { handle, hosted } => {
                             let _ = find(&mut seen, hosted);
                             shows.push((*handle, hosted.clone()));
+                        }
+                        Op::MapTiles { .. } | Op::GpuDetile { .. } | Op::UnmapMips { .. } => {
+                            unreachable!("direct-only mip op routed to mips_send_graphics");
                         }
                     }
                 }
