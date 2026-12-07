@@ -871,14 +871,22 @@ mod tests {
         // Already-verbatim host root must not become `\\?\\\?\C:\...`.
         let vroot = utf16(r"\\?\C:\Games\Title");
         assert_eq!(
-            from_zutf16(&rewrite_with_root(&vroot, true, &utf16(r"\data/sub\file.bin"))),
+            from_zutf16(&rewrite_with_root(
+                &vroot,
+                true,
+                &utf16(r"\data/sub\file.bin")
+            )),
             r"\\?\C:\Games\Title\data\sub\file.bin"
         );
 
         // UNC host root must become `\\?\UNC\server\share\...`, not `\\?\\\server\...`.
         let unc_root = utf16(r"\\server\share\Title");
         assert_eq!(
-            from_zutf16(&rewrite_with_root(&unc_root, true, &utf16(r"\data\file.bin"))),
+            from_zutf16(&rewrite_with_root(
+                &unc_root,
+                true,
+                &utf16(r"\data\file.bin")
+            )),
             r"\\?\UNC\server\share\Title\data\file.bin"
         );
 
@@ -956,11 +964,18 @@ mod tests {
             (u16::from(b'Q'), utf16(r"C:\LarpTestRoot")),
         ]);
         let old_translate = |path: &[u16]| -> Option<Vec<u16>> {
-            let &[letter, colon, ..] = path else { return None };
+            let &[letter, colon, ..] = path else {
+                return None;
+            };
             if colon != u16::from(b':') {
                 return None;
             }
-            let letter = u16::from(u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?.to_ascii_uppercase());
+            let letter = u16::from(
+                u8::try_from(letter)
+                    .ok()
+                    .filter(u8::is_ascii_alphabetic)?
+                    .to_ascii_uppercase(),
+            );
             let drives = old_drives.lock().unwrap();
             let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
             Some(rewrite_with_root(root, false, &path[2..]))
@@ -973,7 +988,8 @@ mod tests {
             }
             let len = i32::try_from(bytes.len()).ok()?;
             let wide = unsafe {
-                let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+                let n =
+                    MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
                 let mut wide = vec![0u16; usize::try_from(n).ok()?];
                 MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
                 wide
