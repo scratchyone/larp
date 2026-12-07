@@ -97,12 +97,18 @@ impl Heap {
         // initialized. Publish only after replaying the queued writes.
         self.host
             .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
+                let made = increment(self.desc.kind).and_then(|step| {
+                    let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+                    for i in pending.drain(..) {
+                        h.mirror(i, self.start + u64::from(i) * u64::from(step), false);
+                    }
+                    Some(h)
+                });
+                if made.is_none() {
+                    pending.clear();
                 }
-                Some(h)
+                pending.shrink_to_fit();
+                made
             })
             .as_ref()
     }
@@ -156,6 +162,34 @@ pub(crate) fn test_mirrored_view_heap() -> Box<Heap> {
     heap
 }
 
+#[cfg(test)]
+pub(crate) fn test_registered_view_heap(start: u64, count: u32, host_heap: host::HostHeap) -> Box<Heap> {
+    let heap = Box::new(Heap {
+        object: Object::new(&FUNCTIONS),
+        desc: HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 },
+        start,
+        memory: None,
+        host: std::sync::OnceLock::from(Some(host_heap)),
+        pending: Default::default(),
+    });
+    let size = u64::from(count) * 32;
+    let at = std::ptr::from_ref::<Heap>(&heap) as usize;
+    shader_heaps_change(|heaps| heaps.push((start, start + size, at)));
+    heap
+}
+
+#[cfg(test)]
+pub(crate) fn test_release_heap(heap: Box<Heap>) -> u32 {
+    let ptr = Box::into_raw(heap).cast::<Object>();
+    object::add_ref(ptr);
+    release(ptr)
+}
+
+#[cfg(test)]
+pub(crate) fn test_is_registered(heap: &Heap) -> bool {
+    let at = std::ptr::from_ref(heap) as usize;
+    SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(_, _, h)| h == at)
+}
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.

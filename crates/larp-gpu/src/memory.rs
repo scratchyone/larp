@@ -64,11 +64,11 @@ const SECTION: u64 = crate::pieces::LARGE;
 
 struct Memory {
     /// Buffer, its mapping, its GPU address.
-    directory: (ID3D12Resource, *mut u32, u64),
+    directory: (Option<ID3D12Resource>, *mut u32, u64),
     /// CPU mirror of directory copy numbers only. Zero means no copy;
     /// page offsets live only in the GPU-facing directory.
     copy_numbers: Vec<CopyNumber>,
-    faults: (ID3D12Resource, *mut u32, u64),
+    faults: (Option<ID3D12Resource>, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`; None: a number given back
     /// ([`Memory::give_back`]), free for the next copy.
     copies: Vec<Option<Numbered>>,
@@ -267,9 +267,9 @@ impl Memory {
         let fault_dwords = u64::from(MEMORY_FAULTS);
         let faults = make(fault_dwords, "faults")?;
         Some(Memory {
-            directory,
+            directory: (Some(directory.0), directory.1, directory.2),
             copy_numbers: vec![0; MEMORY_PAGES as usize],
-            faults,
+            faults: (Some(faults.0), faults.1, faults.2),
             copies: Vec::new(),
             by_shadow: HashMap::new(),
             free: Vec::new(),
@@ -559,6 +559,15 @@ fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Removes a dropped [`HostHeap`] pointer from `Memory::heaps` so stale entries
+/// are not retained or matched if a future heap reuses the same address.
+pub(crate) fn heap_dropped(heap: &HostHeap) {
+    let key = std::ptr::from_ref(heap) as usize;
+    if let Some(m) = memory().as_mut() {
+        m.heaps.remove(&key);
+    }
+}
+
 /// Where the directory is (diagnostics): 0 not made yet, 1 the PC's
 /// memory, 2 the card's.
 #[cfg(feature = "diagnostics")]
@@ -606,10 +615,13 @@ pub(crate) fn where_text() -> String {
             format!("{p} {n} ({:.1} MB; named this frame {n_now}, {:.1} MB)", *len as f64 / 1e6, *len_now as f64 / 1e6)
         })
         .collect();
+    let heap_kind = |r: &Option<ID3D12Resource>| {
+        r.as_ref().map_or_else(|| "none".to_owned(), crate::host::heap_kind)
+    };
     format!(
         "directory {}, fault notes {}, numbered copies by placement: {}",
-        crate::host::heap_kind(&m.directory.0),
-        crate::host::heap_kind(&m.faults.0),
+        heap_kind(&m.directory.0),
+        heap_kind(&m.faults.0),
         copies.join(", ")
     )
 }
@@ -795,10 +807,76 @@ pub(crate) fn ready(
         }
     }
     if first_read {
-        list.keep(&m.directory.0);
-        list.keep(&m.faults.0);
+        if let Some(dir) = &m.directory.0 {
+            list.keep(dir);
+        }
+        if let Some(faults) = &m.faults.0 {
+            list.keep(faults);
+        }
     }
     Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+}
+
+#[cfg(test)]
+static TEST_MEMORY_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct TestMemoryGuard {
+    prev: Option<Memory>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestMemoryGuard {
+    pub(crate) fn new() -> Self {
+        let lock = TEST_MEMORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let test = Memory {
+            directory: (None, std::ptr::null_mut(), 0),
+            copy_numbers: Vec::new(),
+            faults: (None, std::ptr::null_mut(), 0),
+            copies: Vec::new(),
+            by_shadow: HashMap::new(),
+            free: Vec::new(),
+            handed: 0,
+            heaps: HashMap::new(),
+            frame: u64::MAX,
+            now: 0,
+            refused: Default::default(),
+        };
+        let prev = memory().replace(test);
+        Self { prev, _lock: lock }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestMemoryGuard {
+    fn drop(&mut self) {
+        *memory() = self.prev.take();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_insert_heap(heap: &HostHeap, base: u32) {
+    let key = std::ptr::from_ref(heap) as usize;
+    let mut guard = memory();
+    let m = guard.as_mut().expect("TestMemoryGuard must be active");
+    m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+}
+
+#[cfg(test)]
+pub(crate) fn test_has_heap_key(key: usize) -> bool {
+    memory().as_ref().is_some_and(|m| m.heaps.contains_key(&key))
+}
+
+#[cfg(test)]
+pub(crate) fn test_heap_base(heap: &HostHeap) -> Option<u32> {
+    let key = std::ptr::from_ref(heap) as usize;
+    memory().as_ref().and_then(|m| m.heaps.get(&key).map(|r| r.base))
+}
+
+#[cfg(test)]
+pub(crate) fn test_heap_count() -> usize {
+    memory().as_ref().map_or(0, |m| m.heaps.len())
 }
 
 #[cfg(test)]
@@ -831,5 +909,54 @@ mod tests {
         // Named in a frame after the one asked about (another thread moved
         // the frame on): not idle.
         assert!(!orphaned(1, used, used - 1));
+    }
+
+    #[test]
+    fn heap_dropped_removes_only_matching_host_heap_entry() {
+        let heap_a = Box::new(HostHeap::test_new(u64::MAX - 0x3001, 16, 8, false));
+        let heap_b = Box::new(HostHeap::test_new(u64::MAX - 0x3002, 16, 8, false));
+
+        // Safe no-op when MEMORY has not been initialized yet (guard lock prevents
+        // overlapping with another test's TestMemoryGuard).
+        {
+            let _lock = TEST_MEMORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if memory().is_none() {
+                heap_dropped(&heap_a);
+            }
+        }
+
+        let _mem = TestMemoryGuard::new();
+        test_insert_heap(&heap_a, 10);
+        test_insert_heap(&heap_b, 20);
+        assert_eq!(test_heap_count(), 2);
+        assert_eq!(test_heap_base(&heap_a), Some(10));
+        assert_eq!(test_heap_base(&heap_b), Some(20));
+
+        let key_a = std::ptr::from_ref(&*heap_a) as usize;
+        let key_b = std::ptr::from_ref(&*heap_b) as usize;
+
+        // Dropping/pruning heap_a removes only heap_a's entry and leaves heap_b intact.
+        heap_dropped(&heap_a);
+        assert!(!test_has_heap_key(key_a));
+        assert!(test_has_heap_key(key_b));
+        assert_eq!(test_heap_base(&heap_b), Some(20));
+        assert_eq!(test_heap_count(), 1);
+
+        // Calling heap_dropped again for an already removed heap is idempotent.
+        heap_dropped(&heap_a);
+        assert_eq!(test_heap_count(), 1);
+
+        // Simulating address reuse at key_a starts with a fresh entry.
+        test_insert_heap(&heap_a, 30);
+        assert_eq!(test_heap_base(&heap_a), Some(30));
+        assert_eq!(test_heap_count(), 2);
+
+        // Dropping the HostHeaps themselves automatically triggers heap_dropped.
+        drop(heap_a);
+        assert!(!test_has_heap_key(key_a));
+        assert!(test_has_heap_key(key_b));
+        drop(heap_b);
+        assert!(!test_has_heap_key(key_b));
+        assert_eq!(test_heap_count(), 0);
     }
 }

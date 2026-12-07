@@ -164,7 +164,7 @@ impl<T> std::ops::Deref for Apart<T> {
 
 struct Heap {
     /// Held for its slots.
-    _heap: ID3D12DescriptorHeap,
+    _heap: Option<ID3D12DescriptorHeap>,
     cpu: usize,
     step: usize,
     /// The heap's slot of staging slot 0 (the region's first slot in the
@@ -210,7 +210,7 @@ pub(crate) fn use_region(
     shifts: Option<Arc<super::host::Shifts>>,
 ) {
     let made = REGION.set(Heap {
-        _heap: heap.clone(),
+        _heap: Some(heap.clone()),
         cpu: cpu + base as usize * step as usize,
         step: step as usize,
         next: Apart(AtomicU32::new(0)),
@@ -228,10 +228,26 @@ pub(crate) fn use_region(
 
 /// Whether `heap` is the view heap that holds the staged views.
 pub(crate) fn region_in(heap: &ID3D12DescriptorHeap) -> bool {
-    REGION.get().is_some_and(|r| windows::core::Interface::as_raw(&r._heap) == windows::core::Interface::as_raw(heap))
+    REGION.get().is_some_and(|r| {
+        r._heap
+            .as_ref()
+            .is_some_and(|h| windows::core::Interface::as_raw(h) == windows::core::Interface::as_raw(heap))
+    })
 }
 
+#[cfg(test)]
+static TEST_HEAP: AtomicPtr<Heap> = AtomicPtr::new(std::ptr::null_mut());
+
 fn heap() -> Option<&'static Heap> {
+    #[cfg(test)]
+    {
+        let ptr = TEST_HEAP.load(Acquire);
+        if !ptr.is_null() {
+            // SAFETY: `TestHeapGuard` installs a valid heap pointer for the
+            // duration of the guarded test before any worker thread exits.
+            return Some(unsafe { &*ptr });
+        }
+    }
     REGION.get()
 }
 
@@ -1931,10 +1947,30 @@ struct Mine {
     heap_told: u64,
 }
 
-static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
+static MINES: Mutex<Vec<Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
+
+struct ThreadMine(Arc<Mutex<Mine>>);
+
+impl Drop for Mine {
+    fn drop(&mut self) {
+        if !self.slots.is_empty()
+            && let Some(heap) = heap()
+        {
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(self.slots.drain(..));
+        }
+    }
+}
+
+impl Drop for ThreadMine {
+    fn drop(&mut self) {
+        let ptr = Arc::as_ptr(&self.0);
+        let mut mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        mines.retain(|w| !std::ptr::eq(w.as_ptr(), ptr) && w.strong_count() > 0);
+    }
+}
 
 thread_local! {
-    static MINE: Arc<Mutex<Mine>> = {
+    static MINE: ThreadMine = {
         let mine = Arc::new(Mutex::new(Mine {
             slots: Vec::new(),
             set: FrameSet::new(),
@@ -1944,15 +1980,17 @@ thread_local! {
             heap: Vec::new(),
             heap_told: u64::MAX,
         }));
-        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
-        mine
+        let mut mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        mines.retain(|w| w.strong_count() > 0);
+        mines.push(Arc::downgrade(&mine));
+        ThreadMine(mine)
     };
 }
 
 /// `f` with the calling thread's own locked (by that thread, and by the
 /// submitting thread's sweep, which only tries).
 fn with_mine<R>(f: impl FnOnce(&mut Mine) -> R) -> R {
-    MINE.with(|m| f(&mut m.lock().unwrap_or_else(|e| e.into_inner())))
+    MINE.with(|m| f(&mut m.0.lock().unwrap_or_else(|e| e.into_inner())))
 }
 
 impl Mine {
@@ -2203,8 +2241,17 @@ pub(crate) fn sweep() {
         drop(unindexed);
     }
     // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for mine in mines {
+    sweep_mines(frame);
+}
+
+fn upgrade_mines() -> Vec<Arc<Mutex<Mine>>> {
+    let mut mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
+    mines.retain(|w| w.strong_count() > 0);
+    mines.iter().filter_map(Weak::upgrade).collect()
+}
+
+fn sweep_mines(frame: u64) {
+    for mine in upgrade_mines() {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
             mine.next_set(frame);
@@ -2564,4 +2611,184 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+
+    use super::*;
+
+    static TEST_MINES_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TestHeapGuard {
+        ptr: *mut Heap,
+        prev: *mut Heap,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl TestHeapGuard {
+        fn new(slots: u32) -> Self {
+            let lock = TEST_MINES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let heap = Box::new(Heap {
+                _heap: None,
+                cpu: 0,
+                step: 32,
+                base: 0,
+                slots,
+                next: Apart(AtomicU32::new(0)),
+                shifts: None,
+                free: Apart(Mutex::new(Vec::new())),
+                owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
+                framed: (0..slots).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
+            });
+            let ptr = Box::into_raw(heap);
+            let prev = TEST_HEAP.swap(ptr, AcqRel);
+            assert!(prev.is_null(), "nested TestHeapGuard is not supported");
+            Self { ptr, prev, _lock: lock }
+        }
+    }
+
+    impl Drop for TestHeapGuard {
+        fn drop(&mut self) {
+            let cur = TEST_HEAP.swap(self.prev, AcqRel);
+            assert!(std::ptr::eq(cur, self.ptr));
+        }
+    }
+
+    #[test]
+    fn mines_weak_entry_is_removed_when_thread_exits() {
+        let _guard = TEST_MINES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let weak = std::thread::spawn(|| {
+            with_mine(|m| {
+                m.framed_in = 1;
+            });
+            MINE.with(|m| Arc::downgrade(&m.0))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(weak.strong_count(), 0, "exited thread's Mine must not remain pinned in MINES");
+        let mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            mines.iter().all(|w| !std::ptr::eq(w.as_ptr(), weak.as_ptr())),
+            "exited thread's weak MINES entry must be pruned on thread exit",
+        );
+    }
+
+    #[test]
+    fn mine_drop_returns_unconsumed_slots_once_even_when_sweep_holds_arc() {
+        let _heap_guard = TestHeapGuard::new(BLOCK);
+        let heap = heap().expect("test heap installed");
+
+        // 1. Thread 1 reserves all BLOCK staging slots and exits without consuming them.
+        std::thread::spawn(move || {
+            with_mine(|m| {
+                let first = m.slot(heap).expect("initial block reservation");
+                m.slots.push(first);
+                assert_eq!(m.slots.len(), BLOCK as usize);
+            });
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(heap.next.load(Relaxed), BLOCK);
+        {
+            let mut free = heap.free.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            free.sort_unstable();
+            assert_eq!(free, (0..BLOCK).collect::<Vec<_>>(), "Mine::drop must return unconsumed slots");
+        }
+
+        // 2. Thread 2 re-reserves the returned slots while Thread 3 confirms none remain,
+        // and then Thread 2 exits while sweep temporarily holds an upgraded Arc<Mutex<Mine>>.
+        let reserved = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let reserved_bg = reserved.clone();
+        let release_bg = release.clone();
+
+        let (t2, weak_t2) = {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                with_mine(|m| {
+                    let first = m.slot(heap).expect("re-reserve slots returned to heap.free");
+                    m.slots.push(first);
+                    assert_eq!(m.slots.len(), BLOCK as usize);
+                });
+                let weak = MINE.with(|m| Arc::downgrade(&m.0));
+                tx.send(weak).unwrap();
+                reserved_bg.wait();
+                release_bg.wait();
+            });
+            let weak = rx.recv().unwrap();
+            (handle, weak)
+        };
+
+        reserved.wait();
+        assert!(
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "re-reserved slots must drain heap.free",
+        );
+        std::thread::spawn(move || {
+            with_mine(|m| {
+                assert!(m.slot(heap).is_none(), "no staging slots should remain unreserved");
+            });
+        })
+        .join()
+        .unwrap();
+
+        let sweep_held = upgrade_mines();
+        let held_t2 = sweep_held
+            .iter()
+            .find(|m| std::ptr::eq(Arc::as_ptr(m), weak_t2.as_ptr()))
+            .expect("sweep snapshot should upgrade live Thread 2 Mine");
+        assert_eq!(Arc::strong_count(held_t2), 2);
+
+        // Let Thread 2 exit while sweep still holds its upgraded Arc<Mutex<Mine>>.
+        release.wait();
+        t2.join().unwrap();
+
+        assert_eq!(weak_t2.strong_count(), 1, "only sweep's temporary Arc should remain");
+        assert!(
+            MINES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .all(|w| !std::ptr::eq(w.as_ptr(), weak_t2.as_ptr())),
+            "exited thread's weak MINES entry must be removed even while sweep holds Arc",
+        );
+        assert!(
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "Mine::drop must wait until sweep releases its upgraded Arc",
+        );
+
+        // Simulate sweep processing the held Mine, then drop the sweep snapshot.
+        {
+            let mut mine = held_t2.try_lock().expect("no other thread holds Thread 2 Mine");
+            mine.next_set(4 * SWEEP_FRAMES);
+        }
+        sweep_mines(4 * SWEEP_FRAMES);
+        drop(sweep_held);
+        assert_eq!(weak_t2.strong_count(), 0);
+
+        {
+            let mut free = heap.free.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            free.sort_unstable();
+            assert_eq!(
+                free,
+                (0..BLOCK).collect::<Vec<_>>(),
+                "Mine::drop must return each reserved slot exactly once",
+            );
+        }
+
+        // 3. Thread 4 can re-reserve every returned slot exactly once without duplicates.
+        std::thread::spawn(move || {
+            with_mine(|m| {
+                let mut re_reserved: Vec<u32> = (0..BLOCK).filter_map(|_| m.slot(heap)).collect();
+                assert!(m.slot(heap).is_none(), "slots must not be returned twice to heap.free");
+                re_reserved.sort_unstable();
+                assert_eq!(re_reserved, (0..BLOCK).collect::<Vec<_>>());
+            });
+        })
+        .join()
+        .unwrap();
+    }
 }

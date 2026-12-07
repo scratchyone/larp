@@ -2526,6 +2526,17 @@ impl State {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_track_dynamic(&mut self, heap: usize, first: u32, n: u32) {
+        self.dynamic.push((heap, first, n));
+        self.live.begin();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_live_serial(&self) -> u64 {
+        self.live.serial()
+    }
+
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
         if compute {
             &mut self.compute
@@ -3230,10 +3241,11 @@ impl State {
             for &h in &self.heaps {
                 if h != 0
                     && let Some(host_heap) = crate::descriptor::heap(h as This).host()
+                    && let Some(heap) = &host_heap.heap
                 {
-                    list.keep(&host_heap.heap);
+                    list.keep(heap);
                     if n < heaps.len() {
-                        heaps[n] = Some(host_heap.heap.clone());
+                        heaps[n] = Some(heap.clone());
                         n += 1;
                     }
                 }
@@ -5378,7 +5390,7 @@ impl State {
         };
         let host = heap.host()?;
         let heap_key = std::ptr::from_ref(heap) as usize;
-        let staged_here = crate::descriptor::stage::region_in(&host.heap);
+        let staged_here = host.heap.as_ref().is_some_and(crate::descriptor::stage::region_in);
         // Live from here, before any look at a staged view
         // (`crate::descriptor::stage::Live`): what the lists name and made
         // readable stands while the state stays live.

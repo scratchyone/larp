@@ -211,7 +211,7 @@ fn null_kind_buf_uav(view: &View) -> u8 {
 }
 
 pub(crate) struct HostHeap {
-    pub(crate) heap: ID3D12DescriptorHeap,
+    pub(crate) heap: Option<ID3D12DescriptorHeap>,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
@@ -693,7 +693,7 @@ impl HostHeap {
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         let h = HostHeap {
-            heap,
+            heap: Some(heap),
             cpu,
             gpu,
             step,
@@ -752,13 +752,68 @@ impl HostHeap {
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.2.clone());
-            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
+            if let Some(heap) = &h.heap {
+                super::stage::use_region(heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
+            }
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
         }
         Some(h)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_new(gpu: u64, count: u32, dynamic: u32, sampler: bool) -> Self {
+        let step = if sampler { 16 } else { 32 };
+        let dynamic = if sampler { 0 } else { dynamic };
+        let dynamic_base = count + 1;
+        let slots_end = if sampler { count } else { dynamic_base + dynamic };
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
+            gpu,
+            u64::from(slots_end) * u64::from(step),
+            u64::from(step),
+            sampler,
+        ));
+        Self {
+            heap: None,
+            cpu: 0,
+            gpu,
+            step,
+            count,
+            dynamic,
+            dynamic_base,
+            sampler,
+            heap_view: Default::default(),
+            made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            made: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            null_kind: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
+                .collect(),
+            kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            next: Mutex::new((0, vec![false; dynamic as usize])),
+            free: std::sync::atomic::AtomicU32::new(dynamic),
+            too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            strides_held: Box::new([]),
+            strides: None,
+            shifts: None,
+            buffers: Mutex::default(),
+            is_buffer: (0..(count as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            changed: Mutex::default(),
+            #[cfg(feature = "diagnostics")]
+            null_why: (0..if sampler { 0 } else { slots_end })
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
+                .collect(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn free_dynamic_for_test(&self) -> u32 {
+        self.free.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
@@ -4232,6 +4287,20 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
+fn remove_gpu_range(gpu: u64) {
+    GPU_RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(entry_gpu, _, _, _)| entry_gpu != gpu);
+}
+
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        crate::memory::heap_dropped(self);
+        remove_gpu_range(self.gpu);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4825,6 +4894,23 @@ mod tests {
     }
 
     #[test]
+    fn remove_gpu_range_prunes_only_matching_heap() {
+        const A: u64 = u64::MAX - 0x1001;
+        const B: u64 = u64::MAX - 0x1002;
+        {
+            let mut ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+            ranges.push((A, A + 0x100, 0x20, false));
+            ranges.push((B, B + 0x200, 0x20, true));
+        }
+        remove_gpu_range(A);
+        let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!ranges.iter().any(|&(g, _, _, _)| g == A));
+        assert!(ranges.iter().any(|&(g, _, _, _)| g == B));
+        drop(ranges);
+        remove_gpu_range(B);
+    }
+
+    #[test]
     fn kept_store_deterministic_same_and_adjacent_stripe_races() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Barrier};
@@ -5021,5 +5107,101 @@ mod tests {
         }
         drop(store);
         assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn host_heap_drop_cleans_memory_heaps_and_gpu_ranges_with_descriptor_and_list_retirement() {
+        const GPU_A: u64 = u64::MAX - 0x2001;
+        const GPU_B: u64 = u64::MAX - 0x2002;
+        const START_A: u64 = 0x7000_0000_0000;
+        const START_B: u64 = 0x7000_1000_0000;
+        const COUNT: u32 = 32;
+        const DYNAMIC: u32 = 32;
+
+        let has_gpu_range = |gpu: u64| {
+            GPU_RANGES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|&(entry_gpu, _, _, _)| entry_gpu == gpu)
+        };
+
+        let _mem = crate::memory::TestMemoryGuard::new();
+
+        let heap_a = crate::descriptor::test_registered_view_heap(
+            START_A,
+            COUNT,
+            HostHeap::test_new(GPU_A, COUNT, DYNAMIC, false),
+        );
+        let heap_b = crate::descriptor::test_registered_view_heap(
+            START_B,
+            COUNT,
+            HostHeap::test_new(GPU_B, COUNT, DYNAMIC, false),
+        );
+
+        let host_a = heap_a.host().expect("heap_a host");
+        let host_b = heap_b.host().expect("heap_b host");
+        let host_a_key = std::ptr::from_ref(host_a) as usize;
+        let host_b_key = std::ptr::from_ref(host_b) as usize;
+
+        crate::memory::test_insert_heap(host_a, 100);
+        crate::memory::test_insert_heap(host_b, 200);
+
+        assert!(has_gpu_range(GPU_A));
+        assert!(has_gpu_range(GPU_B));
+        assert!(crate::memory::test_has_heap_key(host_a_key));
+        assert!(crate::memory::test_has_heap_key(host_b_key));
+        assert!(crate::descriptor::test_is_registered(&heap_a));
+        assert!(crate::descriptor::test_is_registered(&heap_b));
+
+        // Phase A: list uses heap_a dynamic slots and retires before descriptor release.
+        let heap_a_ptr = std::ptr::from_ref(&*heap_a) as usize;
+        let mut state_a = Box::<crate::draw::State>::default();
+        state_a.set_heaps(&[heap_a_ptr as crate::object::This]);
+        let first_a = host_a.dynamic(4).expect("dynamic slots from heap_a");
+        assert_eq!(host_a.free_dynamic_for_test(), DYNAMIC - 4);
+        state_a.test_track_dynamic(heap_a_ptr, first_a, 4);
+        assert_ne!(state_a.test_live_serial(), 0);
+
+        // Retiring the list returns dynamic slots and ends Live, while the still-live
+        // descriptor heap keeps its Memory::heaps and GPU_RANGES registrations.
+        state_a.tables_done();
+        assert_eq!(state_a.test_live_serial(), 0);
+        assert_eq!(host_a.free_dynamic_for_test(), DYNAMIC);
+        assert!(has_gpu_range(GPU_A));
+        assert!(crate::memory::test_has_heap_key(host_a_key));
+        drop(state_a);
+
+        // Releasing descriptor heap_a drops its HostHeap and cleans both registries.
+        assert_eq!(crate::descriptor::test_release_heap(heap_a), 0);
+        assert!(!has_gpu_range(GPU_A), "HostHeap::drop must remove GPU_A from GPU_RANGES");
+        assert!(
+            !crate::memory::test_has_heap_key(host_a_key),
+            "HostHeap::drop must remove host_a from Memory::heaps",
+        );
+        assert!(has_gpu_range(GPU_B), "unrelated heap_b GPU range must remain");
+        assert!(crate::memory::test_has_heap_key(host_b_key), "unrelated host_b entry must remain");
+
+        // Phase B: descriptor heap_b retires/drops while a list still holds dynamic slots,
+        // and the list retires afterwards without touching freed heap memory.
+        let heap_b_ptr = std::ptr::from_ref(&*heap_b) as usize;
+        let mut state_b = Box::<crate::draw::State>::default();
+        state_b.set_heaps(&[heap_b_ptr as crate::object::This]);
+        let first_b = host_b.dynamic(8).expect("dynamic slots from heap_b");
+        assert_eq!(host_b.free_dynamic_for_test(), DYNAMIC - 8);
+        state_b.test_track_dynamic(heap_b_ptr, first_b, 8);
+        assert_ne!(state_b.test_live_serial(), 0);
+
+        crate::host::retire(heap_b);
+        assert!(!has_gpu_range(GPU_B), "HostHeap::drop on retire must remove GPU_B from GPU_RANGES");
+        assert!(
+            !crate::memory::test_has_heap_key(host_b_key),
+            "HostHeap::drop on retire must remove host_b from Memory::heaps",
+        );
+
+        // Subsequent list retirement and drop must safely skip the unregistered descriptor heap.
+        state_b.tables_done();
+        assert_eq!(state_b.test_live_serial(), 0);
+        drop(state_b);
     }
 }
