@@ -1316,15 +1316,15 @@ pub(crate) fn save_soon() {
     if now < LAST.load(Relaxed) + 20_000 {
         return;
     }
-    let lib_dirty = super::library::any_dirty();
+    let lib_flush_due = super::library::any_periodic_flush_due();
     let rolling_dirty = super::rolling::any_dirty();
     let written = COUNTS.written.load(Relaxed);
-    if !lib_dirty && !rolling_dirty && !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !lib_flush_due && !rolling_dirty && !super::created::waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
-    if lib_dirty {
+    if lib_flush_due {
         super::library::flush_soon();
     }
     if rolling_dirty {

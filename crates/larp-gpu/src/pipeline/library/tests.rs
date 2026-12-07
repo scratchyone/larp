@@ -1359,3 +1359,32 @@ fn concurrent_load_pipeline_never_serializes_on_stripes_or_serialize_gate() {
     assert_eq!(r1.expect("primary hit A").0, 1);
     assert_eq!(r2.expect("primary hit B").0, 2);
 }
+
+#[test]
+fn periodic_flush_defers_small_rolling_batches_until_threshold_or_interval() {
+    let domain = Domain::new("graphics", "graphics.plib", None, true, None);
+    assert!(!domain.periodic_flush_due(1_000));
+
+    // A few rolling-upgraded stores must NOT trigger a 500MB .plib flush every 20s.
+    for i in 0u16..10 {
+        let mut id = [0u8; 16];
+        id[..2].copy_from_slice(&i.to_le_bytes());
+        domain.record_stored(id);
+    }
+    assert!(domain.is_dirty());
+    // First check arms the interval clock without flushing immediately.
+    assert!(!domain.periodic_flush_due(20_000));
+    assert!(!domain.periodic_flush_due(40_000));
+    assert!(!domain.periodic_flush_due(20_000 + PERIODIC_FLUSH_MAX_INTERVAL_MS - 1));
+    // Once max interval elapses, periodic flush becomes due.
+    assert!(domain.periodic_flush_due(20_000 + PERIODIC_FLUSH_MAX_INTERVAL_MS));
+
+    // Reaching PERIODIC_FLUSH_MIN_STORES also triggers periodic flush immediately.
+    let domain2 = Domain::new("graphics", "graphics.plib", None, true, None);
+    for i in 0..PERIODIC_FLUSH_MIN_STORES {
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&i.to_le_bytes());
+        domain2.record_stored(id);
+    }
+    assert!(domain2.periodic_flush_due(1_000));
+}

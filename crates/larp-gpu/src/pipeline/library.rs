@@ -576,6 +576,11 @@ unsafe impl Send for LiveLibrary {}
 // SAFETY: as above.
 unsafe impl Sync for LiveLibrary {}
 
+/// Minimum new `.plib` entries before a periodic gameplay sweep flushes the library.
+pub(super) const PERIODIC_FLUSH_MIN_STORES: u64 = 256;
+/// Maximum interval (5 minutes) before a periodic gameplay sweep flushes a dirty `.plib`.
+pub(super) const PERIODIC_FLUSH_MAX_INTERVAL_MS: u64 = 300_000;
+
 pub(super) struct Domain {
     kind_name: &'static str,
     file_name: &'static str,
@@ -591,6 +596,8 @@ pub(super) struct Domain {
     warm_keys: RwLock<HashSet<[u8; 16]>>,
     has_warm_keys: AtomicBool,
     dirty: AtomicBool,
+    dirty_stores: AtomicU64,
+    last_flush_ms: AtomicU64,
     rotate_on_end: AtomicBool,
     delete_prev_on_end: AtomicBool,
     prewarm: Mutex<PrewarmState>,
@@ -651,6 +658,8 @@ impl Domain {
             warm_keys: RwLock::new(HashSet::new()),
             has_warm_keys: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
+            dirty_stores: AtomicU64::new(0),
+            last_flush_ms: AtomicU64::new(0),
             rotate_on_end: AtomicBool::new(false),
             delete_prev_on_end: AtomicBool::new(false),
             prewarm: Mutex::new(PrewarmState::Unloaded),
@@ -1128,6 +1137,7 @@ impl Domain {
     fn record_stored(&self, name_id: [u8; 16]) {
         let mut stored = self.stored_names.write().unwrap_or_else(|e| e.into_inner());
         if stored.insert(name_id) {
+            self.dirty_stores.fetch_add(1, Ordering::Relaxed);
             self.dirty.store(true, Ordering::Release);
         }
     }
@@ -1143,12 +1153,40 @@ impl Domain {
         let mut warm = self.warm_keys.write().unwrap_or_else(|e| e.into_inner());
         if warm.insert(key) {
             self.has_warm_keys.store(true, Ordering::Release);
+            self.dirty_stores.fetch_add(1, Ordering::Relaxed);
             self.dirty.store(true, Ordering::Release);
         }
     }
 
     fn is_dirty(&self) -> bool {
         self.dirty.load(Ordering::Acquire)
+    }
+
+    /// Periodic background `.plib` flush gate used during active gameplay.
+    ///
+    /// Serializing a large `graphics.plib` (hundreds of MB) holds `serialize_gate.write()`
+    /// and NVIDIA's internal pipeline library lock while copying, hashing, and fsyncing
+    /// the entire library. Defer periodic gameplay flushes until either `PERIODIC_FLUSH_MIN_STORES`
+    /// new entries accumulate or `PERIODIC_FLUSH_MAX_INTERVAL_MS` elapses; explicit flushes
+    /// (preload completion, rolling upgrade completion, shutdown) always flush immediately.
+    fn periodic_flush_due(&self, now_ms: u64) -> bool {
+        if !self.is_dirty() {
+            return false;
+        }
+        if self.dirty_stores.load(Ordering::Acquire) >= PERIODIC_FLUSH_MIN_STORES {
+            return true;
+        }
+        let last = self.last_flush_ms.load(Ordering::Acquire);
+        if last == 0 {
+            let _ = self.last_flush_ms.compare_exchange(
+                0,
+                now_ms.max(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return false;
+        }
+        now_ms.saturating_sub(last) >= PERIODIC_FLUSH_MAX_INTERVAL_MS
     }
 
     fn flush(&self) {
@@ -1202,6 +1240,8 @@ impl Domain {
                 .collect();
             let warm_stamp = self.effective_warm_stamp(None);
             self.dirty.store(false, Ordering::Release);
+            self.dirty_stores.store(0, Ordering::Release);
+            self.last_flush_ms.store(crate::host::now_ms().max(1), Ordering::Release);
             (buf, stored_vec, warm_vec, warm_stamp)
         };
 
@@ -1360,6 +1400,10 @@ impl LibraryBackend {
         self.compute.is_dirty() || self.graphics.is_dirty()
     }
 
+    pub(super) fn any_periodic_flush_due(&self, now_ms: u64) -> bool {
+        self.compute.periodic_flush_due(now_ms) || self.graphics.periodic_flush_due(now_ms)
+    }
+
     pub(super) fn flush(&self) {
         self.compute.flush();
         self.graphics.flush();
@@ -1426,6 +1470,14 @@ pub(crate) fn any_dirty() -> bool {
         .is_some_and(LibraryBackend::any_dirty)
 }
 
+pub(crate) fn any_periodic_flush_due() -> bool {
+    let now_ms = crate::host::now_ms();
+    BACKEND
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(|b| b.any_periodic_flush_due(now_ms))
+}
+
 pub(crate) fn flush() {
     if let Some(Some(b)) = BACKEND.get() {
         b.flush();
@@ -1445,7 +1497,7 @@ pub(crate) fn flush_soon() {
                 // SAFETY: plain priority adjustment on our own background thread.
                 unsafe {
                     use windows::Win32::System::Threading::*;
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
                 }
                 while rx.recv().is_ok() {
                     flush();

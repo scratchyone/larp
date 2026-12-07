@@ -930,3 +930,17 @@ fn startup_old_gen_plib_hit_invokes_zero_new_gen_translations() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rolling_concurrency_and_pace_defaults_and_clamping() {
+    assert_eq!(parse_rolling_concurrency(None), DEFAULT_ROLLING_CONCURRENCY);
+    assert_eq!(parse_rolling_concurrency(Some("0")), 0);
+    assert_eq!(parse_rolling_concurrency(Some("2")), 2);
+    assert_eq!(parse_rolling_concurrency(Some("99")), 4);
+    assert_eq!(parse_rolling_concurrency(Some("bad")), DEFAULT_ROLLING_CONCURRENCY);
+
+    assert_eq!(parse_rolling_pace_ms(None), DEFAULT_ROLLING_PACE_MS);
+    assert_eq!(parse_rolling_pace_ms(Some("0")), 0);
+    assert_eq!(parse_rolling_pace_ms(Some("250")), 250);
+    assert_eq!(parse_rolling_pace_ms(Some("99999")), 5_000);
+}

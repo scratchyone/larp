@@ -63,6 +63,46 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+/// Default concurrent background rolling-upgrade workers during gameplay (1 = single
+/// lowest-priority lane to avoid D3D12/NVIDIA driver compiler lock contention).
+pub(crate) const DEFAULT_ROLLING_CONCURRENCY: usize = 1;
+/// Default breather (ms) after each background rolling PSO compile to leave a
+/// lock-free window for gameplay D3D12 submits/presents.
+pub(crate) const DEFAULT_ROLLING_PACE_MS: u64 = 50;
+
+pub(crate) fn parse_rolling_concurrency(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_ROLLING_CONCURRENCY, |n| n.min(4))
+}
+
+pub(crate) fn bg_concurrency() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_rolling_concurrency(std::env::var("LARP_ROLLING_CONCURRENCY").ok().as_deref());
+        if cap != DEFAULT_ROLLING_CONCURRENCY {
+            tracing::info!(
+                concurrency = cap,
+                "rolling shaders: LARP_ROLLING_CONCURRENCY override active"
+            );
+        }
+        cap
+    })
+}
+
+pub(crate) fn parse_rolling_pace_ms(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_ROLLING_PACE_MS, |ms| ms.min(5_000))
+}
+
+pub(crate) fn pace_ms() -> u64 {
+    static PACE: OnceLock<u64> = OnceLock::new();
+    *PACE.get_or_init(|| {
+        parse_rolling_pace_ms(std::env::var("LARP_ROLLING_PACE_MS").ok().as_deref())
+    })
+}
+
 /// Content-addressed PSO name in `.plib` and `VICBLOB1`.
 ///
 /// Keyed strictly by emitted DXIL stage bytes, serialized D3D12 root signature,

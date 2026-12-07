@@ -2301,15 +2301,16 @@ impl Queue {
         &mut self,
         slots: Option<usize>,
         allow_bg_warm: bool,
+        bg_rolling_cap: usize,
         bg_warm_cap: usize,
     ) -> Option<Work> {
         if let Some((p, compute_slot)) = self.pop(slots) {
             return Some(Work::Pipeline { p, compute_slot });
         }
-        if !allow_bg_warm || bg_warm_cap == 0 {
+        if !allow_bg_warm {
             return None;
         }
-        if self.bg_rolling_making < bg_warm_cap {
+        if bg_rolling_cap > 0 && self.bg_rolling_making < bg_rolling_cap {
             let next_rolling = std::iter::from_fn(|| self.bg_rolling_drawn.pop_front())
                 .find(|p| {
                     p.rolling_stale.load(Ordering::Acquire)
@@ -2417,11 +2418,16 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next_work(bg_warm_cap: usize) -> Work {
+fn next_work(bg_rolling_cap: usize, bg_warm_cap: usize) -> Work {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let allow_bg = PHASES_DONE.load(Ordering::Acquire);
-        if let Some(work) = queue.pop_with_bg(super::host::isolated_compute_slots(), allow_bg, bg_warm_cap) {
+        if let Some(work) = queue.pop_with_bg(
+            super::host::isolated_compute_slots(),
+            allow_bg,
+            bg_rolling_cap,
+            bg_warm_cap,
+        ) {
             return work;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -2585,6 +2591,8 @@ fn workers() -> bool {
             Lowest,
         }
         let (steady, while_held) = worker_count();
+        let bg_rolling_cap = super::rolling::bg_concurrency();
+        let bg_rolling_pace_ms = super::rolling::pace_ms();
         let bg_warm_cap = bg_warm_concurrency(steady);
         for i in 0..while_held {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
@@ -2614,7 +2622,7 @@ fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        match next_work(bg_warm_cap) {
+                        match next_work(bg_rolling_cap, bg_warm_cap) {
                             Work::Pipeline { p, compute_slot: slot } => {
                                 // Below the title's own threads (loading, recording),
                                 // except while held at the menu (`raise_in_hold`), or
@@ -2649,6 +2657,9 @@ fn workers() -> bool {
                                 // with gameplay CPU, never touches WAITING or progress overlay.
                                 set_prio(&mut prio, WorkerPrio::Lowest);
                                 let (upgraded, swapped) = p.upgrade_rolling_once();
+                                if upgraded && bg_rolling_pace_ms > 0 {
+                                    std::thread::sleep(Duration::from_millis(bg_rolling_pace_ms));
+                                }
                                 let (remaining, active) = {
                                     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                                     q.bg_rolling_done()
@@ -3514,37 +3525,37 @@ mod tests {
         queue.push_bg_warm_unique_ms(bg2.clone());
 
         // Before wait_until_all_made() completes (allow_bg_warm = false): never pops.
-        assert!(queue.pop_with_bg(None, false, 2).is_none());
+        assert!(queue.pop_with_bg(None, false, 1, 2).is_none());
 
         // Higher-priority lanes always preempt bg_warm_unique_ms even after PHASES_DONE.
         let normal = pending("vertex", "v1");
         let req = pending("mesh", "r1");
         assert_eq!(queue.push(&normal, QUEUED), Some(true));
         assert_eq!(queue.push(&req, REQUESTED), Some(true));
-        match queue.pop_with_bg(None, true, 2) {
+        match queue.pop_with_bg(None, true, 1, 2) {
             Some(Work::Pipeline { p, .. }) => assert_eq!(p.shaders[0].hash, "r1"),
             _ => panic!("expected requested pipeline ahead of bg_warm"),
         }
-        match queue.pop_with_bg(None, true, 2) {
+        match queue.pop_with_bg(None, true, 1, 2) {
             Some(Work::Pipeline { p, .. }) => assert_eq!(p.shaders[0].hash, "v1"),
             _ => panic!("expected queued pipeline ahead of bg_warm"),
         }
 
         // Once higher lanes are empty and PHASES_DONE is true: skips already-asked/made,
         // pops bg1, and respects bg_warm_cap = 1 until bg_warm_done().
-        match queue.pop_with_bg(None, true, 1) {
+        match queue.pop_with_bg(None, true, 1, 1) {
             Some(Work::BgWarmUniqueMs(p)) => assert_eq!(p.shaders[0].hash, "bg1"),
             _ => panic!("expected bg1 from bg_warm lane"),
         }
-        assert!(queue.pop_with_bg(None, true, 1).is_none());
+        assert!(queue.pop_with_bg(None, true, 1, 1).is_none());
         assert_eq!(queue.bg_warm_done(), (1, 0));
 
-        match queue.pop_with_bg(None, true, 1) {
+        match queue.pop_with_bg(None, true, 1, 1) {
             Some(Work::BgWarmUniqueMs(p)) => assert_eq!(p.shaders[0].hash, "bg2"),
             _ => panic!("expected bg2 after slot freed"),
         }
         assert_eq!(queue.bg_warm_done(), (0, 0));
-        assert!(queue.pop_with_bg(None, true, 2).is_none());
+        assert!(queue.pop_with_bg(None, true, 1, 2).is_none());
     }
 
     #[test]
@@ -3572,19 +3583,22 @@ mod tests {
         assert_eq!(queue.push_bg_rolling(&promoted, ROLLING_MESH_COMPUTE), None);
 
         // Before PHASES_DONE (allow_bg = false): never pops rolling upgrades.
-        assert!(queue.pop_with_bg(None, false, 2).is_none());
+        assert!(queue.pop_with_bg(None, false, 1, 2).is_none());
+
+        // bg_rolling_cap = 0 pauses rolling upgrades completely (LARP_ROLLING_CONCURRENCY=0).
+        assert!(queue.pop_with_bg(None, true, 0, 0).is_none());
 
         // Higher-priority normal work always preempts rolling upgrades even after PHASES_DONE.
         let normal_req = pending("vertex", "req");
         assert_eq!(queue.push(&normal_req, REQUESTED), Some(true));
-        match queue.pop_with_bg(None, true, 2) {
+        match queue.pop_with_bg(None, true, 1, 2) {
             Some(Work::Pipeline { p, .. }) => assert_eq!(p.shaders[0].hash, "req"),
             _ => panic!("expected requested pipeline ahead of rolling upgrades"),
         }
 
         // Now rolling upgrades drain strictly in order: drawn -> promoted -> mesh -> tail,
         // respecting concurrency cap = 1!
-        match queue.pop_with_bg(None, true, 1) {
+        match queue.pop_with_bg(None, true, 1, 2) {
             Some(Work::BgRollingUpgrade { p, is_drawn }) => {
                 assert_eq!(p.shaders[0].hash, "drawn");
                 assert!(is_drawn);
@@ -3592,11 +3606,12 @@ mod tests {
             _ => panic!("expected drawn rolling upgrade first"),
         }
         // Concurrency cap = 1 blocks a second rolling upgrade until bg_rolling_done(),
-        // while still not starving bg_warm if needed, so check rolling doesn't pop twice:
+        // even when bg_warm_cap = 2:
         assert_eq!(queue.bg_rolling_making, 1);
+        assert!(queue.pop_with_bg(None, true, 1, 0).is_none());
         let _ = queue.bg_rolling_done();
 
-        match queue.pop_with_bg(None, true, 1) {
+        match queue.pop_with_bg(None, true, 1, 1) {
             Some(Work::BgRollingUpgrade { p, is_drawn }) => {
                 assert_eq!(p.shaders[0].hash, "promoted");
                 assert!(is_drawn);
@@ -3605,7 +3620,7 @@ mod tests {
         }
         let _ = queue.bg_rolling_done();
 
-        match queue.pop_with_bg(None, true, 1) {
+        match queue.pop_with_bg(None, true, 1, 1) {
             Some(Work::BgRollingUpgrade { p, is_drawn }) => {
                 assert_eq!(p.shaders[0].hash, "mesh");
                 assert!(!is_drawn);
@@ -3614,7 +3629,7 @@ mod tests {
         }
         let _ = queue.bg_rolling_done();
 
-        match queue.pop_with_bg(None, true, 1) {
+        match queue.pop_with_bg(None, true, 1, 1) {
             Some(Work::BgRollingUpgrade { p, is_drawn }) => {
                 assert_eq!(p.shaders[0].hash, "tail");
                 assert!(!is_drawn);
@@ -3624,11 +3639,11 @@ mod tests {
         let _ = queue.bg_rolling_done();
 
         // After rolling upgrades drain, unique-MS warm runs next.
-        match queue.pop_with_bg(None, true, 1) {
+        match queue.pop_with_bg(None, true, 1, 1) {
             Some(Work::BgWarmUniqueMs(p)) => assert_eq!(p.shaders[0].hash, "warm"),
             _ => panic!("expected bg_warm_unique_ms after rolling upgrades"),
         }
         let _ = queue.bg_warm_done();
-        assert!(queue.pop_with_bg(None, true, 2).is_none());
+        assert!(queue.pop_with_bg(None, true, 1, 2).is_none());
     }
 }
