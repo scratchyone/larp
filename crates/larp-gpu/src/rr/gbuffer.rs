@@ -6,10 +6,11 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use super::Map;
+
+const MAX_TRACKED_SIZES: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Slot {
@@ -20,17 +21,47 @@ struct Slot {
     height: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Bound {
     pub frame: u64,
     pub slots: Vec<usize>,
     pub size: [u32; 2],
 }
 
-static LATEST: Mutex<Option<Bound>> = Mutex::new(None);
+/// Latest matched G-buffer binding per distinct `(width, height)` so secondary MRT passes
+/// sharing the same format signature (e.g. 1024x1024 reflection probe / cubemap passes)
+/// never clobber the main render-size G-buffer while dynamic resolution scaling still hits.
+static LATEST: Mutex<Vec<Bound>> = Mutex::new(Vec::new());
+
+fn record_bound(entries: &mut Vec<Bound>, bound: Bound) {
+    if let Some(existing) = entries.iter_mut().find(|e| e.size == bound.size) {
+        *existing = bound;
+        return;
+    }
+    if entries.len() >= MAX_TRACKED_SIZES
+        && let Some((oldest_idx, _)) = entries.iter().enumerate().min_by_key(|(_, e)| e.frame)
+    {
+        entries.swap_remove(oldest_idx);
+    }
+    entries.push(bound);
+}
+
+fn latest_for_in(entries: &[Bound], size: [u32; 2]) -> Option<Bound> {
+    entries.iter().find(|e| e.size == size).cloned()
+}
+
+fn freshest_in(entries: &[Bound]) -> Option<Bound> {
+    entries.iter().max_by_key(|e| e.frame).cloned()
+}
+
+pub(crate) fn latest_for(size: [u32; 2]) -> Option<Bound> {
+    let entries = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+    latest_for_in(&entries, size)
+}
 
 pub(crate) fn latest() -> Option<Bound> {
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    let entries = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+    freshest_in(&entries)
 }
 
 pub(crate) fn pass_key(formats: &[u32]) -> String {
@@ -202,8 +233,19 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
     let formats: Vec<u32> = resolved.iter().map(|s| if s.resource == 0 { 0 } else { s.view_format }).collect();
     let key = pass_key(&formats);
     if want_rr && let Some(Ok(map)) = super::map() && let Some(size) = fits(&resolved, map, depth_resource != 0) {
-        static LOGGED: AtomicBool = AtomicBool::new(false);
-        if !LOGGED.swap(true, Relaxed) {
+        static LOGGED_SIZES: Mutex<Vec<[u32; 2]>> = Mutex::new(Vec::new());
+        let first_for_size = {
+            let mut logged = LOGGED_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+            if logged.contains(&size) {
+                false
+            } else {
+                if logged.len() < MAX_TRACKED_SIZES {
+                    logged.push(size);
+                }
+                true
+            }
+        };
+        if first_for_size {
             let slot_desc: Vec<(usize, u32, u32)> = resolved
                 .iter()
                 .enumerate()
@@ -211,11 +253,15 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
                 .collect();
             tracing::info!(pass = %key, ?size, slots = ?slot_desc, "Ray Reconstruction: G-buffer pass matched");
         }
-        *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Bound {
-            frame,
-            slots: resolved.iter().map(|s| s.resource).collect(),
-            size,
-        });
+        let mut entries = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+        record_bound(
+            &mut entries,
+            Bound {
+                frame,
+                slots: resolved.iter().map(|s| s.resource).collect(),
+                size,
+            },
+        );
     }
     if let Some(frames) = want_probe && crate::dlss::evaluated_count() > 0 {
         record_probe(frame, &resolved, depth_resource, depth_format, &key, frames);
@@ -264,5 +310,30 @@ mod tests {
         assert!(!looks_like_gbuffer(&small));
         let ok = [mk_slot(1, 29, 1920, 1080), mk_slot(2, 28, 1920, 1080), mk_slot(3, 28, 1920, 1080)];
         assert!(looks_like_gbuffer(&ok));
+    }
+
+    #[test]
+    fn probe_pass_at_different_size_does_not_clobber_render_gbuffer() {
+        let mut entries = Vec::new();
+        record_bound(
+            &mut entries,
+            Bound { frame: 100, slots: vec![1, 2, 3, 4, 5, 6], size: [1920, 1088] },
+        );
+        // Secondary 1024x1024 reflection probe / minimap pass bound later in the same frame:
+        record_bound(
+            &mut entries,
+            Bound { frame: 100, slots: vec![11, 12, 13, 14, 15, 16], size: [1024, 1024] },
+        );
+        let main = latest_for_in(&entries, [1920, 1088]).expect("main G-buffer preserved");
+        assert_eq!(main.slots, vec![1, 2, 3, 4, 5, 6]);
+        let probe = latest_for_in(&entries, [1024, 1024]).expect("probe entry tracked separately");
+        assert_eq!(probe.slots, vec![11, 12, 13, 14, 15, 16]);
+        // Dynamic resolution change creates a new slot without losing the previous one:
+        record_bound(
+            &mut entries,
+            Bound { frame: 101, slots: vec![21, 22, 23, 24, 25, 26], size: [1728, 972] },
+        );
+        assert_eq!(latest_for_in(&entries, [1728, 972]).unwrap().frame, 101);
+        assert_eq!(latest_for_in(&entries, [1920, 1088]).unwrap().frame, 100);
     }
 }

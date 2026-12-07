@@ -491,15 +491,34 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32) -> Option<Gu
         return fallback("colour input is not HDR");
     }
     let now = crate::queue::presented() + 1;
-    let Some(bound) = gbuffer::latest() else {
-        return fallback(&format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)));
+    let bound = match gbuffer::latest_for(render) {
+        Some(bound) if now.saturating_sub(bound.frame) <= FRESH_FRAMES => bound,
+        Some(_) => {
+            return fallback(&format!(
+                "G-buffer {} ({}x{}) not bound in the last {FRESH_FRAMES} frames",
+                gbuffer::pass_key(&map.pass),
+                render[0],
+                render[1]
+            ));
+        }
+        None => match gbuffer::latest() {
+            Some(other) if now.saturating_sub(other.frame) <= FRESH_FRAMES => {
+                return fallback(&format!(
+                    "G-buffer size {}x{} != render {}x{}",
+                    other.size[0], other.size[1], render[0], render[1]
+                ));
+            }
+            Some(_) => {
+                return fallback(&format!(
+                    "G-buffer {} not bound in the last {FRESH_FRAMES} frames",
+                    gbuffer::pass_key(&map.pass)
+                ));
+            }
+            None => {
+                return fallback(&format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)));
+            }
+        },
     };
-    if now.saturating_sub(bound.frame) > FRESH_FRAMES {
-        return fallback(&format!("G-buffer {} not bound in the last {FRESH_FRAMES} frames", gbuffer::pass_key(&map.pass)));
-    }
-    if bound.size != render {
-        return fallback(&format!("G-buffer size {}x{} != render {}x{}", bound.size[0], bound.size[1], render[0], render[1]));
-    }
     let mut held = Vec::new();
     let mut hit_tex = None;
     let mut hit_source_size = None;
