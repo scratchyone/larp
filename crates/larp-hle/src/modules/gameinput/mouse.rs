@@ -231,20 +231,38 @@ pub fn mixed_input_active_now() -> bool {
     )
 }
 
+/// Default sensitivity multiplier for synthetic (`SendInput`, `hDevice == NULL`)
+/// mouse deltas in mixed-input mode (Steam Input `absolute_mouse` trackpad/gyro).
+/// At 100% Steam sensitivity a full trackpad swipe emits ~400-600 raw counts,
+/// which at `DEFAULT_CAMERA_SENS` (0.0015 rad/count) is only ~43 deg/swipe
+/// without this 3.0x default; physical mice (`hDevice != NULL`) remain 1.0x.
+const DEFAULT_SYNTHETIC_MIXED_SENS: f32 = 3.0;
+
 /// Optional gyro/trackpad raw-mouse polish (`LARP_GYRO_SENS`, `LARP_GYRO_SMOOTH_MS`,
-/// `LARP_GYRO_DEADZONE`). Defaults to exact 1:1 passthrough (`1.0`, `0.0`, `0.0`).
+/// `LARP_GYRO_DEADZONE`). When `LARP_GYRO_SENS` is unset, synthetic `SendInput`
+/// deltas default to `DEFAULT_SYNTHETIC_MIXED_SENS` (3.0) while physical mice
+/// remain 1:1 passthrough (`1.0`, `0.0`, `0.0`).
 #[derive(Clone, Copy, Debug)]
 struct MixedMotionConfig {
-    sens: f32,
+    sens_override: Option<f32>,
     smooth_ms: f32,
     deadzone: f32,
 }
 
-fn parse_gyro_sens(raw: Option<&str>) -> f32 {
+impl MixedMotionConfig {
+    fn effective_sens(self, is_synthetic: bool) -> f32 {
+        self.sens_override.unwrap_or(if is_synthetic {
+            DEFAULT_SYNTHETIC_MIXED_SENS
+        } else {
+            1.0
+        })
+    }
+}
+
+fn parse_gyro_sens(raw: Option<&str>) -> Option<f32> {
     raw.and_then(|s| s.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite())
         .map(|v| v.clamp(0.1, 10.0))
-        .unwrap_or(1.0)
 }
 
 fn parse_gyro_smooth_ms(raw: Option<&str>) -> f32 {
@@ -264,7 +282,7 @@ fn parse_gyro_deadzone(raw: Option<&str>) -> f32 {
 fn mixed_motion_config() -> MixedMotionConfig {
     static CFG: OnceLock<MixedMotionConfig> = OnceLock::new();
     *CFG.get_or_init(|| MixedMotionConfig {
-        sens: parse_gyro_sens(std::env::var("LARP_GYRO_SENS").ok().as_deref()),
+        sens_override: parse_gyro_sens(std::env::var("LARP_GYRO_SENS").ok().as_deref()),
         smooth_ms: parse_gyro_smooth_ms(std::env::var("LARP_GYRO_SMOOTH_MS").ok().as_deref()),
         deadzone: parse_gyro_deadzone(std::env::var("LARP_GYRO_DEADZONE").ok().as_deref()),
     })
@@ -298,15 +316,23 @@ impl MixedMotionFilter {
         self.last_us = 0;
     }
 
-    fn process(&mut self, dx: i32, dy: i32, now_us: u64, cfg: MixedMotionConfig) -> (i32, i32) {
-        if cfg.sens == 1.0 && cfg.smooth_ms == 0.0 && cfg.deadzone == 0.0 {
+    fn process(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        now_us: u64,
+        cfg: MixedMotionConfig,
+        is_synthetic: bool,
+    ) -> (i32, i32) {
+        let sens = cfg.effective_sens(is_synthetic);
+        if sens == 1.0 && cfg.smooth_ms == 0.0 && cfg.deadzone == 0.0 {
             return (dx, dy);
         }
         let mag = (dx as f32).hypot(dy as f32);
         let (sx, sy) = if cfg.deadzone > 0.0 && mag <= cfg.deadzone {
             (0.0, 0.0)
         } else {
-            (dx as f32 * cfg.sens, dy as f32 * cfg.sens)
+            (dx as f32 * sens, dy as f32 * sens)
         };
         let (out_x, out_y) = if cfg.smooth_ms > 0.0 {
             let dt_ms = if self.last_us == 0 {
@@ -406,6 +432,13 @@ fn should_accept_raw_mouse(
     on_map: bool,
 ) -> bool {
     captured || (mixed_active && foreground && !settings_open && !on_map)
+}
+
+/// True when `WM_INPUT` relative deltas should pass through `MIXED_FILTER`:
+/// any uncaptured mixed-input motion, or synthetic `SendInput` (`hDevice == NULL`,
+/// e.g. Steam Input trackpad/gyro) while mixed input is active even if captured.
+fn should_apply_mixed_filter(captured: bool, mixed_active: bool, is_synthetic: bool) -> bool {
+    mixed_active && (!captured || is_synthetic)
 }
 
 fn clear_pad_cursor_hidden() {
@@ -1825,9 +1858,18 @@ pub fn camera_motion_active() -> bool {
 
 /// Consumes accumulated raw mouse deltas for additive right-stick fallback when
 /// mixed-input is active and `mousehook::camera_live()` is false (stick mode,
-/// weapon wheel, or minigames).
+/// weapon wheel, or minigames). Also refreshes map/radial-wheel caches on the
+/// 8 ms poll and drains `RAW_DX`/`RAW_DY` while `mousehook` owns camera motion.
 pub(super) fn mixed_right_stick_delta() -> (f32, f32) {
-    if !mixed_input_active_now() || crate::mousehook::camera_live() {
+    if !mixed_input_active_now() {
+        return (0.0, 0.0);
+    }
+    MAP_OPEN_HINT.store(crate::mapmouse::is_map_active(), Ordering::Relaxed);
+    LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
+    let _ = crate::mousehook::refresh_radial_wheel_cache();
+    if crate::mousehook::camera_live() {
+        RAW_DX.swap(0, Ordering::Relaxed);
+        RAW_DY.swap(0, Ordering::Relaxed);
         return (0.0, 0.0);
     }
     let dx = RAW_DX.swap(0, Ordering::AcqRel) as f32;
@@ -1935,7 +1977,7 @@ pub fn look_invert_y() -> bool {
 #[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if !mnk_enabled() || REGISTERED.swap(true, Ordering::Relaxed) {
+    if (!mnk_enabled() && !mixed_input_forced()) || REGISTERED.swap(true, Ordering::Relaxed) {
         return;
     }
     let _ = load_config();
@@ -2188,21 +2230,24 @@ pub fn handle_window_message(
         register_raw_mouse(hwnd);
     }
 
-    // Fast path for high-rate captured `WM_INPUT` packets: skip `mapmouse::is_map_active()`
-    // when the 8 ms poll recently confirmed the map is closed.
+    // Fast path for high-rate captured or mixed-input `WM_INPUT` packets: skip
+    // `mapmouse::is_map_active()` when the 8 ms poll recently confirmed the map is closed.
     let hint_fresh = {
         let last = LAST_MAP_POLL_US.load(Ordering::Acquire);
         last != 0 && super::now().saturating_sub(last) <= MAP_HINT_MAX_AGE_US
     };
     let on_map = if message == wm::WM_INPUT
-        && CAPTURED.load(Ordering::Relaxed)
+        && (CAPTURED.load(Ordering::Relaxed) || mixed_input_active_now())
         && !MAP_RELEASED.load(Ordering::Relaxed)
         && hint_fresh
         && !MAP_OPEN_HINT.load(Ordering::Relaxed)
     {
         false
     } else {
-        crate::mapmouse::is_map_active()
+        let active = crate::mapmouse::is_map_active();
+        MAP_OPEN_HINT.store(active, Ordering::Relaxed);
+        LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
+        active
     };
     if on_map {
         if CAPTURED.load(Ordering::Relaxed) {
@@ -2405,16 +2450,23 @@ pub fn handle_window_message(
             if got != u32::MAX {
                 let raw = unsafe { raw.assume_init() };
                 if raw.header.dwType == RIM_TYPEMOUSE as u32 {
+                    let is_synthetic = raw.header.hDevice.is_null();
                     let m = unsafe { raw.data.mouse };
                     if (m.usFlags & 1) == 0 {
-                        let (dx, dy) = if !captured && mixed {
-                            // Keep cursor hidden & optionally polish gyro/trackpad deltas.
-                            PAD_CURSOR_HIDDEN.store(true, Ordering::Release);
+                        let (dx, dy) = if should_apply_mixed_filter(captured, mixed, is_synthetic) {
+                            if !captured {
+                                // Keep cursor hidden while mixed-input gyro/trackpad aims.
+                                PAD_CURSOR_HIDDEN.store(true, Ordering::Release);
+                            }
+                            if is_synthetic && (m.lLastX != 0 || m.lLastY != 0) {
+                                // Keep `LARP_MIXED_INPUT=auto` alive across sustained trackpad/gyro aim.
+                                LAST_PAD_ACTIVITY_US.store(super::now(), Ordering::Release);
+                            }
                             let cfg = mixed_motion_config();
                             MIXED_FILTER
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .process(m.lLastX, m.lLastY, super::now(), cfg)
+                                .process(m.lLastX, m.lLastY, super::now(), cfg, is_synthetic)
                         } else {
                             (m.lLastX, m.lLastY)
                         };
@@ -3350,28 +3402,52 @@ mod tests {
 
     #[test]
     fn mixed_motion_filter_preserves_subcounts_and_applies_deadzone_and_smoothing() {
-        let passthrough = MixedMotionConfig { sens: 1.0, smooth_ms: 0.0, deadzone: 0.0 };
+        let default_cfg = MixedMotionConfig { sens_override: None, smooth_ms: 0.0, deadzone: 0.0 };
         let mut f = MixedMotionFilter::new();
-        assert_eq!(f.process(3, -5, 1000, passthrough), (3, -5));
+        // Physical mouse (is_synthetic = false) stays exact 1:1 passthrough.
+        assert_eq!(f.process(3, -5, 1000, default_cfg, false), (3, -5));
+        // Synthetic SendInput (hDevice == NULL, Steam Input trackpad/gyro) gets 3.0x default.
+        assert_eq!(f.process(3, -5, 2000, default_cfg, true), (9, -15));
+        assert_eq!(default_cfg.effective_sens(false), 1.0);
+        assert_eq!(default_cfg.effective_sens(true), DEFAULT_SYNTHETIC_MIXED_SENS);
+
+        // Explicit LARP_GYRO_SENS overrides both synthetic and physical mixed deltas.
+        assert_eq!(parse_gyro_sens(None), None);
+        assert_eq!(parse_gyro_sens(Some("1.0")), Some(1.0));
+        assert_eq!(parse_gyro_sens(Some("2.5")), Some(2.5));
+        let explicit_one = MixedMotionConfig {
+            sens_override: Some(1.0),
+            smooth_ms: 0.0,
+            deadzone: 0.0,
+        };
+        assert_eq!(f.process(3, -5, 3000, explicit_one, true), (3, -5));
+
+        // Filter routing: physical captured mice bypass filter; synthetic mixed always passes through.
+        assert!(!should_apply_mixed_filter(true, true, false));
+        assert!(should_apply_mixed_filter(true, true, true));
+        assert!(should_apply_mixed_filter(false, true, false));
+        assert!(should_apply_mixed_filter(false, true, true));
+        assert!(!should_apply_mixed_filter(true, false, true));
+        assert!(!should_apply_mixed_filter(false, false, true));
 
         // Fractional sensitivity (0.5) must accumulate remainders so micro-deltas never vanish.
-        let half = MixedMotionConfig { sens: 0.5, smooth_ms: 0.0, deadzone: 0.0 };
+        let half = MixedMotionConfig { sens_override: Some(0.5), smooth_ms: 0.0, deadzone: 0.0 };
         let mut f2 = MixedMotionFilter::new();
-        assert_eq!(f2.process(1, 0, 1000, half), (0, 0));
-        assert_eq!(f2.process(1, 0, 5000, half), (1, 0));
+        assert_eq!(f2.process(1, 0, 1000, half, true), (0, 0));
+        assert_eq!(f2.process(1, 0, 5000, half, true), (1, 0));
 
         // Deadzone filters 1-count sensor noise while passing intentional motion.
-        let dz = MixedMotionConfig { sens: 1.0, smooth_ms: 0.0, deadzone: 1.5 };
+        let dz = MixedMotionConfig { sens_override: Some(1.0), smooth_ms: 0.0, deadzone: 1.5 };
         let mut f3 = MixedMotionFilter::new();
-        assert_eq!(f3.process(1, 1, 1000, dz), (0, 0));
-        assert_eq!(f3.process(3, 0, 5000, dz), (3, 0));
+        assert_eq!(f3.process(1, 1, 1000, dz, true), (0, 0));
+        assert_eq!(f3.process(3, 0, 5000, dz, true), (3, 0));
 
         // Smoothing converges smoothly without dropping total displacement.
-        let sm = MixedMotionConfig { sens: 1.0, smooth_ms: 8.0, deadzone: 0.0 };
+        let sm = MixedMotionConfig { sens_override: Some(1.0), smooth_ms: 8.0, deadzone: 0.0 };
         let mut f4 = MixedMotionFilter::new();
         let mut sum_x = 0;
         for i in 0..20 {
-            let (dx, _) = f4.process(10, 0, i * 4000, sm);
+            let (dx, _) = f4.process(10, 0, i * 4000, sm, true);
             sum_x += dx;
         }
         assert!(sum_x > 150 && sum_x <= 200, "smoothed sum should track input cleanly: {sum_x}");
