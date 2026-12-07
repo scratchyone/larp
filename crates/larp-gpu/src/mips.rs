@@ -1227,61 +1227,123 @@ pub fn landed(into: Destination, ok: bool) {
 /// own ([`Ahead`]), not here: the threads that detile reads are the
 /// storage threads, sixteen of them, and all making textures at once they
 /// wait on the allocator's lock (`crate::texheap`) about five times as
-/// long as one alone. One not made yet when the drain needs it is made (or
-/// waited for) there, as before; one the host has no memory for is left
-/// unmade, its upload skipped there.
+/// long as one alone.
+///
+/// Each is given once, and at most [`EARLY_MOST`] wait to be made, or
+/// wait for their drain once made early; past that, and if there is no
+/// thread, it is left to the drain. One not made yet when the drain needs
+/// it is made (or waited for) there, as before. A making early that the
+/// host has no memory for is not kept: the drain tries again.
 fn made_ahead(hosted: &Arc<Hosted>) {
-    if hosted.made().is_some() || hosted.unmade() {
+    if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
     }
     static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
-    let maker = MAKER.get_or_init(|| {
-        Ahead::start("larp-mips-textures", |hosted: Arc<Hosted>| {
-            // (One no change or op holds any more needs none.)
-            if Arc::strong_count(&hosted) > 1 {
-                let _ = hosted.texture(crate::texevents::Maker::Thread);
-            }
-        })
-    });
-    match maker {
-        Some(maker) => maker.give(hosted.clone()),
-        // (No thread: made here.)
-        None => {
-            let _ = hosted.texture(crate::texevents::Maker::Thread);
-        }
+    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
+    let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
+    if given != Given::Queued {
+        add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
+        hosted.not_given_early();
     }
 }
 
+/// Makes the texture of one given to [`made_ahead`], on its thread.
+fn make_early(hosted: Arc<Hosted>) {
+    use crate::texevents::MadeEarly;
+    // (Given once, the queue held one reference: one no change or op holds
+    // any more needs none.)
+    if Arc::strong_count(&hosted) <= 1 {
+        add(EARLY_UNHELD, 1);
+        hosted.early_dealt_with(false);
+        return;
+    }
+    // (As many made early wait for their drain already: the drain makes
+    // this one, as it would with none made early.)
+    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+        add(EARLY_HELD_BACK, 1);
+        hosted.not_given_early();
+        return;
+    }
+    let made = hosted.make_early();
+    add(
+        match made {
+            MadeEarly::Made => EARLY_MADE,
+            MadeEarly::NotMade => EARLY_NOT_MADE,
+            MadeEarly::Already => EARLY_ALREADY,
+        },
+        1,
+    );
+    hosted.early_dealt_with(made == MadeEarly::Made);
+}
+
+/// Textures that wait to be made early, or made early wait for their
+/// drain, at most ([`made_ahead`]): bounds what making early puts on the
+/// card ahead of the drain. The drive that streamed the city in drained
+/// about 56 a frame.
+const EARLY_MOST: u64 = 256;
+
+/// What [`Ahead::give`] did with a thing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Given {
+    /// It is done after what was given before it.
+    Queued,
+    /// As many as the queue holds wait already: not taken.
+    Full,
+    /// The thread is not running: not taken.
+    Stopped,
+}
+
 /// Work given from any thread and done on one thread of its own, in the
-/// order given ([`made_ahead`]).
+/// order given, with at most a set number waiting ([`made_ahead`]).
 struct Ahead<T> {
-    to: std::sync::mpsc::Sender<T>,
+    to: std::sync::mpsc::SyncSender<T>,
+    name: &'static str,
+    /// It was said that the thread stopped.
+    stop_said: std::sync::atomic::AtomicBool,
 }
 
 impl<T: Send + 'static> Ahead<T> {
-    /// The thread, named `name`, doing `work` with each thing given;
-    /// `None`, said once, if it could not be started.
-    fn start(name: &'static str, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
-        let (to, from) = std::sync::mpsc::channel::<T>();
+    /// The thread, named `name`, doing `work` with each thing given, at
+    /// most `most` waiting; `None`, said once, if it could not be started.
+    /// A panic in `work` is said once and counted, and the thread goes on
+    /// to the next thing.
+    fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
+        let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
         let run = move || {
             larp_tracy::thread_name(name);
+            let mut panics = 0u64;
             while let Ok(thing) = from.recv() {
-                work(thing);
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
+                    panics += 1;
+                    if panics == 1 {
+                        tracing::error!("{name}: its work panicked; it goes on with the next (said once; counted)");
+                    }
+                    add(EARLY_PANICKED, 1);
+                }
             }
         };
         match std::thread::Builder::new().name(name.into()).spawn(run) {
-            Ok(_) => Some(Ahead { to }),
+            Ok(_) => Some(Ahead { to, name, stop_said: Default::default() }),
             Err(e) => {
-                tracing::warn!(error = %e, "{name}: no thread of its own: its work is done where it is given");
+                tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
                 None
             }
         }
     }
 
-    /// `thing` is done after what was given before it.
-    fn give(&self, thing: T) {
-        // (The thread runs for the run: it never drops its end.)
-        let _ = self.to.send(thing);
+    /// `thing` is done after what was given before it, if it was taken.
+    fn give(&self, thing: T) -> Given {
+        match self.to.try_send(thing) {
+            Ok(()) => Given::Queued,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => Given::Full,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                if !self.stop_said.swap(true, Relaxed) {
+                    let name = self.name;
+                    tracing::error!("{name}: its thread stopped: its work is left undone from here on (said once)");
+                }
+                Given::Stopped
+            }
+        }
     }
 }
 
@@ -2039,7 +2101,7 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod ahead_tests {
-    use super::Ahead;
+    use super::{Ahead, Given};
     use std::sync::{Arc, Mutex, mpsc};
 
     /// What threads give is done on the one thread, each giver's in the
@@ -2052,7 +2114,7 @@ mod ahead_tests {
         let (finished, all_done) = mpsc::channel();
         let ahead = {
             let done = done.clone();
-            Ahead::start("ahead-test", move |(giver, n): (usize, usize)| {
+            Ahead::start("ahead-test", 16 * 500, move |(giver, n): (usize, usize)| {
                 let mut done = done.lock().unwrap();
                 done.push((std::thread::current().id(), giver, n));
                 if done.len() == 16 * 500 {
@@ -2067,7 +2129,7 @@ mod ahead_tests {
                 let ahead = ahead.clone();
                 std::thread::spawn(move || {
                     for n in 0..500 {
-                        ahead.give((giver, n));
+                        assert_eq!(ahead.give((giver, n)), Given::Queued);
                     }
                     std::thread::current().id()
                 })
@@ -2086,6 +2148,50 @@ mod ahead_tests {
             let order: Vec<usize> = done.iter().filter(|d| d.1 == giver).map(|d| d.2).collect();
             assert_eq!(order, (0..500).collect::<Vec<_>>(), "giver {giver} in order");
         }
+    }
+
+    /// No more than the most given wait: past that a thing is not taken
+    /// (the drain makes its texture), and what was taken is still done.
+    #[test]
+    fn past_the_most_waiting_a_thing_is_not_taken() {
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (done, all_done) = mpsc::channel();
+        let ahead = Ahead::start("ahead-test-most", 2, move |n: u32| {
+            wait.lock().unwrap().recv().unwrap();
+            done.send(n).unwrap();
+        })
+        .expect("a thread");
+        let given: Vec<Given> = (0..8).map(|n| ahead.give(n)).collect();
+        // One may be taken off the queue already: at most 3 in all.
+        let queued = given.iter().filter(|&&g| g == Given::Queued).count();
+        assert!((2..=3).contains(&queued), "{given:?}");
+        assert!(given[queued..].iter().all(|&g| g == Given::Full), "{given:?}");
+        for _ in 0..queued {
+            go.send(()).unwrap();
+        }
+        let ten = std::time::Duration::from_secs(10);
+        let got: Vec<u32> = (0..queued).map(|_| all_done.recv_timeout(ten).unwrap()).collect();
+        assert_eq!(got, (0..queued as u32).collect::<Vec<_>>());
+    }
+
+    /// A panic in the work is not the thread's end: it goes on with the
+    /// next thing, and takes more.
+    #[test]
+    fn a_panic_in_the_work_does_not_stop_the_thread() {
+        let (done, all_done) = mpsc::channel();
+        let ahead = Ahead::start("ahead-test-panic", 4, move |n: u32| {
+            if n == 0 {
+                panic!("the work panics");
+            }
+            done.send(n).unwrap();
+        })
+        .expect("a thread");
+        assert_eq!(ahead.give(0), Given::Queued);
+        assert_eq!(ahead.give(1), Given::Queued);
+        assert_eq!(all_done.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), 1);
+        assert_eq!(ahead.give(2), Given::Queued);
+        assert_eq!(all_done.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), 2);
     }
 }
 
@@ -3065,7 +3171,15 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const EARLY_MADE: usize = 44;
+const EARLY_NOT_MADE: usize = 45;
+const EARLY_ALREADY: usize = 46;
+const EARLY_UNHELD: usize = 47;
+const EARLY_HELD_BACK: usize = 48;
+const EARLY_FULL: usize = 49;
+const EARLY_NO_THREAD: usize = 50;
+const EARLY_PANICKED: usize = 51;
+const COUNTS: usize = 52;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3135,6 +3249,23 @@ pub(crate) fn line(frames: f64) {
                 c[OUTSIDE_ARENA],
                 mb(OUTSIDE_BYTES),
                 c[NOTES_UNUSED],
+            );
+        }
+        if (EARLY_MADE..=EARLY_PANICKED).any(|i| c[i] > 0.0) {
+            let (undrained, most) = crate::texevents::early_undrained();
+            tracing::debug!(
+                "mip handles' textures made early per frame: made {:.2}, the host had no memory for {:.2} (left to the \
+                 drain), made already {:.2}, held by nothing {:.2}; not made early: {EARLY_MOST} made early waiting \
+                 for their drain {:.2}, the queue full {:.2}, no thread {:.2}; panics {:.2}; made early and not \
+                 drained now {undrained}, at most {most}",
+                c[EARLY_MADE],
+                c[EARLY_NOT_MADE],
+                c[EARLY_ALREADY],
+                c[EARLY_UNHELD],
+                c[EARLY_HELD_BACK],
+                c[EARLY_FULL],
+                c[EARLY_NO_THREAD],
+                c[EARLY_PANICKED],
             );
         }
         let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
