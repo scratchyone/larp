@@ -251,12 +251,13 @@ pub(crate) fn fingerprint() -> [u8; 32] {
         h.update(&[u8::from(switched_off())]);
         h.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         if let Some(Ok(map)) = FOLDER.get() {
-            let mut entries: Vec<(&(String, &'static str), &File)> = map.iter().collect();
-            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            let mut entries: Vec<(&(ReplacementHash, &'static str), &File)> = map.iter().collect();
+            entries.sort_unstable_by(|a, b| a.0.0.0.cmp(&b.0.0.0).then_with(|| a.0.1.cmp(b.0.1)));
             h.update(&(entries.len() as u64).to_le_bytes());
             for ((hash, stage), file) in entries {
-                h.update(&(hash.len() as u64).to_le_bytes());
-                h.update(hash.as_bytes());
+                let hex = format!("{:016x}", hash.0);
+                h.update(&(hex.len() as u64).to_le_bytes());
+                h.update(hex.as_bytes());
                 h.update(&(stage.len() as u64).to_le_bytes());
                 h.update(stage.as_bytes());
                 h.update(&(file.bytes.len() as u64).to_le_bytes());
