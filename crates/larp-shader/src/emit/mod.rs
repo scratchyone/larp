@@ -219,6 +219,11 @@ pub fn loop_report() -> bool {
 ///   DXIL op hoisting, pure `isHelperLane`, `FAbs`-aware & loop-`Phi` fixpoint
 ///   `FMax`/`FMin` zero-fixup elimination, `fcmp(select)` & `add(add(x,c1),c2)`
 ///   folding, and `rawBufferLoad.i32` coalescing).
+///   2097152 hot Compute shader optimizations (`SLOT_MEMORY` page-table GVN &
+///   `SLOT_SHIFTS`/`SLOT_MEMORY` hoisting, exact `lshr(or/xor/and/add)` &
+///   64-bit zext shift narrowing, power-of-two `urem`/`udiv` & `UMin` range
+///   folds, `Saturate(FMax/FMin(x,x))` & non-NaN `FMax/FMin(x,x)` folds, and
+///   cold-branch sinking of single-target-only pure instructions).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
