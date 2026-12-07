@@ -231,15 +231,80 @@ pub fn mixed_input_active_now() -> bool {
     )
 }
 
-/// Default sensitivity multiplier for synthetic (`SendInput`, `hDevice == NULL`)
-/// mouse deltas in mixed-input mode (Steam Input `absolute_mouse` trackpad/gyro).
-/// At 100% Steam sensitivity a full trackpad swipe emits ~400-600 raw counts,
-/// which at `DEFAULT_CAMERA_SENS` (0.0015 rad/count) is only ~43 deg/swipe
-/// without this 3.0x default; physical mice (`hDevice != NULL`) remain 1.0x.
+/// Default sensitivity multiplier for virtual-mouse deltas in mixed-input mode
+/// (Steam Input `absolute_mouse` trackpad/gyro). Steam Input reaches Raw Input
+/// either as synthetic `SendInput` (`hDevice == NULL`) or through a virtual HID
+/// mouse with a non-null `hDevice` (see `is_virtual_mouse_name`). At 100% Steam
+/// sensitivity a full trackpad swipe emits ~400-600 raw counts, which at
+/// `DEFAULT_CAMERA_SENS` (0.0015 rad/count) is only ~43 deg/swipe without this
+/// 3.0x default; physical mice remain 1.0x.
 const DEFAULT_SYNTHETIC_MIXED_SENS: f32 = 3.0;
 
+/// True for Raw Input device names (`RIDI_DEVICENAME`) of virtual mice that carry
+/// controller trackpad/gyro motion: Valve hardware (`VID_28DE`), Steam virtual HID,
+/// ViGEm, Remote Play / streaming hosts (RDP, Moonlight, Sunshine, Parsec).
+fn is_virtual_mouse_name(name: &str) -> bool {
+    const MARKERS: [&str; 9] = [
+        "vid_28de",
+        "steam",
+        "valve",
+        "vigem",
+        "virtual",
+        "rdp_mou",
+        "moonlight",
+        "sunshine",
+        "parsec",
+    ];
+    let lower = name.to_ascii_lowercase();
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Classifies a `WM_INPUT` mouse `hDevice` as virtual (with its device name for
+/// logging), caching the `GetRawInputDeviceInfoW` lookup per handle.
+#[cfg(windows)]
+fn virtual_mouse_info(hdevice: windows_sys::Win32::Foundation::HANDLE) -> (bool, Arc<str>) {
+    use windows_sys::Win32::UI::Input::{GetRawInputDeviceInfoW, RIDI_DEVICENAME};
+    static CACHE: OnceLock<Mutex<HashMap<usize, (bool, Arc<str>)>>> = OnceLock::new();
+    if hdevice.is_null() {
+        return (true, Arc::from("<null>"));
+    }
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .entry(hdevice as usize)
+        .or_insert_with(|| {
+            let mut len = 0u32;
+            unsafe {
+                GetRawInputDeviceInfoW(hdevice, RIDI_DEVICENAME, std::ptr::null_mut(), &mut len)
+            };
+            let mut buf = vec![0u16; len as usize];
+            let got = if len == 0 {
+                u32::MAX
+            } else {
+                unsafe {
+                    GetRawInputDeviceInfoW(
+                        hdevice,
+                        RIDI_DEVICENAME,
+                        buf.as_mut_ptr().cast(),
+                        &mut len,
+                    )
+                }
+            };
+            let name = if got == u32::MAX {
+                String::from("<unknown>")
+            } else {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                String::from_utf16_lossy(&buf[..end])
+            };
+            (is_virtual_mouse_name(&name), Arc::from(name))
+        })
+        .clone()
+}
+
+static FIRST_DELTA_LOGGED: AtomicBool = AtomicBool::new(false);
+
 /// Optional gyro/trackpad raw-mouse polish (`LARP_GYRO_SENS`, `LARP_GYRO_SMOOTH_MS`,
-/// `LARP_GYRO_DEADZONE`). When `LARP_GYRO_SENS` is unset, synthetic `SendInput`
+/// `LARP_GYRO_DEADZONE`). When `LARP_GYRO_SENS` is unset, virtual-mouse
 /// deltas default to `DEFAULT_SYNTHETIC_MIXED_SENS` (3.0) while physical mice
 /// remain 1:1 passthrough (`1.0`, `0.0`, `0.0`).
 #[derive(Clone, Copy, Debug)]
@@ -250,8 +315,8 @@ struct MixedMotionConfig {
 }
 
 impl MixedMotionConfig {
-    fn effective_sens(self, is_synthetic: bool) -> f32 {
-        self.sens_override.unwrap_or(if is_synthetic {
+    fn effective_sens(self, is_virtual: bool) -> f32 {
+        self.sens_override.unwrap_or(if is_virtual {
             DEFAULT_SYNTHETIC_MIXED_SENS
         } else {
             1.0
@@ -322,9 +387,9 @@ impl MixedMotionFilter {
         dy: i32,
         now_us: u64,
         cfg: MixedMotionConfig,
-        is_synthetic: bool,
+        is_virtual: bool,
     ) -> (i32, i32) {
-        let sens = cfg.effective_sens(is_synthetic);
+        let sens = cfg.effective_sens(is_virtual);
         if sens == 1.0 && cfg.smooth_ms == 0.0 && cfg.deadzone == 0.0 {
             return (dx, dy);
         }
@@ -435,10 +500,10 @@ fn should_accept_raw_mouse(
 }
 
 /// True when `WM_INPUT` relative deltas should pass through `MIXED_FILTER`:
-/// any uncaptured mixed-input motion, or synthetic `SendInput` (`hDevice == NULL`,
-/// e.g. Steam Input trackpad/gyro) while mixed input is active even if captured.
-fn should_apply_mixed_filter(captured: bool, mixed_active: bool, is_synthetic: bool) -> bool {
-    mixed_active && (!captured || is_synthetic)
+/// any uncaptured mixed-input motion, or a virtual mouse (`SendInput` or virtual
+/// HID, e.g. Steam Input trackpad/gyro) while mixed input is active even if captured.
+fn should_apply_mixed_filter(captured: bool, mixed_active: bool, is_virtual: bool) -> bool {
+    mixed_active && (!captured || is_virtual)
 }
 
 fn clear_pad_cursor_hidden() {
@@ -2450,15 +2515,34 @@ pub fn handle_window_message(
             if got != u32::MAX {
                 let raw = unsafe { raw.assume_init() };
                 if raw.header.dwType == RIM_TYPEMOUSE as u32 {
-                    let is_synthetic = raw.header.hDevice.is_null();
+                    let (is_virtual, device_name) = virtual_mouse_info(raw.header.hDevice);
                     let m = unsafe { raw.data.mouse };
+                    if (m.lLastX != 0 || m.lLastY != 0)
+                        && !FIRST_DELTA_LOGGED.swap(true, Ordering::Relaxed)
+                    {
+                        let filtered = should_apply_mixed_filter(captured, mixed, is_virtual);
+                        tracing::info!(
+                            hdevice_null = raw.header.hDevice.is_null(),
+                            device_name = %device_name,
+                            is_virtual,
+                            us_flags = m.usFlags,
+                            mixed_active = mixed,
+                            captured,
+                            effective_scale = if filtered {
+                                mixed_motion_config().effective_sens(is_virtual)
+                            } else {
+                                1.0
+                            },
+                            "mouse: first WM_INPUT delta"
+                        );
+                    }
                     if (m.usFlags & 1) == 0 {
-                        let (dx, dy) = if should_apply_mixed_filter(captured, mixed, is_synthetic) {
+                        let (dx, dy) = if should_apply_mixed_filter(captured, mixed, is_virtual) {
                             if !captured {
                                 // Keep cursor hidden while mixed-input gyro/trackpad aims.
                                 PAD_CURSOR_HIDDEN.store(true, Ordering::Release);
                             }
-                            if is_synthetic && (m.lLastX != 0 || m.lLastY != 0) {
+                            if is_virtual && (m.lLastX != 0 || m.lLastY != 0) {
                                 // Keep `LARP_MIXED_INPUT=auto` alive across sustained trackpad/gyro aim.
                                 LAST_PAD_ACTIVITY_US.store(super::now(), Ordering::Release);
                             }
@@ -2466,7 +2550,7 @@ pub fn handle_window_message(
                             MIXED_FILTER
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .process(m.lLastX, m.lLastY, super::now(), cfg, is_synthetic)
+                                .process(m.lLastX, m.lLastY, super::now(), cfg, is_virtual)
                         } else {
                             (m.lLastX, m.lLastY)
                         };
@@ -3401,12 +3485,32 @@ mod tests {
     }
 
     #[test]
+    fn virtual_mouse_names_are_classified() {
+        for name in [
+            r"\\?\HID#VID_28DE&PID_1205&MI_01&Col01#8&1a2b3c4d&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
+            r"\\?\HID#VID_28DE&PID_1302&MI_02#9&2b3c4d5e&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
+            r"\\?\Root#RDP_MOU#0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
+            r"\\?\ROOT#HIDCLASS#0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}\ViGEmBus",
+            "Steam Virtual Mouse",
+        ] {
+            assert!(is_virtual_mouse_name(name), "{name}");
+        }
+        for name in [
+            r"\\?\HID#VID_046D&PID_C539&MI_01&Col01#8&3f2e1d0c&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
+            r"\\?\HID#VID_1532&PID_0084&MI_00#7&2a1b0c9d&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
+            "<unknown>",
+        ] {
+            assert!(!is_virtual_mouse_name(name), "{name}");
+        }
+    }
+
+    #[test]
     fn mixed_motion_filter_preserves_subcounts_and_applies_deadzone_and_smoothing() {
         let default_cfg = MixedMotionConfig { sens_override: None, smooth_ms: 0.0, deadzone: 0.0 };
         let mut f = MixedMotionFilter::new();
-        // Physical mouse (is_synthetic = false) stays exact 1:1 passthrough.
+        // Physical mouse (is_virtual = false) stays exact 1:1 passthrough.
         assert_eq!(f.process(3, -5, 1000, default_cfg, false), (3, -5));
-        // Synthetic SendInput (hDevice == NULL, Steam Input trackpad/gyro) gets 3.0x default.
+        // Virtual mouse (NULL SendInput or Steam virtual HID trackpad/gyro) gets 3.0x default.
         assert_eq!(f.process(3, -5, 2000, default_cfg, true), (9, -15));
         assert_eq!(default_cfg.effective_sens(false), 1.0);
         assert_eq!(default_cfg.effective_sens(true), DEFAULT_SYNTHETIC_MIXED_SENS);
@@ -3422,7 +3526,7 @@ mod tests {
         };
         assert_eq!(f.process(3, -5, 3000, explicit_one, true), (3, -5));
 
-        // Filter routing: physical captured mice bypass filter; synthetic mixed always passes through.
+        // Filter routing: physical captured mice bypass filter; virtual mixed always passes through.
         assert!(!should_apply_mixed_filter(true, true, false));
         assert!(should_apply_mixed_filter(true, true, true));
         assert!(should_apply_mixed_filter(false, true, false));
