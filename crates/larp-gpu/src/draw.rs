@@ -3065,6 +3065,18 @@ impl State {
         Prepare::Ready
     }
 
+    /// Whether a change told since `stamp` met a range recorded for the
+    /// vertex (`index` false) or index buffers. Every change of what
+    /// `shadow::find` answers for an address is told with its range
+    /// (`descriptor::stage::changed`), so a count that moved without
+    /// meeting any recorded range leaves each answer as it was; a log
+    /// overflow or overlapping range returns `true` conservatively.
+    fn recorded_met(&self, stamp: u64, index: bool) -> bool {
+        self.input_copies.iter().filter(|c| c.0 == index).any(|c| {
+            crate::descriptor::stage::met_since(stamp, (c.2, c.2.saturating_add(c.3.max(1))))
+        })
+    }
+
     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
     /// for an indexed draw, the index buffer, on the host list, each brought
     /// up to date when the list is submitted. Recorded where the title set
@@ -3078,8 +3090,33 @@ impl State {
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
         let index_key = (at.0, at.1, at.2, 0);
-        let vertex_stands = self.input_vertex == Some(vertex_key);
-        let index_stands = !indexed || self.input_index == Some(index_key);
+        let vertex_stands = match self.input_vertex {
+            Some((refresh, stamp, frame, wanted)) if refresh == at.0 && frame == at.2 && wanted == slots => {
+                if stamp == at.1 {
+                    true
+                } else if self.recorded_met(stamp, false) {
+                    false
+                } else {
+                    self.input_vertex = Some(vertex_key);
+                    true
+                }
+            }
+            _ => false,
+        };
+        let index_stands = !indexed
+            || match self.input_index {
+                Some((refresh, stamp, frame, wanted)) if refresh == at.0 && frame == at.2 && wanted == 0 => {
+                    if stamp == at.1 {
+                        true
+                    } else if self.recorded_met(stamp, true) {
+                        false
+                    } else {
+                        self.input_index = Some(index_key);
+                        true
+                    }
+                }
+                _ => false,
+            };
         // What stands: its copies' use noted.
         for (index, shadow, address, len) in &self.input_copies {
             let (stands, who) = if *index { (indexed && index_stands, Who::Index) } else { (vertex_stands, Who::Vertex) };
