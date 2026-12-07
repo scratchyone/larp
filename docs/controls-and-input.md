@@ -36,6 +36,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Pause / Map** | `Esc` / `P` / `M` | Menu / Start |
 | **Larp Settings Menu** | **`F10`** | — |
 | **Larp Performance Overlay** (cycles off → compact → detailed) | **`F9`** | — |
+| **One-frame GPU profile** (times every pass and shader of the next frame; table in the log and `logs/gpu-profile-latest.txt`) | **`F11`** (`LARP_GPU_PROFILE_KEY`) | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Controls profiles

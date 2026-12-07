@@ -10191,7 +10191,10 @@ impl Host {
         let _active = ActiveGuard::enter(&RUN_OWN_ACTIVE);
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
-            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+            let list: ID3D12CommandList = list.cast()?;
+            crate::gpuprof::around(&self.device, &self.queues[crate::queues::GRAPHICS], "frame generation (larp DLSS-G / FSR)", || {
+                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list)]);
+            });
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
         }
         self.card_sent(crate::queues::GRAPHICS);
@@ -14012,6 +14015,7 @@ impl Meter {
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        crate::gpuprof::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -15095,7 +15099,9 @@ impl Host {
                     };
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height], sl_hudless, sl_ui, p.hwnd);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                crate::gpuprof::around(&self.device, &self.queues[crate::queues::GRAPHICS], "present: swap chain Present (Streamline DLSS-G inside when on)", || {
+                    presented(p.swap_chain.Present(0, present_flags()));
+                });
                 if streamline {
                     crate::slfg::after_present();
                 }

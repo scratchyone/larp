@@ -261,6 +261,18 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
 
 #[cfg(test)]
 #[test]
+fn gpu_profile_key_defaults_to_f11_and_follows_the_variable() {
+    assert_eq!(profile_key_from(None), Some(0x7A));
+    assert_eq!(profile_key_from(Some("  ")), Some(0x7A));
+    assert_eq!(profile_key_from(Some("F12")), Some(0x7B));
+    assert_eq!(profile_key_from(Some("f8")), Some(0x77));
+    assert_eq!(profile_key_from(Some("none")), None);
+    assert_eq!(profile_key_from(Some("OFF")), None);
+    assert_eq!(profile_key_from(Some("no such key")), Some(0x7A));
+}
+
+#[cfg(test)]
+#[test]
 fn mixed_input_adds_gyro_stick_delta_without_overwriting_right_stick() {
     let coarse = PadState {
         right_x: 0.4,
@@ -424,6 +436,45 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     }
     keys.retain(|k| k.virtual_key != F9);
     keys
+}
+
+/// The one-frame GPU profile's key (`larp_gpu::gpuprof`): F11, or the key
+/// `LARP_GPU_PROFILE_KEY` names (`none`: no key). F8 is not free: it
+/// cycles the vehicle camera's auto-centre, and the pass recorder in a
+/// diagnostics build. A press arms a capture of the next frame. The title
+/// is not given the key.
+fn profile_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    static KEY: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(key) = *KEY.get_or_init(|| profile_key_from(std::env::var("LARP_GPU_PROFILE_KEY").ok().as_deref())) else {
+        return keys;
+    };
+    let held = keys.iter().any(|k| k.virtual_key == key);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        larp_gpu::gpuprof::arm();
+    }
+    keys.retain(|k| k.virtual_key != key);
+    keys
+}
+
+/// The profile's key from `LARP_GPU_PROFILE_KEY`: unset or empty F11,
+/// `none`/`off`/`0` none, else the key it names (F11 if it names none).
+fn profile_key_from(value: Option<&str>) -> Option<u8> {
+    const F11: u8 = 0x7A;
+    let value = value.map(str::trim).unwrap_or("");
+    if value.is_empty() {
+        return Some(F11);
+    }
+    if ["none", "off", "0", "unbound"].iter().any(|v| value.eq_ignore_ascii_case(v)) {
+        return None;
+    }
+    match mouse::parse_vk(value) {
+        Some(key) => Some(key),
+        None => {
+            tracing::warn!(value, "gpu_profile: LARP_GPU_PROFILE_KEY names no key; F11 it is");
+            Some(F11)
+        }
+    }
 }
 
 /// Diagnostics: F7 captures the next frame with its targets
@@ -865,6 +916,7 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
+        let keys = profile_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();

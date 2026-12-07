@@ -87,7 +87,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -109,10 +109,11 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
-/// Whether lists take timestamps at all in this run.
+/// Whether lists take timestamps at all now: in this run, or for the
+/// one-frame capture (`crate::gpuprof`).
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || times() || crate::gpuprof::active()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -173,6 +174,10 @@ struct Stamps {
 struct Mark {
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    /// For the capture: the draws, dispatches or commands recorded under
+    /// it, and what a draw's or dispatch's pipeline and targets are.
+    calls: u32,
+    info: Option<Box<crate::gpuprof::Info>>,
 }
 
 #[derive(Default)]
@@ -189,6 +194,9 @@ struct Marks {
     /// The close measured its read-back ([`PROBE_EVERY`]): one more
     /// timestamp is behind those, taken after a read-back.
     probed: bool,
+    /// The recording is captured (`crate::gpuprof`): its timestamps are
+    /// the capture's heap's, not `stamps`.
+    capture: Option<crate::gpuprof::Slots>,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -200,6 +208,10 @@ pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
     marks: Mutex<Marks>,
+    /// The recording is captured (`Marks::capture`).
+    capturing: AtomicBool,
+    /// Calls under the last mark so far (captured recordings).
+    calls: AtomicU32,
 }
 
 impl OnList {
@@ -207,14 +219,18 @@ impl OnList {
         self.marks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// For a list taken into use again.
+    /// For a list taken into use again. Off, with no mark taken since
+    /// the last reset (a capture's ended), nothing.
     pub(crate) fn reset(&self) {
-        if !on() {
+        if !on() && self.key.load(Ordering::Relaxed) == 0 {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        self.capturing.store(false, Ordering::Relaxed);
+        self.calls.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
+        m.capture = None;
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
 }
@@ -263,10 +279,64 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     if !on() {
         return;
     }
+    mark_info(list, what, name, || None);
+}
+
+/// [`mark`], on: with what a captured recording keeps of the mark.
+fn mark_info(
+    list: &HostList,
+    what: u64,
+    name: impl FnOnce() -> Cow<'static, str>,
+    info: impl FnOnce() -> Option<crate::gpuprof::Info>,
+) {
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+        marked(&list.list, &list.zones, key, scope, name(), info);
+    }
+    if list.zones.capturing.load(Ordering::Relaxed) {
+        list.zones.calls.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Before a draw or dispatch through `p` is recorded into `list`, bound to
+/// the targets `targets_key` (draws): its mark. By pipeline for
+/// dispatches, and for draws with the sums on; else by targets. A
+/// captured recording marks draws by both, and keeps the pipeline's
+/// programs and the targets' size.
+#[inline(always)]
+pub(crate) fn draw(
+    list: &HostList,
+    p: &crate::pipeline::host::HostPipeline,
+    compute: bool,
+    targets_key: u64,
+    targets: impl FnOnce() -> Cow<'static, str>,
+) {
+    if !on() {
+        return;
+    }
+    if list.zones.capturing.load(Ordering::Relaxed) {
+        let key = p.pso.as_raw() as u64 ^ if compute { 0 } else { targets_key.rotate_left(29) };
+        mark_info(list, key, || pipeline(p), || {
+            Some(crate::gpuprof::Info::of(p, (!compute).then(|| targets().into_owned())))
+        });
+    } else if compute || draws_by_pipeline() {
+        mark(list, p.pso.as_raw() as u64, || pipeline(p));
+    } else {
+        mark(list, targets_key | 2, targets);
+    }
+}
+
+/// Before title work of kind `name` that no draw or dispatch is (a copy,
+/// a clear, a resolve) is recorded into `list`: a mark of its own, in a
+/// captured recording only.
+#[inline(always)]
+pub(crate) fn captured(list: &HostList, name: &'static str) {
+    if !on() {
+        return;
+    }
+    if list.zones.capturing.load(Ordering::Relaxed) {
+        mark_info(list, name.as_ptr() as u64, || Cow::Borrowed(name), || None);
     }
 }
 
@@ -283,29 +353,53 @@ fn marked(
     key: u64,
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    info: impl FnOnce() -> Option<crate::gpuprof::Info>,
 ) {
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
-        if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit() as u32 + 2);
-            m.on = m.stamps.is_some();
+        if crate::gpuprof::recording() {
+            m.capture = Some(crate::gpuprof::Slots::open());
+            m.on = true;
+            zones.capturing.store(true, Ordering::Relaxed);
+            zones.calls.store(0, Ordering::Relaxed);
+        } else {
+            if m.capture.take().is_some() {
+                zones.capturing.store(false, Ordering::Relaxed);
+            }
+            m.on = times() || larp_tracy::connected();
+            if m.on && m.stamps.is_none() {
+                m.stamps = stamps(limit() as u32 + 2);
+                m.on = m.stamps.is_some();
+            }
         }
     }
     if !m.on {
+        return;
+    }
+    let at = m.marks.len() as u32;
+    if let Some(slots) = &mut m.capture {
+        // Room for this mark's timestamp and the close's behind it.
+        if !slots.current() || !slots.room(at + 1) {
+            return;
+        }
+        slots.stamp(list, at);
+        let calls = zones.calls.swap(0, Ordering::Relaxed);
+        if let Some(last) = m.marks.last_mut() {
+            last.calls += calls;
+        }
+        m.marks.push(Mark { scope, name, calls: 0, info: info().map(Box::new) });
         return;
     }
     if m.marks.len() == limit() {
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    let at = m.marks.len() as u32;
     if let Some(stamps) = &m.stamps {
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name });
+    m.marks.push(Mark { scope, name, calls: 0, info: None });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -322,6 +416,19 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let mut m = zones.marks();
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
+        return;
+    }
+    if let Some(slots) = &m.capture {
+        if slots.current() {
+            // [`marked`] left room for this one.
+            slots.stamp(list, count);
+            slots.resolve(list, count + 1);
+            let calls = zones.calls.swap(0, Ordering::Relaxed);
+            if let Some(last) = m.marks.last_mut() {
+                last.calls += calls;
+            }
+            (m.closed, m.probed) = (count as usize + 1, false);
+        }
         return;
     }
     let Some(stamps) = &m.stamps else {
@@ -373,6 +480,8 @@ pub(crate) struct Layer {
     /// Sent ahead: how it was sent, a submission of its own. Among the
     /// submission's lists, it is sent as they are.
     sent: Sending,
+    /// Its work's name.
+    name: &'static str,
 }
 
 thread_local! {
@@ -392,7 +501,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() || !(times() || larp_tracy::connected() || crate::gpuprof::recording()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -405,13 +514,14 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
             };
             let zones = OnList::default();
             zones.marks().stamps = Some(stamps);
-            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default(), name }
         }
     };
     layer.zones.reset();
     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
+    layer.name = name;
+    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name), || None);
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -557,6 +667,9 @@ pub(crate) fn layers_unread() {
     }
     SENT.take();
     let layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    for layer in &layers {
+        layer.zones.reset();
+    }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(layers);
 }
 
@@ -571,7 +684,7 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
     let n = layers.iter().take_while(|l| l.at.unwrap_or(0) <= run).count();
     let done: Vec<Layer> = layers.drain(..n).collect();
     for layer in &done {
-        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
+        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent }, layer.name);
     }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
 }
@@ -617,18 +730,51 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
     if !on() {
         return;
     }
-    landed_on(queue, &list.zones, sent);
+    landed_on(queue, &list.zones, sent, "title");
 }
 
 /// [`landed`] for a list whose marks are `zones`.
-fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
-    let m = zones.marks();
-    let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
-        return;
+fn landed_on(queue: usize, zones: &OnList, sent: Sending, what: &'static str) {
+    let mut guard = zones.marks();
+    let m = &mut *guard;
+    let captured;
+    let t: &[u64] = if let Some(slots) = &mut m.capture {
+        // A list run again lands again: read at its first landing only.
+        let first = slots.done();
+        let read = (first && slots.current() && m.closed != 0 && m.closed == m.marks.len() + 1)
+            .then(|| slots.read(m.closed as u32))
+            .flatten();
+        let Some(read) = read else {
+            return;
+        };
+        captured = read;
+        let stretches = m
+            .marks
+            .iter_mut()
+            .enumerate()
+            .map(|(k, mark)| {
+                let info = mark.info.take();
+                crate::gpuprof::report::Stretch {
+                    name: mark.name.clone().into_owned(),
+                    kind: info.as_ref().map(|i| i.kind),
+                    pass: info.as_ref().and_then(|i| i.pass.clone()),
+                    programs: info.map(|i| i.programs).unwrap_or_default(),
+                    calls: mark.calls,
+                    start: captured[k],
+                    end: captured[k + 1],
+                }
+            })
+            .collect();
+        crate::gpuprof::landed(queue, what, stretches);
+        &captured
+    } else {
+        let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
+            return;
+        };
+        // SAFETY: the mapped buffer the list's run copied `closed` timestamps
+        // into; the run is over.
+        unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) }
     };
-    // SAFETY: the mapped buffer the list's run copied `closed` timestamps
-    // into; the run is over.
-    let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that

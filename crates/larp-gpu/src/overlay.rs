@@ -251,6 +251,34 @@ pub(crate) fn hide_top() {
     take_away(Place::Top);
 }
 
+/// A one-line note in the middle of the top, unless a panel shows there
+/// (the pipelines' progress): the number to hide it by ([`hide_top_if`]).
+pub(crate) fn toast_at_top(text: &str) -> Option<u64> {
+    let slot = &SLOTS[Place::Top as usize];
+    let mut panel = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.shown.load(Ordering::Acquire) {
+        return None;
+    }
+    let columns = larp_core::i18n::display_width(text) as u16;
+    let toast = Panel { columns, rows: vec![Row { band: Band::Plain, spans: vec![Span { column: 0, text: text.to_owned(), tone: Tone::Value }] }] }
+        .fit(columns);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+    *panel = Some((number, Content::Panel(toast)));
+    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    slot.shown.store(true, Ordering::Release);
+    SHOWN.store(true, Ordering::Release);
+    Some(number)
+}
+
+/// Hides the top's panel if it is still the one numbered `number`.
+pub(crate) fn hide_top_if(number: u64) {
+    let slot = &SLOTS[Place::Top as usize];
+    let panel = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+    if panel.as_ref().is_some_and(|(n, _)| *n == number) {
+        take_away(Place::Top);
+    }
+}
+
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)

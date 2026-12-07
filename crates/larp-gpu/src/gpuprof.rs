@@ -1,0 +1,605 @@
+//! The one-frame GPU profile: a key (F11 by default, `larp_hle`'s
+//! gameinput; `LARP_GPU_PROFILE_KEY` names another or `none`) arms it
+//! ([`arm`]), and the lists recorded between the next two presents take
+//! card timestamps wherever their work becomes another kind: draws into
+//! another set of targets or through another pipeline, dispatches of
+//! another program, the title's copies, clears and resolves, and the
+//! layer's own work (ray-tracing structure builds, DLSS SR and RR, NIS,
+//! uploads, the present's copy). They are `crate::cardzones`' marks,
+//! taken by pipeline and targets together for the capture, on the
+//! direct and the async compute queue (the copy queue takes none: see
+//! `crate::cardzones`). The present call itself, which under Streamline
+//! holds its frame generation, and larp's own frame generation lists are
+//! bracketed by a timestamp on the direct queue before and after
+//! ([`around`]).
+//!
+//! The timestamps go into one query heap of [`STAMPS`] and one read-back
+//! buffer, made at the first capture and kept: lists take them in
+//! [`CHUNK`]s, so a list's run of them stays whole for its resolve. A
+//! frame with more marks than that keeps the work of the marks past it in
+//! the mark before (counted). Nothing waits: each list's values are read
+//! when its flight lands (`crate::cardzones::landed`), and a few frames
+//! later ([`SETTLE`], or [`GIVE_UP`] with lists still out) the tables
+//! ([`report`]) go to the log and to `gpu-profile-latest.txt` beside it.
+//!
+//! Off, a mark reads [`active`] once (behind `crate::cardzones`' own
+//! check) and a present reads one flag ([`frame`]).
+
+pub(crate) mod report;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+/// Timestamps of a capture: 2048 two-ended spans' worth, or 4095 marks
+/// in a row.
+pub(crate) const STAMPS: u32 = 4096;
+/// Timestamps a list takes of the heap at a time.
+pub(crate) const CHUNK: u32 = 32;
+/// Presents after the captured frame before its values are read, when
+/// every captured list has landed.
+const SETTLE: u64 = 3;
+/// Presents after which the values are read whatever is still out.
+const GIVE_UP: u64 = 30;
+/// How long the toast shows.
+const TOAST: Duration = Duration::from_secs(2);
+
+/// A capture is asked for at the next present.
+static ARMED: AtomicBool = AtomicBool::new(false);
+/// Lists whose first mark comes now are captured.
+static RECORDING: AtomicBool = AtomicBool::new(false);
+/// From the capture's start until its values are read: marks are taken.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Something for [`frame`] to do at a present.
+static WAKE: AtomicBool = AtomicBool::new(false);
+/// The capture's number: lists of an earlier one are told apart.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// The next free timestamp of the heap.
+static NEXT: AtomicU32 = AtomicU32::new(0);
+/// Captured lists not yet landed, nor dropped.
+static OPEN: AtomicU64 = AtomicU64::new(0);
+/// Marks no timestamp was left for.
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether marks are taken for a capture (from its start until it is read).
+#[inline(always)]
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Relaxed)
+}
+
+/// Whether a list starting now is captured.
+#[inline(always)]
+pub(crate) fn recording() -> bool {
+    RECORDING.load(Relaxed)
+}
+
+/// Asks for the next frame to be captured (the key). Ignored while a
+/// capture is still being read back.
+pub fn arm() {
+    if ACTIVE.load(Relaxed) || ARMED.swap(true, Relaxed) {
+        tracing::info!("gpu_profile: a capture is still being read back; key ignored");
+        return;
+    }
+    WAKE.store(true, Relaxed);
+    tracing::info!("gpu_profile: armed for next frame");
+    toast("gpu_profile: armed for next frame");
+}
+
+// ----------------------------------------------------------------------------
+// The heap
+
+struct Pool {
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+    /// `back`, mapped for as long as it lives.
+    at: *mut u64,
+}
+
+// SAFETY: the pointer is into a mapped buffer the pool owns; it is
+// written by the card and read once a list that resolved into it ran.
+unsafe impl Send for Pool {}
+unsafe impl Sync for Pool {}
+
+static POOL: OnceLock<Option<Pool>> = OnceLock::new();
+
+/// The pool, made at the first capture only.
+fn made() -> Option<&'static Pool> {
+    POOL.get().and_then(Option::as_ref)
+}
+
+fn make_pool() -> Option<&'static Pool> {
+    POOL.get_or_init(|| {
+        let made = new_pool();
+        if made.is_none() {
+            tracing::warn!("gpu_profile: no timestamp heap could be made; nothing is captured");
+        }
+        made
+    })
+    .as_ref()
+}
+
+fn new_pool() -> Option<Pool> {
+    let device = &crate::host::host()?.device;
+    let mut heap: Option<ID3D12QueryHeap> = None;
+    let mut back: Option<ID3D12Resource> = None;
+    let readback = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: u64::from(STAMPS) * 8,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut at = std::ptr::null_mut();
+    // SAFETY: plain object creation; a read-back buffer may stay mapped.
+    unsafe {
+        device
+            .CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    Count: STAMPS,
+                    NodeMask: 0,
+                },
+                &mut heap,
+            )
+            .ok()?;
+        device
+            .CreateCommittedResource(
+                &readback,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut back,
+            )
+            .ok()?;
+        back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+    }
+    crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
+    Some(Pool {
+        heap: heap?,
+        back: back?,
+        at: at.cast(),
+    })
+}
+
+/// A captured list's timestamps: its `i`-th is at `chunks[i / CHUNK] + i % CHUNK`.
+#[derive(Default)]
+pub(crate) struct Slots {
+    generation: u64,
+    chunks: Vec<u32>,
+    landed: bool,
+}
+
+impl Slots {
+    /// For a list whose first mark comes during the capture.
+    pub(crate) fn open() -> Slots {
+        OPEN.fetch_add(1, Relaxed);
+        Slots {
+            generation: GENERATION.load(Relaxed),
+            chunks: Vec::new(),
+            landed: false,
+        }
+    }
+
+    /// Whether the capture the list was taken for is still the one read.
+    pub(crate) fn current(&self) -> bool {
+        ACTIVE.load(Relaxed) && self.generation == GENERATION.load(Relaxed)
+    }
+
+    fn slot(&self, i: u32) -> u32 {
+        self.chunks[(i / CHUNK) as usize] + i % CHUNK
+    }
+
+    /// Room for timestamp `i` (taking chunks of the heap); false when the
+    /// heap is used up (the mark is counted as dropped).
+    pub(crate) fn room(&mut self, i: u32) -> bool {
+        while self.chunks.len() as u32 * CHUNK <= i {
+            let base = NEXT.fetch_add(CHUNK, Relaxed);
+            if base.saturating_add(CHUNK) > STAMPS {
+                DROPPED.fetch_add(1, Relaxed);
+                return false;
+            }
+            self.chunks.push(base);
+        }
+        true
+    }
+
+    /// Timestamp `i` into the open `list` (after [`Slots::room`]).
+    pub(crate) fn stamp(&self, list: &ID3D12GraphicsCommandList, i: u32) {
+        if let Some(pool) = made() {
+            // SAFETY: an open list and the pool's heap, at a slot of this list's own.
+            unsafe { list.EndQuery(&pool.heap, D3D12_QUERY_TYPE_TIMESTAMP, self.slot(i)) };
+        }
+    }
+
+    /// The list's first `count` timestamps into the read-back buffer, at
+    /// their slots, chunk by chunk.
+    pub(crate) fn resolve(&self, list: &ID3D12GraphicsCommandList, count: u32) {
+        let Some(pool) = made() else {
+            return;
+        };
+        for (c, &base) in self.chunks.iter().enumerate() {
+            let used = count.saturating_sub(c as u32 * CHUNK).min(CHUNK);
+            if used == 0 {
+                break;
+            }
+            // SAFETY: an open list, the pool's heap and read-back buffer,
+            // slots of this list's own that it wrote.
+            unsafe {
+                list.ResolveQueryData(
+                    &pool.heap,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    base,
+                    used,
+                    &pool.back,
+                    u64::from(base) * 8,
+                );
+            }
+        }
+    }
+
+    /// The first `count` values, once the list ran; `None` if one was not
+    /// written (still zero).
+    pub(crate) fn read(&self, count: u32) -> Option<Vec<u64>> {
+        let pool = made()?;
+        let t: Vec<u64> = (0..count)
+            // SAFETY: inside the mapped buffer; the list that resolved into it ran.
+            .map(|i| unsafe { pool.at.add(self.slot(i) as usize).read_volatile() })
+            .collect();
+        t.iter().all(|&v| v != 0).then_some(t)
+    }
+
+    /// The list landed ([`landed`]) or will not: whether this is the
+    /// first time it is told.
+    pub(crate) fn done(&mut self) -> bool {
+        if self.landed {
+            return false;
+        }
+        self.landed = true;
+        if self.generation == GENERATION.load(Relaxed) {
+            let _ = OPEN.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1));
+        }
+        true
+    }
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        let _ = self.done();
+    }
+}
+
+/// What a draw's or dispatch's mark holds beside its name.
+pub(crate) struct Info {
+    pub(crate) kind: report::Kind,
+    pub(crate) pass: Option<String>,
+    pub(crate) programs: Vec<(&'static str, String)>,
+}
+
+impl Info {
+    pub(crate) fn of(p: &crate::pipeline::host::HostPipeline, pass: Option<String>) -> Info {
+        let kind = if p.compute {
+            report::Kind::Compute
+        } else if p.mesh {
+            report::Kind::Mesh
+        } else {
+            report::Kind::Vertex
+        };
+        let programs = p
+            .stages
+            .iter()
+            .map(|s| (tag(s.shader.stage), s.shader.hash.clone()))
+            .collect();
+        Info {
+            kind,
+            pass,
+            programs,
+        }
+    }
+}
+
+/// A stage's short name.
+pub(crate) fn tag(stage: &str) -> &'static str {
+    match stage {
+        "vertex" => "vs",
+        "pixel" => "ps",
+        "mesh" => "ms",
+        "amplification" => "as",
+        "compute" => "cs",
+        "hull" => "hs",
+        "domain" => "ds",
+        "geometry" => "gs",
+        _ => "?",
+    }
+}
+
+/// A captured list landed on host queue `queue`: its stretches.
+pub(crate) fn landed(queue: usize, list: &'static str, stretches: Vec<report::Stretch>) {
+    let mut state = lock();
+    if state.phase != Phase::Idle {
+        state.runs.push(report::Run {
+            queue,
+            list,
+            stretches,
+        });
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Brackets of the direct queue
+
+/// Runs `f`, which sends work to the direct queue `queue`, between two
+/// timestamps on it when the frame is captured; the stretch goes under
+/// `name`.
+pub(crate) fn around<R>(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    name: &'static str,
+    f: impl FnOnce() -> R,
+) -> R {
+    if !RECORDING.load(Relaxed) {
+        return f();
+    }
+    let mut slots = Slots {
+        generation: GENERATION.load(Relaxed),
+        chunks: Vec::new(),
+        landed: true,
+    };
+    let pairs = if slots.room(1) {
+        [stamp_list(device, &slots, 0), stamp_list(device, &slots, 1)]
+    } else {
+        [None, None]
+    };
+    let send = |pair: &Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>| {
+        if let Some((_, list)) = pair
+            && let Ok(list) = windows::core::Interface::cast::<ID3D12CommandList>(list)
+        {
+            // SAFETY: a closed list and our queue.
+            unsafe { queue.ExecuteCommandLists(&[Some(list)]) };
+        }
+    };
+    send(&pairs[0]);
+    let out = f();
+    send(&pairs[1]);
+    if pairs.iter().all(Option::is_some) {
+        lock().brackets.push(Bracket {
+            name,
+            slots,
+            lists: pairs.into_iter().flatten().collect(),
+        });
+    }
+    out
+}
+
+fn stamp_list(
+    device: &ID3D12Device,
+    slots: &Slots,
+    i: u32,
+) -> Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+    // SAFETY: plain object creation and recording into the new list.
+    unsafe {
+        let allocator: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .ok()?;
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            .ok()?;
+        let pool = made()?;
+        let slot = slots.slot(i);
+        list.EndQuery(&pool.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot);
+        list.ResolveQueryData(
+            &pool.heap,
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            slot,
+            1,
+            &pool.back,
+            u64::from(slot) * 8,
+        );
+        list.Close().ok()?;
+        Some((allocator, list))
+    }
+}
+
+/// Two timestamps around work sent to the direct queue, and the lists
+/// that took them (kept until they are read).
+struct Bracket {
+    name: &'static str,
+    slots: Slots,
+    lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+}
+
+// ----------------------------------------------------------------------------
+// The capture
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    /// Lists starting now are captured, until the next present.
+    Recording,
+    /// Waiting for the captured lists to land.
+    Settling,
+}
+
+struct State {
+    phase: Phase,
+    frame: u64,
+    presents: u64,
+    runs: Vec<report::Run>,
+    brackets: Vec<Bracket>,
+    /// Bracket lists not read back when their capture was: kept alive
+    /// rather than released while the card may still run them.
+    unread: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    toast: Option<(u64, Instant)>,
+}
+
+// SAFETY: the COM objects are free-threaded.
+unsafe impl Send for State {}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    phase: Phase::Idle,
+    frame: 0,
+    presents: 0,
+    runs: Vec::new(),
+    brackets: Vec::new(),
+    unread: Vec::new(),
+    toast: None,
+});
+
+fn lock() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn toast(text: &str) {
+    let number = crate::overlay::toast_at_top(text);
+    let mut state = lock();
+    state.toast = number.map(|n| (n, Instant::now()));
+    if number.is_some() {
+        WAKE.store(true, Relaxed);
+    }
+}
+
+/// At each present.
+#[inline(always)]
+pub(crate) fn frame() {
+    if WAKE.load(Relaxed) {
+        turn(crate::frame::current());
+    }
+}
+
+fn turn(frame: u64) {
+    let mut state = lock();
+    if let Some((number, at)) = state.toast
+        && at.elapsed() >= TOAST
+    {
+        crate::overlay::hide_top_if(number);
+        state.toast = None;
+    }
+    match state.phase {
+        Phase::Idle if ARMED.swap(false, Relaxed) => {
+            let Some(pool) = make_pool() else {
+                return;
+            };
+            // SAFETY: the mapped read-back buffer; no list of a capture
+            // writes into it now.
+            unsafe { std::ptr::write_bytes(pool.at, 0, STAMPS as usize) };
+            GENERATION.fetch_add(1, Relaxed);
+            NEXT.store(0, Relaxed);
+            OPEN.store(0, Relaxed);
+            DROPPED.store(0, Relaxed);
+            state.runs.clear();
+            state.brackets.clear();
+            (state.phase, state.frame, state.presents) = (Phase::Recording, frame, 0);
+            ACTIVE.store(true, Relaxed);
+            RECORDING.store(true, Relaxed);
+        }
+        Phase::Idle => {}
+        Phase::Recording => {
+            RECORDING.store(false, Relaxed);
+            state.phase = Phase::Settling;
+        }
+        Phase::Settling => {
+            state.presents += 1;
+            let open = OPEN.load(Relaxed);
+            if (state.presents >= SETTLE && open == 0) || state.presents >= GIVE_UP {
+                ACTIVE.store(false, Relaxed);
+                state.phase = Phase::Idle;
+                let capture = finish(&mut state, open);
+                std::thread::Builder::new()
+                    .name("larp gpu_profile".into())
+                    .spawn(move || write(&capture))
+                    .ok();
+            }
+        }
+    }
+    if state.phase == Phase::Idle && state.toast.is_none() && !ARMED.load(Relaxed) {
+        WAKE.store(false, Relaxed);
+    }
+}
+
+/// The capture's values, read: the landed lists and the brackets.
+fn finish(state: &mut State, open: u64) -> report::Capture {
+    let host = crate::host::host();
+    let hz = [0, 1].map(|q| host.and_then(|h| h.queue_clock(q)).map_or(0, |(_, hz)| hz));
+    let mut runs = std::mem::take(&mut state.runs);
+    for b in std::mem::take(&mut state.brackets) {
+        match b.slots.read(2) {
+            Some(t) => runs.push(report::Run {
+                queue: crate::queues::GRAPHICS,
+                list: b.name,
+                stretches: vec![report::Stretch {
+                    name: b.name.to_owned(),
+                    kind: None,
+                    pass: None,
+                    programs: Vec::new(),
+                    calls: 1,
+                    start: t[0],
+                    end: t[1],
+                }],
+            }),
+            None => state.unread.extend(b.lists),
+        }
+    }
+    report::Capture {
+        frame: state.frame,
+        runs,
+        hz,
+        lists_missing: open,
+        marks_dropped: DROPPED.load(Relaxed),
+        stamps_used: NEXT.load(Relaxed).min(STAMPS),
+        stamps_cap: STAMPS,
+    }
+}
+
+/// The folder `last.log` is in: `logs` beside larp's folder or in it, else
+/// `LARP_DATA_DIR`'s `logs` or the folder itself, else the working folder.
+fn folder() -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    let bin = exe.as_deref().and_then(std::path::Path::parent);
+    let mut tried: Vec<PathBuf> = Vec::new();
+    if let Some(bin) = bin {
+        if let Some(root) = bin.parent() {
+            tried.push(root.join("logs"));
+        }
+        tried.push(bin.join("logs"));
+    }
+    if let Some(data) = std::env::var_os("LARP_DATA_DIR").filter(|v| !v.is_empty()) {
+        let data = PathBuf::from(data);
+        tried.push(data.join("logs"));
+        tried.push(data);
+    }
+    tried
+        .into_iter()
+        .find(|d| d.is_dir())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn write(capture: &report::Capture) {
+    let text = report::render(capture);
+    for line in text.lines() {
+        tracing::info!("{line}");
+    }
+    let path = folder().join("gpu-profile-latest.txt");
+    match std::fs::write(&path, &text) {
+        Ok(()) => tracing::info!(path = %path.display(), "gpu_profile: written"),
+        Err(e) => tracing::warn!(path = %path.display(), error = %e, "gpu_profile: not written"),
+    }
+    let s = report::sum(capture);
+    toast(&format!(
+        "gpu_profile: {:.2} ms GPU, saved gpu-profile-latest.txt",
+        s.busy_ms[0]
+    ));
+}

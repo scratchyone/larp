@@ -802,7 +802,7 @@ struct Bindings {
     headlights_vks: Vec<u8>,
 }
 
-fn parse_vk(name: &str) -> Option<u8> {
+pub(super) fn parse_vk(name: &str) -> Option<u8> {
     let s = name.trim().to_ascii_uppercase();
     if s.len() == 1 {
         let b = s.as_bytes()[0];
