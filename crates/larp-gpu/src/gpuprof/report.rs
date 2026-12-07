@@ -586,9 +586,17 @@ mod tests {
             frame: 7,
             runs,
             hz: [1_000_000; 2],
-            stamps_cap: 4096,
+            stamps_cap: crate::gpuprof::STAMPS,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn heap_holds_a_ten_thousand_mark_frame() {
+        use crate::gpuprof::{CHUNK, STAMPS};
+        assert_eq!(u64::from(STAMPS) * 8, 128 * 1024);
+        let (marks, lists, brackets) = (10_000u32, 100u32, 4u32);
+        assert!(marks + lists * (1 + CHUNK) + brackets * CHUNK <= STAMPS);
     }
 
     #[test]

@@ -2153,6 +2153,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             "Ray Reconstruction: first frame evaluated"
                         );
                     }
+                    static FIRST_HIT: AtomicBool = AtomicBool::new(false);
+                    if hit_present && !FIRST_HIT.swap(true, Relaxed) {
+                        tracing::info!(
+                            rr_frame = EVALUATED.load(Relaxed) + 1,
+                            hit_source_size = ?hit_src,
+                            "Ray Reconstruction: specular_hit_distance=true (first frame with DLSSD.SpecularHitDistance fed)"
+                        );
+                    }
                     let idle_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
                     drop(idle_sr);
                     crate::rr::took(true);

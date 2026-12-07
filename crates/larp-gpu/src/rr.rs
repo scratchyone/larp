@@ -493,6 +493,29 @@ pub(crate) fn note_hit_distance(resource: usize) {
     *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
 }
 
+/// The hit-distance resource `SpatialFilter_Std` last read, if it read
+/// one in the last [`FRESH_FRAMES`] frames before frame `now`.
+fn fresh_hit(noted: Option<(usize, u64)>, now: u64) -> Result<usize, String> {
+    match noted {
+        None => Err("specular hit distance: SpatialFilter_Std not yet dispatched".to_owned()),
+        Some((res, frame)) if now.saturating_sub(frame) <= FRESH_FRAMES => Ok(res),
+        Some(_) => Err(format!("specular hit distance: SpatialFilter_Std not dispatched in the last {FRESH_FRAMES} frames")),
+    }
+}
+
+/// Why the hit distance is not fed to RR (`None`: it is), said at INFO
+/// each time the reason changes.
+fn hit_unused(why: Option<String>) {
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != why {
+        if let Some(why) = &why {
+            tracing::info!("Ray Reconstruction: no specular hit distance this frame ({why})");
+        }
+        *last = why;
+    }
+}
+
 pub(crate) fn view() -> Option<View> {
     if env_camera() == Some(false) {
         return None;
@@ -642,16 +665,28 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32, live_view: O
     let mut hit_source_size = None;
     if env_hit() != Some(false) {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((res, frame)) = noted
-            && now.saturating_sub(frame) <= FRESH_FRAMES
-            && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-        {
+        let found = fresh_hit(noted, now).and_then(|res| {
+            let tex = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])?;
             // SAFETY: live D3D12 resource pinned in `held`.
             let desc = unsafe { tex.GetDesc() };
-            if matches!(desc.Format.0 as u32, 41 | 54) {
-                hit_source_size = Some([desc.Width as u32, desc.Height]);
+            if !matches!(desc.Format.0 as u32, 41 | 54) {
+                return Err(format!("specular hit distance: format {} is not R32_FLOAT or R16_FLOAT", desc.Format.0));
+            }
+            if !map.converts() && (desc.Width < u64::from(render[0]) || desc.Height < render[1]) {
+                return Err(format!(
+                    "specular hit distance: {}x{} is smaller than render {}x{} and is not resampled",
+                    desc.Width, desc.Height, render[0], render[1]
+                ));
+            }
+            Ok((tex, [desc.Width as u32, desc.Height]))
+        });
+        match found {
+            Ok((tex, size)) => {
+                hit_unused(None);
+                hit_source_size = Some(size);
                 hit_tex = Some(tex);
             }
+            Err(why) => hit_unused(Some(why)),
         }
     }
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -770,6 +805,15 @@ mod tests {
         assert_eq!((map.normals_kind, map.specular_kind, map.roughness), (Normals::Oct24, Specular::F0Squared, Roughness::Gloss(1)));
         assert!(map.converts());
         assert_eq!(map.roughness_slot(), 1);
+    }
+
+    #[test]
+    fn hit_distance_is_fresh_for_four_frames() {
+        assert!(fresh_hit(None, 10).unwrap_err().contains("not yet dispatched"));
+        assert_eq!(fresh_hit(Some((0xabc, 10)), 10), Ok(0xabc));
+        assert_eq!(fresh_hit(Some((0xabc, 6)), 10), Ok(0xabc));
+        assert_eq!(fresh_hit(Some((0xabc, 12)), 10), Ok(0xabc));
+        assert!(fresh_hit(Some((0xabc, 5)), 10).unwrap_err().contains("last 4 frames"));
     }
 
     #[test]

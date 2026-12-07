@@ -35,9 +35,10 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-/// Timestamps of a capture: 2048 two-ended spans' worth, or 4095 marks
-/// in a row.
-pub(crate) const STAMPS: u32 = 4096;
+/// Timestamps of a capture: 8192 two-ended spans' worth, or 16383 marks
+/// in a row (128 KiB of read-back). A gameplay frame of 5000 to 6000
+/// draws took some 6500 (4096 used and up to 2430 dropped).
+pub(crate) const STAMPS: u32 = 16_384;
 /// Timestamps a list takes of the heap at a time.
 pub(crate) const CHUNK: u32 = 32;
 /// Presents after the captured frame before its values are read, when
