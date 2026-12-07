@@ -128,14 +128,15 @@ impl Reader {
         let commands = self.host.new_list().expect("mip readback list");
         commands.keep(&output);
         commands.keep(&readback.buffer);
-        commands.keep(&views.heap);
+        let view_heap = views.heap.as_ref().expect("mip readback heap");
+        commands.keep(view_heap);
         commands.keep(&self.root);
         commands.keep(&self.pipeline);
         // SAFETY: the list is open, both buffers have READBACK_BYTES bytes, and
         // the list keeps all objects it refers to live through execution.
         unsafe {
             let list = &commands.list;
-            list.SetDescriptorHeaps(&[Some(views.heap.clone())]);
+            list.SetDescriptorHeaps(&[Some(view_heap.clone())]);
             list.SetComputeRootSignature(&self.root);
             list.SetPipelineState(&self.pipeline);
             list.SetComputeRootDescriptorTable(0, views.gpu_handle(VIEW_SLOT));

@@ -792,7 +792,14 @@ impl HostHeap {
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
-            kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            view_null_kind: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
+                .collect(),
+            kept: if sampler {
+                KeptStore::empty()
+            } else {
+                KeptStore::new(dynamic_base, dynamic)
+            },
             next: Mutex::new((0, vec![false; dynamic as usize])),
             free: std::sync::atomic::AtomicU32::new(dynamic),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),

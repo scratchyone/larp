@@ -479,7 +479,6 @@ fn overlapping_small(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) 
 }
 
 /// The final ranges sharing a byte with `[from, to)`, in address order.
-#[cfg(any(test, feature = "diagnostics"))]
 fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec<Arc<Final>> {
     // Ranges do not overlap, so their ends rise with their starts.
     let mut v: Vec<Arc<Final>> =
@@ -658,18 +657,6 @@ impl Held {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `[a, b)` of `f` is in the copy now, at `f`'s generation.
-    fn mark(&self, f: &Final, a: usize, b: usize) {
-        let mut held = self.lock();
-        let entry = held.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
-        if entry.0 != f.generation {
-            // Another generation took the entry meanwhile: what was copied
-            // here is not its bytes.
-            return;
-        }
-        merge_interval(&mut entry.1, a, b);
-    }
-
     /// Marks every uploaded `(a, b, f)` range as held at `f`'s generation under
     /// one lock acquisition, merging intervals in place.
     fn mark_batch(&self, uploaded: &[(usize, usize, &Arc<Final>)]) {
@@ -760,13 +747,7 @@ fn for_each_missing(parts: &[(usize, usize)], a: usize, b: usize, mut emit: impl
     }
 }
 
-/// `[a, b)` without `parts` (in order, apart).
-#[cfg(test)]
-fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    for_each_missing(parts, a, b, |x, y| out.push((x, y)));
-    out
-}
+
 
 /// Which reader brings a host copy up to date ([`refresh`]).
 #[derive(Clone, Copy)]
@@ -869,6 +850,8 @@ pub(crate) fn refresh(
             counts::uploaded(f.class, path, b - a);
             check::taken(f);
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = f;
     }
     held.mark_batch(&upload);
     #[cfg(feature = "diagnostics")]
@@ -1710,5 +1693,50 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn overlapping_small_and_for_each_missing_match_reference() {
+        let mut map = BTreeMap::new();
+        for i in 0..4usize {
+            let start = 0x1000 + i * 0x100;
+            map.insert(
+                start,
+                Arc::new(Final {
+                    class: Class::Streamed,
+                    start,
+                    end: start + 0x80,
+                    origin: 1,
+                    generation: i as u64 + 1,
+                }),
+            );
+        }
+        assert!(overlapping_small(&map, 0x0800, 0x0900).is_none());
+        for (range, expected_len) in [
+            ((0x1000, 0x1080), 1),
+            ((0x1000, 0x1180), 2),
+            ((0x1000, 0x1280), 3),
+            ((0x1000, 0x1400), 4),
+        ] {
+            let got = overlapping_small(&map, range.0, range.1).unwrap();
+            let reference = overlapping(&map, range.0, range.1);
+            assert_eq!(got.as_slice().len(), expected_len);
+            assert_eq!(
+                got.as_slice().iter().map(|f| (f.start, f.end)).collect::<Vec<_>>(),
+                reference.iter().map(|f| (f.start, f.end)).collect::<Vec<_>>()
+            );
+        }
+
+        let mut gaps = Vec::new();
+        for_each_missing(&[(10, 20), (30, 40)], 0, 50, |x, y| gaps.push((x, y)));
+        assert_eq!(gaps, vec![(0, 10), (20, 30), (40, 50)]);
+
+        let held = Held::default();
+        let f1 = map.get(&0x1000).unwrap();
+        let f2 = map.get(&0x1100).unwrap();
+        held.mark_batch(&[(0x1000, 0x1040, f1), (0x1040, 0x1080, f1), (0x1100, 0x1120, f2)]);
+        let guard = held.lock();
+        assert_eq!(guard.get(&0x1000).unwrap().1, vec![(0x1000, 0x1080)]);
+        assert_eq!(guard.get(&0x1100).unwrap().1, vec![(0x1100, 0x1120)]);
     }
 }
