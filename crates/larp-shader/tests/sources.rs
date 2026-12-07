@@ -12,6 +12,25 @@ use std::path::{Path, PathBuf};
 /// the translator's.
 const DATA_ENTRIES: &str = "// The entries of ";
 
+/// Whether the module in `path` (under `src`) is compiled only for tests:
+/// its parent (`dir.rs` or `dir/mod.rs`) declares it right under
+/// `#[cfg(test)]`. Such a module changes no translation, so it is kept out
+/// of the translator's sources (stage2 fork policy, `lib.rs`'s
+/// `sources_excludes_test_only_buffer_tests`).
+fn test_only(src: &Path, path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { return false };
+    let Some(dir) = path.parent() else { return false };
+    let parents = [dir.with_extension("rs"), dir.join("mod.rs")];
+    let Some(parent) = parents.iter().find(|p| p.starts_with(src) && p.is_file()) else { return false };
+    let text = std::fs::read_to_string(parent).unwrap();
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    lines.windows(2).any(|w| {
+        w[0] == "#[cfg(test)]"
+            && w[1].strip_suffix(';').and_then(|d| d.rsplit(' ').next()) == Some(stem)
+            && w[1].contains("mod ")
+    })
+}
+
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -49,6 +68,8 @@ fn sources_holds_every_source_but_the_data_entries_once() {
                 !listed,
                 "{name}: data entries are not the translator's sources"
             );
+        } else if test_only(&src, path) {
+            assert!(!listed, "{name}: test-only, not the translator's sources");
         } else {
             code += 1;
             if !listed {
