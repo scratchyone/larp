@@ -145,6 +145,11 @@ pub const NATIVE_BFE: u32 = 32768;
 /// Lowers hot scalar and packed FP16 & I16 shader operations to native SM 6.2+
 /// `half` and `i16` DXIL (`Native16BitOps`) when supported by the host GPU.
 pub const NATIVE_16BIT: u32 = 65536;
+/// Unified bitcast-carrier (`Phi` + `Select`) retyping in both directions
+/// (`i32 <-> f32`, `i16 <-> f16`), `rawBufferLoad.f32` -> `.i32` retyping when
+/// all extracted lanes are integer-bitcast, `Select` boolean/negated-condition
+/// canonicalization, and single-use `lshr + and` -> `Ubfe` fusion.
+pub const BITCAST_CARRIERS: u32 = 131072;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD
@@ -158,7 +163,8 @@ pub const MODULE: u32 = DEAD
     | HOIST
     | CFG
     | WAVE_BARRIERS
-    | BIT_ALG;
+    | BIT_ALG
+    | BITCAST_CARRIERS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
 
@@ -639,7 +645,11 @@ impl Module {
                     changed |= self.hoist();
                 }
                 if cfg {
-                    changed |= self.retype_float_phis();
+                    if passes & BITCAST_CARRIERS != 0 {
+                        changed |= self.retype_bitcast_carriers_all();
+                    } else {
+                        changed |= self.retype_float_phis();
+                    }
                     changed |= self.simplify_guarded_uses();
                 }
                 if passes & FOLD != 0 {
@@ -689,6 +699,16 @@ impl Module {
             }
             if mul_changed && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
                 self.merge(passes);
+            }
+        }
+        if passes & BITCAST_CARRIERS != 0 {
+            let mut tail_changed = self.retype_raw_buffer_loads();
+            tail_changed |= self.retype_bitcast_carriers_all();
+            if tail_changed && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                self.merge(passes);
+            }
+            if passes & NATIVE_BFE != 0 && self.fold_lshr_and_to_ubfe() && passes & DEAD != 0 {
+                self.drop_dead_insts();
             }
         }
         if passes & WAVE_BARRIERS != 0 {
@@ -1007,6 +1027,7 @@ impl Module {
         wrap: bool,
         cfg: bool,
         bit_alg: bool,
+        carriers: bool,
     ) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
@@ -1365,13 +1386,23 @@ impl Module {
                 }
                 None
             }
-            Op::Select(c, mut t, mut f) => {
+            Op::Select(mut c, mut t, mut f) => {
                 if let Some((_, c)) = self.int_k(c) {
                     return Some(if c != 0 { t } else { f });
                 }
+                let mut inner = false;
+                if carriers
+                    && let V::Inst(ci) = c
+                    && let Op::Bin(Bin::Xor, x, y) = self.insts[ci as usize].op
+                {
+                    if self.int_k(y) == Some((1, 1)) {
+                        (c, t, f, inner) = (x, f, t, true);
+                    } else if self.int_k(x) == Some((1, 1)) {
+                        (c, t, f, inner) = (y, f, t, true);
+                    }
+                }
                 // Under the same condition an inner select is one of its
                 // operands (two guarded writes of one register in a row).
-                let mut inner = false;
                 while let V::Inst(x) = t
                     && let Op::Select(c2, t2, _) = self.insts[x as usize].op
                     && c2 == c
@@ -1387,11 +1418,30 @@ impl Module {
                 if t == f {
                     return Some(t);
                 }
-                if self.int_bits(ty) == Some(1)
-                    && self.int_k(t).is_some_and(|k| k.1 == 1)
-                    && self.int_k(f).is_some_and(|k| k.1 == 0)
-                {
-                    return Some(c);
+                if self.int_bits(ty) == Some(1) {
+                    let kt = self.int_k(t).map(|k| k.1);
+                    let kf = self.int_k(f).map(|k| k.1);
+                    if kt == Some(1) && kf == Some(0) {
+                        return Some(c);
+                    }
+                    if carriers {
+                        if kt == Some(0) && kf == Some(1) {
+                            let one = self.bool(true);
+                            self.insts[i as usize].op = Op::Bin(Bin::Xor, c, one);
+                            *changed = true;
+                            return None;
+                        }
+                        if kt == Some(1) {
+                            self.insts[i as usize].op = Op::Bin(Bin::Or, c, f);
+                            *changed = true;
+                            return None;
+                        }
+                        if kf == Some(0) {
+                            self.insts[i as usize].op = Op::Bin(Bin::And, c, t);
+                            *changed = true;
+                            return None;
+                        }
+                    }
                 }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
@@ -2533,6 +2583,7 @@ impl Module {
                         passes & WRAP != 0,
                         canon,
                         passes & BIT_ALG != 0,
+                        passes & BITCAST_CARRIERS != 0,
                     )
                 {
                     repl[i as usize] = Some(v);
@@ -2842,6 +2893,491 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
             }
+        }
+        true
+    }
+
+    /// Retypes connected components of `Phi` and `Select` carriers between
+    /// bit-compatible scalar types (`i32 <-> f32`, `i16 <-> half`) so bitcasts
+    /// on incoming and outgoing edges cancel across arbitrary chains.
+    fn retype_bitcast_carriers_all(&mut self) -> bool {
+        let mut changed = false;
+        let find_ty = |m: &Self, needle: &TypeDef| -> Option<Ty> {
+            m.types
+                .iter()
+                .position(|t| t == needle)
+                .map(|i| Ty(i as u32))
+        };
+        if let (Some(i32t), Some(f32t)) = (find_ty(self, &TypeDef::Int(32)), find_ty(self, &TypeDef::Float)) {
+            changed |= self.retype_bitcast_carriers(i32t, f32t);
+            changed |= self.retype_bitcast_carriers(f32t, i32t);
+        }
+        if let (Some(i16t), Some(f16t)) = (find_ty(self, &TypeDef::Int(16)), find_ty(self, &TypeDef::Half)) {
+            changed |= self.retype_bitcast_carriers(i16t, f16t);
+            changed |= self.retype_bitcast_carriers(f16t, i16t);
+        }
+        changed
+    }
+
+    fn retype_bitcast_carriers(&mut self, from_ty: Ty, to_ty: Ty) -> bool {
+        let mut candidates: HashSet<u32> = HashSet::new();
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                if self.insts[p as usize].ty == from_ty
+                    && matches!(&self.insts[p as usize].op, Op::Phi(inc) if !inc.is_empty())
+                {
+                    candidates.insert(p);
+                }
+            }
+            for &id in &blk.body {
+                if self.insts[id as usize].ty == from_ty
+                    && matches!(self.insts[id as usize].op, Op::Select(_, _, _))
+                {
+                    candidates.insert(id);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+
+        let mut other_users: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut carrier_consumers: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut bad_term: HashSet<u32> = HashSet::new();
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                let is_cand = candidates.contains(&p);
+                if let Op::Phi(inc) = &self.insts[p as usize].op {
+                    for &(v, _) in inc {
+                        if let V::Inst(src) = v
+                            && candidates.contains(&src)
+                        {
+                            if is_cand {
+                                carrier_consumers.entry(src).or_default().push(p);
+                            } else {
+                                other_users.entry(src).or_default().push(p);
+                            }
+                        }
+                    }
+                }
+            }
+            for &id in &blk.body {
+                let is_cand = candidates.contains(&id);
+                match self.insts[id as usize].op {
+                    Op::Select(c, t, f) if is_cand => {
+                        if let V::Inst(src) = c
+                            && candidates.contains(&src)
+                        {
+                            other_users.entry(src).or_default().push(id);
+                        }
+                        for v in [t, f] {
+                            if let V::Inst(src) = v
+                                && candidates.contains(&src)
+                            {
+                                carrier_consumers.entry(src).or_default().push(id);
+                            }
+                        }
+                    }
+                    _ => {
+                        for_each_operand(&self.insts[id as usize].op, |v| {
+                            if let V::Inst(src) = v
+                                && candidates.contains(&src)
+                            {
+                                other_users.entry(src).or_default().push(id);
+                            }
+                        });
+                    }
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(src), _, _)) = blk.term
+                && candidates.contains(&src)
+            {
+                bad_term.insert(src);
+            }
+        }
+
+        let from_def = self.types[from_ty.0 as usize].clone();
+        let to_def = self.types[to_ty.0 as usize].clone();
+        let is_bitcast_in = |m: &Self, v: V| -> Option<V> {
+            let V::Inst(src) = v else { return None };
+            match m.insts[src as usize].op {
+                Op::Cast(Cast::Bitcast, val) if m.type_of(val) == to_ty => Some(val),
+                _ => None,
+            }
+        };
+        let is_bitcast_out = |m: &Self, uid: u32, cid: u32| -> bool {
+            matches!(
+                m.insts[uid as usize].op,
+                Op::Cast(Cast::Bitcast, V::Inst(src)) if src == cid && m.insts[uid as usize].ty == to_ty
+            )
+        };
+        let const_convertible = |m: &Self, c: u32| -> bool {
+            match (&from_def, &to_def, &m.consts[c as usize].1) {
+                (_, _, Const::Undef) => true,
+                (TypeDef::Int(32), TypeDef::Float, Const::Int(bits)) => {
+                    let b32 = *bits as u32;
+                    !((b32 & 0x7fc0_0000) == 0x7f80_0000 && (b32 & 0x003f_ffff) != 0)
+                }
+                (TypeDef::Float, TypeDef::Int(32), Const::Float(_)) => true,
+                (TypeDef::Int(16), TypeDef::Half, Const::Int(bits)) => {
+                    let b16 = *bits as u16;
+                    !((b16 & 0x7e00) == 0x7c00 && (b16 & 0x01ff) != 0)
+                }
+                (TypeDef::Half, TypeDef::Int(16), Const::Half(_)) => true,
+                _ => false,
+            }
+        };
+
+        candidates.retain(|&p| {
+            !bad_term.contains(&p)
+                && other_users
+                    .get(&p)
+                    .is_none_or(|us| us.iter().all(|&u| is_bitcast_out(self, u, p)))
+        });
+
+        let prune = |candidates: &mut HashSet<u32>| loop {
+            let before = candidates.len();
+            let snap = candidates.clone();
+            candidates.retain(|&p| {
+                let consumers_ok = carrier_consumers
+                    .get(&p)
+                    .is_none_or(|qs| qs.iter().all(|q| snap.contains(q)));
+                if !consumers_ok {
+                    return false;
+                }
+                let input_ok = |v: V| match v {
+                    V::Inst(src) => snap.contains(&src) || is_bitcast_in(self, v).is_some(),
+                    V::Const(c) => const_convertible(self, c),
+                    _ => false,
+                };
+                match &self.insts[p as usize].op {
+                    Op::Phi(inc) => inc.iter().all(|&(v, _)| input_ok(v)),
+                    Op::Select(_, t, f) => input_ok(*t) && input_ok(*f),
+                    _ => false,
+                }
+            });
+            if candidates.len() == before {
+                break;
+            }
+        };
+        prune(&mut candidates);
+
+        let mut reaches_bitcast: HashSet<u32> = candidates
+            .iter()
+            .copied()
+            .filter(|p| !other_users.get(p).is_none_or(Vec::is_empty))
+            .collect();
+        loop {
+            let before = reaches_bitcast.len();
+            for &p in &candidates {
+                if !reaches_bitcast.contains(&p)
+                    && carrier_consumers
+                        .get(&p)
+                        .is_some_and(|qs| qs.iter().any(|q| reaches_bitcast.contains(q)))
+                {
+                    reaches_bitcast.insert(p);
+                }
+            }
+            if reaches_bitcast.len() == before {
+                break;
+            }
+        }
+        candidates.retain(|p| reaches_bitcast.contains(p));
+        prune(&mut candidates);
+        if candidates.is_empty() {
+            return false;
+        }
+
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        for &p in &candidates {
+            if let Some(users) = other_users.get(&p) {
+                for &u in users {
+                    repl[u as usize] = Some(V::Inst(p));
+                }
+            }
+        }
+
+        let mut cand_list: Vec<u32> = candidates.iter().copied().collect();
+        cand_list.sort_unstable();
+        let mut updates: Vec<(u32, Op)> = Vec::with_capacity(cand_list.len());
+        for p in cand_list {
+            let op = self.insts[p as usize].op.clone();
+            let map_val = |m: &mut Self, v: V| -> V {
+                match v {
+                    V::Inst(src) if candidates.contains(&src) => V::Inst(src),
+                    V::Inst(src) => match m.insts[src as usize].op {
+                        Op::Cast(Cast::Bitcast, val) => resolve(&repl, val),
+                        _ => unreachable!(),
+                    },
+                    V::Const(c) => match (&from_def, &to_def, m.consts[c as usize].1.clone()) {
+                        (_, _, Const::Undef) => m.undef(to_ty),
+                        (TypeDef::Int(32), TypeDef::Float, Const::Int(bits)) => m.f32(bits as u32),
+                        (TypeDef::Float, TypeDef::Int(32), Const::Float(bits)) => {
+                            m.int_const(to_ty, i64::from(bits as i32))
+                        }
+                        (TypeDef::Int(16), TypeDef::Half, Const::Int(bits)) => m.f16(bits as u16),
+                        (TypeDef::Half, TypeDef::Int(16), Const::Half(bits)) => m.i16(bits),
+                        _ => unreachable!(),
+                    },
+                    _ => unreachable!(),
+                }
+            };
+            let new_op = match op {
+                Op::Phi(inc) => Op::Phi(
+                    inc.into_iter()
+                        .map(|(v, pred_blk)| (map_val(self, v), pred_blk))
+                        .collect(),
+                ),
+                Op::Select(c, t, f) => {
+                    let t2 = map_val(self, t);
+                    let f2 = map_val(self, f);
+                    Op::Select(resolve(&repl, c), t2, f2)
+                }
+                _ => continue,
+            };
+            updates.push((p, new_op));
+        }
+        for (p, new_op) in updates {
+            self.insts[p as usize].ty = to_ty;
+            self.insts[p as usize].op = new_op;
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|&id| repl[id as usize].is_none());
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
+    }
+
+    /// Retypes `dx.op.rawBufferLoad.f32` calls to `dx.op.rawBufferLoad.i32`
+    /// when every extracted data lane (`0..=3`) is consumed exclusively by
+    /// `bitcast float to i32`, eliminating the redundant bitcasts directly.
+    fn retype_raw_buffer_loads(&mut self) -> bool {
+        let Some(i32t) = self
+            .types
+            .iter()
+            .position(|t| *t == TypeDef::Int(32))
+            .map(|i| Ty(i as u32))
+        else {
+            return false;
+        };
+        let mut raw_loads: HashSet<u32> = HashSet::new();
+        let mut sample_f: Option<u32> = None;
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f, _) = self.insts[id as usize].op
+                    && self.funcs[f as usize].name == "dx.op.rawBufferLoad.f32"
+                {
+                    raw_loads.insert(id);
+                    if sample_f.is_none() {
+                        sample_f = Some(f);
+                    }
+                }
+            }
+        }
+        let Some(sample_f) = sample_f else {
+            return false;
+        };
+
+        let mut load_users: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut extracts: HashMap<u32, (u32, u32)> = HashMap::new();
+        let mut ext_users: HashMap<u32, Vec<u32>> = HashMap::new();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Op::Extract(V::Inst(src), lane) = self.insts[id as usize].op
+                    && raw_loads.contains(&src)
+                {
+                    extracts.insert(id, (src, lane));
+                }
+            }
+        }
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        if raw_loads.contains(&src) {
+                            load_users.entry(src).or_default().push(id);
+                        }
+                        if extracts.contains_key(&src) {
+                            ext_users.entry(src).or_default().push(id);
+                        }
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(src), _, _)) = blk.term {
+                if raw_loads.contains(&src) {
+                    load_users.entry(src).or_default().push(u32::MAX);
+                }
+                if extracts.contains_key(&src) {
+                    ext_users.entry(src).or_default().push(u32::MAX);
+                }
+            }
+        }
+
+        let mut chosen: Vec<(u32, Vec<u32>, Vec<(u32, u32)>)> = Vec::new();
+        let mut load_list: Vec<u32> = raw_loads.into_iter().collect();
+        load_list.sort_unstable();
+        for lid in load_list {
+            let Some(lusers) = load_users.get(&lid) else {
+                continue;
+            };
+            if lusers.is_empty() || !lusers.iter().all(|u| extracts.contains_key(u)) {
+                continue;
+            }
+            let mut data_exts = Vec::new();
+            let mut bcs = Vec::new();
+            let mut ok = true;
+            for &eid in lusers {
+                let (_, lane) = extracts[&eid];
+                if lane >= 4 {
+                    continue;
+                }
+                data_exts.push(eid);
+                if let Some(eus) = ext_users.get(&eid) {
+                    for &uid in eus {
+                        if uid == u32::MAX {
+                            ok = false;
+                            break;
+                        }
+                        if matches!(
+                            self.insts[uid as usize].op,
+                            Op::Cast(Cast::Bitcast, V::Inst(s)) if s == eid && self.insts[uid as usize].ty == i32t
+                        ) {
+                            bcs.push((uid, eid));
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if ok && !bcs.is_empty() {
+                chosen.push((lid, data_exts, bcs));
+            }
+        }
+        if chosen.is_empty() {
+            return false;
+        }
+
+        let TypeDef::Func(_, params) = self.types[self.funcs[sample_f as usize].ty.0 as usize].clone() else {
+            return false;
+        };
+        let res_ret_i32 = self.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let fty = self.ty(TypeDef::Func(res_ret_i32, params));
+        let V::Func(f_i32) = self.function("dx.op.rawBufferLoad.i32", fty, Some(Attr::ReadOnly), false) else {
+            unreachable!();
+        };
+
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        for (lid, data_exts, bcs) in chosen {
+            self.insts[lid as usize].ty = res_ret_i32;
+            if let Op::Call(ref mut f, _) = self.insts[lid as usize].op {
+                *f = f_i32;
+            }
+            for eid in data_exts {
+                self.insts[eid as usize].ty = i32t;
+            }
+            for (bc_id, eid) in bcs {
+                repl[bc_id as usize] = Some(V::Inst(eid));
+            }
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|&id| repl[id as usize].is_none());
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
+    }
+
+    /// Fuses single-use `(x >> off) & ((1 << w) - 1)` (`1 <= off < 32`,
+    /// `1 <= w < 32`, `off + w < 32`) into a single native DXIL `Ubfe`
+    /// (`dx.op.tertiary.i32(52, w, off, x)`).
+    fn fold_lshr_and_to_ubfe(&mut self) -> bool {
+        let Some(i32t) = self
+            .types
+            .iter()
+            .position(|t| *t == TypeDef::Int(32))
+            .map(|i| Ty(i as u32))
+        else {
+            return false;
+        };
+        let mut uses = vec![0u32; self.insts.len()];
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        uses[src as usize] = uses[src as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(src), _, _)) = blk.term {
+                uses[src as usize] = uses[src as usize].saturating_add(1);
+            }
+        }
+        let mut matches: Vec<(u32, u32, u32, V)> = Vec::new();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if self.insts[id as usize].ty != i32t {
+                    continue;
+                }
+                let Op::Bin(Bin::And, a, b) = self.insts[id as usize].op else {
+                    continue;
+                };
+                let (sh_v, m_val) = match (self.int_k(a), self.int_k(b)) {
+                    (None, Some((32, k))) => (a, k as u32),
+                    (Some((32, k)), None) => (b, k as u32),
+                    _ => continue,
+                };
+                if m_val == 0 || m_val == u32::MAX || (m_val & (m_val.wrapping_add(1))) != 0 {
+                    continue;
+                }
+                let w = m_val.count_ones();
+                let V::Inst(sh_id) = sh_v else { continue };
+                if uses[sh_id as usize] != 1 {
+                    continue;
+                }
+                let Op::Bin(Bin::LShr, x, off_v) = self.insts[sh_id as usize].op else {
+                    continue;
+                };
+                let Some((32, off_k)) = self.int_k(off_v) else {
+                    continue;
+                };
+                let off = off_k as u32;
+                if off == 0 || off >= 32 || off + w >= 32 {
+                    continue;
+                }
+                matches.push((id, w, off, x));
+            }
+        }
+        if matches.is_empty() {
+            return false;
+        }
+        let fty = self.ty(TypeDef::Func(i32t, vec![i32t, i32t, i32t, i32t]));
+        let V::Func(f_tert) = self.function("dx.op.tertiary.i32", fty, Some(Attr::ReadNone), false) else {
+            unreachable!();
+        };
+        let k52 = self.i32(52);
+        for (id, w, off, x) in matches {
+            let kw = self.i32(w);
+            let koff = self.i32(off);
+            self.insts[id as usize].op = Op::Call(f_tert, vec![k52, kw, koff, x]);
         }
         true
     }
@@ -7379,6 +7915,106 @@ mod cfg_tests {
                 );
             }
         }
+        k.m.write();
+    }
+
+    #[test]
+    fn bitcast_carriers_retype_select_chains_and_preserve_snan() {
+        let mut k = kit();
+        let (i32t, f32t) = (k.m.int(32), k.m.float());
+        let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+        let raw_a = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let raw_b = k.m.call(k.b, k.reads, vec![k0, k1]);
+        let fa = k.m.cast(k.b, Cast::Bitcast, raw_a, f32t);
+        let fb = k.m.cast(k.b, Cast::Bitcast, raw_b, f32t);
+        let ia = k.m.cast(k.b, Cast::Bitcast, fa, i32t);
+        let ib = k.m.cast(k.b, Cast::Bitcast, fb, i32t);
+        let c1 = k.m.cmp(k.b, pred::EQ, raw_a, k0);
+        let c2 = k.m.cmp(k.b, pred::EQ, raw_b, k1);
+        let s1 = k.m.select(k.b, c1, ia, ib);
+        let k_one_bits = k.m.i32(1.0f32.to_bits());
+        let s2 = k.m.select(k.b, c2, s1, k_one_bits);
+        let out_f = k.m.cast(k.b, Cast::Bitcast, s2, f32t);
+        let out_i = k.m.cast(k.b, Cast::FpToSi, out_f, i32t);
+        k.m.call(k.b, k.writes, vec![k0, out_i]);
+        k.m.terminate(k.b, Term::Ret);
+
+        assert!(k.m.retype_bitcast_carriers_all());
+        for s in [s1, s2] {
+            let V::Inst(id) = s else { unreachable!() };
+            assert_eq!(k.m.insts[id as usize].ty, f32t, "select {id} should retype to f32");
+        }
+        k.m.write();
+    }
+
+    #[test]
+    fn retype_raw_buffer_loads_converts_int_only_loads() {
+        let mut m = Module::default();
+        let (i32t, f32t, i8t) = (m.int(32), m.float(), m.int(8));
+        let i8p = m.ptr(i8t);
+        let voidt = m.void();
+        let handle_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+        let res_ret_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let f_ty = m.ty(TypeDef::Func(
+            res_ret_f32,
+            vec![i32t, handle_ty, i32t, i32t, i8t, i32t],
+        ));
+        let f_load = m.function("dx.op.rawBufferLoad.f32", f_ty, Some(Attr::ReadOnly), false);
+        let sink_ty = m.ty(TypeDef::Func(voidt, vec![i32t]));
+        let f_sink = m.function("sink", sink_ty, None, false);
+        let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+        let _main = m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let (k139, k0, k4) = (m.i32(139), m.i32(0), m.i32(4));
+        let mask1 = m.i8(1);
+        let undef_i32 = m.undef(i32t);
+        let undef_h = m.undef(handle_ty);
+        let load = m.call(b, f_load, vec![k139, undef_h, k0, undef_i32, mask1, k4]);
+        let ext = m.extract(b, load, 0);
+        let bc = m.cast(b, Cast::Bitcast, ext, i32t);
+        m.call(b, f_sink, vec![bc]);
+        m.terminate(b, Term::Ret);
+
+        assert!(m.retype_raw_buffer_loads());
+        let V::Inst(lid) = load else { unreachable!() };
+        let Op::Call(f, _) = m.insts[lid as usize].op else {
+            panic!();
+        };
+        assert_eq!(m.funcs[f as usize].name, "dx.op.rawBufferLoad.i32");
+        let V::Inst(eid) = ext else { unreachable!() };
+        assert_eq!(m.insts[eid as usize].ty, i32t);
+        m.write();
+    }
+
+    #[test]
+    fn select_canonicalization_and_lshr_and_ubfe_fusion() {
+        let mut k = kit();
+        let (k0, k1, k8, k255) = (k.m.i32(0), k.m.i32(1), k.m.i32(8), k.m.i32(255));
+        let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let y = k.m.call(k.b, k.reads, vec![k0, k1]);
+        let c = k.m.cmp(k.b, pred::EQ, x, k0);
+        let t_true = k.m.bool(true);
+        let nc = k.m.bin(k.b, Bin::Xor, c, t_true);
+        let sel = k.m.select(k.b, nc, x, y);
+        let sh = k.m.bin(k.b, Bin::LShr, sel, k8);
+        let masked = k.m.bin(k.b, Bin::And, sh, k255);
+        k.m.call(k.b, k.writes, vec![k0, masked]);
+        k.m.terminate(k.b, Term::Ret);
+
+        k.m.optimise(DEAD | FOLD | NATIVE_BFE | BITCAST_CARRIERS);
+        let has_xor = k.m.blocks[0]
+            .body
+            .iter()
+            .any(|&id| matches!(k.m.insts[id as usize].op, Op::Bin(Bin::Xor, _, _)));
+        assert!(!has_xor, "xor i1 c, true should be folded into swapped select");
+        let has_ubfe = k.m.blocks[0].body.iter().any(|&id| {
+            matches!(&k.m.insts[id as usize].op, Op::Call(f, args)
+                if k.m.funcs[*f as usize].name == "dx.op.tertiary.i32"
+                && k.m.int_k(args[0]) == Some((32, 52))
+                && k.m.int_k(args[1]) == Some((32, 8))
+                && k.m.int_k(args[2]) == Some((32, 8)))
+        });
+        assert!(has_ubfe, "single-use (x >> 8) & 255 should fuse to Ubfe(8, 8, x)");
         k.m.write();
     }
 }

@@ -205,6 +205,8 @@ pub fn loop_report() -> bool {
 ///   16384 bitwise/fcmp algebraic identities and transitive -0.0-sink folding.
 ///   32768 native DXIL `dx.op.ubfe`/`dx.op.ibfe` (opcodes 52/51) lowering.
 ///   65536 native SM 6.2+ 16-bit types (`half` / `i16`, `Native16BitOps`) when supported by host.
+///   131072 unified bitcast-carrier (`Phi`+`Select`) retyping, `rawBufferLoad.f32`->`.i32`
+///   retyping, `Select` boolean canonicalization, and single-use `lshr+and`->`Ubfe` fusion.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
