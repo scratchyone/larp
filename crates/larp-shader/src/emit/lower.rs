@@ -5044,12 +5044,14 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
-    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
-    /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
-    /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
-    /// to a zero either way); an overflow is infinity to nearest, the largest half toward
-    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even.
+    /// f32 denormals read as zero (they round to a zero either way); an overflow is
+    /// infinity to nearest, the largest half toward zero; a NaN keeps the top of its
+    /// payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if !rtz {
+            return self.f16_bits_nearest(f);
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -5059,21 +5061,11 @@ impl<'a> Lower<'a> {
         let sign = self.s.m.bin(c, Bin::And, t, m);
         let m = k(self, 0x7FFF_FFFF);
         let a = self.s.m.bin(c, Bin::And, x, m);
-        // Normal halves: the exponent rebased, the mantissa rounded.
+        // Normal halves: the exponent rebased, the mantissa truncated toward zero.
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = if rtz {
-            self.s.m.bin(c, Bin::LShr, rebased, k13)
-        } else {
-            let one = k(self, 1);
-            let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
-            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
-            let half = k(self, 0xFFF);
-            let up = self.s.m.bin(c, Bin::Add, rebased, half);
-            let up = self.s.m.bin(c, Bin::Add, up, lsb);
-            self.s.m.bin(c, Bin::LShr, up, k13)
-        };
-        let (inf, big) = (k(self, 0x7C00), k(self, if rtz { 0x7BFF } else { 0x7C00 }));
+        let normal = self.s.m.bin(c, Bin::LShr, rebased, k13);
+        let (inf, big) = (k(self, 0x7C00), k(self, 0x7BFF));
         let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
         let normal = self.s.m.select(c, over, big, normal);
         let infinity = k(self, 0x7F80_0000);
@@ -5091,27 +5083,61 @@ impl<'a> Lower<'a> {
         let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
         let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
         let mant = self.s.m.select(c, f32_denormal, zero, mant);
-        let q = self.s.m.bin(c, Bin::LShr, mant, s);
-        let den = if rtz {
-            q
-        } else {
-            let one = k(self, 1);
-            let s1 = self.s.m.bin(c, Bin::Sub, s, one);
-            let half = self.s.m.bin(c, Bin::LShr, mant, s1);
-            let half = self.s.m.bin(c, Bin::And, half, one);
-            let below = self.s.m.bin(c, Bin::Shl, one, s1);
-            let below = self.s.m.bin(c, Bin::Sub, below, one);
-            let rest = self.s.m.bin(c, Bin::And, mant, below);
-            let rest = self.s.m.cmp(c, pred::NE, rest, zero);
-            let rest = self.s.m.cast(c, Cast::ZExt, rest, self.s.t.i32);
-            let lsb = self.s.m.bin(c, Bin::And, q, one);
-            let tie = self.s.m.bin(c, Bin::Or, rest, lsb);
-            let up = self.s.m.bin(c, Bin::And, half, tie);
-            self.s.m.bin(c, Bin::Add, q, up)
-        };
+        let den = self.s.m.bin(c, Bin::LShr, mant, s);
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
         let r = self.s.m.select(c, small, den, normal);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+        self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// `f` as an f16 in the low bits, rounded to nearest even.
+    ///
+    /// Pre-rounds `|f|` to an exact binary16 value by scaling to the target half's
+    /// ULP (`2^max(E - 10, -24)`), applying `dx.op.unary.f32(Round_ne)`, and scaling
+    /// back, then encodes the rounded float with `dx.op.legacyF32ToF16` (opcode 130).
+    /// Because the rounded float is already an exact binary16 value for every
+    /// `|f| < 65520.0`, `legacyF32ToF16` produces identical bits whether the host
+    /// rounds toward zero (NVIDIA, AMD, WARP) or to nearest even. Scaling around
+    /// `Round_ne` avoids `(x + c) - c` cancellation under default DXIL math
+    /// refactoring; overflow (`|f| >= 65520.0`) and RDNA2 quieted NaN payloads are
+    /// handled explicitly.
+    fn f16_bits_nearest(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let exp_mask = k(self, 0x7F80_0000);
+        let e = self.s.m.bin(c, Bin::And, a, exp_mask);
+        let least = k(self, 0x3880_0000);
+        let i32t = self.s.t.i32;
+        let e = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[e, least]);
+        let scale_bias = k(self, 264 << 23);
+        let scale_bits = self.s.m.bin(c, Bin::Sub, scale_bias, e);
+        let ten_exp = k(self, 10 << 23);
+        let inv_bits = self.s.m.bin(c, Bin::Sub, e, ten_exp);
+        let scale = self.as_float(scale_bits);
+        let inv = self.as_float(inv_bits);
+        let af = self.as_float(a);
+        let scaled = self.s.m.bin(c, Bin::Mul, af, scale);
+        let rounded = self.unary(26, scaled);
+        let r = self.s.m.bin(c, Bin::Mul, rounded, inv);
+        let hw = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[r]);
+        let inf = k(self, 0x7C00);
+        let over_thr = k(self, 0x477F_F000);
+        let over = self.s.m.cmp(c, pred::IUGE, a, over_thr);
+        let r = self.s.m.select(c, over, inf, hw);
+        let infinity = k(self, 0x7F80_0000);
         let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
         let payload = self.s.m.bin(c, Bin::LShr, a, k13);
         let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
@@ -15734,6 +15760,21 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn f16_rne_emits_round_ne_and_legacy_f32_to_f16() {
+        // v_cvt_f16_f32 v0, v5 (default RNE mode)
+        let names = dxil_names(&emit_image_load_cs(&[vop1(0x00a, 0, 256 + 5)]));
+        assert!(names.iter().any(|n| n == "dx.op.legacyF32ToF16"), "{names:?}");
+        assert!(names.iter().any(|n| n == "dx.op.unary.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn f16_rtz_leaves_software_path_untouched() {
+        // v_cvt_pkrtz_f16_f32 v0, v5, v5 (RTZ mode)
+        let names = dxil_names(&emit_image_load_cs(&[vop2(0x2f, 0, 5, 256 + 5)]));
+        assert!(!names.iter().any(|n| n == "dx.op.legacyF32ToF16"), "{names:?}");
     }
 }
 

@@ -110,6 +110,163 @@ fn normalized_quotients_are_nearest_for_every_code() {
     }
 }
 
+/// Bitwise reference for RDNA2 `v_cvt_f16_f32` (round to nearest even,
+/// overflow to ±Inf, NaN keeps top 10 payload bits quieted).
+fn ref_f16_rne(x: u32) -> u32 {
+    let sign = (x >> 16) & 0x8000;
+    let a = x & 0x7FFF_FFFF;
+    let rebased = a.wrapping_sub(0x3800_0000);
+    let lsb = (rebased >> 13) & 1;
+    let normal = ((rebased.wrapping_add(0xFFF).wrapping_add(lsb)) >> 13).min(0x7C00);
+    let normal = if a == 0x7F80_0000 { 0x7C00 } else { normal };
+
+    let e = a >> 23;
+    let shift = 126u32.wrapping_sub(e).min(31);
+    let mant = if e == 0 { 0 } else { (a & 0x7F_FFFF) | 0x80_0000 };
+    let q = mant >> shift;
+    let s1 = shift.wrapping_sub(1) & 31;
+    let half = (mant >> s1) & 1;
+    let below = (1u32 << s1).wrapping_sub(1);
+    let rest = u32::from((mant & below) != 0);
+    let tie = rest | (q & 1);
+    let den = q.wrapping_add(half & tie);
+
+    let mut r = if a < 0x3880_0000 { den } else { normal };
+    if a > 0x7F80_0000 {
+        r = ((a >> 13) & 0x3FF) | 0x7E00;
+    }
+    r | sign
+}
+
+fn model_f16_rne(x: u32, ftz: bool, hw_rne: bool) -> u32 {
+    let maybe_ftz = |v: f32| -> f32 {
+        if !ftz {
+            return v;
+        }
+        let b = v.to_bits();
+        if (b & 0x7F80_0000) == 0 && (b & 0x007F_FFFF) != 0 {
+            f32::from_bits(b & 0x8000_0000)
+        } else {
+            v
+        }
+    };
+    let legacy_f32_to_f16 = |v: f32| -> u32 {
+        let b = v.to_bits();
+        let sign = (b >> 16) & 0x8000;
+        let a = b & 0x7FFF_FFFF;
+        if a > 0x7F80_0000 {
+            return 0x7FFF;
+        }
+        if a == 0x7F80_0000 {
+            return sign | 0x7C00;
+        }
+        if hw_rne {
+            return ref_f16_rne(b);
+        }
+        if a >= 0x4780_0000 {
+            return sign | 0x7BFF;
+        }
+        if a < 0x3880_0000 {
+            let e = a >> 23;
+            if e < 102 {
+                return sign;
+            }
+            let shift = 126 - e;
+            let mant = (a & 0x007F_FFFF) | 0x0080_0000;
+            return sign | (mant >> shift);
+        }
+        sign | ((a - 0x3800_0000) >> 13)
+    };
+
+    let sign = (x >> 16) & 0x8000;
+    let a = x & 0x7FFF_FFFF;
+    let e = (a & 0x7F80_0000).max(0x3880_0000);
+    let scale = f32::from_bits((264u32 << 23) - e);
+    let inv = f32::from_bits(e - (10u32 << 23));
+    let af = maybe_ftz(f32::from_bits(a));
+    let scaled = maybe_ftz(af * scale);
+    let rounded = scaled.round_ties_even();
+    let r = maybe_ftz(rounded * inv);
+    let hw = legacy_f32_to_f16(r);
+    let mut res = if a >= 0x477F_F000 { 0x7C00 } else { hw };
+    if a > 0x7F80_0000 {
+        res = ((a >> 13) & 0x3FF) | 0x7E00;
+    }
+    res | sign
+}
+
+/// The `Round_ne` + `dx.op.legacyF32ToF16` lowering in `Lower::f16_bits_nearest`
+/// matches the bitwise RNE reference across every binary16 representation's
+/// f32 neighborhood (exact values, ±1 ULP, midpoint ties, subnormal and
+/// overflow boundaries, f32 denormals, infinities, and NaN payloads) under
+/// both FTZ and non-FTZ float arithmetic and both RTZ and RNE host
+/// `legacyF32ToF16` implementations.
+#[test]
+fn f16_rne_lowering_matches_reference_across_boundaries() {
+    let mut samples: Vec<u32> = Vec::with_capacity(1 << 18);
+    // Every positive finite binary16 value and its surrounding f32 neighborhood,
+    // including exact midpoint ties (for both subnormals and normals).
+    for h in 0u32..=0x7BFF {
+        let f = if h < 0x0400 {
+            (h as f32) * f32::from_bits(0x3380_0000) // h * 2^-24
+        } else {
+            let exp = ((h >> 10) + 112) << 23;
+            let mant = (h & 0x3FF) << 13;
+            f32::from_bits(exp | mant)
+        };
+        let b = f.to_bits();
+        let half_ulp_f = if h < 0x0400 {
+            (h as f32 + 0.5) * f32::from_bits(0x3380_0000)
+        } else {
+            f32::from_bits(b | 0x1000)
+        };
+        let mid = half_ulp_f.to_bits();
+        for center in [b, mid] {
+            for delta in [-1i32, 0, 1] {
+                let u = center.wrapping_add(delta as u32);
+                samples.push(u);
+                samples.push(u | 0x8000_0000);
+            }
+        }
+    }
+    // f32 denormals, overflow threshold, large normals, infinities, and NaN payloads.
+    for extra in [
+        0x0000_0000u32,
+        0x0000_0001,
+        0x007F_FFFF,
+        0x0080_0000,
+        0x3300_0000, // 2^-25 (tie to 0)
+        0x387F_F000, // 2^-14 - 2^-25 (tie to min normal 0x0400)
+        0x477F_EFFF, // largest finite -> 65504.0 (0x7BFF)
+        0x477F_F000, // exact 65520.0 -> +Inf (0x7C00)
+        0x4780_0000, // 65536.0 -> +Inf
+        0x7F7F_FFFF, // f32::MAX
+        0x7F80_0000, // +Inf
+        0x7F80_0001, // sNaN low payload
+        0x7F80_2000, // sNaN top payload
+        0x7FBF_E000, // sNaN high payload
+        0x7FC0_0000, // canonical qNaN
+        0x7FD5_4000, // qNaN non-canonical payload
+        0x7FFF_FFFF, // max payload NaN
+    ] {
+        samples.push(extra);
+        samples.push(extra | 0x8000_0000);
+    }
+
+    for ftz in [false, true] {
+        for hw_rne in [false, true] {
+            for &x in &samples {
+                let want = ref_f16_rne(x);
+                let got = model_f16_rne(x, ftz, hw_rne);
+                assert_eq!(
+                    got, want,
+                    "f16_bits_nearest mismatch (ftz={ftz}, hw_rne={hw_rne}) for {x:#010x}: got {got:#06x}, want {want:#06x}"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -1491,5 +1648,65 @@ mod gpu {
             assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
+    }
+
+    /// `v_cvt_f16_f32` (default RNE mode) lowered via `Round_ne` +
+    /// `dx.op.legacyF32ToF16` matches the bitwise RNE reference bit for bit
+    /// across zero, signed zero, normal and subnormal ties-to-even, overflow,
+    /// infinities, f32 denormals, and quiet/signaling NaN payloads on both the
+    /// host GPU and WARP.
+    #[test]
+    fn f16_rne_matches_reference_bit_for_bit() {
+        let body = [vop1(0x001, 0, 128), vop1(0x00a, 0, vgpr(1))];
+        let shader = build_valu_cs(&body);
+        let inputs: &[u32] = &[
+            0x0000_0000, // +0.0
+            0x8000_0000, // -0.0
+            0x0000_0001, // +f32 denormal
+            0x8000_0001, // -f32 denormal
+            0x3300_0000, // +2^-25 (tie -> +0.0)
+            0xB300_0000, // -2^-25 (tie -> -0.0)
+            0x3300_0001, // +2^-25 + 1ulp -> 0x0001
+            0xB300_0001, // -2^-25 - 1ulp -> 0x8001
+            0x3380_0000, // +2^-24 -> 0x0001
+            0x33C0_0000, // +1.5 * 2^-24 (tie to even -> 0x0002)
+            0x3800_0000, // +2^-15 -> 0x0200
+            0x387F_EFFF, // just below subnormal/normal tie -> 0x03ff
+            0x387F_F000, // exact subnormal/normal tie -> 0x0400 (even)
+            0xB87F_F000, // -subnormal/normal tie -> 0x8400
+            0x3880_0000, // +2^-14 (min normal) -> 0x0400
+            0x3F80_0000, // +1.0 -> 0x3c00
+            0xBF80_0000, // -1.0 -> 0xbc00
+            0x3F80_1000, // 1.0 + 2^-11 (tie to even -> 0x3c00)
+            0x3F80_1001, // 1.0 + 2^-11 + 1ulp -> 0x3c01
+            0x3F80_3000, // 1.0 + 3*2^-11 (tie to even -> 0x3c02)
+            0x477F_E000, // +65504.0 -> 0x7bff
+            0xC77F_E000, // -65504.0 -> 0xfbff
+            0x477F_EFFF, // +65519.996 (just below overflow -> 0x7bff)
+            0xC77F_EFFF, // -65519.996 -> 0xfbff
+            0x477F_F000, // +65520.0 (exact overflow -> +Inf 0x7c00)
+            0xC77F_F000, // -65520.0 (exact overflow -> -Inf 0xfc00)
+            0x4780_0000, // +65536.0 -> +Inf
+            0x7F7F_FFFF, // +f32::MAX -> +Inf
+            0x7F80_0000, // +Inf
+            0xFF80_0000, // -Inf
+            0x7FC0_0000, // canonical +qNaN -> 0x7e00
+            0xFFC0_0000, // canonical -qNaN -> 0xfe00
+            0x7FD5_4000, // +qNaN non-canonical payload
+            0xFFEA_A000, // -qNaN non-canonical payload
+            0x7F80_2000, // +sNaN top payload
+            0xFFBF_E000, // -sNaN high payload
+            0x7F80_0001, // +sNaN low-only payload -> 0x7e00
+            0xFF80_0001, // -sNaN low-only payload -> 0xfe00
+        ];
+        let cases: Vec<[u32; 4]> = inputs.iter().map(|&x| [x, 0, 0, 0]).collect();
+        run_cases(&shader, &cases, |backend, case, got| {
+            let want = super::ref_f16_rne(case[0]);
+            assert_eq!(
+                got, want,
+                "{backend}: f16_bits_nearest mismatch for {:#010x}: got {got:#010x}, want {want:#010x}",
+                case[0]
+            );
+        });
     }
 }
