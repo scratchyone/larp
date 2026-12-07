@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1150,6 +1150,9 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, tiled, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            if d.upload.is_some() {
+                made_ahead(&hosted);
+            }
             (id, d, shape, tiled, new, origin)
         }
     };
@@ -1215,6 +1218,71 @@ pub fn landed(into: Destination, ok: bool) {
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+}
+
+/// Has `hosted`'s host texture made ahead of the drain that records its
+/// upload (`Host::mips_send`), which would otherwise make it on the submit
+/// thread in the middle of recording its list: tens of microseconds each,
+/// thousands at once while the city streams in. Made on one thread of its
+/// own ([`Ahead`]), not here: the threads that detile reads are the
+/// storage threads, sixteen of them, and all making textures at once they
+/// wait on the allocator's lock (`crate::texheap`) about five times as
+/// long as one alone. One not made yet when the drain needs it is made (or
+/// waited for) there, as before; one the host has no memory for is left
+/// unmade, its upload skipped there.
+fn made_ahead(hosted: &Arc<Hosted>) {
+    if hosted.made().is_some() || hosted.unmade() {
+        return;
+    }
+    static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
+    let maker = MAKER.get_or_init(|| {
+        Ahead::start("larp-mips-textures", |hosted: Arc<Hosted>| {
+            // (One no change or op holds any more needs none.)
+            if Arc::strong_count(&hosted) > 1 {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
+        })
+    });
+    match maker {
+        Some(maker) => maker.give(hosted.clone()),
+        // (No thread: made here.)
+        None => {
+            let _ = hosted.texture(crate::texevents::Maker::Thread);
+        }
+    }
+}
+
+/// Work given from any thread and done on one thread of its own, in the
+/// order given ([`made_ahead`]).
+struct Ahead<T> {
+    to: std::sync::mpsc::Sender<T>,
+}
+
+impl<T: Send + 'static> Ahead<T> {
+    /// The thread, named `name`, doing `work` with each thing given;
+    /// `None`, said once, if it could not be started.
+    fn start(name: &'static str, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
+        let (to, from) = std::sync::mpsc::channel::<T>();
+        let run = move || {
+            larp_tracy::thread_name(name);
+            while let Ok(thing) = from.recv() {
+                work(thing);
+            }
+        };
+        match std::thread::Builder::new().name(name.into()).spawn(run) {
+            Ok(_) => Some(Ahead { to }),
+            Err(e) => {
+                tracing::warn!(error = %e, "{name}: no thread of its own: its work is done where it is given");
+                None
+            }
+        }
+    }
+
+    /// `thing` is done after what was given before it.
+    fn give(&self, thing: T) {
+        // (The thread runs for the run: it never drops its end.)
+        let _ = self.to.send(thing);
+    }
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1970,6 +2038,58 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 }
 
 #[cfg(test)]
+mod ahead_tests {
+    use super::Ahead;
+    use std::sync::{Arc, Mutex, mpsc};
+
+    /// What threads give is done on the one thread, each giver's in the
+    /// order it gave them, none lost: the storage threads hand the mip
+    /// handles' textures to be made there, off the allocator's lock they
+    /// would otherwise all wait on at once.
+    #[test]
+    fn work_given_from_many_threads_is_done_on_one_in_each_givers_order() {
+        let done: Arc<Mutex<Vec<(std::thread::ThreadId, usize, usize)>>> = Arc::default();
+        let (finished, all_done) = mpsc::channel();
+        let ahead = {
+            let done = done.clone();
+            Ahead::start("ahead-test", move |(giver, n): (usize, usize)| {
+                let mut done = done.lock().unwrap();
+                done.push((std::thread::current().id(), giver, n));
+                if done.len() == 16 * 500 {
+                    finished.send(()).unwrap();
+                }
+            })
+            .expect("a thread")
+        };
+        let ahead = Arc::new(ahead);
+        let givers: Vec<_> = (0..16)
+            .map(|giver| {
+                let ahead = ahead.clone();
+                std::thread::spawn(move || {
+                    for n in 0..500 {
+                        ahead.give((giver, n));
+                    }
+                    std::thread::current().id()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        all_done.recv_timeout(std::time::Duration::from_secs(10)).expect("all done");
+        let done = done.lock().unwrap();
+        assert_eq!(done.len(), 16 * 500);
+        let worker = done[0].0;
+        assert!(done.iter().all(|&(t, _, _)| t == worker), "all on one thread");
+        assert!(!givers.contains(&worker) && worker != std::thread::current().id(), "not a giver's thread");
+        for giver in 0..16 {
+            let order: Vec<usize> = done.iter().filter(|d| d.1 == giver).map(|d| d.2).collect();
+            assert_eq!(order, (0..500).collect::<Vec<_>>(), "giver {giver} in order");
+        }
+    }
+}
+
+#[cfg(test)]
 mod kept_cap_tests {
     use super::{kept_limit, parse_kept_cap};
 
@@ -2186,6 +2306,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            if d.upload.is_some() {
+                made_ahead(hosted);
+            }
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
