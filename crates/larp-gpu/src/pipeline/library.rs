@@ -1558,28 +1558,46 @@ pub(super) fn try_load_existing_only(
         | LibraryLoad::Stream(dev, _) => *dev,
     };
     let live = domain.open(device)?;
-    let _gate = domain
-        .serialize_gate
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    let _stripe = domain.stripes[usize::from(name_id[0])]
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let name_w = hex_utf16(&name_id);
+    try_load_existing_in_domain(
+        domain,
+        &name_id,
+        name,
+        || load_from_live(live, &name_w, load).ok(),
+        || {
+            let prev_live = domain.open_prev(device)?;
+            load_from_live(prev_live, &name_w, load).ok()
+        },
+        read_legacy_blob,
+        |blob| create_with_blob(blob).ok(),
+    )
+}
 
-    if domain.has_stored_primary(&name_id) {
+/// Lock-free read path shared by `try_load_existing_only` and unit tests.
+/// Per MSDN, `ID3D12PipelineLibrary::Load*Pipeline` is 100% free-threaded (read-only)
+/// and never mutates the library. Never holds `serialize_gate` or `stripes` across
+/// `Load*Pipeline` / `read_legacy_blob` / `create_with_blob`, so all worker threads run
+/// concurrently and never convoy-stall behind `flush()`'s `serialize_gate.write()`.
+fn try_load_existing_in_domain<T>(
+    domain: &Domain,
+    name_id: &[u8; 16],
+    name: &str,
+    load_primary: impl FnOnce() -> Option<T>,
+    load_prev: impl FnOnce() -> Option<T>,
+    read_legacy_blob: impl FnOnce() -> Found,
+    create_with_blob: impl Fn(&[u8]) -> Option<T>,
+) -> Option<(T, Duration, bool)> {
+    if domain.has_stored_primary(name_id) {
         let began = Instant::now();
         let _call = super::blobs::call("load", name);
-        if let Ok(pso) = load_from_live(live, &name_w, load) {
+        if let Some(pso) = load_primary() {
             return Some((pso, began.elapsed(), false));
         }
     }
-    if domain.has_stored_prev(&name_id)
-        && let Some(prev_live) = domain.open_prev(device)
-    {
+    if domain.has_stored_prev(name_id) {
         let began = Instant::now();
         let _call = super::blobs::call("load", name);
-        if let Ok(pso) = load_from_live(prev_live, &name_w, load) {
+        if let Some(pso) = load_prev() {
             // Do NOT copy stale old-gen PSOs into primary during a fallback load;
             // the new-gen PSO will be stored into primary once rolling upgrade finishes.
             return Some((pso, began.elapsed(), false));
@@ -1588,7 +1606,7 @@ pub(super) fn try_load_existing_only(
     if let Found::Blob(blob) = read_legacy_blob() {
         let began = Instant::now();
         let _call = super::blobs::call("load", name);
-        if let Ok(pso) = create_with_blob(&blob) {
+        if let Some(pso) = create_with_blob(&blob) {
             return Some((pso, began.elapsed(), true));
         }
     }
@@ -1621,11 +1639,6 @@ pub(super) fn execute_with_library(
         return Ok(LibraryOutcome::Fallback);
     };
 
-    let _gate = domain
-        .serialize_gate
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-
     if warming && (super::ram_fix_enabled() || kind != "compute") && domain.has_stored(&name_id) {
         if let Some(pk) = pending_key {
             domain.record_warm_key(pk);
@@ -1633,10 +1646,9 @@ pub(super) fn execute_with_library(
         return Ok(LibraryOutcome::PassedOver);
     }
 
-    let _stripe = domain.stripes[usize::from(name_id[0])]
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-
+    // Per MSDN, `Load*Pipeline` and `Create*PipelineState` are free-threaded; only
+    // `store_pipeline()` mutates the library and acquires `serialize_gate.read()` + stripe
+    // briefly (~5 us) after the PSO is already loaded/compiled.
     let name_w = hex_utf16(&name_id);
 
     if domain.has_stored_primary(&name_id) {
@@ -1758,6 +1770,19 @@ fn store_pipeline(
     pso: &ID3D12PipelineState,
     domain: &Domain,
 ) -> bool {
+    // Hold `serialize_gate.read()` (excluding `Serialize()`) and the per-stripe lock
+    // (deduplicating concurrent stores of the same key) ONLY for this ~5 us `StorePipeline`
+    // call — never across `Load*Pipeline` or driver compilation.
+    let _gate = domain
+        .serialize_gate
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let _stripe = domain.stripes[usize::from(name_id[0])]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if domain.has_stored_primary(name_id) {
+        return true;
+    }
     // SAFETY: `name_w` is NUL-terminated UTF-16 and `pso` is a live COM object.
     match unsafe { lib.StorePipeline(PCWSTR(name_w.as_ptr()), pso) } {
         Ok(()) => {

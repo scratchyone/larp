@@ -25,8 +25,9 @@ mod ziplogs;
 
 use std::path::PathBuf;
 
-// Microsoft's mimalloc for every allocation (feature `mimalloc`); a
-// diagnostics build counts its blocks with its own allocator instead.
+// Microsoft's mimalloc for every allocation (feature `mimalloc`); when
+// `diagnostics` is also enabled, `larp_gpu::copystat::Counting` wraps
+// `mimalloc::MiMalloc` as the global allocator instead.
 #[cfg(all(feature = "mimalloc", not(feature = "diagnostics")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

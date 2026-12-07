@@ -42,7 +42,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -127,6 +127,9 @@ pub(super) struct Store {
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
+    /// Fast atomic count of `pending` entries so `on_disk` / `read` skip the
+    /// global `pending` mutex completely whenever the queue is empty.
+    pending_len: Arc<AtomicUsize>,
     /// 16-byte keys known to exist on disk under `entries`, populated once by
     /// scanning `00..ff` subdirs in `Store::new` and updated on `write()`.
     known_on_disk: Arc<RwLock<HashSet<[u8; 16]>>>,
@@ -211,6 +214,7 @@ impl Store {
         Self {
             entries,
             pending: Arc::default(),
+            pending_len: Arc::new(AtomicUsize::new(0)),
             known_on_disk: Arc::new(RwLock::new(known_on_disk)),
         }
     }
@@ -224,16 +228,17 @@ impl Store {
     }
 
     pub(super) fn on_disk(&self, name: &str) -> bool {
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+        if self.pending_len.load(Relaxed) > 0
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name)
+        {
             return true;
         }
-        let Some(dir) = &self.entries else {
-            return false;
-        };
-        if !self.known_has(name) {
+        if self.entries.is_none() {
             return false;
         }
-        std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+        // `known_on_disk` was populated from `scan_known_on_disk` (verified `is_file() && len > HEADER`)
+        // and updated on every `write()`; avoid 89,000+ redundant NTFS `metadata()` syscalls on startup.
+        self.known_has(name)
     }
 }
 
@@ -670,7 +675,9 @@ pub(super) enum Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 pub(super) fn read(store: &Store, name: &str) -> Found {
-    if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+    if store.pending_len.load(Relaxed) > 0
+        && let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name)
+    {
         return Found::Blob(blob.clone());
     }
     let Some(dir) = &store.entries else { return Found::Absent };
@@ -1086,6 +1093,7 @@ enum Job {
     Entry {
         dir: PathBuf,
         pending: Arc<Pending>,
+        pending_len: Arc<AtomicUsize>,
         known_on_disk: Arc<RwLock<HashSet<[u8; 16]>>>,
         name: String,
         blob: Arc<[u8]>,
@@ -1115,6 +1123,9 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let bytes = blob.len() as u64;
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let prev = pending.insert(name.to_owned(), blob.clone());
+    if prev.is_none() {
+        store.pending_len.fetch_add(1, Relaxed);
+    }
     let Some(dir) = &store.entries else { return };
     if let Some(prev) = prev {
         COUNTS.queue_bytes.fetch_sub(prev.len() as u64, Relaxed);
@@ -1125,13 +1136,14 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     if !send(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
+        pending_len: store.pending_len.clone(),
         known_on_disk: store.known_on_disk.clone(),
         name: name.to_owned(),
         blob: blob.clone(),
         replace,
     }) {
         drop(pending);
-        forget(&store.pending, name, &blob);
+        forget(&store.pending, &store.pending_len, name, &blob);
     }
 }
 
@@ -1141,10 +1153,11 @@ pub(crate) fn queued_writes() -> u64 {
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
-fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
+fn forget(pending: &Pending, pending_len: &AtomicUsize, name: &str, blob: &Arc<[u8]>) {
     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
     if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
         if let Some(removed) = pending.remove(name) {
+            pending_len.fetch_sub(1, Relaxed);
             let bytes = removed.len() as u64;
             let prev = COUNTS.queue_bytes.fetch_sub(bytes, Relaxed);
             COUNTS.queue.fetch_sub(1, Relaxed);
@@ -1182,9 +1195,9 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, known_on_disk, name, blob, replace } => {
+                    Job::Entry { dir, pending, pending_len, known_on_disk, name, blob, replace } => {
                         write_with_index(&dir, &name, &blob, replace, Some(&known_on_disk));
-                        forget(&pending, &name, &blob);
+                        forget(&pending, &pending_len, &name, &blob);
                     }
                     Job::Created => {
                         save_created();

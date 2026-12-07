@@ -1299,3 +1299,63 @@ fn preserve_rejected_file_saves_original_plib_and_never_clobbers_larger_backup()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn concurrent_load_pipeline_never_serializes_on_stripes_or_serialize_gate() {
+    use std::sync::{Arc, Barrier};
+
+    let domain = Arc::new(Domain::new("graphics", GRAPHICS_FILE, None, true, Some(None)));
+    // Two distinct PSOs sharing the EXACT same stripe byte (0xAA).
+    let id_a = [0xAA, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let id_b = [0xAA, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+    domain.record_stored(id_a);
+    domain.record_stored(id_b);
+
+    // Hold BOTH `serialize_gate.write()` (simulating an active `flush()` `Serialize()`)
+    // AND `stripes[0xAA].lock()` (simulating a concurrent `StorePipeline` on the same stripe).
+    // If `try_load_existing_in_domain` acquired either lock around `Load*Pipeline`,
+    // both worker threads would deadlock immediately!
+    let _write_gate = domain.serialize_gate.write().unwrap();
+    let _stripe_lock = domain.stripes[0xAA].lock().unwrap();
+
+    // Barrier(2) inside `load_primary` proves BOTH threads execute `Load*Pipeline`
+    // simultaneously rather than serially.
+    let barrier = Arc::new(Barrier::new(2));
+    let d1 = Arc::clone(&domain);
+    let b1 = Arc::clone(&barrier);
+    let t1 = std::thread::spawn(move || {
+        try_load_existing_in_domain(
+            &d1,
+            &id_a,
+            "aa0102030405060708090a0b0c0d0e0f",
+            || {
+                b1.wait();
+                Some(1u32)
+            },
+            || None,
+            || Found::Absent,
+            |_| None,
+        )
+    });
+    let d2 = Arc::clone(&domain);
+    let b2 = Arc::clone(&barrier);
+    let t2 = std::thread::spawn(move || {
+        try_load_existing_in_domain(
+            &d2,
+            &id_b,
+            "aa0f0e0d0c0b0a090807060504030201",
+            || {
+                b2.wait();
+                Some(2u32)
+            },
+            || None,
+            || Found::Absent,
+            |_| None,
+        )
+    });
+
+    let r1 = t1.join().expect("thread 1 completed without deadlock");
+    let r2 = t2.join().expect("thread 2 completed without deadlock");
+    assert_eq!(r1.expect("primary hit A").0, 1);
+    assert_eq!(r2.expect("primary hit B").0, 2);
+}

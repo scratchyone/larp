@@ -58,6 +58,8 @@ windows = { workspace = true, features = [
 diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
 # NVIDIA's Aftermath (`larp-gpu` `aftermath.rs`).
 aftermath = ["larp-gpu/aftermath"]
+# Forward mimalloc to `larp-gpu` so diagnostics + mimalloc builds use mimalloc as backing allocator.
+mimalloc = ["larp-gpu/mimalloc"]
 
 [lints]
 workspace = true
