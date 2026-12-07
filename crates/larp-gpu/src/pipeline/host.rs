@@ -838,7 +838,8 @@ impl HostPipeline {
                 }
                 let shader_hash = shaders.first().map_or("<none>", |s| s.hash.as_str());
                 let started = std::time::Instant::now();
-                match compile_compute_isolated(shader_hash, &name, &root_blob, &code_bytes(&code(0))) {
+                // SAFETY: `cs` points into `Shader`'s `OnceLock`-cached DXIL bytes alive for this scope.
+                match compile_compute_isolated(shader_hash, &name, &root_blob, unsafe { code_slice(&cs) }) {
                     Ok(Some(blob)) => {
                         super::blobs::record_compiled(&name, "compute", Arc::from(blob), started.elapsed());
                         super::blobs::mark_passed_over();
@@ -2332,11 +2333,6 @@ mod tests {
         // SAFETY: `buf` is valid for the duration of the call.
         assert_eq!(unsafe { code_slice(&valid) }, &buf);
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn queued_compute_takes_slots_whenever_children_make_it() {

@@ -6693,7 +6693,7 @@ impl State {
         let fallback_signature = if parts.is_some() && split_signature.is_none() {
             let Some(signature) = host_signature(DISPATCH, 12) else {
                 why("no host split dispatch signature");
-                return false;
+                return Prepare::Dropped;
             };
             Some(signature)
         } else {

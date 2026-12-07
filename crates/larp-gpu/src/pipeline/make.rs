@@ -2463,6 +2463,7 @@ mod tests {
             builder_spilled: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            cuts: Default::default(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
