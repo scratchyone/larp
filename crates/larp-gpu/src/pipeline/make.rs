@@ -49,7 +49,10 @@ const ROLLING_NONE: u8 = 0;
 const ROLLING_LONG_TAIL: u8 = 1;
 const ROLLING_MESH_COMPUTE: u8 = 2;
 const ROLLING_DRAWN: u8 = 3;
-const ROLLING_UPGRADING: u8 = 4;
+/// Compute pipelines dispatched (or drawn-before, or `CS_HOT`): upgraded
+/// first, `CS_HOT` shaders ahead of the rest ([`take_active_compute`]).
+const ROLLING_ACTIVE_COMPUTE: u8 = 4;
+const ROLLING_UPGRADING: u8 = 5;
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -231,10 +234,12 @@ impl Pending {
     }
 
     fn rolling_tier(&self, keep_drawn: bool, keep_mesh: bool) -> u8 {
-        if keep_drawn
+        let active = keep_drawn
             || self.asked.load(Ordering::Relaxed) != u64::MAX
-            || self.retain_in_play.load(Ordering::Relaxed)
-        {
+            || self.retain_in_play.load(Ordering::Relaxed);
+        if self.computes() && (active || self.cs_hot()) {
+            ROLLING_ACTIVE_COMPUTE
+        } else if active {
             ROLLING_DRAWN
         } else if keep_mesh || self.is_mesh() || self.computes() {
             ROLLING_MESH_COMPUTE
@@ -536,6 +541,12 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    /// Whether it is one of the hot compute shaders `CS_HOT` targets
+    /// ([`super::rolling::CS_HOT_SHADERS`]).
+    fn cs_hot(&self) -> bool {
+        matches!(self.shaders.as_slice(), [only] if only.stage == "compute" && super::rolling::is_cs_hot(&only.hash))
     }
 
     /// Whether it is a mesh/amplification graphics pipeline.
@@ -1165,10 +1176,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     if out.is_some() {
         p.last_used.store(USE_TICK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
         p.last_frame.store(frame, Ordering::Relaxed);
-        if p.rolling_stale.load(Ordering::Acquire)
-            && p.rolling_state.load(Ordering::Relaxed) < ROLLING_DRAWN
-        {
-            enqueue_bg_rolling_upgrade(p, ROLLING_DRAWN);
+        let tier = if p.computes() { ROLLING_ACTIVE_COMPUTE } else { ROLLING_DRAWN };
+        if p.rolling_stale.load(Ordering::Acquire) && p.rolling_state.load(Ordering::Relaxed) < tier {
+            enqueue_bg_rolling_upgrade(p, tier);
         }
     }
     out
@@ -2268,14 +2278,16 @@ struct Queue {
     /// are children, so the other workers make graphics pipelines instead
     /// of waiting for a child.
     compute_making: usize,
-    /// Lowest-priority post-load rolling shader/PSO upgrade lanes
-    /// (`LARP_ROLLING_SHADERS`): strictly behind `requested`, `compute_queued`,
-    /// `drawn_queued`, and `queued`, drained only after `PHASES_DONE` at
-    /// `THREAD_PRIORITY_IDLE` with capped concurrency
-    /// ([`super::rolling::bg_concurrency`], [`rolling_cap_for`]).
-    /// Drawn/in-play pipelines upgrade first, hottest by draw/dispatch hits
-    /// first ([`take_hottest`]), then proactive mesh/compute, then long-tail
-    /// unasked pipelines.
+    /// Post-load rolling shader/PSO upgrade lanes (`LARP_ROLLING_SHADERS`),
+    /// drained only after `PHASES_DONE` at `THREAD_PRIORITY_BELOW_NORMAL`
+    /// with capped concurrency ([`super::rolling::bg_concurrency`],
+    /// [`rolling_cap_for`]). Active compute pipelines (`CS_HOT` shaders
+    /// first, [`take_active_compute`]) go right behind `requested`, ahead of
+    /// unasked work; the others strictly behind `requested`,
+    /// `compute_queued`, `drawn_queued`, and `queued`: drawn/in-play
+    /// pipelines hottest by draw/dispatch hits first ([`take_hottest`]),
+    /// then proactive mesh/compute, then long-tail unasked pipelines.
+    bg_rolling_active_compute: VecDeque<Arc<Pending>>,
     bg_rolling_drawn: VecDeque<Arc<Pending>>,
     bg_rolling_mesh_compute: VecDeque<Arc<Pending>>,
     bg_rolling_long_tail: VecDeque<Arc<Pending>>,
@@ -2301,6 +2313,7 @@ impl Queue {
             queued: VecDeque::new(),
             requested: VecDeque::new(),
             compute_making: 0,
+            bg_rolling_active_compute: VecDeque::new(),
             bg_rolling_drawn: VecDeque::new(),
             bg_rolling_mesh_compute: VecDeque::new(),
             bg_rolling_long_tail: VecDeque::new(),
@@ -2375,13 +2388,15 @@ impl Queue {
     }
 
     fn bg_rolling_len(&self) -> usize {
-        self.bg_rolling_drawn.len()
+        self.bg_rolling_active_compute.len()
+            + self.bg_rolling_drawn.len()
             + self.bg_rolling_mesh_compute.len()
             + self.bg_rolling_long_tail.len()
     }
 
     /// Enqueues or promotes `p` into the rolling background upgrade lane at
-    /// `tier` (`ROLLING_LONG_TAIL` < `ROLLING_MESH_COMPUTE` < `ROLLING_DRAWN`).
+    /// `tier` (`ROLLING_LONG_TAIL` < `ROLLING_MESH_COMPUTE` < `ROLLING_DRAWN`
+    /// < `ROLLING_ACTIVE_COMPUTE`).
     /// Returns `Some(is_new)` if `p` was inserted or promoted.
     fn push_bg_rolling(&mut self, p: &Arc<Pending>, tier: u8) -> Option<bool> {
         let prev = p.rolling_state.load(Ordering::Relaxed);
@@ -2390,6 +2405,7 @@ impl Queue {
         }
         p.rolling_state.store(tier, Ordering::Relaxed);
         match tier {
+            ROLLING_ACTIVE_COMPUTE => self.bg_rolling_active_compute.push_back(p.clone()),
             ROLLING_DRAWN => self.bg_rolling_drawn.push_back(p.clone()),
             ROLLING_MESH_COMPUTE => self.bg_rolling_mesh_compute.push_back(p.clone()),
             _ => self.bg_rolling_long_tail.push_back(p.clone()),
@@ -2397,11 +2413,15 @@ impl Queue {
         Some(prev == ROLLING_NONE)
     }
 
-    /// Pops normal work first (`requested` -> `compute` -> `drawn/in-play` -> `queued`),
-    /// then lowest-priority rolling upgrades (`drawn` -> `mesh/compute` -> `long_tail`)
-    /// and unique-MS warm-and-drop only when all higher lanes are empty,
-    /// `allow_bg_warm` is true (`PHASES_DONE`), and active background workers
-    /// are below `bg_warm_cap` (1-2 idle cores).
+    /// Pops draw-requested work first; then, once `allow_bg_warm`
+    /// (`PHASES_DONE`) and below `bg_rolling_cap`, the rolling upgrade of an
+    /// active compute pipeline (`CS_HOT` first, [`take_active_compute`]), so
+    /// the hottest compute shaders swap live within seconds of gameplay even
+    /// while unasked pipelines are still queued; then the rest of the normal
+    /// work (`compute` -> `drawn/in-play` -> `queued`), then the other rolling
+    /// upgrades (`drawn` -> `mesh/compute` -> `long_tail`) and unique-MS
+    /// warm-and-drop only when all higher lanes are empty and active
+    /// background workers are below `bg_warm_cap` (1-2 idle cores).
     fn pop_with_bg(
         &mut self,
         slots: Option<usize>,
@@ -2409,6 +2429,17 @@ impl Queue {
         bg_rolling_cap: usize,
         bg_warm_cap: usize,
     ) -> Option<Work> {
+        let requested = self.requested.iter().any(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        if allow_bg_warm
+            && !requested
+            && bg_rolling_cap > 0
+            && self.bg_rolling_making < bg_rolling_cap
+            && let Some(p) = take_active_compute(&mut self.bg_rolling_active_compute)
+        {
+            p.rolling_state.store(ROLLING_UPGRADING, Ordering::Relaxed);
+            self.bg_rolling_making += 1;
+            return Some(Work::BgRollingUpgrade { p, is_drawn: true });
+        }
         if let Some((p, compute_slot)) = self.pop(slots) {
             return Some(Work::Pipeline { p, compute_slot });
         }
@@ -2461,6 +2492,25 @@ impl Queue {
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+/// Takes the active compute pipeline to upgrade next: a `CS_HOT` shader
+/// ([`Pending::cs_hot`]) ahead of any other, then the most dispatch hits so
+/// far (the earliest queued among equals), dropping entries that were
+/// upgraded or abandoned since they were queued.
+fn take_active_compute(active: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
+    active.retain(|p| {
+        p.rolling_stale.load(Ordering::Acquire)
+            && p.rolling_state.load(Ordering::Relaxed) == ROLLING_ACTIVE_COMPUTE
+    });
+    let mut best: Option<(usize, (bool, u64))> = None;
+    for (i, p) in active.iter().enumerate() {
+        let rank = (p.cs_hot(), p.rolling_hits.load(Ordering::Relaxed));
+        if best.is_none_or(|(_, most)| rank > most) {
+            best = Some((i, rank));
+        }
+    }
+    active.remove(best?.0)
+}
+
 /// Takes the drawn rolling upgrade with the most draw/dispatch hits so far
 /// (the earliest queued among equals), dropping entries that were upgraded,
 /// promoted or abandoned since they were queued. Counts keep growing while
@@ -2495,7 +2545,9 @@ fn enqueue_bg_rolling_upgrade(p: &Arc<Pending>, tier: u8) {
                 .total_queued
                 .fetch_add(1, Ordering::Relaxed);
         }
-        if tier == ROLLING_DRAWN && !p.rolling_counted_drawn.swap(true, Ordering::Relaxed) {
+        if (tier == ROLLING_DRAWN || tier == ROLLING_ACTIVE_COMPUTE)
+            && !p.rolling_counted_drawn.swap(true, Ordering::Relaxed)
+        {
             super::rolling::METRICS
                 .drawn_queued
                 .fetch_add(1, Ordering::Relaxed);
@@ -2718,7 +2770,6 @@ fn workers() -> bool {
             Normal,
             BelowNormal,
             Lowest,
-            Idle,
         }
         let (steady, while_held) = worker_count();
         let bg_rolling_cap = rolling_cap_for(super::rolling::bg_concurrency(), steady);
@@ -2751,7 +2802,6 @@ fn workers() -> bool {
                                     WorkerPrio::Normal => THREAD_PRIORITY_NORMAL,
                                     WorkerPrio::BelowNormal => THREAD_PRIORITY_BELOW_NORMAL,
                                     WorkerPrio::Lowest => THREAD_PRIORITY_LOWEST,
-                                    WorkerPrio::Idle => THREAD_PRIORITY_IDLE,
                                 };
                                 let _ = SetThreadPriority(GetCurrentThread(), p);
                             }
@@ -2808,10 +2858,39 @@ fn workers() -> bool {
                                 finished();
                             }
                             Work::BgRollingUpgrade { p, is_drawn } => {
-                                // Idle-priority post-load rolling PSO upgrade: never competes
-                                // with gameplay CPU, never touches WAITING or progress overlay.
-                                set_prio(&mut prio, WorkerPrio::Idle);
+                                // Below-normal post-load rolling PSO upgrade: below the
+                                // title's own threads, but not starved by them the way
+                                // `THREAD_PRIORITY_IDLE` was under gameplay load (it stalled
+                                // at 414 of 5,707); never touches WAITING or the progress overlay.
+                                set_prio(&mut prio, WorkerPrio::BelowNormal);
                                 let (upgraded, swapped) = p.upgrade_rolling_once();
+                                if upgraded && p.computes() {
+                                    let cs_hot = p.cs_hot();
+                                    if swapped || cs_hot {
+                                        let n = super::rolling::METRICS
+                                            .compute_swapped
+                                            .fetch_add(u64::from(swapped), Ordering::Relaxed)
+                                            + u64::from(swapped);
+                                        let elapsed_s = BG_ROLLING_STARTED.get().map_or(0, |t| t.elapsed().as_secs());
+                                        let shader = &p.shaders[0].hash;
+                                        if swapped {
+                                            tracing::info!(
+                                                shader = %shader,
+                                                cs_hot,
+                                                compute_swapped = n,
+                                                elapsed_s,
+                                                "rolling_upgrade: compute pipeline live-swapped to the new translator's DXIL"
+                                            );
+                                        } else {
+                                            tracing::info!(
+                                                shader = %shader,
+                                                cs_hot,
+                                                elapsed_s,
+                                                "rolling_upgrade: compute pipeline upgraded, not resident (its next dispatch loads the new PSO)"
+                                            );
+                                        }
+                                    }
+                                }
                                 if upgraded && bg_rolling_pace_ms > 0 {
                                     std::thread::sleep(Duration::from_millis(bg_rolling_pace_ms));
                                 }
@@ -4393,6 +4472,73 @@ mod tests {
             let _ = queue.bg_rolling_done();
         }
         assert!(pop(&mut queue, 4).is_none());
+        assert_eq!(queue.bg_rolling_len(), 0);
+    }
+
+    #[test]
+    fn active_compute_upgrades_cs_hot_first_ahead_of_unasked_work_but_behind_requested() {
+        let mut queue = Queue::new();
+        let hot = pending("compute", super::super::rolling::CS_HOT_SHADERS[3]);
+        let busy = pending("compute", "busy compute");
+        let quiet = pending("compute", "quiet compute");
+        let drawn = pending("mesh", "drawn mesh");
+        for p in [&hot, &busy, &quiet, &drawn] {
+            p.rolling_stale.store(true, Ordering::Release);
+        }
+        assert!(hot.cs_hot() && !busy.cs_hot() && !drawn.cs_hot());
+        // A CS_HOT pipeline is active compute even before it is dispatched.
+        assert_eq!(hot.rolling_tier(false, false), ROLLING_ACTIVE_COMPUTE);
+        assert_eq!(quiet.rolling_tier(false, false), ROLLING_MESH_COMPUTE);
+        assert_eq!(quiet.rolling_tier(true, false), ROLLING_ACTIVE_COMPUTE);
+        assert_eq!(drawn.rolling_tier(true, false), ROLLING_DRAWN);
+        busy.rolling_hits.store(9_000, Ordering::Relaxed);
+        quiet.rolling_hits.store(10, Ordering::Relaxed);
+        drawn.rolling_hits.store(1_000_000, Ordering::Relaxed);
+        assert_eq!(queue.push_bg_rolling(&drawn, ROLLING_DRAWN), Some(true));
+        assert_eq!(queue.push_bg_rolling(&quiet, ROLLING_ACTIVE_COMPUTE), Some(true));
+        assert_eq!(queue.push_bg_rolling(&busy, ROLLING_ACTIVE_COMPUTE), Some(true));
+        assert_eq!(queue.push_bg_rolling(&hot, ROLLING_ACTIVE_COMPUTE), Some(true));
+        // Promoted from drawn to active compute, never back down.
+        assert_eq!(queue.push_bg_rolling(&busy, ROLLING_DRAWN), None);
+
+        let unasked = pending("vertex", "unasked");
+        assert_eq!(queue.push(&unasked, QUEUED), Some(true));
+        let asked = pending("vertex", "asked");
+        assert_eq!(queue.push(&asked, REQUESTED), Some(true));
+
+        let name = |w: Option<Work>| match w {
+            Some(Work::Pipeline { p, .. }) => format!("make {}", p.shaders[0].hash),
+            Some(Work::BgRollingUpgrade { p, is_drawn }) => {
+                assert!(is_drawn);
+                format!("upgrade {}", p.shaders[0].hash)
+            }
+            Some(Work::BgWarmUniqueMs(p)) => format!("warm {}", p.shaders[0].hash),
+            None => "none".to_owned(),
+        };
+        // Before the phases are done: no upgrade at all.
+        assert_eq!(name(queue.pop_with_bg(None, false, 2, 0)), "make asked");
+        assert_eq!(name(queue.pop_with_bg(None, false, 2, 0)), "make unasked");
+        assert_eq!(name(queue.pop_with_bg(None, false, 2, 0)), "none");
+
+        let later = pending("vertex", "later unasked");
+        assert_eq!(queue.push(&later, QUEUED), Some(true));
+        let asked_again = pending("vertex", "asked again");
+        assert_eq!(queue.push(&asked_again, REQUESTED), Some(true));
+        // A draw's request first; then CS_HOT, then the busiest active
+        // compute, ahead of unasked work, up to the cap of two.
+        assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), "make asked again");
+        assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), format!("upgrade {}", super::super::rolling::CS_HOT_SHADERS[3]));
+        assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), "upgrade busy compute");
+        assert_eq!(queue.bg_rolling_making, 2);
+        assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), "make later unasked");
+        assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), "none");
+        let _ = queue.bg_rolling_done();
+        assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), "upgrade quiet compute");
+        let _ = queue.bg_rolling_done();
+        // The drawn mesh pipeline only after every active compute one, however hot.
+        assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), "upgrade drawn mesh");
+        let _ = queue.bg_rolling_done();
+        let _ = queue.bg_rolling_done();
         assert_eq!(queue.bg_rolling_len(), 0);
     }
 

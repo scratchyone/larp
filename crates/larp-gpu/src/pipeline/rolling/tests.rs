@@ -933,10 +933,12 @@ fn startup_old_gen_plib_hit_invokes_zero_new_gen_translations() {
 
 #[test]
 fn rolling_concurrency_and_pace_defaults_and_clamping() {
-    assert_eq!(parse_rolling_concurrency(None, 32), 4);
-    assert_eq!(parse_rolling_concurrency(None, 16), 4);
-    assert_eq!(parse_rolling_concurrency(None, 6), 3);
+    assert_eq!(parse_rolling_concurrency(None, 32), DEFAULT_ROLLING_CONCURRENCY);
+    assert_eq!(DEFAULT_ROLLING_CONCURRENCY, 2);
+    assert_eq!(parse_rolling_concurrency(None, 16), 2);
+    assert_eq!(parse_rolling_concurrency(None, 6), 2);
     assert_eq!(parse_rolling_concurrency(None, 4), 2);
+    assert_eq!(parse_rolling_concurrency(None, 3), 1);
     assert_eq!(parse_rolling_concurrency(None, 1), 1);
     assert_eq!(
         parse_rolling_concurrency(None, 12),

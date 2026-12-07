@@ -12,9 +12,10 @@
 //!   that produced it. When new-translator DXIL misses `.plib` and an
 //!   `abi_hash`-compatible previous-gen PSO exists (from `rolling-fallback.bin`
 //!   or an O(1) probe of a legacy `95bc573`/`bb09b20` shader cache), we load the
-//!   old-gen PSO immediately (~0.2 ms), enqueue the pipeline on a lowest-priority
-//!   background upgrade lane (actively-drawn first, hottest by
-//!   draw/dispatch hit count first), and atomically swap
+//!   old-gen PSO immediately (~0.2 ms), enqueue the pipeline on a below-normal
+//!   priority background upgrade lane (active compute first, `CS_HOT` shaders
+//!   ahead; then actively-drawn, hottest by draw/dispatch hit count first),
+//!   and atomically swap
 //!   `Arc<HostPipeline>` live once the new PSO finishes compiling.
 //! - **Kill switch:** `LARP_ROLLING_SHADERS=0` (or `off`) disables Layer 2
 //!   fallback & background upgrades and restores strict synchronous compilation.
@@ -64,19 +65,41 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
-/// Upper bound on concurrent background rolling-upgrade workers, for both the
-/// default and `LARP_ROLLING_CONCURRENCY`.
+/// Upper bound on concurrent background rolling-upgrade workers for
+/// `LARP_ROLLING_CONCURRENCY`.
 pub(crate) const MAX_ROLLING_CONCURRENCY: usize = 4;
+/// Concurrent background rolling-upgrade workers by default (fewer with
+/// fewer than 4 logical processors).
+pub(crate) const DEFAULT_ROLLING_CONCURRENCY: usize = 2;
 /// Default breather (ms) after each background rolling PSO compile: a short
-/// window for gameplay D3D12 submits/presents between the idle-priority
-/// workers' driver compiles.
+/// window for gameplay D3D12 submits/presents between the upgrade workers'
+/// driver compiles.
 pub(crate) const DEFAULT_ROLLING_PACE_MS: u64 = 5;
 
+/// The compute shaders (larp hashes) the `CS_HOT` translation targets, the
+/// most GPU time of the title's compute work: their pipelines upgrade
+/// before any other (`super::make`, `take_active_compute`).
+pub(crate) const CS_HOT_SHADERS: [&str; 6] = [
+    "6d7fe7745ab9c6d8",
+    "5cf00dc39042edaf",
+    "2dc364df5d3278b8",
+    "34fb51b8a0312e82",
+    "915ed81ea580a276",
+    "87df99711607dd60",
+];
+
+/// Whether the shader with larp hash `hash` is one of [`CS_HOT_SHADERS`].
+pub(crate) fn is_cs_hot(hash: &str) -> bool {
+    CS_HOT_SHADERS.contains(&hash)
+}
+
 /// Default concurrent background rolling-upgrade workers for `logical`
-/// processors: half of them, 1 to [`MAX_ROLLING_CONCURRENCY`]. They run at
-/// `THREAD_PRIORITY_IDLE`, so they only take cycles gameplay leaves unused.
+/// processors: half of them, 1 to [`DEFAULT_ROLLING_CONCURRENCY`]. They run
+/// at `THREAD_PRIORITY_BELOW_NORMAL`: below the title's own threads, but
+/// still scheduled under gameplay load, where `THREAD_PRIORITY_IDLE`
+/// workers were starved (414 of 5,707 upgraded).
 pub(crate) fn default_rolling_concurrency(logical: usize) -> usize {
-    (logical / 2).clamp(1, MAX_ROLLING_CONCURRENCY)
+    (logical / 2).clamp(1, DEFAULT_ROLLING_CONCURRENCY)
 }
 
 pub(crate) fn parse_rolling_concurrency(value: Option<&str>, logical: usize) -> usize {
@@ -99,7 +122,7 @@ pub(crate) fn bg_concurrency() -> usize {
             logical,
             overridden = env.is_some(),
             pace_ms = pace_ms(),
-            "rolling shaders: idle-priority upgrade workers, hottest drawn pipelines first"
+            "rolling shaders: below-normal-priority upgrade workers, active compute (CS_HOT first) then hottest drawn pipelines first"
         );
         cap
     })
@@ -706,6 +729,8 @@ pub(crate) struct Metrics {
     pub(crate) total_queued: AtomicU64,
     pub(crate) total_upgraded: AtomicU64,
     pub(crate) live_swapped: AtomicU64,
+    /// Compute pipelines among [`Metrics::live_swapped`].
+    pub(crate) compute_swapped: AtomicU64,
 }
 
 pub(crate) static METRICS: Metrics = Metrics {
@@ -718,4 +743,5 @@ pub(crate) static METRICS: Metrics = Metrics {
     total_queued: AtomicU64::new(0),
     total_upgraded: AtomicU64::new(0),
     live_swapped: AtomicU64::new(0),
+    compute_swapped: AtomicU64::new(0),
 };
