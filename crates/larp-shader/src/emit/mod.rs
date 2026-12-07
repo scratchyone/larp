@@ -196,6 +196,11 @@ pub fn loop_report() -> bool {
 ///   zero-guards.
 ///   1024 one instruction for a value several blocks compute, in the
 ///   block above them all.
+///   2048 control-flow simplification and guarded facts.
+///   4096 split-wave barrier reduction.
+///   8192 hardware-assisted RNE f32-to-f16 conversion.
+///   16384 bitwise/fcmp algebraic identities and transitive -0.0-sink folding.
+///   32768 native DXIL `dx.op.ubfe`/`dx.op.ibfe` (opcodes 52/51) lowering.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

@@ -139,6 +139,9 @@ pub const F16_HW_NEAREST: u32 = 8192;
 /// Bitwise/fcmp algebraic identities in `FOLD` and transitive `-0.0`-sink
 /// propagation in `FINITE_MUL`.
 pub const BIT_ALG: u32 = 16384;
+/// Lowers `v_bfe_u32`/`v_bfe_i32` and `s_bfe_u32`/`s_bfe_i32` directly to
+/// native DXIL `dx.op.tertiary.i32` `Ubfe` (52) / `Ibfe` (51).
+pub const NATIVE_BFE: u32 = 32768;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD
@@ -154,7 +157,7 @@ pub const MODULE: u32 = DEAD
     | WAVE_BARRIERS
     | BIT_ALG;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST;
+pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -945,6 +948,26 @@ impl Module {
                             0
                         }
                     }
+                    ("dx.op.tertiary.i32", Some(52)) if args.len() == 4 && bits == 32 => {
+                        if let Some((_, kw)) = self.int_k(args[1]) {
+                            let bw = (kw as u32) & 31;
+                            if bw == 0 {
+                                all
+                            } else {
+                                let hi = all & !mask(bw);
+                                if let Some((_, ko)) = self.int_k(args[2]) {
+                                    let bo = (ko as u32) & 31;
+                                    let shift_hi = if bo == 0 { 0 } else { all & !(all >> bo) };
+                                    let from_v = (self.known_zeros(args[3], bits, depth - 1) >> bo) | shift_hi;
+                                    (hi | from_v) & all
+                                } else {
+                                    hi
+                                }
+                            }
+                        } else {
+                            0
+                        }
+                    }
                     _ => 0,
                 }
             }
@@ -1456,6 +1479,61 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(f, ref args)
+                if args.len() == 4 && self.funcs[f as usize].name == "dx.op.tertiary.i32" =>
+            {
+                let (a0, a1, a2, a3) = (args[0], args[1], args[2], args[3]);
+                let (_, code) = self.int_k(a0)?;
+                if !matches!(code, 51 | 52) {
+                    return None;
+                }
+                let kw = self.int_k(a1).map(|k| (k.1 as u32) & 31);
+                if kw == Some(0) {
+                    return Some(self.i32(0));
+                }
+                let (Some(w), Some((_, ko))) = (kw, self.int_k(a2)) else {
+                    return None;
+                };
+                let o = (ko as u32) & 31;
+                if let Some((_, kv)) = self.int_k(a3) {
+                    let res = if code == 52 {
+                        let v = kv as u32;
+                        if w + o < 32 {
+                            (v << (32 - w - o)) >> (32 - w)
+                        } else {
+                            v >> o
+                        }
+                    } else {
+                        let v = kv as i32;
+                        (if w + o < 32 {
+                            (v << (32 - w - o)) >> (32 - w)
+                        } else {
+                            v >> o
+                        }) as u32
+                    };
+                    return Some(self.i32(res));
+                }
+                let src_mask = (((1u64 << w) - 1) << o) & 0xFFFF_FFFF;
+                if (self.known_zeros(a3, 32, 4) & src_mask) == src_mask {
+                    return Some(self.i32(0));
+                }
+                if let V::Inst(vi) = a3
+                    && let Op::Bin(Bin::Or, x, y) = self.insts[vi as usize].op
+                {
+                    let keep = if (self.known_zeros(x, 32, 4) & src_mask) == src_mask {
+                        Some(y)
+                    } else if (self.known_zeros(y, 32, 4) & src_mask) == src_mask {
+                        Some(x)
+                    } else {
+                        None
+                    };
+                    if let Some(nv) = keep {
+                        self.insts[i as usize].op = Op::Call(f, vec![a0, a1, a2, nv]);
+                        *changed = true;
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -1723,6 +1801,24 @@ impl Module {
             {
                 self.max_u32_bound(args[1], depth - 1)
                     .min(self.max_u32_bound(args[2], depth - 1))
+            }
+            Op::Call(f, args)
+                if args.len() == 4
+                    && self.funcs[*f as usize].name == "dx.op.tertiary.i32"
+                    && self.int_k(args[0]) == Some((32, 52)) =>
+            {
+                if let Some((_, kw)) = self.int_k(args[1]) {
+                    let bw = (kw as u32) & 31;
+                    let w_bound = if bw == 0 { 0 } else { (1u32 << bw) - 1 };
+                    if let Some((_, ko)) = self.int_k(args[2]) {
+                        let bo = (ko as u32) & 31;
+                        w_bound.min(self.max_u32_bound(args[3], depth - 1) >> bo)
+                    } else {
+                        w_bound
+                    }
+                } else {
+                    u32::MAX
+                }
             }
             _ => u32::MAX,
         }

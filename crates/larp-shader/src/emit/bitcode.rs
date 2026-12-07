@@ -21,6 +21,8 @@ mod hoist_tests;
 #[cfg(test)]
 mod cut_tests;
 #[cfg(test)]
+mod bfe_tests;
+#[cfg(test)]
 mod bloat_tests;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup

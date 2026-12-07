@@ -5383,6 +5383,75 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, keep, r, t)
     }
 
+    /// Native DXIL `Ubfe` (52) / `Ibfe` (51) when width is already 5-bit
+    /// (`v_bfe_u32` / `v_bfe_i32`). Both RDNA2 and DXIL mask width and offset
+    /// mod 32, return 0 when `width & 31 == 0`, and shift `a >> (off & 31)`
+    /// when `(width & 31) + (off & 31) >= 32`.
+    fn bfe_native_5bit(&mut self, a: V, off: V, width: V, signed: bool) -> V {
+        let w = if let Some((_, kw)) = self.s.m.int_k(width) {
+            let bw = (kw as u32) & 31;
+            if bw == 0 {
+                return self.s.m.i32(0);
+            }
+            self.s.m.i32(bw)
+        } else {
+            width
+        };
+        let o = if let Some((_, ko)) = self.s.m.int_k(off) {
+            self.s.m.i32((ko as u32) & 31)
+        } else {
+            off
+        };
+        let op = if signed { 51 } else { 52 };
+        self.s
+            .op(self.cur, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[w, o, a])
+    }
+
+    /// Native DXIL `Ubfe`/`Ibfe` for SALU `s_bfe_u32` / `s_bfe_i32`, where
+    /// `spec[4:0]` is the offset and `spec[22:16]` is a 7-bit width (0..=127)
+    /// that takes all remaining bits when `width >= 32`.
+    fn s_bfe_native(&mut self, a: V, spec: V, signed: bool) -> V {
+        let c = self.cur;
+        let shift = if signed { Bin::AShr } else { Bin::LShr };
+        if let Some((_, kb)) = self.s.m.int_k(spec) {
+            let off = (kb as u32) & 31;
+            let width = ((kb as u32) >> 16) & 0x7F;
+            if width == 0 {
+                return self.s.m.i32(0);
+            }
+            if width >= 32 {
+                return if off == 0 {
+                    a
+                } else {
+                    let ko = self.s.m.i32(off);
+                    self.s.m.bin(c, shift, a, ko)
+                };
+            }
+            let kw = self.s.m.i32(width);
+            let ko = self.s.m.i32(off);
+            let op = if signed { 51 } else { 52 };
+            return self
+                .s
+                .op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[kw, ko, a]);
+        }
+        let (k16, k127, k31, k32) = (
+            self.s.m.i32(16),
+            self.s.m.i32(0x7F),
+            self.s.m.i32(31),
+            self.s.m.i32(32),
+        );
+        let w = self.s.m.bin(c, Bin::LShr, spec, k16);
+        let w = self.s.m.bin(c, Bin::And, w, k127);
+        let off = self.s.m.bin(c, Bin::And, spec, k31);
+        let full = self.s.m.cmp(c, pred::IUGE, w, k32);
+        let shifted = self.s.m.bin(c, shift, a, off);
+        let op = if signed { 51 } else { 52 };
+        let extracted = self
+            .s
+            .op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[w, off, a]);
+        self.s.m.select(c, full, shifted, extracted)
+    }
+
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
     /// drivers (such as NVIDIA) do not fold `fcmp uno` away under fast-math.
     fn is_nan_f32(&mut self, f: V) -> V {
@@ -8303,10 +8372,15 @@ impl<'a> Lower<'a> {
             "s_bfe_u32" | "s_bfe_i32" => {
                 // src1: offset in bits 0-4, width in bits 16-22.
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
-                let w = self.s.m.bin(c, Bin::LShr, b, k16);
-                let w = self.s.m.bin(c, Bin::And, w, k127);
-                (self.bfe(a, b, w, name == "s_bfe_i32"), None)
+                let signed = name == "s_bfe_i32";
+                if super::shader_opt() & super::bitcode::opt::NATIVE_BFE != 0 {
+                    (self.s_bfe_native(a, b, signed), None)
+                } else {
+                    let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
+                    let w = self.s.m.bin(c, Bin::LShr, b, k16);
+                    let w = self.s.m.bin(c, Bin::And, w, k127);
+                    (self.bfe(a, b, w, signed), None)
+                }
             }
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
             | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" => {
@@ -12333,8 +12407,13 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = m31(self, w);
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                let signed = name == "v_bfe_i32";
+                if super::shader_opt() & super::bitcode::opt::NATIVE_BFE != 0 {
+                    self.bfe_native_5bit(a, off, w, signed)
+                } else {
+                    let w = m31(self, w);
+                    self.bfe(a, off, w, signed)
+                }
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
