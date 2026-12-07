@@ -1036,8 +1036,15 @@ fn controls_candidates(mut searched: Vec<PathBuf>, settings: &std::path::Path) -
         searched.push(dir.join("controls.ini"));
     }
     let mut seen = std::collections::HashSet::new();
-    searched.retain(|p| seen.insert(p.clone()));
+    searched.retain(|p| seen.insert(place_key(p)));
     searched
+}
+
+/// What makes two candidate paths one place on Windows: its paths ignore
+/// case and take either slash, so `C:\Games\Larp` and `c:/games/larp` name
+/// the same folder.
+fn place_key(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
 }
 
 fn default_controls_save_path() -> PathBuf {
@@ -3601,6 +3608,20 @@ mod tests {
                 PathBuf::from("/data/7952987A/controls.ini"),
             ]
         );
+    }
+
+    #[test]
+    fn controls_candidates_take_a_folder_once_whatever_its_case_or_slashes() {
+        let got = controls_candidates(
+            vec![
+                PathBuf::from(r"C:\Games\Larp\controls.ini"),
+                PathBuf::from(r"c:\games\larp\CONTROLS.INI"),
+                PathBuf::from("c:/Games/Larp/controls.ini"),
+            ],
+            std::path::Path::new(r"C:\GAMES\LARP\settings.ini"),
+        );
+        // The first spelling met is the one kept.
+        assert_eq!(got, vec![PathBuf::from(r"C:\Games\Larp\controls.ini")]);
     }
 
     #[test]
