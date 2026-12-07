@@ -24,7 +24,8 @@
 use super::super::{Bin, Func, Module, Op, Term, TypeDef, V, for_each_operand};
 use super::{Effect, dominates, map_operands};
 
-const MAX_SET: usize = 8;
+const MAX_SET_BASE: usize = 8;
+const MAX_SET: usize = 16;
 
 /// Small sorted set of `i1` instruction ids; an insert into a full set is
 /// dropped (fewer facts: still exact).
@@ -48,9 +49,9 @@ impl Set {
         self.as_slice().binary_search(&id).is_ok()
     }
 
-    fn insert(&mut self, id: u32) {
+    fn insert_cap(&mut self, id: u32, cap: usize) {
         if let Err(pos) = self.as_slice().binary_search(&id)
-            && (self.len as usize) < MAX_SET
+            && (self.len as usize) < cap
         {
             let len = self.len as usize;
             self.items.copy_within(pos..len, pos + 1);
@@ -60,7 +61,7 @@ impl Set {
     }
 
     /// The leaves of `v`'s tree of `bin` (`and` or `or`), at most 8 deep.
-    fn leaves(insts: &[super::super::Inst], v: V, bin: Bin) -> Self {
+    fn leaves(insts: &[super::super::Inst], v: V, bin: Bin, cap: usize) -> Self {
         let mut out = Self::EMPTY;
         let mut stack = [(v, 8u8); 16];
         let mut sp = 1usize;
@@ -74,7 +75,7 @@ impl Set {
                     stack[sp + 1] = (x, depth - 1);
                     sp += 2;
                 }
-                _ => out.insert(id),
+                _ => out.insert_cap(id, cap),
             }
         }
         out
@@ -91,9 +92,9 @@ impl Set {
         out
     }
 
-    fn union(mut self, other: Self) -> Self {
+    fn union_cap(mut self, other: Self, cap: usize) -> Self {
         for &id in other.as_slice() {
-            self.insert(id);
+            self.insert_cap(id, cap);
         }
         self
     }
@@ -141,28 +142,71 @@ fn join(a: Option<Facts>, b: Facts) -> Facts {
 
 type Insts = [super::super::Inst];
 
-fn implied_true(insts: &Insts, v: V, s: &Set, depth: u8) -> bool {
+fn bool_const(m: &Module, v: V) -> Option<bool> {
+    match v {
+        V::Const(c) => match m.consts.get(c as usize) {
+            Some((t, super::super::Const::Int(k)))
+                if matches!(m.types[t.0 as usize], TypeDef::Int(1)) =>
+            {
+                Some((*k & 1) != 0)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn implied_true(m: &Module, v: V, d: &Facts, depth: u8, deep: bool) -> bool {
     let V::Inst(id) = v else { return false };
-    if s.contains(id) {
+    if d.t.contains(id) {
         return true;
     }
     if depth == 0 {
         return false;
     }
-    match insts[id as usize].op {
+    let inst = &m.insts[id as usize];
+    match inst.op {
         Op::Bin(Bin::And, a, b) => {
-            implied_true(insts, a, s, depth - 1) && implied_true(insts, b, s, depth - 1)
+            implied_true(m, a, d, depth - 1, deep) && implied_true(m, b, d, depth - 1, deep)
         }
         Op::Bin(Bin::Or, a, b) => {
-            implied_true(insts, a, s, depth - 1) || implied_true(insts, b, s, depth - 1)
+            implied_true(m, a, d, depth - 1, deep) || implied_true(m, b, d, depth - 1, deep)
+        }
+        Op::Bin(Bin::Xor, a, b)
+            if deep && matches!(m.types[inst.ty.0 as usize], TypeDef::Int(1)) =>
+        {
+            (bool_const(m, b) == Some(true) && implied_false(m, a, d, depth - 1, deep))
+                || (bool_const(m, a) == Some(true) && implied_false(m, b, d, depth - 1, deep))
+        }
+        Op::Select(p, t, f) if deep && matches!(m.types[inst.ty.0 as usize], TypeDef::Int(1)) => {
+            match (bool_const(m, t), bool_const(m, f)) {
+                (Some(false), _) => {
+                    implied_false(m, p, d, depth - 1, deep)
+                        && implied_true(m, f, d, depth - 1, deep)
+                }
+                (_, Some(false)) => {
+                    implied_true(m, p, d, depth - 1, deep)
+                        && implied_true(m, t, d, depth - 1, deep)
+                }
+                (Some(true), _) => {
+                    implied_true(m, p, d, depth - 1, deep)
+                        || implied_true(m, f, d, depth - 1, deep)
+                }
+                (_, Some(true)) => {
+                    implied_false(m, p, d, depth - 1, deep)
+                        || implied_true(m, t, d, depth - 1, deep)
+                }
+                _ => false,
+            }
         }
         _ => false,
     }
 }
 
 /// `v` is false: one of its `and` leaves is a known-false value, all of its
-/// `or` leaves are, or it is `xor(x, true)` with `x` known true.
-fn implied_false(m: &Module, v: V, d: &Facts, depth: u8) -> bool {
+/// `or` leaves are, or it is `xor(x, true)` with `x` known true (plus
+/// constant-arm `i1` `select` when `deep` is set).
+fn implied_false(m: &Module, v: V, d: &Facts, depth: u8, deep: bool) -> bool {
     let V::Inst(id) = v else { return false };
     if d.f.contains(id) {
         return true;
@@ -173,34 +217,47 @@ fn implied_false(m: &Module, v: V, d: &Facts, depth: u8) -> bool {
     let inst = &m.insts[id as usize];
     match inst.op {
         Op::Bin(Bin::And, a, b) => {
-            implied_false(m, a, d, depth - 1) || implied_false(m, b, d, depth - 1)
+            implied_false(m, a, d, depth - 1, deep) || implied_false(m, b, d, depth - 1, deep)
         }
         Op::Bin(Bin::Or, a, b) => {
-            implied_false(m, a, d, depth - 1) && implied_false(m, b, d, depth - 1)
+            implied_false(m, a, d, depth - 1, deep) && implied_false(m, b, d, depth - 1, deep)
         }
         Op::Bin(Bin::Xor, a, b) if matches!(m.types[inst.ty.0 as usize], TypeDef::Int(1)) => {
-            let is_true = |x: V| match x {
-                V::Const(c) => matches!(
-                    m.consts.get(c as usize),
-                    Some((t, super::super::Const::Int(k)))
-                        if matches!(m.types[t.0 as usize], TypeDef::Int(1)) && (*k & 1) != 0
-                ),
+            (bool_const(m, b) == Some(true) && implied_true(m, a, d, depth - 1, deep))
+                || (bool_const(m, a) == Some(true) && implied_true(m, b, d, depth - 1, deep))
+        }
+        Op::Select(p, t, f) if deep && matches!(m.types[inst.ty.0 as usize], TypeDef::Int(1)) => {
+            match (bool_const(m, t), bool_const(m, f)) {
+                (Some(false), _) => {
+                    implied_true(m, p, d, depth - 1, deep)
+                        || implied_false(m, f, d, depth - 1, deep)
+                }
+                (_, Some(false)) => {
+                    implied_false(m, p, d, depth - 1, deep)
+                        || implied_false(m, t, d, depth - 1, deep)
+                }
+                (Some(true), _) => {
+                    implied_false(m, p, d, depth - 1, deep)
+                        && implied_false(m, f, d, depth - 1, deep)
+                }
+                (_, Some(true)) => {
+                    implied_true(m, p, d, depth - 1, deep)
+                        && implied_false(m, t, d, depth - 1, deep)
+                }
                 _ => false,
-            };
-            (is_true(b) && implied_true(&m.insts, a, &d.t, depth - 1))
-                || (is_true(a) && implied_true(&m.insts, b, &d.t, depth - 1))
+            }
         }
         _ => false,
     }
 }
 
-fn implied_cond(m: &Module, c: V, d: &Facts) -> Option<bool> {
+fn implied_cond(m: &Module, c: V, d: &Facts, deep: bool) -> Option<bool> {
     if !d.known() {
         return None;
     }
-    if implied_true(&m.insts, c, &d.t, 8) {
+    if implied_true(m, c, d, 8, deep) {
         Some(true)
-    } else if implied_false(m, c, d, 8) {
+    } else if implied_false(m, c, d, 8, deep) {
         Some(false)
     } else {
         None
@@ -208,31 +265,104 @@ fn implied_cond(m: &Module, c: V, d: &Facts) -> Option<bool> {
 }
 
 /// `c` itself first (a set that is full keeps it), then its leaves.
-fn atoms(insts: &Insts, c: V, bin: Bin) -> Set {
+fn atoms(insts: &Insts, c: V, bin: Bin, cap: usize) -> Set {
     let mut s = Set::EMPTY;
     if let V::Inst(id) = c {
-        s.insert(id);
+        s.insert_cap(id, cap);
     }
-    s.union(Set::leaves(insts, c, bin))
+    s.union_cap(Set::leaves(insts, c, bin, cap), cap)
 }
 
-fn arm_true(insts: &Insts, d: Facts, c: V) -> Facts {
-    Facts {
-        t: d.t.union(atoms(insts, c, Bin::And)),
-        f: d.f,
+fn assert_fact(m: &Module, d: &mut Facts, c: V, val: bool, depth: u8, cap: usize) {
+    let V::Inst(id) = c else { return };
+    if val {
+        d.t.insert_cap(id, cap);
+    } else {
+        d.f.insert_cap(id, cap);
+    }
+    if depth == 0 {
+        return;
+    }
+    let inst = &m.insts[id as usize];
+    match inst.op {
+        Op::Bin(Bin::And, a, b) if val => {
+            assert_fact(m, d, a, true, depth - 1, cap);
+            assert_fact(m, d, b, true, depth - 1, cap);
+        }
+        Op::Bin(Bin::Or, a, b) if !val => {
+            assert_fact(m, d, a, false, depth - 1, cap);
+            assert_fact(m, d, b, false, depth - 1, cap);
+        }
+        Op::Bin(Bin::Xor, a, b) if matches!(m.types[inst.ty.0 as usize], TypeDef::Int(1)) => {
+            if bool_const(m, b) == Some(true) {
+                assert_fact(m, d, a, !val, depth - 1, cap);
+            } else if bool_const(m, a) == Some(true) {
+                assert_fact(m, d, b, !val, depth - 1, cap);
+            }
+        }
+        Op::Select(p, t, f) if matches!(m.types[inst.ty.0 as usize], TypeDef::Int(1)) => {
+            match (val, bool_const(m, t), bool_const(m, f)) {
+                (true, Some(false), _) => {
+                    assert_fact(m, d, p, false, depth - 1, cap);
+                    assert_fact(m, d, f, true, depth - 1, cap);
+                }
+                (true, _, Some(false)) => {
+                    assert_fact(m, d, p, true, depth - 1, cap);
+                    assert_fact(m, d, t, true, depth - 1, cap);
+                }
+                (false, Some(true), _) => {
+                    assert_fact(m, d, p, false, depth - 1, cap);
+                    assert_fact(m, d, f, false, depth - 1, cap);
+                }
+                (false, _, Some(true)) => {
+                    assert_fact(m, d, p, true, depth - 1, cap);
+                    assert_fact(m, d, t, false, depth - 1, cap);
+                }
+                _ => {}
+            }
+        }
+        _ => {}
     }
 }
 
-fn arm_false(insts: &Insts, d: Facts, c: V) -> Facts {
-    Facts {
-        t: d.t,
-        f: d.f.union(atoms(insts, c, Bin::Or)),
+fn arm_true(m: &Module, d: Facts, c: V, deep: bool) -> Facts {
+    if !deep {
+        return Facts {
+            t: d.t.union_cap(atoms(&m.insts, c, Bin::And, MAX_SET_BASE), MAX_SET_BASE),
+            f: d.f,
+        };
     }
+    let mut out = d;
+    assert_fact(m, &mut out, c, true, 8, MAX_SET);
+    out
+}
+
+fn arm_false(m: &Module, d: Facts, c: V, deep: bool) -> Facts {
+    if !deep {
+        return Facts {
+            t: d.t,
+            f: d.f.union_cap(atoms(&m.insts, c, Bin::Or, MAX_SET_BASE), MAX_SET_BASE),
+        };
+    }
+    let mut out = d;
+    assert_fact(m, &mut out, c, false, 8, MAX_SET);
+    out
 }
 
 fn is_i1_and(m: &Module, i: u32) -> Option<(V, V)> {
     match m.insts[i as usize].op {
         Op::Bin(Bin::And, a, b)
+            if matches!(m.types[m.insts[i as usize].ty.0 as usize], TypeDef::Int(1)) =>
+        {
+            Some((a, b))
+        }
+        _ => None,
+    }
+}
+
+fn is_i1_or(m: &Module, i: u32) -> Option<(V, V)> {
+    match m.insts[i as usize].op {
+        Op::Bin(Bin::Or, a, b)
             if matches!(m.types[m.insts[i as usize].ty.0 as usize], TypeDef::Int(1)) =>
         {
             Some((a, b))
@@ -264,7 +394,7 @@ fn can_propagate(m: &Module, funcs: &[Func], effects: &[Effect], i: u32) -> bool
 
 impl Module {
     /// Monotone guarded-demand simplification over `select` chains and `and` guards.
-    pub(super) fn simplify_guarded_uses(&mut self) -> bool {
+    pub(super) fn simplify_guarded_uses(&mut self, deep: bool) -> bool {
         if self.blocks.is_empty() || self.insts.is_empty() {
             return false;
         }
@@ -311,25 +441,49 @@ impl Module {
             }
         }
 
+        let phi_edge_facts = |m: &Module, base: Facts, pb: usize, pred: usize| -> Facts {
+            if !deep {
+                return base;
+            }
+            if let Some(Term::CondBr(c, t, f)) = m.blocks[pred].term
+                && t != f
+            {
+                if t == pb {
+                    return arm_true(m, base, c, true);
+                }
+                if f == pb {
+                    return arm_false(m, base, c, true);
+                }
+            }
+            base
+        };
+
         while let Some(i) = work.pop() {
             in_work[i as usize] = false;
             let Some(d) = demand[i as usize] else { continue };
             if let Some((a, b)) = is_i1_and(self, i) {
                 let (first, second) = if a <= b { (a, b) } else { (b, a) };
                 push(&mut demand, &mut in_work, &mut work, first, d);
-                let sd = arm_true(&self.insts, d, first);
+                let sd = arm_true(self, d, first, deep);
+                push(&mut demand, &mut in_work, &mut work, second, sd);
+                continue;
+            }
+            if deep && let Some((a, b)) = is_i1_or(self, i) {
+                let (first, second) = if a <= b { (a, b) } else { (b, a) };
+                push(&mut demand, &mut in_work, &mut work, first, d);
+                let sd = arm_false(self, d, first, true);
                 push(&mut demand, &mut in_work, &mut work, second, sd);
                 continue;
             }
             match &self.insts[i as usize].op {
                 &Op::Select(c, t, f) => {
-                    if let Some(want) = implied_cond(self, c, &d) {
+                    if let Some(want) = implied_cond(self, c, &d, deep) {
                         push(&mut demand, &mut in_work, &mut work, c, Facts::NONE);
                         push(&mut demand, &mut in_work, &mut work, if want { t } else { f }, d);
                     } else {
                         push(&mut demand, &mut in_work, &mut work, c, d);
-                        let td = arm_true(&self.insts, d, c);
-                        let fd = arm_false(&self.insts, d, c);
+                        let td = arm_true(self, d, c, deep);
+                        let fd = arm_false(self, d, c, deep);
                         push(&mut demand, &mut in_work, &mut work, t, td);
                         push(&mut demand, &mut in_work, &mut work, f, fd);
                     }
@@ -340,8 +494,9 @@ impl Module {
                         t: d.t.filter_dom(&def_block, &tree.idom, pb),
                         f: d.f.filter_dom(&def_block, &tree.idom, pb),
                     };
-                    for &(v, _) in inc {
-                        push(&mut demand, &mut in_work, &mut work, v, prop);
+                    for &(v, pred) in inc {
+                        let edge_d = phi_edge_facts(self, prop, pb, pred);
+                        push(&mut demand, &mut in_work, &mut work, v, edge_d);
                     }
                 }
                 op => {
@@ -364,11 +519,11 @@ impl Module {
             }
             while let V::Inst(s) = v
                 && let Op::Select(c, t, f) = m.insts[s as usize].op
-                && let Some(want) = implied_cond(m, c, d)
+                && let Some(want) = implied_cond(m, c, d, deep)
             {
                 v = if want { t } else { f };
             }
-            match implied_cond(m, v, d) {
+            match implied_cond(m, v, d, deep) {
                 Some(true) => true_k,
                 Some(false) => false_k,
                 None => v,
@@ -387,15 +542,19 @@ impl Module {
                     t: d.t.filter_dom(&def_block, &tree.idom, b),
                     f: d.f.filter_dom(&def_block, &tree.idom, b),
                 };
-                if !pd.known() {
+                if !deep && !pd.known() {
                     continue;
                 }
                 let Op::Phi(ref inc) = self.insts[p as usize].op else {
                     continue;
                 };
                 let mut updated: Option<Vec<(V, usize)>> = None;
-                for (idx, &(v, _)) in inc.iter().enumerate() {
-                    let nv = subst(self, v, &pd);
+                for (idx, &(v, pred)) in inc.iter().enumerate() {
+                    let edge_d = phi_edge_facts(self, pd, b, pred);
+                    if !edge_d.known() {
+                        continue;
+                    }
+                    let nv = subst(self, v, &edge_d);
                     if nv != v {
                         updated.get_or_insert_with(|| inc.clone())[idx].0 = nv;
                     }
@@ -414,7 +573,7 @@ impl Module {
                 if let Some((a, b2)) = is_i1_and(self, i) {
                     let (a_first, first, second) =
                         if a <= b2 { (true, a, b2) } else { (false, b2, a) };
-                    let sd = arm_true(&self.insts, d, first);
+                    let sd = arm_true(self, d, first, deep);
                     let nfirst = subst(self, first, &d);
                     let nsecond = subst(self, second, &sd);
                     let (na, nb) = if a_first {
@@ -428,14 +587,31 @@ impl Module {
                     }
                     continue;
                 }
+                if deep && let Some((a, b2)) = is_i1_or(self, i) {
+                    let (a_first, first, second) =
+                        if a <= b2 { (true, a, b2) } else { (false, b2, a) };
+                    let sd = arm_false(self, d, first, true);
+                    let nfirst = subst(self, first, &d);
+                    let nsecond = subst(self, second, &sd);
+                    let (na, nb) = if a_first {
+                        (nfirst, nsecond)
+                    } else {
+                        (nsecond, nfirst)
+                    };
+                    if (na, nb) != (a, b2) {
+                        self.insts[i as usize].op = Op::Bin(Bin::Or, na, nb);
+                        changed = true;
+                    }
+                    continue;
+                }
                 match self.insts[i as usize].op {
                     Op::Select(c, t, f) => {
-                        if implied_cond(self, c, &d).is_some() {
+                        if implied_cond(self, c, &d, deep).is_some() {
                             // Every live consumer unwraps `i` directly.
                             continue;
                         }
-                        let td = arm_true(&self.insts, d, c);
-                        let fd = arm_false(&self.insts, d, c);
+                        let td = arm_true(self, d, c, deep);
+                        let fd = arm_false(self, d, c, deep);
                         let nc = subst(self, c, &d);
                         let nt = subst(self, t, &td);
                         let nf = subst(self, f, &fd);

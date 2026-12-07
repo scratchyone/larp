@@ -210,6 +210,10 @@ pub fn loop_report() -> bool {
 ///   262144 exact min-cut bitcast-carrier (`Phi`+`Select`+`WaveReadLane*`) retyping,
 ///   cost-based `rawBufferLoad.f32`->`.i32` retyping, and float bit-pattern folding
 ///   (`isnan`/`ord`/`FAbs`/`|x|==0`).
+///   524288 deep guarded-demand (`i1` select/or/xor + `Phi` branch edges),
+///   native DXIL fusion (`FMad`/`IMad`/`IMin`/`IMax`/`UMin`/`UMax`/`Ubfe`/`Ibfe`/`Bfi`),
+///   shared-condition nested-select merging, exact `fneg`/`icmp(select)` folds,
+///   pure `waveGetLaneIndex`, and `-0.0` sink refinements.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

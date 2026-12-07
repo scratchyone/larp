@@ -154,6 +154,11 @@ pub const BITCAST_CARRIERS: u32 = 131072;
 /// cost-based `rawBufferLoad.f32` -> `.i32` retyping, and float bit-pattern
 /// folding (`isnan`/`ord`/`FAbs`/`|x|==0`).
 pub const MINCUT_RETYPE: u32 = 262144;
+/// Deep guarded-demand (`i1` select/or/xor + `Phi` branch edges), native DXIL
+/// fusion (`FMad`/`IMad`/`IMin`/`IMax`/`UMin`/`UMax`/`Ubfe`/`Ibfe`/`Bfi`),
+/// shared-condition nested-select merging, exact `fneg`/`icmp(select)` folds,
+/// pure `waveGetLaneIndex`, and `-0.0` sink refinements.
+pub const GUARDED_FUSE: u32 = 524288;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD
@@ -169,7 +174,8 @@ pub const MODULE: u32 = DEAD
     | WAVE_BARRIERS
     | BIT_ALG
     | BITCAST_CARRIERS
-    | MINCUT_RETYPE;
+    | MINCUT_RETYPE
+    | GUARDED_FUSE;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
 
@@ -639,6 +645,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        let guarded_fuse = passes & GUARDED_FUSE != 0;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | HOIST) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -647,7 +654,7 @@ impl Module {
             for _ in 0..if cfg { 6 } else { 4 } {
                 let mut changed = self.merge(passes & !WRAP);
                 if passes & HOIST != 0 {
-                    changed |= self.hoist();
+                    changed |= self.hoist(guarded_fuse);
                 }
                 if cfg {
                     if passes & MINCUT_RETYPE != 0 {
@@ -658,7 +665,10 @@ impl Module {
                     } else {
                         changed |= self.retype_float_phis();
                     }
-                    changed |= self.simplify_guarded_uses();
+                    changed |= self.simplify_guarded_uses(guarded_fuse);
+                    if guarded_fuse {
+                        changed |= self.merge_nested_selects();
+                    }
                 }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
@@ -699,7 +709,7 @@ impl Module {
             let mut mul_changed = false;
             let max_iters = if deep_nz { 4 } else if bit_alg { 2 } else { 1 };
             for _ in 0..max_iters {
-                if !self.simplify_legacy_mul(bit_alg, deep_nz) {
+                if !self.simplify_legacy_mul(bit_alg, deep_nz, guarded_fuse) {
                     break;
                 }
                 mul_changed = true;
@@ -730,8 +740,21 @@ impl Module {
                     self.merge(passes);
                 }
             }
-            if passes & NATIVE_BFE != 0 && self.fold_lshr_and_to_ubfe() && passes & DEAD != 0 {
+            if (passes & NATIVE_BFE != 0 || guarded_fuse)
+                && self.fold_lshr_and_to_ubfe()
+                && passes & DEAD != 0
+            {
                 self.drop_dead_insts();
+            }
+        }
+        if guarded_fuse {
+            if self.fuse_dxil_ops() {
+                if passes & DEAD != 0 {
+                    self.drop_dead_insts();
+                }
+                if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                    self.merge(passes);
+                }
             }
         }
         if passes & WAVE_BARRIERS != 0 {
@@ -745,6 +768,21 @@ impl Module {
     /// Per function: what a call of it does.
     pub(super) fn effects(&self) -> Vec<Effect> {
         self.funcs.iter().map(effect).collect()
+    }
+
+    fn effects_with_lane_id(&self, pure_lane_id: bool) -> Vec<Effect> {
+        self.funcs
+            .iter()
+            .map(|f| {
+                if pure_lane_id {
+                    let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                    if name == "waveGetLaneIndex" || name == "waveGetLaneCount" {
+                        return Effect::Pure;
+                    }
+                }
+                effect(f)
+            })
+            .collect()
     }
 
     /// The blocks reached from the entry.
@@ -1051,10 +1089,74 @@ impl Module {
         cfg: bool,
         bit_alg: bool,
         carriers: bool,
+        guarded_fuse: bool,
     ) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
+                // Exact IEEE-754 fneg (`fsub -0.0, x`) algebraic folds on f32.
+                if guarded_fuse && matches!(self.types[ty.0 as usize], TypeDef::Float) {
+                    let fneg_of = |m: &Self, v: V| -> Option<V> {
+                        let V::Inst(ni) = v else { return None };
+                        if let Op::Bin(Bin::Sub, lhs, rhs) = m.insts[ni as usize].op
+                            && m.float_bits_k(lhs) == Some(0x8000_0000)
+                        {
+                            Some(rhs)
+                        } else {
+                            None
+                        }
+                    };
+                    match op {
+                        Bin::Add => {
+                            if let Some(y) = fneg_of(self, b) {
+                                self.insts[i as usize].op = Op::Bin(Bin::Sub, a, y);
+                                *changed = true;
+                                return None;
+                            }
+                            if let Some(x) = fneg_of(self, a) {
+                                self.insts[i as usize].op = Op::Bin(Bin::Sub, b, x);
+                                *changed = true;
+                                return None;
+                            }
+                        }
+                        Bin::Sub => {
+                            if let Some(y) = fneg_of(self, b) {
+                                // Only rewrite `a - (-y) -> a + y` when `a` is not `-0.0`
+                                // (for `-0.0 - (-y)`, that's double fneg).
+                                if self.float_bits_k(a) != Some(0x8000_0000) {
+                                    self.insts[i as usize].op = Op::Bin(Bin::Add, a, y);
+                                    *changed = true;
+                                    return None;
+                                }
+                            }
+                        }
+                        Bin::Mul => {
+                            if let (Some(x), Some(y)) = (fneg_of(self, a), fneg_of(self, b)) {
+                                self.insts[i as usize].op = Op::Bin(Bin::Mul, x, y);
+                                *changed = true;
+                                return None;
+                            }
+                            if let (Some(kb), Some(y)) = (self.float_bits_k(a), fneg_of(self, b))
+                                && !f32::from_bits(kb).is_nan()
+                            {
+                                let nk = self.f32(kb ^ 0x8000_0000);
+                                self.insts[i as usize].op = Op::Bin(Bin::Mul, nk, y);
+                                *changed = true;
+                                return None;
+                            }
+                            if let (Some(x), Some(kb)) = (fneg_of(self, a), self.float_bits_k(b))
+                                && !f32::from_bits(kb).is_nan()
+                            {
+                                let nk = self.f32(kb ^ 0x8000_0000);
+                                self.insts[i as usize].op = Op::Bin(Bin::Mul, x, nk);
+                                *changed = true;
+                                return None;
+                            }
+                        }
+                        _ => {}
+                    }
+                    return None;
+                }
                 // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
                 // every `x` (a negative zero, a signalling NaN).
                 let bits = self.int_bits(ty)?;
@@ -1407,6 +1509,43 @@ impl Module {
                 {
                     return Some(x);
                 }
+                // `icmp pred (select c, k1, k2), k` -> `c` / `!c` / constant.
+                if guarded_fuse {
+                    let mut fold_sel_cmp = |m: &mut Self, sel_v: V, k_val: u64, bits: u32, sel_on_lhs: bool| -> Option<Option<V>> {
+                        let V::Inst(si) = sel_v else { return None };
+                        let Op::Select(c, tv, fv) = m.insts[si as usize].op else {
+                            return None;
+                        };
+                        let (Some((_, kt)), Some((_, kf))) = (m.int_k(tv), m.int_k(fv)) else {
+                            return None;
+                        };
+                        let (rt, rf) = if sel_on_lhs {
+                            (holds(kt, k_val, bits), holds(kf, k_val, bits))
+                        } else {
+                            (holds(k_val, kt, bits), holds(k_val, kf, bits))
+                        };
+                        if rt == rf {
+                            Some(Some(m.bool(rt)))
+                        } else if rt {
+                            Some(Some(c))
+                        } else {
+                            let one = m.bool(true);
+                            m.insts[i as usize].op = Op::Bin(Bin::Xor, c, one);
+                            *changed = true;
+                            Some(None)
+                        }
+                    };
+                    if let Some((bits, kb)) = self.int_k(b)
+                        && let Some(res) = fold_sel_cmp(self, a, kb, bits, true)
+                    {
+                        return res;
+                    }
+                    if let Some((bits, ka)) = self.int_k(a)
+                        && let Some(res) = fold_sel_cmp(self, b, ka, bits, false)
+                    {
+                        return res;
+                    }
+                }
                 None
             }
             Op::Select(mut c, mut t, mut f) => {
@@ -1564,6 +1703,60 @@ impl Module {
                     }
                     _ => None,
                 }
+            }
+            Op::Call(f, ref args)
+                if guarded_fuse
+                    && args.len() == 2
+                    && self.funcs[f as usize].name == "dx.op.unary.f32" =>
+            {
+                let (a0, a1) = (args[0], args[1]);
+                if self.int_k(a0) == Some((32, 6))
+                    && let V::Inst(ni) = a1
+                    && let Op::Bin(Bin::Sub, lhs, rhs) = self.insts[ni as usize].op
+                    && self.float_bits_k(lhs) == Some(0x8000_0000)
+                {
+                    self.insts[i as usize].op = Op::Call(f, vec![a0, rhs]);
+                    *changed = true;
+                }
+                None
+            }
+            Op::Call(f, ref args)
+                if guarded_fuse
+                    && args.len() == 4
+                    && self.funcs[f as usize].name == "dx.op.tertiary.f32" =>
+            {
+                let (a0, a1, a2, a3) = (args[0], args[1], args[2], args[3]);
+                if self.int_k(a0) == Some((32, 46)) {
+                    let fneg_of = |m: &Self, v: V| -> Option<V> {
+                        let V::Inst(ni) = v else { return None };
+                        if let Op::Bin(Bin::Sub, lhs, rhs) = m.insts[ni as usize].op
+                            && m.float_bits_k(lhs) == Some(0x8000_0000)
+                        {
+                            Some(rhs)
+                        } else {
+                            None
+                        }
+                    };
+                    if let (Some(x), Some(y)) = (fneg_of(self, a1), fneg_of(self, a2)) {
+                        self.insts[i as usize].op = Op::Call(f, vec![a0, x, y, a3]);
+                        *changed = true;
+                    } else if let (Some(kb), Some(y)) =
+                        (self.float_bits_k(a1), fneg_of(self, a2))
+                        && !f32::from_bits(kb).is_nan()
+                    {
+                        let nk = self.f32(kb ^ 0x8000_0000);
+                        self.insts[i as usize].op = Op::Call(f, vec![a0, nk, y, a3]);
+                        *changed = true;
+                    } else if let (Some(x), Some(kb)) =
+                        (fneg_of(self, a1), self.float_bits_k(a2))
+                        && !f32::from_bits(kb).is_nan()
+                    {
+                        let nk = self.f32(kb ^ 0x8000_0000);
+                        self.insts[i as usize].op = Op::Call(f, vec![a0, x, nk, a3]);
+                        *changed = true;
+                    }
+                }
+                None
             }
             Op::Call(f, ref args)
                 if args.len() == 3 && self.funcs[f as usize].name == "dx.op.binary.i32" =>
@@ -2339,11 +2532,11 @@ impl Module {
 
     /// [`HOIST`]: one walk over the blocks, each after those above it.
     /// Returns whether anything changed.
-    fn hoist(&mut self) -> bool {
+    fn hoist(&mut self, pure_lane_id: bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let effects = self.effects();
+        let effects = self.effects_with_lane_id(pure_lane_id);
         let tree = self.dominator_tree();
         let n = self.blocks.len();
         let mut idom = vec![usize::MAX; n];
@@ -2451,7 +2644,7 @@ impl Module {
         if self.blocks.is_empty() {
             return false;
         }
-        let effects = self.effects();
+        let effects = self.effects_with_lane_id(passes & GUARDED_FUSE != 0);
         let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
@@ -2607,6 +2800,7 @@ impl Module {
                         canon,
                         passes & BIT_ALG != 0,
                         passes & BITCAST_CARRIERS != 0,
+                        passes & GUARDED_FUSE != 0,
                     )
                 {
                     repl[i as usize] = Some(v);
@@ -4243,6 +4437,611 @@ impl Module {
         true
     }
 
+    /// Merges single-use nested selects sharing the same `(outer_cond, inner_cond)`
+    /// pair into a single select on `and(c1, c2)` / `or(c1, c2)` whenever the
+    /// combined boolean already dominates or is shared by >= 2 selects in the block.
+    fn merge_nested_selects(&mut self) -> bool {
+        if self.blocks.is_empty() || self.insts.is_empty() {
+            return false;
+        }
+        let Some(i1t) = self
+            .types
+            .iter()
+            .position(|t| *t == TypeDef::Int(1))
+            .map(|i| Ty(i as u32))
+        else {
+            return false;
+        };
+        let mut uses = vec![0u32; self.insts.len()];
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        uses[src as usize] = uses[src as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(src), _, _)) = blk.term {
+                uses[src as usize] = uses[src as usize].saturating_add(1);
+            }
+        }
+
+        let norm_pair = |a: V, b: V| if a <= b { (a, b) } else { (b, a) };
+        let tree = self.dominator_tree();
+        let mut changed = false;
+
+        enum Walk {
+            Enter(usize),
+            Leave(usize),
+        }
+        let mut known_bool: HashMap<(bool, V, V), V> = HashMap::new();
+        let mut undo: Vec<(bool, V, V)> = Vec::new();
+        let mut stack = vec![Walk::Enter(0)];
+
+        while let Some(step) = stack.pop() {
+            match step {
+                Walk::Leave(mark) => {
+                    for key in undo.drain(mark..) {
+                        known_bool.remove(&key);
+                    }
+                }
+                Walk::Enter(b) => {
+                    let mark = undo.len();
+                    // Collect candidates in block `b`: (pos, id, is_and, (c1, c2), new_t, new_f, existing)
+                    let mut cands: Vec<(usize, u32, bool, (V, V), V, V, Option<V>)> = Vec::new();
+                    let mut group_counts: HashMap<(bool, V, V), usize> = HashMap::new();
+
+                    for (pos, &id) in self.blocks[b].body.iter().enumerate() {
+                        match self.insts[id as usize].op {
+                            Op::Bin(Bin::And, a, b2) if self.insts[id as usize].ty == i1t => {
+                                let (x, y) = norm_pair(a, b2);
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    known_bool.entry((true, x, y))
+                                {
+                                    e.insert(V::Inst(id));
+                                    undo.push((true, x, y));
+                                }
+                            }
+                            Op::Bin(Bin::Or, a, b2) if self.insts[id as usize].ty == i1t => {
+                                let (x, y) = norm_pair(a, b2);
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    known_bool.entry((false, x, y))
+                                {
+                                    e.insert(V::Inst(id));
+                                    undo.push((false, x, y));
+                                }
+                            }
+                            Op::Select(c1, tv, fv) => {
+                                if let V::Inst(ti) = tv
+                                    && uses[ti as usize] == 1
+                                    && let Op::Select(c2, t2, f2) = self.insts[ti as usize].op
+                                    && f2 == fv
+                                    && c1 != c2
+                                {
+                                    let pair = norm_pair(c1, c2);
+                                    let existing = known_bool.get(&(true, pair.0, pair.1)).copied();
+                                    if existing.is_none() {
+                                        *group_counts.entry((true, pair.0, pair.1)).or_insert(0) += 1;
+                                    }
+                                    cands.push((pos, id, true, pair, t2, fv, existing));
+                                } else if let V::Inst(fi) = fv
+                                    && uses[fi as usize] == 1
+                                    && let Op::Select(c2, t2, f2) = self.insts[fi as usize].op
+                                    && t2 == tv
+                                    && c1 != c2
+                                {
+                                    let pair = norm_pair(c1, c2);
+                                    let existing = known_bool.get(&(false, pair.0, pair.1)).copied();
+                                    if existing.is_none() {
+                                        *group_counts.entry((false, pair.0, pair.1)).or_insert(0) += 1;
+                                    }
+                                    cands.push((pos, id, false, pair, tv, f2, existing));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Rewrite candidates whose combined bool already dominates or is shared >= 2x.
+                    let mut inserts: Vec<(usize, u32)> = Vec::new();
+                    let mut created: HashMap<(bool, V, V), V> = HashMap::new();
+                    for (pos, id, is_and, pair, nt, nf, existing) in cands {
+                        let key = (is_and, pair.0, pair.1);
+                        let comb = if let Some(v) = existing {
+                            v
+                        } else if let Some(&v) = created.get(&key) {
+                            v
+                        } else if group_counts.get(&key).copied().unwrap_or(0) >= 2 {
+                            let new_id = self.insts.len() as u32;
+                            self.insts.push(Inst {
+                                ty: i1t,
+                                op: Op::Bin(
+                                    if is_and { Bin::And } else { Bin::Or },
+                                    pair.0,
+                                    pair.1,
+                                ),
+                            });
+                            let v = V::Inst(new_id);
+                            created.insert(key, v);
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                known_bool.entry(key)
+                            {
+                                e.insert(v);
+                                undo.push(key);
+                            }
+                            inserts.push((pos, new_id));
+                            v
+                        } else {
+                            continue;
+                        };
+                        self.insts[id as usize].op = Op::Select(comb, nt, nf);
+                        changed = true;
+                    }
+                    if !inserts.is_empty() {
+                        // Insert in reverse position order so indices stay valid.
+                        inserts.sort_by_key(|&(pos, _)| std::cmp::Reverse(pos));
+                        for (pos, new_id) in inserts {
+                            self.blocks[b].body.insert(pos, new_id);
+                        }
+                    }
+
+                    stack.push(Walk::Leave(mark));
+                    for &child in tree.children[b].iter().rev() {
+                        stack.push(Walk::Enter(child));
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Fuses exact single-use arithmetic, min/max, and bitfield idioms into
+    /// native DXIL ops:
+    /// - `(x & mask) >> off`, `(x << s1) >>s s2`, `(x << s1) >>u s2` -> `Ubfe`/`Ibfe`
+    /// - `(r & !mask) | ((v << o) & mask)` (and variants) -> `Bfi`
+    /// - `select(icmp pred a, b, a/b, b/a)` -> `IMax`/`IMin`/`UMax`/`UMin`
+    /// - `fmul + fadd` / `fmul ± const` -> `FMad` (`f32` and `half`)
+    /// - `mul + add` (`i32`) -> `IMad`
+    fn fuse_dxil_ops(&mut self) -> bool {
+        if self.blocks.is_empty() || self.insts.is_empty() {
+            return false;
+        }
+        let i32t = self
+            .types
+            .iter()
+            .position(|t| *t == TypeDef::Int(32))
+            .map(|i| Ty(i as u32));
+        let f32t = self
+            .types
+            .iter()
+            .position(|t| *t == TypeDef::Float)
+            .map(|i| Ty(i as u32));
+        let f16t = self
+            .types
+            .iter()
+            .position(|t| *t == TypeDef::Half)
+            .map(|i| Ty(i as u32));
+
+        let mut uses = vec![0u32; self.insts.len()];
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        uses[src as usize] = uses[src as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(src), _, _)) = blk.term {
+                uses[src as usize] = uses[src as usize].saturating_add(1);
+            }
+        }
+
+        enum Fusion {
+            BinI32(u32, u32, V, V),            // (id, opcode 37..=40, a, b)
+            TertI32(u32, u32, V, V, V),        // (id, opcode 48, a, b, c)
+            BfeI32(u32, u32, u32, u32, V),     // (id, opcode 51/52, w, o, x)
+            QuatI32(u32, u32, u32, u32, V, V), // (id, opcode 53, w, o, v, r)
+            FMadF32(u32, V, V, V),             // (id, a, b, c)
+            FMadF32Const(u32, V, V, u32, u8),  // (id, v1, v2, negated_bits, slot: 0=a, 1=b, 2=c)
+            FMadF16(u32, V, V, V),             // (id, a, b, c)
+        }
+
+        let mut fusions: Vec<Fusion> = Vec::new();
+        let mut consumed = vec![false; self.insts.len()];
+        let mut rewritten = vec![false; self.insts.len()];
+
+        let extract_and_mask = |m: &Self, v: V| -> Option<(u32, V, u32)> {
+            let V::Inst(aid) = v else { return None };
+            let Op::Bin(Bin::And, x, y) = m.insts[aid as usize].op else {
+                return None;
+            };
+            match (m.int_k(x), m.int_k(y)) {
+                (Some((32, k)), None) => Some((aid, y, k as u32)),
+                (None, Some((32, k))) => Some((aid, x, k as u32)),
+                _ => None,
+            }
+        };
+
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if consumed[id as usize] || rewritten[id as usize] {
+                    continue;
+                }
+                let ty = self.insts[id as usize].ty;
+                match self.insts[id as usize].op {
+                    // Integer Min/Max: select(icmp pred a, b, a/b, b/a)
+                    Op::Select(V::Inst(ci), tv, fv)
+                        if i32t == Some(ty) && uses[ci as usize] == 1 && !rewritten[ci as usize] =>
+                    {
+                        if let Op::Cmp(p, ca, cb) = self.insts[ci as usize].op {
+                            let swapped = if ca == tv && cb == fv {
+                                Some(false)
+                            } else if ca == fv && cb == tv {
+                                Some(true)
+                            } else {
+                                None
+                            };
+                            if let Some(sw) = swapped {
+                                let code = match p {
+                                    pred::SLT | pred::SLE => Some(if !sw { 38 } else { 37 }),
+                                    pred::SGT | pred::SGE => Some(if !sw { 37 } else { 38 }),
+                                    pred::IULT | pred::IULE => Some(if !sw { 40 } else { 39 }),
+                                    pred::IUGT | pred::IUGE => Some(if !sw { 39 } else { 40 }),
+                                    _ => None,
+                                };
+                                if let Some(code) = code {
+                                    consumed[ci as usize] = true;
+                                    rewritten[id as usize] = true;
+                                    fusions.push(Fusion::BinI32(id, code, ca, cb));
+                                }
+                            }
+                        }
+                    }
+                    // (x & mask) >> off -> Ubfe, (x << s1) >>u s2 -> Ubfe
+                    Op::Bin(Bin::LShr, lhs, rhs) if i32t == Some(ty) => {
+                        if let Some((32, off_k)) = self.int_k(rhs) {
+                            let off = off_k as u32;
+                            if off > 0 && off < 32 {
+                                if let V::Inst(li) = lhs
+                                    && uses[li as usize] == 1
+                                    && !rewritten[li as usize]
+                                {
+                                    if let Some((_, x, mask)) = extract_and_mask(self, lhs) {
+                                        if (mask & ((1u32 << off) - 1)) == 0 {
+                                            let shifted = mask >> off;
+                                            if shifted != 0
+                                                && shifted != u32::MAX
+                                                && (shifted & shifted.wrapping_add(1)) == 0
+                                            {
+                                                let w = shifted.count_ones();
+                                                if off + w < 32 {
+                                                    consumed[li as usize] = true;
+                                                    rewritten[id as usize] = true;
+                                                    fusions.push(Fusion::BfeI32(id, 52, w, off, x));
+                                                }
+                                            }
+                                        }
+                                    } else if let Op::Bin(Bin::Shl, x, s1v) =
+                                        self.insts[li as usize].op
+                                        && let Some((32, s1k)) = self.int_k(s1v)
+                                    {
+                                        let s1 = s1k as u32;
+                                        if s1 > 0 && s1 <= off {
+                                            let w = 32 - off;
+                                            let o = off - s1;
+                                            if w > 0 && w < 32 && o + w < 32 {
+                                                consumed[li as usize] = true;
+                                                rewritten[id as usize] = true;
+                                                fusions.push(Fusion::BfeI32(id, 52, w, o, x));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // (x << s1) >>s s2 -> Ibfe(32 - s2, s2 - s1, x)
+                    Op::Bin(Bin::AShr, V::Inst(li), rhs)
+                        if i32t == Some(ty) && uses[li as usize] == 1 && !rewritten[li as usize] =>
+                    {
+                        if let Some((32, s2k)) = self.int_k(rhs)
+                            && let Op::Bin(Bin::Shl, x, s1v) = self.insts[li as usize].op
+                            && let Some((32, s1k)) = self.int_k(s1v)
+                        {
+                            let (s1, s2) = (s1k as u32, s2k as u32);
+                            if s1 > 0 && s2 < 32 && s1 <= s2 {
+                                let w = 32 - s2;
+                                let o = s2 - s1;
+                                if w > 0 && w < 32 && o + w < 32 {
+                                    consumed[li as usize] = true;
+                                    rewritten[id as usize] = true;
+                                    fusions.push(Fusion::BfeI32(id, 51, w, o, x));
+                                }
+                            }
+                        }
+                    }
+                    // Bfi: or(and(r, !mask), v_part)
+                    Op::Bin(Bin::Or, a, b) if i32t == Some(ty) => {
+                        let mut matched_bfi = None;
+                        for (r_cand, v_cand) in [(a, b), (b, a)] {
+                            let Some((rid, r, keep_mask)) = extract_and_mask(self, r_cand) else {
+                                continue;
+                            };
+                            if rewritten[rid as usize] {
+                                continue;
+                            }
+                            let ins_mask = !keep_mask;
+                            if ins_mask == 0 || ins_mask == u32::MAX {
+                                continue;
+                            }
+                            let o = ins_mask.trailing_zeros();
+                            let shifted = ins_mask >> o;
+                            if (shifted & shifted.wrapping_add(1)) != 0 {
+                                continue;
+                            }
+                            let w = shifted.count_ones();
+                            if w == 0 || w >= 32 || o + w > 32 {
+                                continue;
+                            }
+                            let V::Inst(vid) = v_cand else { continue };
+                            if rewritten[vid as usize] {
+                                continue;
+                            }
+                            let r_1use = uses[rid as usize] == 1;
+                            let v_1use = uses[vid as usize] == 1;
+                            match self.insts[vid as usize].op {
+                                // (r & !mask) | (v << o) when o + w == 32
+                                Op::Bin(Bin::Shl, v, shv)
+                                    if o > 0
+                                        && o + w == 32
+                                        && self.int_k(shv) == Some((32, u64::from(o)))
+                                        && (r_1use || v_1use) =>
+                                {
+                                    matched_bfi = Some((rid, vid, w, o, v, r));
+                                    break;
+                                }
+                                // (r & !mask) | ((v & low_mask) << o)
+                                Op::Bin(Bin::Shl, inner_v, shv)
+                                    if o > 0
+                                        && self.int_k(shv) == Some((32, u64::from(o))) =>
+                                {
+                                    if let Some((iid, v, lm)) = extract_and_mask(self, inner_v)
+                                        && lm == shifted
+                                        && !rewritten[iid as usize]
+                                        && (r_1use || v_1use || uses[iid as usize] == 1)
+                                    {
+                                        matched_bfi = Some((rid, vid, w, o, v, r));
+                                        break;
+                                    }
+                                }
+                                // (r & !mask) | ((v << o) & ins_mask) or (r & !mask) | (v & ins_mask)
+                                Op::Bin(Bin::And, _, _) => {
+                                    if let Some((_, inner_v, vm)) = extract_and_mask(self, v_cand)
+                                        && vm == ins_mask
+                                    {
+                                        if o == 0 && (r_1use || v_1use) {
+                                            matched_bfi = Some((rid, vid, w, 0, inner_v, r));
+                                            break;
+                                        } else if o > 0
+                                            && let V::Inst(sid) = inner_v
+                                            && !rewritten[sid as usize]
+                                            && let Op::Bin(Bin::Shl, v, shv) =
+                                                self.insts[sid as usize].op
+                                            && self.int_k(shv) == Some((32, u64::from(o)))
+                                            && (r_1use || v_1use || uses[sid as usize] == 1)
+                                        {
+                                            matched_bfi = Some((rid, vid, w, o, v, r));
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some((rid, vid, w, o, v, r)) = matched_bfi {
+                            consumed[rid as usize] = true;
+                            consumed[vid as usize] = true;
+                            rewritten[id as usize] = true;
+                            fusions.push(Fusion::QuatI32(id, 53, w, o, v, r));
+                        }
+                    }
+                    // FMad (f32 / half) and IMad (i32) from single-use mul + add
+                    Op::Bin(Bin::Add, a, b) => {
+                        let try_mul = |m: &Self, cand: V| -> Option<(u32, V, V)> {
+                            let V::Inst(mi) = cand else { return None };
+                            if uses[mi as usize] != 1 || rewritten[mi as usize] {
+                                return None;
+                            }
+                            if let Op::Bin(Bin::Mul, x, y) = m.insts[mi as usize].op {
+                                Some((mi, x, y))
+                            } else {
+                                None
+                            }
+                        };
+                        let pair = try_mul(self, a)
+                            .map(|(mi, x, y)| (mi, x, y, b))
+                            .or_else(|| try_mul(self, b).map(|(mi, x, y)| (mi, x, y, a)));
+                        if let Some((mi, x, y, c)) = pair {
+                            if f32t == Some(ty) {
+                                consumed[mi as usize] = true;
+                                rewritten[id as usize] = true;
+                                fusions.push(Fusion::FMadF32(id, x, y, c));
+                            } else if f16t == Some(ty) {
+                                consumed[mi as usize] = true;
+                                rewritten[id as usize] = true;
+                                fusions.push(Fusion::FMadF16(id, x, y, c));
+                            } else if i32t == Some(ty) {
+                                consumed[mi as usize] = true;
+                                rewritten[id as usize] = true;
+                                fusions.push(Fusion::TertI32(id, 48, x, y, c));
+                            }
+                        }
+                    }
+                    // FMad (f32) from single-use fmul ± constant
+                    Op::Bin(Bin::Sub, a, b) if f32t == Some(ty) => {
+                        if let V::Inst(mi) = a
+                            && uses[mi as usize] == 1
+                            && !rewritten[mi as usize]
+                            && let Op::Bin(Bin::Mul, x, y) = self.insts[mi as usize].op
+                            && let Some(kb) = self.float_bits_k(b)
+                            && !f32::from_bits(kb).is_nan()
+                        {
+                            consumed[mi as usize] = true;
+                            rewritten[id as usize] = true;
+                            fusions.push(Fusion::FMadF32Const(id, x, y, kb ^ 0x8000_0000, 2));
+                        } else if let V::Inst(mi) = b
+                            && uses[mi as usize] == 1
+                            && !rewritten[mi as usize]
+                            && let Op::Bin(Bin::Mul, x, y) = self.insts[mi as usize].op
+                        {
+                            if let Some(kx) = self.float_bits_k(x)
+                                && !f32::from_bits(kx).is_nan()
+                            {
+                                consumed[mi as usize] = true;
+                                rewritten[id as usize] = true;
+                                fusions.push(Fusion::FMadF32Const(id, y, a, kx ^ 0x8000_0000, 0));
+                            } else if let Some(ky) = self.float_bits_k(y)
+                                && !f32::from_bits(ky).is_nan()
+                            {
+                                consumed[mi as usize] = true;
+                                rewritten[id as usize] = true;
+                                fusions.push(Fusion::FMadF32Const(id, x, a, ky ^ 0x8000_0000, 1));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if fusions.is_empty() {
+            return false;
+        }
+
+        let mut f_bin_i32 = None;
+        let mut f_tert_i32 = None;
+        let mut f_quat_i32 = None;
+        let mut f_tert_f32 = None;
+        let mut f_tert_f16 = None;
+
+        for f in fusions {
+            match f {
+                Fusion::BinI32(id, code, a, b) => {
+                    let func = *f_bin_i32.get_or_insert_with(|| {
+                        let t = i32t.unwrap();
+                        let fty = self.ty(TypeDef::Func(t, vec![t, t, t]));
+                        let V::Func(fh) =
+                            self.function("dx.op.binary.i32", fty, Some(Attr::ReadNone), false)
+                        else {
+                            unreachable!();
+                        };
+                        fh
+                    });
+                    let kc = self.i32(code);
+                    self.insts[id as usize].op = Op::Call(func, vec![kc, a, b]);
+                }
+                Fusion::TertI32(id, code, a, b, c) => {
+                    let func = *f_tert_i32.get_or_insert_with(|| {
+                        let t = i32t.unwrap();
+                        let fty = self.ty(TypeDef::Func(t, vec![t, t, t, t]));
+                        let V::Func(fh) =
+                            self.function("dx.op.tertiary.i32", fty, Some(Attr::ReadNone), false)
+                        else {
+                            unreachable!();
+                        };
+                        fh
+                    });
+                    let kc = self.i32(code);
+                    self.insts[id as usize].op = Op::Call(func, vec![kc, a, b, c]);
+                }
+                Fusion::BfeI32(id, code, w, o, x) => {
+                    let func = *f_tert_i32.get_or_insert_with(|| {
+                        let t = i32t.unwrap();
+                        let fty = self.ty(TypeDef::Func(t, vec![t, t, t, t]));
+                        let V::Func(fh) =
+                            self.function("dx.op.tertiary.i32", fty, Some(Attr::ReadNone), false)
+                        else {
+                            unreachable!();
+                        };
+                        fh
+                    });
+                    let kc = self.i32(code);
+                    let kw = self.i32(w);
+                    let ko = self.i32(o);
+                    self.insts[id as usize].op = Op::Call(func, vec![kc, kw, ko, x]);
+                }
+                Fusion::QuatI32(id, code, w, o, v, r) => {
+                    let func = *f_quat_i32.get_or_insert_with(|| {
+                        let t = i32t.unwrap();
+                        let fty = self.ty(TypeDef::Func(t, vec![t, t, t, t, t]));
+                        let V::Func(fh) =
+                            self.function("dx.op.quaternary.i32", fty, Some(Attr::ReadNone), false)
+                        else {
+                            unreachable!();
+                        };
+                        fh
+                    });
+                    let kc = self.i32(code);
+                    let kw = self.i32(w);
+                    let ko = self.i32(o);
+                    self.insts[id as usize].op = Op::Call(func, vec![kc, kw, ko, v, r]);
+                }
+                Fusion::FMadF32(id, a, b, c) => {
+                    let func = *f_tert_f32.get_or_insert_with(|| {
+                        let it = self.ty(TypeDef::Int(32));
+                        let ft = f32t.unwrap();
+                        let fty = self.ty(TypeDef::Func(ft, vec![it, ft, ft, ft]));
+                        let V::Func(fh) =
+                            self.function("dx.op.tertiary.f32", fty, Some(Attr::ReadNone), false)
+                        else {
+                            unreachable!();
+                        };
+                        fh
+                    });
+                    let kc = self.i32(46);
+                    self.insts[id as usize].op = Op::Call(func, vec![kc, a, b, c]);
+                }
+                Fusion::FMadF32Const(id, v1, v2, bits, slot) => {
+                    let func = *f_tert_f32.get_or_insert_with(|| {
+                        let it = self.ty(TypeDef::Int(32));
+                        let ft = f32t.unwrap();
+                        let fty = self.ty(TypeDef::Func(ft, vec![it, ft, ft, ft]));
+                        let V::Func(fh) =
+                            self.function("dx.op.tertiary.f32", fty, Some(Attr::ReadNone), false)
+                        else {
+                            unreachable!();
+                        };
+                        fh
+                    });
+                    let kc = self.i32(46);
+                    let kv = self.f32(bits);
+                    let args = match slot {
+                        0 => vec![kc, kv, v1, v2],
+                        1 => vec![kc, v1, kv, v2],
+                        _ => vec![kc, v1, v2, kv],
+                    };
+                    self.insts[id as usize].op = Op::Call(func, args);
+                }
+                Fusion::FMadF16(id, a, b, c) => {
+                    let func = *f_tert_f16.get_or_insert_with(|| {
+                        let it = self.ty(TypeDef::Int(32));
+                        let ht = f16t.unwrap();
+                        let fty = self.ty(TypeDef::Func(ht, vec![it, ht, ht, ht]));
+                        let V::Func(fh) =
+                            self.function("dx.op.tertiary.f16", fty, Some(Attr::ReadNone), false)
+                        else {
+                            unreachable!();
+                        };
+                        fh
+                    });
+                    let kc = self.i32(46);
+                    self.insts[id as usize].op = Op::Call(func, vec![kc, a, b, c]);
+                }
+            }
+        }
+        true
+    }
+
     /// Simplifies the CFG in place by folding identical-target conditional
     /// branches (`CondBr(_, t, t)` -> `Br(t)`), threading empty phi-free
     /// trampolines into phi-free targets, coalescing single-predecessor
@@ -5229,7 +6028,7 @@ impl Module {
     /// (`select(a == 0 || b == 0, +0.0, a * b)`) whenever sound float interval
     /// analysis proves `0 * Inf` / `0 * NaN` cannot occur and `-0.0` is either
     /// impossible or unobservable at every use.
-    fn simplify_legacy_mul(&mut self, bit_alg: bool, deep_nz: bool) -> bool {
+    fn simplify_legacy_mul(&mut self, bit_alg: bool, deep_nz: bool, guarded_fuse: bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -5957,6 +6756,9 @@ impl Module {
                         });
                     let ok = if guarded {
                         true
+                    } else if guarded_fuse && *x == V::Inst(target) && *y == V::Inst(target) {
+                        // `(±0.0) * (±0.0) == +0.0` unconditionally.
+                        true
                     } else if !nz[user as usize] {
                         false
                     } else if deep_nz && is_operand {
@@ -5972,6 +6774,15 @@ impl Module {
                     };
                     (false, ok)
                 }
+                Op::Bin(Bin::SDiv, x, y)
+                    if guarded_fuse && is_float_ty(m, m.insts[user as usize].ty) =>
+                {
+                    // `(±0.0) / y` differs only by `±0.0` (or both are NaN).
+                    (
+                        false,
+                        *x == V::Inst(target) && *y != V::Inst(target) && nz[user as usize],
+                    )
+                }
                 Op::Call(f, args) => {
                     let name = m.funcs[*f as usize].name.as_str();
                     let code = args.first().and_then(|&v| m.int_k(v)).map(|k| k.1);
@@ -5981,8 +6792,11 @@ impl Module {
                             let mk = args[1] == V::Inst(target);
                             (mk, mk)
                         }
-                        // FAbs, Cos, Exp: identical on -0.0 and +0.0.
+                        // FAbs, Cos, Exp (and Log2 when guarded_fuse): identical on -0.0 and +0.0.
                         ("dx.op.unary.f32", Some(6 | 12 | 21)) if args.len() == 2 => {
+                            (false, args[1] == V::Inst(target))
+                        }
+                        ("dx.op.unary.f32", Some(23)) if guarded_fuse && args.len() == 2 => {
                             (false, args[1] == V::Inst(target))
                         }
                         // Sin, Sqrt, Round/Floor/Ceil/Trunc: map ±0.0 to ±0.0.
@@ -5991,7 +6805,14 @@ impl Module {
                         {
                             (false, args[1] == V::Inst(target) && nz[user as usize])
                         }
-                        // FMax(v, k) with strictly positive finite k:
+                        // Cross-lane value reads forward the exact float bits.
+                        ("dx.op.waveReadLaneAt.f32", Some(117))
+                        | ("dx.op.waveReadLaneFirst.f32", Some(118))
+                            if guarded_fuse && args.len() >= 2 =>
+                        {
+                            (false, args[1] == V::Inst(target) && nz[user as usize])
+                        }
+                        // FMax(v, k) with strictly positive finite k (or positive interval):
                         // maps NaN, -0.0 and +0.0 all to k.
                         ("dx.op.binary.f32", Some(35)) if args.len() == 3 => {
                             let other = if args[1] == V::Inst(target) {
@@ -6003,12 +6824,30 @@ impl Module {
                             };
                             let pos = other.is_some_and(|o| {
                                 m.float_k(o).is_some_and(|k| k.is_finite() && k > 0.0)
+                                    || (guarded_fuse && {
+                                        let ob = get_bound(m, &bounds, o);
+                                        ob.no_nan && ob.lo >= f32::MIN_POSITIVE
+                                    })
                             });
                             (pos, pos || (bit_alg && nz[user as usize]))
                         }
-                        // FMin preserves ±0.0 ambiguity at worst.
+                        // FMin(v, k) with strictly negative interval maps NaN/-0.0/+0.0 to k;
+                        // otherwise preserves ±0.0 ambiguity at worst.
                         ("dx.op.binary.f32", Some(36)) if bit_alg && args.len() == 3 => {
-                            (false, nz[user as usize])
+                            let neg = guarded_fuse && {
+                                let other = if args[1] == V::Inst(target) {
+                                    Some(args[2])
+                                } else if args[2] == V::Inst(target) {
+                                    Some(args[1])
+                                } else {
+                                    None
+                                };
+                                other.is_some_and(|o| {
+                                    let ob = get_bound(m, &bounds, o);
+                                    ob.no_nan && ob.hi <= -f32::MIN_POSITIVE
+                                })
+                            };
+                            (neg, neg || nz[user as usize])
                         }
                         // FMad(a, b, c)
                         ("dx.op.tertiary.f32", Some(46)) if args.len() == 4 => {
@@ -9112,7 +9951,7 @@ mod cfg_tests {
         m.call(b, sink, vec![res]);
         m.terminate(b, Term::Ret);
 
-        assert!(m.simplify_legacy_mul(true, true));
+        assert!(m.simplify_legacy_mul(true, true, false));
         m.drop_dead_insts();
         let sel_count = m.blocks[0]
             .body
@@ -9120,6 +9959,227 @@ mod cfg_tests {
             .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(_, _, _)))
             .count();
         assert_eq!(sel_count, 1, "max_min zero fixup select should be dropped, leaving only legacy_mul guard");
+        m.write();
+    }
+
+    #[test]
+    fn guarded_fuse_deep_i1_select_unwraps_guarded_uses() {
+        let mut m = Module::default();
+        let i32t = m.ty(TypeDef::Int(32));
+        let voidt = m.ty(TypeDef::Void);
+        let src_ty = m.ty(TypeDef::Func(i32t, vec![i32t]));
+        let src = m.function("src_i", src_ty, Some(Attr::ReadOnly), false);
+        let sink_ty = m.ty(TypeDef::Func(voidt, vec![i32t]));
+        let sink = m.function("sink_i", sink_ty, None, false);
+        let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+        let _main = m.function("main", main_ty, None, true);
+
+        let b = m.new_block();
+        let (k0, k1, k2, k3, k4) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3), m.i32(4));
+        let a = m.call(b, src, vec![k0]);
+        let old = m.call(b, src, vec![k1]);
+        let p_in = m.call(b, src, vec![k2]);
+        let q_in = m.call(b, src, vec![k3]);
+        let p = m.cmp(b, pred::NE, p_in, k0);
+        let q = m.cmp(b, pred::NE, q_in, k0);
+        // exec = select(p, false, q) == (!p && q)
+        let f_const = m.bool(false);
+        let exec = m.select(b, p, f_const, q);
+        // Guarded under q, then consumed only under exec (which implies q == true and p == false).
+        let v1 = m.select(b, q, a, old);
+        let v2 = m.select(b, p, k4, v1);
+        let out = m.select(b, exec, v2, old);
+        m.call(b, sink, vec![out]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(DEAD | FOLD | CFG | GUARDED_FUSE);
+        let sel_count = m.blocks[0]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(_, _, _)))
+            .count();
+        // Only `exec = select(p, false, q)` and `out = select(exec, a, old)` remain.
+        assert_eq!(sel_count, 2, "inner selects guarded by q and p should unwrap under select(p, false, q)");
+        m.write();
+    }
+
+    #[test]
+    fn guarded_fuse_dxil_fmad_imad_minmax_bfe_bfi() {
+        let mut m = Module::default();
+        let i32t = m.ty(TypeDef::Int(32));
+        let f32t = m.ty(TypeDef::Float);
+        let voidt = m.ty(TypeDef::Void);
+        let src_i_ty = m.ty(TypeDef::Func(i32t, vec![i32t]));
+        let src_i = m.function("src_i", src_i_ty, Some(Attr::ReadOnly), false);
+        let src_f_ty = m.ty(TypeDef::Func(f32t, vec![i32t]));
+        let src_f = m.function("src_f", src_f_ty, Some(Attr::ReadOnly), false);
+        let sink_i_ty = m.ty(TypeDef::Func(voidt, vec![i32t]));
+        let sink_i = m.function("sink_i", sink_i_ty, None, false);
+        let sink_f_ty = m.ty(TypeDef::Func(voidt, vec![f32t]));
+        let sink_f = m.function("sink_f", sink_f_ty, None, false);
+        let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+        let _main = m.function("main", main_ty, None, true);
+
+        let b = m.new_block();
+        let (k0, k1, k2, k8, k16, k24, km16) = (
+            m.i32(0),
+            m.i32(1),
+            m.i32(2),
+            m.i32(8),
+            m.i32(16),
+            m.i32(24),
+            m.i32(0xFFFF),
+        );
+        let ia = m.call(b, src_i, vec![k0]);
+        let ib = m.call(b, src_i, vec![k1]);
+        let ic = m.call(b, src_i, vec![k2]);
+        let fa = m.call(b, src_f, vec![k0]);
+        let fb = m.call(b, src_f, vec![k1]);
+        let fc = m.call(b, src_f, vec![k2]);
+
+        // FMad
+        let fmul = m.bin(b, Bin::Mul, fa, fb);
+        let fmad = m.bin(b, Bin::Add, fmul, fc);
+        // IMad
+        let imul = m.bin(b, Bin::Mul, ia, ib);
+        let imad = m.bin(b, Bin::Add, imul, ic);
+        // IMin
+        let cmp = m.cmp(b, pred::SLT, ia, ib);
+        let imin = m.select(b, cmp, ia, ib);
+        // Ibfe: (ia << 8) >>s 24 -> Ibfe(8, 16, ia)
+        let shl8 = m.bin(b, Bin::Shl, ia, k8);
+        let ibfe = m.bin(b, Bin::AShr, shl8, k24);
+        // Bfi: (ia & 0xFFFF) | (ib << 16) -> Bfi(16, 16, ib, ia)
+        let lo = m.bin(b, Bin::And, ia, km16);
+        let hi = m.bin(b, Bin::Shl, ib, k16);
+        let bfi = m.bin(b, Bin::Or, lo, hi);
+
+        m.call(b, sink_f, vec![fmad]);
+        m.call(b, sink_i, vec![imad]);
+        m.call(b, sink_i, vec![imin]);
+        m.call(b, sink_i, vec![ibfe]);
+        m.call(b, sink_i, vec![bfi]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(DEAD | FOLD | GUARDED_FUSE);
+        let has_call = |name: &str, code: u64| {
+            m.blocks[0].body.iter().any(|&id| {
+                matches!(&m.insts[id as usize].op, Op::Call(f, args)
+                    if m.funcs[*f as usize].name == name && m.int_k(args[0]) == Some((32, code)))
+            })
+        };
+        assert!(has_call("dx.op.tertiary.f32", 46), "expected FMad");
+        assert!(has_call("dx.op.tertiary.i32", 48), "expected IMad");
+        assert!(has_call("dx.op.binary.i32", 38), "expected IMin");
+        assert!(has_call("dx.op.tertiary.i32", 51), "expected Ibfe");
+        assert!(has_call("dx.op.quaternary.i32", 53), "expected Bfi");
+        m.write();
+    }
+
+    #[test]
+    fn guarded_fuse_fneg_fcmp_and_icmp_select_folds() {
+        let mut m = Module::default();
+        let i32t = m.ty(TypeDef::Int(32));
+        let f32t = m.ty(TypeDef::Float);
+        let voidt = m.ty(TypeDef::Void);
+        let src_f_ty = m.ty(TypeDef::Func(f32t, vec![i32t]));
+        let src_f = m.function("src_f", src_f_ty, Some(Attr::ReadOnly), false);
+        let un_f_ty = m.ty(TypeDef::Func(f32t, vec![i32t, f32t]));
+        let un_f = m.function("dx.op.unary.f32", un_f_ty, Some(Attr::ReadNone), false);
+        let sink_f_ty = m.ty(TypeDef::Func(voidt, vec![f32t]));
+        let sink_f = m.function("sink_f", sink_f_ty, None, false);
+        let sink_i_ty = m.ty(TypeDef::Func(voidt, vec![i32t]));
+        let sink_i = m.function("sink_i", sink_i_ty, None, false);
+        let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+        let _main = m.function("main", main_ty, None, true);
+
+        let b = m.new_block();
+        let (k0, k1, k6) = (m.i32(0), m.i32(1), m.i32(6));
+        let f0 = m.f32(0);
+        let fneg0 = m.f32(0x8000_0000);
+        let f2 = m.f32(2.0f32.to_bits());
+        let x = m.call(b, src_f, vec![k0]);
+        let y = m.call(b, src_f, vec![k1]);
+
+        let ny = m.bin(b, Bin::Sub, fneg0, y);
+        let sub_via_add = m.bin(b, Bin::Add, x, ny); // -> fsub x, y
+        let mul_const_neg = m.bin(b, Bin::Mul, f2, ny); // -> fmul -2.0, y
+        let abs_neg = m.call(b, un_f, vec![k6, ny]); // -> FAbs(y)
+        let eq0 = m.cmp(b, pred::OEQ, x, f0);
+        let sel01 = m.select(b, eq0, k1, k0);
+        let is1 = m.cmp(b, pred::EQ, sel01, k1); // -> eq0
+        let z = m.cast(b, Cast::ZExt, is1, i32t);
+
+        m.call(b, sink_f, vec![sub_via_add]);
+        m.call(b, sink_f, vec![mul_const_neg]);
+        m.call(b, sink_f, vec![abs_neg]);
+        m.call(b, sink_i, vec![z]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(DEAD | FOLD | GUARDED_FUSE);
+        let has_sel = m.blocks[0]
+            .body
+            .iter()
+            .any(|&id| matches!(m.insts[id as usize].op, Op::Select(_, _, _)));
+        let has_fneg = m.blocks[0].body.iter().any(|&id| {
+            matches!(m.insts[id as usize].op, Op::Bin(Bin::Sub, lhs, _) if m.float_bits_k(lhs) == Some(0x8000_0000))
+        });
+        assert!(!has_sel, "icmp eq (select c, 1, 0), 1 should fold to c");
+        assert!(!has_fneg, "fneg folded into fsub, fmul(-2.0, y), and FAbs(y) should be dead");
+        m.write();
+    }
+
+    #[test]
+    fn guarded_fuse_x_times_x_and_nested_select_merge() {
+        let mut m = Module::default();
+        let i32t = m.ty(TypeDef::Int(32));
+        let f32t = m.ty(TypeDef::Float);
+        let voidt = m.ty(TypeDef::Void);
+        let src_f_ty = m.ty(TypeDef::Func(f32t, vec![i32t]));
+        let src_f = m.function("src_f", src_f_ty, Some(Attr::ReadOnly), false);
+        let src_i_ty = m.ty(TypeDef::Func(i32t, vec![i32t]));
+        let src_i = m.function("src_i", src_i_ty, Some(Attr::ReadOnly), false);
+        let sink_f_ty = m.ty(TypeDef::Func(voidt, vec![f32t]));
+        let sink_f = m.function("sink_f", sink_f_ty, None, false);
+        let sink_i_ty = m.ty(TypeDef::Func(voidt, vec![i32t]));
+        let sink_i = m.function("sink_i", sink_i_ty, None, false);
+        let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+        let _main = m.function("main", main_ty, None, true);
+
+        let b = m.new_block();
+        let (k0, k1, k2, k3) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3));
+        let f0 = m.f32(0);
+        let f_half = m.f32(0.5f32.to_bits());
+        let x = m.call(b, src_f, vec![k0]);
+        // legacy_mul(x, 0.5) feeding x*x: (-0.0)*(-0.0) == +0.0 unconditionally!
+        let prod = m.bin(b, Bin::Mul, x, f_half);
+        let zx = m.cmp(b, pred::OEQ, x, f0);
+        let g = m.select(b, zx, f0, prod);
+        let sq = m.bin(b, Bin::Mul, g, g);
+        m.call(b, sink_f, vec![sq]);
+
+        // Two nested selects sharing (c1, c2) -> 1 shared `and` + 2 selects (instead of 4 selects).
+        let a1 = m.call(b, src_i, vec![k0]);
+        let a2 = m.call(b, src_i, vec![k1]);
+        let b1 = m.call(b, src_i, vec![k2]);
+        let b2 = m.call(b, src_i, vec![k3]);
+        let c1 = m.cmp(b, pred::NE, a1, k0);
+        let c2 = m.cmp(b, pred::NE, a2, k0);
+        let s1_in = m.select(b, c2, a1, b1);
+        let s1 = m.select(b, c1, s1_in, b1);
+        let s2_in = m.select(b, c2, a2, b2);
+        let s2 = m.select(b, c1, s2_in, b2);
+        m.call(b, sink_i, vec![s1]);
+        m.call(b, sink_i, vec![s2]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(DEAD | FOLD | CFG | FINITE_MUL | BIT_ALG | MINCUT_RETYPE | GUARDED_FUSE);
+        let sel_count = m.blocks[0]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(_, _, _)))
+            .count();
+        assert_eq!(sel_count, 2, "x*x legacy_mul guard should vanish and 4 nested selects should merge to 2");
         m.write();
     }
 }

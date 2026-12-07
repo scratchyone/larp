@@ -649,7 +649,11 @@ impl Machine<'_> {
             }
             return Val::S(v);
         }
-        let class = self.effects[f as usize];
+        let class = if short == "waveGetLaneIndex" || short == "waveGetLaneCount" {
+            Effect::Pure
+        } else {
+            self.effects[f as usize]
+        };
         let h0 = |a: &[u64]| hash_all(nh, a);
         match class {
             Effect::Pure => self.shaped(ty, h0(&a)),
