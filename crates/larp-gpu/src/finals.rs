@@ -1708,6 +1708,12 @@ mod tests {
                     end: start + 0x80,
                     origin: 1,
                     generation: i as u64 + 1,
+                    #[cfg(feature = "diagnostics")]
+                    how: "test",
+                    #[cfg(feature = "diagnostics")]
+                    chain: Default::default(),
+                    #[cfg(feature = "diagnostics")]
+                    check: Default::default(),
                 }),
             );
         }
