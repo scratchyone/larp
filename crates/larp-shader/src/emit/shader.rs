@@ -795,12 +795,13 @@ impl Shader {
     }
 
     /// The finished container.
-    /// Leaves the pixel inputs the program never reads out of its signature,
-    /// and ends each read one at its last read channel. D3D12 links a stage
-    /// to the pixel stage by the pixel inputs' masks, so the stage before may
-    /// then write less (a mesh shader's outputs count against 32 KiB,
-    /// `HostShader::mesh_for`), and an unread element no longer shares a
-    /// row with a read one of another interpolation mode.
+    /// Leaves the pixel inputs the program never reads out of its signature so
+    /// an unread element no longer shares a row with a read one of another
+    /// interpolation mode (and so a cut mesh shader can drop it). Declared
+    /// channel counts (`cols`) of read elements are preserved: D3D12 mesh-to-
+    /// pixel signature linkage matches by semantic name/index and rejects
+    /// `CreatePipelineState` (`E_INVALIDARG`) when a pixel input's mask is
+    /// narrower than the mesh shader's output element.
     fn drop_unread_inputs(&mut self) {
         let keep: Vec<bool> = self
             .inputs
@@ -824,9 +825,6 @@ impl Shader {
             );
             let mut k = keep.iter();
             self.inputs.retain(|_| *k.next().expect("one per element"));
-        }
-        for e in self.inputs.iter_mut().filter(|e| e.kind == 0) {
-            e.cols = 8 - e.usage.leading_zeros() as u8;
         }
     }
 
@@ -1432,6 +1430,86 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn drop_unread_inputs_preserves_declared_width_for_mesh_linkage() {
+        let mut s = Shader::new(true);
+        s.inputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1011,
+            half: false,
+        });
+        s.inputs.push(SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(1),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        });
+        s.inputs.push(SigElement {
+            name: "COLOR".into(),
+            index: 1,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(2),
+            col: 0,
+            cols: 4,
+            usage: 0b0111,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        });
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let voidt = s.t.void;
+        let k0 = s.m.i32(0);
+        let k2 = s.m.i32(2);
+        let undef_i32 = s.m.undef(s.t.i32);
+        let c0 = s.m.i8(0);
+        let v = s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &[k2, k0, c0, undef_i32]);
+        for col in 0u8..4 {
+            let cc = s.m.i8(col);
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, voidt, 5, &[k0, k0, cc, v]);
+        }
+        s.m.terminate(b, Term::Ret);
+        let dxil = s.finish();
+        let c = crate::Container::parse(&dxil).expect("valid DXBC");
+        let isg1 = c.part(crate::FourCC::ISG1).expect("ISG1");
+        let count = u32::from_le_bytes(isg1.data[0..4].try_into().unwrap());
+        let base = u32::from_le_bytes(isg1.data[4..8].try_into().unwrap()) as usize;
+        // Unread TEXCOORD0 dropped; SV_Position + COLOR1 kept.
+        assert_eq!(count, 2);
+        // COLOR1 is row 1 in ISG1 (after SV_Position at row 0): Mask must stay 0b1111 (xyzw),
+        // Used mask stays 0b0111 (xyz).
+        let at = base + 32;
+        let mask = isg1.data[at + 24];
+        let used = isg1.data[at + 25];
+        assert_eq!(mask, 0b1111, "COLOR1 declared mask must stay xyzw for MS->PS linkage");
+        assert_eq!(used, 0b0111, "COLOR1 read mask must remain xyz");
     }
 }
 
