@@ -308,6 +308,32 @@ pub(crate) fn handle_shape(key: &[u32; 14], first: u32) -> Option<Arc<Shape>> {
     shape(key, first, true)
 }
 
+/// The shape of a Tier 4 tiled mip handle's reserved texture (`crate::tiled_mips`):
+/// the host resource always covers the full mip chain (`base = 0`, `levels = mips`),
+/// while `held = first.min(mips - 1)` clamps SRV views (`from_level`) so shaders
+/// never sample unmapped finer mips above `first`.
+pub(crate) fn tiled_handle_shape(key: &[u32; 14], first: u32) -> Option<Arc<Shape>> {
+    let layout = crate::resource::placed_layout(key)?;
+    let mips = layout.desc.mips;
+    if layout.desc.swizzle.xor() || mips == 0 {
+        return None;
+    }
+    let held = first.min(mips - 1);
+    let size = layout.bytes_from(held);
+    let len = crate::resource::placed_bytes_from(key, first).unwrap_or(size);
+    Some(Arc::new(Shape {
+        base: 0,
+        held,
+        levels: mips,
+        size: size as usize,
+        runs: vec![(0, size)],
+        len,
+        desc: crate::resource::placed_desc_from(key, 0, mips),
+        footprints: OnceLock::new(),
+        layout,
+    }))
+}
+
 /// Several textures' runs at one address as one list: sorted, joined where
 /// they meet.
 fn union(mut all: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
@@ -452,6 +478,10 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// When backed by a Tier 4 reserved texture (`crate::tiled_mips`), the
+    /// shared persistent reserved resource; `made` remains empty so `Drop`
+    /// never double-counts or frees the shared reserved resource prematurely.
+    tiled: Option<Arc<crate::tiled_mips::TiledTexture>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -532,7 +562,31 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            tiled: None,
             kind,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+        })
+    }
+
+    /// For a mip residency view sharing a persistent Tier 4 reserved texture
+    /// (`crate::tiled_mips`): allocates zero host VRAM and reuses `tiled`'s
+    /// `ID3D12Resource` across mip changes while giving `texevents` a fresh
+    /// `Hosted` identity for wait/hold/remake ordering.
+    pub(crate) fn for_tiled(shape: &Shape, tiled: Arc<crate::tiled_mips::TiledTexture>) -> Arc<Hosted> {
+        let desc = *tiled.desc();
+        Arc::new(Hosted {
+            desc,
+            title: shape.desc,
+            made: OnceLock::new(),
+            tiled: Some(tiled),
+            kind: MIP_HANDLE,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
@@ -575,6 +629,9 @@ impl Hosted {
     /// is told that one): a mip handle's texture between its first upload
     /// and the completion of its level set.
     pub(crate) fn drained(&self) {
+        if let Some(tiled) = &self.tiled {
+            tiled.drained();
+        }
         self.ready.store(true, Relaxed);
     }
 
@@ -591,6 +648,9 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        if let Some(tiled) = &self.tiled {
+            return Some(tiled.resource());
+        }
         self.made
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
@@ -632,17 +692,23 @@ impl Hosted {
 
     /// The texture if it was made.
     pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
+        if let Some(tiled) = &self.tiled {
+            return Some(tiled.resource());
+        }
         self.made.get()?.as_ref().map(|(texture, _)| texture)
     }
 
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
+        if let Some(tiled) = &self.tiled {
+            return Some(tiled.mapped_bytes());
+        }
         self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
     }
 
     /// The host had no memory for it (it never will).
     pub(crate) fn unmade(&self) -> bool {
-        matches!(self.made.get(), Some(None))
+        self.tiled.is_none() && matches!(self.made.get(), Some(None))
     }
 
     /// An entry of the registry holds it from now on.
@@ -661,13 +727,16 @@ impl Hosted {
 
     /// Whether it has had a drain (it is in the shader-read state).
     pub(crate) fn ready(&self) -> bool {
-        self.ready.load(Relaxed)
+        self.tiled.as_ref().map_or_else(|| self.ready.load(Relaxed), |t| t.ready())
     }
 
     /// Its drain is recorded: its copy went ahead of submission `number`'s
     /// lists (the first such number is kept).
     pub(crate) fn set_sent(&self, number: u64) {
         let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
+        if let Some(tiled) = &self.tiled {
+            tiled.drained();
+        }
         self.ready.store(true, Relaxed);
     }
 
@@ -5034,5 +5103,48 @@ mod tests {
         assert_eq!(coarsest_block_aligned_base(256, 256, 4, 0), 0);
         assert_eq!(coarsest_block_aligned_base(16, 16, 4, 40), 2);
         assert_eq!(coarsest_block_aligned_base(6, 6, 4, 40), 0);
+    }
+
+    #[test]
+    fn tiled_handle_shape_preserves_full_chain_and_clamps_srv_most_detailed_mip() {
+        // 2048x2048 BC7 Texture2DArray (2 slices, 12 mips, 64KB_S swizzle).
+        let desc: [u32; 14] = [
+            3, 0, // TEXTURE2D
+            0, 0, // alignment
+            2048, 0, 2048, // width, height
+            (12 << 16) | 2, // 12 mips, 2 array slices
+            98, // DXGI_FORMAT_BC7_UNORM
+            1, 0, // 1 sample
+            0x109, 0, 0, // D3D12.X SW_64KB_S (0x100 | 9)
+        ];
+        let key = crate::resource::placed_desc_key(&desc);
+
+        let s4 = tiled_handle_shape(&key, 4).expect("valid tiled shape at first=4");
+        assert_eq!(s4.levels(), (0, 4));
+        assert_eq!(s4.levels, 12);
+
+        // Title SRV (Texture2DArray: dim=5, clamp at word 9) asking for mips 0..ALL
+        let mut srv = [0u32; 10];
+        srv[1] = 5; // TEXTURE2DARRAY
+        srv[4] = 0; // MostDetailedMip
+        srv[5] = u32::MAX; // MipLevels
+        srv[9] = 1.5f32.to_bits(); // ResourceMinLODClamp
+        assert!(from_level(&mut srv, s4.base, s4.held, s4.levels));
+        assert_eq!(srv[4], 4, "MostDetailedMip must clamp to held=4 so unmapped mips 0..4 are never sampled");
+        assert_eq!(srv[5], u32::MAX);
+        assert_eq!(f32::from_bits(srv[9]), 1.5, "ResourceMinLODClamp unchanged when base=0");
+
+        // Upgrade in place to first=1: same base=0, held=1
+        let s1 = tiled_handle_shape(&key, 1).expect("valid tiled shape at first=1");
+        assert_eq!(s1.levels(), (0, 1));
+        assert_eq!(s1.desc, s4.desc, "host resource desc stays invariant across mip changes");
+        let mut srv_up = [0u32; 10];
+        srv_up[1] = 4; // TEXTURE2D (clamp at word 7)
+        srv_up[4] = 0;
+        srv_up[5] = 6;
+        srv_up[7] = 0.0f32.to_bits();
+        assert!(from_level(&mut srv_up, s1.base, s1.held, s1.levels));
+        assert_eq!(srv_up[4], 1);
+        assert_eq!(srv_up[5], 5, "finite MipLevels trims the 1 unmapped top mip");
     }
 }

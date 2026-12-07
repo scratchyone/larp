@@ -7630,6 +7630,8 @@ impl Host {
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
+        // Drain matured deferred Tier 4 tile unmaps (`LARP_TILED_MIPS=1`).
+        crate::tiled_mips::drain_unmaps(&self.queues[crate::queues::GRAPHICS], finished());
         let ops = crate::mips::take();
         if ops.is_empty() {
             return;
@@ -7646,6 +7648,11 @@ impl Host {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+            // Tier 4 tiled residency views share one underlying ID3D12Resource;
+            // deduplicate by raw COM pointer so state transitions stay exact.
+            if let Some(i) = seen.iter().position(|s| s.texture.as_raw() == texture.as_raw()) {
+                return Some(i);
+            }
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             seen.push(Seen { hosted: hosted.clone(), texture, state });
             Some(seen.len() - 1)
@@ -7664,14 +7671,16 @@ impl Host {
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let mut unmaps = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
-        // upload buffers (retired below, held until then), footprints and
-        // subresources inside them.
+        // upload/scratch buffers (retired below, held until then), footprints
+        // and subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
                 for op in &ops {
                     match op {
+                        Op::MapTiles { .. } => {}
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
                             let Some(i) = find(&mut seen, into) else { continue };
@@ -7692,6 +7701,41 @@ impl Host {
                                 };
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
+                        }
+                        Op::GpuDetile { into, src_buffer, src_offset, dst_total_bytes, dispatches, copies } => {
+                            buffers.push(src_buffer.clone());
+                            let Some(i) = find(&mut seen, into) else { continue };
+                            let Some(scratch) = crate::gpu_detile::alloc_scratch(&self.device, *dst_total_bytes) else {
+                                tracing::warn!(bytes = *dst_total_bytes, "gpu_detile: scratch UAV allocation failed; skipping mip upload");
+                                continue;
+                            };
+                            let src_va = src_buffer.GetGPUVirtualAddress() + *src_offset;
+                            let dst_va = scratch.GetGPUVirtualAddress();
+                            if !crate::gpu_detile::record(&list, src_va, dst_va, dispatches, *dst_total_bytes) {
+                                buffers.push(scratch);
+                                continue;
+                            }
+                            barriers.push(transition(
+                                &scratch,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            ));
+                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                            list.ResourceBarrier(&std::mem::take(&mut barriers));
+                            for &(subresource, footprint) in copies {
+                                let to = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&seen[i].texture),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                };
+                                let from = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&scratch),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                };
+                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            }
+                            buffers.push(scratch);
                         }
                         Op::Copy { from, into, subresources } => {
                             let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
@@ -7720,6 +7764,9 @@ impl Host {
                             let _ = find(&mut seen, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
+                        Op::UnmapMips { tiled, keep_from } => {
+                            unmaps.push((tiled.clone(), *keep_from));
+                        }
                     }
                 }
                 for i in 0..seen.len() {
@@ -7731,6 +7778,13 @@ impl Host {
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                    // Submit Tier 4 tile mappings strictly ahead of the command
+                    // list that copies into those newly-mapped tiles.
+                    for op in &ops {
+                        if let Op::MapTiles { resource, mappings } = op {
+                            crate::tiled_mips::execute_map_tiles(&self.queues[crate::queues::GRAPHICS], resource, mappings);
+                        }
+                    }
                     list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -7753,6 +7807,9 @@ impl Host {
             // A loaded handle's upload is on the queue ahead of anything
             // sent from here on (`crate::mips::level_image`).
             crate::mips::sent(*handle);
+        }
+        for (tiled, keep_from) in unmaps {
+            tiled.schedule_unmap_finer_than(keep_from, number.saturating_add(1));
         }
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);

@@ -250,6 +250,87 @@ fn spread(bits: &[u32]) -> Vec<u32> {
         .collect()
 }
 
+/// Packs up to 8 intra-block bit positions (each 0..15) into 4-bit nibbles
+/// of one `u32`, matching the HLSL compute detiler's `spread8`.
+fn pack_axis_bits(bits: &[u32]) -> Option<u32> {
+    if bits.len() > 8 {
+        return None;
+    }
+    let mut packed = 0u32;
+    for (i, &dst_bit) in bits.iter().enumerate() {
+        if dst_bit >= 16 {
+            return None;
+        }
+        packed |= dst_bit << (i * 4);
+    }
+    Some(packed)
+}
+
+/// Self-contained bit-level addressing parameters for detiling one
+/// `(mip, slice)` subresource (or all depth slices of a 3D mip when
+/// `slice == 0`) in a GPU compute shader without lookup tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuSubresource {
+    /// Byte offset of `mip` in `slice` (or depth slab 0 for 3D).
+    pub base_offset: u64,
+    /// Byte stride between depth slabs (thick 3D) or depth slices (thin 3D); 0 for 1D/2D.
+    pub slice_size: u64,
+    /// Subresource dimensions in elements (texels, or 4x4 blocks for BCn).
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    /// Bytes per element (1, 2, 4, 8, or 16).
+    pub element_bytes: u32,
+    /// log2 of block dimensions in elements.
+    pub block_w_log2: u32,
+    pub block_h_log2: u32,
+    pub block_d_log2: u32,
+    /// log2 of block size in bytes (8, 12, or 16).
+    pub block_log2: u32,
+    /// Macro blocks per row (`m.pitch / block[0]`; 0 inside a mip tail).
+    pub pitch_blocks: u32,
+    /// Element coordinate offset inside the mip tail block (0 outside tail).
+    pub tail_x: u32,
+    pub tail_y: u32,
+    /// Packed 4-bit nibble bit-position maps for intra-block X, Y, Z coordinates.
+    pub x_bits: u32,
+    pub y_bits: u32,
+    pub z_bits: u32,
+    /// Whether 3D depth slices share blocks (thick 3D).
+    pub thick: bool,
+}
+
+impl GpuSubresource {
+    /// Evaluates the exact same ALU formula as the GPU compute detile shader.
+    #[inline]
+    pub fn element_offset(&self, x: u32, y: u32, z: u32) -> u64 {
+        fn spread8(coord: u32, bit_map: u32) -> u32 {
+            let mut acc = 0u32;
+            let mut i = 0u32;
+            while i < 8 {
+                let dst_bit = (bit_map >> (i * 4)) & 0xF;
+                acc |= ((coord >> i) & 1) << dst_bit;
+                i += 1;
+            }
+            acc
+        }
+        let (slab, inner_z) = if self.thick {
+            (z >> self.block_d_log2, z & ((1u32 << self.block_d_log2) - 1))
+        } else {
+            (z, 0)
+        };
+        let tx = x + self.tail_x;
+        let ty = y + self.tail_y;
+        let bx = tx >> self.block_w_log2;
+        let by = ty >> self.block_h_log2;
+        let ix = tx & ((1u32 << self.block_w_log2) - 1);
+        let iy = ty & ((1u32 << self.block_h_log2) - 1);
+        let macro_blocks = u64::from(by) * u64::from(self.pitch_blocks) + u64::from(bx);
+        let intra = spread8(ix, self.x_bits) | spread8(iy, self.y_bits) | spread8(inner_z, self.z_bits);
+        self.base_offset + u64::from(slab) * self.slice_size + (macro_blocks << self.block_log2) + u64::from(intra)
+    }
+}
+
 const MAX_MIPS: u32 = 16;
 
 /// The largest width, height and depth (or array size) accepted, in texels.
@@ -556,6 +637,64 @@ impl Layout {
     /// host renders; add them when a title copies into or out of one.
     pub fn addressable(&self) -> bool {
         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty()
+    }
+
+    /// Addressing parameters for GPU compute detiling of `(mip, slice)`
+    /// (for 3D textures, `slice` must be `0` and all depth slices of `mip`
+    /// are covered). Returns `None` for linear, non-addressable, or invalid
+    /// subresources.
+    pub fn gpu_subresource(&self, mip: u32, slice: u32) -> Option<GpuSubresource> {
+        if self.desc.swizzle == Swizzle::LINEAR || !self.addressable() {
+            return None;
+        }
+        let m = self.mips.get(mip as usize)?;
+        let three_d = self.desc.dimension == Dimension::Tex3d;
+        let first = if three_d {
+            if slice != 0 {
+                return None;
+            }
+            0
+        } else {
+            if slice >= self.slices {
+                return None;
+            }
+            slice
+        };
+        let block_log2 = self.desc.swizzle.block_log2()?;
+        let element_log2 = self.desc.element_bytes.trailing_zeros();
+        let kind = if self.thick {
+            2
+        } else {
+            usize::from(self.desc.swizzle.display())
+        };
+        let axes = pattern(kind, element_log2, block_log2);
+        let x_bits = pack_axis_bits(&axes[0])?;
+        let y_bits = pack_axis_bits(&axes[1])?;
+        let z_bits = pack_axis_bits(&axes[2])?;
+        let [bw, bh, bd] = self.block;
+        if !bw.is_power_of_two() || !bh.is_power_of_two() || !bd.is_power_of_two() {
+            return None;
+        }
+        let (tail_x, tail_y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+        Some(GpuSubresource {
+            base_offset: u64::from(first) * self.slice_size + m.offset,
+            slice_size: if three_d { self.slice_size } else { 0 },
+            width: m.width,
+            height: m.height,
+            depth: m.depth,
+            element_bytes: self.desc.element_bytes,
+            block_w_log2: bw.trailing_zeros(),
+            block_h_log2: bh.trailing_zeros(),
+            block_d_log2: bd.trailing_zeros(),
+            block_log2,
+            pitch_blocks: m.pitch / bw,
+            tail_x,
+            tail_y,
+            x_bits,
+            y_bits,
+            z_bits,
+            thick: self.thick,
+        })
     }
 
     /// The slice and the depth inside it for `z` (an array slice or a 3D
@@ -1096,6 +1235,132 @@ mod tests {
             let mut round = vec![0u8; linear.len()];
             layout.detile(&tiled, 0, 0, &mut round, row_pitch, depth_pitch).unwrap();
             assert_eq!(round, linear);
+        }
+    }
+}
+
+#[cfg(test)]
+mod gpu_subresource_tests {
+    use super::*;
+
+    fn verify_layout_gpu_exact(layout: &Layout) {
+        let slices = if layout.desc.dimension == Dimension::Tex3d { 1 } else { layout.slices };
+        for mip in 0..layout.desc.mips {
+            let m = &layout.mips[mip as usize];
+            for slice in 0..slices {
+                let gpu = layout
+                    .gpu_subresource(mip, slice)
+                    .expect("addressable tiled layout must produce GpuSubresource");
+                assert_eq!(gpu.width, m.width);
+                assert_eq!(gpu.height, m.height);
+                assert_eq!(gpu.depth, m.depth);
+                assert_eq!(gpu.element_bytes, layout.desc.element_bytes);
+                for z in 0..m.depth {
+                    let coord_z = if layout.desc.dimension == Dimension::Tex3d { z } else { slice };
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let cpu_off = layout.offset(mip, x, y, coord_z).expect("valid element");
+                            let gpu_off = gpu.element_offset(x, y, z);
+                            assert_eq!(
+                                gpu_off, cpu_off,
+                                "mismatch for {:?} mip={mip} slice={slice} ({x},{y},{z})",
+                                layout.desc
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_subresource_matches_cpu_offset_all_2d_modes_and_formats() {
+        let swizzles = [
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ];
+        // (element_bytes, block) covering R8, R16/RG8, RGBA8/R32, BC1/BC4/RGBA16, BC2/BC3/BC5/BC6H/BC7/RGBA32
+        let formats = [(1, 1), (2, 1), (4, 1), (8, 1), (16, 1), (8, 4), (16, 4)];
+        let sizes = [(64, 64, 1, 7), (128, 96, 2, 6), (73, 51, 1, 5), (256, 128, 6, 4)];
+        for swizzle in swizzles {
+            for (element_bytes, block) in formats {
+                for (width, height, depth, mips) in sizes {
+                    let layout = Layout::new(&Desc {
+                        dimension: Dimension::Tex2d,
+                        width,
+                        height,
+                        depth,
+                        mips,
+                        element_bytes,
+                        block,
+                        samples: 1,
+                        swizzle,
+                    })
+                    .expect("valid 2D layout");
+                    verify_layout_gpu_exact(&layout);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_subresource_matches_cpu_offset_3d_thick_and_1d() {
+        for swizzle in [Swizzle::SW_4KB_S, Swizzle::SW_64KB_S] {
+            for (element_bytes, block) in [(1, 1), (2, 1), (4, 1), (8, 4), (16, 4)] {
+                let layout = Layout::new(&Desc {
+                    dimension: Dimension::Tex3d,
+                    width: 48,
+                    height: 36,
+                    depth: 18,
+                    mips: 5,
+                    element_bytes,
+                    block,
+                    samples: 1,
+                    swizzle,
+                })
+                .expect("valid 3D thick layout");
+                assert!(layout.thick);
+                verify_layout_gpu_exact(&layout);
+            }
+        }
+        // 1D tiled texture
+        for swizzle in [Swizzle::SW_256B_S, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S] {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex1d,
+                width: 192,
+                height: 1,
+                depth: 3,
+                mips: 5,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle,
+            })
+            .expect("valid 1D layout");
+            verify_layout_gpu_exact(&layout);
+        }
+    }
+
+    #[test]
+    fn gpu_subresource_rejects_linear_and_xor_modes() {
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_64KB_S_X, Swizzle::SW_64KB_D_X, Swizzle::SW_64KB_S_T] {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: 64,
+                height: 64,
+                depth: 1,
+                mips: 3,
+                element_bytes: 16,
+                block: 4,
+                samples: 1,
+                swizzle,
+            })
+            .expect("valid layout");
+            assert!(layout.gpu_subresource(0, 0).is_none());
         }
     }
 }
