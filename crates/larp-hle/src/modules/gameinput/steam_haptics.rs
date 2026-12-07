@@ -68,6 +68,12 @@ pub const REPORT_TRITON_PCM_DATA: u8 = 0x88;
 /// Steam Deck / SC1 Feature Report message IDs.
 pub const FEATURE_ID_TRIGGER_HAPTIC_PULSE: u8 = 0x8F;
 pub const FEATURE_ID_TRIGGER_HAPTIC_CMD: u8 = 0xEA;
+/// Proteus / Nereid 2.4 GHz dongle Feature Report `0x01` wireless state query (`0xB4`).
+pub const FEATURE_ID_DONGLE_WIRELESS_STATE: u8 = 0xB4;
+/// `0xB4` response state byte: controller connected on this dongle slot.
+pub const TRITON_WIRELESS_CONNECTED: u8 = 0x02;
+/// `0xB4` response state byte: no controller connected on this dongle slot.
+pub const TRITON_WIRELESS_DISCONNECTED: u8 = 0x01;
 
 /// Triton `0x86` operations.
 pub const TRITON_PCM_OP_DISABLE: u8 = 1;
@@ -104,6 +110,7 @@ const IN_RATE: u32 = 48_000;
 const OUT_PCM_RATE: u32 = 8_000;
 const DECIMATE_6: usize = (IN_RATE / OUT_PCM_RATE) as usize; // 6
 const DEFAULT_LPF_HZ: f32 = 250.0;
+const DEFAULT_GAIN_DB: f32 = 8.0;
 const DEFAULT_TONE_RATE_HZ: u32 = 125;
 const RING_CAP: usize = 4096;
 const RING_BACKLOG: usize = 2048;
@@ -111,6 +118,8 @@ const RING_BACKLOG: usize = 2048;
 const PCM_HANGOVER_MS: u64 = 2000;
 /// Minimum interval between `0x86` arm retries after a failure.
 const PCM_ARM_RETRY_GAP_MS: u64 = 250;
+/// Consecutive `0x86` arm failures before dropping `STREAMING` and re-enumerating.
+const PCM_MAX_CONSECUTIVE_ARM_FAILS: u32 = 8;
 /// Maximum pending 8 kHz frames buffered ahead of the overlapped write ring (40 ms).
 const PCM_PENDING_CAP_FRAMES: usize = 320;
 /// Steam Controller BLE safety cadence / resend interval (40 ms = 25 Hz).
@@ -263,6 +272,58 @@ pub fn parse_lpf_hz(raw: Option<&str>) -> f32 {
         .unwrap_or(DEFAULT_LPF_HZ)
 }
 
+/// Parses `PadHaptics` gain in dB: `LARP_STEAM_HAPTICS_GAIN_DB` > `LARP_HAPTICS_GAIN_DB` > `+8.0 dB`
+/// default (clamped `-24.0..=24.0` dB).
+pub fn parse_gain_db(steam_raw: Option<&str>, shared_raw: Option<&str>) -> f32 {
+    let parse_one = |raw: Option<&str>| {
+        raw.and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-24.0, 24.0))
+    };
+    parse_one(steam_raw)
+        .or_else(|| parse_one(shared_raw))
+        .unwrap_or(DEFAULT_GAIN_DB)
+}
+
+/// Extracts the 0-based Proteus/Nereid dongle slot from a lowercased Windows HID path
+/// (`mi_02` -> 0, `mi_03` -> 1, `mi_04` -> 2, `mi_05` -> 3).
+pub fn parse_puck_slot_from_path(path_lower: &str) -> Option<u8> {
+    if path_lower.contains("mi_02") {
+        Some(0)
+    } else if path_lower.contains("mi_03") {
+        Some(1)
+    } else if path_lower.contains("mi_04") {
+        Some(2)
+    } else if path_lower.contains("mi_05") {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Encodes a Feature Report `0x01` `0xB4` (`DONGLE_GET_WIRELESS_STATE`) query.
+pub fn encode_puck_wireless_state_query(feature_len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; feature_len.max(65)];
+    buf[0] = 0x01;
+    buf[1] = FEATURE_ID_DONGLE_WIRELESS_STATE;
+    buf[2] = 0x00;
+    buf
+}
+
+/// Parses a Feature Report `0x01` response to `0xB4` (`DONGLE_GET_WIRELESS_STATE`):
+/// returns `Some(true)` if connected (`0x02`), `Some(false)` if disconnected (`0x01`),
+/// or `None` if the response does not match `0xB4`.
+pub fn parse_puck_wireless_state(report: &[u8]) -> Option<bool> {
+    if report.len() < 4 || report[1] != FEATURE_ID_DONGLE_WIRELESS_STATE || report[2] < 1 {
+        return None;
+    }
+    match report[3] {
+        TRITON_WIRELESS_CONNECTED => Some(true),
+        TRITON_WIRELESS_DISCONNECTED => Some(false),
+        _ => None,
+    }
+}
+
 /// Parses `LARP_STEAM_HAPTICS_TARGET` (`both`, `grips`, `trackpads`).
 pub fn parse_target_mask(raw: Option<&str>) -> PcmTargetMask {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -337,6 +398,8 @@ static CAPTURING: AtomicBool = AtomicBool::new(false);
 static STREAMING: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+static LOGGED_FIRST_RUMBLE: AtomicBool = AtomicBool::new(false);
+static LOGGED_FIRST_PAD_HAPTICS: AtomicBool = AtomicBool::new(false);
 
 /// Packed 4-motor Xbox `SetRumbleState` levels: 4 x u16 `(low, high, left_trig, right_trig)`.
 static RUMBLE_4: AtomicU64 = AtomicU64::new(0);
@@ -444,6 +507,18 @@ pub(super) fn set_rumble(low: f32, high: f32, left_trigger: f32, right_trigger: 
     };
     let packed = q(low) | (q(high) << 16) | (q(left_trigger) << 32) | (q(right_trigger) << 48);
     RUMBLE_4.store(packed, Ordering::Relaxed);
+    if packed != 0
+        && ENABLED_CACHED.load(Ordering::Relaxed)
+        && !LOGGED_FIRST_RUMBLE.swap(true, Ordering::Relaxed)
+    {
+        tracing::info!(
+            low = format_args!("{:.3}", low),
+            high = format_args!("{:.3}", high),
+            left_trigger = format_args!("{:.3}", left_trigger),
+            right_trigger = format_args!("{:.3}", right_trigger),
+            "steam_haptics: first non-zero SetRumbleState"
+        );
+    }
 }
 
 fn load_rumble_4() -> (f32, f32, f32, f32) {
@@ -470,12 +545,10 @@ pub(super) fn install() {
     if STOPPING.load(Ordering::Acquire) || WORKER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let db = std::env::var("LARP_HAPTICS_GAIN_DB")
-        .ok()
-        .and_then(|s| s.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite())
-        .map(|v| v.clamp(-24.0, 24.0))
-        .unwrap_or(8.0);
+    let db = parse_gain_db(
+        std::env::var("LARP_STEAM_HAPTICS_GAIN_DB").ok().as_deref(),
+        std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref(),
+    );
     GAIN_BITS.store(10.0f32.powf(db / 20.0).to_bits(), Ordering::Relaxed);
     {
         let mut guard = STEAM_RING.lock().unwrap_or_else(|e| e.into_inner());
@@ -493,6 +566,8 @@ pub(super) fn install() {
         tracing::info!(
             ?mode,
             lpf_hz = parse_lpf_hz(std::env::var("LARP_STEAM_HAPTICS_LPF_HZ").ok().as_deref()),
+            gain_db = format_args!("{db:.1}"),
+            rumble_mix = format_args!("{:.2}", super::haptics::rumble_mix()),
             "steam_haptics: enabled (48 kHz PadHaptics + 4-motor rumble -> Steam Controller dual LRA)"
         );
     }
@@ -794,6 +869,43 @@ impl TritonPcmDownsampler {
             accum: [0.0; 2],
             count: 0,
         }
+    }
+
+    /// Runs one 48 kHz stereo sample through the 4th-order Butterworth LPF.
+    #[inline]
+    pub fn filter_sample(&mut self, sample: [f32; 2]) -> [f32; 2] {
+        self.lpf.process(sample)
+    }
+
+    /// Decimates an already band-limited 48 kHz stereo block 6:1 to 8 kHz `i16`
+    /// frames without applying the LPF a second time.
+    pub fn decimate_block(
+        &mut self,
+        input: &[[f32; 2]],
+        out: &mut VecDeque<[i16; 2]>,
+    ) -> (usize, bool) {
+        let mut produced = 0;
+        let mut audible = false;
+        for &f in input {
+            self.accum[0] += f[0];
+            self.accum[1] += f[1];
+            self.count += 1;
+            if self.count == DECIMATE_6 {
+                let l = float_to_s16(self.accum[0] * (1.0 / DECIMATE_6 as f32));
+                let r = float_to_s16(self.accum[1] * (1.0 / DECIMATE_6 as f32));
+                self.accum = [0.0; 2];
+                self.count = 0;
+                if l.unsigned_abs() >= 32 || r.unsigned_abs() >= 32 {
+                    audible = true;
+                }
+                if out.len() >= PCM_PENDING_CAP_FRAMES {
+                    out.pop_front();
+                }
+                out.push_back([l, r]);
+                produced += 1;
+            }
+        }
+        (produced, audible)
     }
 
     /// Processes a block of 48 kHz stereo float frames, appending 8 kHz stereo
@@ -1159,12 +1271,12 @@ mod win_hid {
     };
     use windows_sys::Win32::Devices::HumanInterfaceDevice::{
         HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData,
-        HidD_GetAttributes, HidD_GetHidGuid, HidD_GetPreparsedData, HidD_SetFeature,
-        HidD_SetOutputReport, HidP_GetCaps,
+        HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid, HidD_GetPreparsedData,
+        HidD_SetFeature, HidD_SetOutputReport, HidP_GetCaps,
     };
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        CloseHandle, ERROR_IO_PENDING, ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE, GetLastError,
+        HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -1184,6 +1296,8 @@ mod win_hid {
         pid: u16,
         output_len: usize,
         feature_len: usize,
+        puck_slot: Option<u8>,
+        puck_connected: Option<bool>,
     }
 
     impl Drop for HidDevice {
@@ -1204,6 +1318,7 @@ mod win_hid {
         slots: Vec<WriteSlot>,
         next: usize,
         hard_failures: u64,
+        last_err_log: Option<Instant>,
     }
 
     struct WriteSlot {
@@ -1238,6 +1353,7 @@ mod win_hid {
                 slots,
                 next: 0,
                 hard_failures: 0,
+                last_err_log: None,
             })
         }
 
@@ -1255,7 +1371,20 @@ mod win_hid {
                         GetOverlappedResult(handle, &*slot.overlapped, &mut transferred, 0)
                     };
                     if ok == 0 {
+                        let err = unsafe { GetLastError() };
                         self.hard_failures += 1;
+                        let now = Instant::now();
+                        if self
+                            .last_err_log
+                            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5))
+                        {
+                            self.last_err_log = Some(now);
+                            tracing::warn!(
+                                win32_err = err,
+                                hard_failures = self.hard_failures,
+                                "steam_haptics: async WriteFile completion failed"
+                            );
+                        }
                     }
                     slot.in_flight = false;
                 }
@@ -1263,8 +1392,8 @@ mod win_hid {
         }
 
         /// Submits `payload` asynchronously. Returns `Ok(true)` if queued/completed,
-        /// `Ok(false)` if all 8 slots are currently busy, `Err(())` on fatal handle error.
-        fn try_submit(&mut self, handle: HANDLE, payload: &[u8]) -> Result<bool, ()> {
+        /// `Ok(false)` if all 8 slots are currently busy, `Err(win32_err)` on fatal handle error.
+        fn try_submit(&mut self, handle: HANDLE, payload: &[u8]) -> Result<bool, u32> {
             self.harvest(handle);
             let idx = (0..self.slots.len())
                 .map(|off| (self.next + off) % self.slots.len())
@@ -1301,7 +1430,7 @@ mod win_hid {
                     Ok(true)
                 } else {
                     self.hard_failures += 1;
-                    Err(())
+                    Err(err)
                 }
             }
         }
@@ -1325,35 +1454,42 @@ mod win_hid {
         }
     }
 
-    fn write_sync_overlapped(handle: HANDLE, payload: &[u8], report_len: usize) -> bool {
+    fn write_sync_overlapped(handle: HANDLE, payload: &[u8], report_len: usize) -> Result<(), u32> {
         let mut buf = vec![0u8; report_len.max(payload.len())];
         buf[..payload.len()].copy_from_slice(payload);
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         if event.is_null() {
-            return false;
+            return Err(unsafe { GetLastError() });
         }
         let mut ov = OVERLAPPED::default();
         ov.hEvent = event;
         let mut written = 0u32;
         let ok = unsafe { WriteFile(handle, buf.as_ptr(), buf.len() as u32, &mut written, &mut ov) };
         let result = if ok != 0 {
-            true
-        } else if unsafe { GetLastError() } == ERROR_IO_PENDING {
-            let waited = unsafe { WaitForSingleObject(event, 100) };
-            if waited == WAIT_OBJECT_0 {
-                unsafe { GetOverlappedResult(handle, &ov, &mut written, 0) != 0 }
-            } else {
-                unsafe { CancelIoEx(handle, &ov) };
-                false
-            }
+            Ok(())
         } else {
-            false
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                let waited = unsafe { WaitForSingleObject(event, 100) };
+                if waited == WAIT_OBJECT_0 {
+                    if unsafe { GetOverlappedResult(handle, &ov, &mut written, 0) != 0 } {
+                        Ok(())
+                    } else {
+                        Err(unsafe { GetLastError() })
+                    }
+                } else {
+                    unsafe { CancelIoEx(handle, &ov) };
+                    Err(ERROR_TIMEOUT)
+                }
+            } else {
+                Err(err)
+            }
         };
         unsafe { CloseHandle(event) };
         result
     }
 
-    fn send_output_report(dev: &HidDevice, payload: &[u8]) -> bool {
+    fn send_output_report_checked(dev: &HidDevice, payload: &[u8]) -> Result<(), u32> {
         let len = dev.output_len.max(payload.len());
         match dev.kind {
             // Wired/dongle Triton firmware rejects SET_REPORT (error 31); use interrupt pipe WriteFile.
@@ -1364,10 +1500,19 @@ mod win_hid {
             SteamDeviceKind::TritonBle => {
                 let mut buf = vec![0u8; len];
                 buf[..payload.len()].copy_from_slice(payload);
-                unsafe { HidD_SetOutputReport(dev.handle, buf.as_ptr().cast(), buf.len() as u32) }
+                if unsafe { HidD_SetOutputReport(dev.handle, buf.as_ptr().cast(), buf.len() as u32) }
+                {
+                    Ok(())
+                } else {
+                    Err(unsafe { GetLastError() })
+                }
             }
-            SteamDeviceKind::SteamDeck => false,
+            SteamDeviceKind::SteamDeck => Err(0),
         }
+    }
+
+    fn send_output_report(dev: &HidDevice, payload: &[u8]) -> bool {
+        send_output_report_checked(dev, payload).is_ok()
     }
 
     fn send_feature_report(dev: &HidDevice, payload: &[u8; 65]) -> bool {
@@ -1378,6 +1523,22 @@ mod win_hid {
     }
 
     /// Parses optional `LARP_STEAM_HID_SLOT=0..3` for Proteus/Nereid 4-slot dongles (`mi_02..mi_05`).
+    fn query_puck_wireless_state(handle: HANDLE, feature_len: usize) -> Option<bool> {
+        let len = feature_len.max(65);
+        let req = encode_puck_wireless_state_query(len);
+        // SAFETY: `req` is a valid Feature Report 0x01 buffer of length `len`.
+        if !unsafe { HidD_SetFeature(handle, req.as_ptr().cast(), req.len() as u32) } {
+            return None;
+        }
+        let mut resp = vec![0u8; len];
+        resp[0] = 0x01;
+        // SAFETY: `resp` is a valid writable Feature Report 0x01 buffer of length `len`.
+        if !unsafe { HidD_GetFeature(handle, resp.as_mut_ptr().cast(), resp.len() as u32) } {
+            return None;
+        }
+        parse_puck_wireless_state(&resp)
+    }
+
     fn requested_puck_slot() -> Option<u8> {
         std::env::var("LARP_STEAM_HID_SLOT")
             .ok()
@@ -1500,36 +1661,45 @@ mod win_hid {
                 continue;
             }
 
-            // For Proteus/Nereid 4-slot dongles, honor `mi_02..mi_05` (SDL_hidapi_steam_triton.c:458).
-            if kind == SteamDeviceKind::TritonPuck {
-                let expected_mi = puck_slot.map(|s| format!("mi_{:02}", s + 2));
-                if let Some(ref want) = expected_mi {
-                    if !path_lower.contains(want) {
+            let feature_len = usize::from(caps.FeatureReportByteLength).max(65);
+
+            // For Proteus/Nereid 4-slot dongles, honor `mi_02..mi_05` (SDL_hidapi_steam_triton.c:458)
+            // and query `0xB4` (`DONGLE_GET_WIRELESS_STATE`) so we attach to the connected slot
+            // instead of blindly opening an empty `mi_02`.
+            let (slot, puck_connected) = if kind == SteamDeviceKind::TritonPuck {
+                let Some(slot) = parse_puck_slot_from_path(&path_lower) else {
+                    unsafe { CloseHandle(handle) };
+                    continue;
+                };
+                if let Some(want) = puck_slot {
+                    if slot != want {
                         unsafe { CloseHandle(handle) };
                         continue;
                     }
-                } else if !["mi_02", "mi_03", "mi_04", "mi_05"]
-                    .iter()
-                    .any(|m| path_lower.contains(m))
-                {
+                }
+                let connected = query_puck_wireless_state(handle, feature_len);
+                if puck_slot.is_none() && connected == Some(false) {
                     unsafe { CloseHandle(handle) };
                     continue;
                 }
-            }
+                (Some(slot), connected)
+            } else {
+                (None, None)
+            };
 
-            // Priority: wired Triton > Puck (mi_02 preferred) > BLE Triton > Steam Deck.
+            // Priority: wired Triton > connected Puck slot > unknown-state Puck (mi_02 preferred)
+            // > CustomTriton > BLE Triton > Steam Deck.
             let priority = match kind {
                 SteamDeviceKind::TritonUsb => 0,
-                SteamDeviceKind::TritonPuck => {
-                    if path_lower.contains("mi_02") {
-                        1
-                    } else {
-                        2
-                    }
-                }
-                SteamDeviceKind::CustomTriton => 3,
-                SteamDeviceKind::TritonBle => 4,
-                SteamDeviceKind::SteamDeck => 5,
+                SteamDeviceKind::TritonPuck => match (puck_connected, slot) {
+                    (Some(true), Some(0)) => 1,
+                    (Some(true), _) => 2,
+                    (_, Some(0)) => 3,
+                    _ => 4,
+                },
+                SteamDeviceKind::CustomTriton => 5,
+                SteamDeviceKind::TritonBle => 6,
+                SteamDeviceKind::SteamDeck => 7,
             };
 
             let dev = HidDevice {
@@ -1538,7 +1708,9 @@ mod win_hid {
                 vid: attrs.VendorID,
                 pid: attrs.ProductID,
                 output_len: usize::from(caps.OutputReportByteLength).max(64),
-                feature_len: usize::from(caps.FeatureReportByteLength).max(65),
+                feature_len,
+                puck_slot: slot,
+                puck_connected,
             };
             if best.as_ref().is_none_or(|(p, _)| priority < *p) {
                 best = Some((priority, dev));
@@ -1548,22 +1720,22 @@ mod win_hid {
         best.map(|(_, d)| d)
     }
 
-    fn arm_triton_pcm(dev: &HidDevice, targets: &[u8], mode_byte: u8) -> bool {
+    fn arm_triton_pcm(dev: &HidDevice, targets: &[u8], mode_byte: u8) -> Result<(), (u8, u8, u32)> {
         // TritonLib / PadForge idempotent arm order: disable all targets, sleep 10 ms, enable all.
         for &t in targets {
             let pkt = encode_triton_pcm_config(TRITON_PCM_OP_DISABLE, t, 0, dev.output_len);
-            if !send_output_report(dev, &pkt) {
-                return false;
+            if let Err(err) = send_output_report_checked(dev, &pkt) {
+                return Err((TRITON_PCM_OP_DISABLE, t, err));
             }
         }
         std::thread::sleep(Duration::from_millis(10));
         for &t in targets {
             let pkt = encode_triton_pcm_config(TRITON_PCM_OP_ENABLE, t, mode_byte, dev.output_len);
-            if !send_output_report(dev, &pkt) {
-                return false;
+            if let Err(err) = send_output_report_checked(dev, &pkt) {
+                return Err((TRITON_PCM_OP_ENABLE, t, err));
             }
         }
-        true
+        Ok(())
     }
 
     fn disarm_triton_pcm(dev: &HidDevice, targets: &[u8]) {
@@ -1599,12 +1771,18 @@ mod win_hid {
             announced_wait = false;
 
             let mut lane = select_lane(dev.kind, mode);
+            let gain_db = 20.0 * f32::from_bits(GAIN_BITS.load(Ordering::Relaxed)).log10();
             tracing::info!(
                 vid = format_args!("{:#06x}", dev.vid),
                 pid = format_args!("{:#06x}", dev.pid),
                 kind = ?dev.kind,
                 ?lane,
                 output_len = dev.output_len,
+                puck_slot = ?dev.puck_slot,
+                puck_connected = ?dev.puck_connected,
+                lpf_hz,
+                gain_db = format_args!("{gain_db:.1}"),
+                rumble_mix = format_args!("{rumble_mix:.2}"),
                 "steam_haptics: connected"
             );
 
@@ -1650,6 +1828,10 @@ mod win_hid {
         let mut downsampler = TritonPcmDownsampler::new(lpf_hz);
         let mut pending: VecDeque<[i16; 2]> = VecDeque::with_capacity(PCM_PENDING_CAP_FRAMES);
         let mut armed = false;
+        let mut logged_arm_ok = false;
+        let mut logged_first_pkt = false;
+        let mut consecutive_arm_fails = 0u32;
+        let mut last_arm_err_log: Option<Instant> = None;
         let mut last_content: Option<Instant> = None;
         let mut last_arm_fail: Option<u64> = None;
         let started = Instant::now();
@@ -1681,11 +1863,47 @@ mod win_hid {
             for f in &mut raw_48k[got..] {
                 *f = [0.0, 0.0];
             }
-            for f in &mut raw_48k {
-                *f = fusion.process_sample(f[0] * gain, f[1] * gain, low, high, lt, rt, rumble_mix);
+
+            let check_first_pad = got > 0 && !LOGGED_FIRST_PAD_HAPTICS.load(Ordering::Relaxed);
+            let mut raw_peak = 0.0f32;
+            let mut raw_sq = 0.0f32;
+            let mut post_lpf_sq = 0.0f32;
+
+            // Band-limit PadHaptics before rumble fusion so out-of-band >LPF energy
+            // neither ducks SetRumbleState nor trips soft_limit before being filtered out.
+            for (idx, f) in raw_48k.iter_mut().enumerate() {
+                if check_first_pad && idx < got {
+                    let l0 = if f[0].is_finite() { f[0] } else { 0.0 };
+                    let r0 = if f[1].is_finite() { f[1] } else { 0.0 };
+                    raw_peak = raw_peak.max(l0.abs()).max(r0.abs());
+                    raw_sq += l0 * l0 + r0 * r0;
+                }
+                let lp = downsampler.filter_sample([f[0] * gain, f[1] * gain]);
+                if check_first_pad && idx < got {
+                    post_lpf_sq += lp[0] * lp[0] + lp[1] * lp[1];
+                }
+                *f = fusion.process_sample(lp[0], lp[1], low, high, lt, rt, rumble_mix);
             }
 
-            let (_, audible) = downsampler.process_block(&raw_48k, &mut pending);
+            if check_first_pad
+                && raw_peak >= 1e-4
+                && !LOGGED_FIRST_PAD_HAPTICS.swap(true, Ordering::Relaxed)
+            {
+                let denom = (got * 2) as f32;
+                let raw_rms = (raw_sq / denom).sqrt();
+                let post_lpf_rms = (post_lpf_sq / denom).sqrt();
+                let gain_db = 20.0 * gain.log10();
+                tracing::info!(
+                    frames = got,
+                    raw_peak = format_args!("{raw_peak:.4}"),
+                    raw_rms = format_args!("{raw_rms:.4}"),
+                    post_lpf_rms = format_args!("{post_lpf_rms:.4}"),
+                    gain_db = format_args!("{gain_db:.1}"),
+                    "steam_haptics: first non-zero PadHaptics block"
+                );
+            }
+
+            let (_, audible) = downsampler.decimate_block(&raw_48k, &mut pending);
             let now = Instant::now();
             if audible {
                 last_content = Some(now);
@@ -1696,12 +1914,48 @@ mod win_hid {
             if wanted && !armed {
                 let now_ms = started.elapsed().as_millis() as u64;
                 if should_retry_pcm_arm(now_ms, last_arm_fail) {
-                    if arm_triton_pcm(dev, targets, mode_byte) {
-                        armed = true;
-                        last_arm_fail = None;
-                        pending.clear();
-                    } else {
-                        last_arm_fail = Some(now_ms);
+                    match arm_triton_pcm(dev, targets, mode_byte) {
+                        Ok(()) => {
+                            armed = true;
+                            last_arm_fail = None;
+                            consecutive_arm_fails = 0;
+                            pending.clear();
+                            if !logged_arm_ok {
+                                logged_arm_ok = true;
+                                tracing::info!(
+                                    ?targets,
+                                    mode_byte,
+                                    output_len = dev.output_len,
+                                    "steam_haptics: 0x86 PCM stream armed"
+                                );
+                            }
+                        }
+                        Err((op, target, win32_err)) => {
+                            last_arm_fail = Some(now_ms);
+                            consecutive_arm_fails = consecutive_arm_fails.saturating_add(1);
+                            if last_arm_err_log
+                                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5))
+                            {
+                                last_arm_err_log = Some(now);
+                                tracing::warn!(
+                                    op,
+                                    target,
+                                    mode_byte,
+                                    win32_err,
+                                    consecutive_arm_fails,
+                                    "steam_haptics: 0x86 PCM arm failed"
+                                );
+                            }
+                            if consecutive_arm_fails >= PCM_MAX_CONSECUTIVE_ARM_FAILS {
+                                tracing::warn!(
+                                    consecutive_arm_fails,
+                                    win32_err,
+                                    "steam_haptics: 0x86 arm failed repeatedly; releasing session to re-enumerate"
+                                );
+                                disconnected = true;
+                                break;
+                            }
+                        }
                     }
                 }
             } else if !wanted && armed {
@@ -1729,7 +1983,16 @@ mod win_hid {
                     _ => encode_triton_pcm_mulaw_packet(&pkt_frames[..frames_per_pkt]),
                 };
                 match write_ring.try_submit(dev.handle, &packet) {
-                    Ok(true) => {}
+                    Ok(true) => {
+                        if !logged_first_pkt {
+                            logged_first_pkt = true;
+                            tracing::info!(
+                                ?lane,
+                                frames_per_pkt,
+                                "steam_haptics: first 0x88 PCM packet submitted"
+                            );
+                        }
+                    }
                     Ok(false) => {
                         // All 8 slots busy; keep remaining frames for next tick.
                         for &f in pkt_frames[..frames_per_pkt].iter().rev() {
@@ -1739,7 +2002,12 @@ mod win_hid {
                         }
                         break;
                     }
-                    Err(()) => {
+                    Err(win32_err) => {
+                        tracing::warn!(
+                            win32_err,
+                            hard_failures = write_ring.hard_failures,
+                            "steam_haptics: 0x88 WriteFile failed; dropping session"
+                        );
                         disconnected = true;
                         break;
                     }
@@ -2299,5 +2567,72 @@ mod tests {
         assert!(!should_retry_pcm_arm(249, Some(0)));
         assert!(should_retry_pcm_arm(250, Some(0)));
         assert!(should_retry_pcm_arm(1000, Some(500)));
+    }
+
+    #[test]
+    fn puck_slot_and_0xb4_wireless_state_parsing() {
+        assert_eq!(parse_puck_slot_from_path("\\\\?\\hid#vid_28de&pid_1304&mi_02#7"), Some(0));
+        assert_eq!(parse_puck_slot_from_path("\\\\?\\hid#vid_28de&pid_1304&mi_03#7"), Some(1));
+        assert_eq!(parse_puck_slot_from_path("\\\\?\\hid#vid_28de&pid_1304&mi_04#7"), Some(2));
+        assert_eq!(parse_puck_slot_from_path("\\\\?\\hid#vid_28de&pid_1304&mi_05#7"), Some(3));
+        assert_eq!(parse_puck_slot_from_path("\\\\?\\hid#vid_28de&pid_1304&mi_01#7"), None);
+
+        let q = encode_puck_wireless_state_query(65);
+        assert_eq!(q.len(), 65);
+        assert_eq!(&q[..3], &[0x01, FEATURE_ID_DONGLE_WIRELESS_STATE, 0x00]);
+
+        let mut connected = [0u8; 65];
+        connected[..4].copy_from_slice(&[0x01, FEATURE_ID_DONGLE_WIRELESS_STATE, 0x01, TRITON_WIRELESS_CONNECTED]);
+        assert_eq!(parse_puck_wireless_state(&connected), Some(true));
+
+        let mut disconnected = [0u8; 65];
+        disconnected[..4].copy_from_slice(&[0x01, FEATURE_ID_DONGLE_WIRELESS_STATE, 0x01, TRITON_WIRELESS_DISCONNECTED]);
+        assert_eq!(parse_puck_wireless_state(&disconnected), Some(false));
+
+        let wrong_cmd = [0x01, 0x83, 0x01, 0x02];
+        assert_eq!(parse_puck_wireless_state(&wrong_cmd), None);
+        assert_eq!(parse_puck_wireless_state(&[0x01, 0xB4, 0x01]), None);
+    }
+
+    #[test]
+    fn gain_db_parser_precedence_and_clamping() {
+        assert_eq!(parse_gain_db(None, None), DEFAULT_GAIN_DB);
+        assert_eq!(parse_gain_db(None, Some("12")), 12.0);
+        assert_eq!(parse_gain_db(Some("15.5"), Some("12")), 15.5);
+        assert_eq!(parse_gain_db(Some("99"), None), 24.0);
+        assert_eq!(parse_gain_db(Some("-99"), None), -24.0);
+        assert_eq!(parse_gain_db(Some("nan"), Some("6")), 6.0);
+    }
+
+    #[test]
+    fn pre_lpf_prevents_out_of_band_pad_haptics_from_ducking_rumble() {
+        // Out-of-band 1.5 kHz PadHaptics filtered at 250 Hz before fusion should leave
+        // SetRumbleState unducked, matching pure rumble within a few percent.
+        let mut ds_oob = TritonPcmDownsampler::new(250.0);
+        let mut fusion_oob = SteamRumbleFusion::new();
+        let mut fusion_ref = SteamRumbleFusion::new();
+        let mut buf_oob = [[0.0f32; 2]; 960];
+        let mut peak_oob = 0.0f32;
+        let mut peak_ref = 0.0f32;
+        for i in 0..960 {
+            let t = i as f32 / 48_000.0;
+            let oob = 0.9 * (TAU * 1500.0 * t).sin();
+            let lp = ds_oob.filter_sample([oob, oob]);
+            let y_oob = fusion_oob.process_sample(lp[0], lp[1], 1.0, 0.0, 0.0, 0.0, 0.65);
+            let y_ref = fusion_ref.process_sample(0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.65);
+            buf_oob[i] = y_oob;
+            if i >= 480 {
+                peak_oob = peak_oob.max(y_oob[0].abs());
+                peak_ref = peak_ref.max(y_ref[0].abs());
+            }
+        }
+        assert!(
+            (peak_oob - peak_ref).abs() < 0.03,
+            "out-of-band 1.5 kHz PadHaptics must not duck rumble: oob={peak_oob} ref={peak_ref}"
+        );
+        let mut pending = VecDeque::new();
+        let (n, audible) = ds_oob.decimate_block(&buf_oob, &mut pending);
+        assert_eq!(n, 160);
+        assert!(audible);
     }
 }
