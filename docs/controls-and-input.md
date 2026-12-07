@@ -35,7 +35,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Camera Mode / View** | `V` | View / Select |
 | **Pause / Map** | `Esc` / `P` / `M` | Menu / Start |
 | **Larp Settings Menu** | **`F10`** | — |
-| **Larp Performance Overlay** | **`F9`** | — |
+| **Larp Performance Overlay** (cycles off → compact → detailed) | **`F9`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Controls profiles

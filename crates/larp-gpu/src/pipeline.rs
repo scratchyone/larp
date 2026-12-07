@@ -809,6 +809,16 @@ pub(crate) fn host_counts() -> [u64; 4] {
     [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
+/// Rolling upgrades of drawn pipelines, for the performance panel: those
+/// upgraded and those queued so far; none while the rolling path is off or
+/// has queued none.
+pub(crate) fn rolling_progress() -> Option<[u64; 2]> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let m = &rolling::METRICS;
+    let queued = m.drawn_queued.load(Relaxed);
+    (rolling::enabled() && queued > 0).then(|| [m.drawn_upgraded.load(Relaxed), queued])
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(feature = "diagnostics")]

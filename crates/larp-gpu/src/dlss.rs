@@ -120,6 +120,15 @@ fn name(upscaler: u32) -> &'static str {
     }
 }
 
+/// For the performance panel: the upscaler that answers now (DLSS, FSR or
+/// DittoSR; none while the title's own does) and the last dispatch's render
+/// and output size (zeros before the first).
+pub(crate) fn answering() -> Option<(&'static str, [u32; 4])> {
+    let upscaler = upscaler();
+    (upscaler != OWN && NOT_USED.get().is_none())
+        .then(|| (name(upscaler), std::array::from_fn(|i| SIZES[i].load(Relaxed))))
+}
+
 /// The upscaler of what is asked or taken.
 fn upscaler_of(taken: u64) -> u32 {
     (taken >> UPSCALER_SHIFT) as u32

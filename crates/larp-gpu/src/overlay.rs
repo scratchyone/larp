@@ -1,18 +1,20 @@
 //! Panels of text the layer draws over the frame it presents: the settings
 //! menu (`larp_hle::settings`) in the middle, the performance panel
-//! ([`perf`]) in the top left corner, and the pipelines' progress
+//! ([`perf`]) in a top corner, and the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, each shown and hidden on
 //! its own.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
-//! A panel is opaque. It is drawn into pixels on the processor once per
-//! change of its content, into an upload buffer of its own, and each
-//! present while it shows copies that buffer into the back buffer
-//! (`CopyTextureRegion`), on either path a picture reaches the swap chain
-//! by (`Host::present`, and frame generation's own presents). With none
-//! shown, the present reads one flag and nothing else is done; nothing runs
-//! on the recording threads.
+//! A panel is drawn into pixels on the processor once per change of its
+//! content, into an upload buffer of its own, and each present while it
+//! shows either copies that buffer into the back buffer
+//! (`CopyTextureRegion`, opaque) or, for a picture with its own alpha (a
+//! painted one, and the performance panel's see-through backdrop,
+//! [`CornerStyle`]), blends it over the frame with one scissored triangle;
+//! on either path a picture reaches the swap chain by (`Host::present`, and
+//! frame generation's own presents). With none shown, the present reads one
+//! flag and nothing else is done; nothing runs on the recording threads.
 
 mod font;
 pub mod perf;
@@ -140,8 +142,18 @@ impl Panel {
     }
 }
 
+/// How the corner's panel is drawn: against the output's right edge or its
+/// left, and closer set (the performance panel's compact strip). Its
+/// backdrop is see-through (`BACKDROP_ALPHA`) where the back buffer's
+/// format can be blended over, and opaque where it cannot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct CornerStyle {
+    pub(crate) right: bool,
+    pub(crate) compact: bool,
+}
+
 /// A place a panel is drawn at, each with a panel of its own: the middle
-/// of the output (the menu's, [`show`]), its top left corner
+/// of the output (the menu's, [`show`]), a top corner
 /// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
@@ -168,6 +180,8 @@ pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8;
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
+    /// The corner's panel, and how it is drawn.
+    Corner(Panel, CornerStyle),
     Painted(Painter),
 }
 
@@ -215,10 +229,10 @@ pub fn hide() {
     take_away(Place::Middle);
 }
 
-/// Shows `panel` in the top left corner from the next present on, in place
-/// of the one shown there.
-pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
+/// Shows `panel` in a top corner, drawn as `style` asks, from the next
+/// present on, in place of the one shown there.
+pub(crate) fn show_in_corner(panel: Panel, style: CornerStyle) {
+    put_content(Place::Corner, Content::Corner(panel, style));
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -264,17 +278,27 @@ struct Look {
     row: u32,
     /// A line around the panel.
     border: bool,
+    /// The backdrop's alpha where the panel is blended over the frame
+    /// (the text and the bars are solid); `None`: opaque.
+    backdrop: Option<u8>,
 }
 
 impl Look {
     /// The settings menu's, at a whole scale.
     fn menu(scale: u32) -> Look {
-        Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true }
+        Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true, backdrop: None }
     }
 
     /// The corner panel's: closer set, with no line around it.
     fn corner(scale: f32) -> Look {
-        Look { scale, margin: 12, row: 22, border: false }
+        Look { scale, margin: 12, row: 22, border: false, backdrop: None }
+    }
+
+    /// The corner panel's as `style` asks: the compact strip closer set
+    /// still, both with a see-through backdrop.
+    fn corner_styled(scale: f32, style: CornerStyle) -> Look {
+        let look = Look { backdrop: Some(BACKDROP_ALPHA), ..Look::corner(scale) };
+        if style.compact { Look { margin: 8, row: 20, ..look } } else { look }
     }
 
     /// A length before scaling, in the picture's pixels.
@@ -284,6 +308,11 @@ impl Look {
 }
 
 const BACKGROUND: [u8; 3] = [16, 18, 24];
+/// The see-through backdrop's alpha (about 62%): dark enough for the text
+/// over a bright sky, light enough to see the frame through.
+const BACKDROP_ALPHA: u8 = 158;
+/// The see-through panel's corners' radius before scaling.
+const ROUNDING: u32 = 5;
 const BORDER: [u8; 3] = [58, 74, 102];
 const TITLE_BAND: [u8; 3] = [26, 32, 46];
 const SELECTED_BAND: [u8; 3] = [36, 54, 86];
@@ -358,12 +387,18 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
     let mut pixels = vec![BACKGROUND; (width * height) as usize];
+    // With a see-through backdrop, each pixel's alpha (straight, not
+    // premultiplied): the backdrop's, and solid where a band is filled.
+    let mut see: Option<Vec<f32>> = look.backdrop.map(|a| vec![f32::from(a) / 255.0; (width * height) as usize]);
     let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
         let (x0, x1) = (x0.min(width), x1.min(width));
         for y in y0..y1.min(height) {
             let row = (y * width) as usize;
             if x0 < x1 {
                 pixels[row + x0 as usize..row + x1 as usize].fill(colour);
+                if let Some(see) = see.as_mut() {
+                    see[row + x0 as usize..row + x1 as usize].fill(1.0);
+                }
             }
         }
     };
@@ -440,6 +475,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         y += rh;
     }
     let is_zh_tw = larp_core::i18n::language() == "zh-TW";
+    let mut masks: std::collections::HashMap<(char, u32), (usize, Vec<f32>)> = std::collections::HashMap::new();
     for (column, top, big, text, colour) in texts {
         let mut col = column;
         for c in text.chars() {
@@ -459,26 +495,15 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (x0, y0) = (px(left), px(top));
                 let x1 = px(left + glyph[0].len() as u32 * big).min(width);
                 let y1 = px(top + GLYPH_H * big).min(height);
+                // A glyph's cover of the pixels from its first on does not
+                // hang on where it stands: worked out once a character.
+                let (mask_w, mask) = masks.entry((c, big)).or_insert_with(|| glyph_cover(&glyph, k));
                 for y in y0..y1 {
-                    let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
+                    let row = (y - y0) as usize * *mask_w;
                     for x in x0..x1 {
-                        let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
-                        let mut cover = 0.0f32;
-                        for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
-                            let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                            for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                                if glyph[gy][gx] {
-                                    cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
-                                }
-                            }
-                        }
-                        let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+                        let cover = mask.get(row + (x - x0) as usize).copied().unwrap_or(0.0);
                         if cover > 0.0 {
-                            let at = (y * width + x) as usize;
-                            let under = pixels[at];
-                            pixels[at] = std::array::from_fn(|n| {
-                                (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
-                            });
+                            over(&mut pixels, see.as_deref_mut(), (y * width + x) as usize, colour, cover);
                         }
                     }
                 }
@@ -497,12 +522,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                             let alpha = mask[my * cell_w_px as usize + mx];
                             if alpha > 0 {
                                 let cover = f32::from(alpha) / 255.0;
-                                let at = (y * width + x) as usize;
-                                let under = pixels[at];
-                                pixels[at] = std::array::from_fn(|n| {
-                                    (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round()
-                                        as u8
-                                });
+                                over(&mut pixels, see.as_deref_mut(), (y * width + x) as usize, colour, cover);
                             }
                         }
                     }
@@ -511,12 +531,105 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             col += cw;
         }
     }
+    let rgba = see.map(|see| round_corners(&pixels, &see, width, height, px(ROUNDING)));
     Picture {
         width,
         height,
         pixels,
-        rgba: None,
+        rgba,
     }
+}
+
+/// How much of each of the picture's pixels `glyph` covers drawn with `k`
+/// of them for one of its own, from its top left pixel: the mask's width
+/// and its rows. Each pixel takes the share of it the glyph's set pixels
+/// cover, so text keeps its shape at a scale that is not whole.
+fn glyph_cover<const N: usize>(glyph: &[[bool; N]], k: f32) -> (usize, Vec<f32>) {
+    let rows = glyph.len();
+    let cols = glyph.first().map_or(0, |g| g.len());
+    let (w, h) = ((cols as f32 * k).ceil() as usize + 1, (rows as f32 * k).ceil() as usize + 1);
+    let mut mask = vec![0.0f32; w * h];
+    for y in 0..h {
+        let (v0, v1) = (y as f32 / k, (y + 1) as f32 / k);
+        for x in 0..w {
+            let (u0, u1) = (x as f32 / k, (x + 1) as f32 / k);
+            let mut cover = 0.0f32;
+            for gy in (v0 as usize)..rows.min(v1.ceil() as usize) {
+                let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
+                    if glyph[gy][gx] {
+                        cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                    }
+                }
+            }
+            mask[y * w + x] = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+        }
+    }
+    (w, mask)
+}
+
+/// `colour` laid over the pixel at `at` covering `cover` of it: over its
+/// colour, and with a see-through backdrop over its alpha too (straight
+/// alpha: the colour is what shows where the pixel is solid).
+fn over(pixels: &mut [[u8; 3]], alpha: Option<&mut [f32]>, at: usize, colour: [u8; 3], cover: f32) {
+    let under = pixels[at];
+    let Some(alpha) = alpha else {
+        pixels[at] = std::array::from_fn(|n| {
+            (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
+        });
+        return;
+    };
+    let a = alpha[at];
+    let solid = cover + a * (1.0 - cover);
+    if solid <= 0.0 {
+        return;
+    }
+    pixels[at] = std::array::from_fn(|n| {
+        ((f32::from(colour[n]) * cover + f32::from(under[n]) * a * (1.0 - cover)) / solid + 0.5).clamp(0.0, 255.0) as u8
+    });
+    alpha[at] = solid;
+}
+
+/// A see-through panel's picture as it shows over the panels' own
+/// background, for an output whose format cannot be blended over (copied
+/// opaque).
+fn flattened(mut picture: Picture) -> Picture {
+    if let Some(rgba) = &picture.rgba {
+        picture.pixels = rgba
+            .iter()
+            .map(|&[r, g, b, a]| {
+                let a = u32::from(a);
+                let c = [r, g, b];
+                std::array::from_fn(|n| ((u32::from(c[n]) * a + u32::from(BACKGROUND[n]) * (255 - a) + 127) / 255) as u8)
+            })
+            .collect();
+    }
+    picture
+}
+
+/// A see-through picture's RGBA, its corners rounded by `radius` pixels.
+fn round_corners(pixels: &[[u8; 3]], alpha: &[f32], width: u32, height: u32, radius: u32) -> Vec<[u8; 4]> {
+    let ri = radius.min(width / 2).min(height / 2);
+    let r = ri as f32;
+    let mut rgba = Vec::with_capacity(pixels.len());
+    for y in 0..height {
+        let corner_row = y < ri || y >= height - ri;
+        for x in 0..width {
+            let i = (y * width + x) as usize;
+            let mut a = alpha[i];
+            if corner_row && (x < ri || x >= width - ri) {
+                // How far into the corner's square the pixel's middle is,
+                // past the rounding's centre.
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let dx = (r - fx).max(fx - (width as f32 - r)).max(0.0);
+                let dy = (r - fy).max(fy - (height as f32 - r)).max(0.0);
+                a *= (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+            }
+            let p = pixels[i];
+            rgba.push([p[0], p[1], p[2], (a * 255.0 + 0.5) as u8]);
+        }
+    }
+    rgba
 }
 
 /// How a back buffer's texel is laid out.
@@ -625,8 +738,8 @@ fn picture(
     drawn: u64,
     output: (u32, u32),
     squeeze_by: (f32, f32),
-    draw: impl FnOnce(&Panel) -> Option<(Picture, u32)>,
-) -> Option<(u64, Picture, u32)> {
+    draw: impl FnOnce(&Panel, CornerStyle) -> Option<(Picture, u32)>,
+) -> Option<(u64, Picture, u32, CornerStyle)> {
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
         let (number, panel) = panel.as_ref()?;
@@ -637,8 +750,12 @@ fn picture(
     };
     match panel {
         Content::Panel(panel) => {
-            let (picture, inset) = draw(&panel)?;
-            Some((number, picture, inset))
+            let (picture, inset) = draw(&panel, CornerStyle::default())?;
+            Some((number, picture, inset, CornerStyle::default()))
+        }
+        Content::Corner(panel, style) => {
+            let (picture, inset) = draw(&panel, style)?;
+            Some((number, picture, inset, style))
         }
         Content::Painted(paint) => {
             let (width, height, pixels) = paint(output.0, output.1)?;
@@ -647,7 +764,7 @@ fn picture(
             }
             let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0, CornerStyle::default()))
         }
     }
 }
@@ -774,6 +891,13 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         float3 hi = pow((c.rgb + 0.055) / 1.055, 2.4);
         c.rgb = lerp(hi, lo, step(c.rgb, 0.04045));
     }
+    if (pq == 2) {
+        // As below without the frame under it: the picture PQ coded, its
+        // alpha left to the blend state (blended in PQ's steps).
+        float3 over = mul(BT709_TO_BT2020, pow(saturate(c.rgb), 2.2)) * paper_white;
+        float3 q = pow(saturate(over / 10000.0), PQ_M1);
+        return float4(pow((PQ_C1 + PQ_C2 * q) / (1 + PQ_C3 * q), PQ_M2), c.a);
+    }
     if (pq != 0) {
         // SDR content over the HDR10 frame as the title's interface plane
         // is laid (`crate::planes`): both in linear light, in nits of
@@ -881,7 +1005,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     }
 
     /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
-    /// blended over `back` (a copy destination, left so) at `at`.
+    /// blended over `back` (a copy destination, left so) at `at`. On an
+    /// HDR10 back buffer, `exact` blends in linear light over a copy of the
+    /// frame under the picture (a buffer made for it); else in PQ's steps.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         host: &Host,
@@ -893,6 +1019,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         pitch: u32,
         at: (u32, u32),
         size: (u32, u32),
+        exact: bool,
     ) -> Option<Option<ID3D12Resource>> {
         if !takes(format) || at.0 >= width || at.1 >= height {
             return None;
@@ -903,7 +1030,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         let hdr = crate::hdr::hdr_active();
         let float = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
         let linear = if float && hdr { 2 } else { u32::from(float) };
-        let pq = format == DXGI_FORMAT_R10G10B10A2_UNORM && hdr;
+        let hdr10 = format == DXGI_FORMAT_R10G10B10A2_UNORM && hdr;
+        let pq = hdr10 && exact;
         let rect = RECT {
             left: at.0 as i32,
             top: at.1 as i32,
@@ -925,7 +1053,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             linear,
             size.0.max(1),
             size.1.max(1),
-            u32::from(pq),
+            if pq { 1 } else if hdr10 { 2 } else { 0 },
             crate::hdr::paper_white().to_bits(),
             under_pitch,
         ];
@@ -1002,7 +1130,9 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{
+        CornerStyle, Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of,
+    };
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -1017,6 +1147,8 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        /// Against the output's right edge (the corner's panel).
+        right: bool,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -1036,6 +1168,95 @@ mod copy {
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+
+    /// The corner's panel drawn into pixels off the present's thread: it
+    /// is made anew four times a second while it shows, and the detailed
+    /// panel's pixels take a millisecond or more on the processor (several
+    /// at a high DPI), which the present would have waited for each time.
+    /// A present that finds a newer panel asks a thread of the overlay's
+    /// for its picture and goes on showing the one before; a later present
+    /// takes the picture when it is ready.
+    mod behind {
+        use std::sync::mpsc::{Sender, channel};
+        use std::sync::{Mutex, OnceLock};
+
+        use super::super::{CornerStyle, Picture, Place, SLOTS};
+
+        /// The output a picture is for (`Drawn::output`).
+        pub(super) type Output = (u32, u32, i32, (u32, u32), Option<u32>);
+        /// A picture made: its panel's number, the picture, its inset and style.
+        pub(super) type Made = (u64, Picture, u32, CornerStyle);
+        type Job = (Output, Box<dyn FnOnce() -> Option<Made> + Send>);
+
+        /// The last panel asked for and the output it is for; the last
+        /// picture made, with its output.
+        struct Shared {
+            asked: Option<(u64, Output)>,
+            ready: Option<(Output, Made)>,
+        }
+
+        static SHARED: Mutex<Shared> = Mutex::new(Shared { asked: None, ready: None });
+
+        fn shared() -> std::sync::MutexGuard<'static, Shared> {
+            SHARED.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// The overlay's thread, started the first time; none if it could not be.
+        fn worker() -> Option<&'static Mutex<Sender<Job>>> {
+            static WORKER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+            WORKER
+                .get_or_init(|| {
+                    let (send, take) = channel::<Job>();
+                    std::thread::Builder::new()
+                        .name("larp-overlay".into())
+                        .spawn(move || {
+                            while let Ok((output, job)) = take.recv() {
+                                if let Some(made) = job() {
+                                    shared().ready = Some((output, made));
+                                }
+                            }
+                        })
+                        .inspect_err(|e| tracing::warn!(error = %e, "overlay: no thread of its own, the corner's panel is drawn at the present"))
+                        .ok()
+                        .map(|_| Mutex::new(send))
+                })
+                .as_ref()
+        }
+
+        /// The corner's picture newer than the one numbered `drawn`, for
+        /// `output`, if one is ready; else, if a newer panel was shown and
+        /// not asked for yet, asks for its picture (`draw` makes it). Drawn
+        /// here where the thread could not be started.
+        pub(super) fn made(
+            drawn: u64,
+            output: Output,
+            draw: impl FnOnce() -> Option<Made> + Send + 'static,
+        ) -> Option<Made> {
+            let mut s = shared();
+            if let Some((for_output, made)) = s.ready.take()
+                && for_output == output
+                && made.0 > drawn
+            {
+                return Some(made);
+            }
+            let latest = SLOTS[Place::Corner as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.0;
+            if latest == drawn || s.asked == Some((latest, output)) {
+                return None;
+            }
+            s.asked = Some((latest, output));
+            drop(s);
+            match worker() {
+                Some(w) => {
+                    let sent = w.lock().unwrap_or_else(|e| e.into_inner()).send((output, Box::new(draw)));
+                    if let Err(back) = sent {
+                        return (back.0.1)();
+                    }
+                    None
+                }
+                None => draw(),
+            }
+        }
+    }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1091,9 +1312,9 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false, right: false });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
-        let draw = |panel: &Panel| {
+        let draw = move |panel: &Panel, style: CornerStyle| {
             let (picture, inset) = match place {
                 Place::Middle => {
                     let s = scale(panel, width, height);
@@ -1101,7 +1322,10 @@ mod copy {
                     (raster(panel, Look::menu(s)), 0)
                 }
                 Place::Corner | Place::Top => {
-                    let look = Look::corner(corner_scale(height));
+                    let look = match place {
+                        Place::Corner => Look::corner_styled(corner_scale(height), style),
+                        _ => Look::corner(corner_scale(height)),
+                    };
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
                     (raster(panel, look), look.px(CORNER_INSET))
@@ -1109,7 +1333,12 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+        let made = match place {
+            Place::Corner => behind::made(d.number, output, move || picture(place, 0, (width, height), (fx, fy), draw)),
+            _ => picture(place, d.number, (width, height), (fx, fy), draw),
+        };
+        if let Some((number, picture, inset, style)) = made {
+            d.right = style.right;
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1127,11 +1356,12 @@ mod copy {
                 };
                 d.buffer = Some((resource, footprint));
                 d.number = number;
-                d.inset = 0;
+                d.inset = inset;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d);
+                return blended(host, list, back, format, width, height, place, d);
             }
             d.blend = false;
+            let picture = if place == Place::Corner { super::flattened(picture) } else { picture };
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1153,7 +1383,7 @@ mod copy {
             d.inset = inset;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d);
+            return blended(host, list, back, format, width, height, place, d);
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -1161,11 +1391,7 @@ mod copy {
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
-        };
+        let (x, y) = at(place, d, (width, height), (f.Width, f.Height));
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -1185,7 +1411,21 @@ mod copy {
         Some(vec![buffer.clone()])
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// Where a picture `size` of `d` stands on an output `width` x
+    /// `height` (it fits): in the middle, in a top corner `d.inset` in from
+    /// the edges, or in the middle of the top.
+    fn at(place: Place, d: &Drawn, (width, height): (u32, u32), (w, h): (u32, u32)) -> (u32, u32) {
+        match place {
+            Place::Middle => ((width - w) / 2, (height - h) / 2),
+            Place::Corner if d.right => (width.saturating_sub(w + d.inset), d.inset),
+            Place::Corner => (d.inset, d.inset),
+            Place::Top => ((width - w) / 2, d.inset),
+        }
+    }
+
+    /// The picture in `d` with its alpha, blended over the output at its
+    /// place.
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1193,22 +1433,31 @@ mod copy {
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
+        place: Place,
         d: &Drawn,
     ) -> Option<Vec<ID3D12Resource>> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
-        if f.Width > width || f.Height > height {
+        if f.Width + d.inset > width || f.Height + d.inset > height {
             return None;
         }
-        let at = ((width - f.Width) / 2, (height - f.Height) / 2);
-        let under = super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))?;
+        let at = at(place, d, (width, height), (f.Width, f.Height));
+        // The menu's painted picture is blended in linear light under HDR10
+        // (the frame under it read back); the corner's panel, on every
+        // present, by the blend state in PQ's own steps, which reads
+        // nothing back and makes nothing.
+        let exact = place == Place::Middle;
+        let under =
+            super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height), exact)?;
         Some(std::iter::once(buffer.clone()).chain(under).collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Band, Panel, Picture, Row, Span, Tone, Texel, encode};
+    use super::{
+        BACKDROP_ALPHA, BACKGROUND, Band, CornerStyle, Look, Panel, Picture, Row, Span, Texel, Tone, encode, flattened, raster,
+    };
 
     fn encoded(texel: Texel, rgb: [u8; 3], hdr: Option<f32>) -> [u8; 8] {
         let picture = Picture { width: 1, height: 1, pixels: vec![rgb], rgba: None };
@@ -1294,5 +1543,30 @@ mod tests {
         };
         let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
         assert_eq!(panel.columns, 29);
+    }
+
+    #[test]
+    fn a_see_through_panel_has_a_translucent_backdrop_solid_text_and_round_corners() {
+        let panel = Panel {
+            columns: 6,
+            rows: vec![Row { band: Band::Plain, spans: vec![Span { column: 0, text: "WWWWWW".into(), tone: Tone::Heading }] }],
+        };
+        let look = Look::corner_styled(1.0, CornerStyle { right: true, compact: true });
+        let picture = raster(&panel, look);
+        let rgba = picture.rgba.as_ref().expect("see-through");
+        let (w, h) = (picture.width as usize, picture.height as usize);
+        assert_eq!(rgba.len(), w * h);
+        // The corners are cut away; the backdrop's middle at its alpha.
+        assert_eq!(rgba[0][3], 0);
+        assert_eq!(rgba[w - 1][3], 0);
+        assert_eq!(rgba[(h - 1) * w][3], 0);
+        assert_eq!(rgba[h / 2 * w + 2], [BACKGROUND[0], BACKGROUND[1], BACKGROUND[2], BACKDROP_ALPHA]);
+        // Text covers pixels solid, in its colour.
+        assert!(rgba.iter().any(|p| p[3] == 255 && p[0] > 200), "solid text pixels");
+        // Copied opaque, the backdrop is the panels' own background.
+        let flat = flattened(picture);
+        assert_eq!(flat.pixels[h / 2 * w + 2], BACKGROUND);
+        // An opaque look has no alpha of its own.
+        assert!(raster(&panel, Look::corner(1.0)).rgba.is_none());
     }
 }

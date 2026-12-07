@@ -105,7 +105,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_ADS_SENS` | `0.1`-`2.0` | `1.0` | Look sensitivity multiplier while aiming a weapon on foot, stick and direct camera (`ads_sensitivity`). Needs build 1.0.2.1. |
 | `LARP_MAP_MOUSE` | `0` to disable | on (mouse & keyboard) | Mouse on the world map: click = waypoint, drag = pan, wheel = zoom, right click = back. |
 | `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F10` `first_person` row and `F7` in game). Game build 1.0.2.1 only. |
-| `LARP_PERF_OVERLAY` | `1` (any non-empty value except `0`) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. |
+| `LARP_PERF_OVERLAY` | `off`, `compact` (`1`), `detailed` (`2`) | `off` | The performance overlay's mode at the start: `compact` is a two-line strip (base fps, frame time, p99, frame generation's multiplier and presented fps; GPU busy % and ms, VRAM use/budget, CPU prep ms), `detailed` a small panel adding a frametime graph, p95/p99 and 1%/0.1% lows, the upscaler and render → output size, VRAM by pool, shared memory, Reflex sleep, the CPU's breakdown (prep, copies, readbacks, GPU wait, draws/dropped, process CPU % and RAM), pipelines compiling and rolling-upgrade progress. On a see-through backdrop with green/amber/red accents for frame pacing, GPU busy and VRAM pressure. `F9` cycles off → compact → detailed in game. |
+| `LARP_PERF_OVERLAY_CORNER` | `right`, `left` | `right` | The top corner the performance overlay stands in. |
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics

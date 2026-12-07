@@ -395,6 +395,15 @@ pub(crate) fn view() -> Option<View> {
     Some(v)
 }
 
+/// What the last DLSS dispatch took (for the performance panel): ray
+/// reconstruction, plain super resolution, or none yet.
+pub(crate) fn last_took_rr() -> Option<bool> {
+    match LAST_TAKEN.load(Relaxed) {
+        0 => None,
+        taken => Some(taken == 2),
+    }
+}
+
 pub(crate) fn switching(by_rr: bool) -> bool {
     let want = if by_rr { 2 } else { 1 };
     let last = LAST_TAKEN.load(Relaxed);

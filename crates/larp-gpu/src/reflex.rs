@@ -60,7 +60,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -500,6 +500,19 @@ pub(crate) fn present_end(frame: u64) {
 /// on, right after the frame line (`crate::host`'s meter): the sleeps for a
 /// release build too, indented as that line's continuation, where there
 /// were any (none with `LARP_REFLEX_SLEEP=0` or without a game tick).
+/// The last line's mean sleep in microseconds, for the performance panel
+/// (`u32::MAX`: the mode off, or no line yet).
+static LINE_SLEEP_US: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The mean sleep before a game tick over the frame meter's last line, ms
+/// (none while the mode is off).
+pub(crate) fn line_sleep_ms() -> Option<f32> {
+    match LINE_SLEEP_US.load(Relaxed) {
+        u32::MAX => None,
+        us => Some(us as f32 / 1000.0),
+    }
+}
+
 pub(crate) fn line() {
     // Taken while the mode is off too: sleeps from before it went off are
     // not of the time since the last line once it is on again.
@@ -507,8 +520,10 @@ pub(crate) fn line() {
     let slept = SLEPT_US.swap(0, Relaxed);
     let longest = LONGEST_US.swap(0, Relaxed);
     if !ACTIVE.load(Relaxed) {
+        LINE_SLEEP_US.store(u32::MAX, Relaxed);
         return;
     }
+    LINE_SLEEP_US.store((slept / sleeps.max(1)).min(u64::from(u32::MAX - 1)) as u32, Relaxed);
     if sleeps != 0 {
         tracing::info!(
             "  Reflex: {} sleeps before a game tick since the last line, {:.1} ms on average, the longest {:.1} ms",
