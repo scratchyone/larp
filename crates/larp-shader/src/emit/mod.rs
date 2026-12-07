@@ -123,7 +123,10 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_hw_f16_rtz, host_uses_wave32, set_host_hw_f16_rtz, set_host_max_wave};
+pub use lower::{
+    host_native16, host_uses_hw_f16_rtz, host_uses_wave32, set_host_hw_f16_rtz, set_host_max_wave,
+    set_host_native16,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -201,6 +204,7 @@ pub fn loop_report() -> bool {
 ///   8192 hardware-assisted RNE f32-to-f16 conversion.
 ///   16384 bitwise/fcmp algebraic identities and transitive -0.0-sink folding.
 ///   32768 native DXIL `dx.op.ubfe`/`dx.op.ibfe` (opcodes 52/51) lowering.
+///   65536 native SM 6.2+ 16-bit types (`half` / `i16`, `Native16BitOps`) when supported by host.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

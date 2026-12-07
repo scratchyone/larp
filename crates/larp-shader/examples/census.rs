@@ -24,6 +24,7 @@ fn main() {
     cs.truncate(limit);
     larp_shader::emit::set_host_max_wave(32);
     larp_shader::emit::set_host_hw_f16_rtz(std::env::var("CENSUS_RTZ").map_or(true, |v| v != "0"));
+    larp_shader::emit::set_host_native16(std::env::var("CENSUS_NATIVE16").map_or(true, |v| v != "0"));
     larp_shader::emit::set_view_heap_limit(std::env::var("CENSUS_VIEW").ok().and_then(|v| v.parse().ok()).unwrap_or(999_999));
     larp_shader::emit::set_view_title_limit(std::env::var("CENSUS_TITLE").ok().and_then(|v| v.parse().ok()).unwrap_or(606_783));
     let dir = a.get(3).filter(|d| !d.is_empty()).cloned();

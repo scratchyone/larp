@@ -194,7 +194,7 @@ impl Reader {
                 "void" => self.m.void(),
                 "float" => self.m.float(),
                 "double" => self.m.double(),
-                "half" => return Err("half".into()),
+                "half" => self.m.half(),
                 w if w.starts_with('i') => {
                     self.m.int(w[1..].parse().map_err(|_| format!("type {w}"))?)
                 }
@@ -267,6 +267,7 @@ impl Reader {
             Tok::Word(w) if w == "zeroinitializer" => match def {
                 TypeDef::Int(_) => Ok(self.m.int_const(ty, 0)),
                 TypeDef::Float => Ok(self.m.f32(0)),
+                TypeDef::Half => Ok(self.m.f16(0)),
                 _ => Err("zeroinitializer aggregate".into()),
             },
             Tok::Num(n) => match def {
@@ -294,6 +295,10 @@ impl Reader {
                         n.parse::<f64>().map_err(|e| e.to_string())?
                     };
                     Ok(self.m.f32((f as f32).to_bits()))
+                }
+                TypeDef::Half => {
+                    let h = n.strip_prefix("0xH").ok_or_else(|| format!("half {n}"))?;
+                    Ok(self.m.f16(u16::from_str_radix(h, 16).map_err(|e| e.to_string())?))
                 }
                 _ => Err(format!("number for {def:?}")),
             },
@@ -406,6 +411,8 @@ impl Reader {
             ("fptosi", Cast::FpToSi),
             ("uitofp", Cast::UiToFp),
             ("sitofp", Cast::SiToFp),
+            ("fptrunc", Cast::FpTrunc),
+            ("fpext", Cast::FpExt),
             ("bitcast", Cast::Bitcast),
         ];
         let v = if let Some(&(_, bin)) = bins.iter().find(|(n, _)| *n == op) {

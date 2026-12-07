@@ -142,6 +142,9 @@ pub const BIT_ALG: u32 = 16384;
 /// Lowers `v_bfe_u32`/`v_bfe_i32` and `s_bfe_u32`/`s_bfe_i32` directly to
 /// native DXIL `dx.op.tertiary.i32` `Ubfe` (52) / `Ibfe` (51).
 pub const NATIVE_BFE: u32 = 32768;
+/// Lowers hot scalar and packed FP16 & I16 shader operations to native SM 6.2+
+/// `half` and `i16` DXIL (`Native16BitOps`) when supported by the host GPU.
+pub const NATIVE_16BIT: u32 = 65536;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD
@@ -157,7 +160,7 @@ pub const MODULE: u32 = DEAD
     | WAVE_BARRIERS
     | BIT_ALG;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE;
+pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -167,6 +170,8 @@ pub(crate) struct Usage {
     pub wave_ops: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
+    /// A native 16-bit type (`half` or `i16`), as a result or an operand.
+    pub native_16bit: bool,
     /// A typed load of several components from a UAV.
     pub typed_uav_loads: bool,
     /// A handle from the view heap.
@@ -526,6 +531,23 @@ fn mask(bits: u32) -> u64 {
 }
 
 /// `x` of `bits` bits as a signed number.
+fn half_bits_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h & 0x8000) << 16;
+    let e = u32::from((h >> 10) & 0x1F);
+    let m = u32::from(h & 0x3FF);
+    let bits = match (e, m) {
+        (0, 0) => sign,
+        (0, _) => {
+            let shift = m.leading_zeros() - 21;
+            sign | ((113 - shift) << 23) | ((m << (shift + 13)) & 0x7F_FFFF)
+        }
+        (31, 0) => sign | 0x7F80_0000,
+        (31, _) => sign | 0x7FC0_0000 | (m << 13),
+        _ => sign | ((e + 112) << 23) | (m << 13),
+    };
+    f32::from_bits(bits)
+}
+
 fn signed(bits: u32, x: u64) -> i64 {
     if bits < 64 && x >> (bits - 1) & 1 != 0 {
         (x | !mask(bits)) as i64
@@ -1288,12 +1310,11 @@ impl Module {
                 let (V::Const(x), V::Const(y)) = (a, b) else {
                     return None;
                 };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
+                let (x, y) = match (&self.consts[x as usize].1, &self.consts[y as usize].1) {
+                    (Const::Float(x), Const::Float(y)) => (f32::from_bits(*x), f32::from_bits(*y)),
+                    (Const::Half(x), Const::Half(y)) => (half_bits_to_f32(*x), half_bits_to_f32(*y)),
+                    _ => return None,
                 };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
                 let unordered = x.is_nan() || y.is_nan();
                 // Bits 0-2 of a predicate: equal, greater, less; bit 3:
                 // or unordered.
@@ -1401,12 +1422,19 @@ impl Module {
                         if !cfg {
                             let V::Const(c) = x else { return None };
                             let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
+                            let to_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
                             return match self.consts[c as usize].1 {
                                 Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                                     Some(self.f32(bits as u32))
                                 }
+                                Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                                    Some(self.f16(bits as u16))
+                                }
                                 Const::Float(bits) if self.int_bits(ty) == Some(32) => {
                                     Some(self.int_const(ty, i64::from(bits as i32)))
+                                }
+                                Const::Half(bits) if self.int_bits(ty) == Some(16) => {
+                                    Some(self.i16(bits))
                                 }
                                 _ => None,
                             };
@@ -1440,6 +1468,24 @@ impl Module {
                             && self.type_of(z) == ty
                         {
                             return Some(z);
+                        }
+                        // Unpacking low/high i16 from a freshly packed i32.
+                        if op == Cast::Trunc && to == 16 && self.int_bits(from) == Some(32) {
+                            if let Some(unpacked) = self.unpack_i16_from_i32(x, ty) {
+                                return Some(unpacked);
+                            }
+                        }
+                        None
+                    }
+                    Cast::FpExt => {
+                        if matches!(self.types[ty.0 as usize], TypeDef::Float)
+                            && let V::Const(c) = x
+                            && let Const::Half(bits) = self.consts[c as usize].1
+                        {
+                            let f = half_bits_to_f32(bits);
+                            if !f.is_nan() {
+                                return Some(self.f32(f.to_bits()));
+                            }
                         }
                         None
                     }
@@ -1478,6 +1524,58 @@ impl Module {
                     (40, k) if self.max_u32_bound(dyn_v, 4) <= k => Some(dyn_v),
                     _ => None,
                 }
+            }
+            Op::Call(f, ref args)
+                if args.len() == 3 && self.funcs[f as usize].name == "dx.op.binary.i16" =>
+            {
+                let (a0, a1, a2) = (args[0], args[1], args[2]);
+                let (_, code) = self.int_k(a0)?;
+                if !matches!(code, 37..=40) {
+                    return None;
+                }
+                if a1 == a2 {
+                    return Some(a1);
+                }
+                let (ka, kb) = (
+                    self.int_k(a1).map(|k| k.1 as u16),
+                    self.int_k(a2).map(|k| k.1 as u16),
+                );
+                if let (Some(x), Some(y)) = (ka, kb) {
+                    let r = match code {
+                        37 => (x as i16).max(y as i16) as u16,
+                        38 => (x as i16).min(y as i16) as u16,
+                        39 => x.max(y),
+                        _ => x.min(y),
+                    };
+                    return Some(self.i16(r));
+                }
+                let (dyn_v, k) = match (ka, kb) {
+                    (Some(k), None) => (a2, k),
+                    (None, Some(k)) => (a1, k),
+                    _ => return None,
+                };
+                match (code, k) {
+                    (39, 0) | (40, u16::MAX) => Some(dyn_v),
+                    (39, u16::MAX) => Some(self.i16(u16::MAX)),
+                    (40, 0) => Some(self.i16(0)),
+                    _ => None,
+                }
+            }
+            Op::Call(f, ref args)
+                if args.len() == 4 && self.funcs[f as usize].name == "dx.op.tertiary.i16" =>
+            {
+                let (a0, a1, a2, a3) = (args[0], args[1], args[2], args[3]);
+                let (_, code) = self.int_k(a0)?;
+                if !matches!(code, 48 | 49) {
+                    return None;
+                }
+                let (Some((_, x)), Some((_, y)), Some((_, z))) =
+                    (self.int_k(a1), self.int_k(a2), self.int_k(a3))
+                else {
+                    return None;
+                };
+                let r = (x as u16).wrapping_mul(y as u16).wrapping_add(z as u16);
+                Some(self.i16(r))
             }
             Op::Call(f, ref args)
                 if args.len() == 4 && self.funcs[f as usize].name == "dx.op.tertiary.i32" =>
@@ -1826,9 +1924,70 @@ impl Module {
 
     /// Constant bitcast `from -> to` without emitting an instruction,
     /// rejecting signaling-NaN integer bit patterns into `f32`.
+    /// Unpacks an `i16` directly when `x` is an `i32` packed from 16-bit
+    /// halves (`Or(ZExt(lo), Shl(ZExt(hi), 16))` or `LShr(..., 16)`).
+    fn unpack_i16_from_i32(&self, x: V, i16_ty: Ty) -> Option<V> {
+        let zext_i16 = |v: V| -> Option<V> {
+            let V::Inst(idx) = v else { return None };
+            match self.insts[idx as usize].op {
+                Op::Cast(Cast::ZExt | Cast::SExt, z) if self.type_of(z) == i16_ty => Some(z),
+                _ => None,
+            }
+        };
+        let shl16_i16 = |v: V| -> Option<V> {
+            let V::Inst(idx) = v else { return None };
+            let Op::Bin(Bin::Shl, inner, sh) = self.insts[idx as usize].op else {
+                return None;
+            };
+            if self.int_k(sh) == Some((32, 16)) {
+                zext_i16(inner)
+            } else {
+                None
+            }
+        };
+        let low16_zero = |v: V| -> bool { (self.known_zeros(v, 32, 3) & 0xFFFF) == 0xFFFF };
+        let high16_zero = |v: V| -> bool { (self.known_zeros(v, 32, 3) & 0xFFFF_0000) == 0xFFFF_0000 };
+        let V::Inst(xi) = x else { return None };
+        match self.insts[xi as usize].op {
+            Op::Bin(Bin::Or, a, b) => {
+                if let Some(lo) = zext_i16(a)
+                    && low16_zero(b)
+                {
+                    return Some(lo);
+                }
+                if let Some(lo) = zext_i16(b)
+                    && low16_zero(a)
+                {
+                    return Some(lo);
+                }
+                None
+            }
+            Op::Bin(Bin::LShr, inner, sh) if self.int_k(sh) == Some((32, 16)) => {
+                let V::Inst(ii) = inner else { return None };
+                if let Op::Bin(Bin::Or, a, b) = self.insts[ii as usize].op {
+                    if let Some(hi) = shl16_i16(a)
+                        && high16_zero(b)
+                    {
+                        return Some(hi);
+                    }
+                    if let Some(hi) = shl16_i16(b)
+                        && high16_zero(a)
+                    {
+                        return Some(hi);
+                    }
+                } else if let Some(hi) = shl16_i16(inner) {
+                    return Some(hi);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn const_bitcast(&mut self, v: V, from: Ty, to: Ty) -> Option<V> {
         let V::Const(c) = v else { return None };
         let to_float = matches!(self.types.get(to.0 as usize)?, TypeDef::Float);
+        let to_half = matches!(self.types.get(to.0 as usize)?, TypeDef::Half);
         match self.consts.get(c as usize)?.1 {
             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                 let b32 = bits as u32;
@@ -1837,9 +1996,13 @@ impl Module {
                 }
                 Some(self.f32(b32))
             }
+            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                Some(self.f16(bits as u16))
+            }
             Const::Float(bits) if self.int_bits(to) == Some(32) => {
                 Some(self.int_const(to, i64::from(bits as i32)))
             }
+            Const::Half(bits) if self.int_bits(to) == Some(16) => Some(self.i16(bits)),
             Const::Undef => Some(self.undef(to)),
             _ => None,
         }
@@ -3088,6 +3251,8 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let native16 =
+            |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         let mut call_kind = Vec::with_capacity(self.funcs.len());
         let mut annotate_id = None;
         for (idx, f) in self.funcs.iter().enumerate() {
@@ -3138,7 +3303,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_16bit |= native16(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let ot = self.type_of(v);
+                    u.int64 |= wide(ot);
+                    u.native_16bit |= native16(ot);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };

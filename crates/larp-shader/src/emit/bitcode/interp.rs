@@ -76,6 +76,72 @@ fn signed(bits: u32, x: u64) -> i64 {
     }
 }
 
+const NAN32: u64 = 0x7FFF_FFFF;
+const NAN16: u64 = 0x7FFF;
+
+fn f16_value(h: u64) -> f64 {
+    let h = h as u16;
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let e = i32::from((h >> 10) & 0x1F);
+    let m = f64::from(h & 0x3FF);
+    sign * match e {
+        0 => m * 2f64.powi(-24),
+        31 if m == 0.0 => f64::INFINITY,
+        31 => f64::NAN,
+        _ => (1024.0 + m) * 2f64.powi(e - 25),
+    }
+}
+
+fn f16_round(x: f64) -> u64 {
+    if x.is_nan() {
+        return NAN16;
+    }
+    let sign = if x.is_sign_negative() { 0x8000 } else { 0 };
+    let a = x.abs();
+    if a == 0.0 {
+        return sign;
+    }
+    let e = if a < 2f64.powi(-14) { -14 } else { a.log2().floor() as i32 };
+    let e = if 2f64.powi(e) > a {
+        e - 1
+    } else if 2f64.powi(e + 1) <= a {
+        e + 1
+    } else {
+        e
+    };
+    let e = e.max(-14);
+    let q = 2f64.powi(e - 10);
+    let n = a / q;
+    let mut r = n.floor();
+    let f = n - r;
+    if f > 0.5 || (f == 0.5 && r % 2.0 == 1.0) {
+        r += 1.0;
+    }
+    let v = r * q;
+    if v >= 65520.0 || v.is_infinite() || v > 65504.0 {
+        return sign | 0x7C00;
+    }
+    let bits = if v < 2f64.powi(-14) {
+        (v / 2f64.powi(-24)) as u64
+    } else {
+        let e = v.log2().floor() as i32;
+        let e = if 2f64.powi(e) > v {
+            e - 1
+        } else if 2f64.powi(e + 1) <= v {
+            e + 1
+        } else {
+            e
+        };
+        let m = (v / 2f64.powi(e - 10)) as u64 - 1024;
+        ((e + 15) as u64) << 10 | m
+    };
+    sign | bits
+}
+
+fn f32_out(x: f32) -> u64 {
+    if x.is_nan() { NAN32 } else { u64::from(x.to_bits()) }
+}
+
 pub(crate) fn name_hash(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
@@ -124,6 +190,9 @@ impl Machine<'_> {
     fn is_double(&self, t: Ty) -> bool {
         matches!(self.m.types[t.0 as usize], TypeDef::Double)
     }
+    fn is_half(&self, t: Ty) -> bool {
+        matches!(self.m.types[t.0 as usize], TypeDef::Half)
+    }
     fn mask(bits: u32) -> u64 {
         if bits >= 64 { !0 } else { (1u64 << bits) - 1 }
     }
@@ -142,6 +211,7 @@ impl Machine<'_> {
                     .collect(),
             ),
             TypeDef::Int(b) => Val::S(h & self.narrow & Self::mask(*b)),
+            TypeDef::Half => Val::S(h & self.narrow & 0xffff),
             TypeDef::Float => Val::S(h & self.narrow & 0xffff_ffff),
             _ => Val::S(h),
         }
@@ -150,6 +220,7 @@ impl Machine<'_> {
         let (t, c) = &self.m.consts[i as usize];
         match c {
             Const::Int(x) => Val::S(*x as u64 & self.bits(*t).map_or(!0, Self::mask)),
+            Const::Half(b) => Val::S(u64::from(*b)),
             Const::Float(b) => Val::S(u64::from(*b)),
             Const::Undef => self.shaped(*t, 0).zeroed(),
             Const::Aggregate(f) => Val::A(f.iter().map(|&k| self.constant(k)).collect()),
@@ -217,6 +288,8 @@ impl Machine<'_> {
             r & m
         } else if self.is_double(ty) {
             Self::float_bin(op, f64::from_bits(a), f64::from_bits(b)).to_bits()
+        } else if self.is_half(ty) {
+            f16_round(Self::float_bin(op, f16_value(a), f16_value(b)))
         } else {
             let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
             let r = match op {
@@ -227,7 +300,7 @@ impl Machine<'_> {
                 Bin::URem => x % y,
                 _ => panic!("float {op:?}"),
             };
-            u64::from(r.to_bits())
+            f32_out(r)
         }
     }
 
@@ -250,6 +323,8 @@ impl Machine<'_> {
         }
         let (x, y) = if self.is_double(ty) {
             (f64::from_bits(a), f64::from_bits(b))
+        } else if self.is_half(ty) {
+            (f16_value(a), f16_value(b))
         } else {
             (
                 f64::from(f32::from_bits(a as u32)),
@@ -287,6 +362,8 @@ impl Machine<'_> {
         let fl = |x: u64| -> f64 {
             if self.is_double(from) {
                 f64::from_bits(x)
+            } else if self.is_half(from) {
+                f16_value(x)
             } else {
                 f64::from(f32::from_bits(x as u32))
             }
@@ -294,8 +371,10 @@ impl Machine<'_> {
         let to_float = |x: f64| -> u64 {
             if self.is_double(to) {
                 x.to_bits()
+            } else if self.is_half(to) {
+                f16_round(x)
             } else {
-                u64::from((x as f32).to_bits())
+                f32_out(x as f32)
             }
         };
         match op {
@@ -307,14 +386,21 @@ impl Machine<'_> {
                 (if x.is_nan() || x < 0.0 { 0 } else { x as u64 }) & Self::mask(tb.unwrap())
             }
             Cast::FpToSi => (fl(a) as i64 as u64) & Self::mask(tb.unwrap()),
-            Cast::UiToFp => {
-                if self.is_double(to) {
-                    (a as f64).to_bits()
+            Cast::UiToFp => to_float(a as f64),
+            Cast::SiToFp => to_float(signed(fb.unwrap(), a) as f64),
+            Cast::FpTrunc => to_float(fl(a)),
+            Cast::FpExt => {
+                if self.is_half(from) && matches!(self.m.types[to.0 as usize], TypeDef::Float) {
+                    let h = a & 0xFFFF;
+                    if h & 0x7C00 == 0x7C00 && h & 0x3FF != 0 {
+                        ((h & 0x8000) << 16) | 0x7FC0_0000 | ((h & 0x3FF) << 13)
+                    } else {
+                        f32_out(f16_value(h) as f32)
+                    }
                 } else {
-                    u64::from((a as f32).to_bits())
+                    to_float(fl(a))
                 }
             }
-            Cast::SiToFp => to_float(signed(fb.unwrap(), a) as f64),
             Cast::Bitcast => a,
         }
     }
@@ -456,6 +542,71 @@ impl Machine<'_> {
                 };
                 u64::from(bits)
             }
+            (s, 131) if s.starts_with("legacyF16ToF32") && f32ty => {
+                let h = a.get(1).copied()? & 0xFFFF;
+                if h & 0x7C00 == 0x7C00 && h & 0x3FF != 0 {
+                    ((h & 0x8000) << 16) | 0x7FC0_0000 | ((h & 0x3FF) << 13)
+                } else {
+                    f32_out(f16_value(h) as f32)
+                }
+            }
+            (s, 37) if s.starts_with("binary.i16") && self.bits(ty) == Some(16) => {
+                signed(16, *a.get(1)?).max(signed(16, *a.get(2)?)) as u16 as u64
+            }
+            (s, 38) if s.starts_with("binary.i16") && self.bits(ty) == Some(16) => {
+                signed(16, *a.get(1)?).min(signed(16, *a.get(2)?)) as u16 as u64
+            }
+            (s, 39) if s.starts_with("binary.i16") && self.bits(ty) == Some(16) => {
+                (*a.get(1)? & 0xFFFF).max(*a.get(2)? & 0xFFFF)
+            }
+            (s, 40) if s.starts_with("binary.i16") && self.bits(ty) == Some(16) => {
+                (*a.get(1)? & 0xFFFF).min(*a.get(2)? & 0xFFFF)
+            }
+            (s, 48 | 49) if s.starts_with("tertiary.i16") && self.bits(ty) == Some(16) => {
+                ((*a.get(1)? as u16)
+                    .wrapping_mul(*a.get(2)? as u16)
+                    .wrapping_add(*a.get(3)? as u16)) as u64
+            }
+            (s, &k) if s.starts_with("unary.f16") && self.is_half(ty) => {
+                let raw = *a.get(1)?;
+                if k == 6 {
+                    raw & 0x7FFF
+                } else {
+                    let x = f16_value(raw);
+                    let res = match k {
+                        7 if x.is_nan() || x <= 0.0 => 0.0,
+                        7 => x.min(1.0),
+                        26 => x.round_ties_even(),
+                        27 => x.floor(),
+                        28 => x.ceil(),
+                        29 => x.trunc(),
+                        _ => return None,
+                    };
+                    f16_round(res)
+                }
+            }
+            (s, &k) if s.starts_with("binary.f16") && self.is_half(ty) && matches!(k, 35 | 36) => {
+                let (x, y) = (f16_value(*a.get(1)?), f16_value(*a.get(2)?));
+                let max = k == 35;
+                let res = if x.is_nan() {
+                    y
+                } else if y.is_nan() {
+                    x
+                } else if (x > y) == max || (x == y && (x.is_sign_positive() == max)) {
+                    x
+                } else {
+                    y
+                };
+                f16_round(res)
+            }
+            (s, 46) if s.starts_with("tertiary.f16") && self.is_half(ty) => {
+                let (x, y, z) = (
+                    f16_value(*a.get(1)?),
+                    f16_value(*a.get(2)?),
+                    f16_value(*a.get(3)?),
+                );
+                f16_round(x.mul_add(y, z))
+            }
             _ => return None,
         };
         Some(r)
@@ -486,6 +637,10 @@ impl Machine<'_> {
             return Val::S(HOST_TABLE | a[1]);
         }
         if let Some(v) = self.arithmetic(&short, &a, ty) {
+            let float_op = ["unary.f32", "binary.f32", "tertiary.f32"].contains(&short.as_str());
+            if float_op && a[0] != 6 && f32::from_bits(v as u32).is_nan() {
+                return Val::S(NAN32);
+            }
             return Val::S(v);
         }
         let class = self.effects[f as usize];
