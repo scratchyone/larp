@@ -7,7 +7,10 @@
 //! - **Compact:** a two-line strip: the title's frame rate and frame time
 //!   with the 99th percentile, frame generation's multiplier and the rate
 //!   it presents at; the card's busy share and busy time, its memory in use
-//!   against the budget, and the CPU's time preparing a frame.
+//!   against the budget, and the process's CPU share and the CPU's time
+//!   preparing a frame. Frame generation reads `FG off`, `FG paused`
+//!   (Streamline's DLSS-G asked for but showing no generated frames now)
+//!   or `FG <multiplier>x <presented fps>`.
 //! - **Detailed:** a small panel: the same head and a graph of the last
 //!   frames' times, the 95th/99th percentile and the 1%/0.1% lows of the
 //!   last minute, frame generation; the GPU's busy share and time, the
@@ -342,6 +345,16 @@ mod figures {
         if ms < 99.95 { format!("{ms:.1}") } else { format!("{ms:.0}") }
     }
 
+    /// Streamline's frame generation over a window of present samples
+    /// (the title's presents and the frames DLSS-G showed, `seconds`
+    /// apart): its multiplier (`last` when no title frame was presented)
+    /// and the rate it presented at.
+    pub(super) fn streamline_rate(presents: u64, shown: u64, seconds: f64, last: u32) -> (u32, Option<f32>) {
+        let times = if presents > 0 { ((shown as f64 / presents as f64).round() as u32).max(1) } else { last.max(1) };
+        let rate = (seconds > 0.0 && shown > 0).then(|| (shown as f64 / seconds) as f32);
+        (times, rate)
+    }
+
     /// Bytes as GB with a decimal.
     pub(super) fn gb(bytes: u64) -> f64 {
         bytes as f64 / f64::from(1u32 << 30)
@@ -396,8 +409,9 @@ mod sampler {
         /// A buffer the minute's times are summed up in, kept.
         scratch: Vec<f32>,
         refreshed: Option<Instant>,
-        /// The presents' count at the last refreshes, oldest first.
-        presents: VecDeque<(Instant, u64)>,
+        /// The presents' count and the frames Streamline's frame generation
+        /// showed at the last refreshes, oldest first.
+        presents: VecDeque<(Instant, u64, u64)>,
         /// The process's CPU time at the last reading (100 ns), and its
         /// share of the machine over the reading before.
         cpu: Option<(Instant, u64)>,
@@ -465,7 +479,7 @@ mod sampler {
             (h.mode, h.columns) = (mode, 0);
         }
         h.refreshed = Some(now);
-        h.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
+        h.presents.push_back((now, PRESENTS.load(Ordering::Relaxed), crate::slfg::shown()));
         if h.presents.len() > PRESENT_SAMPLES {
             h.presents.pop_front();
         }
@@ -518,9 +532,9 @@ mod sampler {
     pub(super) struct Figures {
         /// The title's rate over the last second and its mean frame time.
         rate: Option<(f32, f32)>,
-        /// What the swap chain is given while frame generation runs: the
-        /// generator, its multiplier and the rate presented.
-        generated: Option<(&'static str, u32, Option<f32>)>,
+        /// Frame generation: off, paused, or what the swap chain is given
+        /// while it runs.
+        generated: Generation,
         stats: Option<FrameStats>,
         second: Option<Second>,
         cpu_percent: Option<f32>,
@@ -534,19 +548,44 @@ mod sampler {
         rolling: Option<[u64; 2]>,
     }
 
+    /// Frame generation as a panel shows it.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub(super) enum Generation {
+        Off,
+        /// Asked for but generating nothing now (Streamline's DLSS-G
+        /// between frames with inputs).
+        Paused,
+        /// The generator, its multiplier and the rate presented.
+        On(&'static str, u32, Option<f32>),
+    }
+
     impl Sampler {
-        fn figures(&mut self) -> Figures {
-            let each = crate::dlssfg::generated_each();
-            let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                    Some(((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64()) as f32)
+        fn generation(&self) -> Generation {
+            let window = match (self.presents.front(), self.presents.back()) {
+                (Some(&(t0, c0, s0)), Some(&(t1, c1, s1))) if t1 > t0 => {
+                    Some((c1 - c0, s1 - s0, t1.duration_since(t0).as_secs_f64()))
                 }
                 _ => None,
             };
-            let generated = (each > 0).then(|| {
+            let each = crate::dlssfg::generated_each();
+            if each > 0 {
                 let name = crate::dlssfg::running().map_or("FG", |g| g.name());
-                (name, each + 1, shown)
-            });
+                return Generation::On(name, each + 1, window.map(|(presents, _, s)| (presents as f64 / s) as f32));
+            }
+            match crate::slfg::generating() {
+                crate::slfg::Generating::Off => Generation::Off,
+                crate::slfg::Generating::Paused => Generation::Paused,
+                crate::slfg::Generating::On => {
+                    let last = crate::slfg::shown_per_frame();
+                    let (times, rate) = window
+                        .map_or((last, None), |(presents, shown, s)| figures::streamline_rate(presents, shown, s, last));
+                    Generation::On("DLSS", times, rate)
+                }
+            }
+        }
+
+        fn figures(&mut self) -> Figures {
+            let generated = self.generation();
             self.scratch.clear();
             self.scratch.extend(self.minute.iter().copied());
             let upscaler = crate::dlss::answering().map(|(name, sizes)| {
@@ -660,11 +699,15 @@ mod sampler {
             None => first.push(("  p99     -".to_owned(), Tone::Dim)),
         }
         match f.generated {
-            Some((_, times, shown)) => {
+            Generation::On(_, times, shown) => {
                 first.push((format!("  FG {times}x"), Tone::Dim));
                 first.push((shown.map_or("   -".to_owned(), |r| format!(" {r:>3.0}")), Tone::Rgb(GENERATED)));
             }
-            None => first.push(("  FG off".to_owned(), Tone::Dim)),
+            Generation::Paused => {
+                first.push(("  FG".to_owned(), Tone::Dim));
+                first.push((" paused".to_owned(), Tone::Rgb(WARN)));
+            }
+            Generation::Off => first.push(("  FG off".to_owned(), Tone::Dim)),
         }
         let mut second = vec![("GPU".to_owned(), Tone::Dim)];
         match gpu(f.second) {
@@ -680,6 +723,7 @@ mod sampler {
             second.push((format!(" {:.1}/{:.1}G", gb(used), gb(budget)), health(figures::vram(used, budget))));
         }
         second.push(("  CPU".to_owned(), Tone::Dim));
+        second.push((f.cpu_percent.map_or("    -".to_owned(), |c| format!(" {c:>3.0}%")), Tone::Value));
         second.push((f.second.map_or("   -".to_owned(), |s| format!(" {:>4}ms", figures::ms(s.prep_ms as f32))), Tone::Value));
         let rows = vec![strip(&first), strip(&second)];
         let columns = rows.iter().map(width).max().unwrap_or(0);
@@ -742,7 +786,7 @@ mod sampler {
                 let rate = format!("{fps:.0}");
                 let mut after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Heading));
-                if let Some((_, _, Some(shown))) = f.generated {
+                if let Generation::On(_, _, Some(shown)) = f.generated {
                     let shown = format!("({shown:.0})");
                     let width = shown.chars().count() as u16;
                     head.push(span(after, shown, Tone::Rgb(GENERATED)));
@@ -799,12 +843,13 @@ mod sampler {
             }
         }
         rows.push(match f.generated {
-            Some((name, times, shown)) => line(
+            Generation::On(name, times, shown) => line(
                 "frame gen",
                 format!("{name} {times}x {}", shown.map_or("-".to_owned(), |r| format!("{r:.0} fps"))),
                 Tone::Rgb(GENERATED),
             ),
-            None => line("frame gen", "off", Tone::Dim),
+            Generation::Paused => line("frame gen", "paused", Tone::Rgb(WARN)),
+            Generation::Off => line("frame gen", "off", Tone::Dim),
         });
         // The card.
         rows.push(rule());
@@ -876,7 +921,7 @@ mod sampler {
             let mut minute: Vec<f32> = (0..600).map(|i| if i % 100 == 0 { 40.0 } else { 14.0 }).collect();
             Figures {
                 rate: Some((71.4, 14.0)),
-                generated: Some(("DLSS", 2, Some(142.6))),
+                generated: Generation::On("DLSS", 2, Some(142.6)),
                 stats: if stats { figures::frame_stats(&mut minute) } else { None },
                 second: Some(Second {
                     busy_percent: Some(96.0),
@@ -899,13 +944,18 @@ mod sampler {
                 rolling: Some([812, 1034]),
             }
         }
+
+        /// The same figures with frame generation `generated`.
+        pub(in super::super) fn generating(generated: Generation) -> Figures {
+            Figures { generated, ..figures(true) }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::figures::{self, Health};
-    use super::sampler::{compact, testing};
+    use super::sampler::{Generation, compact, testing};
     use super::{Mode, cycled};
     use crate::overlay::{Band, Row};
 
@@ -1040,12 +1090,31 @@ mod tests {
         assert_eq!(panel.rows.len(), 2);
         let lines: Vec<String> = panel.rows.iter().map(text).collect();
         assert_eq!(lines[0], " 71 fps  14.0 ms  p99  40.0  FG 2x 143");
-        assert_eq!(lines[1], "GPU  96% 13.4ms  VRAM 10.0/12.0G  CPU  6.2ms");
+        assert_eq!(lines[1], "GPU  96% 13.4ms  VRAM 10.0/12.0G  CPU  23%  6.2ms");
         assert!(lines.iter().all(|l| l.is_ascii()));
         assert_eq!(usize::from(panel.columns), lines.iter().map(String::len).max().unwrap());
         // Before a minute's frames, the percentile is a dash, the line as wide.
         let early = compact(&testing::figures(false));
         assert_eq!(text(&early.rows[0]).len(), lines[0].len());
+    }
+
+    #[test]
+    fn the_compact_strip_says_whether_frame_generation_is_on_paused_or_off() {
+        let first = |g| text(&compact(&testing::generating(g)).rows[0]);
+        assert!(first(Generation::On("DLSS", 3, Some(240.4))).ends_with("FG 3x 240"));
+        assert!(first(Generation::On("DLSS", 2, None)).ends_with("FG 2x   -"));
+        assert!(first(Generation::Paused).ends_with("FG paused"));
+        assert!(first(Generation::Off).ends_with("FG off"));
+    }
+
+    #[test]
+    fn streamline_frame_generation_is_read_from_what_dlss_g_showed() {
+        // A second of 70 title presents, DLSS-G showing two frames for each.
+        assert_eq!(figures::streamline_rate(70, 140, 1.0, 2), (2, Some(140.0)));
+        // Dynamic: 3x for most frames, 4x for some.
+        assert_eq!(figures::streamline_rate(50, 160, 1.0, 4), (3, Some(160.0)));
+        // No title present in the window: the count DLSS-G said last.
+        assert_eq!(figures::streamline_rate(0, 0, 0.0, 2), (2, None));
     }
 
     #[test]

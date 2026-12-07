@@ -1246,6 +1246,32 @@ pub fn shown_per_frame() -> u32 {
     if live() { FG_PER.load(Relaxed) } else { 1 }
 }
 
+/// Streamline's frame generation as the performance overlay shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Generating {
+    /// Not asked for, or Streamline is not in.
+    Off,
+    /// Asked for, but DLSS-G is off for now (a menu, a load, frames
+    /// without inputs) or showed only the title's frame at the last present.
+    Paused,
+    /// DLSS-G shows generated frames.
+    On,
+}
+
+/// What Streamline's frame generation does now.
+pub(crate) fn generating() -> Generating {
+    if !live() || crate::dlssfg::asked_count() == 0 {
+        return Generating::Off;
+    }
+    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
+    if on && FG_PER.load(Relaxed) > 1 { Generating::On } else { Generating::Paused }
+}
+
+/// The frames DLSS-G showed so far, the title's own among them.
+pub(crate) fn shown() -> u64 {
+    SHOWN.load(Relaxed)
+}
+
 /// For the layer's menu: what Streamline does, or why it does not.
 pub(crate) fn status() -> Option<String> {
     if !backend_streamline() {
