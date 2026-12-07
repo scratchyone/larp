@@ -224,6 +224,12 @@ pub fn loop_report() -> bool {
 ///   64-bit zext shift narrowing, power-of-two `urem`/`udiv` & `UMin` range
 ///   folds, `Saturate(FMax/FMin(x,x))` & non-NaN `FMax/FMin(x,x)` folds, and
 ///   cold-branch sinking of single-target-only pure instructions).
+///   4194304 structural Mega-Mesh + Pixel PSO optimizations (64-bit packed
+///   equality narrowing, zombie waterfall-loop elimination, loop-invariant code
+///   motion, phi-aware CFG simplification & tiny pure-ALU if-conversion,
+///   non-speculative anticipable read-only SRV load hoisting, `select` branch
+///   fact learning, `legacy_mul` constant-factor guard narrowing, and
+///   dominator-tree late sinking).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
