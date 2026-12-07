@@ -1,11 +1,15 @@
 [package]
 name = "larp"
-description = "Command-line front end: inspect, census, convert, run."
+description = "Hot-swappable engine library (larp_engine.dll): inspect, census, convert, run."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[lib]
+name = "larp_engine"
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 larp-core.workspace = true

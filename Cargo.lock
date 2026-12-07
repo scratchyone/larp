@@ -266,6 +266,7 @@ dependencies = [
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
+ "mimalloc",
  "tracing",
  "windows",
  "windows-sys",
@@ -335,6 +336,13 @@ dependencies = [
  "windows",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "larp-stub"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]

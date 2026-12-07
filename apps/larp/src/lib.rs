@@ -190,16 +190,49 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
-fn main() -> Result<()> {
+/// Entry point invoked by the permanent `larp.exe` host stub (`apps/larp-stub`).
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_engine_main() -> i32 {
+    use std::io::Write;
+
+    let code = match std::panic::catch_unwind(run_cli_code) {
+        Ok(Ok(code)) => code,
+        Ok(Err(err)) => {
+            let _ = writeln!(std::io::stderr(), "Error: {err:?}");
+            1
+        }
+        Err(_) => 101,
+    };
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    code
+}
+
+pub fn run_cli() -> Result<()> {
+    let code = run_cli_code()?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+fn run_cli_code() -> Result<i32> {
     agility::choose();
     if std::env::var_os("LARP_BLOB_COMPILER").is_some() {
         larp_hle::run_blob_compiler();
-        return Ok(());
+        return Ok(0);
     }
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let code = err.exit_code();
+            let _ = err.print();
+            return Ok(code);
+        }
+    };
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -283,7 +316,8 @@ fn main() -> Result<()> {
                 nvprofile::status(&names)
             }
         }
-    }
+    }?;
+    Ok(0)
 }
 
 #[cfg(test)]
