@@ -2699,6 +2699,11 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x10DE);
         larp_shader::emit::set_host_hw_f16_rtz(hw_f16_rtz);
+        // NVIDIA's graphics stages read user data at rows the driver cannot know
+        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
+        larp_shader::emit::set_host_nvidia(
+            adapter.as_ref().and_then(|a| a.GetDesc1().ok()).is_some_and(|d| d.VendorId == 0x10de),
+        );
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
