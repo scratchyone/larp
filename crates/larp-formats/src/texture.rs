@@ -676,9 +676,19 @@ impl Layout {
             return None;
         }
         let (tail_x, tail_y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+        let slice_size = if !three_d {
+            0
+        } else if self.thick {
+            u64::from(m.pitch)
+                * u64::from(m.rows)
+                * u64::from(self.block[2])
+                * u64::from(self.desc.element_bytes)
+        } else {
+            self.slice_size
+        };
         Some(GpuSubresource {
             base_offset: u64::from(first) * self.slice_size + m.offset,
-            slice_size: if three_d { self.slice_size } else { 0 },
+            slice_size,
             width: m.width,
             height: m.height,
             depth: m.depth,
