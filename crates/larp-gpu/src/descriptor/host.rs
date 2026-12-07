@@ -4307,6 +4307,7 @@ fn remove_gpu_range(gpu: u64) {
 impl Drop for HostHeap {
     fn drop(&mut self) {
         crate::memory::heap_dropped(self);
+        crate::draw::forget_heap(self);
         remove_gpu_range(self.gpu);
     }
 }
