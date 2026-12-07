@@ -1012,6 +1012,20 @@ struct LiveStore {
     profile: Profile,
 }
 
+/// The places a `controls.ini` is looked for, in order: `searched` (the
+/// environment's, the Larp folder's, the folder of `larp.exe`, the working
+/// folder), then the folder of the title's `settings.ini` (its data folder,
+/// by `LARP_DATA_DIR` or in the user's folder), each place once (the folder
+/// of `larp.exe` is often the working folder).
+fn controls_candidates(mut searched: Vec<PathBuf>, settings: &std::path::Path) -> Vec<PathBuf> {
+    if let Some(dir) = settings.parent().filter(|d| !d.as_os_str().is_empty()) {
+        searched.push(dir.join("controls.ini"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    searched.retain(|p| seen.insert(p.clone()));
+    searched
+}
+
 fn default_controls_save_path() -> PathBuf {
     if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
         let trimmed = explicit.trim();
@@ -1260,6 +1274,7 @@ fn store() -> &'static Mutex<LiveStore> {
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join("controls.ini"));
         }
+        let candidates = controls_candidates(candidates, &crate::runtime::title().settings_file());
         let mut tried: Vec<String> = Vec::new();
         for path in &candidates {
             tried.push(path.display().to_string());
@@ -1275,7 +1290,7 @@ fn store() -> &'static Mutex<LiveStore> {
                 break;
             }
         }
-        if custom.is_empty() {
+        if loaded_path.is_none() {
             tracing::warn!(
                 searched = %tried.join("; "),
                 "no controls.ini found (default keybinds in use). To customise keys, copy controls.example.ini to controls.ini in your Larp folder (next to options.ini), or set LARP_CONTROLS_INI to its full path"
@@ -3555,5 +3570,35 @@ mod tests {
             sum_x += dx;
         }
         assert!(sum_x > 150 && sum_x <= 200, "smoothed sum should track input cleanly: {sum_x}");
+    }
+
+    #[test]
+    fn controls_candidates_add_the_data_folder_last_and_each_place_once() {
+        let bin = PathBuf::from("/larp/bin/controls.ini");
+        let got = controls_candidates(
+            vec![
+                PathBuf::from("/larp/controls.ini"),
+                bin.clone(),
+                bin.clone(),
+            ],
+            std::path::Path::new("/data/7952987A/settings.ini"),
+        );
+        assert_eq!(
+            got,
+            vec![
+                PathBuf::from("/larp/controls.ini"),
+                bin,
+                PathBuf::from("/data/7952987A/controls.ini"),
+            ]
+        );
+    }
+
+    #[test]
+    fn controls_candidates_skip_a_settings_file_with_no_folder() {
+        let got = controls_candidates(
+            vec![PathBuf::from("controls.ini")],
+            std::path::Path::new("settings.ini"),
+        );
+        assert_eq!(got, vec![PathBuf::from("controls.ini")]);
     }
 }
