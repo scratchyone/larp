@@ -36,12 +36,20 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
-use super::host::{GraphicsState, HostPipeline};
+use super::host::{BuildMode, GraphicsState, HostPipeline};
 
 /// Atomic mirror of `Pending::made` for lock-free `is_made` / `peek` fast paths.
 const MADE_NONE: u8 = 0;
 const MADE_SOME: u8 = 1;
 const MADE_FAILED: u8 = 2;
+
+/// Rolling background upgrade queue tiers (`Pending::rolling_state`):
+/// higher numbers preempt lower numbers within the lowest-priority rolling lane.
+const ROLLING_NONE: u8 = 0;
+const ROLLING_LONG_TAIL: u8 = 1;
+const ROLLING_MESH_COMPUTE: u8 = 2;
+const ROLLING_DRAWN: u8 = 3;
+const ROLLING_UPGRADING: u8 = 4;
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -87,6 +95,14 @@ pub(crate) struct Pending {
     /// PSO, while preserving next-frame full-wait protection (#335) for
     /// non-mesh graphics pipelines.
     dropped_frame: AtomicU64,
+    /// Serving an ABI-compatible old-gen PSO (or passed over during warming via
+    /// old-gen `.plib` fallback) and awaiting background upgrade to new DXIL.
+    rolling_stale: AtomicBool,
+    /// Current tier in the lowest-priority rolling background upgrade lane
+    /// (`ROLLING_NONE` .. `ROLLING_UPGRADING`).
+    rolling_state: AtomicU8,
+    /// Whether this pipeline was counted in `ROLLING_DRAWN_QUEUED`.
+    rolling_counted_drawn: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -119,6 +135,9 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(u64::MAX),
+            rolling_stale: AtomicBool::new(false),
+            rolling_state: AtomicU8::new(ROLLING_NONE),
+            rolling_counted_drawn: AtomicBool::new(false),
             base: None,
         }
     }
@@ -145,6 +164,9 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(u64::MAX),
+            rolling_stale: AtomicBool::new(false),
+            rolling_state: AtomicU8::new(ROLLING_NONE),
+            rolling_counted_drawn: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -174,6 +196,39 @@ impl Pending {
         let mut guard = self.made.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(val);
         self.made_state.store(state, Ordering::Release);
+    }
+
+    /// Atomically replaces a live resident `Arc<HostPipeline>` in place after a
+    /// rolling background upgrade compiles the new-translator PSO.
+    ///
+    /// Any in-flight GPU frame holding a cloned `Arc<HostPipeline>` keeps the
+    /// old PSO alive until its fence completes (zero use-after-free). If this
+    /// pipeline was warming-only or evicted, leaves residency untouched at 0 MB
+    /// extra RAM while `.plib` + `rolling-fallback.bin` persist the upgraded PSO.
+    fn swap_made(&self, val: Arc<HostPipeline>) -> bool {
+        let mut guard = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let swapped = if matches!(&*guard, Some(Some(_))) {
+            *guard = Some(Some(val));
+            self.made_state.store(MADE_SOME, Ordering::Release);
+            true
+        } else {
+            false
+        };
+        self.rolling_stale.store(false, Ordering::Release);
+        swapped
+    }
+
+    fn rolling_tier(&self, keep_drawn: bool, keep_mesh: bool) -> u8 {
+        if keep_drawn
+            || self.asked.load(Ordering::Relaxed) != u64::MAX
+            || self.retain_in_play.load(Ordering::Relaxed)
+        {
+            ROLLING_DRAWN
+        } else if keep_mesh || self.is_mesh() || self.computes() {
+            ROLLING_MESH_COMPUTE
+        } else {
+            ROLLING_LONG_TAIL
+        }
     }
 
     fn evict(&self) {
@@ -216,13 +271,25 @@ impl Pending {
             return;
         }
         let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            None => HostPipeline::new_with_mode(
+                &self.shaders,
+                self.graphics.as_deref(),
+                false,
+                BuildMode::Normal,
+                Some(&self.key),
+            ),
             Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                let made = HostPipeline::new_with_mode(
+                    &self.shaders,
+                    base.graphics.as_deref(),
+                    true,
+                    BuildMode::Normal,
+                    Some(&self.key),
+                );
                 if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.host.quad_stage, "quad mask variant: made");
                     #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
+                    crate::draw::quad_variant_made(p.host.quad_stage);
                 }
                 made
             }
@@ -250,10 +317,14 @@ impl Pending {
         let keep_resident =
             keep_compute || keep_graphics_pipelines() || keep_drawn || keep_in_play || keep_mesh;
         let warming = self.needs_blob_only(keep_resident);
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        let (mut built, passed) = super::blobs::unless_on_disk(warming, host);
+        let rolling_passed = super::blobs::take_passed_over_by_rolling();
         if passed {
             if self.release_if_unasked(keep_resident) {
-                if mesh && self.base.is_none() && claim_unique_mesh_warm(&self.shaders, false) {
+                if rolling_passed {
+                    self.rolling_stale.store(true, Ordering::Release);
+                    enqueue_bg_rolling_upgrade(self, self.rolling_tier(keep_drawn, keep_mesh));
+                } else if mesh && self.base.is_none() && claim_unique_mesh_warm(&self.shaders, false) {
                     enqueue_bg_warm_unique_ms(self);
                 }
                 let (lock, done) = &DONE;
@@ -261,8 +332,10 @@ impl Pending {
                 done.notify_all();
                 return;
             }
-            made = host();
+            built = host();
         }
+        let used_old_gen = built.as_ref().is_some_and(|b| b.used_old_gen);
+        let made = built.map(|b| b.host);
         if mesh && self.base.is_none() && made.is_some() {
             // Already compiled or loaded in-process: driver's in-proc MS cache is warm.
             let _ = claim_unique_mesh_warm(&self.shaders, true);
@@ -286,7 +359,13 @@ impl Pending {
                 self.last_used.store(USE_TICK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
                 self.last_frame.store(crate::frame::current(), Ordering::Relaxed);
             }
+            if used_old_gen {
+                self.rolling_stale.store(true, Ordering::Release);
+            }
             self.set_made(made.map(Arc::new));
+            if used_old_gen {
+                enqueue_bg_rolling_upgrade(self, self.rolling_tier(keep_drawn, keep_mesh));
+            }
             // Pipelines kept by commit/RAM-bounded policies (`keep_drawn`,
             // `keep_compute`, `keep_mesh`) are governed by their headroom
             // guards rather than evicted by the hold-time resident LRU limit.
@@ -296,6 +375,10 @@ impl Pending {
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
+            if used_old_gen {
+                self.rolling_stale.store(true, Ordering::Release);
+                enqueue_bg_rolling_upgrade(self, self.rolling_tier(keep_drawn, keep_mesh));
+            }
         }
         {
             let (lock, done) = &DONE;
@@ -311,6 +394,44 @@ impl Pending {
                 shaders = %self.named(),
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
+        }
+    }
+
+    /// Compiles this pipeline's new-translator DXIL on the lowest-priority
+    /// rolling background upgrade lane, stores it into `.plib`, updates
+    /// `rolling-fallback.bin`, and atomically swaps `Arc<HostPipeline>` live if
+    /// resident (old `Arc` stays alive via refcount until in-flight GPU frames
+    /// complete).
+    fn upgrade_rolling_once(&self) -> (bool, bool) {
+        if !self.rolling_stale.load(Ordering::Acquire) || left_out(&self.shaders).is_some() {
+            self.rolling_stale.store(false, Ordering::Release);
+            return (false, false);
+        }
+        let built = match &self.base {
+            None => HostPipeline::new_with_mode(
+                &self.shaders,
+                self.graphics.as_deref(),
+                false,
+                BuildMode::ForceNewGen,
+                Some(&self.key),
+            ),
+            Some(base) => HostPipeline::new_with_mode(
+                &self.shaders,
+                base.graphics.as_deref(),
+                true,
+                BuildMode::ForceNewGen,
+                Some(&self.key),
+            ),
+        };
+        match built {
+            Some(built) => {
+                let swapped = self.swap_made(Arc::new(built.host));
+                (true, swapped)
+            }
+            None => {
+                self.rolling_stale.store(false, Ordering::Release);
+                (false, false)
+            }
         }
     }
 
@@ -974,6 +1095,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     if out.is_some() {
         p.last_used.store(USE_TICK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
         p.last_frame.store(frame, Ordering::Relaxed);
+        if p.rolling_stale.load(Ordering::Acquire)
+            && p.rolling_state.load(Ordering::Relaxed) < ROLLING_DRAWN
+        {
+            enqueue_bg_rolling_upgrade(p, ROLLING_DRAWN);
+        }
     }
     out
 }
@@ -1728,18 +1854,28 @@ pub fn wait_until_all_made() {
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Release);
-    let bg_warm_queued = {
+    let (bg_warm_queued, bg_rolling_queued) = {
         let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        queue.bg_warm_unique_ms.len()
+        (queue.bg_warm_unique_ms.len(), queue.bg_rolling_len())
     };
     if bg_warm_queued > 0 {
         let _ = BG_WARM_STARTED.set(Instant::now());
+    }
+    if bg_rolling_queued > 0 {
+        let _ = BG_ROLLING_STARTED.set(Instant::now());
+    }
+    if bg_warm_queued > 0 || bg_rolling_queued > 0 {
         AVAILABLE.notify_all();
     }
     tracing::info!(
         queued_at_its_start = waiting,
         kept_proactive_mesh = KEPT_PROACTIVE_MESH.load(Ordering::Relaxed),
         bg_warm_unique_ms_queued = bg_warm_queued,
+        bg_rolling_upgrade_queued = bg_rolling_queued,
+        rolling_content_hits = super::rolling::METRICS.content_hits.load(Ordering::Relaxed),
+        rolling_fallback_hits = super::rolling::METRICS.fallback_hits.load(Ordering::Relaxed),
+        rolling_legacy_95bc573_hits = super::rolling::METRICS.legacy_95bc573_hits.load(Ordering::Relaxed),
+        rolling_abi_refused = super::rolling::METRICS.abi_refused.load(Ordering::Relaxed),
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
@@ -2006,6 +2142,16 @@ struct Queue {
     /// are children, so the other workers make graphics pipelines instead
     /// of waiting for a child.
     compute_making: usize,
+    /// Lowest-priority post-load rolling shader/PSO upgrade lanes
+    /// (`LARP_ROLLING_SHADERS`): strictly behind `requested`, `compute_queued`,
+    /// `drawn_queued`, and `queued`, drained only after `PHASES_DONE` at
+    /// `THREAD_PRIORITY_LOWEST` with capped concurrency (1-2 idle cores).
+    /// Drawn/in-play pipelines upgrade first, then proactive mesh/compute, then
+    /// long-tail unasked pipelines.
+    bg_rolling_drawn: VecDeque<Arc<Pending>>,
+    bg_rolling_mesh_compute: VecDeque<Arc<Pending>>,
+    bg_rolling_long_tail: VecDeque<Arc<Pending>>,
+    bg_rolling_making: usize,
     /// Lowest-priority post-load unique-MS warm-and-drop lane (`LARP_WARM_UNIQUE_MS`).
     /// Never counted in `WAITING`, never blocks `HOLD` or `wait_until_all_made()`,
     /// and drained gently only after `PHASES_DONE` with capped concurrency.
@@ -2015,6 +2161,7 @@ struct Queue {
 
 enum Work {
     Pipeline { p: Arc<Pending>, compute_slot: bool },
+    BgRollingUpgrade { p: Arc<Pending>, is_drawn: bool },
     BgWarmUniqueMs(Arc<Pending>),
 }
 
@@ -2026,6 +2173,10 @@ impl Queue {
             queued: VecDeque::new(),
             requested: VecDeque::new(),
             compute_making: 0,
+            bg_rolling_drawn: VecDeque::new(),
+            bg_rolling_mesh_compute: VecDeque::new(),
+            bg_rolling_long_tail: VecDeque::new(),
+            bg_rolling_making: 0,
             bg_warm_unique_ms: VecDeque::new(),
             bg_warm_making: 0,
         }
@@ -2095,10 +2246,34 @@ impl Queue {
         self.bg_warm_unique_ms.push_back(p);
     }
 
+    fn bg_rolling_len(&self) -> usize {
+        self.bg_rolling_drawn.len()
+            + self.bg_rolling_mesh_compute.len()
+            + self.bg_rolling_long_tail.len()
+    }
+
+    /// Enqueues or promotes `p` into the rolling background upgrade lane at
+    /// `tier` (`ROLLING_LONG_TAIL` < `ROLLING_MESH_COMPUTE` < `ROLLING_DRAWN`).
+    /// Returns `Some(is_new)` if `p` was inserted or promoted.
+    fn push_bg_rolling(&mut self, p: &Arc<Pending>, tier: u8) -> Option<bool> {
+        let prev = p.rolling_state.load(Ordering::Relaxed);
+        if prev >= tier || !p.rolling_stale.load(Ordering::Acquire) {
+            return None;
+        }
+        p.rolling_state.store(tier, Ordering::Relaxed);
+        match tier {
+            ROLLING_DRAWN => self.bg_rolling_drawn.push_back(p.clone()),
+            ROLLING_MESH_COMPUTE => self.bg_rolling_mesh_compute.push_back(p.clone()),
+            _ => self.bg_rolling_long_tail.push_back(p.clone()),
+        }
+        Some(prev == ROLLING_NONE)
+    }
+
     /// Pops normal work first (`requested` -> `compute` -> `drawn/in-play` -> `queued`),
-    /// falling back to the lowest-priority post-load unique-MS warm lane only when
-    /// all higher lanes are empty, `allow_bg_warm` is true (`PHASES_DONE`), and
-    /// active background warmers are below `bg_warm_cap`.
+    /// then lowest-priority rolling upgrades (`drawn` -> `mesh/compute` -> `long_tail`)
+    /// and unique-MS warm-and-drop only when all higher lanes are empty,
+    /// `allow_bg_warm` is true (`PHASES_DONE`), and active background workers
+    /// are below `bg_warm_cap` (1-2 idle cores).
     fn pop_with_bg(
         &mut self,
         slots: Option<usize>,
@@ -2108,13 +2283,50 @@ impl Queue {
         if let Some((p, compute_slot)) = self.pop(slots) {
             return Some(Work::Pipeline { p, compute_slot });
         }
-        if !allow_bg_warm || bg_warm_cap == 0 || self.bg_warm_making >= bg_warm_cap {
+        if !allow_bg_warm || bg_warm_cap == 0 {
+            return None;
+        }
+        if self.bg_rolling_making < bg_warm_cap {
+            let next_rolling = std::iter::from_fn(|| self.bg_rolling_drawn.pop_front())
+                .find(|p| {
+                    p.rolling_stale.load(Ordering::Acquire)
+                        && p.rolling_state.load(Ordering::Relaxed) == ROLLING_DRAWN
+                })
+                .map(|p| (p, true))
+                .or_else(|| {
+                    std::iter::from_fn(|| self.bg_rolling_mesh_compute.pop_front())
+                        .find(|p| {
+                            p.rolling_stale.load(Ordering::Acquire)
+                                && p.rolling_state.load(Ordering::Relaxed) == ROLLING_MESH_COMPUTE
+                        })
+                        .map(|p| (p, false))
+                })
+                .or_else(|| {
+                    std::iter::from_fn(|| self.bg_rolling_long_tail.pop_front())
+                        .find(|p| {
+                            p.rolling_stale.load(Ordering::Acquire)
+                                && p.rolling_state.load(Ordering::Relaxed) == ROLLING_LONG_TAIL
+                        })
+                        .map(|p| (p, false))
+                });
+            if let Some((p, is_drawn)) = next_rolling {
+                p.rolling_state.store(ROLLING_UPGRADING, Ordering::Relaxed);
+                self.bg_rolling_making += 1;
+                return Some(Work::BgRollingUpgrade { p, is_drawn });
+            }
+        }
+        if self.bg_warm_making >= bg_warm_cap {
             return None;
         }
         let p = std::iter::from_fn(|| self.bg_warm_unique_ms.pop_front())
             .find(|p| !p.is_made() && p.asked.load(Ordering::Relaxed) == u64::MAX)?;
         self.bg_warm_making += 1;
         Some(Work::BgWarmUniqueMs(p))
+    }
+
+    fn bg_rolling_done(&mut self) -> (usize, usize) {
+        self.bg_rolling_making = self.bg_rolling_making.saturating_sub(1);
+        (self.bg_rolling_len(), self.bg_rolling_making)
     }
 
     fn bg_warm_done(&mut self) -> (usize, usize) {
@@ -2124,6 +2336,31 @@ impl Queue {
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+static BG_ROLLING_STARTED: OnceLock<Instant> = OnceLock::new();
+static BG_ROLLING_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+fn enqueue_bg_rolling_upgrade(p: &Arc<Pending>, tier: u8) {
+    if !super::rolling::enabled() {
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(is_new) = queue.push_bg_rolling(p, tier) {
+        if is_new {
+            super::rolling::METRICS
+                .total_queued
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if tier == ROLLING_DRAWN && !p.rolling_counted_drawn.swap(true, Ordering::Relaxed) {
+            super::rolling::METRICS
+                .drawn_queued
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if PHASES_DONE.load(Ordering::Acquire) {
+            let _ = BG_ROLLING_STARTED.set(Instant::now());
+            AVAILABLE.notify_one();
+        }
+    }
+}
 
 fn enqueue_bg_warm_unique_ms(p: &Arc<Pending>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2383,6 +2620,95 @@ fn workers() -> bool {
                                 WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                                 WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
                                 finished();
+                            }
+                            Work::BgRollingUpgrade { p, is_drawn } => {
+                                // Lowest-priority post-load rolling PSO upgrade: never competes
+                                // with gameplay CPU, never touches WAITING or progress overlay.
+                                set_prio(&mut prio, WorkerPrio::Lowest);
+                                let (upgraded, swapped) = p.upgrade_rolling_once();
+                                let (remaining, active) = {
+                                    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                                    q.bg_rolling_done()
+                                };
+                                AVAILABLE.notify_all();
+                                if upgraded {
+                                    let total_up = super::rolling::METRICS
+                                        .total_upgraded
+                                        .fetch_add(1, Ordering::Relaxed)
+                                        + 1;
+                                    let drawn_up = if is_drawn || p.rolling_counted_drawn.load(Ordering::Relaxed) {
+                                        super::rolling::METRICS
+                                            .drawn_upgraded
+                                            .fetch_add(1, Ordering::Relaxed)
+                                            + 1
+                                    } else {
+                                        super::rolling::METRICS.drawn_upgraded.load(Ordering::Relaxed)
+                                    };
+                                    if swapped {
+                                        super::rolling::METRICS
+                                            .live_swapped
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    let now_ms = crate::host::now_ms();
+                                    let last_ms = BG_ROLLING_LAST_LOG_MS.load(Ordering::Relaxed);
+                                    let periodic = total_up.is_multiple_of(100)
+                                        || now_ms.saturating_sub(last_ms) >= 15_000;
+                                    if periodic
+                                        && BG_ROLLING_LAST_LOG_MS
+                                            .compare_exchange(
+                                                last_ms,
+                                                now_ms,
+                                                Ordering::Relaxed,
+                                                Ordering::Relaxed,
+                                            )
+                                            .is_ok()
+                                    {
+                                        let drawn_q = super::rolling::METRICS
+                                            .drawn_queued
+                                            .load(Ordering::Relaxed);
+                                        let total_q = super::rolling::METRICS
+                                            .total_queued
+                                            .load(Ordering::Relaxed);
+                                        let swapped_n = super::rolling::METRICS
+                                            .live_swapped
+                                            .load(Ordering::Relaxed);
+                                        let elapsed_s = BG_ROLLING_STARTED
+                                            .get()
+                                            .map_or(0, |t| t.elapsed().as_secs());
+                                        tracing::info!(
+                                            "rolling_upgrade: {drawn_up}/{drawn_q} drawn upgraded \
+                                             (total {total_up}/{total_q}, live_swapped={swapped_n}, elapsed_s={elapsed_s})"
+                                        );
+                                    }
+                                }
+                                if remaining == 0 && active == 0 {
+                                    let total_up = super::rolling::METRICS
+                                        .total_upgraded
+                                        .load(Ordering::Relaxed);
+                                    if total_up > 0 {
+                                        let drawn_up = super::rolling::METRICS
+                                            .drawn_upgraded
+                                            .load(Ordering::Relaxed);
+                                        let drawn_q = super::rolling::METRICS
+                                            .drawn_queued
+                                            .load(Ordering::Relaxed);
+                                        let total_q = super::rolling::METRICS
+                                            .total_queued
+                                            .load(Ordering::Relaxed);
+                                        let swapped_n = super::rolling::METRICS
+                                            .live_swapped
+                                            .load(Ordering::Relaxed);
+                                        let elapsed_s = BG_ROLLING_STARTED
+                                            .get()
+                                            .map_or(0, |t| t.elapsed().as_secs());
+                                        tracing::info!(
+                                            "rolling_upgrade: complete — {drawn_up}/{drawn_q} drawn upgraded \
+                                             (total {total_up}/{total_q}, live_swapped={swapped_n}, elapsed_s={elapsed_s})"
+                                        );
+                                        super::blobs::flush_soon();
+                                        super::library::evaluate_compaction();
+                                    }
+                                }
                             }
                             Work::BgWarmUniqueMs(p) => {
                                 // Lowest-priority post-load warm-and-drop: never competes
@@ -3191,6 +3517,91 @@ mod tests {
             _ => panic!("expected bg2 after slot freed"),
         }
         assert_eq!(queue.bg_warm_done(), (0, 0));
+        assert!(queue.pop_with_bg(None, true, 2).is_none());
+    }
+
+    #[test]
+    fn bg_rolling_upgrade_lane_prioritizes_drawn_first_promotes_live_and_stays_behind_normal_work() {
+        let mut queue = Queue::new();
+        let tail = pending("vertex", "tail");
+        let mesh = pending("mesh", "mesh");
+        let drawn = pending("vertex", "drawn");
+        let promoted = pending("vertex", "promoted");
+        let warm = pending("mesh", "warm");
+
+        for p in [&tail, &mesh, &drawn, &promoted] {
+            p.rolling_stale.store(true, Ordering::Release);
+        }
+        assert_eq!(queue.push_bg_rolling(&tail, ROLLING_LONG_TAIL), Some(true));
+        assert_eq!(queue.push_bg_rolling(&promoted, ROLLING_LONG_TAIL), Some(true));
+        assert_eq!(queue.push_bg_rolling(&mesh, ROLLING_MESH_COMPUTE), Some(true));
+        assert_eq!(queue.push_bg_rolling(&drawn, ROLLING_DRAWN), Some(true));
+        queue.push_bg_warm_unique_ms(warm.clone());
+
+        // Live draw promotes `promoted` from long-tail to drawn tier ahead of mesh/tail!
+        assert_eq!(queue.push_bg_rolling(&promoted, ROLLING_DRAWN), Some(false));
+        // Duplicate push at same/lower tier is ignored.
+        assert_eq!(queue.push_bg_rolling(&promoted, ROLLING_DRAWN), None);
+        assert_eq!(queue.push_bg_rolling(&promoted, ROLLING_MESH_COMPUTE), None);
+
+        // Before PHASES_DONE (allow_bg = false): never pops rolling upgrades.
+        assert!(queue.pop_with_bg(None, false, 2).is_none());
+
+        // Higher-priority normal work always preempts rolling upgrades even after PHASES_DONE.
+        let normal_req = pending("vertex", "req");
+        assert_eq!(queue.push(&normal_req, REQUESTED), Some(true));
+        match queue.pop_with_bg(None, true, 2) {
+            Some(Work::Pipeline { p, .. }) => assert_eq!(p.shaders[0].hash, "req"),
+            _ => panic!("expected requested pipeline ahead of rolling upgrades"),
+        }
+
+        // Now rolling upgrades drain strictly in order: drawn -> promoted -> mesh -> tail,
+        // respecting concurrency cap = 1!
+        match queue.pop_with_bg(None, true, 1) {
+            Some(Work::BgRollingUpgrade { p, is_drawn }) => {
+                assert_eq!(p.shaders[0].hash, "drawn");
+                assert!(is_drawn);
+            }
+            _ => panic!("expected drawn rolling upgrade first"),
+        }
+        // Concurrency cap = 1 blocks a second rolling upgrade until bg_rolling_done(),
+        // while still not starving bg_warm if needed, so check rolling doesn't pop twice:
+        assert_eq!(queue.bg_rolling_making, 1);
+        let _ = queue.bg_rolling_done();
+
+        match queue.pop_with_bg(None, true, 1) {
+            Some(Work::BgRollingUpgrade { p, is_drawn }) => {
+                assert_eq!(p.shaders[0].hash, "promoted");
+                assert!(is_drawn);
+            }
+            _ => panic!("expected promoted drawn pipeline ahead of mesh/tail"),
+        }
+        let _ = queue.bg_rolling_done();
+
+        match queue.pop_with_bg(None, true, 1) {
+            Some(Work::BgRollingUpgrade { p, is_drawn }) => {
+                assert_eq!(p.shaders[0].hash, "mesh");
+                assert!(!is_drawn);
+            }
+            _ => panic!("expected mesh rolling upgrade after drawn"),
+        }
+        let _ = queue.bg_rolling_done();
+
+        match queue.pop_with_bg(None, true, 1) {
+            Some(Work::BgRollingUpgrade { p, is_drawn }) => {
+                assert_eq!(p.shaders[0].hash, "tail");
+                assert!(!is_drawn);
+            }
+            _ => panic!("expected long-tail rolling upgrade last"),
+        }
+        let _ = queue.bg_rolling_done();
+
+        // After rolling upgrades drain, unique-MS warm runs next.
+        match queue.pop_with_bg(None, true, 1) {
+            Some(Work::BgWarmUniqueMs(p)) => assert_eq!(p.shaders[0].hash, "warm"),
+            _ => panic!("expected bg_warm_unique_ms after rolling upgrades"),
+        }
+        let _ = queue.bg_warm_done();
         assert!(queue.pop_with_bg(None, true, 2).is_none());
     }
 }

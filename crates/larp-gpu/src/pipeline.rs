@@ -141,6 +141,9 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// The 32-byte `larp_pipeline::CacheKey` of this translation in the on-disk
+    /// `shaders/` cache (used by `rolling` to recover old-gen DXIL in O(1)).
+    pub(crate) cache_key: Option<[u8; 32]>,
     plan: OnceLock<Arc<host::Plan>>,
 }
 
@@ -152,6 +155,10 @@ impl Translated {
 }
 
 impl Shader {
+    /// Raw console DXBC container bytes for this shader.
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
     /// Returns whether this compute shader has a spilled user-data table
     /// (indicating the console's ray-tracing structure builder).
     pub(crate) fn is_builder_spilled(&self) -> bool {
@@ -212,6 +219,9 @@ impl Shader {
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        if t.replaced {
+                            t.cache_key = None;
+                        }
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -435,6 +445,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        cache_key: None,
         plan: OnceLock::new(),
     }));
     Some(Arc::new(Shader {
@@ -467,7 +478,7 @@ fn untranslated(
     use larp_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
+    Some(native_half(host, programs, None))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
@@ -488,16 +499,20 @@ fn translate(
     if let Some(cell) = builder_spilled {
         let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
     }
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+    let (host, cache_key) = if quad_masked {
+        crate::shader_cache::host_shader_quad_masked_with_key(container)?
     } else {
-        crate::shader_cache::host_shader(container)?
+        crate::shader_cache::host_shader_with_key(container)?
     };
-    Ok(native_half(host, programs))
+    Ok(native_half(host, programs, cache_key))
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
+fn native_half(
+    host: larp_shader::emit::HostShader,
+    programs: Vec<larp_shader::NativeProgram>,
+    cache_key: Option<[u8; 32]>,
+) -> Translated {
     use larp_shader::HwStage;
     let (mut stores, mut stores_by_address, mut stores_images) = if programs.is_empty() {
         (true, true, true)
@@ -527,7 +542,17 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, plan: OnceLock::new() }
+    Translated {
+        host,
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+        cache_key,
+        plan: OnceLock::new(),
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1050,6 +1075,7 @@ pub(crate) mod host;
 mod library;
 mod make;
 mod probe;
+mod rolling;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations

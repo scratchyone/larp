@@ -49,7 +49,9 @@ mod tests;
 const MAGIC: &[u8; 8] = b"VICPLIB1";
 const HEADER_SIZE: usize = 128;
 const COMPUTE_FILE: &str = "compute.plib";
+const COMPUTE_PREV_FILE: &str = "compute.prev.plib";
 const GRAPHICS_FILE: &str = "graphics.plib";
+const GRAPHICS_PREV_FILE: &str = "graphics.prev.plib";
 
 /// `LARP_PIPELINE_LIBRARY`: `0` or `off` disables the pipeline library and
 /// falls back to individual `VICBLOB1` entries.
@@ -486,6 +488,7 @@ unsafe impl Sync for LiveLibrary {}
 pub(super) struct Domain {
     kind_name: &'static str,
     file_name: &'static str,
+    prev_file_name: &'static str,
     dir: Option<PathBuf>,
     is_graphics: bool,
     fixed_warm_stamp: Option<Option<[u8; 32]>>,
@@ -493,11 +496,16 @@ pub(super) struct Domain {
     serialize_gate: RwLock<()>,
     stripes: [Mutex<()>; 256],
     stored_names: RwLock<HashSet<[u8; 16]>>,
+    prev_stored_names: RwLock<HashSet<[u8; 16]>>,
     warm_keys: RwLock<HashSet<[u8; 16]>>,
     has_warm_keys: AtomicBool,
     dirty: AtomicBool,
+    rotate_on_end: AtomicBool,
+    delete_prev_on_end: AtomicBool,
     prewarm: Mutex<PrewarmState>,
+    prev_prewarm: Mutex<PrewarmState>,
     live: OnceLock<Option<LiveLibrary>>,
+    prev_live: OnceLock<Option<LiveLibrary>>,
     write_lock: Mutex<()>,
     write_seq: AtomicU64,
     pending_deletes: Mutex<Vec<PathBuf>>,
@@ -505,9 +513,11 @@ pub(super) struct Domain {
 
 impl Drop for Domain {
     fn drop(&mut self) {
-        // Drop live COM objects and their file mapping before removing `.old` files.
+        // Drop live COM objects and their file mappings before removing `.old` files.
         let _ = self.live.take();
+        let _ = self.prev_live.take();
         *self.prewarm.get_mut().unwrap_or_else(|e| e.into_inner()) = PrewarmState::Unloaded;
+        *self.prev_prewarm.get_mut().unwrap_or_else(|e| e.into_inner()) = PrewarmState::Unloaded;
         let deletes = std::mem::take(
             self.pending_deletes
                 .get_mut()
@@ -527,9 +537,15 @@ impl Domain {
         is_graphics: bool,
         fixed_warm_stamp: Option<Option<[u8; 32]>>,
     ) -> Self {
+        let prev_file_name = if is_graphics {
+            GRAPHICS_PREV_FILE
+        } else {
+            COMPUTE_PREV_FILE
+        };
         Self {
             kind_name,
             file_name,
+            prev_file_name,
             dir,
             is_graphics,
             fixed_warm_stamp,
@@ -537,11 +553,16 @@ impl Domain {
             serialize_gate: RwLock::new(()),
             stripes: [const { Mutex::new(()) }; 256],
             stored_names: RwLock::new(HashSet::new()),
+            prev_stored_names: RwLock::new(HashSet::new()),
             warm_keys: RwLock::new(HashSet::new()),
             has_warm_keys: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
+            rotate_on_end: AtomicBool::new(false),
+            delete_prev_on_end: AtomicBool::new(false),
             prewarm: Mutex::new(PrewarmState::Unloaded),
+            prev_prewarm: Mutex::new(PrewarmState::Unloaded),
             live: OnceLock::new(),
+            prev_live: OnceLock::new(),
             write_lock: Mutex::new(()),
             write_seq: AtomicU64::new(0),
             pending_deletes: Mutex::new(Vec::new()),
@@ -672,6 +693,10 @@ impl Domain {
                     self.load_file_into_prewarm(&mut prewarm, Some(device));
                     std::mem::replace(&mut *prewarm, PrewarmState::NoFile)
                 };
+                {
+                    let mut prev = self.prev_prewarm.lock().unwrap_or_else(|e| e.into_inner());
+                    self.load_prev_into_prewarm(&mut prev);
+                }
                 match prewarm_state {
                     PrewarmState::Mapped(loaded) => {
                         let res = unsafe {
@@ -770,11 +795,194 @@ impl Domain {
         self.has_warm_keys.store(false, Ordering::Release);
     }
 
-    fn has_stored(&self, name_id: &[u8; 16]) -> bool {
+    fn load_prev_into_prewarm(&self, prewarm: &mut PrewarmState) {
+        if !matches!(prewarm, PrewarmState::Unloaded) {
+            return;
+        }
+        let Some(dir) = &self.dir else {
+            *prewarm = PrewarmState::NoFile;
+            return;
+        };
+        let path = dir.join(self.prev_file_name);
+        let mapping = match MappedFile::open(&path) {
+            Ok(m) => m,
+            Err(_) => {
+                *prewarm = PrewarmState::NoFile;
+                return;
+            }
+        };
+        let decoded = match decode_library(mapping.as_slice()) {
+            Ok(d) => d,
+            Err(reason) => {
+                tracing::warn!(
+                    domain = self.kind_name,
+                    path = %path.display(),
+                    reason,
+                    "pipeline library: corrupt prev file, ignoring"
+                );
+                *prewarm = PrewarmState::NoFile;
+                return;
+            }
+        };
+        {
+            let mut stored = self
+                .prev_stored_names
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            stored.clear();
+            stored.extend(decoded.stored_names.iter().copied());
+        }
+        let d3d_end = HEADER_SIZE + decoded.d3d_blob.len();
+        *prewarm = PrewarmState::Mapped(LoadedMapping { mapping, d3d_end });
+    }
+
+    fn ensure_prewarmed(&self) {
+        if self.dir.is_none() {
+            return;
+        }
+        if self.live.get().is_none() {
+            let mut prewarm = self.prewarm.lock().unwrap_or_else(|e| e.into_inner());
+            self.load_file_into_prewarm(&mut prewarm, None);
+        }
+        if self.prev_live.get().is_none() {
+            let mut prev = self.prev_prewarm.lock().unwrap_or_else(|e| e.into_inner());
+            self.load_prev_into_prewarm(&mut prev);
+        }
+    }
+
+    fn open_prev(&self, device: &ID3D12Device) -> Option<&LiveLibrary> {
+        self.dir.as_ref()?;
+        self.prev_live
+            .get_or_init(|| {
+                let device1 = device.cast::<ID3D12Device1>().ok()?;
+                let prewarm_state = {
+                    let mut prev = self.prev_prewarm.lock().unwrap_or_else(|e| e.into_inner());
+                    self.load_prev_into_prewarm(&mut prev);
+                    std::mem::replace(&mut *prev, PrewarmState::NoFile)
+                };
+                match prewarm_state {
+                    PrewarmState::Mapped(loaded) => {
+                        // SAFETY: `loaded.d3d_blob()` is 128-byte aligned and stays mapped inside `LiveLibrary`.
+                        match unsafe {
+                            device1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(loaded.d3d_blob())
+                        } {
+                            Ok(lib) => {
+                                let lib1 = lib.cast::<ID3D12PipelineLibrary1>().ok();
+                                let prev_count = self
+                                    .prev_stored_names
+                                    .read()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .len();
+                                tracing::info!(
+                                    domain = self.kind_name,
+                                    prev_count,
+                                    "pipeline library: opened previous-generation compaction library"
+                                );
+                                Some(LiveLibrary {
+                                    lib1,
+                                    lib,
+                                    _mapping: Some(loaded.mapping),
+                                })
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    domain = self.kind_name,
+                                    reason = describe_open_error(e.code()),
+                                    error = %e,
+                                    "pipeline library: prev file refused by driver, ignoring"
+                                );
+                                self.prev_stored_names
+                                    .write()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clear();
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
+                }
+            })
+            .as_ref()
+    }
+
+    fn has_stored_primary(&self, name_id: &[u8; 16]) -> bool {
         self.stored_names
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .contains(name_id)
+    }
+
+    fn has_stored_prev(&self, name_id: &[u8; 16]) -> bool {
+        self.prev_stored_names
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(name_id)
+    }
+
+    fn has_stored(&self, name_id: &[u8; 16]) -> bool {
+        self.has_stored_primary(name_id) || self.has_stored_prev(name_id)
+    }
+
+    fn evaluate_compaction(&self, active_names: &HashSet<[u8; 16]>) {
+        let primary = self.stored_names.read().unwrap_or_else(|e| e.into_inner());
+        let prev = self
+            .prev_stored_names
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match super::rolling::compaction_decision(
+            &primary,
+            &prev,
+            active_names,
+            super::rolling::COMPACT_MIN_ORPHANS,
+        ) {
+            super::rolling::CompactionPlan::None => {}
+            super::rolling::CompactionPlan::DeleteRedundantPrev => {
+                self.delete_prev_on_end.store(true, Ordering::Release);
+                tracing::info!(
+                    domain = self.kind_name,
+                    primary = primary.len(),
+                    prev = prev.len(),
+                    "pipeline library: prev generation fully migrated, scheduling cleanup"
+                );
+            }
+            super::rolling::CompactionPlan::RotatePrimaryToPrev { orphans, stored } => {
+                self.rotate_on_end.store(true, Ordering::Release);
+                tracing::info!(
+                    domain = self.kind_name,
+                    stored,
+                    orphans,
+                    "pipeline library: orphan threshold reached, scheduling rotation to prev on exit"
+                );
+            }
+        }
+    }
+
+    fn apply_compaction_on_end(&self) {
+        let Some(dir) = &self.dir else { return };
+        let plib = dir.join(self.file_name);
+        let prev = dir.join(self.prev_file_name);
+        if self.delete_prev_on_end.swap(false, Ordering::AcqRel) {
+            if std::fs::remove_file(&prev).is_err() {
+                self.pending_deletes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(prev.clone());
+            }
+        }
+        if self.rotate_on_end.swap(false, Ordering::AcqRel) && plib.exists() && !prev.exists() {
+            if let Err(e) = std::fs::rename(&plib, &prev) {
+                tracing::debug!(
+                    domain = self.kind_name,
+                    error = %e,
+                    "pipeline library: deferred compaction rotation failed"
+                );
+            } else {
+                tracing::info!(
+                    domain = self.kind_name,
+                    "pipeline library: rotated bloated library to prev; next launch builds compact primary lazily"
+                );
+            }
+        }
     }
 
     fn record_stored(&self, name_id: [u8; 16]) {
@@ -979,7 +1187,13 @@ impl LibraryBackend {
                 false,
                 fixed_warm_stamp,
             ),
-            graphics: Domain::new("graphics", GRAPHICS_FILE, dir, true, fixed_warm_stamp),
+            graphics: Domain::new(
+                "graphics",
+                GRAPHICS_FILE,
+                dir,
+                true,
+                fixed_warm_stamp,
+            ),
         }
     }
 
@@ -994,6 +1208,18 @@ impl LibraryBackend {
     pub(super) fn flush(&self) {
         self.compute.flush();
         self.graphics.flush();
+    }
+
+    pub(super) fn evaluate_compaction(&self) {
+        let active_compute = super::rolling::active_plib_names(super::rolling::DOMAIN_COMPUTE);
+        let active_graphics = super::rolling::active_plib_names(super::rolling::DOMAIN_GRAPHICS);
+        self.compute.evaluate_compaction(&active_compute);
+        self.graphics.evaluate_compaction(&active_graphics);
+    }
+
+    pub(super) fn apply_compaction_on_end(&self) {
+        self.compute.apply_compaction_on_end();
+        self.graphics.apply_compaction_on_end();
     }
 }
 
@@ -1010,7 +1236,27 @@ pub(super) fn backend() -> Option<&'static LibraryBackend> {
 }
 
 pub(super) fn has_stored_compute(name_id: &[u8; 16]) -> bool {
-    backend().is_some_and(|b| b.compute.has_stored(name_id))
+    has_stored_in_domain(false, name_id)
+}
+
+pub(super) fn has_stored_in_domain(is_graphics: bool, name_id: &[u8; 16]) -> bool {
+    backend().is_some_and(|b| {
+        let domain = if is_graphics { &b.graphics } else { &b.compute };
+        domain.ensure_prewarmed();
+        domain.has_stored(name_id)
+    })
+}
+
+pub(crate) fn evaluate_compaction() {
+    if let Some(Some(b)) = BACKEND.get() {
+        b.evaluate_compaction();
+    }
+}
+
+pub(crate) fn apply_compaction_on_end() {
+    if let Some(Some(b)) = BACKEND.get() {
+        b.apply_compaction_on_end();
+    }
 }
 
 #[allow(dead_code)]
@@ -1110,6 +1356,90 @@ pub(super) fn migrate_on_warm() -> bool {
     })
 }
 
+fn load_from_live(
+    live: &LiveLibrary,
+    name_w: &[u16; 33],
+    load: &LibraryLoad<'_>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    match load {
+        LibraryLoad::Compute(_, desc) => unsafe {
+            live.lib
+                .LoadComputePipeline::<_, ID3D12PipelineState>(PCWSTR(name_w.as_ptr()), *desc)
+        },
+        LibraryLoad::Graphics(_, desc) => unsafe {
+            live.lib
+                .LoadGraphicsPipeline::<_, ID3D12PipelineState>(PCWSTR(name_w.as_ptr()), *desc)
+        },
+        LibraryLoad::Stream(_, desc) => match &live.lib1 {
+            Some(lib1) => unsafe {
+                lib1.LoadPipeline::<_, ID3D12PipelineState>(PCWSTR(name_w.as_ptr()), desc)
+            },
+            None => Err(windows::core::Error::from(E_NOINTERFACE)),
+        },
+    }
+}
+
+/// Attempts to load an already-cached PSO from `.plib` (primary or `.prev`) or
+/// legacy `VICBLOB1` without ever compiling from scratch. Used by Layer 2
+/// rolling fallback so loading an old-gen PSO is strictly O(1) (~0.2 ms) and
+/// never blocks on driver compilation.
+pub(super) fn try_load_existing_only(
+    backend: &LibraryBackend,
+    name_id: [u8; 16],
+    name: &str,
+    kind: &str,
+    load: &LibraryLoad<'_>,
+    read_legacy_blob: impl FnOnce() -> Found,
+    create_with_blob: impl Fn(&[u8]) -> windows::core::Result<ID3D12PipelineState>,
+) -> Option<(ID3D12PipelineState, Duration, bool)> {
+    let domain = if kind == "compute" {
+        &backend.compute
+    } else {
+        &backend.graphics
+    };
+    let device = match load {
+        LibraryLoad::Compute(dev, _)
+        | LibraryLoad::Graphics(dev, _)
+        | LibraryLoad::Stream(dev, _) => *dev,
+    };
+    let live = domain.open(device)?;
+    let _gate = domain
+        .serialize_gate
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let _stripe = domain.stripes[usize::from(name_id[0])]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let name_w = hex_utf16(&name_id);
+
+    if domain.has_stored_primary(&name_id) {
+        let began = Instant::now();
+        let _call = super::blobs::call("load", name);
+        if let Ok(pso) = load_from_live(live, &name_w, load) {
+            return Some((pso, began.elapsed(), false));
+        }
+    }
+    if domain.has_stored_prev(&name_id)
+        && let Some(prev_live) = domain.open_prev(device)
+    {
+        let began = Instant::now();
+        let _call = super::blobs::call("load", name);
+        if let Ok(pso) = load_from_live(prev_live, &name_w, load) {
+            // Do NOT copy stale old-gen PSOs into primary during a fallback load;
+            // the new-gen PSO will be stored into primary once rolling upgrade finishes.
+            return Some((pso, began.elapsed(), false));
+        }
+    }
+    if let Found::Blob(blob) = read_legacy_blob() {
+        let began = Instant::now();
+        let _call = super::blobs::call("load", name);
+        if let Ok(pso) = create_with_blob(&blob) {
+            return Some((pso, began.elapsed(), true));
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_with_library(
     backend: &LibraryBackend,
@@ -1154,28 +1484,11 @@ pub(super) fn execute_with_library(
 
     let name_w = hex_utf16(&name_id);
 
-    if domain.has_stored(&name_id) {
+    if domain.has_stored_primary(&name_id) {
         let began = Instant::now();
         let loaded = {
             let _call = super::blobs::call("load", name);
-            match load {
-                LibraryLoad::Compute(_, desc) => unsafe {
-                    live.lib
-                        .LoadComputePipeline::<_, ID3D12PipelineState>(PCWSTR(name_w.as_ptr()), *desc)
-                },
-                LibraryLoad::Graphics(_, desc) => unsafe {
-                    live.lib.LoadGraphicsPipeline::<_, ID3D12PipelineState>(
-                        PCWSTR(name_w.as_ptr()),
-                        *desc,
-                    )
-                },
-                LibraryLoad::Stream(_, desc) => match &live.lib1 {
-                    Some(lib1) => unsafe {
-                        lib1.LoadPipeline::<_, ID3D12PipelineState>(PCWSTR(name_w.as_ptr()), desc)
-                    },
-                    None => Err(windows::core::Error::from(E_NOINTERFACE)),
-                },
-            }
+            load_from_live(live, &name_w, load)
         };
         match loaded {
             Ok(pso) => {
@@ -1196,6 +1509,35 @@ pub(super) fn execute_with_library(
                     name,
                     error = %e,
                     "pipeline library: Load*Pipeline missed, recreating"
+                );
+            }
+        }
+    } else if domain.has_stored_prev(&name_id)
+        && let Some(prev_live) = domain.open_prev(device)
+    {
+        let began = Instant::now();
+        let loaded = {
+            let _call = super::blobs::call("load", name);
+            load_from_live(prev_live, &name_w, load)
+        };
+        match loaded {
+            Ok(pso) => {
+                // Lazily migrate live entry from `.prev.plib` into compact primary `.plib`.
+                let stored = store_pipeline(&live.lib, &name_id, &name_w, &pso, domain);
+                if stored && let Some(pk) = pending_key {
+                    domain.record_warm_key(pk);
+                }
+                return Ok(LibraryOutcome::LoadedFromLibrary {
+                    pso,
+                    elapsed: began.elapsed(),
+                });
+            }
+            Err(e) => {
+                tracing::debug!(
+                    domain = domain.kind_name,
+                    name,
+                    error = %e,
+                    "pipeline library: prev Load*Pipeline missed, recreating"
                 );
             }
         }

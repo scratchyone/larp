@@ -55,7 +55,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/bitcode/pairs.rs"),
-        include_str!("emit/buffer_tests.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
@@ -99,3 +98,44 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];
+
+/// Content-addressed BLAKE3 digest of emitted host DXIL stage bytecode.
+///
+/// Keyed strictly by the emitted stage bytes (length-delimited in stage order),
+/// never by [`sources`] or translator version.
+pub fn dxil_content_digest(stages: &[&[u8]]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&(stages.len() as u64).to_le_bytes());
+    for stage in stages {
+        h.update(&(stage.len() as u64).to_le_bytes());
+        h.update(stage);
+    }
+    *h.finalize().as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sources_excludes_test_only_buffer_tests() {
+        let buffer_tests = include_str!("emit/buffer_tests.rs");
+        assert!(
+            !sources().contains(&buffer_tests),
+            "test-only emit/buffer_tests.rs must not be hashed into translator sources()"
+        );
+    }
+
+    #[test]
+    fn dxil_content_digest_is_length_delimited_and_stage_order_sensitive() {
+        let a = dxil_content_digest(&[b"DXBC_VS", b"DXBC_PS"]);
+        let b = dxil_content_digest(&[b"DXBC_VS", b"DXBC_PS"]);
+        assert_eq!(a, b);
+        assert_ne!(a, dxil_content_digest(&[b"DXBC_PS", b"DXBC_VS"]));
+        assert_ne!(
+            dxil_content_digest(&[b"AB", b"C"]),
+            dxil_content_digest(&[b"A", b"BC"])
+        );
+    }
+}
+

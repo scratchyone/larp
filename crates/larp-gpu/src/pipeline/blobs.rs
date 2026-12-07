@@ -111,6 +111,15 @@ pub(super) fn windows_library_dir() -> Option<PathBuf> {
     Some(native_windows_dir(dir, identity))
 }
 
+/// Scoped cache directory holding `.plib` / `VICBLOB1` entries and rolling
+/// fallback metadata for the active host adapter/driver.
+pub(super) fn scoped_dir() -> Option<PathBuf> {
+    if let Some(dir) = windows_library_dir() {
+        return Some(dir);
+    }
+    store()?.entries.clone()
+}
+
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
 pub(super) struct Store {
@@ -498,6 +507,10 @@ thread_local! {
     /// optional 16-byte key identifying the title pipeline (`Pending::key`).
     static WARMING: std::cell::Cell<(bool, bool, Option<[u8; 16]>)> =
         const { std::cell::Cell::new((false, false, None)) };
+    /// Whether the most recent `unless_on_disk` pass-over happened via an
+    /// ABI-compatible old-gen rolling fallback (meaning the pipeline still
+    /// needs a low-priority background upgrade to the new translator's DXIL).
+    static PASSED_OVER_BY_ROLLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -513,13 +526,28 @@ pub(crate) fn unless_on_disk_keyed<T>(
 ) -> (T, bool) {
     let key = pending_key.and_then(parse_hex_key_16);
     let prev = WARMING.replace((warming, false, key));
+    let prev_rolling = PASSED_OVER_BY_ROLLING.replace(false);
     let made = make();
     let (_, passed, _) = WARMING.replace(prev);
+    let rolling_passed = PASSED_OVER_BY_ROLLING.replace(prev_rolling);
+    // Re-expose rolling_passed on the outer thread-local only when this frame passed over.
+    if passed && rolling_passed {
+        PASSED_OVER_BY_ROLLING.set(true);
+    }
     (made, passed)
 }
 
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
     unless_on_disk_keyed(warming, None, make)
+}
+
+pub(crate) fn take_passed_over_by_rolling() -> bool {
+    PASSED_OVER_BY_ROLLING.replace(false)
+}
+
+pub(crate) fn mark_passed_over_by_rolling() {
+    PASSED_OVER_BY_ROLLING.set(true);
+    mark_passed_over();
 }
 
 pub(crate) fn warming_now() -> bool {
@@ -530,6 +558,73 @@ pub(crate) fn mark_passed_over() {
     let (warming, _, key) = WARMING.get();
     WARMING.set((warming, true, key));
     PASSED_OVER.fetch_add(1, Relaxed);
+}
+
+/// Returns `true` if `name` is already stored in `.plib` (primary or `.prev`)
+/// or in the legacy `VICBLOB1` store for `kind`.
+pub(crate) fn has_on_disk_or_library(name: &str, kind: &str) -> bool {
+    let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    if driver_cache_only(kind_idx) {
+        return false;
+    }
+    if parse_hex_key_16(name)
+        .is_some_and(|id| super::library::has_stored_in_domain(kind != "compute", &id))
+    {
+        return true;
+    }
+    store().is_some_and(|s| s.on_disk(name))
+}
+
+/// Attempts to load an existing cached PSO by `name` from `.plib` (primary or
+/// `.prev`) or legacy `VICBLOB1` without ever invoking a cold driver compile.
+pub(crate) fn try_load_cached_only(
+    name: &str,
+    kind: &str,
+    load: LibraryLoad<'_>,
+    create_with_blob: impl Fn(&[u8]) -> windows::core::Result<ID3D12PipelineState>,
+) -> Option<ID3D12PipelineState> {
+    let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    if driver_cache_only(kind_idx) {
+        return None;
+    }
+    let store_opt = store();
+    if let Some(backend) = super::library::backend()
+        && let Some(name_id) = parse_hex_key_16(name)
+        && let Some((pso, elapsed, _from_blob)) = super::library::try_load_existing_only(
+            backend,
+            name_id,
+            name,
+            kind,
+            &load,
+            || store_opt.map_or(Found::Absent, |s| read(s, name)),
+            &create_with_blob,
+        )
+    {
+        HOW.set("rolling-fallback");
+        COUNTS.with_blob[kind_idx].add(elapsed);
+        LOADED.fetch_add(1, Relaxed);
+        crate::host::trail(|| {
+            format!(
+                "rolling fallback: loaded {} in {:.1} ms",
+                label_now(),
+                elapsed.as_secs_f64() * 1e3
+            )
+        });
+        return Some(pso);
+    }
+    let store = store_opt?;
+    if let Found::Blob(blob) = read(store, name) {
+        let began = Instant::now();
+        let _call = call("load", name);
+        if let Ok(pso) = create_with_blob(&blob) {
+            HOW.set("rolling-fallback");
+            COUNTS.with_blob[kind_idx].add(began.elapsed());
+            COUNTS.blob_bytes[kind_idx].fetch_add(blob.len() as u64, Relaxed);
+            LOADED.fetch_add(1, Relaxed);
+            return Some(pso);
+        }
+    }
+    None
 }
 
 pub(crate) fn pass_over_if_on_disk(name: &str) -> bool {
@@ -1185,14 +1280,16 @@ pub(super) fn write_with_index(
     }
 }
 
-/// Synchronously flushes any dirty pipeline libraries to disk.
+/// Synchronously flushes any dirty pipeline libraries and rolling fallback index to disk.
 pub(crate) fn flush() {
     super::library::flush();
+    super::rolling::flush();
 }
 
-/// Triggers a background flush of any dirty pipeline libraries without blocking.
+/// Triggers a background flush of any dirty pipeline libraries and rolling fallback index without blocking.
 pub(crate) fn flush_soon() {
     super::library::flush_soon();
+    super::rolling::flush_soon();
 }
 
 /// Called once a second by the host's sweep: at most
@@ -1207,8 +1304,9 @@ pub(crate) fn save_soon() {
         return;
     }
     let lib_dirty = super::library::any_dirty();
+    let rolling_dirty = super::rolling::any_dirty();
     let written = COUNTS.written.load(Relaxed);
-    if !lib_dirty && !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !lib_dirty && !rolling_dirty && !super::created::waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
     LAST.store(now, Relaxed);
@@ -1216,13 +1314,20 @@ pub(crate) fn save_soon() {
     if lib_dirty {
         super::library::flush_soon();
     }
+    if rolling_dirty {
+        super::rolling::flush_soon();
+    }
     send(Job::Created);
 }
 
-/// At the end (`end_title`): flushes pipeline libraries synchronously, waits
-/// up to 2 s for the writer's queue to be written, then says the counts.
+/// At the end (`end_title`): flushes pipeline libraries and rolling fallback index
+/// synchronously, applies any scheduled `.plib` compaction rotation, waits up to
+/// 2 s for the writer's queue to be written, then says the counts.
 pub(crate) fn end() {
+    super::rolling::flush();
+    super::library::evaluate_compaction();
     super::library::flush();
+    super::library::apply_compaction_on_end();
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));

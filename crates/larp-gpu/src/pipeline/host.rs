@@ -611,8 +611,252 @@ impl Drop for HostPipeline {
     }
 }
 
+/// Controls whether `HostPipeline::new_with_mode` may serve an ABI-compatible
+/// old-gen PSO from `.plib` while the new-translator DXIL compiles in the background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildMode {
+    Normal,
+    ForceNewGen,
+}
+
+/// Output of [`HostPipeline::new_with_mode`].
+pub(crate) struct BuiltPipeline {
+    pub(crate) host: HostPipeline,
+    /// `true` when `host.pso` was loaded from an ABI-compatible previous-gen
+    /// `.plib` / `VICBLOB1` entry and needs a background rolling upgrade.
+    pub(crate) used_old_gen: bool,
+}
+
+struct OldGenCandidate {
+    plib_name: String,
+    stage_dxils: Vec<Vec<u8>>,
+    stage_shader_keys: Vec<[u8; 32]>,
+    from_legacy_95bc573: bool,
+}
+
+fn root_keys_for_stage(
+    t: &larp_shader::emit::HostShader,
+    visibility: D3D12_SHADER_VISIBILITY,
+    param_keys: &mut Vec<RootParamKey>,
+    sampler_keys: &mut Vec<StaticSamplerKey>,
+) {
+    let dwords = t.user_data_dwords();
+    if dwords > 0 {
+        param_keys.push(RootParamKey::Constants {
+            shader_register: 0,
+            register_space: USER_DATA_SPACE,
+            num_32bit_values: dwords,
+            visibility: visibility.0,
+        });
+    }
+    for (slots, kind) in [
+        (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV),
+        (&t.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV),
+        (&t.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV),
+    ] {
+        for &slot in slots {
+            let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+            let tabled = if uav {
+                !(slot == larp_shader::emit::SLOT_FAULTS
+                    || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+                    || crate::rt::is_positions_slot(slot))
+            } else {
+                kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+            };
+            if tabled {
+                param_keys.push(RootParamKey::Table {
+                    uav,
+                    base_register: u32::from(slot),
+                    register_space: ROOT_CBV_SPACE,
+                    visibility: visibility.0,
+                });
+            } else {
+                param_keys.push(RootParamKey::Descriptor {
+                    kind: kind.0,
+                    shader_register: u32::from(slot),
+                    register_space: ROOT_CBV_SPACE,
+                    visibility: visibility.0,
+                });
+            }
+        }
+    }
+    for (n, s) in t.static_samplers.iter().enumerate() {
+        sampler_keys.push(StaticSamplerKey {
+            filter: s.filter as i32,
+            address: [s.address[0] as i32, s.address[1] as i32, s.address[2] as i32],
+            mip_lod_bias_bits: s.mip_lod_bias.to_bits(),
+            max_anisotropy: s.max_anisotropy,
+            comparison: s.comparison as i32,
+            border: s.border as i32,
+            min_lod_bits: s.min_lod.to_bits(),
+            max_lod_bits: s.max_lod.to_bits(),
+            shader_register: n as u32,
+            register_space: SAMPLER_SPACE,
+            visibility: visibility.0,
+        });
+    }
+}
+
+/// Resolves an ABI-verified previous-gen `.plib` / `VICBLOB1` fallback for a
+/// pipeline whose current-gen DXIL is not yet compiled in `.plib`.
+///
+/// Checks `rolling-fallback.bin` first; if absent (first jump from Rachel's
+/// existing `95bc573` / `bb09b20` cache), probes `shaders/` in O(1) for the
+/// `95bc573` `VSH1` entries and verifies both root-signature equality and
+/// per-pipeline `abi_hash` equality before accepting the fallback.
+#[allow(clippy::too_many_arguments)]
+fn resolve_old_gen_fallback(
+    pending_key_str: Option<&str>,
+    kind: &str,
+    domain_kind: &str,
+    root_blob: &[u8],
+    new_params: &[RootParamKey],
+    new_samplers: &[StaticSamplerKey],
+    state: &str,
+    quad_stage: Option<&Arc<Shader>>,
+    rects: bool,
+    new_abi_hash: [u8; 16],
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+    new_translations: &[&super::Translated],
+) -> Option<OldGenCandidate> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let pending_key = pending_key_str.and_then(super::blobs::parse_hex_key_16)?;
+    // Real stages that came from title containers (excluding synthetic quad_mask_stage).
+    if quad_stage.is_some() {
+        return None;
+    }
+
+    let verify_old_shaders = |old_hosts: Vec<larp_shader::emit::HostShader>,
+                              old_keys: Vec<[u8; 32]>,
+                              expected_plib: Option<&str>,
+                              from_legacy: bool|
+     -> Option<OldGenCandidate> {
+        if old_hosts.len() != stages.len() {
+            return None;
+        }
+        // Verify exact D3D12 root signature equality in memory.
+        let mut old_params = Vec::with_capacity(new_params.len());
+        let mut old_samplers = Vec::with_capacity(new_samplers.len());
+        for (h, &(_, vis, _)) in old_hosts.iter().zip(stages.iter()) {
+            root_keys_for_stage(h, vis, &mut old_params, &mut old_samplers);
+        }
+        if old_params != new_params || old_samplers != new_samplers {
+            super::rolling::METRICS.abi_refused.fetch_add(1, Relaxed);
+            return None;
+        }
+        // Verify exact per-pipeline host ABI equality.
+        let old_stage_abis: Vec<super::rolling::StageAbi<'_>> = old_hosts
+            .iter()
+            .zip(stages.iter())
+            .zip(new_translations.iter())
+            .map(|((h, &(_, _, stage_quad)), t)| super::rolling::StageAbi {
+                stage: h.stage,
+                user_data: &h.user_data,
+                root_cbvs: &h.root_cbvs,
+                root_srvs: &h.root_srvs,
+                root_uavs: &h.root_uavs,
+                root_indexed_views: &h.root_indexed_views,
+                half_views: &h.half_views,
+                half_accesses: h.half_accesses,
+                slot_views: &h.slot_views,
+                threads: t.threads,
+                stores: t.stores,
+                stores_by_address: t.stores_by_address,
+                stores_images: t.stores_images,
+                quad: stage_quad,
+            })
+            .collect();
+        let old_abi_hash = super::rolling::compute_pipeline_abi_hash(
+            kind,
+            root_blob,
+            state,
+            false,
+            rects,
+            &old_stage_abis,
+        );
+        if old_abi_hash != new_abi_hash {
+            super::rolling::METRICS.abi_refused.fetch_add(1, Relaxed);
+            return None;
+        }
+        // Build the exact DXIL stage byte slices (including optional rectangle GS).
+        let mut stage_dxils: Vec<Vec<u8>> = old_hosts.into_iter().map(|h| h.dxil).collect();
+        if rects {
+            let ps = stage_dxils.get(1).map(|v| v.as_slice());
+            let gs = larp_shader::emit::rect_list_gs(&stage_dxils[0], ps).ok()?;
+            stage_dxils.push(gs);
+        }
+        // Compute exact content-addressed `.plib` name for the old-gen DXIL.
+        let dxil_slices: Vec<&[u8]> = if kind == "compute" {
+            vec![stage_dxils[0].as_slice()]
+        } else if kind == "graphics rectangles" {
+            vec![
+                stage_dxils[0].as_slice(),
+                stage_dxils.get(1).map_or(&[][..], |v| v.as_slice()),
+                stage_dxils.get(2).map_or(&[][..], |v| v.as_slice()),
+            ]
+        } else {
+            vec![
+                stage_dxils[0].as_slice(),
+                stage_dxils.get(1).map_or(&[][..], |v| v.as_slice()),
+            ]
+        };
+        let computed_name = super::rolling::content_pso_name(kind, root_blob, &dxil_slices, state);
+        if let Some(exp) = expected_plib
+            && computed_name != exp
+        {
+            return None;
+        }
+        if !super::blobs::has_on_disk_or_library(&computed_name, domain_kind) {
+            return None;
+        }
+        Some(OldGenCandidate {
+            plib_name: computed_name,
+            stage_dxils,
+            stage_shader_keys: old_keys,
+            from_legacy_95bc573: from_legacy,
+        })
+    };
+
+    if let Some(idx) = super::rolling::index() {
+        match idx.lookup(&pending_key, &new_abi_hash) {
+            super::rolling::FallbackLookup::AbiMismatch { .. } => {
+                super::rolling::METRICS.abi_refused.fetch_add(1, Relaxed);
+                return None;
+            }
+            super::rolling::FallbackLookup::Compatible(entry) => {
+                let expected_name = entry.plib_name_hex();
+                if !super::blobs::has_on_disk_or_library(&expected_name, domain_kind) {
+                    return None;
+                }
+                let mut old_hosts = Vec::with_capacity(entry.stage_shader_keys.len());
+                for key in &entry.stage_shader_keys {
+                    old_hosts.push(crate::shader_cache::load_by_key(key)?);
+                }
+                return verify_old_shaders(
+                    old_hosts,
+                    entry.stage_shader_keys,
+                    Some(&expected_name),
+                    false,
+                );
+            }
+            super::rolling::FallbackLookup::Missing => {}
+        }
+    }
+
+    // First-jump migration from Rachel's existing `95bc573` / `bb09b20` shader + `.plib` cache:
+    // O(1) probe per stage in `shaders/` without scanning the directory.
+    let mut legacy_hosts = Vec::with_capacity(stages.len());
+    let mut legacy_keys = Vec::with_capacity(stages.len());
+    for &(shader, _, stage_quad) in stages {
+        let (h, key) = crate::shader_cache::legacy_95bc573_host_shader(shader.container(), stage_quad)?;
+        legacy_hosts.push(h);
+        legacy_keys.push(key);
+    }
+    verify_old_shaders(legacy_hosts, legacy_keys, None, true)
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
-fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<BuiltPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
@@ -626,7 +870,20 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
+    #[allow(dead_code)]
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        Self::new_with_mode(shaders, g, quad, BuildMode::Normal, None).map(|b| b.host)
+    }
+
+    /// Like [`HostPipeline::new`], with rolling shader/PSO upgrade control and
+    /// the title pipeline's invariant `pending_key`.
+    pub(crate) fn new_with_mode(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        mode: BuildMode,
+        pending_key: Option<&str>,
+    ) -> Option<BuiltPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -780,6 +1037,37 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let new_translations: Vec<&super::Translated> = stages
+            .iter()
+            .map(|&(s, _, stage_quad)| translation(s, stage_quad))
+            .collect::<Option<Vec<_>>>()?;
+        let new_stage_abis: Vec<super::rolling::StageAbi<'_>> = new_translations
+            .iter()
+            .zip(stages.iter())
+            .map(|(tr, &(_, _, stage_quad))| super::rolling::StageAbi {
+                stage: tr.host.stage,
+                user_data: &tr.host.user_data,
+                root_cbvs: &tr.host.root_cbvs,
+                root_srvs: &tr.host.root_srvs,
+                root_uavs: &tr.host.root_uavs,
+                root_indexed_views: &tr.host.root_indexed_views,
+                half_views: &tr.host.half_views,
+                half_accesses: tr.host.half_accesses,
+                slot_views: &tr.host.slot_views,
+                threads: tr.threads,
+                stores: tr.stores,
+                stores_by_address: tr.stores_by_address,
+                stores_images: tr.stores_images,
+                quad: stage_quad,
+            })
+            .collect();
+        let new_stage_shader_keys: Option<Vec<[u8; 32]>> = if quad_stage.is_some() {
+            None
+        } else {
+            new_translations.iter().map(|tr| tr.cache_key).collect()
+        };
+        let root_params_ref = param_keys.clone();
+        let root_samplers_ref = sampler_keys.clone();
         let cached_root = match cached_root_signature(
             &host.device,
             RootSignatureKey {
@@ -798,6 +1086,8 @@ impl HostPipeline {
         let root = cached_root.root.clone();
         let root_blob = &cached_root.blob;
         super::probe::root(root_blob);
+        let rolling_allowed =
+            mode == BuildMode::Normal && super::rolling::enabled() && pending_key.is_some();
         // A mesh program over D3D12's output limit, cut to what this
         // pipeline's pixel stage reads.
         let mesh_code = mesh.and_then(|ms| {
@@ -826,7 +1116,116 @@ impl HostPipeline {
                 ..Default::default()
             };
             // SAFETY: `cs` points into `Shader`'s `OnceLock`-cached DXIL bytes alive for this scope.
-            let name = super::blobs::name("compute", root_blob, &[unsafe { code_slice(&cs) }], "");
+            let name = super::rolling::content_pso_name("compute", root_blob, &[unsafe { code_slice(&cs) }], "");
+            let abi_hash = super::rolling::compute_pipeline_abi_hash(
+                "compute",
+                root_blob,
+                "",
+                false,
+                false,
+                &new_stage_abis,
+            );
+            let content_hit = super::blobs::has_on_disk_or_library(&name, "compute");
+            if content_hit {
+                super::rolling::METRICS
+                    .content_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if rolling_allowed
+                && let Some(cand) = resolve_old_gen_fallback(
+                    pending_key,
+                    "compute",
+                    "compute",
+                    root_blob,
+                    &root_params_ref,
+                    &root_samplers_ref,
+                    "",
+                    None,
+                    false,
+                    abi_hash,
+                    &stages,
+                    &new_translations,
+                )
+            {
+                if cand.from_legacy_95bc573 {
+                    super::rolling::record_compiled_or_loaded(
+                        pending_key,
+                        &cand.plib_name,
+                        abi_hash,
+                        super::rolling::DOMAIN_COMPUTE,
+                        cand.stage_shader_keys.clone(),
+                    );
+                }
+                if super::blobs::warming_now() {
+                    super::rolling::METRICS
+                        .fallback_hits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if cand.from_legacy_95bc573 {
+                        super::rolling::METRICS
+                            .legacy_95bc573_hits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    super::blobs::mark_passed_over_by_rolling();
+                    return None;
+                }
+                let old_cs = D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: cand.stage_dxils[0].as_ptr().cast(),
+                    BytecodeLength: cand.stage_dxils[0].len(),
+                };
+                let old_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: borrowed pointer never released by desc.
+                    pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                    CS: old_cs,
+                    ..Default::default()
+                };
+                if let Some(old_pso) = super::blobs::try_load_cached_only(
+                    &cand.plib_name,
+                    "compute",
+                    super::blobs::LibraryLoad::Compute(&host.device, &old_desc),
+                    |cached| unsafe {
+                        host.device.CreateComputePipelineState(
+                            &*with_cached(&old_desc, Some(cached), |d, c| d.CachedPSO = c),
+                        )
+                    },
+                ) {
+                    super::rolling::METRICS
+                        .fallback_hits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if cand.from_legacy_95bc573 {
+                        super::rolling::METRICS
+                            .legacy_95bc573_hits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    crate::host::name(&old_pso, || format!("{shaders:?} (rolling)"));
+                    HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let group_base = bound.first().and_then(|stage| {
+                        let (param, _) = stage.user_data?;
+                        let base = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
+                        let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
+                        Some((param, word.index))
+                    });
+                    return Some(BuiltPipeline {
+                        host: HostPipeline {
+                            compute: true,
+                            mesh: false,
+                            pso: old_pso,
+                            root,
+                            stages: bound,
+                            name: format!("{shaders:?}"),
+                            slots: 0,
+                            inputs: Vec::new(),
+                            rects: false,
+                            state: String::new(),
+                            samples: 1,
+                            sample_mask: u32::MAX,
+                            quad_stage: false,
+                            split_signature: std::sync::OnceLock::new(),
+                            card_name: std::sync::OnceLock::new(),
+                            group_base,
+                        },
+                        used_old_gen: true,
+                    });
+                }
+            }
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -836,6 +1235,15 @@ impl HostPipeline {
                 && !crate::host::on_wine()
             {
                 if super::blobs::pass_over_if_on_disk(&name) {
+                    if let Some(keys) = new_stage_shader_keys {
+                        super::rolling::record_compiled_or_loaded(
+                            pending_key,
+                            &name,
+                            abi_hash,
+                            super::rolling::DOMAIN_COMPUTE,
+                            keys,
+                        );
+                    }
                     return None;
                 }
                 let shader_hash = shaders.first().map_or("<none>", |s| s.hash.as_str());
@@ -844,6 +1252,15 @@ impl HostPipeline {
                 match compile_compute_isolated(shader_hash, &name, &root_blob, unsafe { code_slice(&cs) }) {
                     Ok(Some(blob)) => {
                         super::blobs::record_compiled(&name, "compute", Arc::from(blob), started.elapsed());
+                        if let Some(keys) = new_stage_shader_keys {
+                            super::rolling::record_compiled_or_loaded(
+                                pending_key,
+                                &name,
+                                abi_hash,
+                                super::rolling::DOMAIN_COMPUTE,
+                                keys,
+                            );
+                        }
                         super::blobs::mark_passed_over();
                         return None;
                     }
@@ -865,6 +1282,18 @@ impl HostPipeline {
                     host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                 },
             );
+            if made.is_err() && super::blobs::passed_over() {
+                if let Some(keys) = new_stage_shader_keys {
+                    super::rolling::record_compiled_or_loaded(
+                        pending_key,
+                        &name,
+                        abi_hash,
+                        super::rolling::DOMAIN_COMPUTE,
+                        keys,
+                    );
+                }
+                return None;
+            }
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
@@ -873,6 +1302,15 @@ impl HostPipeline {
                     return None;
                 }
             };
+            if let Some(keys) = new_stage_shader_keys {
+                super::rolling::record_compiled_or_loaded(
+                    pending_key,
+                    &name,
+                    abi_hash,
+                    super::rolling::DOMAIN_COMPUTE,
+                    keys,
+                );
+            }
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -882,23 +1320,26 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
-            return Some(HostPipeline {
-                compute: true,
-                mesh: false,
-                pso,
-                root,
-                stages: bound,
-                name: format!("{shaders:?}"),
-                slots: 0,
-                inputs: Vec::new(),
-                rects: false,
-                state: String::new(),
-                samples: 1,
-                sample_mask: u32::MAX,
-                quad_stage: false,
-                split_signature: std::sync::OnceLock::new(),
-                card_name: std::sync::OnceLock::new(),
-                group_base,
+            return Some(BuiltPipeline {
+                host: HostPipeline {
+                    compute: true,
+                    mesh: false,
+                    pso,
+                    root,
+                    stages: bound,
+                    name: format!("{shaders:?}"),
+                    slots: 0,
+                    inputs: Vec::new(),
+                    rects: false,
+                    state: String::new(),
+                    samples: 1,
+                    sample_mask: u32::MAX,
+                    quad_stage: false,
+                    split_signature: std::sync::OnceLock::new(),
+                    card_name: std::sync::OnceLock::new(),
+                    group_base,
+                },
+                used_old_gen: false,
             });
         }
         let Some(g) = g else {
@@ -932,11 +1373,19 @@ impl HostPipeline {
             let ps = code(1);
             // "triangles": the stream names its topology (`mesh_pipeline`).
             // SAFETY: `ms` and `ps` point into `Shader`'s `OnceLock`-cached DXIL bytes alive for this scope.
-            let name = super::blobs::name(
+            let name = super::rolling::content_pso_name(
                 "mesh triangles",
                 root_blob,
                 &[unsafe { code_slice(&ms) }, unsafe { code_slice(&ps) }],
                 &state,
+            );
+            let abi_hash = super::rolling::compute_pipeline_abi_hash(
+                "mesh triangles",
+                root_blob,
+                &state,
+                quad_stage.is_some(),
+                false,
+                &new_stage_abis,
             );
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
@@ -944,36 +1393,155 @@ impl HostPipeline {
             if std::env::var_os("LARP_TEST_SKIP_COMPUTE_PSO").is_some() {
                 return None;
             }
+            let content_hit = super::blobs::has_on_disk_or_library(&name, "mesh");
+            if content_hit {
+                super::rolling::METRICS
+                    .content_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if rolling_allowed
+                && let Some(cand) = resolve_old_gen_fallback(
+                    pending_key,
+                    "mesh triangles",
+                    "mesh",
+                    root_blob,
+                    &root_params_ref,
+                    &root_samplers_ref,
+                    &state,
+                    quad_stage.as_ref(),
+                    false,
+                    abi_hash,
+                    &stages,
+                    &new_translations,
+                )
+            {
+                if cand.from_legacy_95bc573 {
+                    super::rolling::record_compiled_or_loaded(
+                        pending_key,
+                        &cand.plib_name,
+                        abi_hash,
+                        super::rolling::DOMAIN_GRAPHICS,
+                        cand.stage_shader_keys.clone(),
+                    );
+                }
+                if super::blobs::warming_now() {
+                    super::rolling::METRICS
+                        .fallback_hits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if cand.from_legacy_95bc573 {
+                        super::rolling::METRICS
+                            .legacy_95bc573_hits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    super::blobs::mark_passed_over_by_rolling();
+                    return None;
+                }
+                let old_ms = D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: cand.stage_dxils[0].as_ptr().cast(),
+                    BytecodeLength: cand.stage_dxils[0].len(),
+                };
+                let old_ps = cand.stage_dxils.get(1).map_or(
+                    D3D12_SHADER_BYTECODE::default(),
+                    |b| D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: b.as_ptr().cast(),
+                        BytecodeLength: b.len(),
+                    },
+                );
+                if let Some(old_pso) = mesh_pipeline_cached_only(
+                    &host.device,
+                    &root,
+                    old_ms,
+                    old_ps,
+                    g,
+                    sample_mask,
+                    depth_bounds,
+                    &cand.plib_name,
+                ) {
+                    super::rolling::METRICS
+                        .fallback_hits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if cand.from_legacy_95bc573 {
+                        super::rolling::METRICS
+                            .legacy_95bc573_hits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    crate::host::name(&old_pso, || format!("{shaders:?} (rolling)"));
+                    HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Some(BuiltPipeline {
+                        host: HostPipeline {
+                            compute: false,
+                            mesh: true,
+                            pso: old_pso,
+                            root,
+                            stages: bound,
+                            name: format!("{shaders:?}"),
+                            slots: 0,
+                            inputs: Vec::new(),
+                            rects: false,
+                            state: String::new(),
+                            samples: g.samples.Count.max(1),
+                            sample_mask: g.sample_mask,
+                            quad_stage: quad_stage.is_some(),
+                            split_signature: std::sync::OnceLock::new(),
+                            card_name: std::sync::OnceLock::new(),
+                            group_base: None,
+                        },
+                        used_old_gen: true,
+                    });
+                }
+            }
             let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-                Err(_) if super::blobs::passed_over() => return None,
+                Err(_) if super::blobs::passed_over() => {
+                    if let Some(keys) = new_stage_shader_keys {
+                        super::rolling::record_compiled_or_loaded(
+                            pending_key,
+                            &name,
+                            abi_hash,
+                            super::rolling::DOMAIN_GRAPHICS,
+                            keys,
+                        );
+                    }
+                    return None;
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
                     return None;
                 }
             };
+            if let Some(keys) = new_stage_shader_keys {
+                super::rolling::record_compiled_or_loaded(
+                    pending_key,
+                    &name,
+                    abi_hash,
+                    super::rolling::DOMAIN_GRAPHICS,
+                    keys,
+                );
+            }
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Some(HostPipeline {
-                compute: false,
-                mesh: true,
-                pso,
-                root,
-                stages: bound,
-                name: format!("{shaders:?}"),
-                slots: 0,
-                inputs: Vec::new(),
-                rects: false,
-                state: String::new(),
-                samples: g.samples.Count.max(1),
-                sample_mask: g.sample_mask,
-                quad_stage: quad_stage.is_some(),
-                split_signature: std::sync::OnceLock::new(),
-                card_name: std::sync::OnceLock::new(),
-                group_base: None,
+            return Some(BuiltPipeline {
+                host: HostPipeline {
+                    compute: false,
+                    mesh: true,
+                    pso,
+                    root,
+                    stages: bound,
+                    name: format!("{shaders:?}"),
+                    slots: 0,
+                    inputs: Vec::new(),
+                    rects: false,
+                    state: String::new(),
+                    samples: g.samples.Count.max(1),
+                    sample_mask: g.sample_mask,
+                    quad_stage: quad_stage.is_some(),
+                    split_signature: std::sync::OnceLock::new(),
+                    card_name: std::sync::OnceLock::new(),
+                    group_base: None,
+                },
+                used_old_gen: false,
             });
         }
 
@@ -1029,9 +1597,139 @@ impl HostPipeline {
         // SAFETY: see above.
         let ps_slice = unsafe { code_slice(&desc.PS) };
         let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", root_blob, &[vs_slice, ps_slice, &gs[..]], &state),
-            None => super::blobs::name("graphics", root_blob, &[vs_slice, ps_slice], &state),
+            Some(gs) => super::rolling::content_pso_name("graphics rectangles", root_blob, &[vs_slice, ps_slice, &gs[..]], &state),
+            None => super::rolling::content_pso_name("graphics", root_blob, &[vs_slice, ps_slice], &state),
         };
+        let gfx_kind = if rect_gs.is_some() { "graphics rectangles" } else { "graphics" };
+        let gfx_name = name(rect_gs.as_ref());
+        let gfx_abi_hash = super::rolling::compute_pipeline_abi_hash(
+            gfx_kind,
+            root_blob,
+            &state,
+            quad_stage.is_some(),
+            rect_gs.is_some(),
+            &new_stage_abis,
+        );
+        let content_hit = super::blobs::has_on_disk_or_library(&gfx_name, "graphics");
+        if content_hit {
+            super::rolling::METRICS
+                .content_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if rolling_allowed
+            && let Some(cand) = resolve_old_gen_fallback(
+                pending_key,
+                gfx_kind,
+                "graphics",
+                root_blob,
+                &root_params_ref,
+                &root_samplers_ref,
+                &state,
+                quad_stage.as_ref(),
+                rect_gs.is_some(),
+                gfx_abi_hash,
+                &stages,
+                &new_translations,
+            )
+        {
+            if cand.from_legacy_95bc573 {
+                super::rolling::record_compiled_or_loaded(
+                    pending_key,
+                    &cand.plib_name,
+                    gfx_abi_hash,
+                    super::rolling::DOMAIN_GRAPHICS,
+                    cand.stage_shader_keys.clone(),
+                );
+            }
+            if super::blobs::warming_now() {
+                super::rolling::METRICS
+                    .fallback_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if cand.from_legacy_95bc573 {
+                    super::rolling::METRICS
+                        .legacy_95bc573_hits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                super::blobs::mark_passed_over_by_rolling();
+                return None;
+            }
+            // SAFETY: desc holds borrowed pointers; old_desc replaces only VS/PS/GS with cand's slices.
+            let mut old_desc = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&desc) });
+            old_desc.VS = D3D12_SHADER_BYTECODE {
+                pShaderBytecode: cand.stage_dxils[0].as_ptr().cast(),
+                BytecodeLength: cand.stage_dxils[0].len(),
+            };
+            old_desc.PS = cand.stage_dxils.get(1).map_or(
+                D3D12_SHADER_BYTECODE::default(),
+                |b| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: b.as_ptr().cast(),
+                    BytecodeLength: b.len(),
+                },
+            );
+            old_desc.GS = if rect_gs.is_some() {
+                cand.stage_dxils.get(2).map_or(
+                    D3D12_SHADER_BYTECODE::default(),
+                    |b| D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: b.as_ptr().cast(),
+                        BytecodeLength: b.len(),
+                    },
+                )
+            } else {
+                D3D12_SHADER_BYTECODE::default()
+            };
+            let loaded_old = if depth_bounds {
+                graphics_depth_bounds_pipeline_cached_only(
+                    &host.device,
+                    &root,
+                    &old_desc,
+                    g.depth1(),
+                    &cand.plib_name,
+                )
+            } else {
+                super::blobs::try_load_cached_only(
+                    &cand.plib_name,
+                    "graphics",
+                    super::blobs::LibraryLoad::Graphics(&host.device, &old_desc),
+                    |cached| unsafe {
+                        host.device.CreateGraphicsPipelineState(
+                            &*with_cached(&*old_desc, Some(cached), |d, c| d.CachedPSO = c),
+                        )
+                    },
+                )
+            };
+            if let Some(old_pso) = loaded_old {
+                super::rolling::METRICS
+                    .fallback_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if cand.from_legacy_95bc573 {
+                    super::rolling::METRICS
+                        .legacy_95bc573_hits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                crate::host::name(&old_pso, || format!("{shaders:?} (rolling)"));
+                HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some(BuiltPipeline {
+                    host: HostPipeline {
+                        compute: false,
+                        mesh: false,
+                        pso: old_pso,
+                        root,
+                        stages: bound,
+                        name: format!("{shaders:?}"),
+                        slots: g.slots(),
+                        inputs: g.elements(),
+                        rects: rect_gs.is_some(),
+                        samples: g.samples.Count.max(1),
+                        sample_mask: g.sample_mask,
+                        quad_stage: quad_stage.is_some(),
+                        split_signature: std::sync::OnceLock::new(),
+                        card_name: std::sync::OnceLock::new(),
+                        group_base: None,
+                        state: String::new(),
+                    },
+                    used_old_gen: true,
+                });
+            }
+        }
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
@@ -1051,9 +1749,20 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut final_name = gfx_name;
+        let mut final_abi_hash = gfx_abi_hash;
+        let mut made = make(&desc, &final_name);
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+            if let Some(keys) = new_stage_shader_keys {
+                super::rolling::record_compiled_or_loaded(
+                    pending_key,
+                    &final_name,
+                    final_abi_hash,
+                    super::rolling::DOMAIN_GRAPHICS,
+                    keys,
+                );
+            }
             return None;
         }
         if made.is_err() && rect_gs.is_some() {
@@ -1062,7 +1771,16 @@ impl HostPipeline {
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None));
+            final_name = name(None);
+            final_abi_hash = super::rolling::compute_pipeline_abi_hash(
+                "graphics",
+                root_blob,
+                &state,
+                quad_stage.is_some(),
+                false,
+                &new_stage_abis,
+            );
+            made = make(&desc, &final_name);
         }
         let pso = match made {
             Ok(pso) => pso,
@@ -1072,6 +1790,15 @@ impl HostPipeline {
                 return None;
             }
         };
+        if let Some(keys) = new_stage_shader_keys {
+            super::rolling::record_compiled_or_loaded(
+                pending_key,
+                &final_name,
+                final_abi_hash,
+                super::rolling::DOMAIN_GRAPHICS,
+                keys,
+            );
+        }
         tracing::trace!(?shaders, "host pipeline: made");
         crate::host::name(&pso, || format!("{shaders:?}"));
         HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1085,50 +1812,53 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
-        Some(HostPipeline {
-            compute: false,
-            mesh: false,
-            pso,
-            root,
-            stages: bound,
-            name: format!("{shaders:?}"),
-            slots: g.slots(),
-            inputs: g.elements(),
-            rects: rect_gs.is_some(),
-            samples: g.samples.Count.max(1),
-            sample_mask: g.sample_mask,
-            quad_stage: quad_stage.is_some(),
-            split_signature: std::sync::OnceLock::new(),
-            card_name: std::sync::OnceLock::new(),
-            group_base: None,
-            state: {
-                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
-                let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+        Some(BuiltPipeline {
+            host: HostPipeline {
+                compute: false,
+                mesh: false,
+                pso,
+                root,
+                stages: bound,
+                name: format!("{shaders:?}"),
+                slots: g.slots(),
+                inputs: g.elements(),
+                rects: rect_gs.is_some(),
+                samples: g.samples.Count.max(1),
+                sample_mask: g.sample_mask,
+                quad_stage: quad_stage.is_some(),
+                split_signature: std::sync::OnceLock::new(),
+                card_name: std::sync::OnceLock::new(),
+                group_base: None,
+                state: {
+                    let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
+                    let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+                        format!(
+                            "fail {} depth-fail {} pass {} func {}",
+                            f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+                        )
+                    };
+                    let bounds = if depth_bounds { " bounds true" } else { "" };
                     format!(
-                        "fail {} depth-fail {} pass {} func {}",
-                        f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+                        "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+                        d.DepthEnable.as_bool(),
+                        d.DepthWriteMask.0,
+                        d.DepthFunc.0,
+                        d.StencilEnable.as_bool(),
+                        d.StencilReadMask,
+                        d.StencilWriteMask,
+                        face(&d.FrontFace),
+                        face(&d.BackFace),
+                        r.CullMode.0,
+                        r.FrontCounterClockwise.as_bool(),
+                        b.BlendEnable.as_bool(),
+                        b.SrcBlend.0,
+                        b.DestBlend.0,
+                        b.BlendOp.0,
+                        b.RenderTargetWriteMask
                     )
-                };
-                let bounds = if depth_bounds { " bounds true" } else { "" };
-                format!(
-                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
-                    d.DepthEnable.as_bool(),
-                    d.DepthWriteMask.0,
-                    d.DepthFunc.0,
-                    d.StencilEnable.as_bool(),
-                    d.StencilReadMask,
-                    d.StencilWriteMask,
-                    face(&d.FrontFace),
-                    face(&d.BackFace),
-                    r.CullMode.0,
-                    r.FrontCounterClockwise.as_bool(),
-                    b.BlendEnable.as_bool(),
-                    b.SrcBlend.0,
-                    b.DestBlend.0,
-                    b.BlendOp.0,
-                    b.RenderTargetWriteMask
-                )
+                },
             },
+            used_old_gen: false,
         })
     }
 }
@@ -1344,6 +2074,169 @@ fn mesh_pipeline(
         stream_pipeline(device, &mut stream, name, "mesh")
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
+    }
+}
+
+fn stream_pipeline_cached_only<S>(
+    device: &ID3D12Device,
+    stream: &mut S,
+    name: &str,
+    kind: &str,
+) -> Option<ID3D12PipelineState> {
+    use windows::core::Interface;
+    #[repr(C)]
+    struct Cached<S> {
+        stream: std::mem::ManuallyDrop<S>,
+        cached: Sub<D3D12_CACHED_PIPELINE_STATE>,
+    }
+    let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+        SizeInBytes: size_of::<S>(),
+        pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
+    };
+    let device_base = device;
+    let device = device.cast::<ID3D12Device2>().ok()?;
+    super::blobs::try_load_cached_only(
+        name,
+        kind,
+        super::blobs::LibraryLoad::Stream(device_base, desc),
+        |cached| {
+            let mut with = Cached {
+                // SAFETY: subobjects of plain data and borrowed pointers, never dropped.
+                stream: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&*stream) }),
+                cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(Some(cached))),
+            };
+            let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                SizeInBytes: size_of::<Cached<S>>(),
+                pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
+            };
+            // SAFETY: stream pointers and cached blob outlive this call.
+            unsafe { device.CreatePipelineState(&desc) }
+        },
+    )
+}
+
+fn graphics_depth_bounds_pipeline_cached_only(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    depth: D3D12_DEPTH_STENCIL_DESC1,
+    name: &str,
+) -> Option<ID3D12PipelineState> {
+    use windows::core::Interface;
+    #[repr(C)]
+    struct Stream {
+        root: Sub<*mut std::ffi::c_void>,
+        vs: Sub<D3D12_SHADER_BYTECODE>,
+        ps: Sub<D3D12_SHADER_BYTECODE>,
+        blend: Sub<D3D12_BLEND_DESC>,
+        mask: Sub<u32>,
+        raster: Sub<D3D12_RASTERIZER_DESC>,
+        depth: Sub<D3D12_DEPTH_STENCIL_DESC1>,
+        input: Sub<D3D12_INPUT_LAYOUT_DESC>,
+        strip_cut: Sub<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>,
+        topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+        targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+        dsv: Sub<DXGI_FORMAT>,
+        samples: Sub<DXGI_SAMPLE_DESC>,
+    }
+    #[repr(C)]
+    struct StreamGs {
+        base: Stream,
+        gs: Sub<D3D12_SHADER_BYTECODE>,
+    }
+    let targets = D3D12_RT_FORMAT_ARRAY {
+        RTFormats: d.RTVFormats,
+        NumRenderTargets: d.NumRenderTargets,
+    };
+    let base = Stream {
+        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+        vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, d.VS),
+        ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, d.PS),
+        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, d.BlendState),
+        mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, d.SampleMask),
+        raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, d.RasterizerState),
+        depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
+        input: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, d.InputLayout),
+        strip_cut: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, d.IBStripCutValue),
+        topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, d.PrimitiveTopologyType),
+        targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
+        dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, d.DSVFormat),
+        samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, d.SampleDesc),
+    };
+    if d.GS.pShaderBytecode.is_null() {
+        let mut stream = base;
+        stream_pipeline_cached_only(device, &mut stream, name, "graphics")
+    } else {
+        let mut stream = StreamGs {
+            base,
+            gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
+        };
+        stream_pipeline_cached_only(device, &mut stream, name, "graphics")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mesh_pipeline_cached_only(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    ms: D3D12_SHADER_BYTECODE,
+    ps: D3D12_SHADER_BYTECODE,
+    g: &GraphicsState,
+    sample_mask: u32,
+    depth_bounds: bool,
+    name: &str,
+) -> Option<ID3D12PipelineState> {
+    use windows::core::Interface;
+    #[repr(C)]
+    struct Stream<D> {
+        root: Sub<*mut std::ffi::c_void>,
+        ms: Sub<D3D12_SHADER_BYTECODE>,
+        ps: Sub<D3D12_SHADER_BYTECODE>,
+        blend: Sub<D3D12_BLEND_DESC>,
+        mask: Sub<u32>,
+        raster: Sub<D3D12_RASTERIZER_DESC>,
+        depth: Sub<D>,
+        targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+        dsv: Sub<DXGI_FORMAT>,
+        samples: Sub<DXGI_SAMPLE_DESC>,
+        topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+    }
+    if depth_bounds {
+        let mut stream = Stream {
+            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+            ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
+            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
+            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
+            dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
+            samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
+            topology: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            ),
+        };
+        stream_pipeline_cached_only(device, &mut stream, name, "mesh")
+    } else {
+        let mut stream = Stream {
+            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+            ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
+            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth),
+            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
+            dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
+            samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
+            topology: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            ),
+        };
+        stream_pipeline_cached_only(device, &mut stream, name, "mesh")
     }
 }
 
