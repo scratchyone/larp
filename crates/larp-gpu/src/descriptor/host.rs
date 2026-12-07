@@ -1969,7 +1969,9 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            if !self.sampler {
+                self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -2057,8 +2059,29 @@ impl HostHeap {
             if !skip_keep_none {
                 self.keep(index, kept.flatten());
             }
+            if self.sampler {
+                self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Release);
+            }
         }
         Some(view)
+    }
+
+    /// Lock-free fast check for a sampler descriptor slot already mirrored from
+    /// the current record key; falls back to [`HostHeap::mirror`] on miss.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    pub(crate) fn mirror_sampler_fast(&self, index: u32, handle: u64) {
+        if !self.sampler || index >= self.count {
+            let _ = self.mirror(index, handle, false);
+            return;
+        }
+        let [tag, i, generation] = super::read_record::<3>(handle);
+        if tag == VIEW_TAG {
+            let key = u64::from(generation) << 32 | u64::from(i);
+            if key != 0 && self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == key {
+                return;
+            }
+        }
+        let _ = self.mirror(index, handle, false);
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no

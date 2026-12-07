@@ -595,6 +595,8 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
+    pub(crate) group_base: Option<(u32, u32)>,
 }
 
 static HOST_PIPELINES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -874,6 +876,12 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let group_base = bound.first().and_then(|stage| {
+                let (param, _) = stage.user_data?;
+                let base = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
+                let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
+                Some((param, word.index))
+            });
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -890,6 +898,7 @@ impl HostPipeline {
                 quad_stage: false,
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
+                group_base,
             });
         }
         let Some(g) = g else {
@@ -964,6 +973,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
+                group_base: None,
             });
         }
 
@@ -1090,6 +1100,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             split_signature: std::sync::OnceLock::new(),
             card_name: std::sync::OnceLock::new(),
+            group_base: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

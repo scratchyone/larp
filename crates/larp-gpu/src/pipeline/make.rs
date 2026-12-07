@@ -913,6 +913,12 @@ pub(crate) fn is_made(p: &Pending) -> bool {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
+    if p.asked.load(Ordering::Relaxed) != u64::MAX
+        && p.noted.load(Ordering::Relaxed)
+        && let Some(hp) = p.get_made()
+    {
+        return Some(hp);
+    }
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX {
         let _ = p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
