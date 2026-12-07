@@ -1385,6 +1385,12 @@ fn halton(index: i32, base: i32) -> f32 {
     result
 }
 
+/// FSR/DLSS recommended Halton jitter phase count (`ffxFsr2GetJitterPhaseCount`,
+/// NVIDIA DLSS 310.9.16 §3.7.2): `ceil(8 * (display / render)^2)`.
+fn jitter_phase_count(render: u32, display: u32) -> i32 {
+    (8.0f32 * (display as f32 / render as f32).powf(2.0)).ceil() as i32
+}
+
 /// `ffxQuery(context, description)`: on an FSR context the runtime's
 /// answer ([`crate::fsr::query`]), else answered here.
 pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
@@ -1419,8 +1425,8 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // As FSR: ceil(8 * (display / render)^2).
+            let count = jitter_phase_count(render, display);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1949,8 +1955,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 #[cfg(test)]
 mod tests {
     use super::{
-        ExactAspect, History, PRESET_BY_MODE, PRESET_K, PRESET_M, bias_mask_on_from, parse_exact_aspect, parse_preset,
-        perf_quality, plan_reactive_transition, render_size_for, sanitize_jitter, sanitize_mv_scale, sanitize_scalars,
+        ExactAspect, History, PRESET_BY_MODE, PRESET_K, PRESET_M, bias_mask_on_from, jitter_phase_count,
+        parse_exact_aspect, parse_preset, perf_quality, plan_reactive_transition, render_size_for, sanitize_jitter,
+        sanitize_mv_scale, sanitize_scalars,
     };
 
     const NGX_SUCCESS: u32 = 1;
@@ -2058,6 +2065,16 @@ mod tests {
         assert_eq!(plan_reactive_transition(true, true, crate::ffx::STATE_COMPUTE_READ), None);
         assert_eq!(plan_reactive_transition(true, true, crate::ffx::STATE_UNORDERED_ACCESS), Some(0x8));
         assert_eq!(plan_reactive_transition(true, true, 1 << 31), None);
+    }
+
+    #[test]
+    fn jitter_phase_count_matches_ffx_ceil_formula() {
+        assert_eq!(jitter_phase_count(3840, 3840), 8);
+        assert_eq!(jitter_phase_count(2560, 3840), 18);
+        assert_eq!(jitter_phase_count(1920, 3840), 32);
+        // Exact-16:9 16-px render sizes round UP (ceil) per ffxFsr2GetJitterPhaseCount.
+        assert_eq!(jitter_phase_count(2048, 3840), 29);
+        assert_eq!(jitter_phase_count(1792, 3840), 37);
     }
 }
 
