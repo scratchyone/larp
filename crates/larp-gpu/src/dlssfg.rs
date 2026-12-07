@@ -810,8 +810,6 @@ struct InputCopies {
 struct Inputs {
     copies: Arc<InputCopies>,
     render: [u32; 2],
-    /// Upscaled output dimensions of the dispatch (for display-aspect projection).
-    upscale: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
     vectors_scale: [f32; 2],
@@ -825,10 +823,10 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-/// Multi-frame ring of depth/MV copies (`sl::MAX_FRAMES_IN_FLIGHT == 6`), so
-/// frame N+1's `CopyResource` never overwrites frame N's tagged buffers while
-/// Streamline DLSS-G or NGX FG is still consuming them.
-const INPUT_RING_SLOTS: usize = 6;
+/// Multi-frame ring of depth/MV copies (8 slots > 5 Streamline-kept presents +
+/// pending/submitted frames), so frame N+1's `CopyResource` never overwrites
+/// frame N's tagged buffers while Streamline DLSS-G or NGX FG is reading them.
+const INPUT_RING_SLOTS: usize = 8;
 
 struct InputRing {
     made_for: [(u64, u32, i32); 2],
@@ -991,7 +989,6 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let inputs = Inputs {
         copies,
         render: d.render,
-        upscale: d.upscale,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
         jitter: d.jitter,
@@ -2766,8 +2763,10 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
         return None;
     }
-    let aspect_size = if inputs.upscale.contains(&0) { inputs.render } else { inputs.upscale };
-    let Some(projection) = StreamlineProjection::new(inputs.planes, inputs.fov, aspect_size, inputs.depth_inverted) else {
+    // Match StreamlineSample.cpp (`m_RenderingRectSize.x / m_RenderingRectSize.y`)
+    // so `cameraAspectRatio` and `cameraViewToClip` stay consistent with the
+    // tagged depth/MV buffer geometry.
+    let Some(projection) = StreamlineProjection::new(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted) else {
         NO_CAMERA.fetch_add(1, Relaxed);
         return None;
     };

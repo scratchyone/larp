@@ -724,10 +724,21 @@ struct State {
     dynamic_offered: bool,
     /// Whether `enable_user_interface_recomposition` was set on the last options call.
     ui_recomp: bool,
+    /// Back-buffer size given on the last `slDLSSGSetOptions` call.
+    color_size: [u32; 2],
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+}
+
+fn tag_backbuffer_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SL_TAG_BACKBUFFER")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    })
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -919,18 +930,19 @@ pub(crate) fn before_present(
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size, [0, 0], false);
+        switch(functions, state, false, wanted, size, false);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, wanted, size, [0, 0], false);
+        switch(functions, state, false, wanted, size, false);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
     let has_hudless = hudless.is_some();
     let has_ui = ui_color.is_some();
+    let tag_bb = tag_backbuffer_enabled();
     let tagged = inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
@@ -949,16 +961,17 @@ pub(crate) fn before_present(
             Some(r) => abi::ResourceTag::new(r, kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
             None => abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
         };
-        let tags = [
+        let mut tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             optional(bare.as_mut(), abi::BUFFER_HUDLESS_COLOR),
             optional(ui.as_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA),
-            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::ONLY_VALID_NOW, abi::Extent::sized(size)),
         ];
+        let tag_count = if tag_bb { 5 } else { 4 };
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
-        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_mut_ptr(), tag_count, std::ptr::null_mut()) };
         if code != 0 {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
@@ -988,25 +1001,24 @@ pub(crate) fn before_present(
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
         let tags = [
-            abi::BUFFER_DEPTH,
-            abi::BUFFER_MOTION_VECTORS,
-            abi::BUFFER_HUDLESS_COLOR,
-            abi::BUFFER_UI_COLOR_AND_ALPHA,
-            abi::BUFFER_BACKBUFFER,
-        ]
-        .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::ONLY_VALID_NOW, abi::Extent::sized(size)),
+        ];
+        let tag_count = if tag_bb { 5 } else { 4 };
         // SAFETY: null tags.
-        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tag_count, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
-    let mvec_depth = inputs.as_ref().map_or([0, 0], |f| f.render);
     if let Some(f) = inputs {
         state.kept.push(Box::new((f.keep, hudless, ui_color)));
-        while state.kept.len() > 4 {
+        while state.kept.len() > 5 {
             state.kept.remove(0);
         }
     }
-    switch(functions, state, tagged, wanted, size, mvec_depth, has_hudless && has_ui);
+    switch(functions, state, tagged, wanted, size, has_hudless && has_ui);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
@@ -1018,7 +1030,6 @@ fn switch(
     on: bool,
     wanted: u32,
     size: [u32; 2],
-    mvec_depth: [u32; 2],
     ui_recomp: bool,
 ) {
     let Some(set_options) = functions.dlssg_set_options else { return };
@@ -1028,8 +1039,6 @@ fn switch(
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
         options.num_back_buffers = buffers();
-        options.mvec_depth_width = mvec_depth[0];
-        options.mvec_depth_height = mvec_depth[1];
         options.color_width = size[0];
         options.color_height = size[1];
         let mut s = abi::DlssgState::default();
@@ -1071,6 +1080,7 @@ fn switch(
         && dynamic == state.dynamic
         && target == state.target
         && ui_recomp == state.ui_recomp
+        && (!on || size == state.color_size)
     {
         return;
     }
@@ -1084,8 +1094,6 @@ fn switch(
         options.dynamic_target_frame_rate = if mode == abi::DLSSG_DYNAMIC { f32::from_bits(target) } else { 0.0 };
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = buffers();
-        options.mvec_depth_width = mvec_depth[0];
-        options.mvec_depth_height = mvec_depth[1];
         options.color_width = size[0];
         options.color_height = size[1];
         options.enable_user_interface_recomposition = abi::boolean(ui_recomp);
@@ -1118,6 +1126,7 @@ fn switch(
         state.dynamic = dynamic;
         state.target = target;
         state.ui_recomp = ui_recomp;
+        state.color_size = if on { size } else { [0, 0] };
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -1163,6 +1172,7 @@ fn switch(
                 state.dynamic = false;
                 state.target = 0;
                 state.ui_recomp = ui_recomp;
+                state.color_size = size;
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
                 return;
@@ -1224,6 +1234,7 @@ pub(crate) fn resizing() {
         s.dynamic = false;
         s.target = 0;
         s.ui_recomp = false;
+        s.color_size = [0, 0];
         s.previous_sizes = None;
         FG_PER.store(1, Relaxed);
     }
