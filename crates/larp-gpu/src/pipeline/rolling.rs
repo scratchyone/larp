@@ -375,7 +375,12 @@ impl FallbackIndex {
                         );
                     }
                 },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    tracing::info!(
+                        path = %path.display(),
+                        "rolling shaders: active (no rolling-fallback.bin yet; probing legacy 95bc573 shader cache)"
+                    );
+                }
                 Err(e) => {
                     tracing::warn!(
                         error = %e,

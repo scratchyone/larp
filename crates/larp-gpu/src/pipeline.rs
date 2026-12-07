@@ -1072,7 +1072,7 @@ mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
-mod library;
+pub(crate) mod library;
 mod make;
 mod probe;
 mod rolling;

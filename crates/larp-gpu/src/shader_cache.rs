@@ -188,18 +188,38 @@ pub(crate) fn legacy_95bc573_host_shader(
     let id = if quad { "shader-quad-mask.dxil" } else { "shader.dxil" };
     let wave32 = larp_shader::emit::host_uses_wave32();
     let rules = larp_shader::emit::rules_for(container);
-    let differs_diag = larp_shader::emit::differs_by_diagnostics(container);
+    probe_legacy_host_shader_in(cache, builds, id, wave32, &rules, container)
+}
+
+pub(crate) fn probe_legacy_host_shader_in(
+    cache: &Cache,
+    builds: &[[u8; 32]],
+    id: &'static str,
+    wave32: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+) -> Option<(HostShader, [u8; 32])> {
+    let zero_rules = [0u8; 32];
     for build in builds {
         // Check non-diagnostics entry first (covers plain release bin-95bc573 / bin-d356c7d
         // and every shader where diagnostics does not alter emitted DXIL).
-        if let Some(hit) = lookup_with_build_in(cache, id, build, wave32, false, &rules, container) {
+        if let Some(hit) = lookup_with_build_in(cache, id, build, wave32, false, rules, container) {
             return Some(hit);
         }
-        // If this shader differs under `--features diagnostics` (bin-bb09b20), check that key too.
-        if differs_diag
-            && let Some(hit) = lookup_with_build_in(cache, id, build, wave32, true, &rules, container)
-        {
+        // Also check diagnostics=true unconditionally on miss (covers jumping from a
+        // `--features diagnostics` cache like bin-129bd95/bin-bb09b20 even from a plain build).
+        if let Some(hit) = lookup_with_build_in(cache, id, build, wave32, true, rules, container) {
             return Some(hit);
+        }
+        // If a `by_hash.rs` lowering rule was added after 95bc573 (e.g. `uint_buffer`),
+        // its 95bc573 cache entry used `[0u8; 32]` rules — probe that fallback too.
+        if *rules != zero_rules {
+            if let Some(hit) = lookup_with_build_in(cache, id, build, wave32, false, &zero_rules, container) {
+                return Some(hit);
+            }
+            if let Some(hit) = lookup_with_build_in(cache, id, build, wave32, true, &zero_rules, container) {
+                return Some(hit);
+            }
         }
     }
     None

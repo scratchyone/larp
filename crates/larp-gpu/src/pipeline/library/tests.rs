@@ -1232,3 +1232,70 @@ fn native_windows_pipeline_library_roundtrip_migration_and_concurrency() {
     let _ = D3D12_ERROR_ADAPTER_NOT_FOUND;
     let _ = D3D12_ERROR_INVALID_REDIST;
 }
+
+#[test]
+fn windy_real_plib_header_geometry_round_trips_exact_byte_sizes() {
+    // Exact byte sizes observed on windy (compute.plib 14,450,180 B, stored=258;
+    // graphics.plib 36,426 B, stored=7; warm_count=0).
+    for &(blob_len, stored_count, expected_total) in &[
+        (14_445_924usize, 258usize, 14_450_180usize),
+        (36_186usize, 7usize, 36_426usize),
+    ] {
+        let blob: Vec<u8> = (0..blob_len).map(|i| ((i * 31) ^ 0xA5) as u8).collect();
+        let stored: Vec<[u8; 16]> = (0..stored_count)
+            .map(|i| {
+                let mut id = [0u8; 16];
+                id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                id
+            })
+            .collect();
+        let encoded = encode_library(&blob, &stored, &[], None);
+        assert_eq!(encoded.len(), expected_total);
+        let decoded = decode_library(&encoded).expect("valid VICPLIB1 header + checksums");
+        assert_eq!(decoded.header.d3d_blob_len as usize, blob_len);
+        assert_eq!(decoded.header.stored_count as usize, stored_count);
+        assert_eq!(decoded.header.warm_count, 0);
+        assert_eq!(decoded.d3d_blob.len(), blob_len);
+        assert_eq!(decoded.d3d_blob, blob.as_slice());
+        assert_eq!(decoded.stored_names.len(), stored_count);
+    }
+}
+
+#[test]
+fn preserve_rejected_file_saves_original_plib_and_never_clobbers_larger_backup() {
+    let dir = std::env::temp_dir().join(format!("larp-plib-preserve-rejected-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let plib_path = dir.join(COMPUTE_FILE);
+    let rejected_path = dir.join(format!("{COMPUTE_FILE}.rejected"));
+
+    // Write a 36,426-byte valid VICPLIB1 file (exact graphics.plib size on windy).
+    let stored: Vec<[u8; 16]> = (1u8..=7).map(|k| [k; 16]).collect();
+    let original = encode_library(&vec![0x5Au8; 36_186], &stored, &[], None);
+    assert_eq!(original.len(), 36_426);
+    std::fs::write(&plib_path, &original).unwrap();
+
+    // First refusal renames compute.plib -> compute.plib.rejected intact.
+    let saved = preserve_rejected_file(&dir, COMPUTE_FILE)
+        .expect("rename succeeds")
+        .expect("file existed");
+    assert_eq!(saved, rejected_path);
+    assert!(!plib_path.exists());
+    assert_eq!(std::fs::read(&rejected_path).unwrap(), original);
+
+    // Second refusal with a smaller file MUST NOT clobber the larger compute.plib.rejected!
+    let smaller = encode_library(&vec![0x11u8; 256], &[[2u8; 16]; 1], &[], None);
+    std::fs::write(&plib_path, &smaller).unwrap();
+    let saved2 = preserve_rejected_file(&dir, COMPUTE_FILE)
+        .expect("secondary rename succeeds")
+        .expect("file existed");
+    assert_ne!(saved2, rejected_path);
+    assert_eq!(
+        std::fs::read(&rejected_path).unwrap(),
+        original,
+        "larger .plib.rejected backup must remain untouched"
+    );
+    assert_eq!(std::fs::read(&saved2).unwrap(), smaller);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

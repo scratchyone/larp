@@ -1941,6 +1941,8 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+        let mut batch_passed_from = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+        let mut last_rolling_log_made: u64 = 0;
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
@@ -1972,8 +1974,24 @@ fn progress() {
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
-            let loading_cache = loaded > 0 && loaded >= compiled;
+            let passed_over = super::blobs::PASSED_OVER.load(Ordering::Relaxed).saturating_sub(batch_passed_from);
+            let loading_cache = (loaded + passed_over) > 0 && (loaded + passed_over) >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
+            if hold && made >= last_rolling_log_made + 5_000 {
+                last_rolling_log_made = made;
+                tracing::info!(
+                    made,
+                    of,
+                    loaded,
+                    passed_over,
+                    compiled,
+                    rolling_content_hits = super::rolling::METRICS.content_hits.load(Ordering::Relaxed),
+                    rolling_fallback_hits = super::rolling::METRICS.fallback_hits.load(Ordering::Relaxed),
+                    rolling_legacy_95bc573_hits = super::rolling::METRICS.legacy_95bc573_hits.load(Ordering::Relaxed),
+                    rolling_abi_refused = super::rolling::METRICS.abi_refused.load(Ordering::Relaxed),
+                    "rolling shaders: menu-hold progress"
+                );
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
@@ -1986,6 +2004,10 @@ fn progress() {
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                        rolling_content_hits = super::rolling::METRICS.content_hits.load(Ordering::Relaxed),
+                        rolling_fallback_hits = super::rolling::METRICS.fallback_hits.load(Ordering::Relaxed),
+                        rolling_legacy_95bc573_hits = super::rolling::METRICS.legacy_95bc573_hits.load(Ordering::Relaxed),
+                        rolling_abi_refused = super::rolling::METRICS.abi_refused.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
@@ -1998,6 +2020,7 @@ fn progress() {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                    batch_passed_from = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }

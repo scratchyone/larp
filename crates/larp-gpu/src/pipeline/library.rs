@@ -33,7 +33,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
 };
-use windows::core::{HRESULT, Interface, PCWSTR};
+use windows::core::{HRESULT, Interface, PCWSTR, w};
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
@@ -472,11 +473,101 @@ enum PrewarmState {
     Mapped(LoadedMapping),
 }
 
+#[allow(dead_code)]
+enum LibraryBacking {
+    Mapped(MappedFile),
+    Owned(Vec<u8>),
+}
+
 struct LiveLibrary {
     lib1: Option<ID3D12PipelineLibrary1>,
     lib: ID3D12PipelineLibrary,
-    // Declared last so `lib1` and `lib` are released BEFORE `_mapping` unmaps.
-    _mapping: Option<MappedFile>,
+    // Declared last so `lib1` and `lib` are released BEFORE backing memory drops.
+    _backing: Option<LibraryBacking>,
+}
+
+/// Returns the loaded `D3D12Core.dll` path and `VS_FIXEDFILEINFO` version (if available),
+/// so logs immediately distinguish Agility SDK 1.620.x from Windows System32 inbox D3D12Core.
+pub(crate) fn d3d12core_info() -> String {
+    // SAFETY: queries the already-loaded D3D12Core.dll module handle and path.
+    let Ok(module) = (unsafe { GetModuleHandleW(w!("D3D12Core.dll")) }) else {
+        return "D3D12Core.dll not loaded".to_owned();
+    };
+    let mut buf = [0u16; 520];
+    let len = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
+    if len == 0 || len >= buf.len() {
+        return "D3D12Core.dll (path unavailable)".to_owned();
+    }
+    let path = String::from_utf16_lossy(&buf[..len]);
+    let ver = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| pe_fixed_file_version(&bytes))
+        .map_or_else(|| "unknown".to_owned(), |(a, b, c, d)| format!("{a}.{b}.{c}.{d}"));
+    format!("{path} ({ver})")
+}
+
+fn pe_fixed_file_version(dll: &[u8]) -> Option<(u16, u16, u16, u16)> {
+    let sig = 0xFEEF_04BD_u32.to_le_bytes();
+    let at = dll.windows(4).position(|w| w == sig)?;
+    let ms = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
+    let ls = u32::from_le_bytes(dll.get(at + 12..at + 16)?.try_into().ok()?);
+    Some(((ms >> 16) as u16, (ms & 0xffff) as u16, (ls >> 16) as u16, (ls & 0xffff) as u16))
+}
+
+/// Safely preserves a refused/unreadable `.plib` file on disk by renaming it to
+/// `<file>.rejected` (never clobbering an existing larger `.rejected` backup).
+pub(super) fn preserve_rejected_file(dir: &Path, file_name: &str) -> std::io::Result<Option<PathBuf>> {
+    let src = dir.join(file_name);
+    let src_len = match std::fs::metadata(&src) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let default_dst = dir.join(format!("{file_name}.rejected"));
+    let dst = match std::fs::metadata(&default_dst) {
+        Ok(m) if m.len() >= src_len => {
+            // Keep the larger existing `.rejected` backup intact; preserve this file beside it.
+            let pid = std::process::id();
+            dir.join(format!("{file_name}.rejected.{pid}"))
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(&default_dst);
+            default_dst
+        }
+        Err(_) => default_dst,
+    };
+    if dst.exists() {
+        let _ = std::fs::remove_file(&dst);
+    }
+    std::fs::rename(&src, &dst)?;
+    Ok(Some(dst))
+}
+
+/// Attempts `CreatePipelineLibrary` on the zero-copy mmap slice first; if the driver/runtime
+/// refuses it (e.g. `E_INVALIDARG` on a `PAGE_READONLY` file mapping), copies the blob to
+/// an owned heap buffer and retries once before returning the error.
+fn open_library_with_fallback(
+    device1: &ID3D12Device1,
+    loaded: LoadedMapping,
+) -> Result<(ID3D12PipelineLibrary, LibraryBacking, bool), (windows::core::Error, Option<windows::core::Error>, usize)> {
+    let blob_len = loaded.d3d_blob().len();
+    // SAFETY: `loaded.d3d_blob()` is 128-byte aligned and outlives `lib` inside `LibraryBacking::Mapped`.
+    match unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(loaded.d3d_blob()) } {
+        Ok(lib) => Ok((lib, LibraryBacking::Mapped(loaded.mapping), false)),
+        Err(first_err) => {
+            if blob_len == 0 {
+                drop(loaded);
+                return Err((first_err, None, 0));
+            }
+            let heap_blob = loaded.d3d_blob().to_vec();
+            drop(loaded);
+            // SAFETY: `heap_blob` is owned heap memory kept alive inside `LibraryBacking::Owned`.
+            match unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&heap_blob) } {
+                Ok(lib) => Ok((lib, LibraryBacking::Owned(heap_blob), true)),
+                Err(heap_err) => Err((first_err, Some(heap_err), blob_len)),
+            }
+        }
+    }
 }
 
 // SAFETY: D3D12 pipeline libraries are free-threaded; serialization is gated by
@@ -508,6 +599,9 @@ pub(super) struct Domain {
     prev_live: OnceLock<Option<LiveLibrary>>,
     write_lock: Mutex<()>,
     write_seq: AtomicU64,
+    /// When a refused `.plib` could not be renamed to `.plib.rejected`, holds its byte size
+    /// so `flush()` never overwrites a larger existing file on disk with an empty/smaller one.
+    min_preserve_bytes: AtomicU64,
     pending_deletes: Mutex<Vec<PathBuf>>,
 }
 
@@ -565,6 +659,7 @@ impl Domain {
             prev_live: OnceLock::new(),
             write_lock: Mutex::new(()),
             write_seq: AtomicU64::new(0),
+            min_preserve_bytes: AtomicU64::new(0),
             pending_deletes: Mutex::new(Vec::new()),
         }
     }
@@ -699,11 +794,13 @@ impl Domain {
                 }
                 match prewarm_state {
                     PrewarmState::Mapped(loaded) => {
-                        let res = unsafe {
-                            device1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(loaded.d3d_blob())
-                        };
-                        match res {
-                            Ok(lib) => {
+                        let stored_before = self
+                            .stored_names
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .len();
+                        match open_library_with_fallback(&device1, loaded) {
+                            Ok((lib, backing, used_heap)) => {
                                 let lib1 = lib.cast::<ID3D12PipelineLibrary1>().ok();
                                 let stored_count = self
                                     .stored_names
@@ -720,32 +817,45 @@ impl Domain {
                                     stored_count,
                                     warm_count,
                                     has_lib1 = lib1.is_some(),
+                                    via = if used_heap { "heap_copy" } else { "mmap" },
                                     "pipeline library: opened"
                                 );
                                 Some(LiveLibrary {
                                     lib1,
                                     lib,
-                                    _mapping: Some(loaded.mapping),
+                                    _backing: Some(backing),
                                 })
                             }
-                            Err(e) => {
+                            Err((e, heap_err, d3d_blob_len)) => {
+                                // `loaded` is already dropped inside `open_library_with_fallback`.
+                                // Preserve the refused `.plib` as `.plib.rejected` so we NEVER
+                                // overwrite a working cache file with an empty/smaller library.
+                                let preserved = self.preserve_refused_on_disk();
                                 tracing::warn!(
                                     domain = self.kind_name,
                                     reason = describe_open_error(e.code()),
                                     error = %e,
-                                    "pipeline library: CreatePipelineLibrary refused blob, rebuilding clean library"
+                                    heap_retry = heap_err.as_ref().map(|he| describe_open_error(he.code())),
+                                    d3d_blob_len,
+                                    stored_count = stored_before,
+                                    d3d12core = %d3d12core_info(),
+                                    preserved_to = %preserved,
+                                    "pipeline library: CreatePipelineLibrary refused blob, preserved existing file and created clean library"
                                 );
-                                // Drop old mapping before creating a fresh empty library.
-                                drop(loaded);
                                 self.clear_indexes();
-                                self.dirty.store(true, Ordering::Release);
+                                // Do NOT mark dirty on an empty library; only flush once new PSOs are stored.
                                 Self::create_empty(&device1, self.kind_name)
                             }
                         }
                     }
                     PrewarmState::NeedsRebuild => {
+                        let preserved = self.preserve_refused_on_disk();
+                        tracing::warn!(
+                            domain = self.kind_name,
+                            preserved_to = %preserved,
+                            "pipeline library: preserved unreadable file and created clean library"
+                        );
                         self.clear_indexes();
-                        self.dirty.store(true, Ordering::Release);
                         Self::create_empty(&device1, self.kind_name)
                     }
                     PrewarmState::NoFile | PrewarmState::Unloaded => {
@@ -756,9 +866,39 @@ impl Domain {
             .as_ref()
     }
 
+    fn preserve_refused_on_disk(&self) -> String {
+        let Some(dir) = &self.dir else {
+            return "<no dir>".to_owned();
+        };
+        let src = dir.join(self.file_name);
+        let existing_len = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        match preserve_rejected_file(dir, self.file_name) {
+            Ok(Some(dst)) => dst.display().to_string(),
+            Ok(None) => "<missing>".to_owned(),
+            Err(e) => {
+                if existing_len > 0 {
+                    self.min_preserve_bytes
+                        .fetch_max(existing_len, Ordering::AcqRel);
+                }
+                format!("<rename failed: {e}; overwrite guarded >= {existing_len} B>")
+            }
+        }
+    }
+
     fn create_empty(device1: &ID3D12Device1, kind_name: &'static str) -> Option<LiveLibrary> {
-        // SAFETY: empty slice creates a fresh empty pipeline library.
-        match unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[]) } {
+        // SAFETY: MSDN specifies `pLibraryBlob = NULL, BlobLength = 0` for an empty library.
+        // Calling the raw vtable avoids passing Rust's non-null dangling `&[]` pointer (0x1).
+        let mut out: Option<ID3D12PipelineLibrary> = None;
+        let hr = unsafe {
+            (device1.vtable().CreatePipelineLibrary)(
+                device1.as_raw(),
+                std::ptr::null(),
+                0,
+                &ID3D12PipelineLibrary::IID,
+                (&raw mut out).cast(),
+            )
+        };
+        match hr.ok().and_then(|()| out.ok_or_else(windows::core::Error::empty)) {
             Ok(lib) => {
                 let lib1 = lib.cast::<ID3D12PipelineLibrary1>().ok();
                 tracing::debug!(
@@ -769,14 +909,14 @@ impl Domain {
                 Some(LiveLibrary {
                     lib1,
                     lib,
-                    _mapping: None,
+                    _backing: None,
                 })
             }
             Err(e) => {
                 tracing::warn!(
                     domain = kind_name,
                     error = %e,
-                    "pipeline library: CreatePipelineLibrary(&[]) failed, disabling library"
+                    "pipeline library: CreatePipelineLibrary(NULL, 0) failed, disabling library"
                 );
                 None
             }
@@ -862,11 +1002,8 @@ impl Domain {
                 };
                 match prewarm_state {
                     PrewarmState::Mapped(loaded) => {
-                        // SAFETY: `loaded.d3d_blob()` is 128-byte aligned and stays mapped inside `LiveLibrary`.
-                        match unsafe {
-                            device1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(loaded.d3d_blob())
-                        } {
-                            Ok(lib) => {
+                        match open_library_with_fallback(&device1, loaded) {
+                            Ok((lib, backing, used_heap)) => {
                                 let lib1 = lib.cast::<ID3D12PipelineLibrary1>().ok();
                                 let prev_count = self
                                     .prev_stored_names
@@ -876,19 +1013,22 @@ impl Domain {
                                 tracing::info!(
                                     domain = self.kind_name,
                                     prev_count,
+                                    via = if used_heap { "heap_copy" } else { "mmap" },
                                     "pipeline library: opened previous-generation compaction library"
                                 );
                                 Some(LiveLibrary {
                                     lib1,
                                     lib,
-                                    _mapping: Some(loaded.mapping),
+                                    _backing: Some(backing),
                                 })
                             }
-                            Err(e) => {
+                            Err((e, heap_err, d3d_blob_len)) => {
                                 tracing::warn!(
                                     domain = self.kind_name,
                                     reason = describe_open_error(e.code()),
                                     error = %e,
+                                    heap_retry = heap_err.as_ref().map(|he| describe_open_error(he.code())),
+                                    d3d_blob_len,
                                     "pipeline library: prev file refused by driver, ignoring"
                                 );
                                 self.prev_stored_names
@@ -1066,6 +1206,21 @@ impl Domain {
         };
 
         let encoded = encode_library(&d3d_blob, &stored_vec, &warm_vec, warm_stamp);
+        let min_preserve = self.min_preserve_bytes.load(Ordering::Acquire);
+        if min_preserve > 0 {
+            let existing_len = std::fs::metadata(dir.join(self.file_name))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if existing_len > encoded.len() as u64 {
+                tracing::warn!(
+                    domain = self.kind_name,
+                    existing_bytes = existing_len,
+                    new_bytes = encoded.len(),
+                    "pipeline library: skipping flush to avoid overwriting larger refused .plib on disk"
+                );
+                return;
+            }
+        }
         if let Err(e) = self.write_atomic(dir, &encoded) {
             self.dirty.store(true, Ordering::Release);
             tracing::warn!(

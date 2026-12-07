@@ -2164,6 +2164,7 @@ fn create() -> windows::core::Result<Host> {
         let pix = native
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
         let device = create_host_device()?;
+        tracing::info!(runtime = %crate::pipeline::library::d3d12core_info(), "host device: D3D12Core runtime");
         // Before anything else has a static sampler (`pipeline::samplers`):
         // their places in the driver's table are then the same in every run.
         crate::pipeline::samplers::prime(&device);

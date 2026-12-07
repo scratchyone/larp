@@ -742,6 +742,21 @@ fn resolve_old_gen_fallback(
         }
         if old_params != new_params || old_samplers != new_samplers {
             super::rolling::METRICS.abi_refused.fetch_add(1, Relaxed);
+            static LOGGED_ROOT_REFUSED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_ROOT_REFUSED.swap(true, Relaxed) {
+                tracing::info!(
+                    kind,
+                    from_legacy,
+                    params_match = old_params == new_params,
+                    samplers_match = old_samplers == new_samplers,
+                    old_params = old_params.len(),
+                    new_params = new_params.len(),
+                    old_samplers = old_samplers.len(),
+                    new_samplers = new_samplers.len(),
+                    "rolling shaders: first ABI refusal (root signature mismatch)"
+                );
+            }
             return None;
         }
         // Verify exact per-pipeline host ABI equality.
@@ -776,13 +791,45 @@ fn resolve_old_gen_fallback(
         );
         if old_abi_hash != new_abi_hash {
             super::rolling::METRICS.abi_refused.fetch_add(1, Relaxed);
+            static LOGGED_ABI_REFUSED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_ABI_REFUSED.swap(true, Relaxed) {
+                let first_diff = old_hosts
+                    .iter()
+                    .zip(new_translations.iter())
+                    .enumerate()
+                    .find_map(|(i, (o, n))| {
+                        let nh = &n.host;
+                        if o.stage != nh.stage { Some((i, "stage")) }
+                        else if o.user_data != nh.user_data { Some((i, "user_data")) }
+                        else if o.root_cbvs != nh.root_cbvs { Some((i, "root_cbvs")) }
+                        else if o.root_srvs != nh.root_srvs { Some((i, "root_srvs")) }
+                        else if o.root_uavs != nh.root_uavs { Some((i, "root_uavs")) }
+                        else if o.root_indexed_views != nh.root_indexed_views { Some((i, "root_indexed_views")) }
+                        else if o.half_views != nh.half_views { Some((i, "half_views")) }
+                        else if o.half_accesses != nh.half_accesses { Some((i, "half_accesses")) }
+                        else if o.slot_views != nh.slot_views { Some((i, "slot_views")) }
+                        else { None }
+                    });
+                tracing::info!(
+                    kind,
+                    from_legacy,
+                    first_diff = ?first_diff,
+                    "rolling shaders: first ABI refusal (stage ABI mismatch)"
+                );
+            }
             return None;
         }
         // Build the exact DXIL stage byte slices (including optional rectangle GS).
+        let has_ps = stages.len() >= 2;
         let mut stage_dxils: Vec<Vec<u8>> = old_hosts.into_iter().map(|h| h.dxil).collect();
         if rects {
-            let ps = stage_dxils.get(1).map(|v| v.as_slice());
+            let ps = if has_ps { stage_dxils.get(1).map(|v| v.as_slice()) } else { None };
             let gs = larp_shader::emit::rect_list_gs(&stage_dxils[0], ps).ok()?;
+            if !has_ps {
+                // Keep index 1 reserved for PS (empty) so GS is always at index 2.
+                stage_dxils.push(Vec::new());
+            }
             stage_dxils.push(gs);
         }
         // Compute exact content-addressed `.plib` name for the old-gen DXIL.
@@ -807,7 +854,29 @@ fn resolve_old_gen_fallback(
             return None;
         }
         if !super::blobs::has_on_disk_or_library(&computed_name, domain_kind) {
+            static LOGGED_OLD_MISS: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_OLD_MISS.swap(true, Relaxed) {
+                tracing::info!(
+                    kind,
+                    domain_kind,
+                    from_legacy,
+                    computed_name = %computed_name,
+                    "rolling shaders: legacy/old-gen shader matched ABI, but PSO blob not in .plib or VICBLOB1 store"
+                );
+            }
             return None;
+        }
+        static LOGGED_FIRST_FALLBACK: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED_FIRST_FALLBACK.swap(true, Relaxed) {
+            tracing::info!(
+                kind,
+                domain_kind,
+                from_legacy_95bc573 = from_legacy,
+                plib_name = %computed_name,
+                "rolling shaders: first old-gen PSO fallback resolved cleanly"
+            );
         }
         Some(OldGenCandidate {
             plib_name: computed_name,
@@ -848,7 +917,24 @@ fn resolve_old_gen_fallback(
     let mut legacy_hosts = Vec::with_capacity(stages.len());
     let mut legacy_keys = Vec::with_capacity(stages.len());
     for &(shader, _, stage_quad) in stages {
-        let (h, key) = crate::shader_cache::legacy_95bc573_host_shader(shader.container(), stage_quad)?;
+        let Some((mut h, key)) =
+            crate::shader_cache::legacy_95bc573_host_shader(shader.container(), stage_quad)
+        else {
+            static LOGGED_LEGACY_MISS: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_LEGACY_MISS.swap(true, Relaxed) {
+                tracing::info!(
+                    kind,
+                    stage = shader.stage,
+                    hash = %shader.hash,
+                    stage_quad,
+                    wave32 = larp_shader::emit::host_uses_wave32(),
+                    "rolling shaders: first legacy 95bc573 shader-cache probe missed"
+                );
+            }
+            return None;
+        };
+        let _ = crate::shader_replace::apply(&shader.hash, shader.stage, &mut h);
         legacy_hosts.push(h);
         legacy_keys.push(key);
     }
@@ -926,7 +1012,11 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
+        // Initialize host device BEFORE translating any shader so `set_host_max_wave`,
+        // `set_host_hw_f16_rtz`, `set_host_native16`, and `probe_view_limit` are always
+        // set before `shader_cache::build()` or `legacy_95bc573_builds()` freeze their OnceLocks.
+        let host = host()?;
+        if mesh.is_some() && !host.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
@@ -935,7 +1025,6 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad)?;
         }
-        let host = host()?;
 
         // The root signature the translated shaders' bindings define.
         let mut param_keys: Vec<RootParamKey> = Vec::new();

@@ -784,3 +784,65 @@ fn plib_compaction_keeps_disk_bounded_and_never_drops_live_psos() {
         CompactionPlan::DeleteRedundantPrev
     );
 }
+
+#[test]
+fn legacy_probe_hits_diagnostics_and_zero_rules_fallbacks() {
+    let dir = std::env::temp_dir().join(format!("larp-legacy-probe-fallbacks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shader_cache = Cache::open(dir.join("shaders")).unwrap();
+    let build = crate::shader_cache::legacy_95bc573_build_for_test(10_000, 999_999, 900_000, true, 127);
+
+    // Case 1: Entry written by a `--features diagnostics` build (diagnostics=true) is found
+    // even when probed unconditionally from any build.
+    let container_diag = b"test-container-diag-shader";
+    let rules_new = [0xABu8; 32];
+    let hs_diag = sample_host_shader(HwStage::Cs, b"DXIL_DIAG_95BC573", &[0]);
+    let key_diag = crate::shader_cache::cache_key_for(
+        "shader.dxil",
+        &build,
+        true,
+        true,
+        &rules_new,
+        container_diag,
+    );
+    crate::shader_cache::store_for_test(&shader_cache, key_diag, &hs_diag);
+    let (got_hs, got_key) = crate::shader_cache::probe_legacy_host_shader_in(
+        &shader_cache,
+        &[build],
+        "shader.dxil",
+        true,
+        &rules_new,
+        container_diag,
+    )
+    .expect("must hit diagnostics=true legacy shader");
+    assert_eq!(got_key, key_diag);
+    assert_eq!(got_hs.dxil, hs_diag.dxil);
+
+    // Case 2: Entry written by 95bc573 with `[0u8; 32]` rules is found even when Stage 2
+    // added a new `by_hash.rs` rule (non-zero `rules_new`).
+    let container_rule = b"test-container-uint-buffer-shader";
+    let hs_rule = sample_host_shader(HwStage::Cs, b"DXIL_ZERO_RULES_95BC573", &[0]);
+    let key_zero = crate::shader_cache::cache_key_for(
+        "shader.dxil",
+        &build,
+        true,
+        false,
+        &[0u8; 32],
+        container_rule,
+    );
+    crate::shader_cache::store_for_test(&shader_cache, key_zero, &hs_rule);
+    let (got_hs2, got_key2) = crate::shader_cache::probe_legacy_host_shader_in(
+        &shader_cache,
+        &[build],
+        "shader.dxil",
+        true,
+        &rules_new,
+        container_rule,
+    )
+    .expect("must hit [0u8; 32] rules fallback when by_hash.rs rule changed");
+    assert_eq!(got_key2, key_zero);
+    assert_eq!(got_hs2.dxil, hs_rule.dxil);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

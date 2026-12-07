@@ -318,6 +318,15 @@ pub(crate) fn legacy_95bc573_builds() -> Vec<[u8; 32]> {
         },
         LEGACY_95BC573_OPT_ALL,
     );
+    let hex_prefix: String = default_build[..8].iter().map(|b| format!("{b:02x}")).collect();
+    tracing::info!(
+        loop_limit = limit,
+        heap_limit,
+        title_limit,
+        wave32,
+        build_prefix = %hex_prefix,
+        "rolling shaders: initialized O(1) legacy 95bc573 shader-cache key"
+    );
     builds.push(default_build);
 
     // If the user explicitly set LARP_SHADER_OPT, also check the matching legacy key.
