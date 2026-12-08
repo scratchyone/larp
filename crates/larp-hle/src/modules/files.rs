@@ -855,7 +855,10 @@ mod tests {
 
     #[test]
     fn dot_dot_stops_at_the_root() {
-        assert_eq!(clean_tail(&w(r"\..\..\Windows\win.ini")), w(r"\Windows\win.ini"));
+        assert_eq!(
+            clean_tail(&w(r"\..\..\Windows\win.ini")),
+            w(r"\Windows\win.ini")
+        );
         assert_eq!(clean_tail(&w("..")), w(r"\"));
         assert_eq!(clean_tail(&w(r"\a\..\..\b")), w(r"\b"));
     }
@@ -876,8 +879,14 @@ mod tests {
 
     #[test]
     fn verbatim_paths_clean_the_same_way() {
-        assert_eq!(verbatim(&w(r"C:\games\title\"), &w(r"\..\x")), w(r"\\?\C:\games\title\x"));
-        assert_eq!(verbatim(&w(r"\\server\share"), &w(r"a\..\b")), w(r"\\?\UNC\server\share\b"));
+        assert_eq!(
+            verbatim(&w(r"C:\games\title\"), &w(r"\..\x")),
+            w(r"\\?\C:\games\title\x")
+        );
+        assert_eq!(
+            verbatim(&w(r"\\server\share"), &w(r"a\..\b")),
+            w(r"\\?\UNC\server\share\b")
+        );
     }
 
     /// A short path's `..` stops at the drive's root, as a verbatim one's
@@ -887,10 +896,70 @@ mod tests {
         let root = w(r"C:\games\title");
         let mut want = w(r"C:\games\title\Windows\win.ini");
         want.push(0);
-        assert_eq!(rewrite_with_root(&root, false, &w(r"\..\..\Windows\win.ini")), want);
+        assert_eq!(
+            rewrite_with_root(&root, false, &w(r"\..\..\Windows\win.ini")),
+            want
+        );
         let mut want = w(r"C:\games\title\x");
         want.push(0);
         assert_eq!(rewrite_with_root(&root, false, &w(r"a\..\..\x")), want);
+    }
+
+    /// Components of dots and spaces other than exactly `.` and `..` (`.. `,
+    /// `.. .`, `...`, `. `) are names to `clean_tail`. Win32's own parsing
+    /// of the short path does not take them for a parent either: in the
+    /// middle they stay names, at the end their trailing dots and spaces go
+    /// and they name the folder they are in. Either way the host path stays
+    /// in the drive's folder; the verbatim form, which Win32 does not parse,
+    /// keeps them as the same names.
+    #[test]
+    fn dots_and_spaces_do_not_climb_out_in_win32_parsing() {
+        use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
+        let full = |path: &[u16]| {
+            let mut buf = vec![0u16; 1024];
+            // SAFETY: `path` is NUL-terminated and `buf` holds its length.
+            let n = unsafe {
+                GetFullPathNameW(
+                    path.as_ptr(),
+                    buf.len() as u32,
+                    buf.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(n > 0 && (n as usize) < buf.len());
+            String::from_utf16(&buf[..n as usize]).unwrap()
+        };
+        let root = r"C:\games\title";
+        for tail in [
+            r"\.. \x",
+            r"\.. .\x",
+            r"\...\x",
+            r"\. \x",
+            r"\.. \.. \.. \x",
+            r"\.. ",
+            r"\.. .",
+            r"\...",
+            r"\a\.. \..\..\x",
+            r"\..\.. \..\x",
+        ] {
+            let host = full(&rewrite_with_root(&w(root), false, &w(tail)));
+            assert!(
+                host.eq_ignore_ascii_case(root)
+                    || host
+                        .to_ascii_lowercase()
+                        .starts_with(&format!("{}\\", root.to_ascii_lowercase())),
+                "{tail:?} became {host:?}"
+            );
+            let verbatim = String::from_utf16(&verbatim(&w(root), &w(tail))).unwrap();
+            assert!(
+                verbatim.starts_with(r"\\?\C:\games\title"),
+                "{tail:?} became {verbatim:?}"
+            );
+            assert!(
+                !verbatim.split('\\').skip(4).any(|p| p == "." || p == ".."),
+                "{verbatim:?}"
+            );
+        }
     }
 
     fn utf16(s: &str) -> Vec<u16> {
