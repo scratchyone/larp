@@ -2496,9 +2496,6 @@ thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    /// For tests on this thread: cube samples with explicit gradients whose least level
-    /// (`_cl`) was applied to the level they sample.
-    static CUBE_LEAST_LEVELS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 /// Whether the host D3D12 adapter's `dx.op.legacyF32ToF16` rounds toward zero
 /// (NVIDIA, AMD and WARP); see [`set_host_hw_f16_rtz`].
@@ -14385,8 +14382,6 @@ impl<'a> Lower<'a> {
                     // level (`_cl`), which the other samples hand to the
                     // host's sampler, is applied to the level here.
                     let lod = if has_cl {
-                        #[cfg(test)]
-                        CUBE_LEAST_LEVELS.with(|n| n.set(n.get() + 1));
                         self.binary(35, lod, clamp) // maximum
                     } else {
                         lod
@@ -16227,19 +16222,19 @@ fn operand_has_reg(op: Operand, r: Reg) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/dxc.rs"]
+mod test_dxc;
+
+#[cfg(test)]
 mod cube_least_level_tests {
-    use super::CUBE_LEAST_LEVELS;
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
     use crate::{io, ir, resource, structure};
 
-    /// Lowers a compute program that loads an SRV to s[8:15] and a sampler to s[16:19], sets
-    /// v5..v8 (the face coordinates' gradients) to 0, v9 = v10 = 1.5 (s and t), v11 = 2.0
-    /// (face 2) and v12 = 2.0 (the least level, for `_cl`), runs `sample`, and stores v4; then
-    /// says how many cube samples with explicit gradients applied their least level. The
-    /// DXIL is validated where the validator is installed.
-    fn least_levels_of(sample: [u32; 2]) -> u32 {
+    /// The compute shader samples a cube with zero gradients in v5..v8, then stores
+    /// the sampled value. v9..v12 supply the coordinates and optional least level.
+    fn sample_dxil(sample: [u32; 2], level_source: u32, wave64: bool) -> Vec<u8> {
         let root = |user_data, slot| RootParam {
             root: RootType::Table,
             table_offset_dwords: 0,
@@ -16258,6 +16253,8 @@ mod cube_least_level_tests {
             user_data,
             slot,
         };
+        // Keep both least levels in both programs. Only the source of v12 changes.
+        let select_level = 0x7E18_0300 | level_source; // v_mov_b32 v12, v13/v14
         let words = [
             0xBE84_0300u32, // s_mov_b32 s4, s0
             0xBE85_0380,    // s_mov_b32 s5, 0
@@ -16274,11 +16271,16 @@ mod cube_least_level_tests {
             0x7E0E_0280, // v_mov_b32 v7, 0
             0x7E10_0280, // v_mov_b32 v8, 0
             0x7E12_02FF,
-            0x3FC0_0000, // v_mov_b32 v9, 1.5
+            1.5f32.to_bits(), // v9: coordinates
             0x7E14_02FF,
-            0x3FC0_0000, // v_mov_b32 v10, 1.5
-            0x7E16_02F4, // v_mov_b32 v11, 2.0
-            0x7E18_02F4, // v_mov_b32 v12, 2.0
+            1.5f32.to_bits(), // v10: second coordinate
+            0x7E16_02FF,
+            2.0f32.to_bits(), // v11: face
+            0x7E1A_02FF,
+            1.0f32.to_bits(), // v13: low least level
+            0x7E1C_02FF,
+            4.0f32.to_bits(), // v14: high least level
+            select_level,
             sample[0],
             sample[1],
             0xE070_0000,
@@ -16287,7 +16289,7 @@ mod cube_least_level_tests {
         ];
         let native = NativeProgram {
             stage: HwStage::Cs,
-            wave64: false,
+            wave64,
             vgprs: 16,
             layout: vec![root(0, 0), root(1, 1)],
             used: vec![
@@ -16301,12 +16303,11 @@ mod cube_least_level_tests {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        let p = ir::build(&native.code, false, native.vgprs).expect("ir::build");
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         let res =
             resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
         let stage_io = io::raise(&p, &native).expect("io::raise");
-        CUBE_LEAST_LEVELS.with(|n| n.set(0));
         #[allow(unused_mut)]
         let mut l = super::lower(&super::Parts {
             native: &native,
@@ -16326,15 +16327,62 @@ mod cube_least_level_tests {
         ) {
             v.validate(&mut l.dxil).expect("DXIL validation failed");
         }
-        CUBE_LEAST_LEVELS.with(std::cell::Cell::get)
+        l.dxil
     }
+
+    const SAMPLE_D: u32 = 0xF088_0118;
+    const SAMPLE_D_CL: u32 = 0xF08C_0118;
+    const A32: u32 = 0x0082_0405;
 
     #[test]
     fn a_cube_sample_with_gradients_applies_its_least_level() {
-        // image_sample_d_cl v4, v[5:12], s[8:15], s[16:19] dmask:1 dim:CUBE
-        assert!(least_levels_of([0xF08C_0118, 0x0082_0405]) > 0);
-        // image_sample_d v4, v[5:11], s[8:15], s[16:19] dmask:1 dim:CUBE: no least level
-        assert_eq!(least_levels_of([0xF088_0118, 0x0082_0405]), 0);
+        for wave64 in [false, true] {
+            let sample = |opcode, source| sample_dxil([opcode, A32], source, wave64);
+            assert!(
+                sample(SAMPLE_D, 13) == sample(SAMPLE_D, 14),
+                "plain sample, wave64={wave64}"
+            );
+            assert!(
+                sample(SAMPLE_D_CL, 13) != sample(SAMPLE_D_CL, 14),
+                "ignored clamp, wave64={wave64}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires dxc on PATH to disassemble emitted DXIL"]
+    fn cube_sample_level_uses_the_maximum_of_log_lod_and_the_selected_clamp() {
+        fn result_of<'a>(dump: &'a str, call: &str) -> Option<&'a str> {
+            dump.lines()
+                .filter_map(|line| line.trim().split_once(" = "))
+                .find_map(|(result, instruction)| instruction.contains(call).then_some(result))
+        }
+
+        for wave64 in [false, true] {
+            for (source, clamp) in [(13, "1.000000e+00"), (14, "4.000000e+00")] {
+                for opcode in [SAMPLE_D, SAMPLE_D_CL] {
+                    let bytes = sample_dxil([opcode, A32], source, wave64);
+                    let dump = super::test_dxc::disassemble(&bytes);
+                    let log = result_of(&dump, "@dx.op.unary.f32(i32 23,").expect("log2 LOD");
+                    let lod = if opcode == SAMPLE_D_CL {
+                        let fmax =
+                            |x, y| format!("@dx.op.binary.f32(i32 35, float {x}, float {y})");
+                        result_of(&dump, &fmax(log, clamp))
+                            .or_else(|| result_of(&dump, &fmax(clamp, log)))
+                            .expect("FMax of the log2 LOD and selected least level")
+                    } else {
+                        log
+                    };
+                    assert!(
+                        dump.lines().any(|line| {
+                            line.contains("@dx.op.sampleLevel.f32(i32 62,")
+                                && line.contains(&format!(", float {lod})"))
+                        }),
+                        "expected SampleLevel to consume {lod}"
+                    );
+                }
+            }
+        }
     }
 }
 
