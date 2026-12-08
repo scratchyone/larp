@@ -1452,7 +1452,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let active = i == v.tab;
         let (hh, s) = (ty1 - ty0, slant);
         // Both sides lean as "/": the bottom further left than the top.
-        c.shape((x0 - s, ty0, x1 + s, ty1), WHITE, if active { 1.0 } else { 0.16 }, !active, |px, py| {
+        c.shape((x0 - s, ty0, x1 + s, ty1), WHITE, if active { 1.0 } else { 0.16 }, true, |px, py| {
             let off = s * ((py - ty0) / hh - 0.5);
             (x0 - off - px).max(px - (x1 - off)).max(ty0 - py).max(py - ty1)
         });
@@ -1738,6 +1738,15 @@ mod tests {
         // The background is see-through.
         let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
         assert!(px.iter().any(|p| p[3] == 204));
+    }
+
+    #[test]
+    fn the_tab_shown_is_solid_on_a_see_through_background() {
+        let mut v = sample(false);
+        (v.tab, v.see) = (0, 80);
+        let (w, _, px) = paint(&v, 1920, 1080).expect("painted");
+        // Inside the first tab, left of its name.
+        assert_eq!(px[(80 * w + 84) as usize], [255; 4]);
     }
 
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.
