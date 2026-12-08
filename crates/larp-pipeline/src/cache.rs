@@ -117,7 +117,7 @@ impl Cache {
             // A concurrent process may have published the same key while we
             // converted. If the destination now exists, treat it as a hit.
             if path.is_file() {
-                return Ok(path.clone());
+                return Ok((path.clone(), key));
             }
         }
         published?;
