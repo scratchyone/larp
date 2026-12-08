@@ -445,6 +445,19 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
 }
 
 #[test]
+fn raw_blob_bytes_handles_null_empty_oversize_and_valid_slices() {
+    let payload = b"vkd3d-cached-pso";
+    // SAFETY: null/zero/oversize inputs return `&[]` without dereferencing `ptr`.
+    unsafe {
+        assert!(raw_blob_bytes(std::ptr::null(), 0).is_empty());
+        assert!(raw_blob_bytes(std::ptr::null(), 64).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), 0).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), usize::MAX).is_empty());
+        assert_eq!(raw_blob_bytes(payload.as_ptr(), payload.len()), payload);
+    }
+}
+
+#[test]
 fn mesh_pipelines_use_explicit_blob_cache_by_default() {
     let scratch = Scratch::new();
     let store = disk(&scratch.0, A);
