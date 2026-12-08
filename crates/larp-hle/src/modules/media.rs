@@ -49,13 +49,17 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
     };
     let host_of = |rest: &str| rest.split(['/', '\\']).next().unwrap_or("").to_string();
     let is_sep = |b: u8| b == b'\\' || b == b'/';
+    fn strip_unc_prefix(s: &str) -> &str {
+        match s.as_bytes().get(..4) {
+            Some(p) if p[..3].eq_ignore_ascii_case(b"UNC") && (p[3] == b'\\' || p[3] == b'/') => {
+                s[3..].trim_start_matches(['\\', '/'])
+            }
+            _ => s,
+        }
+    }
     let path = if let Some(rest) = text.strip_prefix(r"\\?\") {
         if !drive(rest) {
-            let host = match rest.as_bytes().get(..4) {
-                Some(p) if p[..3].eq_ignore_ascii_case(b"UNC") && is_sep(p[3]) => &rest[4..],
-                _ => rest,
-            };
-            return Err(("unc".into(), host_of(host)));
+            return Err(("unc".into(), host_of(strip_unc_prefix(rest))));
         }
         text.clone()
     } else if text
@@ -63,7 +67,14 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
         .get(..2)
         .is_some_and(|p| is_sep(p[0]) && is_sep(p[1]))
     {
-        return Err(("unc".into(), host_of(text.trim_start_matches(['\\', '/']))));
+        let rest = text.trim_start_matches(['\\', '/']);
+        let host = match rest.as_bytes().get(..2) {
+            Some(p) if p[0] == b'?' && is_sep(p[1]) => {
+                strip_unc_prefix(rest[1..].trim_start_matches(['\\', '/']))
+            }
+            _ => rest,
+        };
+        return Err(("unc".into(), host_of(host)));
     } else if drive(&text) {
         text.clone()
     } else if let Some((scheme, rest)) = text.split_once(':').filter(|(s, _)| {
@@ -551,6 +562,9 @@ mod tests {
             "///server/share/video.mp4",
             r"\\?\unc\server\share\video.mp4",
             r"\\?\UNC/server/share/video.mp4",
+            "//?/UNC/server/share/video.mp4",
+            r"\\?/UNC/server/share/video.mp4",
+            r"\/?/unc\server\share\video.mp4",
         ] {
             assert_eq!(
                 local(&wide(url)),
