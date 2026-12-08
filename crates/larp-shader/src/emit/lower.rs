@@ -2496,6 +2496,9 @@ thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: cube samples with explicit gradients whose least level
+    /// (`_cl`) was applied to the level they sample.
+    static CUBE_LEAST_LEVELS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 /// Whether the host D3D12 adapter's `dx.op.legacyF32ToF16` rounds toward zero
 /// (NVIDIA, AMD and WARP); see [`set_host_hw_f16_rtz`].
@@ -14378,6 +14381,16 @@ impl<'a> Lower<'a> {
                     // length of 0 gives minus infinity, which the sampler
                     // clamps to level 0.
                     let lod = self.unary(23, texels);
+                    // SampleLevel takes no clamp, so the instruction's least
+                    // level (`_cl`), which the other samples hand to the
+                    // host's sampler, is applied to the level here.
+                    let lod = if has_cl {
+                        #[cfg(test)]
+                        CUBE_LEAST_LEVELS.with(|n| n.set(n.get() + 1));
+                        self.binary(35, lod, clamp) // maximum
+                    } else {
+                        lod
+                    };
                     args.extend(&os);
                     args.push(lod);
                     Some(("sampleLevel.f32", 62))
@@ -16210,6 +16223,118 @@ fn operand_has_reg(op: Operand, r: Reg) -> bool {
             s >= code && s < code.saturating_add(dwords)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod cube_least_level_tests {
+    use super::CUBE_LEAST_LEVELS;
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    /// Lowers a compute program that loads an SRV to s[8:15] and a sampler to s[16:19], sets
+    /// v5..v8 (the face coordinates' gradients) to 0, v9 = v10 = 1.5 (s and t), v11 = 2.0
+    /// (face 2) and v12 = 2.0 (the least level, for `_cl`), runs `sample`, and stores v4; then
+    /// says how many cube samples with explicit gradients applied their least level. The
+    /// DXIL is validated where the validator is installed.
+    fn least_levels_of(sample: [u32; 2]) -> u32 {
+        let root = |user_data, slot| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let range = |kind, table_offset_dwords, dwords, user_data, slot| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data,
+            slot,
+        };
+        let words = [
+            0xBE84_0300u32, // s_mov_b32 s4, s0
+            0xBE85_0380,    // s_mov_b32 s5, 0
+            0xBE86_0301,    // s_mov_b32 s6, s1
+            0xBE87_0380,    // s_mov_b32 s7, 0
+            0xF40C_0202,
+            0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0
+            0xF408_0403,
+            0xFA00_0000, // s_load_dwordx4 s[16:19], s[6:7], 0
+            0xF408_0502,
+            0xFA00_0040, // s_load_dwordx4 s[20:23], s[4:5], 64
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x7E0C_0280, // v_mov_b32 v6, 0
+            0x7E0E_0280, // v_mov_b32 v7, 0
+            0x7E10_0280, // v_mov_b32 v8, 0
+            0x7E12_02FF,
+            0x3FC0_0000, // v_mov_b32 v9, 1.5
+            0x7E14_02FF,
+            0x3FC0_0000, // v_mov_b32 v10, 1.5
+            0x7E16_02F4, // v_mov_b32 v11, 2.0
+            0x7E18_02F4, // v_mov_b32 v12, 2.0
+            sample[0],
+            sample[1],
+            0xE070_0000,
+            0x8005_0400, // buffer_store_dword v4, off, s[20:23], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![root(0, 0), root(1, 1)],
+            used: vec![
+                range(ResourceType::Srv, 0, 8, 0, 0),
+                range(ResourceType::Sampler, 0, 4, 1, 1),
+                range(ResourceType::Uav, 16, 4, 0, 0),
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        CUBE_LEAST_LEVELS.with(|n| n.set(0));
+        #[allow(unused_mut)]
+        let mut l = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut l.dxil).expect("DXIL validation failed");
+        }
+        CUBE_LEAST_LEVELS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_cube_sample_with_gradients_applies_its_least_level() {
+        // image_sample_d_cl v4, v[5:12], s[8:15], s[16:19] dmask:1 dim:CUBE
+        assert!(least_levels_of([0xF08C_0118, 0x0082_0405]) > 0);
+        // image_sample_d v4, v[5:11], s[8:15], s[16:19] dmask:1 dim:CUBE: no least level
+        assert_eq!(least_levels_of([0xF088_0118, 0x0082_0405]), 0);
     }
 }
 
