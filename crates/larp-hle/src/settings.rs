@@ -1098,6 +1098,13 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // The cap now in the block, ours or the title's: the frame clock's.
+    for o in s.opts.iter().filter(|o| o.def.key == "frame_rate") {
+        // SAFETY: the caller's block.
+        if let Some(cap) = unsafe { get(block, o.def.target) } {
+            larp_gpu::frame::set_cap(cap as u32);
+        }
+    }
     if first {
         println!(
             "settings       the title's first settings apply: {}",
