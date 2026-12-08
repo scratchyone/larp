@@ -160,12 +160,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let seeks = seek_penalty(&file);
     tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
-    // Reads side by side only where the drive is known not to seek.
-    let no_readers = AtomicBool::new(seeks != Some(false));
-    let file = Instance::create(
-        Object::new("dstorage file", &FILE_VTABLE),
-        File { file, readers: Mutex::new(Vec::new()), no_readers, id },
-    );
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
     put(out, file)
 }
 
@@ -305,6 +300,12 @@ struct File {
 }
 
 impl File {
+    /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
+    /// host can't tell). Reads go side by side only where it's known not to.
+    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
+        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+    }
+
     /// A handle of its own for one read: a returned one, else `file`
     /// reopened (`None` if the host refuses; read through `file` then).
     fn reader(&self) -> Option<std::fs::File> {
@@ -1588,34 +1589,41 @@ mod queue_tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    /// A file opened on a drive that seeks, or one the host can't tell,
-    /// keeps reading through its one handle: no handle is reopened.
+    /// Only a drive known not to seek reads side by side: one that seeks,
+    /// or one the host can't tell, keeps reading through its one handle.
     #[test]
     fn only_a_drive_known_not_to_seek_reads_side_by_side() {
         let path = std::env::temp_dir().join(format!("larp-dstorage-seeks-{}", std::process::id()));
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
+        for (seeks, side_by_side) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let state = File::new(std::fs::File::open(&path).unwrap(), seeks, None);
+            assert_eq!(state.reader().is_some(), side_by_side, "{seeks:?}");
+            let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+            let request = Request {
+                options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+                source: file.cast_const(), offset: 8, source_size: 16, intermediate_size: 0, tag: 0,
+                name: std::ptr::null(),
+            };
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&request, &mut out), Ok(()));
+            assert_eq!(out[..], bytes[8..24]);
+            // A reopened handle is kept for the next read; none is opened otherwise.
+            // SAFETY: created above and not shared.
+            let kept = unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len();
+            assert_eq!(kept, usize::from(side_by_side), "{seeks:?}");
+            release::<File>(file.cast());
+        }
+
+        // The real query, through `open_file`: the file starts the way
+        // `File::new` says for whatever this drive answers.
         use std::os::windows::ffi::OsStrExt;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut raw = std::ptr::null_mut();
         assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), 0);
         // SAFETY: just created and not shared.
         let state = &unsafe { &*raw.cast::<Instance<File>>() }.state;
-        let seeks = seek_penalty(&state.file);
-        assert_eq!(state.no_readers.load(Ordering::Relaxed), seeks != Some(false));
-
-        // Whatever this drive answered, the other answers go the old way.
-        state.no_readers.store(true, Ordering::Relaxed);
-        assert!(state.reader().is_none());
-        let request = Request {
-            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
-            source: raw.cast_const().cast(), offset: 8, source_size: 16, intermediate_size: 0, tag: 0,
-            name: std::ptr::null(),
-        };
-        let mut out = [0u8; 16];
-        assert_eq!(read_from(&request, &mut out), Ok(()));
-        assert_eq!(out[..], bytes[8..24]);
-        assert!(state.readers.lock().unwrap().is_empty());
+        assert_eq!(state.no_readers.load(Ordering::Relaxed), seek_penalty(&state.file) != Some(false));
         release::<File>(raw.cast());
         std::fs::remove_file(&path).unwrap();
     }
