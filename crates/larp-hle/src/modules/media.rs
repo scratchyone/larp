@@ -57,11 +57,19 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
             _ => s,
         }
     }
-    let path = if let Some(rest) = text.strip_prefix(r"\\?\") {
+    let path = if text
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|p| is_sep(p[0]) && is_sep(p[1]) && p[2] == b'?' && is_sep(p[3]))
+    {
+        let rest = &text[4..];
         if !drive(rest) {
-            return Err(("unc".into(), host_of(strip_unc_prefix(rest))));
+            return Err((
+                "unc".into(),
+                host_of(strip_unc_prefix(rest.trim_start_matches(['\\', '/']))),
+            ));
         }
-        text.clone()
+        format!(r"\\?\{}", rest.replace('/', "\\"))
     } else if text
         .as_bytes()
         .get(..2)
@@ -493,7 +501,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::local;
+    use super::{local, with_nul};
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
@@ -509,7 +517,10 @@ mod tests {
             r"movies\intro.mp4",
             "file:movies/intro.mp4",
         ] {
-            assert!(local(&wide(url)).is_ok(), "expected local URL to pass: {url}");
+            assert!(
+                local(&wide(url)).is_ok(),
+                "expected local URL to pass: {url}"
+            );
         }
     }
 
@@ -565,11 +576,24 @@ mod tests {
             "//?/UNC/server/share/video.mp4",
             r"\\?/UNC/server/share/video.mp4",
             r"\/?/unc\server\share\video.mp4",
+            "///?/UNC/server/share/video.mp4",
         ] {
             assert_eq!(
                 local(&wide(url)),
                 Err(("unc".into(), "server".into())),
                 "expected UNC path to be rejected: {url}"
+            );
+        }
+        for url in [
+            r"\\?\C:\games\video.mp4",
+            "//?/C:/games/video.mp4",
+            r"\\?/C:/games/video.mp4",
+            r"\/?/C:\games\video.mp4",
+        ] {
+            assert_eq!(
+                local(&wide(url)),
+                Ok(with_nul(&wide(r"\\?\C:\games\video.mp4"))),
+                "expected extended drive path to pass: {url}"
             );
         }
         assert!(local(&wide(r"\movies\intro.mp4")).is_ok());
