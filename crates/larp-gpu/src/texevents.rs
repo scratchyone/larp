@@ -512,6 +512,9 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
+    /// True for streamed mip-handle textures (placed in dedicated transient
+    /// heaps apart from permanent loaded textures).
+    transient: bool,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
@@ -851,15 +854,18 @@ impl Hosted {
             early: Early::new(),
             early_state: Default::default(),
             rest: SHADER_READ,
+            transient: false,
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
-    /// not made yet. `None`: the description is no texture's.
+    /// not made yet. `None`: the description is no texture's. Placed in the
+    /// transient pool (`Pool 3`) so leaving a scene lets blocks empty cleanly.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
         let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
+        hosted.transient = true;
         if crate::perf_flags::copy_queue_mips() {
             hosted.rest = D3D12_RESOURCE_STATE_COMMON;
         }
@@ -1000,9 +1006,9 @@ impl Hosted {
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
         let host = crate::host::host()?;
         let texture = if self.kind == MIP_HANDLE && crate::perf_flags::copy_queue_mips() {
-            crate::resource::placed_host_texture_in_state(&self.title, 0)
+            crate::resource::placed_host_texture_in_state(&self.title, 0, self.transient)
         } else {
-            crate::resource::placed_host_texture(&self.title)
+            crate::resource::placed_host_texture(&self.title, self.transient)
         }?;
         // SAFETY: plain queries on a live resource and device.
         let (made, bytes) = unsafe {
