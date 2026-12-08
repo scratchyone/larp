@@ -5,9 +5,9 @@
 //! by the layer from `target/shader-replace/`, compiled. They are compiled
 //! here so that no build of the program leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
-//! that is missing or older than the source or than any include (`*.hlsli`,
-//! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
-//! source of the same name is copied beside the output. A file that fails,
+//! that is missing or older than the source, any include (`*.hlsli`, `*.h`
+//! under `shaders/`), or the compiler; and a `.views` or `.interface` file
+//! beside a source of the same name is copied beside the output. A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
 //! `shaders/replace`, fails the build.
 //!
@@ -185,6 +185,11 @@ fn replacements() {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     shader_inputs(&shaders, &mut include);
+    // The compiler is an input like an include: an output older than the
+    // compiler is rebuilt, so a dxc update does not keep stale DXIL.
+    if compiler.is_file() {
+        include = include.max(modified(&compiler));
+    }
     let mut failed: Vec<String> = Vec::new();
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
     for path in &files {
