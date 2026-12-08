@@ -586,10 +586,27 @@ impl<T> Early<T> {
     /// The one made early, if any (waiting for one being made); none is
     /// made early from now on.
     pub(crate) fn close(&self) -> Option<T> {
-        match std::mem::replace(&mut *lock(&self.0), EarlyState::Closed) {
+        self.close_timed().0
+    }
+
+    /// As [`Early::close`], with how long it waited for a making under
+    /// way (`None`: it did not wait).
+    pub(crate) fn close_timed(&self) -> (Option<T>, Option<std::time::Duration>) {
+        let (mut state, waited) = match self.0.try_lock() {
+            Ok(state) => (state, None),
+            Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), None),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _zone = larp_tracy::zone!("texture events: a drain waits for one made early");
+                let started = std::time::Instant::now();
+                let state = lock(&self.0);
+                (state, Some(started.elapsed()))
+            }
+        };
+        let made = match std::mem::replace(&mut *state, EarlyState::Closed) {
             EarlyState::Made(made) => Some(made),
             _ => None,
-        }
+        };
+        (made, waited)
     }
 }
 
@@ -610,16 +627,59 @@ pub(crate) enum MadeEarly {
 pub(crate) struct Undrained {
     now: AtomicU64,
     most: AtomicU64,
+    bytes: AtomicU64,
+    bytes_most: AtomicU64,
+}
+
+/// [`Undrained`]'s counts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct UndrainedNow {
+    /// Things now, and the most since the start.
+    pub(crate) count: u64,
+    pub(crate) count_most: u64,
+    /// Their bytes now, and the most since the start.
+    pub(crate) bytes: u64,
+    pub(crate) bytes_most: u64,
 }
 
 impl Undrained {
     pub(crate) const fn new() -> Self {
-        Undrained { now: AtomicU64::new(0), most: AtomicU64::new(0) }
+        Undrained {
+            now: AtomicU64::new(0),
+            most: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            bytes_most: AtomicU64::new(0),
+        }
     }
 
-    /// Now, and the most since the start.
-    pub(crate) fn get(&self) -> (u64, u64) {
-        (self.now.load(Relaxed), self.most.load(Relaxed))
+    pub(crate) fn get(&self) -> UndrainedNow {
+        UndrainedNow {
+            count: self.now.load(Relaxed),
+            count_most: self.most.load(Relaxed),
+            bytes: self.bytes.load(Relaxed),
+            bytes_most: self.bytes_most.load(Relaxed),
+        }
+    }
+
+    /// Whether one more of `bytes` keeps them within `most` things and
+    /// `bytes_most` bytes. With one thread that makes them (the only one
+    /// that adds; drains only take away), what it lets in stays within
+    /// both.
+    pub(crate) fn has_room(&self, bytes: u64, most: u64, bytes_most: u64) -> bool {
+        let now = self.get();
+        now.count < most && now.bytes.saturating_add(bytes) <= bytes_most
+    }
+
+    fn add(&self, bytes: u64) {
+        let now = self.now.fetch_add(1, Relaxed) + 1;
+        self.most.fetch_max(now, Relaxed);
+        let bytes = self.bytes.fetch_add(bytes, Relaxed) + bytes;
+        self.bytes_most.fetch_max(bytes, Relaxed);
+    }
+
+    fn take(&self, bytes: u64) {
+        self.now.fetch_sub(1, Relaxed);
+        self.bytes.fetch_sub(bytes, Relaxed);
     }
 }
 
@@ -627,9 +687,33 @@ impl Undrained {
 /// early back past a limit).
 static UNDRAINED: Undrained = Undrained::new();
 
-/// [`UNDRAINED`]'s now and most.
-pub(crate) fn early_undrained() -> (u64, u64) {
+/// [`UNDRAINED`]'s counts.
+pub(crate) fn early_undrained() -> UndrainedNow {
     UNDRAINED.get()
+}
+
+/// [`Undrained::has_room`] of [`UNDRAINED`].
+pub(crate) fn early_has_room(bytes: u64, most: u64, bytes_most: u64) -> bool {
+    UNDRAINED.has_room(bytes, most, bytes_most)
+}
+
+/// Drains that waited for a making early under way ([`Early::close_timed`]):
+/// how many, and their nanoseconds in all and at most, since the last
+/// [`early_waits`].
+static EARLY_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn early_waited(waited: std::time::Duration) {
+    let ns = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+    EARLY_WAITS[0].fetch_add(1, Relaxed);
+    EARLY_WAITS[1].fetch_add(ns, Relaxed);
+    EARLY_WAITS[2].fetch_max(ns, Relaxed);
+}
+
+/// Drains that waited for a making early under way since the last call:
+/// how many, and their nanoseconds in all and at most.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn early_waits() -> [u64; 3] {
+    EARLY_WAITS.each_ref().map(|n| n.swap(0, Relaxed))
 }
 
 /// Where making one thing early stands, for an [`Undrained`]: not given
@@ -639,7 +723,7 @@ pub(crate) fn early_undrained() -> (u64, u64) {
 /// take it) until its drain ([`EarlyTrack::drained`]), whichever thread
 /// gets there first after.
 #[derive(Default)]
-pub(crate) struct EarlyTrack(std::sync::atomic::AtomicU8);
+pub(crate) struct EarlyTrack(std::sync::atomic::AtomicU8, AtomicU64);
 
 const EARLY_GIVEN: u8 = 1;
 const EARLY_UNDRAINED: u8 = 2;
@@ -657,12 +741,15 @@ impl EarlyTrack {
         let _ = self.0.compare_exchange(EARLY_GIVEN, 0, Relaxed, Relaxed);
     }
 
-    /// Made early: counted in `undrained` until its drain. Called before
-    /// what was made can be taken.
-    pub(crate) fn made(&self, undrained: &Undrained) {
-        if self.0.compare_exchange(EARLY_GIVEN, EARLY_UNDRAINED, Relaxed, Relaxed).is_ok() {
-            let now = undrained.now.fetch_add(1, Relaxed) + 1;
-            undrained.most.fetch_max(now, Relaxed);
+    /// Made early, of `bytes`: counted in `undrained` until its drain.
+    /// Called before what was made can be taken.
+    pub(crate) fn made(&self, undrained: &Undrained, bytes: u64) {
+        // (Its bytes before its state: a drain counts them off once it
+        // sees the state.)
+        self.1.store(bytes, Relaxed);
+        if self.0.compare_exchange(EARLY_GIVEN, EARLY_UNDRAINED, std::sync::atomic::Ordering::Release, Relaxed).is_ok()
+        {
+            undrained.add(bytes);
         }
     }
 
@@ -674,25 +761,27 @@ impl EarlyTrack {
 
     /// It had its drain, or went without one (dropped).
     pub(crate) fn drained(&self, undrained: &Undrained) {
-        if self.0.compare_exchange(EARLY_UNDRAINED, EARLY_DONE, Relaxed, Relaxed).is_ok() {
-            undrained.now.fetch_sub(1, Relaxed);
+        if self.0.compare_exchange(EARLY_UNDRAINED, EARLY_DONE, std::sync::atomic::Ordering::Acquire, Relaxed).is_ok() {
+            undrained.take(self.1.load(Relaxed));
         }
     }
 }
 
-/// Makes a thing early into `early` with `make`, counting it in
-/// `undrained` (`track`) under `early`'s lock, before one that needs it
-/// can take it: a drain that takes it and is done before the maker
-/// returns finds it counted, and counts it off ([`Hosted::make_early`]).
+/// Makes a thing early into `early` with `make`, counting it, of the
+/// bytes `bytes` gives, in `undrained` (`track`) under `early`'s lock,
+/// before one that needs it can take it: a drain that takes it and is done
+/// before the maker returns finds it counted, and counts it off
+/// ([`Hosted::make_early`]).
 pub(crate) fn make_early_counted<T>(
     early: &Early<T>,
     track: &EarlyTrack,
     undrained: &Undrained,
     make: impl FnOnce() -> Option<T>,
+    bytes: impl FnOnce(&T) -> u64,
 ) -> MadeEarly {
     early.make(|| {
         let made = make()?;
-        track.made(undrained);
+        track.made(undrained, bytes(&made));
         Some(made)
     })
 }
@@ -838,7 +927,11 @@ impl Hosted {
             .get_or_init(|| {
                 // One made early is taken; one being made early is waited
                 // for. From here on none is made early.
-                if let Some(made) = self.early.close() {
+                let (early, waited) = self.early.close_timed();
+                if let Some(waited) = waited {
+                    early_waited(waited);
+                }
+                if let Some(made) = early {
                     return Some(made);
                 }
                 let made = self.make_texture(by);
@@ -859,12 +952,23 @@ impl Hosted {
         if self.tiled.is_some() || self.made.get().is_some() {
             return MadeEarly::Already;
         }
-        let made = make_early_counted(&self.early, &self.early_state, &UNDRAINED, || self.make_texture(Maker::Thread));
+        let make = || self.make_texture(Maker::Thread);
+        let made = make_early_counted(&self.early, &self.early_state, &UNDRAINED, make, |(_, bytes)| *bytes);
         if made == MadeEarly::Made {
             // Into `made`, unless a drain has taken it there already.
             let _ = self.texture(Maker::Thread);
         }
         made
+    }
+
+    /// What its texture would take of the card, from its description,
+    /// before it is made: for the bytes made early ([`Undrained::has_room`]).
+    /// `None`: no host, or the host would not say.
+    pub(crate) fn bytes_estimate(&self) -> Option<u64> {
+        let host = crate::host::host()?;
+        // SAFETY: a plain query on a live device.
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[self.desc]) };
+        (info.SizeInBytes != u64::MAX).then_some(info.SizeInBytes)
     }
 
     /// It is given to be made early: `false` if it was before
@@ -5393,6 +5497,12 @@ mod tests {
 #[cfg(test)]
 mod early_tests {
     use super::{Early, EarlyTrack, MadeEarly, Undrained, make_early_counted};
+
+    /// Things now and at most.
+    fn counts(u: &Undrained) -> (u64, u64) {
+        let now = u.get();
+        (now.count, now.count_most)
+    }
     use std::sync::{Arc, OnceLock, mpsc};
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -5437,31 +5547,36 @@ mod early_tests {
         let maker = {
             let (early, track, undrained) = (early.clone(), track.clone(), undrained.clone());
             std::thread::spawn(move || {
-                let made = make_early_counted(&early, &track, &undrained, || Some(5u32));
+                let made = make_early_counted(&early, &track, &undrained, || Some(5u32), |_| 10);
                 returned.send(made).unwrap();
                 wait.recv().unwrap();
                 track.dealt_with();
             })
         };
         assert_eq!(has_returned.recv().unwrap(), MadeEarly::Made);
-        assert_eq!(undrained.get(), (1, 1), "counted at its making");
+        assert_eq!(counts(&undrained), (1, 1), "counted at its making");
+        assert_eq!(undrained.get().bytes, 10);
         // The drain takes it and is done, before the maker says so.
         assert_eq!(early.close(), Some(5));
         track.drained(&undrained);
-        assert_eq!(undrained.get().0, 0);
+        assert_eq!(counts(&undrained).0, 0);
+        assert_eq!(undrained.get().bytes, 0);
         go.send(()).unwrap();
         maker.join().unwrap();
-        assert_eq!(undrained.get(), (0, 1), "not counted again after its drain");
+        assert_eq!(counts(&undrained), (0, 1), "not counted again after its drain");
+        assert_eq!(undrained.get().bytes, 0);
         assert!(!track.give(), "not given again");
         // The limit stays usable: another is counted and counted off.
         let (early, track) = (Early::new(), EarlyTrack::default());
         assert!(track.give());
-        assert_eq!(make_early_counted(&early, &track, &undrained, || Some(6u32)), MadeEarly::Made);
+        assert_eq!(make_early_counted(&early, &track, &undrained, || Some(6u32), |_| 20), MadeEarly::Made);
         track.dealt_with();
-        assert_eq!(undrained.get().0, 1);
+        assert_eq!(counts(&undrained).0, 1);
+        assert_eq!(undrained.get().bytes, 20);
         assert_eq!(early.close(), Some(6));
         track.drained(&undrained);
-        assert_eq!(undrained.get(), (0, 1));
+        assert_eq!(counts(&undrained), (0, 1));
+        assert_eq!((undrained.get().bytes, undrained.get().bytes_most), (0, 20));
     }
 
     /// One whose making early fails, or that was made already, is not
@@ -5471,12 +5586,63 @@ mod early_tests {
         let undrained = Undrained::new();
         let (early, track) = (Early::<u32>::new(), EarlyTrack::default());
         assert!(track.give());
-        assert_eq!(make_early_counted(&early, &track, &undrained, || None), MadeEarly::NotMade);
+        assert_eq!(make_early_counted(&early, &track, &undrained, || None, |_| 1), MadeEarly::NotMade);
         track.dealt_with();
         assert_eq!(early.close(), None);
-        assert_eq!(make_early_counted(&early, &track, &undrained, || Some(1)), MadeEarly::Already);
+        assert_eq!(make_early_counted(&early, &track, &undrained, || Some(1), |_| 1), MadeEarly::Already);
         track.drained(&undrained);
-        assert_eq!(undrained.get(), (0, 0));
+        assert_eq!(counts(&undrained), (0, 0));
+        assert_eq!(undrained.get().bytes_most, 0);
+    }
+
+
+    /// Mixed small and large things given to be made early: only as many
+    /// bytes as the budget holds are let in, whatever their sizes; one
+    /// larger than the budget alone never is; drained, the bytes go back
+    /// to 0.
+    #[test]
+    fn the_bytes_made_early_stay_within_the_budget_whatever_their_sizes() {
+        const MOST: u64 = 256;
+        const BUDGET: u64 = 64 << 20;
+        let undrained = Undrained::new();
+        let sizes = [64 << 10, 1 << 20, 22 << 20, 256 << 10, 9 << 20];
+        let mut waiting: std::collections::VecDeque<(Early<u64>, EarlyTrack)> = Default::default();
+        let (mut let_in, mut held) = (0, 0);
+        for n in 0..600usize {
+            let bytes = sizes[n % sizes.len()];
+            let (early, track) = (Early::new(), EarlyTrack::default());
+            assert!(track.give());
+            if undrained.has_room(bytes, MOST, BUDGET) {
+                let made = make_early_counted(&early, &track, &undrained, || Some(bytes), |&b| b);
+                assert_eq!(made, MadeEarly::Made);
+                track.dealt_with();
+                waiting.push_back((early, track));
+                let_in += 1;
+            } else {
+                track.not_given();
+                held += 1;
+            }
+            let now = undrained.get();
+            assert!(now.bytes <= BUDGET, "{now:?} after {n}");
+            assert!(now.count <= MOST);
+            // The drain takes the oldest now and then, slower than they come.
+            if n % 3 == 0
+                && let Some((early, track)) = waiting.pop_front()
+            {
+                assert!(early.close().is_some());
+                track.drained(&undrained);
+            }
+        }
+        assert!(let_in > 0 && held > 0, "{let_in} let in, {held} held");
+        let most = undrained.get().bytes_most;
+        assert!(most <= BUDGET && most > BUDGET / 2, "{most}");
+        // One alone larger than the budget is never let in.
+        assert!(!Undrained::new().has_room(BUDGET + 1, MOST, BUDGET));
+        for (early, track) in waiting.drain(..) {
+            assert!(early.close().is_some());
+            track.drained(&undrained);
+        }
+        assert_eq!((undrained.get().count, undrained.get().bytes), (0, 0));
     }
 
     /// A drain that asks while one is made early waits for that making and
@@ -5503,19 +5669,25 @@ mod early_tests {
         let drain = {
             let (early, made, makings) = (early.clone(), made.clone(), makings.clone());
             std::thread::spawn(move || {
-                *made.get_or_init(|| {
-                    early.close().or_else(|| {
+                let mut waited = None;
+                let made = *made.get_or_init(|| {
+                    let (early, w) = early.close_timed();
+                    waited = w;
+                    early.or_else(|| {
                         makings.fetch_add(1, Relaxed);
                         Some(9)
                     })
-                })
+                });
+                (made, waited)
             })
         };
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!drain.is_finished(), "the drain waits for the making early");
         go.send(()).unwrap();
         assert_eq!(maker.join().unwrap(), MadeEarly::Made);
-        assert_eq!(drain.join().unwrap(), Some(5), "the drain took the one made early");
+        let (made, waited) = drain.join().unwrap();
+        assert_eq!(made, Some(5), "the drain took the one made early");
+        assert!(waited.is_some_and(|w| w >= std::time::Duration::from_millis(40)), "its wait is timed: {waited:?}");
         assert_eq!(makings.load(Relaxed), 1, "made once");
     }
 }

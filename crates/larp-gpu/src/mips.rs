@@ -1257,10 +1257,16 @@ fn make_early(hosted: Arc<Hosted>) {
         hosted.early_dealt_with();
         return;
     }
-    // (As many made early wait for their drain already: the drain makes
-    // this one, as it would with none made early.)
-    if crate::texevents::early_undrained().0 >= EARLY_MOST {
-        add(EARLY_HELD_BACK, 1);
+    // (As many, or as many bytes, made early wait for their drain already,
+    // or its size is not known: the drain makes this one, as it would
+    // with none made early. Only this thread adds to them: what it lets
+    // in stays within both.)
+    let room = hosted
+        .bytes_estimate()
+        .is_some_and(|bytes| crate::texevents::early_has_room(bytes, EARLY_MOST, EARLY_BYTES_MOST));
+    if !room {
+        let full = crate::texevents::early_undrained().count >= EARLY_MOST;
+        add(if full { EARLY_HELD_BACK } else { EARLY_HELD_BYTES }, 1);
         hosted.not_given_early();
         return;
     }
@@ -1281,6 +1287,12 @@ fn make_early(hosted: Arc<Hosted>) {
 /// card ahead of the drain. The drive that streamed the city in drained
 /// about 56 a frame.
 const EARLY_MOST: u64 = 256;
+
+/// Bytes of textures made early and waiting for their drain, at most
+/// ([`made_ahead`]): what making early may put on the card ahead of the
+/// drain, whatever their sizes (the count above alone would let 256 large
+/// ones through). Under 1% of a card of 8 GB.
+const EARLY_BYTES_MOST: u64 = 64 << 20;
 
 /// What [`Ahead::give`] did with a thing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3179,7 +3191,8 @@ const EARLY_HELD_BACK: usize = 48;
 const EARLY_FULL: usize = 49;
 const EARLY_NO_THREAD: usize = 50;
 const EARLY_PANICKED: usize = 51;
-const COUNTS: usize = 52;
+const EARLY_HELD_BYTES: usize = 52;
+const COUNTS: usize = 53;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3251,21 +3264,32 @@ pub(crate) fn line(frames: f64) {
                 c[NOTES_UNUSED],
             );
         }
-        if (EARLY_MADE..=EARLY_PANICKED).any(|i| c[i] > 0.0) {
-            let (undrained, most) = crate::texevents::early_undrained();
+        let [waits, wait_ns, wait_most_ns] = crate::texevents::early_waits();
+        if (EARLY_MADE..=EARLY_HELD_BYTES).any(|i| c[i] > 0.0) || waits > 0 {
+            let u = crate::texevents::early_undrained();
             tracing::debug!(
                 "mip handles' textures made early per frame: made {:.2}, the host had no memory for {:.2} (left to the \
                  drain), made already {:.2}, held by nothing {:.2}; not made early: {EARLY_MOST} made early waiting \
-                 for their drain {:.2}, the queue full {:.2}, no thread {:.2}; panics {:.2}; made early and not \
-                 drained now {undrained}, at most {most}",
+                 for their drain {:.2}, {} MB of them {:.2}, the queue full {:.2}, no thread {:.2}; panics {:.2}; made \
+                 early and not drained now {} ({:.1} MB), at most {} and {:.1} MB; drains that waited for one being \
+                 made early {:.3} ({waits} in all, {:.1} us each, at most {:.1} us)",
                 c[EARLY_MADE],
                 c[EARLY_NOT_MADE],
                 c[EARLY_ALREADY],
                 c[EARLY_UNHELD],
                 c[EARLY_HELD_BACK],
+                EARLY_BYTES_MOST >> 20,
+                c[EARLY_HELD_BYTES],
                 c[EARLY_FULL],
                 c[EARLY_NO_THREAD],
                 c[EARLY_PANICKED],
+                u.count,
+                u.bytes as f64 / 1048576.0,
+                u.count_most,
+                u.bytes_most as f64 / 1048576.0,
+                waits as f64 / frames,
+                wait_ns as f64 / 1e3 / waits.max(1) as f64,
+                wait_most_ns as f64 / 1e3,
             );
         }
         let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
