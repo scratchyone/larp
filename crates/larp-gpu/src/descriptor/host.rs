@@ -5459,18 +5459,14 @@ mod tests {
 }
 
 /// The first of `n` free slots in a row in `taken`, searched from `next`
-/// round the ring (a run does not wrap past the end). The second part of
-/// the search goes `n - 1` slots past `next`, so a free run that lies across
-/// `next` is found too.
+/// round the ring (a run does not wrap past the end).
 fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
     let len = taken.len();
     if n == 0 || n > len {
         return None;
     }
-    let next = next.min(len);
-    let starts = (next..len).chain(0..(next + n - 1).min(len));
     let (mut run, mut last) = (0, usize::MAX);
-    for at in starts {
+    for at in search_order(len, next, n) {
         if at != last.wrapping_add(1) {
             run = 0;
         }
@@ -5483,9 +5479,19 @@ fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
     None
 }
 
+/// The slots [`free_run`] looks at, in order: from `next` to the end, then
+/// from the start up to `n - 1` slots past `next`, so a free run that lies
+/// across `next` is found too. From `next == 0` the first part is the whole
+/// ring and there is nothing before `next` to come back for.
+fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
+    let next = next.min(len);
+    let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
+    (next..len).chain(0..back)
+}
+
 #[cfg(test)]
 mod free_run_tests {
-    use super::free_run;
+    use super::{free_run, search_order};
 
     fn ring(taken: &str) -> Vec<bool> {
         taken.bytes().map(|b| b == b'x').collect()
@@ -5518,6 +5524,17 @@ mod free_run_tests {
         let t = ring("..xxxx..");
         assert_eq!(free_run(&t, 6, 3), None);
         assert_eq!(free_run(&t, 6, 2), Some(6));
+    }
+
+    /// From 0 each slot is looked at once: a failed search on a fragmented
+    /// ring does not go over its first slots again under the lock.
+    #[test]
+    fn from_zero_each_slot_is_looked_at_once() {
+        assert!(search_order(8, 0, 3).eq(0..8));
+        assert_eq!(free_run(&ring(".x.x.x.x"), 0, 3), None);
+        // From elsewhere the search comes back n - 1 slots past `next`.
+        assert!(search_order(8, 5, 3).eq((5..8).chain(0..7)));
+        assert!(search_order(8, 9, 3).eq(0..8));
     }
 
     #[test]
