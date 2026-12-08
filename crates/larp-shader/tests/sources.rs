@@ -47,7 +47,16 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-const SCOPED: &[&str] = &["emit/alike.rs", "emit/own_bits.rs", "emit/rayquery.rs"];
+const SCOPED: &[&str] = &[
+    "emit/alike.rs",
+    "emit/bitcode/pairs.rs",
+    "emit/counted.rs",
+    "emit/intersect.rs",
+    "emit/lower/perm.rs",
+    "emit/own_bits.rs",
+    "emit/rayquery.rs",
+    "emit/sites/plan.rs",
+];
 const AUX: &[&str] = &[
     "emit/buffer_tests.rs",
     "emit/host.rs",
@@ -151,6 +160,15 @@ fn core_reaches_scoped_only_at_known_sites() {
                 || trimmed.contains("alike::")
                 || trimmed.contains("rayquery::")
                 || trimmed.contains("self.synthetic(")
+                || trimmed.contains("counted::")
+                || trimmed.contains(".bvh(")
+                || trimmed.contains("self.indexed_read(")
+                || trimmed.contains("self.perm_constant(")
+                || trimmed.contains("self.perm_dynamic(")
+                || trimmed.contains(".pair_lanes(")
+                || trimmed.contains("dx_code(")
+                || trimmed.contains("mod plan;")
+                || trimmed.contains("plan::")
             {
                 actual_refs.push((name.clone(), trimmed.to_owned()));
             }
@@ -166,7 +184,18 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "alike = super::alike::find(p, x.st, &x.res.waterfall.reads);"),
         ("emit/lower.rs", "let own_bits: super::own_bits::OwnBits = match &exchange {"),
         ("emit/lower.rs", "super::own_bits::find(p, x.st)"),
+        ("emit/lower.rs", "&& counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();"),
+        ("emit/lower.rs", "self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;"),
+        ("emit/lower.rs", "self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;"),
         ("emit/lower.rs", "return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));"),
+        ("emit/lower.rs", ".bvh(inst, b, i)"),
+        ("emit/lower.rs", "self.indexed_read(c, m0, regs)"),
+        ("emit/lower.rs", "Ok(x) => self.perm_constant(a, b, x),"),
+        ("emit/lower.rs", "Err(sv) => self.perm_dynamic(a, b, sv),"),
+        ("emit/shader.rs", "self.m.pair_lanes(counter)?;"),
+        ("emit/sites.rs", "mod plan;"),
+        ("emit/sites.rs", "pub(crate) use plan::note;"),
+        ("emit/sites.rs", "plan::substituted(c, native, p)"),
     ]
     .into_iter()
     .map(|(f, s)| (f.to_owned(), s.to_owned()))
@@ -233,6 +262,26 @@ fn core_reaches_scoped_only_at_known_sites() {
     assert_eq!(
         extract_exports("emit/rayquery.rs"),
         vec!["struct OpenQuery", "fn synthetic"]
+    );
+    assert_eq!(
+        extract_exports("emit/sites/plan.rs"),
+        vec!["fn substituted", "fn note"]
+    );
+    assert_eq!(
+        extract_exports("emit/bitcode/pairs.rs"),
+        vec!["fn dx_code", "fn pair_lanes"]
+    );
+    assert_eq!(
+        extract_exports("emit/intersect.rs"),
+        vec!["fn bvh"]
+    );
+    assert_eq!(
+        extract_exports("emit/lower/perm.rs"),
+        vec!["fn perm_constant", "fn perm_dynamic", "fn indexed_read"]
+    );
+    assert_eq!(
+        extract_exports("emit/counted.rs"),
+        vec!["struct Counted<'a>", "fn new", "fn passes"]
     );
 }
 
