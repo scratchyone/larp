@@ -441,6 +441,16 @@ pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) -> bool {
     true
 }
 
+#[cfg(test)]
+pub(super) fn first_table_hash() -> u64 {
+    TABLE[0].hash
+}
+
+#[cfg(test)]
+pub(super) fn table_hashes() -> Vec<u64> {
+    TABLE.iter().map(|e| e.hash).collect()
+}
+
 fn feed_site(f: &mut super::by_hash::Feed, s: &Site) {
     let Site { entry, exit, test, bottom, ray, view, roots, flags, mask, tmin, outputs, loads, body, pair } = s;
     let at = |f: &mut super::by_hash::Feed, at: &Option<usize>| match at {

@@ -47,13 +47,23 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+const SCOPED: &[&str] = &["emit/alike.rs", "emit/own_bits.rs", "emit/rayquery.rs"];
+const AUX: &[&str] = &[
+    "emit/buffer_tests.rs",
+    "emit/host.rs",
+    "emit/rect.rs",
+    "emit/validator.rs",
+];
+
 #[test]
 fn sources_holds_every_source_but_the_data_entries_once() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     rust_files(&src, &mut files);
     files.sort();
-    let sources = larp_shader::sources();
+    let core = larp_shader::sources();
+    let scoped = larp_shader::scoped_sources();
+    let aux = larp_shader::aux_sources();
     let mut code = 0;
     let mut missing = Vec::new();
     for path in &files {
@@ -63,14 +73,16 @@ fn sources_holds_every_source_but_the_data_entries_once() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        let listed = sources.iter().any(|s| *s == text);
+        let in_core = core.iter().any(|s| *s == text);
+        let in_scoped = scoped.iter().any(|s| *s == text);
+        let in_aux = aux.iter().any(|s| *s == text);
         if text.starts_with(DATA_ENTRIES) {
             assert!(
                 name.starts_with("emit/by_hash/") || name == "emit/sites/table.rs",
                 "{name}: data entries outside `emit/by_hash/` and `emit/sites/table.rs`"
             );
             assert!(
-                !listed,
+                !in_core && !in_scoped && !in_aux,
                 "{name}: data entries are not the translator's sources"
             );
         } else if test_only(&src, &name) {
@@ -80,19 +92,147 @@ fn sources_holds_every_source_but_the_data_entries_once() {
             );
         } else {
             code += 1;
-            if !listed {
-                missing.push(name);
+            let count = usize::from(in_core) + usize::from(in_scoped) + usize::from(in_aux);
+            assert!(
+                count <= 1,
+                "{name}: listed across multiple source buckets ({in_core}/{in_scoped}/{in_aux})"
+            );
+            if count == 0 {
+                missing.push(name.clone());
+            }
+            if SCOPED.contains(&name.as_str()) {
+                assert!(in_scoped, "{name}: expected in `scoped_sources`");
+            } else if AUX.contains(&name.as_str()) {
+                assert!(in_aux, "{name}: expected in `aux_sources`");
+            } else {
+                assert!(in_core, "{name}: expected in core `sources`");
             }
         }
     }
     assert!(
         missing.is_empty(),
-        "sources not in `larp_shader::sources`: {missing:?}"
+        "sources not in `larp_shader::{{sources,scoped_sources,aux_sources}}`: {missing:?}"
     );
     assert_eq!(
         code,
-        sources.len(),
-        "`larp_shader::sources` holds an entry twice"
+        core.len() + scoped.len() + aux.len(),
+        "`larp_shader` source lists hold an entry twice"
+    );
+}
+
+#[test]
+fn core_reaches_scoped_only_at_known_sites() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    files.sort();
+
+    let mut actual_refs: Vec<(String, String)> = Vec::new();
+    for path in &files {
+        let name = path
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if SCOPED.contains(&name.as_str())
+            || AUX.contains(&name.as_str())
+            || name.starts_with("emit/by_hash/")
+            || name == "emit/sites/table.rs"
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        for raw_line in text.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.contains("own_bits::")
+                || trimmed.contains("alike::")
+                || trimmed.contains("rayquery::")
+                || trimmed.contains("self.synthetic(")
+            {
+                actual_refs.push((name.clone(), trimmed.to_owned()));
+            }
+        }
+    }
+
+    let expected_refs: Vec<(String, String)> = vec![
+        ("emit/lower.rs", "alike: Option<super::alike::Alike>,"),
+        ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
+        ("emit/lower.rs", "ray_queries: HashMap<u32, rayquery::OpenQuery>,"),
+        ("emit/lower.rs", "return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);"),
+        ("emit/lower.rs", "let mut alike: Option<super::alike::Alike> = None;"),
+        ("emit/lower.rs", "alike = super::alike::find(p, x.st, &x.res.waterfall.reads);"),
+        ("emit/lower.rs", "let own_bits: super::own_bits::OwnBits = match &exchange {"),
+        ("emit/lower.rs", "super::own_bits::find(p, x.st)"),
+        ("emit/lower.rs", "return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));"),
+    ]
+    .into_iter()
+    .map(|(f, s)| (f.to_owned(), s.to_owned()))
+    .collect();
+    assert_eq!(
+        actual_refs, expected_refs,
+        "core references to scoped subsystems changed; audit cache keys!"
+    );
+
+    let extract_exports = |rel: &str| -> Vec<String> {
+        let text = std::fs::read_to_string(src.join(rel)).unwrap();
+        let mut items = Vec::new();
+        let mut prev_cfg_test = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed == "#[cfg(test)]" {
+                prev_cfg_test = true;
+                continue;
+            }
+            if trimmed.starts_with("mod tests") {
+                break;
+            }
+            let exported = trimmed
+                .strip_prefix("pub(super) ")
+                .or_else(|| trimmed.strip_prefix("pub(crate) "))
+                .or_else(|| trimmed.strip_prefix("pub "));
+            if let Some(rest) = exported {
+                let is_item = rest.starts_with("fn ")
+                    || rest.starts_with("struct ")
+                    || rest.starts_with("enum ")
+                    || rest.starts_with("static ")
+                    || rest.starts_with("const ")
+                    || rest.starts_with("type ");
+                if is_item {
+                    if prev_cfg_test {
+                        prev_cfg_test = false;
+                        continue;
+                    }
+                    let sig = rest
+                        .split(['{', '('])
+                        .next()
+                        .unwrap()
+                        .trim()
+                        .to_owned();
+                    items.push(sig);
+                } else {
+                    prev_cfg_test = false;
+                }
+            } else if !trimmed.starts_with("//") && !trimmed.is_empty() {
+                prev_cfg_test = false;
+            }
+        }
+        items
+    };
+
+    assert_eq!(
+        extract_exports("emit/alike.rs"),
+        vec!["struct Alike", "fn holds", "fn branches_around", "fn find"]
+    );
+    assert_eq!(
+        extract_exports("emit/own_bits.rs"),
+        vec!["struct OwnBits", "fn find"]
+    );
+    assert_eq!(
+        extract_exports("emit/rayquery.rs"),
+        vec!["struct OpenQuery", "fn synthetic"]
     );
 }
 
