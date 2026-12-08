@@ -39,6 +39,8 @@ cc = "1"
 
 [dev-dependencies]
 larp-shader = { workspace = true, features = ["host"] }
+# Turns `test-shim` on for this crate's tests and for nothing else.
+larp-gpu = { path = ".", features = ["test-shim"] }
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
@@ -47,6 +49,9 @@ diagnostics = []
 aftermath = []
 # Microsoft's mimalloc backing the diagnostics counting allocator (`copystat.rs`).
 mimalloc = ["dep:mimalloc"]
+# Test support only: compiles `d3d12ma/test_shim.cpp` (heaps on virtual blocks for
+# `texheap`'s tests). Turned on by the dev-dependency above; not for a build.
+test-shim = []
 
 [lints]
 workspace = true
