@@ -300,7 +300,11 @@ impl Instruction {
                             | "ds_gws_sema_release_all"
                     ) {
                     0
-                } else if pair || name.contains("cmpst") || name.contains("mskor") || name.starts_with("ds_wrap") {
+                } else if pair
+                    || name.contains("cmpst")
+                    || name.contains("mskor")
+                    || name.starts_with("ds_wrap")
+                {
                     // (ds_wrap_rtn_b32 takes the wrap limit and the value
                     // to add: data0 and data1.)
                     2
@@ -814,7 +818,11 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     } else if name.contains("_mip") {
         packed += 1;
     }
-    let derivs = if g16 { 2 * derivs.div_ceil(2) } else { 2 * derivs };
+    let derivs = if g16 {
+        2 * derivs.div_ceil(2)
+    } else {
+        2 * derivs
+    };
     let packed = if a16 { packed.div_ceil(2) } else { packed };
     whole + derivs + packed
 }
@@ -862,5 +870,41 @@ mod operand_count_tests {
     fn ds_wrap_takes_two_data_operands() {
         assert_eq!(ds_data_operands(0x34), 2, "ds_wrap_rtn_b32");
         assert_eq!(ds_data_operands(0x20), 1, "ds_add_rtn_u32");
+    }
+
+    /// An NSA image_sample_d_g16 (2D) followed by s_endpgm: its four
+    /// addresses (s, t and the packed derivatives) are the four VGPRs it
+    /// names, none taken from past its own dwords, and the next instruction
+    /// is decoded where it starts.
+    #[test]
+    fn nsa_g16_addresses_are_the_ones_encoded() {
+        // MIMG, opcode 0xa2 (bits 24:18 and 0), one NSA dword, dim 2D,
+        // dmask 0xF.
+        let w0 = (0x3C << 26)
+            | ((0xa2 & 0x7F) << 18)
+            | (0xa2 >> 7)
+            | (1 << 1)
+            | (u32::from(DIM_2D) << 3)
+            | (0xF << 8);
+        let words: [u32; 4] = [
+            w0,
+            // vaddr v1, vdata v10, srsrc s[0:7], ssamp s[0:3].
+            0x0000_0A01,
+            // The NSA dword: v7, v5, v9 (the last byte unused).
+            0x0009_0507,
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let list = crate::gfx10::decode(&code).expect("decode");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name(), Some("image_sample_d_g16"));
+        assert_eq!(list[0].words.len(), 3);
+        assert_eq!(list[1].name(), Some("s_endpgm"));
+        match list[0].fields(false) {
+            Fields::Image { addr, .. } => {
+                assert_eq!(addr, [1, 7, 5, 9].map(|r| vector(r, 1)));
+            }
+            other => panic!("not an image instruction: {other:?}"),
+        }
     }
 }
