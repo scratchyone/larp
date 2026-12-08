@@ -556,10 +556,15 @@ pub(crate) struct Wanted<'a> {
 /// its own beside a CPU the title's recording already filled; a hit reads
 /// more bytes than the source, from the same NVMe drive.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
+    wanted_in(STATE.load(Acquire), request, file)
+}
+
+/// [`wanted`] with the store in `state`.
+fn wanted_in<'a>(state: u8, request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
     if !decodes(request.options) {
         return None;
     }
-    match STATE.load(Acquire) {
+    match state {
         LOADING | READY => {}
         _ => return None,
     }
@@ -876,9 +881,9 @@ mod tests {
         }
     }
 
-    fn fake_key(file: &FileId, offset: u64, len: u32) -> Key {
-        let req = Request {
-            options: BCPACK,
+    fn fake_request(options: u64, offset: u64, len: u32) -> Request {
+        Request {
+            options,
             destination: std::ptr::null_mut(),
             _page_offset: 0,
             destination_size: len,
@@ -888,8 +893,11 @@ mod tests {
             intermediate_size: 0,
             tag: 0,
             name: std::ptr::null(),
-        };
-        Key::of(file, &req)
+        }
+    }
+
+    fn fake_key(file: &FileId, offset: u64, len: u32) -> Key {
+        Key::of(file, &fake_request(BCPACK, offset, len))
     }
 
     fn make_entry(file: &FileId, offset: u64, payload: Vec<u8>) -> Entry {
@@ -909,6 +917,26 @@ mod tests {
         assert!(decodes(ZLIB | BCPACK));
         assert!(!decodes(0));
         assert!(!decodes(MEMORY_SOURCE));
+    }
+
+    /// The whole gate, not only `decodes`: a zlib-only request from a known
+    /// file is wanted while the store is open, under a key of its own.
+    #[test]
+    fn a_zlib_only_request_from_a_known_file_is_wanted() {
+        let file = fake_file(r"C:\game\a.rpf");
+        let zlib = fake_request(ZLIB, 4096, 8192);
+        for state in [LOADING, READY] {
+            let w = wanted_in(state, &zlib, Some(&file)).expect("zlib alone is wanted");
+            assert!(w.key == Key::of(&file, &zlib));
+            assert!(w.key != fake_key(&file, 4096, 8192), "BCPack keys apart");
+        }
+        assert!(wanted_in(READY, &fake_request(BCPACK | ZLIB, 0, 64), Some(&file)).is_some());
+        assert!(wanted_in(READY, &fake_request(0, 0, 64), Some(&file)).is_none());
+        let from_memory = fake_request(ZLIB | MEMORY_SOURCE, 0, 64);
+        assert!(wanted_in(READY, &from_memory, Some(&file)).is_none());
+        assert!(wanted_in(READY, &zlib, None).is_none());
+        assert!(wanted_in(FAILED, &zlib, Some(&file)).is_none());
+        assert!(wanted_in(OFF, &zlib, Some(&file)).is_none());
     }
 
     #[test]
