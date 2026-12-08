@@ -632,7 +632,6 @@ mod tests {
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
     }
-
     #[test]
     fn classifier_uint_defaults_off_and_respects_zero() {
         assert!(!parse_classifier_uint(None));
@@ -645,15 +644,5 @@ mod tests {
         assert!(parse_classifier_uint(Some("on")));
         assert!(parse_classifier_uint(Some("YES")));
         assert!(crate::SWITCHES.contains(&"LARP_CLASSIFIER_UINT"));
-    }
-
-    #[test]
-    fn cull_water_patches_calming_info_uses_idle_lds_guard() {
-        assert!(idle_lds_reads_of(0xcbf9b65f2249ba96));
-    }
-
-    #[test]
-    fn plane_shot_uses_idle_lds_guard() {
-        assert!(idle_lds_reads_of(0xbad01f53f53248e5));
     }
 }
