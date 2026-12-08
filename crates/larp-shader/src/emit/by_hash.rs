@@ -512,6 +512,30 @@ fn rules_digest(
     program: Option<&crate::native::NativeProgram>,
     r: Rules,
     host_wave32: bool,
+    #[cfg(test)] tags: Option<&mut Vec<u64>>,
+) -> [u8; 32] {
+    rules_digest_with_scoped(
+        h,
+        program,
+        r,
+        host_wave32,
+        scoped_rayquery_digest(),
+        scoped_alike_digest(),
+        scoped_own_bits_digest(),
+        #[cfg(test)]
+        tags,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rules_digest_with_scoped(
+    h: u64,
+    program: Option<&crate::native::NativeProgram>,
+    r: Rules,
+    host_wave32: bool,
+    scoped_rayquery: &[u8; 32],
+    scoped_alike: &[u8; 32],
+    scoped_own_bits: &[u8; 32],
     #[cfg(test)] mut tags: Option<&mut Vec<u64>>,
 ) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
@@ -604,17 +628,17 @@ fn rules_digest(
             log.push(7);
         }
         push_tag!(11);
-        f.bytes(scoped_rayquery_digest());
+        f.bytes(scoped_rayquery);
         any = true;
     }
     if l.alike {
         push_tag!(12);
-        f.bytes(scoped_alike_digest());
+        f.bytes(scoped_alike);
         any = true;
     }
     if program.is_some_and(|p| tag13_gate(p, host_wave32)) {
         push_tag!(13);
-        f.bytes(scoped_own_bits_digest());
+        f.bytes(scoped_own_bits);
         any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
@@ -825,6 +849,66 @@ mod tests {
         tags.clear();
         let _ = rules_digest(0xDEAD_BEEF_CAFE_0003, Some(&p), Rules::default(), false, Some(&mut tags));
         assert!(!tags.contains(&7) && !tags.contains(&11));
+    }
+
+    #[test]
+    fn flipping_each_scoped_digest_changes_only_matching_programs() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0010;
+        let h_site = super::super::sites::first_table_hash();
+        let h_alike = ALIKE[0];
+        let p_w32 = cs_program(false, [64, 1, 1]);
+        let p_own_off = cs_program(true, [32, 1, 1]);
+        let p_own_on = cs_program(true, [64, 1, 1]);
+
+        let d_rq0 = [0x11u8; 32];
+        let d_al0 = [0x22u8; 32];
+        let d_ob0 = [0x33u8; 32];
+        let flip = |mut d: [u8; 32]| {
+            d[0] ^= 1;
+            d
+        };
+        let compute = |h, p: &crate::native::NativeProgram, hw32, rq: &[u8; 32], al: &[u8; 32], ob: &[u8; 32]| {
+            rules_digest_with_scoped(h, Some(p), Rules::default(), hw32, rq, al, ob, None)
+        };
+        let baseline = [
+            compute(h_site, &p_w32, true, &d_rq0, &d_al0, &d_ob0),
+            compute(h_alike, &p_own_off, true, &d_rq0, &d_al0, &d_ob0),
+            compute(UNLISTED, &p_own_on, true, &d_rq0, &d_al0, &d_ob0),
+            compute(UNLISTED, &p_w32, true, &d_rq0, &d_al0, &d_ob0),
+        ];
+
+        let after_rq = [
+            compute(h_site, &p_w32, true, &flip(d_rq0), &d_al0, &d_ob0),
+            compute(h_alike, &p_own_off, true, &flip(d_rq0), &d_al0, &d_ob0),
+            compute(UNLISTED, &p_own_on, true, &flip(d_rq0), &d_al0, &d_ob0),
+            compute(UNLISTED, &p_w32, true, &flip(d_rq0), &d_al0, &d_ob0),
+        ];
+        assert_ne!(after_rq[0], baseline[0]);
+        assert_eq!(after_rq[1..], baseline[1..]);
+
+        let after_al = [
+            compute(h_site, &p_w32, true, &d_rq0, &flip(d_al0), &d_ob0),
+            compute(h_alike, &p_own_off, true, &d_rq0, &flip(d_al0), &d_ob0),
+            compute(UNLISTED, &p_own_on, true, &d_rq0, &flip(d_al0), &d_ob0),
+            compute(UNLISTED, &p_w32, true, &d_rq0, &flip(d_al0), &d_ob0),
+        ];
+        assert_ne!(after_al[1], baseline[1]);
+        assert_eq!(after_al[0], baseline[0]);
+        assert_eq!(after_al[2..], baseline[2..]);
+
+        let after_ob = [
+            compute(h_site, &p_w32, true, &d_rq0, &d_al0, &flip(d_ob0)),
+            compute(h_alike, &p_own_off, true, &d_rq0, &d_al0, &flip(d_ob0)),
+            compute(UNLISTED, &p_own_on, true, &d_rq0, &d_al0, &flip(d_ob0)),
+            compute(UNLISTED, &p_w32, true, &d_rq0, &d_al0, &flip(d_ob0)),
+        ];
+        assert_ne!(after_ob[2], baseline[2]);
+        assert_eq!(after_ob[..2], baseline[..2]);
+        assert_eq!(after_ob[3], baseline[3]);
+
+        let w64_base = compute(UNLISTED, &p_own_on, false, &d_rq0, &d_al0, &d_ob0);
+        let w64_flip = compute(UNLISTED, &p_own_on, false, &d_rq0, &d_al0, &flip(d_ob0));
+        assert_eq!(w64_flip, w64_base);
     }
 
     #[test]
