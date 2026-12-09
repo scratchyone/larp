@@ -1297,6 +1297,28 @@ mod gpu {
             assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA must match baseline DXIL");
             assert_ne!(base_w32, nv_w32, "wave32 NVIDIA with LARP_HOST_FLOAT must emit optimized DXIL");
         }
+
+        #[test]
+        fn ieee_mul_lowers_legacy_mul_identically_to_plain_mul() {
+            let legacy_mul = [vop2(0x07, 0, 2, vgpr(1))]; // v_mul_legacy_f32 v0, v1, v2
+            let plain_mul = [vop2(0x08, 0, 2, vgpr(1))]; // v_mul_f32 v0, v1, v2
+            let base_dxil = build_valu_cs(&legacy_mul).dxil;
+            let plain_dxil = build_valu_cs(&plain_mul).dxil;
+            assert_ne!(base_dxil, plain_dxil, "baseline v_mul_legacy_f32 must carry the zero guard");
+            let ieee_dxil = {
+                let prev = crate::emit::lower::set_test_ieee_mul(Some(true));
+                let _guard = ResetIeeeMul(prev);
+                build_valu_cs(&legacy_mul).dxil
+            };
+            assert_eq!(
+                ieee_dxil, plain_dxil,
+                "LARP_IEEE_MUL=1 must lower v_mul_legacy_f32 identically to plain v_mul_f32"
+            );
+            assert!(
+                ieee_dxil.len() < base_dxil.len(),
+                "LARP_IEEE_MUL=1 must shrink DXIL by dropping the zero guard"
+            );
+        }
     }
 
     const VCC_LO: u32 = 106;
