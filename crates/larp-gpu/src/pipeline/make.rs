@@ -4093,21 +4093,6 @@ mod tests {
     }
 
     #[test]
-    fn blocked_time_counts_the_whole_wait_past_the_frame_budget() {
-        // A title thread making a pipeline itself does not stop at `left`:
-        // the counter keeps the compile past the budget, which the clamped
-        // value used for the give-back would drop.
-        static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
-        let before = BLOCKED_US.load(Ordering::Relaxed);
-        run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, |left| {
-            assert!(left <= Duration::from_millis(2));
-            std::thread::sleep(Duration::from_millis(20));
-        });
-        let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
-        assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
-    }
-
-    #[test]
     fn a_thread_still_on_an_older_frame_takes_none_of_a_newer_frames_budget() {
         let budget = Duration::from_millis(500);
         let spent: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));

@@ -689,7 +689,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
                 Ok(stub(tag))
             })
             .expect("cached lookup");
-            assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
+            assert_eq!(got.0.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
         }
         misses.load(Ordering::Relaxed)
     };

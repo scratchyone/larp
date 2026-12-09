@@ -92,7 +92,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("gfx10/sp3.rs"),
         include_str!("io.rs"),
         include_str!("ir.rs"),
-        include_str!("ir/tests.rs"),
         include_str!("lib.rs"),
         include_str!("native.rs"),
         include_str!("resource.rs"),
@@ -121,10 +120,19 @@ pub fn scoped_sources() -> &'static [&'static str] {
 /// DXIL validator wrapper, and the synthetic geometry shader `rect_list_gs`.
 pub fn aux_sources() -> &'static [&'static str] {
     &[
+        include_str!("emit/bitcode/bfe_tests.rs"),
+        include_str!("emit/bitcode/bloat_tests.rs"),
+        include_str!("emit/bitcode/cfg_tests.rs"),
+        include_str!("emit/bitcode/cut_tests.rs"),
+        include_str!("emit/bitcode/hoist_tests.rs"),
+        include_str!("emit/bitcode/interp.rs"),
+        include_str!("emit/bitcode/ll.rs"),
+        include_str!("emit/bitcode/native16_tests.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
+        include_str!("ir/tests.rs"),
     ]
 }
 

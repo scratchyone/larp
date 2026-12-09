@@ -285,7 +285,7 @@ fn replacements() {
         // Keep large compute shaders (e.g. >150 KiB such as 191ecaed66eea3b1)
         // serialized so peak compiler RAM never stacks across parallel workers (#249).
         const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
-        let (serial_jobs, mut parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
+        let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
             .into_iter()
             .partition(|(from, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
         for (from, to, profile, heap_size, opt_flag) in serial_jobs {

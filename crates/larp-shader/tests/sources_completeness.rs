@@ -69,14 +69,26 @@ fn check(files: &[(String, Vec<u8>)], registered: &[&str]) -> Result<(), String>
     Ok(())
 }
 
-/// `sources()` lists every source file of the crate but the exempt data
-/// tables: a file added without an entry would silently change what a
-/// kept translation is checked against.
+/// Every registered source, whichever key it goes to: the core sources
+/// (every translation's key), the scoped ones (the key of the programs that
+/// reach them, `emit::rules_for`) and the auxiliary ones (no key: not run by
+/// `emit::translate`). Since #3683/#3875 a file is in exactly one of them.
+fn registered() -> Vec<&'static str> {
+    let mut all = larp_shader::sources().to_vec();
+    all.extend_from_slice(larp_shader::scoped_sources());
+    all.extend_from_slice(larp_shader::aux_sources());
+    all
+}
+
+/// Every source file of the crate but the exempt data tables is registered
+/// once: a file added without an entry would silently change what a kept
+/// translation is checked against.
 #[test]
 fn sources_lists_every_source_file() {
     let files = source_contents();
-    check(&files, larp_shader::sources()).unwrap();
-    assert_eq!(files.len(), larp_shader::sources().len());
+    let registered = registered();
+    check(&files, &registered).unwrap();
+    assert_eq!(files.len(), registered.len());
 }
 
 /// The check fails on a file `sources()` does not list: the same files
@@ -89,7 +101,7 @@ fn sources_check_catches_an_unregistered_file() {
         b"// a source added later\n".to_vec(),
     ));
     let error =
-        check(&files, larp_shader::sources()).expect_err("an unregistered source file must fail");
+        check(&files, &registered()).expect_err("an unregistered source file must fail");
     eprintln!("simulated unregistered file: {error}");
     assert!(error.contains("emit/added_later.rs"), "{error}");
 }

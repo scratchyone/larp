@@ -58,10 +58,19 @@ const SCOPED: &[&str] = &[
     "emit/sites/plan.rs",
 ];
 const AUX: &[&str] = &[
+    "emit/bitcode/bfe_tests.rs",
+    "emit/bitcode/bloat_tests.rs",
+    "emit/bitcode/cfg_tests.rs",
+    "emit/bitcode/cut_tests.rs",
+    "emit/bitcode/hoist_tests.rs",
+    "emit/bitcode/interp.rs",
+    "emit/bitcode/ll.rs",
+    "emit/bitcode/native16_tests.rs",
     "emit/buffer_tests.rs",
     "emit/host.rs",
     "emit/rect.rs",
     "emit/validator.rs",
+    "ir/tests.rs",
 ];
 
 #[test]
@@ -94,12 +103,17 @@ fn sources_holds_every_source_but_the_data_entries_once() {
                 !in_core && !in_scoped && !in_aux,
                 "{name}: data entries are not the translator's sources"
             );
-        } else if test_only(&src, &name) {
-            assert!(
-                !listed,
-                "{name}: only tests compile it; it is not the translator's source"
-            );
         } else {
+            // A module only tests compile (`#[cfg(test)] mod x;`) is never in
+            // the key, but it is still listed explicitly in `aux_sources` (the
+            // `AUX` allowlist below): a heuristic exemption could hide a file
+            // the translator compiles too (#3099 review).
+            if test_only(&src, &name) {
+                assert!(
+                    !in_core && !in_scoped,
+                    "{name}: only tests compile it; it is not the translator's source"
+                );
+            }
             code += 1;
             let count = usize::from(in_core) + usize::from(in_scoped) + usize::from(in_aux);
             assert!(

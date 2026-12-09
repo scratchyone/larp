@@ -2888,7 +2888,9 @@ static SL_EARLIER: Mutex<Option<Option<View>>> = Mutex::new(None);
 fn streamline_without_camera() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_SLFG_NO_CAMERA");
+        let on = std::env::var("LARP_SLFG_NO_CAMERA").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        });
         if on {
             tracing::info!("Streamline: the title's camera is not given to frame generation (LARP_SLFG_NO_CAMERA)");
         }

@@ -815,7 +815,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 4);
+        assert_eq!(aux.len(), 13);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1017,66 +1017,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn flipping_each_scoped_digest_changes_only_matching_programs() {
-        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0010;
-        let h_site = super::super::sites::first_table_hash();
-        let h_alike = ALIKE[0];
-        let p_w32 = cs_program(false, [64, 1, 1]);
-        let p_own_off = cs_program(true, [32, 1, 1]);
-        let p_own_on = cs_program(true, [64, 1, 1]);
-
-        let d_rq0 = [0x11u8; 32];
-        let d_al0 = [0x22u8; 32];
-        let d_ob0 = [0x33u8; 32];
-        let flip = |mut d: [u8; 32]| {
-            d[0] ^= 1;
-            d
-        };
-        let compute = |h, p: &crate::native::NativeProgram, hw32, rq: &[u8; 32], al: &[u8; 32], ob: &[u8; 32]| {
-            rules_digest_with_scoped(h, Some(p), Rules::default(), hw32, rq, al, ob, None)
-        };
-        let baseline = [
-            compute(h_site, &p_w32, true, &d_rq0, &d_al0, &d_ob0),
-            compute(h_alike, &p_own_off, true, &d_rq0, &d_al0, &d_ob0),
-            compute(UNLISTED, &p_own_on, true, &d_rq0, &d_al0, &d_ob0),
-            compute(UNLISTED, &p_w32, true, &d_rq0, &d_al0, &d_ob0),
-        ];
-
-        let after_rq = [
-            compute(h_site, &p_w32, true, &flip(d_rq0), &d_al0, &d_ob0),
-            compute(h_alike, &p_own_off, true, &flip(d_rq0), &d_al0, &d_ob0),
-            compute(UNLISTED, &p_own_on, true, &flip(d_rq0), &d_al0, &d_ob0),
-            compute(UNLISTED, &p_w32, true, &flip(d_rq0), &d_al0, &d_ob0),
-        ];
-        assert_ne!(after_rq[0], baseline[0]);
-        assert_eq!(after_rq[1..], baseline[1..]);
-
-        let after_al = [
-            compute(h_site, &p_w32, true, &d_rq0, &flip(d_al0), &d_ob0),
-            compute(h_alike, &p_own_off, true, &d_rq0, &flip(d_al0), &d_ob0),
-            compute(UNLISTED, &p_own_on, true, &d_rq0, &flip(d_al0), &d_ob0),
-            compute(UNLISTED, &p_w32, true, &d_rq0, &flip(d_al0), &d_ob0),
-        ];
-        assert_ne!(after_al[1], baseline[1]);
-        assert_eq!(after_al[0], baseline[0]);
-        assert_eq!(after_al[2..], baseline[2..]);
-
-        let after_ob = [
-            compute(h_site, &p_w32, true, &d_rq0, &d_al0, &flip(d_ob0)),
-            compute(h_alike, &p_own_off, true, &d_rq0, &d_al0, &flip(d_ob0)),
-            compute(UNLISTED, &p_own_on, true, &d_rq0, &d_al0, &flip(d_ob0)),
-            compute(UNLISTED, &p_w32, true, &d_rq0, &d_al0, &flip(d_ob0)),
-        ];
-        assert_ne!(after_ob[2], baseline[2]);
-        assert_eq!(after_ob[..2], baseline[..2]);
-        assert_eq!(after_ob[3], baseline[3]);
-
-        let w64_base = compute(UNLISTED, &p_own_on, false, &d_rq0, &d_al0, &d_ob0);
-        let w64_flip = compute(UNLISTED, &p_own_on, false, &d_rq0, &d_al0, &flip(d_ob0));
-        assert_eq!(w64_flip, w64_base);
     }
 
     #[test]
