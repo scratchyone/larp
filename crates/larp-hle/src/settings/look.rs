@@ -951,13 +951,50 @@ pub(super) fn show(s: &State) -> bool {
     if s.opts.is_empty() {
         return false;
     }
-    let v = view(s);
-    // A first painting here, small, tells whether GDI paints at all.
-    if paint(&v, 320, 180).is_none() {
+    if !gdi_paints() {
         return false;
     }
+    let v = view(s);
     larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
     true
+}
+
+/// Whether GDI paints at all, told by a first painting, small, once: not
+/// at each press, on the thread that polls the input.
+fn gdi_paints() -> bool {
+    static PAINTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PAINTS.get_or_init(|| paint(&probe_view(), 320, 180).is_some())
+}
+
+/// A view with nothing of the state in it, for [`gdi_paints`].
+fn probe_view() -> View {
+    let word = String::new;
+    View {
+        chinese: false,
+        title: word(),
+        tabs: vec![word()],
+        tab: 0,
+        lines: Vec::new(),
+        picked: 0,
+        help_title: word(),
+        help_text: word(),
+        options: Vec::new(),
+        choosing: None,
+        notes: Vec::new(),
+        foot_note: None,
+        pad: false,
+        ask_reset: false,
+        see: menu::SEE_DEFAULT,
+        text: 1.0,
+        words: Words {
+            options: word(),
+            buttons: ['Y', 'X', 'T', 'A', 'B'].map(|k| (word(), k)),
+            reset_title: word(),
+            reset_text: word(),
+            yes: word(),
+            no: word(),
+        },
+    }
 }
 
 // ---------------------------------------------------------------- painting
@@ -1795,6 +1832,14 @@ mod tests {
         // The background is see-through.
         let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
         assert!(px.iter().any(|p| p[3] == 204));
+    }
+
+    /// Whether GDI paints is found out once, from a view with nothing in it.
+    #[test]
+    fn gdi_is_probed_once_with_an_empty_view() {
+        assert!(paint(&probe_view(), 320, 180).is_some());
+        assert!(gdi_paints());
+        assert!(gdi_paints());
     }
 
     #[test]

@@ -602,6 +602,89 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
+/// The menu's writes of its files, made on a thread of their own: a value
+/// changed in the menu waits for no disk (nor for a scanner looking at the
+/// new file) on the thread that polls the input, which holds the
+/// settings' lock the title's frame takes. Each file's latest text is
+/// written, in turn, at once; one changed again before it was written is
+/// written once. [`flush_saves`] waits for them before the process ends.
+mod saves {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex, MutexGuard};
+    use std::time::Duration;
+
+    struct Queue {
+        /// Each file's text to write, by path.
+        waiting: BTreeMap<PathBuf, String>,
+        /// A text is being written.
+        writing: bool,
+        /// The writing thread: not started yet, started, or not startable.
+        thread: Option<bool>,
+    }
+
+    static QUEUE: Mutex<Queue> = Mutex::new(Queue { waiting: BTreeMap::new(), writing: false, thread: None });
+    static CHANGED: Condvar = Condvar::new();
+
+    fn queue() -> MutexGuard<'static, Queue> {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `text` to be written to `path` (through [`super::save`]), soon.
+    pub(super) fn later(path: &Path, text: String) {
+        let mut q = queue();
+        if q.thread.is_none() {
+            let started = std::thread::Builder::new().name("larp-settings-save".into()).spawn(run);
+            if let Err(e) = &started {
+                tracing::warn!(error = %e, "settings: no thread for writing, files are written at once");
+            }
+            q.thread = Some(started.is_ok());
+        }
+        if q.thread == Some(false) {
+            drop(q);
+            write(path, &text);
+            return;
+        }
+        q.waiting.insert(path.to_owned(), text);
+        CHANGED.notify_all();
+    }
+
+    fn write(path: &Path, text: &str) {
+        if let Err(e) = super::save(path, text) {
+            println!("settings       menu: {} not written ({e})", path.display());
+        }
+    }
+
+    fn run() {
+        loop {
+            let (path, text) = {
+                let mut q = CHANGED.wait_while(queue(), |q| q.waiting.is_empty()).unwrap_or_else(|e| e.into_inner());
+                q.writing = true;
+                q.waiting.pop_first().expect("a file waits")
+            };
+            write(&path, &text);
+            queue().writing = false;
+            CHANGED.notify_all();
+        }
+    }
+
+    /// Waits (at most `most`) until every text given is written; whether it is.
+    pub(super) fn flush(most: Duration) -> bool {
+        let (q, _) = CHANGED
+            .wait_timeout_while(queue(), most, |q| !q.waiting.is_empty() || q.writing)
+            .unwrap_or_else(|e| e.into_inner());
+        q.waiting.is_empty() && !q.writing
+    }
+}
+
+/// Waits for the menu's changes to be in their files: before the process
+/// ends (the title quits or is restarted).
+pub fn flush_saves() {
+    if !saves::flush(std::time::Duration::from_secs(2)) {
+        println!("settings       menu: a change not written in time, the process ends without it");
+    }
+}
+
 /// Reads the settings file at `path`, writing it with its defaults first
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
