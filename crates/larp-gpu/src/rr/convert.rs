@@ -3,9 +3,12 @@
 //! - Diffuse albedo (`RGBA16F`, linearized via sRGB SRV when the backing is typeless)
 //! - Specular albedo (`RGBA16F`, integrated with `EnvBRDFApprox2` from F0 and N·V)
 //! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
-//! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance;
-//!   sky/unwritten G-buffer pixels without a ray hit default to `FP16_MAX = 65504.0` per
-//!   NVIDIA DLSS-RR Integration Guide §3.4.9)
+//! - Optional hit distance (`R16F`, resampled from the title's reflection hit distance:
+//!   full-res `abs(.x)` of `TemporalResolve2_Opaque`'s `t[s1+16]` with a `10000` miss
+//!   sentinel, or half-res `.x` of `SpatialFilter_Std`'s `t[s1+16]` with `< 0` misses;
+//!   misses, non-finite values and sky/unwritten G-buffer pixels without a ray hit become
+//!   `FP16_MAX = 65504.0` per NVIDIA DLSS-RR Integration Guide §3.4.9)
+//! - Non-finite guide values are replaced (albedo and specular by 0, normals by +Z)
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -19,6 +22,12 @@ use crate::host::HostList;
 
 pub(super) const NOV: f32 = 0.5;
 pub(super) const UNWRITTEN: f32 = 0.5;
+/// `hit` constant: no hit distance bound.
+pub(super) const HIT_NONE: u32 = 0;
+/// `hit` constant: half-res `.x`, negative on ray misses.
+pub(super) const HIT_SIGNED: u32 = 1;
+/// `hit` constant: full-res `abs(.x)`, `10000` (or more) on ray misses.
+pub(super) const HIT_ABS: u32 = 2;
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 const GROUP: u32 = 8;
@@ -50,7 +59,7 @@ impl Kinds {
 
     fn defines(&self) -> String {
         format!(
-            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
+            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n#define HIT_ABS {HIT_ABS}\n",
             u32::from(self.oct24),
             self.rough_channel,
             u32::from(self.gloss),
@@ -87,7 +96,7 @@ RWTexture2D<float> hit_out : register(u3);
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
     uint p = b.x | (b.y << 8) | (b.z << 16);
-    float2 e = float2((float)((p >> 12) & 0xfff), (float)(p & 0xfff)) / 2047.5 - 1.0;
+    float2 e = float2((float)(p & 0xfff), (float)((p >> 12) & 0xfff)) / 2047.5 - 1.0;
     float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
     float t = saturate(-n.z);
     n.x -= n.x >= 0.0 ? t : -t;
@@ -117,6 +126,14 @@ float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
     return mad(SpecularColor, max(0, scale), max(0, bias));
 }
 
+bool finite(float x) {
+    return (asuint(x) & 0x7f800000) != 0x7f800000;
+}
+
+bool finite3(float3 v) {
+    return finite(v.x) && finite(v.y) && finite(v.z);
+}
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -127,11 +144,15 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (hit != 0) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_distance = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        float raw = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        bool miss = !finite(raw) || (hit == HIT_ABS ? abs(raw) >= 9999.0 : raw < 0.0);
+        hit_distance = miss ? 65504.0 : min(abs(raw), 65504.0);
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
+    albedo = finite3(albedo) ? albedo : 0.0;
+    specular = finite3(specular) ? specular : 0.0;
     if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
@@ -146,7 +167,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 n = normal_texel.rgb;
 #endif
     float length_squared = dot(n, n);
-    n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
+    n = finite(length_squared) && length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
     float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
 #if GLOSS
     roughness = 1.0 - roughness;
@@ -164,6 +185,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if SPECULAR != 0
     specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
 #endif
+    specular = finite3(specular) ? max(specular, 0.0) : 0.0;
     albedo_out[id.xy] = float4(albedo, 1.0);
     specular_out[id.xy] = float4(specular, 1.0);
     normals_out[id.xy] = float4(n, roughness);
@@ -340,9 +362,9 @@ fn write_views(
     D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot) * u64::from(pass.step) }
 }
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool) -> [u32; 16] {
+fn constants(render: [u32; 2], view: Option<super::View>, hit: u32) -> [u32; 16] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, u32::from(hit)];
+    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, hit];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
             words[4 + row * 4..7 + row * 4].copy_from_slice(&[axis[0], axis[1], axis[2]].map(f32::to_bits));
@@ -364,7 +386,7 @@ pub(super) fn record(
     render: [u32; 2],
     kinds: Kinds,
     inputs: &[Input<'_>; 4],
-    hit: Option<&ID3D12Resource>,
+    hit: Option<(&ID3D12Resource, u32)>,
     view: Option<super::View>,
 ) -> Result<[ID3D12Resource; 4], String> {
     let Some(host) = crate::host::host() else {
@@ -372,8 +394,8 @@ pub(super) fn record(
     };
     let made = made(&host.device, kinds)?;
     let (outputs, first_use) = targets(&host.device, render)?;
-    let gpu_table = write_views(&host.device, made, inputs, hit, &outputs);
-    let words = constants(render, view, hit.is_some());
+    let gpu_table = write_views(&host.device, made, inputs, hit.map(|(t, _)| t), &outputs);
+    let words = constants(render, view, hit.map_or(HIT_NONE, |(_, kind)| kind));
     for tex in &outputs {
         list.keep(tex);
     }
@@ -410,18 +432,50 @@ mod tests {
 
     #[test]
     fn constants_pack_camera_axes_and_hit_flag() {
-        let words = constants([2048, 1152], None, true);
+        let words = constants([2048, 1152], None, HIT_SIGNED);
         assert_eq!((words[0], words[1], words[3], words[15]), (2048, 1152, 0, 1));
+        assert_eq!(constants([2048, 1152], None, HIT_ABS)[15], 2);
         let view = super::super::View {
             world_to_view: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
             view_to_world: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
             position: [0.0; 3],
             scale: [1.5, 2.5],
         };
-        let words = constants([2048, 1152], Some(view), false);
+        let words = constants([2048, 1152], Some(view), HIT_NONE);
         assert_eq!((words[3], words[15]), (1, 0));
         assert_eq!(f32::from_bits(words[7]), 1.5);
         assert_eq!(f32::from_bits(words[11]), 2.5);
+    }
+
+    /// The title's own unpack (`shaders/replace/17829ac71aab4e8d.compute.hlsl`,
+    /// `002e93a6cc2aa355.compute.hlsl`): `4095u & p` is X, `(p >> 12u) & 4095u` is Y.
+    #[test]
+    fn oct24_extracts_x_from_low_12_bits_and_y_from_high_12_bits() {
+        assert!(SOURCE.contains("float2((float)(p & 0xfff), (float)((p >> 12) & 0xfff))"));
+        let decode = |gba: [u8; 3]| -> [f32; 3] {
+            let p = u32::from(gba[0]) | (u32::from(gba[1]) << 8) | (u32::from(gba[2]) << 16);
+            let ex = (p & 0xfff) as f32 / 2047.5 - 1.0;
+            let ey = ((p >> 12) & 0xfff) as f32 / 2047.5 - 1.0;
+            let mut n = [ex, ey, 1.0 - ex.abs() - ey.abs()];
+            let t = (-n[2]).clamp(0.0, 1.0);
+            n[0] -= if n[0] >= 0.0 { t } else { -t };
+            n[1] -= if n[1] >= 0.0 { t } else { -t };
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            [n[0] / len, n[1] / len, n[2] / len]
+        };
+        let p = 3071u32 | (1024u32 << 12);
+        let n = decode([(p & 0xff) as u8, ((p >> 8) & 0xff) as u8, ((p >> 16) & 0xff) as u8]);
+        assert!(n[0] > 0.4 && n[1] < -0.4 && n[2] < 0.1, "{n:?}");
+    }
+
+    #[test]
+    fn hit_kinds_and_sanitizing_are_in_the_shader() {
+        let map = Map::parse(super::super::BUILT_IN).unwrap();
+        assert!(Kinds::of(&map).defines().contains(&format!("#define HIT_ABS {HIT_ABS}")));
+        assert_ne!(HIT_SIGNED, HIT_ABS);
+        assert_eq!(HIT_NONE, 0);
+        assert!(SOURCE.contains("(hit == HIT_ABS ? abs(raw) >= 9999.0 : raw < 0.0)"));
+        assert!(SOURCE.contains("specular = finite3(specular) ? max(specular, 0.0) : 0.0;"));
     }
 
     #[test]

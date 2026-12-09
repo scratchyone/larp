@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
 
 use crate::host::HostList;
 
@@ -32,7 +33,7 @@ static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
-static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+static HIT: Mutex<[Option<(usize, u64)>; 2]> = Mutex::new([None, None]);
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
 
 fn parse_env_flag(value: &str) -> Option<bool> {
@@ -69,9 +70,63 @@ fn env_translation() -> Option<bool> {
     *ENV.get_or_init(|| first_env_flag(&["LARP_DLSS_RR_TRANSLATION", "LARP_RR_TRANSLATION"]))
 }
 
-fn env_hit() -> Option<bool> {
-    static ENV: OnceLock<Option<bool>> = OnceLock::new();
-    *ENV.get_or_init(|| first_env_flag(&["LARP_DLSS_RR_HIT", "LARP_RR_HIT", "DARNER_RR_HIT"]))
+/// Where `DLSSD.SpecularHitDistance` is read from: the title's reflection
+/// hit distance (RT tracer `.x`, metres), never its primary-ray depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HitSource {
+    /// Full-res, bilaterally upsampled by `SpatialFilter_Std`: `abs(.x)` of the
+    /// `R16G16B16A16_FLOAT` `TemporalResolve2_Opaque` (`71883e40620a567a`) reads at
+    /// `t[s1+16]`, `10000` on ray misses.
+    Full,
+    /// Half-res, as traced: `.x` of the `R16G16_FLOAT` `SpatialFilter_Std`
+    /// (`63381c3250b287fa`) reads at `t[s1+16]`, negative on ray misses.
+    Half,
+}
+
+impl HitSource {
+    fn index(self) -> usize {
+        match self {
+            HitSource::Full => 0,
+            HitSource::Half => 1,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            HitSource::Full => "full-res hit distance (TemporalResolve2_Opaque t[s1+16])",
+            HitSource::Half => "half-res hit distance (SpatialFilter_Std t[s1+16])",
+        }
+    }
+
+    fn format(self) -> u32 {
+        match self {
+            HitSource::Full => DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32,
+            HitSource::Half => DXGI_FORMAT_R16G16_FLOAT.0 as u32,
+        }
+    }
+
+    fn kind(self) -> u32 {
+        match self {
+            HitSource::Full => convert::HIT_ABS,
+            HitSource::Half => convert::HIT_SIGNED,
+        }
+    }
+}
+
+/// `LARP_DLSS_RR_HIT`: `0` none, `full` or `half` that source alone,
+/// otherwise (unset, `1`) full-res first, then half-res.
+fn parse_hit(value: Option<&str>) -> &'static [HitSource] {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("full") => &[HitSource::Full],
+        Some(v) if v.eq_ignore_ascii_case("half") => &[HitSource::Half],
+        Some(v) if parse_env_flag(v) == Some(false) => &[],
+        _ => &[HitSource::Full, HitSource::Half],
+    }
+}
+
+fn env_hit() -> &'static [HitSource] {
+    static ENV: OnceLock<&'static [HitSource]> = OnceLock::new();
+    ENV.get_or_init(|| parse_hit(first_env(&["LARP_DLSS_RR_HIT", "LARP_RR_HIT", "DARNER_RR_HIT"]).as_deref()))
 }
 
 pub fn ask(on: Option<bool>) {
@@ -364,7 +419,9 @@ impl View {
         if !(rotation_rows && no_translation && transposed) {
             return None;
         }
-        let position = [w(48), w(49), w(50)];
+        // The constants hold the negated camera position: words 48..51 are
+        // exactly `-at` of the live viewport camera (`from_camera`).
+        let position = [-w(48), -w(49), -w(50)];
         if !position.iter().all(|v| v.is_finite()) {
             return None;
         }
@@ -485,34 +542,40 @@ pub(crate) fn note_view(words: &[u32]) {
     }
 }
 
-pub(crate) fn note_hit_distance(resource: usize) {
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if !SAID.swap(true, Relaxed) {
-        tracing::info!(resource = format_args!("{resource:#x}"), "Ray Reconstruction: captured reflection hit-distance buffer");
+pub(crate) fn note_hit_distance(source: HitSource, resource: usize) {
+    static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    if !SAID[source.index()].swap(true, Relaxed) {
+        tracing::info!(resource = format_args!("{resource:#x}"), "Ray Reconstruction: captured {}", source.name());
     }
-    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
+    HIT.lock().unwrap_or_else(|e| e.into_inner())[source.index()] = Some((resource, crate::queue::presented() + 1));
 }
 
-/// The hit-distance resource `SpatialFilter_Std` last read, if it read
-/// one in the last [`FRESH_FRAMES`] frames before frame `now`.
-fn fresh_hit(noted: Option<(usize, u64)>, now: u64) -> Result<usize, String> {
+/// The hit-distance resource `source` last named, if its pass read it in
+/// the last [`FRESH_FRAMES`] frames before frame `now`.
+fn fresh_hit(source: HitSource, noted: Option<(usize, u64)>, now: u64) -> Result<usize, String> {
     match noted {
-        None => Err("specular hit distance: SpatialFilter_Std not yet dispatched".to_owned()),
+        None => Err(format!("{}: not yet dispatched", source.name())),
         Some((res, frame)) if now.saturating_sub(frame) <= FRESH_FRAMES => Ok(res),
-        Some(_) => Err(format!("specular hit distance: SpatialFilter_Std not dispatched in the last {FRESH_FRAMES} frames")),
+        Some(_) => Err(format!("{}: not dispatched in the last {FRESH_FRAMES} frames", source.name())),
     }
 }
 
-/// Why the hit distance is not fed to RR (`None`: it is), said at INFO
-/// each time the reason changes.
-fn hit_unused(why: Option<String>) {
-    static LAST: Mutex<Option<String>> = Mutex::new(None);
+/// What feeds the hit distance to RR (`Ok`: the source, and why any
+/// preferred one did not), said at INFO each time it changes.
+fn hit_state(state: Result<(HitSource, String), String>) {
+    static LAST: Mutex<Option<Result<(HitSource, String), String>>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last != why {
-        if let Some(why) = &why {
-            tracing::info!("Ray Reconstruction: no specular hit distance this frame ({why})");
+    if last.as_ref() != Some(&state) {
+        match &state {
+            Ok((source, skipped)) if skipped.is_empty() => {
+                tracing::info!("Ray Reconstruction: specular hit distance from {}", source.name());
+            }
+            Ok((source, skipped)) => {
+                tracing::info!("Ray Reconstruction: specular hit distance from {} ({skipped})", source.name());
+            }
+            Err(why) => tracing::info!("Ray Reconstruction: no specular hit distance this frame ({why})"),
         }
-        *last = why;
+        *last = Some(state);
     }
 }
 
@@ -661,32 +724,36 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32, live_view: O
         },
     };
     let mut held = Vec::new();
-    let mut hit_tex = None;
+    let mut hit_tex: Option<(ID3D12Resource, u32)> = None;
     let mut hit_source_size = None;
-    if env_hit() != Some(false) {
+    if !env_hit().is_empty() {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
-        let found = fresh_hit(noted, now).and_then(|res| {
-            let tex = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])?;
-            // SAFETY: live D3D12 resource pinned in `held`.
-            let desc = unsafe { tex.GetDesc() };
-            if !matches!(desc.Format.0 as u32, 41 | 54) {
-                return Err(format!("specular hit distance: format {} is not R32_FLOAT or R16_FLOAT", desc.Format.0));
+        let mut skipped = Vec::new();
+        for &source in env_hit() {
+            let found = fresh_hit(source, noted[source.index()], now).and_then(|res| {
+                if !map.converts() {
+                    return Err(format!("{}: needs the G-buffer conversion pass to remap misses", source.name()));
+                }
+                let tex = prepared_texture(list, res, source.name(), &mut held, [1, 1])?;
+                // SAFETY: live D3D12 resource pinned in `held`.
+                let desc = unsafe { tex.GetDesc() };
+                if desc.Format.0 as u32 != source.format() {
+                    return Err(format!("{}: format {} is not {}", source.name(), desc.Format.0, source.format()));
+                }
+                Ok((tex, [desc.Width as u32, desc.Height]))
+            });
+            match found {
+                Ok((tex, size)) => {
+                    hit_state(Ok((source, skipped.join("; "))));
+                    hit_source_size = Some(size);
+                    hit_tex = Some((tex, source.kind()));
+                    break;
+                }
+                Err(why) => skipped.push(why),
             }
-            if !map.converts() && (desc.Width < u64::from(render[0]) || desc.Height < render[1]) {
-                return Err(format!(
-                    "specular hit distance: {}x{} is smaller than render {}x{} and is not resampled",
-                    desc.Width, desc.Height, render[0], render[1]
-                ));
-            }
-            Ok((tex, [desc.Width as u32, desc.Height]))
-        });
-        match found {
-            Ok((tex, size)) => {
-                hit_unused(None);
-                hit_source_size = Some(size);
-                hit_tex = Some(tex);
-            }
-            Err(why) => hit_unused(Some(why)),
+        }
+        if hit_tex.is_none() {
+            hit_state(Err(skipped.join("; ")));
         }
     }
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -733,7 +800,7 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32, live_view: O
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             // SAFETY: live D3D12 resource pinned in `held`.
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), live_view.or_else(view)) {
+        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref().map(|(t, kind)| (t, *kind)), live_view.or_else(view)) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
@@ -773,22 +840,16 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32, live_view: O
     let specular_mv = map
         .specular_motion
         .and_then(|s| slot_tex(s, "specular motion vectors").ok());
-    let hit = hit_tex.filter(|t| {
-        // SAFETY: live texture pinned in `held`.
-        let desc = unsafe { t.GetDesc() };
-        desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
-    });
-    let hit_source_size = hit.is_some().then_some(hit_source_size).flatten();
     Some(Guides {
         albedo,
         specular,
         normals,
         roughness,
-        hit,
+        hit: None,
         specular_mv,
         packed: map.roughness == Roughness::Packed,
         converted: false,
-        hit_source_size,
+        hit_source_size: None,
         _held: held,
     })
 }
@@ -809,11 +870,28 @@ mod tests {
 
     #[test]
     fn hit_distance_is_fresh_for_four_frames() {
-        assert!(fresh_hit(None, 10).unwrap_err().contains("not yet dispatched"));
-        assert_eq!(fresh_hit(Some((0xabc, 10)), 10), Ok(0xabc));
-        assert_eq!(fresh_hit(Some((0xabc, 6)), 10), Ok(0xabc));
-        assert_eq!(fresh_hit(Some((0xabc, 12)), 10), Ok(0xabc));
-        assert!(fresh_hit(Some((0xabc, 5)), 10).unwrap_err().contains("last 4 frames"));
+        for source in [HitSource::Full, HitSource::Half] {
+            assert!(fresh_hit(source, None, 10).unwrap_err().contains("not yet dispatched"));
+            assert_eq!(fresh_hit(source, Some((0xabc, 10)), 10), Ok(0xabc));
+            assert_eq!(fresh_hit(source, Some((0xabc, 6)), 10), Ok(0xabc));
+            assert_eq!(fresh_hit(source, Some((0xabc, 12)), 10), Ok(0xabc));
+            assert!(fresh_hit(source, Some((0xabc, 5)), 10).unwrap_err().contains("last 4 frames"));
+        }
+    }
+
+    #[test]
+    fn hit_sources_are_reflection_distance_never_primary_depth() {
+        assert_eq!(parse_hit(None), &[HitSource::Full, HitSource::Half]);
+        assert_eq!(parse_hit(Some("1")), &[HitSource::Full, HitSource::Half]);
+        assert_eq!(parse_hit(Some(" FULL ")), &[HitSource::Full]);
+        assert_eq!(parse_hit(Some("half")), &[HitSource::Half]);
+        assert!(parse_hit(Some("0")).is_empty());
+        assert!(parse_hit(Some("off")).is_empty());
+        assert_eq!(HitSource::Full.format(), 10);
+        assert_eq!(HitSource::Half.format(), 34);
+        assert_eq!(HitSource::Full.kind(), convert::HIT_ABS);
+        assert_eq!(HitSource::Half.kind(), convert::HIT_SIGNED);
+        assert_ne!(HitSource::Full.index(), HitSource::Half.index());
     }
 
     #[test]
@@ -901,11 +979,12 @@ mod tests {
         }
         words[16] = 1.0f32.to_bits();
         words[21] = 1.0f32.to_bits();
-        words[48] = pos[0].to_bits();
-        words[49] = pos[1].to_bits();
-        words[50] = pos[2].to_bits();
+        words[48] = (-pos[0]).to_bits();
+        words[49] = (-pos[1]).to_bits();
+        words[50] = (-pos[2]).to_bits();
 
         let view = View::of_constants(&words).expect("valid camera constants");
+        assert_eq!(view.position, pos);
         let p = [pos[0], pos[1], pos[2], 1.0f32];
         let mut transformed = [0.0f32; 4];
         for j in 0..4 {
@@ -913,6 +992,52 @@ mod tests {
         }
         for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
+        }
+    }
+
+    /// The constants of `71883e40620a567a` and the live viewport camera
+    /// describe the same view: words 48..51 hold `-at` (seen in play,
+    /// `[2359.46, 5504.28, -4.15]` beside the camera's `[-2359.46, -5504.28, 4.15]`
+    /// with the same forward), so both give one position and one `WorldToView`.
+    #[test]
+    fn view_of_constants_matches_live_camera_position_and_translation() {
+        let (c, s) = (0.4f32.cos(), 0.4f32.sin());
+        let (right, up, back) = ([c, s, 0.0f32], [-s, c, 0.0f32], [0.0f32, 0.0, 1.0]);
+        let at = [-2359.4644f32, -5504.276, 4.14677];
+        let cam = crate::dlssfg::Camera {
+            matrix: [
+                [right[0], right[1], right[2], 0.0],
+                [up[0], up[1], up[2], 0.0],
+                [back[0], back[1], back[2], 0.0],
+                [at[0], at[1], at[2], 1.0],
+            ],
+            near: 0.15,
+            far: 10_000.0,
+            fov_degrees: 60.0,
+            aspect: 16.0 / 9.0,
+        };
+        let live = View::from_camera(&cam, [0.15, 10_000.0], 60.0f32.to_radians(), 16.0 / 9.0).expect("valid viewport camera");
+
+        let mut words = vec![0u32; 51];
+        for row in 0..3 {
+            for col in 0..3 {
+                words[row * 4 + col] = live.world_to_view[row][col].to_bits();
+                words[32 + row * 4 + col] = live.view_to_world[row][col].to_bits();
+            }
+        }
+        words[15] = 1.0f32.to_bits();
+        words[47] = 1.0f32.to_bits();
+        words[16] = live.scale[0].to_bits();
+        words[21] = live.scale[1].to_bits();
+        for i in 0..3 {
+            words[48 + i] = (-at[i]).to_bits();
+        }
+        let constants = View::of_constants(&words).expect("valid camera constants");
+
+        assert_eq!(constants.position, live.position);
+        assert_eq!(constants.view_to_world[2], live.view_to_world[2]);
+        for (a, b) in constants.world_to_view.iter().flatten().zip(live.world_to_view.iter().flatten()) {
+            assert!((a - b).abs() < 1e-2, "{:?} != {:?}", constants.world_to_view, live.world_to_view);
         }
     }
 

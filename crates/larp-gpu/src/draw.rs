@@ -5614,11 +5614,14 @@ impl State {
             if !words.is_empty() {
                 crate::rr::note_view(&words);
             }
+            if let Some((resource, _, _)) = self.resolve_table_resource(true, 1, 16) {
+                crate::rr::note_hit_distance(crate::rr::HitSource::Full, resource);
+            }
         }
         if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
-            && let Some((resource, _, _)) = self.resolve_table_resource(true, 1, 56)
+            && let Some((resource, _, _)) = self.resolve_table_resource(true, 1, 16)
         {
-            crate::rr::note_hit_distance(resource);
+            crate::rr::note_hit_distance(crate::rr::HitSource::Half, resource);
         }
     }
 

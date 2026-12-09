@@ -27,7 +27,9 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// Checked offsets for the button prompt hook.
     pub key_prompts: prompts::HookOffsets,
-    /// Title spatial denoiser for RT shadows replaced by DLSS Ray Reconstruction.
+    /// Title spatial denoiser for RT shadows. Kept intact by default, RR or
+    /// not: RR sees only the final colour, so the shadow mask stays the
+    /// title's to filter (`LARP_DLSS_RR_DENOISERS=shadows` patches it under RR).
     pub denoiser_shadow_filters: &'static [CodePatch],
     /// Title spatial denoiser for RT reflections (`SpatialFilter_Std`, `63381c3250b287fa`).
     /// Kept intact by default under RR because `draw.rs::observe_rr_dispatch` captures
@@ -119,8 +121,8 @@ impl KnownBuild {
                 "LARP_DLSS_RR_DENOISERS=spatial",
                 vec![self.denoiser_shadow_filters, self.denoiser_reflection_filters],
             )
-        } else if rr_active {
-            ("Ray Reconstruction", vec![self.denoiser_shadow_filters])
+        } else if setting.eq_ignore_ascii_case("shadows") && rr_active {
+            ("LARP_DLSS_RR_DENOISERS=shadows", vec![self.denoiser_shadow_filters])
         } else {
             ("", Vec::new())
         }
@@ -154,13 +156,19 @@ mod tests {
     }
 
     #[test]
-    fn rr_default_keeps_reflection_spatial_filter_for_hit_distance_capture() {
+    fn rr_default_keeps_every_title_denoiser_and_shadows_is_opt_in() {
         let build = &KNOWN_BUILDS[0];
         let (why, lists) = build.select_denoiser_patches("", true);
-        assert_eq!(why, "Ray Reconstruction");
-        assert_eq!(lists.len(), 1);
-        assert_eq!(lists[0].len(), 2);
-        assert!(lists[0].iter().all(|p| p.name.starts_with("shadows:")));
+        assert_eq!(why, "");
+        assert!(lists.is_empty());
+
+        let (why_shadows, shadows) = build.select_denoiser_patches("shadows", true);
+        assert_eq!(why_shadows, "LARP_DLSS_RR_DENOISERS=shadows");
+        assert_eq!(shadows.len(), 1);
+        assert_eq!(shadows[0].len(), 2);
+        assert!(shadows[0].iter().all(|p| p.name.starts_with("shadows:")));
+        assert!(shadows[0].iter().map(|p| p.rva).eq([0x142_8187, 0x142_81d4]));
+        assert!(build.select_denoiser_patches("SHADOWS", false).1.is_empty());
 
         let (_, kept) = build.select_denoiser_patches("1", true);
         assert!(kept.is_empty());
