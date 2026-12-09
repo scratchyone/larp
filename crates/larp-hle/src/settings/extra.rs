@@ -6,6 +6,7 @@
 //! shader heap (read at the start, set by `larp nv-profile` as
 //! Administrator).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -225,26 +226,66 @@ fn controls_path() -> PathBuf {
     places.into_iter().find(|p| p.is_file()).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
 }
 
+/// `controls.ini`'s values as the menu last read them, and the input's
+/// [`config_rev`](crate::modules::gameinput::mouse::config_rev) then, so that
+/// a press in the menu reads no file. Read again once the menu opens
+/// ([`forget_controls`]), writes the file, or the input takes it anew.
+type Controls = (u64, HashMap<String, String>);
+static CONTROLS: Mutex<Option<Controls>> = Mutex::new(None);
+
 fn controls_value(key: &str) -> Option<String> {
-    controls_value_at(&controls_path(), key)
+    let rev = crate::modules::gameinput::mouse::config_rev();
+    let mut kept = CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+    kept_value(&mut kept, rev, || controls_values_at(&controls_path()), key)
+}
+
+/// `key`'s value in `kept`, read first by `read` if nothing is kept or it
+/// was kept at another `rev`.
+fn kept_value(
+    kept: &mut Option<Controls>,
+    rev: u64,
+    read: impl FnOnce() -> HashMap<String, String>,
+    key: &str,
+) -> Option<String> {
+    if kept.as_ref().is_none_or(|(at, _)| *at != rev) {
+        *kept = Some((rev, read()));
+    }
+    kept.as_ref()?.1.get(&key.to_ascii_lowercase()).cloned()
+}
+
+/// Forgets what [`controls_value`] kept: `controls.ini` is read again at
+/// the next look.
+pub(super) fn forget_controls() {
+    *CONTROLS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The values of the `controls.ini` at `path` as the game reads them; none
+/// if it cannot be read.
+fn controls_values_at(path: &std::path::Path) -> HashMap<String, String> {
+    let Ok(bytes) = std::fs::read(path) else { return HashMap::new() };
+    crate::modules::gameinput::mouse::parse_ini_text(&crate::modules::gameinput::mouse::decode_controls(&bytes))
 }
 
 /// `key`'s value in the `controls.ini` at `path`, decoded as the game reads
 /// it (UTF-16 or a code page too).
+#[cfg(test)]
 fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
-    controls_value_in(&crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path).ok()?), key)
+    controls_values_at(path).remove(&key.to_ascii_lowercase())
 }
 
 /// `key`'s value in a `controls.ini` text as the game reads it
 /// (`crate::modules::gameinput::mouse`): its last line, empty values and a
 /// byte order mark skipped.
+#[cfg(test)]
 fn controls_value_in(text: &str, key: &str) -> Option<String> {
     crate::modules::gameinput::mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
 }
 
 /// `key = to` in `controls.ini`, its other lines kept.
 fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
-    set_controls_value_at(&controls_path(), key, to)
+    let written = set_controls_value_at(&controls_path(), key, to);
+    forget_controls();
+    written
 }
 
 /// `key = to` in the `controls.ini` at `path`, decoded as the game reads it
@@ -591,6 +632,29 @@ pub(super) fn set_heap(mb: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The menu reads controls.ini once, not at each press: what it read
+    /// stands until the input takes the file anew or it is forgotten (the
+    /// menu opened, or its own line written).
+    #[test]
+    fn controls_ini_is_read_once_until_it_changes_or_is_forgotten() {
+        let reads = std::cell::Cell::new(0);
+        let read = |sensitivity: &str| {
+            reads.set(reads.get() + 1);
+            HashMap::from([("sensitivity".to_owned(), sensitivity.to_owned())])
+        };
+        let mut kept = None;
+        let first = kept_value(&mut kept, 7, || read("2"), "Sensitivity");
+        let again = kept_value(&mut kept, 7, || read("3"), "sensitivity");
+        let after_a_change = kept_value(&mut kept, 8, || read("3"), "sensitivity");
+        kept = None;
+        let after_forgetting = kept_value(&mut kept, 8, || read("4"), "sensitivity");
+        assert_eq!(first.as_deref(), Some("2"));
+        assert_eq!(again.as_deref(), Some("2"));
+        assert_eq!(after_a_change.as_deref(), Some("3"));
+        assert_eq!(after_forgetting.as_deref(), Some("4"));
+        assert_eq!(reads.get(), 3);
+    }
 
     /// The heap's size reaches the log at the start (#2925), and nothing is
     /// said without an NVIDIA driver.

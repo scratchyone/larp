@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_game::settings::{Page, When};
 
@@ -967,12 +968,26 @@ pub(super) fn show(s: &State) -> bool {
         return false;
     }
     let v = view(s);
-    // A first painting here, small, tells whether GDI paints at all.
-    if paint(&v, 320, 180).is_none() {
+    if !gdi_paints(&GDI_PAINTS, || paint(&v, 320, 180).is_some()) {
         return false;
     }
     larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
     true
+}
+
+/// GDI painted the menu's first picture.
+static GDI_PAINTS: AtomicBool = AtomicBool::new(false);
+
+/// Whether GDI paints at all, told by `probe` (a first painting, small)
+/// until it has painted once: not at each press, on the thread that polls
+/// the input.
+fn gdi_paints(painted: &AtomicBool, probe: impl FnOnce() -> bool) -> bool {
+    if painted.load(Ordering::Relaxed) {
+        return true;
+    }
+    let paints = probe();
+    painted.store(paints, Ordering::Relaxed);
+    paints
 }
 
 // ---------------------------------------------------------------- painting
@@ -1748,6 +1763,27 @@ mod tests {
         assert_eq!(untested_tab("texture_distance_hd_models"), 2);
         assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    /// Whether GDI paints is asked by a small painting until it has
+    /// painted once, then not again at each press.
+    #[test]
+    fn gdi_is_probed_until_it_paints_once() {
+        let painted = AtomicBool::new(false);
+        let probes = &std::cell::Cell::new(0);
+        let probe = |paints: bool| {
+            move || {
+                probes.set(probes.get() + 1);
+                paints
+            }
+        };
+        let failed = gdi_paints(&painted, probe(false));
+        let first = gdi_paints(&painted, probe(true));
+        let later = [gdi_paints(&painted, probe(false)), gdi_paints(&painted, probe(false))];
+        assert!(!failed);
+        assert!(first);
+        assert_eq!(later, [true, true]);
+        assert_eq!(probes.get(), 2);
     }
 
     #[test]

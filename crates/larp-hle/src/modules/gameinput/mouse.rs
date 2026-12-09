@@ -1280,6 +1280,11 @@ pub(crate) fn controls_path() -> PathBuf {
     store().lock().unwrap_or_else(|e| e.into_inner()).path.clone()
 }
 
+/// Goes up each time the input takes `controls.ini` anew (read or written).
+pub(crate) fn config_rev() -> u64 {
+    CONFIG_REV.load(Ordering::Acquire)
+}
+
 pub(crate) fn set_capturing_rebind(capturing: bool) {
     REBIND_CAPTURING.store(capturing, Ordering::Relaxed);
     REBIND_MOUSE_VK.store(0, Ordering::Relaxed);

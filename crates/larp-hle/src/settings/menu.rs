@@ -174,34 +174,31 @@ pub(super) struct Menu {
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
     /// The menu's own file (style, console, see-through and the start
-    /// options), as key and value; `None` until read.
-    values: Option<std::collections::BTreeMap<String, String>>,
+    /// options), as key and value: read at its first use, then as changed.
+    values: std::cell::OnceCell<std::collections::BTreeMap<String, String>>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
 }
 
 /// The menu's own file as it stands: read once, then as changed.
-fn values(s: &State) -> std::collections::BTreeMap<String, String> {
-    s.menu.values.clone().unwrap_or_else(|| super::menu_values(&s.path))
+fn values(s: &State) -> &std::collections::BTreeMap<String, String> {
+    s.menu.values.get_or_init(|| super::menu_values(&s.path))
 }
 
 /// A value of the menu's own file.
 pub(super) fn value(s: &State, key: &str) -> Option<String> {
-    match &s.menu.values {
-        Some(v) => v.get(key).cloned(),
-        None => super::menu_values(&s.path).remove(key),
-    }
+    values(s).get(key).cloned()
 }
 
 /// A value of the menu's own file set (`None`: taken out) and the file written.
 pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
-    let mut v = values(s);
+    let mut v = values(s).clone();
     match to {
         Some(to) => v.insert(key.to_owned(), to.to_owned()),
         None => v.remove(key),
     };
     let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
-    s.menu.values = Some(v);
+    s.menu.values = v.into();
     if let Err(e) = save(&super::menu_path(&s.path), &text) {
         println!("settings       menu: menu file not written ({e})");
     }
@@ -365,6 +362,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    input_on(s, held, pad_buttons, raw_vks)
+}
+
+/// [`input_with_state`] on `s`.
+fn input_on(s: &mut State, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let now = Instant::now();
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
@@ -495,6 +497,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             close(s);
         } else {
             s.menu.open = true;
+            super::extra::forget_controls();
             super::set_menu_open(true);
             s.menu.swallow = None;
             show(s);
@@ -1540,5 +1543,52 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod reads_tests {
+    use super::*;
+    use larp_game::settings::SETTINGS;
+
+    /// Moving through the menu (rows, tabs) reads its own file once, at
+    /// the first look, and writes no file: a press waits for no disk on the
+    /// thread that polls the input, which holds the settings' lock.
+    #[test]
+    fn keying_through_the_menu_reads_its_file_once_and_writes_none() {
+        let dir = std::env::temp_dir().join(format!("larp_menu_keys_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let menu_file = super::super::menu_path(&dir.join("settings.ini"));
+        std::fs::write(&menu_file, "style = new\nsee = 40\n").unwrap();
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: file::File::parse(&file::default_text()),
+            opts: SETTINGS
+                .iter()
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let press = |s: &mut State, act: u32| {
+            input_on(s, act, 0, &[]);
+            input_on(s, 0, 0, &[]);
+        };
+        press(&mut s, TOGGLE);
+        // Gone from the disk: what the menu goes on showing is what it read.
+        std::fs::remove_file(&menu_file).unwrap();
+        for act in [DOWN, DOWN, DOWN, NEXT_PAGE, DOWN, UP, NEXT_PAGE, NEXT_PAGE, DOWN, PREV_PAGE, UP, UP] {
+            press(&mut s, act);
+        }
+        let shown = (s.menu.open, classic(&s), see(&s));
+        press(&mut s, TOGGLE);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(shown, (true, false, 40));
+        assert!(!s.menu.open);
+        assert!(left.is_empty(), "written while moving through the menu: {left:?}");
     }
 }
