@@ -18,10 +18,16 @@
 //! replacement binds a subset of what the translation binds; that is
 //! checked against the container's `PSV0` at the program's first use.
 //!
-//! The folder is read once per process, at [`open`]; every file is checked
-//! then and a file that is not a usable container is refused with one
-//! line. A refused file, or a replacement whose bindings the host does not
-//! declare, leaves the translation in place.
+//! The folder is read at [`open`]; every file is checked then and a file
+//! that is not a usable container is refused with one line. A refused file,
+//! or a replacement whose bindings the host does not declare, leaves the
+//! translation in place. While the title runs it can be read again
+//! (`crate::shader_reload`: [`rescan`], [`commit`]): a replacement added,
+//! changed or taken away is put in use, its programs' translations and host
+//! pipelines made again (`crate::pipeline::hotreload`); a replacement with a
+//! file refused then keeps what it had. What identifies the replacements to
+//! the caches ([`identity`], [`fingerprint`]) stays the folder as [`open`]
+//! read it.
 //!
 //! Beside a container, `<hash>.<stage>.views` declares the structure views
 //! the replacement traces with ray queries ([`View`]): what the translation
@@ -41,8 +47,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
@@ -71,7 +77,7 @@ pub fn stage_name(stage: HwStage) -> Option<&'static str> {
 }
 
 /// A resource bound by register, as `PSV0` lists it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Binding {
     /// PSV resource type: 1 sampler, 2 CBV, 3 to 5 SRV (typed, raw,
     /// structured), 6 to 9 UAV (the same, and structured with a counter).
@@ -146,6 +152,7 @@ impl ReplacementHash {
 }
 
 /// A usable file of the folder.
+#[derive(Debug, PartialEq)]
 struct File {
     path: PathBuf,
     /// The container, its digest set if the file's did not match.
@@ -166,9 +173,82 @@ struct File {
     od: Option<Box<File>>,
 }
 
-/// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(ReplacementHash, &'static str), File>, String>> =
-    OnceLock::new();
+/// A replacement's program and stage.
+type Key = (ReplacementHash, &'static str);
+
+/// The folder [`open`] read (`None`: switched off), or why it was not read.
+static FOLDER: OnceLock<Result<Option<PathBuf>, String>> = OnceLock::new();
+
+/// The usable files as [`open`] read them: what the caches' identities
+/// ([`fingerprint`]) name for the whole run, whatever a reload changes since.
+static STARTUP: OnceLock<HashMap<Key, &'static File>> = OnceLock::new();
+
+/// The usable files in use now ([`Snapshot`]); `None` before [`open`].
+///
+/// A file is never let go once read (each is leaked): a reload ([`rescan`],
+/// [`commit`]) keeps the entry of a file it finds unchanged and adds only
+/// the files it finds new or changed, so what an older snapshot or a
+/// translation points at stays valid.
+static LIVE: RwLock<Option<Arc<Snapshot>>> = RwLock::new(None);
+
+/// Odd while [`commit`] swaps [`LIVE`]: a build that reads the files more
+/// than once compares it before and after ([`seq`]).
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Reloads committed since the start ([`generation`]).
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The usable files at one time, and the reload each replacement changed
+/// in last (none: as read at the start).
+#[derive(Default)]
+pub(crate) struct Snapshot {
+    files: HashMap<Key, &'static File>,
+    changed: HashMap<Key, u64>,
+}
+
+impl Snapshot {
+    /// The reload that last changed program `hash`'s replacement of
+    /// `stage` (0: none since the start).
+    pub(crate) fn changed_at(&self, hash: &str, stage: &str) -> u64 {
+        let Some(stage) = STAGES.iter().find(|s| s.0 == stage).map(|s| s.0) else {
+            return 0;
+        };
+        ReplacementHash::parse(hash).and_then(|h| self.changed.get(&(h, stage)).copied()).unwrap_or(0)
+    }
+
+    fn entry(&self, hash: &str, stage: &str) -> Option<&'static File> {
+        let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
+        let hash = ReplacementHash::parse(hash)?;
+        self.files.get(&(hash, stage)).copied()
+    }
+
+    fn file(&self, hash: &str, stage: &str) -> Option<&'static File> {
+        self.entry(hash, stage).and_then(pick_heap_variant)
+    }
+}
+
+/// The files in use now.
+pub(crate) fn current() -> Arc<Snapshot> {
+    static EMPTY: OnceLock<Arc<Snapshot>> = OnceLock::new();
+    LIVE.read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| EMPTY.get_or_init(|| Arc::new(Snapshot::default())).clone())
+}
+
+/// Reloads committed since the start: 0 while none has been, which every
+/// caller takes as "the files are as read at the start" without a lock.
+#[inline]
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(SeqCst)
+}
+
+/// The commit sequence: even between commits, odd during one. A reader that
+/// reads it even before and the same after saw one snapshot throughout.
+#[inline]
+pub(crate) fn seq() -> u64 {
+    SEQ.load(SeqCst)
+}
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -249,17 +329,11 @@ static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec:
 ///   without gaps.
 ///
 /// The rest of the interface is the console layout's (see [`without_translation`]).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Interface {
     group_base: Option<u32>,
     strides: bool,
     samplers: Vec<([u32; 4], bool)>,
-}
-
-fn entry(hash: &str, stage: &str) -> Option<&'static File> {
-    let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    let hash = ReplacementHash::parse(hash)?;
-    files().get(&(hash, stage))
 }
 
 fn pick_heap_variant(file: &File) -> Option<&File> {
@@ -269,28 +343,32 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
     Some(file)
 }
 
-/// The usable file for program `hash` of `stage`.
-fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    entry(hash, stage).and_then(pick_heap_variant)
-}
-
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
-            if switched_off() {
+            let (dir, files) = if switched_off() {
                 tracing::info!(
                     "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
                 );
-                return Ok(HashMap::new());
-            }
-            folder().and_then(|dir| {
+                (None, HashMap::new())
+            } else {
+                let dir = folder()?;
                 // Before the files load: an edit while reading changes this, so it fails closed.
                 let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir).map(compact)
-            })
+                let mut refusals = Vec::new();
+                let files = read(&dir, &mut refusals).map(compact)?;
+                *REFUSALS.lock().unwrap_or_else(|e| e.into_inner()) = refusals;
+                (Some(dir), files)
+            };
+            let files: HashMap<Key, &'static File> =
+                files.into_iter().map(|(key, file)| (key, &*Box::leak(Box::new(file)))).collect();
+            let _ = STARTUP.set(files.clone());
+            *LIVE.write().unwrap_or_else(|e| e.into_inner()) =
+                Some(Arc::new(Snapshot { files, changed: HashMap::new() }));
+            Ok(dir)
         })
         .as_ref()
         .map(|_| ())
@@ -312,8 +390,9 @@ pub(crate) fn fingerprint() -> [u8; 32] {
         let mut h = blake3::Hasher::new();
         h.update(&[u8::from(switched_off())]);
         h.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-        if let Some(Ok(map)) = FOLDER.get() {
-            let mut entries: Vec<(&(ReplacementHash, &'static str), &File)> = map.iter().collect();
+        if let Some(map) = STARTUP.get() {
+            let mut entries: Vec<(&(ReplacementHash, &'static str), &File)> =
+                map.iter().map(|(key, file)| (key, *file)).collect();
             entries.sort_unstable_by(|a, b| a.0.0.0.cmp(&b.0.0.0).then_with(|| a.0.1.cmp(b.0.1)));
             h.update(&(entries.len() as u64).to_le_bytes());
             for ((hash, stage), file) in entries {
@@ -376,17 +455,10 @@ pub(crate) fn fingerprint() -> [u8; 32] {
     })
 }
 
-/// The usable files, read by [`open`] at the start.
-fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
-    FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
-}
 
 /// Active replacements that cannot be used with the wide descriptor heap.
 pub(super) fn missing_wide_variants() -> usize {
-    FOLDER
-        .get()
-        .and_then(|folder| folder.as_ref().ok())
-        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
+    current().files.values().filter(|file| file.wide.is_none()).count()
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
@@ -411,7 +483,12 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
-fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+/// The folder's usable files; each file refused is also put in `refusals`
+/// with why.
+fn read(
+    dir: &Path,
+    refusals: &mut Vec<(PathBuf, String)>,
+) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -430,6 +507,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             Err(why) => {
                 refused += 1;
                 tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+                refusals.push((path, why));
             }
         }
     }
@@ -464,6 +542,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         if let Err(why) = declared {
             refused += 1;
             tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+            refusals.push((path, why));
         }
     }
     for path in interfaces {
@@ -482,9 +561,10 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         if let Err(why) = declared {
             refused += 1;
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
+            refusals.push((path, why));
         }
     }
-    attach_variants(dir, &mut files, &mut refused);
+    attach_variants(dir, &mut files, &mut refused, refusals);
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -497,7 +577,13 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     Ok(files)
 }
 
-fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+fn load_variant(
+    path: &Path,
+    base: &File,
+    label: &str,
+    refused: &mut u64,
+    refusals: &mut Vec<(PathBuf, String)>,
+) -> Option<File> {
     if !path.is_file() {
         return None;
     }
@@ -511,6 +597,7 @@ fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Opt
         Err(why) => {
             *refused += 1;
             tracing::warn!(file = %path.display(), "{label} shader replacement refused: {why}");
+            refusals.push((path.to_owned(), format!("{label}: {why}")));
             None
         }
     }
@@ -531,20 +618,27 @@ fn compact(
 
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
-fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+fn attach_variants(
+    dir: &Path,
+    files: &mut HashMap<(String, &'static str), File>,
+    refused: &mut u64,
+    refusals: &mut Vec<(PathBuf, String)>,
+) {
     for file in files.values_mut() {
         let fname = file
             .path
             .file_name()
             .expect("loaded from the folder")
             .to_owned();
-        file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
-        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
+        file.wide =
+            load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused, refusals).map(Box::new);
+        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused, refusals) {
             od.wide = load_variant(
                 &dir.join("nvidia-od").join("heap-2097152").join(&fname),
                 file,
                 "-Od wide",
                 refused,
+                refusals,
             )
             .map(Box::new);
             file.od = Some(Box::new(od));
@@ -940,7 +1034,12 @@ fn b8f3f797_replace_policy(
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    let base = entry(hash, stage)?;
+    apply_in(&current(), hash, stage, host)
+}
+
+/// [`apply`] with the files of `snap`.
+pub(crate) fn apply_in(snap: &Snapshot, hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    let base = snap.entry(hash, stage)?;
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
@@ -1012,6 +1111,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
+            note_refusal(format!("{}: {why}", file_name(&file.path)));
             tracing::warn!(
                 hash,
                 stage,
@@ -1027,6 +1127,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     });
     if let Some(b) = undeclared {
         REFUSED.fetch_add(1, Relaxed);
+        note_refusal(format!("{}: binds {b}, which the host does not declare for this program", file_name(&file.path)));
         tracing::warn!(
             hash,
             stage,
@@ -1084,7 +1185,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
 /// Program `hash` of `stage` does not translate: said if the folder has a
 /// replacement for it, which then is not used.
 pub fn untranslated(hash: &str, stage: &str) {
-    let Some(file) = file(hash, stage) else {
+    untranslated_in(&current(), hash, stage);
+}
+
+/// [`untranslated`] with the files of `snap`.
+pub(crate) fn untranslated_in(snap: &Snapshot, hash: &str, stage: &str) {
+    let Some(file) = snap.file(hash, stage) else {
         return;
     };
     if file.interface.is_some() {
@@ -1117,10 +1223,21 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// dwords are not where the layout says), as is a layout parameter of another
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
-    let file = file(hash, stage)?;
+    without_translation_in(&current(), hash, stage, native)
+}
+
+/// [`without_translation`] with the files of `snap`.
+pub(crate) fn without_translation_in(
+    snap: &Snapshot,
+    hash: &str,
+    stage: &str,
+    native: &NativeProgram,
+) -> Option<HostShader> {
+    let file = snap.file(hash, stage)?;
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
+        note_refusal(format!("{}: {why}", file_name(&file.path)));
         tracing::warn!(hash, stage, file = %file.path.display(), "shader replacement refused: {why}");
         None
     };
@@ -1221,6 +1338,217 @@ pub fn heap_structures(hash: &str) -> bool {
     })
 }
 
+thread_local! {
+    /// Why [`apply_in`] or [`without_translation_in`] last refused a
+    /// replacement on this thread ([`take_refusal`]).
+    static LAST_REFUSAL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn note_refusal(why: String) {
+    LAST_REFUSAL.with(|r| *r.borrow_mut() = Some(why));
+}
+
+/// Why a replacement was last refused on this thread when its program was
+/// translated, and forgets it: a reload asks after each translation it makes.
+pub(crate) fn take_refusal() -> Option<String> {
+    LAST_REFUSAL.with(|r| r.borrow_mut().take())
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// What a reload found for one replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ChangeKind {
+    Added,
+    Modified,
+    Removed,
+}
+
+/// One replacement a reload changes: its files before and after (none: no
+/// replacement, the translation's code).
+#[derive(Debug)]
+pub(crate) struct Change {
+    pub(crate) hash: String,
+    pub(crate) stage: &'static str,
+    pub(crate) kind: ChangeKind,
+    key: Key,
+    before: Option<&'static File>,
+    after: Option<&'static File>,
+}
+
+/// What [`rescan`] found.
+#[derive(Debug, Default)]
+pub(crate) struct Rescan {
+    pub(crate) changes: Vec<Change>,
+    /// Files refused that were not refused before, each with why: the
+    /// replacement a refused file is for keeps what it had.
+    pub(crate) errors: Vec<String>,
+}
+
+/// The files refused by the last read of the folder, so that a reload says
+/// only the new ones.
+static REFUSALS: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Reads the folder [`open`] read again and compares it with the files in
+/// use ([`current`]), changing nothing: [`commit`] puts the changes in use.
+/// A replacement with a file refused (not a container, the wrong stage, a
+/// `.views` or `.interface` that does not read, a refused variant) keeps the
+/// files it has, so a half-written or broken file never takes a working
+/// replacement away, and a new one that is refused is not added.
+pub(crate) fn rescan() -> Result<Rescan, String> {
+    let dir = match FOLDER.get() {
+        None => return Err("the replacements' folder was not opened".to_owned()),
+        Some(Err(why)) => return Err(why.clone()),
+        Some(Ok(None)) => return Err("shader replacements are off (LARP_SHADER_REPLACE=0)".to_owned()),
+        Some(Ok(Some(dir))) => dir.clone(),
+    };
+    let mut refusals = Vec::new();
+    let read = compact(read(&dir, &mut refusals)?);
+    let mut seen = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+    let rescan = diff(&current().files, read, &refusals, &seen);
+    *seen = refusals;
+    Ok(rescan)
+}
+
+/// The replacement (hash and stage) a file of the folder or of a variant
+/// folder is for, by its name, whatever its suffix.
+fn key_of(path: &Path) -> Option<Key> {
+    let name = path.file_name()?.to_str()?;
+    let mut parts = name.split('.');
+    let hash = ReplacementHash::parse(parts.next()?)?;
+    let stage = parts.next()?;
+    STAGES.iter().find(|s| s.0 == stage).map(|s| (hash, s.0))
+}
+
+/// The changes from the files `before` to those just `read`, with the files
+/// `refused` by that read (only those not in `known`, refused already, are
+/// said). Files new or changed are kept from here on (leaked); one the same
+/// as before is not, the entry in use stays.
+fn diff(
+    before: &HashMap<Key, &'static File>,
+    mut read: HashMap<Key, File>,
+    refused: &[(PathBuf, String)],
+    known: &[(PathBuf, String)],
+) -> Rescan {
+    let mut errors = Vec::new();
+    let mut held = std::collections::HashSet::new();
+    for (path, why) in refused {
+        let Some(key) = key_of(path) else {
+            continue;
+        };
+        held.insert(key);
+        if !known.iter().any(|(p, w)| p == path && w == why) {
+            errors.push(format!("{}: {why}", file_name(path)));
+        }
+    }
+    let mut keys: Vec<Key> = before.keys().chain(read.keys()).copied().collect();
+    keys.sort_unstable_by(|a, b| a.0.0.cmp(&b.0.0).then_with(|| a.1.cmp(b.1)));
+    keys.dedup();
+    let mut changes = Vec::new();
+    for key in keys {
+        let was = before.get(&key).copied();
+        let now = read.remove(&key);
+        if held.contains(&key) {
+            continue;
+        }
+        let kind = match (was, &now) {
+            (Some(was), Some(now)) if was == now => continue,
+            (Some(_), Some(_)) => ChangeKind::Modified,
+            (None, Some(_)) => ChangeKind::Added,
+            (Some(_), None) => ChangeKind::Removed,
+            (None, None) => continue,
+        };
+        changes.push(Change {
+            hash: format!("{:016x}", key.0.0),
+            stage: key.1,
+            kind,
+            key,
+            before: was,
+            after: now.map(|file| &*Box::leak(Box::new(file))),
+        });
+    }
+    Rescan { changes, errors }
+}
+
+/// Puts `changes` in use (with `revert`, takes them back: each replacement
+/// gets the files it had before), as one new snapshot, and returns the
+/// reload's number ([`generation`]). Each changed replacement is marked
+/// changed at that number ([`Snapshot::changed_at`]), so a shader's
+/// translation is made again with it the next time it is asked for.
+pub(crate) fn commit(changes: &[&Change], revert: bool) -> u64 {
+    let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
+    let generation = GENERATION.load(SeqCst) + 1;
+    let next = committed(live.as_deref(), changes, revert, generation);
+    {
+        // Said again by `apply` when the translation is made again.
+        let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
+        heap.retain(|h| !changes.iter().any(|c| c.key.0 == *h));
+    }
+    SEQ.fetch_add(1, SeqCst);
+    *live = Some(Arc::new(next));
+    GENERATION.store(generation, SeqCst);
+    SEQ.fetch_add(1, SeqCst);
+    generation
+}
+
+/// The snapshot after `now` with `changes` put in (or, with `revert`,
+/// taken back) at reload `generation`.
+fn committed(now: Option<&Snapshot>, changes: &[&Change], revert: bool, generation: u64) -> Snapshot {
+    let (mut files, mut changed) = now.map(|s| (s.files.clone(), s.changed.clone())).unwrap_or_default();
+    for c in changes {
+        match if revert { c.before } else { c.after } {
+            Some(file) => files.insert(c.key, file),
+            None => files.remove(&c.key),
+        };
+        changed.insert(c.key, generation);
+    }
+    Snapshot { files, changed }
+}
+
+/// A cheap stamp of the folder and its variant folders: each file's name,
+/// size and time of change. `None` when no folder is in use.
+pub(crate) fn stamp() -> Option<u64> {
+    match FOLDER.get() {
+        Some(Ok(Some(dir))) => Some(stamp_of(dir)),
+        _ => None,
+    }
+}
+
+fn stamp_of(dir: &Path) -> u64 {
+    let mut hash = blake3::Hasher::new();
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+        let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            hash.update(format!("{sub}: none;").as_bytes());
+            continue;
+        };
+        let mut seen: Vec<(std::ffi::OsString, u64, u128)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let meta = e.metadata().ok()?;
+                meta.is_file().then(|| {
+                    let at = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    (e.file_name(), meta.len(), at)
+                })
+            })
+            .collect();
+        seen.sort();
+        hash.update(format!("{sub}: {};", seen.len()).as_bytes());
+        for (name, len, at) in seen {
+            hash.update(name.as_encoded_bytes());
+            hash.update(&len.to_le_bytes());
+            hash.update(&at.to_le_bytes());
+        }
+    }
+    u64::from_le_bytes(hash.finalize().as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
 /// Programs replaced, files refused and files for programs that do not
 /// translate (and have no interface of their own), since the start.
 pub fn counts() -> [u64; 3] {
@@ -1245,6 +1573,7 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use super::{B8f3f797ReplacePolicy, NvidiaShadowPolicy, b8f3f797_replace_policy, nvidia_shadow_policy};
 
     #[test]
@@ -1286,6 +1615,272 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
+
+    /// A container [`super::load`] takes: a DXIL part of program kind `kind`
+    /// (0 pixel, 1 vertex, 5 compute, 13 mesh) whose bitcode ends with
+    /// `salt`, and a `PSV0` part listing `resources` (type, space, lower,
+    /// upper).
+    fn container(kind: u16, salt: u8, resources: &[(u32, u32, u32, u32)]) -> Vec<u8> {
+        let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let mut dxil = words(&[(u32::from(kind) << 16) | 0x66, 8]);
+        dxil.extend_from_slice(b"DXIL");
+        dxil.extend(words(&[0x106, 16, 8]));
+        dxil.extend_from_slice(&[b'B', b'C', 0xC0, 0xDE, salt, 0, 0, 0]);
+        let mut psv = words(&[0, resources.len() as u32]);
+        if !resources.is_empty() {
+            psv.extend(words(&[24]));
+            for &(kind, space, lower, upper) in resources {
+                psv.extend(words(&[kind, space, lower, upper, 0, 0]));
+            }
+        }
+        let parts: [(&[u8; 4], Vec<u8>); 2] = [(b"DXIL", dxil), (b"PSV0", psv)];
+        let header = 32 + 4 * parts.len();
+        let size = header + parts.iter().map(|p| 8 + p.1.len()).sum::<usize>();
+        let mut c = b"DXBC".to_vec();
+        c.extend_from_slice(&[0; 16]);
+        c.extend_from_slice(&1u16.to_le_bytes());
+        c.extend_from_slice(&0u16.to_le_bytes());
+        c.extend(words(&[size as u32, parts.len() as u32]));
+        let mut at = header;
+        for p in &parts {
+            c.extend(words(&[at as u32]));
+            at += 8 + p.1.len();
+        }
+        for (fourcc, data) in parts {
+            c.extend_from_slice(fourcc);
+            c.extend(words(&[data.len() as u32]));
+            c.extend(data);
+        }
+        assert_eq!(c.len(), size);
+        c
+    }
+
+    const A: &str = "0123456789abcdef";
+    const B: &str = "1111222233334444";
+    const C: &str = "aaaabbbbccccdddd";
+    const D: &str = "fedcba9876543210";
+
+    struct Folder(std::path::PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("larp-replace-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Folder(dir)
+        }
+        fn put(&self, name: &str, bytes: &[u8]) {
+            std::fs::write(self.0.join(name), bytes).unwrap();
+        }
+        fn remove(&self, name: &str) {
+            std::fs::remove_file(self.0.join(name)).unwrap();
+        }
+        /// What [`super::read`] gives, and the files it refused.
+        fn read(&self) -> (HashMap<Key, File>, Vec<(std::path::PathBuf, String)>) {
+            let mut refused = Vec::new();
+            let files = compact(read(&self.0, &mut refused).unwrap());
+            (files, refused)
+        }
+        /// The files as [`open`] keeps them.
+        fn kept(&self) -> HashMap<Key, &'static File> {
+            self.read().0.into_iter().map(|(k, f)| (k, &*Box::leak(Box::new(f)))).collect()
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn kinds(r: &Rescan) -> Vec<(String, &'static str, ChangeKind)> {
+        r.changes.iter().map(|c| (c.hash.clone(), c.stage, c.kind)).collect()
+    }
+
+    fn empty_host(stage: larp_shader::HwStage) -> HostShader {
+        HostShader {
+            stage,
+            dxil: b"translation".to_vec(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rescan_finds_added_modified_and_removed_replacements_and_keeps_unchanged_ones() {
+        let f = Folder::new("diff");
+        f.put(&format!("{A}.compute.dxil"), &container(5, 1, &[]));
+        f.put(&format!("{B}.pixel.dxil"), &container(0, 1, &[]));
+        f.put(&format!("{D}.vertex.dxil"), &container(1, 1, &[]));
+        let before = f.kept();
+        assert_eq!(before.len(), 3);
+
+        // Nothing changed: nothing to do, even though every file is read again.
+        let (read, refused) = f.read();
+        let same = diff(&before, read, &refused, &[]);
+        assert!(same.changes.is_empty() && same.errors.is_empty(), "{same:?}");
+
+        f.put(&format!("{A}.compute.dxil"), &container(5, 2, &[]));
+        f.remove(&format!("{B}.pixel.dxil"));
+        f.put(&format!("{C}.mesh.dxil"), &container(13, 1, &[]));
+        let (read, refused) = f.read();
+        let r = diff(&before, read, &refused, &[]);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let mut got = kinds(&r);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                (A.to_owned(), "compute", ChangeKind::Modified),
+                (B.to_owned(), "pixel", ChangeKind::Removed),
+                (C.to_owned(), "mesh", ChangeKind::Added),
+            ]
+        );
+        let modified = r.changes.iter().find(|c| c.kind == ChangeKind::Modified).unwrap();
+        assert!(std::ptr::eq(modified.before.unwrap(), before[&modified.key]));
+        assert_ne!(modified.before.unwrap().bytes, modified.after.unwrap().bytes);
+        let removed = r.changes.iter().find(|c| c.kind == ChangeKind::Removed).unwrap();
+        assert!(removed.before.is_some() && removed.after.is_none());
+
+        // Put in use: the unchanged replacement keeps the very file it had.
+        let now = Snapshot { files: before.clone(), changed: HashMap::new() };
+        let changes: Vec<&Change> = r.changes.iter().collect();
+        let next = committed(Some(&now), &changes, false, 7);
+        assert!(std::ptr::eq(next.entry(D, "vertex").unwrap(), before[&(ReplacementHash::parse(D).unwrap(), "vertex")]));
+        assert!(next.entry(B, "pixel").is_none());
+        assert_eq!(next.entry(A, "compute").unwrap().bytes, container_with_digest(container(5, 2, &[])));
+        assert!(next.entry(C, "mesh").is_some());
+        assert_eq!((next.changed_at(A, "compute"), next.changed_at(B, "pixel"), next.changed_at(D, "vertex")), (7, 7, 0));
+
+        // Taken back: each replacement has what it had, marked changed again.
+        let back = committed(Some(&next), &changes, true, 8);
+        assert!(std::ptr::eq(back.entry(A, "compute").unwrap(), before[&modified.key]));
+        assert!(back.entry(B, "pixel").is_some());
+        assert!(back.entry(C, "mesh").is_none());
+        assert_eq!(back.changed_at(C, "mesh"), 8);
+    }
+
+    /// A container's bytes as [`super::load`] keeps them: with its digest set.
+    fn container_with_digest(mut c: Vec<u8>) -> Vec<u8> {
+        let digest = larp_shader::emit::container_digest(&c);
+        c[4..20].copy_from_slice(&digest);
+        c
+    }
+
+    #[test]
+    fn a_refused_file_keeps_the_replacement_it_had_and_is_said_once() {
+        let f = Folder::new("refused");
+        f.put(&format!("{A}.compute.dxil"), &container(5, 1, &[]));
+        f.put(&format!("{B}.pixel.dxil"), &container(0, 1, &[]));
+        let before = f.kept();
+
+        // Half written, the wrong stage, a broken declaration beside a good
+        // file, a new file that is no container.
+        f.put(&format!("{A}.compute.dxil"), &container(5, 2, &[])[..40]);
+        f.put(&format!("{B}.pixel.dxil"), &container(0, 2, &[]));
+        f.put(&format!("{B}.pixel.views"), b"not a view\n");
+        f.put(&format!("{C}.vertex.dxil"), &container(5, 1, &[]));
+        f.put("README.txt", b"not a replacement");
+        let (read, refused) = f.read();
+        let r = diff(&before, read, &refused, &[]);
+        assert!(r.changes.is_empty(), "nothing is taken away or added: {:?}", kinds(&r));
+        assert_eq!(r.errors.len(), 3, "{:?}", r.errors);
+        assert!(r.errors.iter().any(|e| e.starts_with(&format!("{A}.compute.dxil: "))));
+        assert!(r.errors.iter().any(|e| e.starts_with(&format!("{B}.pixel.views: "))));
+        assert!(r.errors.iter().any(|e| e.starts_with(&format!("{C}.vertex.dxil: a Compute program"))));
+
+        // The next reload with the same files: still held, not said again.
+        let (read, again) = f.read();
+        let r2 = diff(&before, read, &again, &refused);
+        assert!(r2.changes.is_empty() && r2.errors.is_empty(), "{r2:?}");
+
+        // Fixed: the changes go in.
+        f.put(&format!("{A}.compute.dxil"), &container(5, 2, &[]));
+        f.remove(&format!("{B}.pixel.views"));
+        f.remove(&format!("{C}.vertex.dxil"));
+        let (read, fixed) = f.read();
+        let r3 = diff(&before, read, &fixed, &again);
+        let mut got = kinds(&r3);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![(A.to_owned(), "compute", ChangeKind::Modified), (B.to_owned(), "pixel", ChangeKind::Modified)]
+        );
+    }
+
+    #[test]
+    fn a_replacement_taken_away_gives_back_the_translation() {
+        let f = Folder::new("restore");
+        let bytes = container(5, 3, &[]);
+        f.put(&format!("{A}.compute.dxil"), &bytes);
+        let with = Snapshot { files: f.kept(), changed: HashMap::new() };
+        let mut host = empty_host(larp_shader::HwStage::Cs);
+        assert!(apply_in(&with, A, "compute", &mut host).is_some());
+        assert_eq!(host.dxil, container_with_digest(bytes));
+
+        f.remove(&format!("{A}.compute.dxil"));
+        let (read, refused) = f.read();
+        let r = diff(&with.files, read, &refused, &[]);
+        assert_eq!(kinds(&r), vec![(A.to_owned(), "compute", ChangeKind::Removed)]);
+        let without = committed(Some(&with), &r.changes.iter().collect::<Vec<_>>(), false, 1);
+        let mut host = empty_host(larp_shader::HwStage::Cs);
+        assert!(apply_in(&without, A, "compute", &mut host).is_none());
+        assert_eq!(host.dxil, b"translation", "the translation's code stays");
+        assert_eq!(without.changed_at(A, "compute"), 1);
+    }
+
+    #[test]
+    fn a_replacement_the_host_does_not_declare_for_is_refused_and_said() {
+        let f = Folder::new("bindings");
+        // A constant buffer at b5 space1: a root CBV the translation does not have.
+        f.put(&format!("{A}.compute.dxil"), &container(5, 1, &[(2, 1, 5, 5)]));
+        let snap = Snapshot { files: f.kept(), changed: HashMap::new() };
+        let mut host = empty_host(larp_shader::HwStage::Cs);
+        let _ = take_refusal();
+        assert!(apply_in(&snap, A, "compute", &mut host).is_none());
+        assert_eq!(host.dxil, b"translation");
+        let why = take_refusal().expect("said why");
+        assert!(why.contains("constant buffer b5 space1"), "{why}");
+        assert!(take_refusal().is_none(), "taken once");
+        // Declared by the translation: used.
+        host.root_cbvs.push(5);
+        assert!(apply_in(&snap, A, "compute", &mut host).is_some());
+        assert!(take_refusal().is_none());
+    }
+
+    #[test]
+    fn the_stamp_follows_names_sizes_and_times_and_variant_folders() {
+        let f = Folder::new("stamp");
+        f.put(&format!("{A}.compute.dxil"), &container(5, 1, &[]));
+        let first = stamp_of(&f.0);
+        assert_eq!(stamp_of(&f.0), first);
+        f.put(&format!("{A}.compute.dxil"), &container(5, 1, &[(2, 1, 5, 5)]));
+        let grown = stamp_of(&f.0);
+        assert_ne!(grown, first);
+        std::fs::create_dir_all(f.0.join("heap-2097152")).unwrap();
+        f.put(&format!("heap-2097152/{A}.compute.dxil"), &container(5, 1, &[]));
+        assert_ne!(stamp_of(&f.0), grown);
+    }
+
+    #[test]
+    fn a_files_replacement_is_known_by_its_name_whatever_its_suffix() {
+        let a = ReplacementHash::parse(A).unwrap();
+        assert_eq!(key_of(Path::new(&format!("/x/{A}.compute.dxil"))), Some((a, "compute")));
+        assert_eq!(key_of(Path::new(&format!("/x/nvidia-od/{A}.pixel.views"))), Some((a, "pixel")));
+        assert_eq!(key_of(Path::new(&format!("{A}.mesh.interface"))), Some((a, "mesh")));
+        assert_eq!(key_of(Path::new(&format!("{A}.hull.dxil"))), None);
+        assert_eq!(key_of(Path::new("README.txt")), None);
     }
 
     #[test]

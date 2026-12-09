@@ -563,7 +563,8 @@ impl Stage {
         if let Some(ref tr) = self.override_translated {
             return tr;
         }
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
+        // As made: a reload since gives a pipeline made after it a stage of its own.
+        if self.quad { self.shader.quad_made() } else { self.shader.base_translated() }
             .expect("host pipelines are made from translated shaders")
     }
 }
@@ -1527,7 +1528,37 @@ impl HostPipeline {
 
     /// Like [`HostPipeline::new`], with rolling shader/PSO upgrade control and
     /// the title pipeline's invariant `pending_key`.
+    ///
+    /// Made with one set of shader replacements throughout: a build a reload
+    /// of them commits during (`crate::shader_replace::seq` moved) is made
+    /// again. A shader whose replacement a reload changed is never served
+    /// from an older translator's pipeline (`BuildMode::ForceNewGen`): those
+    /// hold the replacement as it was.
     pub(crate) fn new_with_mode(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        mode: BuildMode,
+        pending_key: Option<&str>,
+    ) -> Option<BuiltPipeline> {
+        let mut tries = 0;
+        loop {
+            let seq = crate::shader_replace::seq();
+            if seq % 2 == 1 {
+                std::thread::yield_now();
+                continue;
+            }
+            let mode = if shaders.iter().any(|s| s.hot_reloaded()) { BuildMode::ForceNewGen } else { mode };
+            let built = Self::new_with_mode_once(shaders, g, quad, mode, pending_key);
+            tries += 1;
+            if crate::shader_replace::seq() == seq || tries >= 4 {
+                return built;
+            }
+            tracing::debug!(?shaders, "host pipeline: shader replacements reloaded while it was made, made again");
+        }
+    }
+
+    fn new_with_mode_once(
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
         quad: bool,
@@ -1620,7 +1651,8 @@ impl HostPipeline {
         let mut sampler_keys: Vec<StaticSamplerKey> = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad)?;
+            let (translated, pinned) =
+                if quad { (translation(shader, quad)?, None) } else { shader.current_translation()? };
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -1632,7 +1664,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
-                override_translated: None,
+                override_translated: pinned,
                 plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();

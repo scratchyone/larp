@@ -261,6 +261,35 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
 
 #[cfg(test)]
 #[test]
+fn shader_reload_chord_defaults_to_ctrl_f9_and_follows_the_variable() {
+    let ctrl_f9 = Chord { modifiers: [Some([0xA2, 0xA3]), None, None], key: 0x78 };
+    assert_eq!(reload_chord_from(None), Some(ctrl_f9));
+    assert_eq!(reload_chord_from(Some(" ")), Some(ctrl_f9));
+    assert_eq!(reload_chord_from(Some("none")), None);
+    assert_eq!(reload_chord_from(Some("OFF")), None);
+    assert_eq!(
+        reload_chord_from(Some("Shift+F11")),
+        Some(Chord { modifiers: [None, Some([0xA0, 0xA1]), None], key: 0x7A })
+    );
+    assert_eq!(reload_chord_from(Some("F6")), Some(Chord { modifiers: [None; 3], key: 0x75 }));
+    assert_eq!(reload_chord_from(Some("Hyper+F9")), Some(ctrl_f9));
+    assert_eq!(reload_chord_from(Some("Ctrl+nokey")), Some(ctrl_f9));
+}
+
+#[cfg(test)]
+#[test]
+fn shader_reload_chord_needs_its_modifier_either_side_and_leaves_f9_alone() {
+    let key = |vk: u8| KeyState { virtual_key: vk, ..Default::default() };
+    let chord = reload_chord_from(None).unwrap();
+    assert_eq!(chord.held(&[key(0x78)]), (false, true), "F9 alone is the overlay's");
+    assert_eq!(chord.held(&[key(0xA2)]), (false, false));
+    assert_eq!(chord.held(&[key(0xA2), key(0x78)]), (true, true));
+    assert_eq!(chord.held(&[key(0xA3), key(0x78)]), (true, true));
+    assert_eq!(chord.held(&[key(0xA0), key(0x78)]), (false, true), "Shift is not Ctrl");
+}
+
+#[cfg(test)]
+#[test]
 fn gpu_profile_key_defaults_to_f11_and_follows_the_variable() {
     assert_eq!(profile_key_from(None), Some(0x7A));
     assert_eq!(profile_key_from(Some("  ")), Some(0x7A));
@@ -422,6 +451,83 @@ fn add_mixed_right_stick(mut pad: PadState, (mx, my): (f32, f32)) -> PadState {
         pad.right_y = (pad.right_y + my).clamp(-1.0, 1.0);
     }
     pad
+}
+
+/// The shader replacements' reload key (`larp_gpu::shader_reload`): Ctrl+F9,
+/// or the chord `LARP_SHADER_RELOAD_KEY` names (`none`: no key). A press
+/// reloads the folder's files into the running game. Its key (F9) is the
+/// chord's while the chord is held, and until it is let go after: the
+/// performance overlay's F9 (alone) does not move, and the title is not
+/// given it. The modifier is left to the title as it was held.
+fn reload_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    static CHORD: std::sync::OnceLock<Option<Chord>> = std::sync::OnceLock::new();
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(chord) = *CHORD.get_or_init(|| reload_chord_from(std::env::var("LARP_SHADER_RELOAD_KEY").ok().as_deref()))
+    else {
+        return keys;
+    };
+    let (held, key_down) = chord.held(&keys);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        larp_gpu::shader_reload::request();
+    }
+    let taken = (held || TAKEN.load(Ordering::Relaxed)) && key_down;
+    TAKEN.store(taken, Ordering::Relaxed);
+    if taken {
+        keys.retain(|k| k.virtual_key != chord.key);
+    }
+    keys
+}
+
+/// A key with modifiers held with it: each modifier a pair of left and right
+/// virtual keys (the host reports those, not the generic ones).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Chord {
+    modifiers: [Option<[u8; 2]>; 3],
+    key: u8,
+}
+
+impl Chord {
+    /// Whether the chord is held, and whether its key is down.
+    fn held(&self, keys: &[KeyState]) -> (bool, bool) {
+        let down = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+        let key = down(self.key);
+        let mods = self.modifiers.iter().flatten().all(|[l, r]| down(*l) || down(*r));
+        (key && mods, key)
+    }
+}
+
+/// The reload chord from `LARP_SHADER_RELOAD_KEY`: unset or empty Ctrl+F9,
+/// `none`/`off`/`0` none, else `[Ctrl+][Shift+][Alt+]<key>` (Ctrl+F9 if it
+/// names no key).
+fn reload_chord_from(value: Option<&str>) -> Option<Chord> {
+    const DEFAULT: Chord = Chord { modifiers: [Some([0xA2, 0xA3]), None, None], key: 0x78 };
+    let value = value.map(str::trim).unwrap_or("");
+    if value.is_empty() {
+        return Some(DEFAULT);
+    }
+    if ["none", "off", "0", "unbound"].iter().any(|v| value.eq_ignore_ascii_case(v)) {
+        return None;
+    }
+    let mut parts: Vec<&str> = value.split('+').map(str::trim).collect();
+    let key = parts.pop().and_then(mouse::parse_vk);
+    let mut modifiers = [None; 3];
+    let mut known = true;
+    for part in parts {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => modifiers[0] = Some([0xA2, 0xA3]),
+            "shift" => modifiers[1] = Some([0xA0, 0xA1]),
+            "alt" => modifiers[2] = Some([0xA4, 0xA5]),
+            _ => known = false,
+        }
+    }
+    match key {
+        Some(key) if known => Some(Chord { modifiers, key }),
+        _ => {
+            tracing::warn!(value, "shader reload: LARP_SHADER_RELOAD_KEY names no key; Ctrl+F9 it is");
+            Some(DEFAULT)
+        }
+    }
 }
 
 /// The performance overlay's key, F9 (`larp_gpu::overlay::perf`): each
@@ -915,6 +1021,7 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
+        let keys = reload_key(keys);
         let keys = perf_key(keys);
         let keys = profile_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
