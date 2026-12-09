@@ -141,6 +141,7 @@ pub fn aux_sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "LARP_CLASSIFIER_UINT",
     "LARP_HW_F16_RTZ",
+    "LARP_IEEE_MUL",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_SHADER_LOOP_LIMIT",
