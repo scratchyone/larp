@@ -279,6 +279,14 @@ pub(crate) fn hide_top_if(number: u64) {
     }
 }
 
+/// The number of the top's panel while it shows.
+#[cfg(test)]
+pub(crate) fn top_shown() -> Option<u64> {
+    let slot = &SLOTS[Place::Top as usize];
+    let panel = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+    slot.shown.load(Ordering::Acquire).then(|| panel.as_ref().map(|(n, _)| *n)).flatten()
+}
+
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
