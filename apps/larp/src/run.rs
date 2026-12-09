@@ -546,6 +546,9 @@ fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
     if setting.trim() == "1" && rr_active {
         println!("dlss           Ray Reconstruction: title denoisers kept intact (LARP_DLSS_RR_DENOISERS/LARP_TITLE_DENOISERS=1)");
     }
+    if !rr_active && !matches!(setting.trim(), "" | "1") {
+        println!("dlss           title denoisers kept intact: Ray Reconstruction is off, so LARP_DLSS_RR_DENOISERS/LARP_TITLE_DENOISERS={} is not applied", setting.trim());
+    }
     let (why, lists) = build.select_denoiser_patches(&setting, rr_active);
     let mut patched = 0usize;
     for list in lists {

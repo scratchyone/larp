@@ -107,9 +107,11 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
 impl KnownBuild {
     /// Selects which title denoiser patch lists apply for the given
     /// `LARP_DLSS_RR_DENOISERS` / `LARP_TITLE_DENOISERS` setting and RR state.
+    /// Without RR nothing would take a patched filter's place, so the title
+    /// keeps every denoiser whatever the setting.
     pub fn select_denoiser_patches(&self, setting: &str, rr_active: bool) -> (&'static str, Vec<&'static [CodePatch]>) {
         let setting = setting.trim();
-        if setting == "1" {
+        if !rr_active || setting == "1" {
             ("", Vec::new())
         } else if setting == "0" {
             (
@@ -121,7 +123,7 @@ impl KnownBuild {
                 "LARP_DLSS_RR_DENOISERS=spatial",
                 vec![self.denoiser_shadow_filters, self.denoiser_reflection_filters],
             )
-        } else if setting.eq_ignore_ascii_case("shadows") && rr_active {
+        } else if setting.eq_ignore_ascii_case("shadows") {
             ("LARP_DLSS_RR_DENOISERS=shadows", vec![self.denoiser_shadow_filters])
         } else {
             ("", Vec::new())
@@ -183,5 +185,17 @@ mod tests {
 
         let (_, off) = build.select_denoiser_patches("", false);
         assert!(off.is_empty());
+    }
+
+    /// With RR off (`LARP_DLSS_RR=0`) nothing replaces a patched filter: a
+    /// leftover `spatial` or `0` must not leave the reflections unfiltered.
+    #[test]
+    fn without_rr_every_title_denoiser_is_kept_whatever_the_setting() {
+        let build = &KNOWN_BUILDS[0];
+        for setting in ["", "1", "0", "spatial", "all_spatial", "shadows", "SPATIAL", " 0 "] {
+            let (why, lists) = build.select_denoiser_patches(setting, false);
+            assert_eq!(why, "", "{setting:?}");
+            assert!(lists.is_empty(), "{setting:?}");
+        }
     }
 }
