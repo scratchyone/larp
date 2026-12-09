@@ -2398,12 +2398,12 @@ struct Queue {
     /// Post-load rolling shader/PSO upgrade lanes (`LARP_ROLLING_SHADERS`),
     /// drained only after `PHASES_DONE` at `THREAD_PRIORITY_BELOW_NORMAL`
     /// with capped concurrency ([`super::rolling::bg_concurrency`],
-    /// [`rolling_cap_for`]). Active compute pipelines (`CS_HOT` shaders
-    /// first, [`take_active_compute`]) go right behind `requested`, ahead of
-    /// unasked work; the others strictly behind `requested`,
-    /// `compute_queued`, `drawn_queued`, and `queued`: drawn/in-play
-    /// pipelines hottest by draw/dispatch hits first ([`take_hottest`]),
-    /// then proactive mesh/compute, then long-tail unasked pipelines.
+    /// [`rolling_cap_for`]). Drawn/in-play graphics and mesh pipelines,
+    /// hottest by draw hits first ([`take_hottest`]), then active compute
+    /// pipelines (`CS_HOT` shaders first, [`take_active_compute`]) go right
+    /// behind `requested`, ahead of unasked work; the others strictly behind
+    /// `requested`, `compute_queued`, `drawn_queued`, and `queued`:
+    /// proactive mesh/compute, then long-tail unasked pipelines.
     bg_rolling_active_compute: VecDeque<Arc<Pending>>,
     bg_rolling_drawn: VecDeque<Arc<Pending>>,
     bg_rolling_mesh_compute: VecDeque<Arc<Pending>>,
@@ -2534,12 +2534,14 @@ impl Queue {
     }
 
     /// Pops draw-requested work first; then, once `allow_bg_warm`
-    /// (`PHASES_DONE`) and below `bg_rolling_cap`, the rolling upgrade of an
-    /// active compute pipeline (`CS_HOT` first, [`take_active_compute`]), so
-    /// the hottest compute shaders swap live within seconds of gameplay even
-    /// while unasked pipelines are still queued; then the rest of the normal
-    /// work (`compute` -> `drawn/in-play` -> `queued`), then the other rolling
-    /// upgrades (`drawn` -> `mesh/compute` -> `long_tail`) and unique-MS
+    /// (`PHASES_DONE`) and below `bg_rolling_cap`, the rolling upgrade of the
+    /// hottest drawn graphics/mesh pipeline ([`take_hottest`]) and, once none
+    /// is left, of an active compute pipeline (`CS_HOT` first,
+    /// [`take_active_compute`]), so visible geometry swaps live within
+    /// seconds of gameplay instead of waiting behind every active compute
+    /// shader, even while unasked pipelines are still queued; then the rest
+    /// of the normal work (`compute` -> `drawn/in-play` -> `queued`), then
+    /// the other rolling upgrades (`mesh/compute` -> `long_tail`) and unique-MS
     /// warm-and-drop only when all higher lanes are empty and active
     /// background jobs (rolling and warm together) are below `bg_warm_cap`
     /// ([`Queue::pop_bg_warm`]).
@@ -2555,7 +2557,8 @@ impl Queue {
             && !requested
             && bg_rolling_cap > 0
             && self.bg_rolling_making < bg_rolling_cap
-            && let Some(p) = take_active_compute(&mut self.bg_rolling_active_compute)
+            && let Some(p) = take_hottest(&mut self.bg_rolling_drawn)
+                .or_else(|| take_active_compute(&mut self.bg_rolling_active_compute))
         {
             p.rolling_state.store(ROLLING_UPGRADING, Ordering::Relaxed);
             self.bg_rolling_making += 1;
@@ -5133,19 +5136,18 @@ mod tests {
         assert_eq!(queue.push(&later, QUEUED), Some(true));
         let asked_again = pending("vertex", "asked again");
         assert_eq!(queue.push(&asked_again, REQUESTED), Some(true));
-        // A draw's request first; then CS_HOT, then the busiest active
-        // compute, ahead of unasked work, up to the cap of two.
+        // A draw's request first; then the drawn mesh pipeline (visible
+        // geometry), then CS_HOT, ahead of unasked work, up to the cap of two.
         assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), "make asked again");
+        assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), "upgrade drawn mesh");
         assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), format!("upgrade {}", super::super::rolling::CS_HOT_SHADERS[3]));
-        assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), "upgrade busy compute");
         assert_eq!(queue.bg_rolling_making, 2);
         assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), "make later unasked");
         assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), "none");
         let _ = queue.bg_rolling_done();
-        assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), "upgrade quiet compute");
+        assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), "upgrade busy compute");
         let _ = queue.bg_rolling_done();
-        // The drawn mesh pipeline only after every active compute one, however hot.
-        assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), "upgrade drawn mesh");
+        assert_eq!(name(queue.pop_with_bg(None, true, 2, 0)), "upgrade quiet compute");
         let _ = queue.bg_rolling_done();
         let _ = queue.bg_rolling_done();
         assert_eq!(queue.bg_rolling_len(), 0);
