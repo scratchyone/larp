@@ -1287,6 +1287,24 @@ pub(super) fn take_live_quads() -> [u32; 2] {
     LIVE_QUADS.take()
 }
 
+thread_local! {
+    /// [`take_loop_barriers`].
+    static LOOP_BARRIERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the last lowering on this thread kept group barriers in the test of a loop each
+/// lane leaves on its own ([`own_loop_tests`]). The call forgets it. The group's threads pass
+/// such a barrier a different number of times, and then the group's barriers no longer line
+/// up. One host wave reads the other's exchange dwords before they are written, or it waits
+/// at a barrier the other never reaches. CS_Emit_Dynamic_Model_Skinned (ae0deeafe219c15c) has
+/// such a loop at 0x1c00-0x1c5c. Each lane takes a slot of a ring in LDS, and it walks back to
+/// the slot before when that one is full. Three runs on an RTX 4080 under Proton lost the card
+/// (Xid 109). The two that reported their submissions had this program in the oldest one
+/// still running.
+pub(super) fn take_loop_barriers() -> bool {
+    LOOP_BARRIERS.take()
+}
+
 fn need(block: usize) {
     NEEDS.with_borrow_mut(|n| {
         if !n.contains(&block) {
@@ -3235,6 +3253,17 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
+                                // (Among them are the tests of loops each lane leaves on its
+                                // own. Their accesses keep a barrier each there
+                                // ([`take_loop_barriers`]).)
+                                let in_loop_tests = p.blocks.iter().enumerate().any(|(b, blk)| {
+                                    tests.get(b).copied().unwrap_or(false)
+                                        && blocks.get(b).copied().unwrap_or(false)
+                                        && blk.insts.iter().any(lds)
+                                });
+                                if in_loop_tests {
+                                    LOOP_BARRIERS.set(true);
+                                }
                                 lds_left = lds_left_out(p, x.st, blocks, meet);
                             }
                             if crosses {

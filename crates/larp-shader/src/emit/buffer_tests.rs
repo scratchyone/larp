@@ -190,14 +190,14 @@ mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, |_| {})
+        build_cs_full(body, heap, [1, 1, 1], false, false, None, 0, |_| {})
     }
 
     /// [`build_cs`] for `threads`, a wave64 program with `wave64`; `emitted`: through
     /// [`super::super::emit`] (its retries included, such as taking per-lane branches
     /// wave-wide), else lowered once.
     fn build_cs_with(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool, emitted: bool) -> HostShader {
-        build_cs_full(body, heap, threads, wave64, emitted, None, |_| {})
+        build_cs_full(body, heap, threads, wave64, emitted, None, 0, |_| {})
     }
 
     fn build_cs_with_table_entry(
@@ -206,9 +206,10 @@ mod gpu {
         extra_uav: Option<u32>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, check)
+        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, 0, check)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_cs_full(
         body: &[u32],
         heap: bool,
@@ -216,8 +217,10 @@ mod gpu {
         wave64: bool,
         emitted: bool,
         extra_uav: Option<u32>,
+        lds_bytes: u32,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
+        let lds = lds_bytes.div_ceil(512) << 15;
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         for i in 0..4u8 {
@@ -259,7 +262,7 @@ mod gpu {
                 slot: 1,
             }],
             io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
+                rsrc2: 5 << 1 | lds, // 5 user SGPRs: s0..s4
                 threads,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -277,7 +280,7 @@ mod gpu {
                 slot: 2,
             });
             native.io = StageIo::Cs(ComputeIo {
-                rsrc2: 8 << 1, // 8 user SGPRs: s0..s7
+                rsrc2: 8 << 1 | lds, // 8 user SGPRs: s0..s7
                 threads,
             });
         }
@@ -1394,6 +1397,56 @@ mod gpu {
             assert_eq!(widened, 0, "{handles:?}");
             assert!(all_non_uniform(&handles), "{handles:?}");
         });
+    }
+
+    /// A loop each lane leaves on its own. It reads a dword of group memory and adds to another
+    /// one, like the slot ring of CS_Emit_Dynamic_Model_Skinned (ae0deeafe219c15c) at
+    /// 0x1c00-0x1c5c. The first round skips the loop's head, and a lane leaves when the dword it
+    /// read is below the one its add found.
+    fn slot_ring_loop() -> Vec<u32> {
+        let mut body = vec![
+            vop1(0x001, 5, 128), // v_mov_b32 v5, 0
+            0xBE8E_047E,         // s_mov_b64 s[14:15], exec
+            0xBE8C_047E,         // s_mov_b64 s[12:13], exec
+            0xBF82_0001,         // s_branch past the head
+            0x87FE_0C00,         // head: s_and_b64 exec, s[0:1], s[12:13]
+        ];
+        body.extend([0xD8D8_0014, 0x0600_0005]); // ds_read_b32 v6, v5 offset:20
+        body.extend([0xD880_0040, 0x0700_0005]); // ds_add_rtn_u32 v7, v5, v0 offset:64
+        let below = 0x7C00_0000 | 0xC1 << 17 | 7 << 9 | vgpr(6) as u32;
+        body.extend([
+            0xBF8C_C07F,             // s_waitcnt lgkmcnt(0)
+            below,                   // v_cmp_lt_u32 vcc, v6, v7
+            s_and_saveexec_vcc64(0), // s_and_saveexec_b64 s[0:1], vcc
+            0x8A8C_7E0C,             // s_andn2_b64 s[12:13], s[12:13], exec
+            0xBF85_FFF6,             // s_cbranch_scc1 head
+            0xBEFE_040E,             // s_mov_b64 exec, s[14:15]
+        ]);
+        body
+    }
+
+    /// [`slot_ring_loop`] in a group of 64 lanes with 68 bytes of group memory. With `emitted`,
+    /// `emit` builds it and tries its forms. Without, it is lowered once.
+    fn slot_ring(emitted: bool) -> HostShader {
+        let body = slot_ring_loop();
+        build_cs_full(&body, false, [64, 1, 1], true, emitted, None, 68, |_| {})
+    }
+
+    /// [`slot_ring_loop`] in a group of one console wave on a host of 32-lane waves. Lowered once
+    /// as two host waves, the loop keeps a barrier for each access inside it. `emit` takes the
+    /// program as lane pairs instead, so the group is one host wave and makes no LDS meeting.
+    #[test]
+    fn group_memory_in_a_loop_each_lane_leaves_on_its_own_takes_lane_pairs() {
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        lower::take_loop_barriers();
+        let split = slot_ring(false);
+        let kept = lower::take_loop_barriers();
+        let paired = slot_ring(true);
+        lower::TEST_HOST_WAVE32.set(was);
+        let meetings = split.lds_meetings;
+        assert!(kept, "split meetings {meetings:?}");
+        assert!(meetings[0] > 0, "split meetings {meetings:?}");
+        assert_eq!(paired.lds_meetings, [0, 0]);
     }
 
     /// A console mesh program of one wave of 32 lanes with a raw buffer view in its table (user
