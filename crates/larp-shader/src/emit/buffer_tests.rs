@@ -448,13 +448,16 @@ mod gpu {
     /// `stride` there. An unordered view of the buffer from byte 64 (for
     /// stores; the translation reads a view the program picks from the heap
     /// and does not write as a shader resource), or with `read` a shader
-    /// resource view of other memory whose first two dwords are those.
+    /// resource view of other memory whose first two dwords are those. With
+    /// `texture` (a width) instead, a shader resource view of a one-row
+    /// `R32_FLOAT` texture of that width whose texel x holds x.
     #[derive(Clone, Copy)]
     struct Typed {
         slot: u32,
         format: DXGI_FORMAT,
         stride: u32,
         read: Option<[u32; 2]>,
+        texture: Option<u32>,
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -514,11 +517,66 @@ mod gpu {
             let mut p = std::ptr::null_mut();
             strides.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
-            let mut _source = None;
+            let mut _source = Vec::new();
             if let Some(t) = typed {
                 p.cast::<u32>().add(t.slot as usize).write(t.stride);
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + t.slot as usize * step };
                 match t.read {
+                    _ if t.texture.is_some() => {
+                        let width = t.texture.unwrap_or(1);
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(width),
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_R32_FLOAT,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            ..Default::default()
+                        };
+                        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                        let mut tex: Option<ID3D12Resource> = None;
+                        device
+                            .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
+                            .map_err(|e| e.to_string())?;
+                        let tex = tex.ok_or("a texture")?;
+                        let up = buffer(device, 4096, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        let mut q = std::ptr::null_mut();
+                        up.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                        for x in 0..width {
+                            q.cast::<f32>().add(x as usize).write(x as f32);
+                        }
+                        up.Unmap(0, None);
+                        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32_FLOAT,
+                                Width: width,
+                                Height: 1,
+                                Depth: 1,
+                                RowPitch: (4 * width).next_multiple_of(256),
+                            },
+                        };
+                        let src = D3D12_TEXTURE_COPY_LOCATION {
+                            // SAFETY: borrowed pointers the copy never releases.
+                            pResource: std::mem::transmute_copy(&up),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                        };
+                        let dst = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&tex),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        };
+                        list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                        list.ResourceBarrier(&[transition(
+                            &tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        device.CreateShaderResourceView(&tex, None, at);
+                        _source.extend([tex, up]);
+                    }
                     None => {
                         let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: t.format,
@@ -545,7 +603,7 @@ mod gpu {
                             },
                         };
                         device.CreateShaderResourceView(&b, Some(&view), at);
-                        _source = Some(b);
+                        _source.push(b);
                     }
                 }
             }
@@ -787,7 +845,7 @@ mod gpu {
                     ("stored", 1u32, store, stores[k], None),
                     ("loaded", 2, load, loads[k], Some(data)),
                 ] {
-                    let typed = Typed { slot, format, stride, read };
+                    let typed = Typed { slot, format, stride, read, texture: None };
                     let case = [data[0], data[1], 0, 32 * slot];
                     run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
                         let want = data[k];
@@ -800,6 +858,39 @@ mod gpu {
                 }
             }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A point sample at a named level, of an immediate sampler whose truncation bit is
+    /// clear, at u = n * (1 / w) (a texel's left edge but for the float error) reads texel n,
+    /// as the console's rounding sampler does: the host's truncating one read n - 1 for most
+    /// n on NVIDIA with w = 20 (the shadow min/max mips read their 2x2 blocks so).
+    #[test]
+    fn point_samples_on_a_texel_edge_read_the_texel_after_it() {
+        // SOP1 `s_mov_b32 sdst, literal`.
+        let s_mov_lit = |sdst: u8, lit: u32| [0xBE80_0000 | u32::from(sdst) << 16 | 0x03 << 8 | 0xFF, lit];
+        // s7 = 0; s[12:19] the image descriptor at byte s3 of the view heap; s[20:23] a
+        // sampler: clamp on x, y and z, point filters and mip filter, levels 0 to 12;
+        // `image_sample_l v0, v[1:3], s[12:19], s[20:23] dmask:0x1 dim:2D`: u, v, level.
+        let mut body = vec![s_mov_b32(7, 0x80)];
+        body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+        body.extend(s_mov_lit(20, 0x92));
+        body.extend(s_mov_lit(21, 0x00C0_0000));
+        body.extend(s_mov_lit(22, 0x1400_0000));
+        body.push(s_mov_b32(23, 0x80));
+        body.extend([0xF090_0108, 1 | 3 << 16 | 5 << 21]);
+        let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {});
+        let w = 20u32;
+        let typed = Typed { slot: 1, format: DXGI_FORMAT_R32_FLOAT, stride: 0, read: None, texture: Some(w) };
+        let cases: Vec<[u32; 4]> =
+            (0..w).map(|n| [(n as f32 * (1.0 / w as f32)).to_bits(), 0.5f32.to_bits(), 0, 32]).collect();
+        let mut wrong = Vec::new();
+        run_cases_with(&shader, &cases, Some(typed), |backend, [u, ..], got| {
+            let n = (f32::from_bits(u) * w as f32).round();
+            if got != n.to_bits() {
+                wrong.push(format!("{backend}: u = {} read texel {}, want {n}", f32::from_bits(u), f32::from_bits(got)));
+            }
+        });
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
