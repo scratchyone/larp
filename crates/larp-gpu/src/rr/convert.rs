@@ -411,6 +411,7 @@ pub(super) fn record(
         list.list.SetComputeRootDescriptorTable(1, gpu_table);
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
+    list.note_gpu_work();
     record_textures(&list.list, &to_srv);
     Ok(outputs)
 }

@@ -634,6 +634,9 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
+    if crate::perf_flags::opt_barriers() {
+        crate::barriers::wait(list, crate::barriers::Wait::ClampBefore);
+    }
     let constants = [2u32, 12, 1, args_offset, CHECK, tag];
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
@@ -650,6 +653,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootUnorderedAccessView(3, budget);
         l.Dispatch(1, 1, 1);
     }
+    list.note_gpu_work();
     true
 }
 
@@ -663,9 +667,8 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 
 /// The clamp into `list`'s scratch buffer `dst` from `at` bytes on, a place
 /// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
-/// the scratch stays common, nothing orders the clamp's write after earlier
-/// work (the title's barrier, widened, orders the record it reads), and one
-/// global barrier orders it before the fetch.
+/// the scratch stays common, and one global barrier orders it before the
+/// fetch (with `ClampBefore` ahead of it when `Read::widen` is off).
 #[allow(clippy::too_many_arguments)]
 fn clamp_into_at(
     list: &HostList,
@@ -677,8 +680,12 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    if crate::perf_flags::opt_barriers() {
+        crate::barriers::wait(list, crate::barriers::Wait::ClampBefore);
+    }
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
+        list.note_gpu_work();
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
     }
     recorded

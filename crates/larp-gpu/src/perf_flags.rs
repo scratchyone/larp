@@ -97,6 +97,72 @@ pub(crate) fn opt_spin_park() -> bool {
     )
 }
 
+pub(crate) const DEFAULT_LATE_MOST: usize = 640;
+
+#[inline]
+pub(crate) fn late_most() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = std::env::var("LARP_LATE_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(32, 4096))
+            .unwrap_or(DEFAULT_LATE_MOST);
+        tracing::info!(cap, "perf: in-flight host list cap (LARP_LATE_MOST)");
+        cap
+    })
+}
+
+#[inline]
+pub(crate) fn opt_coalesce_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_COALESCE_SUBMIT",
+        "coalesce consecutive ready held queue submissions",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_coalesce_exec() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_COALESCE_EXEC",
+        "coalesce pre-submission graphics lists into ExecuteCommandLists",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_BARRIERS",
+        "barrier subsumption, back-to-back elision, and targeted UAV barriers",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_state_elision() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_STATE_ELISION",
+        "redundant state elision (RTV/IA/VRS) and minimal-delta root constants",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_draw_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_DRAW_BATCH",
+        "coalesce consecutive same-PSO DispatchMesh/Dispatch via ExecuteIndirect",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

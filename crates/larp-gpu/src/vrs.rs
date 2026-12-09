@@ -773,6 +773,7 @@ fn downsample_rate_image(
         list.list.SetComputeRoot32BitConstants(0, 6, params.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, table_gpu);
         list.list.Dispatch(dst_w.div_ceil(8), dst_h.div_ceil(8), 1);
+        list.note_gpu_work();
 
         let after_group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_TEXTURE,
