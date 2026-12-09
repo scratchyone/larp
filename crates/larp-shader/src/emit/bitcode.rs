@@ -321,6 +321,8 @@ pub(crate) struct Module {
     /// (skips `FMad` contraction) so `SV_Position` and depth outputs stay invariant
     /// across depth-prepass and G-buffer shaders regardless of CSE reuse count.
     pub(crate) preserve_fp_contraction: bool,
+    /// True when lowering a compute shader (`Shader::threads.is_some()`).
+    pub(crate) is_compute: bool,
 }
 
 impl Module {

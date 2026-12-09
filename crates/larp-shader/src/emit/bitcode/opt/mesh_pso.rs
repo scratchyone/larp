@@ -620,7 +620,9 @@ impl Module {
 
     /// Computes natural loops keyed by loop header: returns `(idom, depth, loops, order, preds)`
     /// where `loops[hdr]` is the sorted list of blocks in the natural loop headed by `hdr`.
-    fn natural_loops(&self) -> (Vec<usize>, Vec<u32>, Vec<Vec<usize>>, Vec<usize>, Vec<Vec<usize>>) {
+    pub(super) fn natural_loops(
+        &self,
+    ) -> (Vec<usize>, Vec<u32>, Vec<Vec<usize>>, Vec<usize>, Vec<Vec<usize>>) {
         let tree = self.dominator_tree();
         let n = self.blocks.len();
         let mut idom = vec![usize::MAX; n];
@@ -680,15 +682,30 @@ impl Module {
         pure_lane_id: bool,
         pure_helper_lane: bool,
         allow_reads: bool,
+        cs_hot: bool,
     ) -> bool {
         let n = self.blocks.len();
         if n <= 1 {
             return false;
         }
-        let (_, _, hdr_loops, order, preds) = self.natural_loops();
+        let (idom, depth, hdr_loops, order, preds) = self.natural_loops();
         let effects = self.effects_with_lane_id(pure_lane_id, pure_helper_lane);
+        let no_buf_stores = !self.stores_to_buffers();
 
-        let is_mem_write_or_bar = |m: &Self, id: u32| -> bool {
+        let doms = |a: usize, mut b: usize| -> bool {
+            if a == usize::MAX || b == usize::MAX {
+                return false;
+            }
+            while depth[b] > depth[a] {
+                b = idom[b];
+                if b == usize::MAX {
+                    return false;
+                }
+            }
+            a == b
+        };
+
+        let is_any_write_or_bar = |m: &Self, id: u32| -> bool {
             match &m.insts[id as usize].op {
                 Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
                 Op::Call(f, _) => {
@@ -705,6 +722,44 @@ impl Module {
             }
         };
 
+        let is_buf_write_or_bar = |m: &Self, id: u32| -> bool {
+            if no_buf_stores {
+                return false;
+            }
+            match &m.insts[id as usize].op {
+                Op::Call(f, _) => {
+                    let name = m.funcs[*f as usize].name.as_str();
+                    let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                    short.starts_with("rawBufferStore")
+                        || short.starts_with("bufferStore")
+                        || short.starts_with("atomic")
+                        || short == "barrier"
+                }
+                _ => false,
+            }
+        };
+
+        let is_pure_non_trap = |m: &Self, id: u32| -> bool {
+            match &m.insts[id as usize].op {
+                Op::Bin(op, _, rhs) => {
+                    if m.int_bits(m.insts[id as usize].ty).is_some()
+                        && matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem)
+                    {
+                        !matches!(op, Bin::SDiv) && m.int_k(*rhs).is_some_and(|(_, d)| d != 0)
+                    } else {
+                        true
+                    }
+                }
+                Op::Cast(..)
+                | Op::Cmp(..)
+                | Op::Select(..)
+                | Op::Extract(..)
+                | Op::Gep(..) => true,
+                Op::Call(cf, _) => effects[*cf as usize] == Effect::Pure,
+                _ => false,
+            }
+        };
+
         let mut def_bb = vec![usize::MAX; self.insts.len()];
         for &b in &order {
             for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
@@ -713,7 +768,12 @@ impl Module {
         }
 
         let mut changed = false;
-        for &hdr in &order {
+        let hdr_iter: Vec<usize> = if cs_hot {
+            order.iter().rev().copied().collect()
+        } else {
+            order.clone()
+        };
+        for hdr in hdr_iter {
             if hdr_loops[hdr].is_empty() {
                 continue;
             }
@@ -737,60 +797,153 @@ impl Module {
 
             let loop_has_writes = hdr_loops[hdr]
                 .iter()
-                .any(|&b| self.blocks[b].body.iter().any(|&id| is_mem_write_or_bar(self, id)));
+                .any(|&b| self.blocks[b].body.iter().any(|&id| is_any_write_or_bar(self, id)));
+            let loop_has_buf_writes = cs_hot
+                && hdr_loops[hdr]
+                    .iter()
+                    .any(|&b| self.blocks[b].body.iter().any(|&id| is_buf_write_or_bar(self, id)));
+            let loop_has_discard = hdr_loops[hdr]
+                .iter()
+                .any(|&b| self.blocks[b].body.iter().any(|&id| self.is_discard_call(id)));
 
-            let body = std::mem::take(&mut self.blocks[hdr].body);
-            let mut kept = Vec::with_capacity(body.len());
-            let mut hoisted = Vec::new();
-            let mut seen_discard = false;
+            let latches: Vec<usize> = preds[hdr]
+                .iter()
+                .copied()
+                .filter(|p| loop_set.contains(p))
+                .collect();
 
-            for id in body {
-                if self.is_discard_call(id) {
-                    seen_discard = true;
-                }
-                let mut all_out = true;
-                for_each_operand(&self.insts[id as usize].op, |v| {
-                    if let V::Inst(u) = v {
-                        let db = def_bb[u as usize];
-                        if db == usize::MAX || loop_set.contains(&db) {
-                            all_out = false;
+            // Ordered loop blocks in RPO order.
+            let loop_blocks: Vec<usize> = if cs_hot && !loop_has_discard {
+                order
+                    .iter()
+                    .copied()
+                    .filter(|b| loop_set.contains(b))
+                    .collect()
+            } else {
+                vec![hdr]
+            };
+
+            let allow_data_loads = !cs_hot || hdr_loops[hdr].len() <= 24;
+            // For conditional loop blocks (or non-header blocks of giant loops),
+            // mark only lightweight immutable descriptor/table/shift handle chains so
+            // we hoist scalar resource handles without speculating bulk float data.
+            let mut handle_chain: HashSet<u32> = HashSet::new();
+            if cs_hot && allow_reads && !loop_has_discard && loop_blocks.len() > 1 {
+                for &b in loop_blocks.iter().rev() {
+                    if b == hdr || (allow_data_loads && latches.iter().all(|&l| doms(b, l))) {
+                        continue;
+                    }
+                    for &id in self.blocks[b].body.iter().rev() {
+                        let is_seed = match &self.insts[id as usize].op {
+                            Op::Call(cf, args) => {
+                                let name = self.funcs[*cf as usize].name.as_str();
+                                matches!(
+                                    name,
+                                    "dx.op.createHandleFromBinding"
+                                        | "dx.op.createHandleFromHeap"
+                                        | "dx.op.annotateHandle"
+                                ) || ((name.starts_with("dx.op.rawBufferLoad.")
+                                    || name.starts_with("dx.op.bufferLoad."))
+                                    && args.get(1).is_some_and(|&h| {
+                                        self.is_hoistable_host_table(h, true)
+                                    }))
+                            }
+                            _ => false,
+                        };
+                        if is_seed {
+                            handle_chain.insert(id);
+                        }
+                        if handle_chain.contains(&id) {
+                            for_each_operand(&self.insts[id as usize].op, |v| {
+                                if let V::Inst(u) = v {
+                                    let db = def_bb[u as usize];
+                                    if db != usize::MAX
+                                        && loop_set.contains(&db)
+                                        && is_pure_non_trap(self, u)
+                                    {
+                                        handle_chain.insert(u);
+                                    }
+                                }
+                            });
                         }
                     }
-                });
-                let hoistable = all_out
-                    && !seen_discard
-                    && match &self.insts[id as usize].op {
-                        Op::Bin(op, _, rhs) => {
-                            if self.int_bits(self.insts[id as usize].ty).is_some()
-                                && matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem)
-                            {
-                                !matches!(op, Bin::SDiv)
-                                    && self.int_k(*rhs).is_some_and(|(_, d)| d != 0)
-                            } else {
-                                true
-                            }
-                        }
-                        Op::Cast(..)
-                        | Op::Cmp(..)
-                        | Op::Select(..)
-                        | Op::Extract(..)
-                        | Op::Gep(..) => true,
-                        Op::Call(cf, args) => {
-                            effects[*cf as usize] == Effect::Pure
-                                || (allow_reads
-                                    && !loop_has_writes
-                                    && self.is_safe_readonly_call(*cf, args))
-                        }
-                        _ => false,
-                    };
-                if hoistable {
-                    hoisted.push(id);
-                    def_bb[id as usize] = pre;
-                } else {
-                    kept.push(id);
                 }
             }
-            self.blocks[hdr].body = kept;
+
+            let mut hoisted = Vec::new();
+            let max_rounds = if cs_hot { 6 } else { 1 };
+            for _ in 0..max_rounds {
+                let before = hoisted.len();
+                for &b in &loop_blocks {
+                    let is_uncond = b == hdr || latches.iter().all(|&l| doms(b, l));
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    let mut kept = Vec::with_capacity(body.len());
+                    let mut seen_discard = false;
+
+                    for id in body {
+                        if self.is_discard_call(id) {
+                            seen_discard = true;
+                        }
+                        let mut all_out = true;
+                        for_each_operand(&self.insts[id as usize].op, |v| {
+                            if let V::Inst(u) = v {
+                                let db = def_bb[u as usize];
+                                if db == usize::MAX || loop_set.contains(&db) {
+                                    all_out = false;
+                                }
+                            }
+                        });
+                        let hoistable = all_out
+                            && !seen_discard
+                            && if is_uncond && (allow_data_loads || b == hdr) {
+                                match &self.insts[id as usize].op {
+                                    Op::Call(cf, args) => {
+                                        if effects[*cf as usize] == Effect::Pure {
+                                            true
+                                        } else if !allow_reads {
+                                            false
+                                        } else {
+                                            let name = self.funcs[*cf as usize].name.as_str();
+                                            let short =
+                                                name.strip_prefix("dx.op.").unwrap_or(name);
+                                            if cs_hot && short.starts_with("cbufferLoadLegacy") {
+                                                allow_data_loads
+                                            } else if cs_hot
+                                                && (short.starts_with("rawBufferLoad")
+                                                    || short.starts_with("bufferLoad"))
+                                            {
+                                                args.get(1).is_some_and(|&h| {
+                                                    self.is_hoistable_host_table(h, true)
+                                                        || (allow_data_loads
+                                                            && !loop_has_buf_writes
+                                                            && self.is_readonly_srv(h))
+                                                })
+                                            } else {
+                                                b == hdr
+                                                    && allow_data_loads
+                                                    && !loop_has_writes
+                                                    && self.is_safe_readonly_call(*cf, args)
+                                            }
+                                        }
+                                    }
+                                    _ => is_pure_non_trap(self, id),
+                                }
+                            } else {
+                                handle_chain.contains(&id)
+                            };
+                        if hoistable {
+                            hoisted.push(id);
+                            def_bb[id as usize] = pre;
+                        } else {
+                            kept.push(id);
+                        }
+                    }
+                    self.blocks[b].body = kept;
+                }
+                if hoisted.len() == before {
+                    break;
+                }
+            }
             if !hoisted.is_empty() {
                 self.blocks[pre].body.extend(hoisted);
                 changed = true;
@@ -800,15 +953,22 @@ impl Module {
     }
 
     /// Non-speculative anticipable hoisting of read-only SRV `rawBufferLoad`s
-    /// when a module has no aliasing memory writes: if every path leaving a
-    /// conditional branch `b` unconditionally executes the exact same read-only
-    /// SRV `rawBufferLoad` (with operands dominating `b`), hoists one copy into
-    /// `b` so dominator GVN replaces all copies below.
-    pub(super) fn hoist_anticipable_srv_loads(&mut self) -> bool {
+    /// when a module has no aliasing memory writes (or, under `cs_hot`, for
+    /// read-only SRVs when the module writes no buffers, and for immutable host
+    /// tables unconditionally): if every path leaving a conditional branch `b`
+    /// unconditionally executes the exact same read-only SRV `rawBufferLoad`
+    /// (with operands dominating `b`), hoists one copy into `b` so dominator
+    /// GVN replaces all copies below.
+    pub(super) fn hoist_anticipable_srv_loads(&mut self, cs_hot: bool) -> bool {
         let n = self.blocks.len();
-        if n <= 2 || self.has_aliasing_memory_write() {
+        if n <= 2 {
             return false;
         }
+        let has_alias_write = self.has_aliasing_memory_write();
+        if !cs_hot && has_alias_write {
+            return false;
+        }
+        let allow_all_readonly_srv = !has_alias_write || (cs_hot && !self.stores_to_buffers());
         let tree = self.dominator_tree();
         let mut idom = vec![usize::MAX; n];
         let mut depth = vec![0u32; n];
@@ -860,7 +1020,11 @@ impl Module {
                 if !self.funcs[cf as usize].name.starts_with("dx.op.rawBufferLoad.")
                     || args.len() != 6
                     || self.int_k(args[0]) != Some((32, 139))
-                    || !self.is_readonly_srv(args[1])
+                    || !(if allow_all_readonly_srv {
+                        self.is_readonly_srv(args[1])
+                    } else {
+                        self.is_hoistable_host_table(args[1], true)
+                    })
                 {
                     continue;
                 }

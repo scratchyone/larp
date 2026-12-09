@@ -3367,9 +3367,16 @@ impl<'a> Lower<'a> {
             _ => Made::default(),
         };
         // a console wave in two host waves that exchange: the first-lane reads that need no
-        // exchange ([`with_made`])
+        // exchange ([`with_made`], or generally under `CS_HOT` when no scalar escapes)
         let scalars = match &exchange {
-            Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
+            Some((_, false, all))
+                if !LOCAL_WAVES.get()
+                    && (MADE.get()
+                        || (super::shader_opt() & super::bitcode::opt::CS_HOT != 0
+                            && scalar_escapes(p, x.st).is_some_and(|e| e.is_empty()))) =>
+            {
+                super::made::find(p, x.st, all)
+            }
             _ => Default::default(),
         };
         Lower {
@@ -5928,22 +5935,36 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
-        // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
-        if host_float_bits() & 4 != 0 {
-            let k = [a, b, third].map(|x| self.s.m.float_k(x));
-            let ordered = match k {
-                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
-                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
-                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
-                _ => None,
-            };
-            if let Some((v, k1, k2, x, y)) = ordered
-                && !x.is_nan()
-                && !y.is_nan()
-            {
-                let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
-                let raised = self.binary(35, v, lo);
-                return self.binary(36, raised, hi);
+        // Exact clamp for med3(x, lo_const, hi_const):
+        // - med3(x, +0.0, 1.0) is bit-identical to Saturate(x) on all GPUs
+        //   (NaN -> +0.0, -0.0 -> +0.0, <0 -> +0.0, >1 -> 1.0).
+        // - med3(x, lo, hi) with finite non-NaN non-zero lo/hi is bit-identical
+        //   to FMin(FMax(x, lo), hi) on all GPUs (no +/-0.0 sign ambiguity;
+        //   NaN -> lo matches RDNA2 hardware minimum-of-non-NaN).
+        // - General const bounds (including +/-0.0) stay gated on host_float_bits & 4.
+        let kb = [a, b, third].map(|x| self.s.m.float_bits_k(x));
+        let ordered = match kb {
+            [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+            [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+            [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+            _ => None,
+        };
+        if let Some((v, k1, k2, b1, b2)) = ordered {
+            let (x, y) = (f32::from_bits(b1), f32::from_bits(b2));
+            if !x.is_nan() && !y.is_nan() {
+                let (lo, hi, lo_b, hi_b) = if x.total_cmp(&y).is_le() {
+                    (k1, k2, b1, b2)
+                } else {
+                    (k2, k1, b2, b1)
+                };
+                if lo_b == 0x0000_0000 && hi_b == 0x3F80_0000 {
+                    return self.unary(7, v);
+                }
+                let neither_zero = (lo_b & 0x7FFF_FFFF) != 0 && (hi_b & 0x7FFF_FFFF) != 0;
+                if neither_zero || (host_float_bits() & 4 != 0) {
+                    let raised = self.binary(35, v, lo);
+                    return self.binary(36, raised, hi);
+                }
             }
         }
         let lo = self.binary(36, a, b);
@@ -6331,14 +6352,23 @@ impl<'a> Lower<'a> {
             return v;
         }
         let e = self.s.entry;
-        let thread = self.console_thread();
-        let six = self.s.m.i32(6);
-        let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        self.wave_idx = Some(wave);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+        let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
         let base = self.s.m.i32(slot);
-        let v = self.s.m.bin(e, Bin::Add, base, twice);
+        let v = if group > 0 && group <= 64 {
+            let zero = self.s.m.i32(0);
+            self.wave_idx = Some(zero);
+            // Keep a `V::Inst` anchor in `e` for `optimize_wave_exchanges`; `FOLD`
+            // collapses `add(slot, 0) -> slot` immediately after.
+            self.s.m.bin(e, Bin::Add, base, zero)
+        } else {
+            let thread = self.console_thread();
+            let six = self.s.m.i32(6);
+            let wave = self.s.m.bin(e, Bin::LShr, thread, six);
+            self.wave_idx = Some(wave);
+            let one = self.s.m.i32(1);
+            let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+            self.s.m.bin(e, Bin::Add, base, twice)
+        };
         self.pair = Some(v);
         v
     }
@@ -9128,16 +9158,21 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let mut raw = Vec::new();
-            for k in 0..count {
+            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+            for first in (0..count).step_by(4) {
                 let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
+                let n = (count - first).min(4);
+                let a = if first == 0 {
+                    addr
+                } else {
+                    let off = self.s.m.i32(4 * first);
+                    self.s.m.bin(b, Bin::Add, addr, off)
+                };
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let r = self.s.op(
                     b,
                     "rawBufferLoad.f32",
@@ -9146,9 +9181,11 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
+                for k in 0..n {
+                    let x = self.s.m.extract(b, r, k);
+                    let x = self.as_int(x);
+                    raw.push((x, zero));
+                }
             }
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
@@ -9172,15 +9209,20 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
+            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+            for first in (0..count).step_by(4) {
+                let n = (count - first).min(4);
+                let a = if first == 0 {
+                    addr
+                } else {
+                    let off = self.s.m.i32(4 * first);
+                    self.s.m.bin(c, Bin::Add, addr, off)
+                };
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let r = self.s.op(
                     c,
                     "rawBufferLoad.f32",
@@ -9189,9 +9231,11 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                for k in 0..n {
+                    let x = self.s.m.extract(c, r, k);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + (first + k) as u8), x, None);
+                }
             }
             return Ok(());
         }
@@ -9207,10 +9251,10 @@ impl<'a> Lower<'a> {
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
-            let mut rows: HashMap<u32, V> = HashMap::new();
-            for k in 0..count {
-                let x = match constant {
-                    Some(base) => {
+            match constant {
+                Some(base) => {
+                    let mut rows: HashMap<u32, V> = HashMap::new();
+                    for k in 0..count {
                         let byte = base + 4 * k;
                         let row = match rows.get(&(byte >> 4)) {
                             Some(&r) => r,
@@ -9221,15 +9265,39 @@ impl<'a> Lower<'a> {
                             }
                         };
                         let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        self.as_int(x)
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::S(code + k as u8), x, None);
                     }
-                    None => {
-                        let off = self.s.m.i32(4 * k);
-                        let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.constants_dword(h, at, a)
+                }
+                None => {
+                    let whole = self.s.m.i32(!3);
+                    let aligned = self.s.m.bin(c, Bin::And, addr, whole);
+                    let (iu, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                    for first in (0..count).step_by(4) {
+                        let n = (count - first).min(4);
+                        let a = if first == 0 {
+                            aligned
+                        } else {
+                            let off = self.s.m.i32(4 * first);
+                            self.s.m.bin(c, Bin::Add, aligned, off)
+                        };
+                        let byte = self.s.m.bin(c, Bin::Add, at, a);
+                        let mask = self.s.m.i8((1u8 << n) - 1);
+                        let r = self.s.op(
+                            c,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h, byte, iu, mask, align],
+                        );
+                        for k in 0..n {
+                            let x = self.s.m.extract(c, r, k);
+                            let x = self.as_int(x);
+                            self.write(inst, Reg::S(code + (first + k) as u8), x, None);
+                        }
                     }
-                };
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                }
             }
             return Ok(());
         }
