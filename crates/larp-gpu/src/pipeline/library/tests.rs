@@ -1396,10 +1396,10 @@ fn a_recycled_slot_lets_go_of_what_only_the_old_library_held() {
     // A model of a native pipeline library: it holds every PSO stored into it
     // or loaded from it until the library itself goes.
     struct Library {
-        held: Mutex<Vec<Arc<&'static str>>>,
+        held: Mutex<Vec<Arc<String>>>,
     }
     impl Library {
-        fn load(&self, pso: &Arc<&'static str>) -> Arc<&'static str> {
+        fn load(&self, pso: &Arc<String>) -> Arc<String> {
             self.held.lock().unwrap().push(Arc::clone(pso));
             Arc::clone(pso)
         }
@@ -1412,8 +1412,8 @@ fn a_recycled_slot_lets_go_of_what_only_the_old_library_held() {
     assert!(slot.opened());
 
     // The old-generation PSO a rolling upgrade served first, loaded from the library.
-    let old_gen: Arc<&'static str> = Arc::new("old-gen");
-    let weak_old: Weak<&'static str> = Arc::downgrade(&old_gen);
+    let old_gen: Arc<String> = Arc::new("old-gen".to_owned());
+    let weak_old: Weak<String> = Arc::downgrade(&old_gen);
     let made = lib.load(&old_gen);
     drop(old_gen);
     drop(lib);

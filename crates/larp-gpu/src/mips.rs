@@ -3301,7 +3301,7 @@ pub(crate) fn line(frames: f64) {
                         "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
                         heaps >> 20,
                         heaps.saturating_sub(taken) >> 20,
-                        (f.used + f.reserve()).saturating_sub(f.target()) >> 20
+                        (f.used + f.reserve()).saturating_sub(f.cache_bound(crate::cardmem::spilling())) >> 20
                     )
                 });
                 format!(

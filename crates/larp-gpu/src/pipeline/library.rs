@@ -530,9 +530,15 @@ impl<T> LiveSlot<T> {
         Self { state: RwLock::new(SlotState::Unopened) }
     }
 
-    /// Whether an open was tried (whatever it gave).
+    /// Whether an open was tried (whatever it gave). Never waits: while an
+    /// open or a replace holds the slot, as not opened (the prewarm a caller
+    /// then looks at is taken already, and left as it is).
     fn opened(&self) -> bool {
-        !matches!(*self.state.read().unwrap_or_else(|e| e.into_inner()), SlotState::Unopened)
+        match self.state.try_read() {
+            Ok(state) => !matches!(*state, SlotState::Unopened),
+            Err(std::sync::TryLockError::Poisoned(e)) => !matches!(*e.into_inner(), SlotState::Unopened),
+            Err(std::sync::TryLockError::WouldBlock) => false,
+        }
     }
 
     /// The live value now, if open.
@@ -671,8 +677,10 @@ fn open_library_with_fallback(
 
 /// A library made on `old`'s device from `backing`'s bytes, kept alive by it.
 fn remake_library(old: &ID3D12PipelineLibrary, backing: &Arc<LibraryBacking>) -> windows::core::Result<LiveLibrary> {
-    // SAFETY: a plain query on a live object.
-    let device1: ID3D12Device1 = unsafe { old.GetDevice() }?;
+    let mut device1: Option<ID3D12Device1> = None;
+    // SAFETY: a plain query on a live object, into a local.
+    unsafe { old.GetDevice(&mut device1) }?;
+    let device1 = device1.ok_or_else(windows::core::Error::empty)?;
     let blob = backing.d3d_blob();
     let lib = if blob.is_empty() {
         let mut out: Option<ID3D12PipelineLibrary> = None;
