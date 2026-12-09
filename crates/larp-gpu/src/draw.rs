@@ -39,7 +39,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -47,7 +47,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -399,6 +399,11 @@ pub(crate) struct State {
     vrs_rate: Option<(u32, Option<[u32; 2]>)>,
     vrs_image: Option<usize>,
     vrs_bound_host: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    /// `HostList::id()` on which current render targets / VRS rate / VRS image
+    /// are already bound on the host list (0 = unbound / invalidated).
+    targets_bound_list: u64,
+    vrs_rate_bound_list: u64,
+    vrs_image_bound_list: u64,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
     /// four pixels of the quad. A host list that continues this one after a
@@ -853,12 +858,14 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    viewed: Vec<(u32, ResourceType)>,
+    kinds: Vec<Option<ResourceType>>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, kinds } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -867,6 +874,8 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        viewed.reuse();
+        kinds.reuse();
     }
 }
 
@@ -1675,6 +1684,7 @@ fn table_constants(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
     memo: &mut Memo,
+    sent: &mut Sent,
     address: u64,
     size: u32,
 ) -> Option<Constants> {
@@ -1716,7 +1726,7 @@ fn table_constants(
     // into the list's constants buffer, a copy between two transitions
     // behind a wait for every earlier store; or, inside a piece no program
     // writes, read on the CPU from its system copy.
-    let on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, which: usize| {
+    let mut on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, which: usize| {
         shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
         let gpu = shadow.gpu(address);
         let reason = if !gpu.is_multiple_of(256) {
@@ -1758,6 +1768,7 @@ fn table_constants(
             );
         }
         drop(named);
+        sent.flush_batch(list);
         list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
     };
     if crate::host::late()
@@ -2180,7 +2191,7 @@ pub(crate) fn dispatched() -> u64 {
 /// (cut at their buffer's end).
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
-fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Option<u64> {
+fn root_view(list: &HostList, memo: &mut Memo, sent: &mut Sent, address: u64, size: u64) -> Option<u64> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
@@ -2199,6 +2210,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     // stands.
     if shadow.owned() {
         shadow.refresh(list, address, len, ask);
+        sent.flush_batch(list);
         if let Some(gpu) = list.card_constants(&shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
             return Some(gpu);
@@ -2307,9 +2319,90 @@ struct Had {
 /// again (`State::host_compute_lost`, `State::set_again`). A dword written
 /// alone into a block of constants leaves the block not known
 /// ([`Sent::forget`]).
+const BATCH_CAP: usize = 256;
+
+/// Inline root arguments captured for one draw/dispatch before committing to a
+/// [`DrawBatch`].
+#[derive(Default)]
+struct StagedDraw {
+    /// `(param, start_in_words, len_in_words)` for each root-constant parameter.
+    const_spans: Vec<(u32, usize, usize)>,
+    const_words: Vec<u32>,
+    /// `(param, kind, gpu_va)` for each inline root CBV / SRV / UAV.
+    descs: Vec<(u32, Arg, u64)>,
+}
+
+impl StagedDraw {
+    fn clear(&mut self) {
+        self.const_spans.clear();
+        self.const_words.clear();
+        self.descs.clear();
+    }
+}
+
+struct BatchEntry {
+    const_span_start: usize,
+    const_span_len: usize,
+    desc_start: usize,
+    desc_len: usize,
+    groups: [u32; 3],
+}
+
+/// Consecutive same-PSO `DispatchMesh` or `Dispatch` calls buffered on one
+/// `HostList` so runs of >= 2 calls can be emitted as a single
+/// `ExecuteIndirect` with an adaptive minimal-delta command signature
+/// (`LARP_OPT_DRAW_BATCH`).
+#[derive(Default)]
+struct DrawBatch {
+    list_id: u64,
+    kind: Option<crate::host::BatchKind>,
+    compute: bool,
+    pso: usize,
+    root: Option<ID3D12RootSignature>,
+    draws: Vec<BatchEntry>,
+    const_spans: Vec<(u32, usize, usize)>,
+    const_words: Vec<u32>,
+    descs: Vec<(u32, Arg, u64)>,
+}
+
+impl DrawBatch {
+    fn clear(&mut self) {
+        self.list_id = 0;
+        self.kind = None;
+        self.pso = 0;
+        self.root = None;
+        self.draws.clear();
+        self.const_spans.clear();
+        self.const_words.clear();
+        self.descs.clear();
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.draws.is_empty()
+    }
+}
+
+/// Returns the inclusive `(first, last)` indices where `old` and `new` differ
+/// (same length), or `None` if identical.
+#[inline]
+fn minimal_const_diff(old: &[u32], new: &[u32]) -> Option<(usize, usize)> {
+    debug_assert_eq!(old.len(), new.len());
+    let first = old.iter().zip(new.iter()).position(|(a, b)| a != b)?;
+    let last = old
+        .iter()
+        .zip(new.iter())
+        .rposition(|(a, b)| a != b)
+        .unwrap_or(first);
+    Some((first, last))
+}
+
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    capturing: bool,
+    staged: StagedDraw,
+    batch: DrawBatch,
 }
 
 impl Sent {
@@ -2322,6 +2415,76 @@ impl Sent {
     fn forget(&mut self, compute: bool, param: u32) {
         if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
             h.kind = 0;
+        }
+    }
+
+    fn clear_batch(&mut self) {
+        self.capturing = false;
+        self.staged.clear();
+        self.batch.clear();
+    }
+
+    #[inline]
+    fn has_batch(&self) -> bool {
+        !self.batch.is_empty()
+    }
+
+    fn begin_capture(&mut self) {
+        self.staged.clear();
+        self.capturing = true;
+    }
+
+    fn abort_capture(&mut self) {
+        self.capturing = false;
+        self.staged.clear();
+    }
+
+    /// Commits the staged draw into the open batch (starting one if empty),
+    /// flushing first if the batch key differs or reaches [`BATCH_CAP`].
+    fn commit_staged(
+        &mut self,
+        list: &HostList,
+        kind: crate::host::BatchKind,
+        compute: bool,
+        pso: usize,
+        root: &ID3D12RootSignature,
+        groups: [u32; 3],
+    ) {
+        self.capturing = false;
+        let compatible = !self.batch.is_empty()
+            && self.batch.list_id == list.id()
+            && self.batch.kind == Some(kind)
+            && self.batch.compute == compute
+            && self.batch.pso == pso
+            && self.batch.draws.len() < BATCH_CAP;
+        if !compatible && !self.batch.is_empty() {
+            self.flush_batch(list);
+        }
+        if self.batch.is_empty() {
+            self.batch.list_id = list.id();
+            self.batch.kind = Some(kind);
+            self.batch.compute = compute;
+            self.batch.pso = pso;
+            self.batch.root = Some(root.clone());
+        }
+        let const_span_start = self.batch.const_spans.len();
+        let word_base = self.batch.const_words.len();
+        for &(param, start, len) in &self.staged.const_spans {
+            self.batch.const_spans.push((param, word_base + start, len));
+        }
+        self.batch.const_words.extend_from_slice(&self.staged.const_words);
+        let desc_start = self.batch.descs.len();
+        self.batch.descs.extend_from_slice(&self.staged.descs);
+        self.batch.draws.push(BatchEntry {
+            const_span_start,
+            const_span_len: self.staged.const_spans.len(),
+            desc_start,
+            desc_len: self.staged.descs.len(),
+            groups,
+        });
+        self.staged.clear();
+        if self.batch.draws.len() >= BATCH_CAP {
+            self.flush_batch(list);
         }
     }
 
@@ -2343,11 +2506,19 @@ impl Sent {
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
         let table = kind == Arg::Table;
+        if self.capturing && !table {
+            self.staged.descs.push((param, kind, value));
+            return;
+        }
         let had = self.at(compute, param);
         if (had.kind, had.value) == (kind as u8, value) {
             add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
             return;
         }
+        if table && !self.batch.is_empty() {
+            self.flush_batch(list);
+        }
+        let had = self.at(compute, param);
         (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
         let l = &list.list;
@@ -2368,17 +2539,51 @@ impl Sent {
     }
 
     /// Sets the constants `values`, the whole of root parameter `param`,
-    /// unless the list has them there.
+    /// unless the list has them there. When `LARP_OPT_STATE_ELISION` is on,
+    /// emits only the minimal changed dword subrange `[first..=last]`.
     ///
     /// # Safety
     /// An open list with the root signature of `param` set; `values` covers
     /// the parameter.
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
-        let had = self.at(compute, param);
-        if had.kind == Arg::Constants as u8 && had.words == values {
-            add(N::RootConstantsSame, 1);
+        if self.capturing {
+            let start = self.staged.const_words.len();
+            self.staged.const_words.extend_from_slice(values);
+            self.staged.const_spans.push((param, start, values.len()));
             return;
+        }
+        let had = self.at(compute, param);
+        if had.kind == Arg::Constants as u8 && had.words.len() == values.len() {
+            if crate::perf_flags::opt_state_elision() {
+                let Some((first, last)) = minimal_const_diff(&had.words, values) else {
+                    add(N::RootConstantsSame, 1);
+                    return;
+                };
+                had.words[first..=last].copy_from_slice(&values[first..=last]);
+                add(N::RootConstants, 1);
+                let l = &list.list;
+                let span = (last - first + 1) as u32;
+                let dest = first as u32;
+                // SAFETY: the caller's; `dest + span <= values.len()`.
+                unsafe {
+                    if span == 1 {
+                        if compute {
+                            l.SetComputeRoot32BitConstant(param, values[first], dest);
+                        } else {
+                            l.SetGraphicsRoot32BitConstant(param, values[first], dest);
+                        }
+                    } else if compute {
+                        l.SetComputeRoot32BitConstants(param, span, values.as_ptr().add(first).cast(), dest);
+                    } else {
+                        l.SetGraphicsRoot32BitConstants(param, span, values.as_ptr().add(first).cast(), dest);
+                    }
+                }
+                return;
+            } else if had.words == values {
+                add(N::RootConstantsSame, 1);
+                return;
+            }
         }
         had.kind = Arg::Constants as u8;
         had.words.clear();
@@ -2393,6 +2598,216 @@ impl Sent {
                 l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
             }
         }
+    }
+
+    /// Flushes any buffered consecutive same-PSO `DispatchMesh` / `Dispatch`
+    /// calls onto `list`: direct emission for singletons (`len == 1`), or an
+    /// adaptive minimal-delta `ExecuteIndirect` for runs of `len >= 2`.
+    fn flush_batch(&mut self, list: &HostList) {
+        if self.batch.draws.is_empty() {
+            return;
+        }
+        let was_capturing = self.capturing;
+        self.capturing = false;
+        let batch = std::mem::take(&mut self.batch);
+        let Some(kind) = batch.kind else {
+            self.capturing = was_capturing;
+            return;
+        };
+        let compute = batch.compute;
+        let n = batch.draws.len();
+
+        let emit_direct = |sent: &mut Sent, batch: &DrawBatch| {
+            for draw in &batch.draws {
+                for &(param, start, len) in &batch.const_spans[draw.const_span_start..draw.const_span_start + draw.const_span_len] {
+                    // SAFETY: list/root signature active for this batch.
+                    unsafe { sent.constants(list, compute, param, &batch.const_words[start..start + len]) };
+                }
+                for &(param, arg_kind, gpu) in &batch.descs[draw.desc_start..draw.desc_start + draw.desc_len] {
+                    // SAFETY: list/root signature active for this batch.
+                    unsafe { sent.set(list, compute, param, arg_kind, gpu) };
+                }
+                // SAFETY: an open list with pipeline, root signature, and root args set.
+                unsafe {
+                    match kind {
+                        crate::host::BatchKind::DispatchMesh => list.list7.DispatchMesh(draw.groups[0], 1, 1),
+                        crate::host::BatchKind::Dispatch => list.list.Dispatch(draw.groups[0], draw.groups[1], draw.groups[2]),
+                    }
+                }
+            }
+            list.note_gpu_work();
+        };
+
+        if n == 1 {
+            emit_direct(self, &batch);
+            self.batch = batch;
+            self.batch.clear();
+            self.capturing = was_capturing;
+            return;
+        }
+
+        // Verify uniform parameter layout across all buffered draws (always true for
+        // same PSO unless a draw conditionally skipped a null CBV).
+        let d0 = &batch.draws[0];
+        let cs0 = &batch.const_spans[d0.const_span_start..d0.const_span_start + d0.const_span_len];
+        let ds0 = &batch.descs[d0.desc_start..d0.desc_start + d0.desc_len];
+        let no_dup_params = |cs: &[(u32, usize, usize)], ds: &[(u32, Arg, u64)]| {
+            let mut seen = 0u64;
+            for &(p, _, _) in cs {
+                if p >= 64 || (seen & (1u64 << p)) != 0 {
+                    return false;
+                }
+                seen |= 1u64 << p;
+            }
+            for &(p, _, _) in ds {
+                if p >= 64 || (seen & (1u64 << p)) != 0 {
+                    return false;
+                }
+                seen |= 1u64 << p;
+            }
+            true
+        };
+        let uniform = no_dup_params(cs0, ds0)
+            && batch.draws[1..].iter().all(|d| {
+                if d.const_span_len != d0.const_span_len || d.desc_len != d0.desc_len {
+                    return false;
+                }
+                let cs = &batch.const_spans[d.const_span_start..d.const_span_start + d.const_span_len];
+                let ds = &batch.descs[d.desc_start..d.desc_start + d.desc_len];
+                cs.iter().zip(cs0.iter()).all(|(a, b)| a.0 == b.0 && a.2 == b.2)
+                    && ds.iter().zip(ds0.iter()).all(|(a, b)| a.0 == b.0 && a.1 == b.1)
+            });
+
+        let mut indirect_ok = false;
+        if uniform && let (Some(root), Some(host)) = (batch.root.as_ref(), crate::host::host()) {
+            // Identify which descriptors and which constant dword subranges actually vary.
+            // Place 8-byte GPU VA descriptors FIRST so every u64 field is naturally 8-byte aligned.
+            let mut var_descs: Vec<usize> = Vec::new();
+            let mut args: Vec<crate::host::BatchArg> = Vec::new();
+            let mut byte_len: u32 = 0;
+
+            for (di, &(param, arg_kind, gpu0)) in ds0.iter().enumerate() {
+                let varies = batch.draws[1..]
+                    .iter()
+                    .any(|d| batch.descs[d.desc_start + di].2 != gpu0);
+                if varies {
+                    var_descs.push(di);
+                    let arg = match arg_kind {
+                        Arg::Cbv => crate::host::BatchArg::Cbv { param },
+                        Arg::Srv => crate::host::BatchArg::Srv { param },
+                        Arg::Uav => crate::host::BatchArg::Uav { param },
+                        _ => unreachable!(),
+                    };
+                    args.push(arg);
+                    byte_len += 8;
+                } else {
+                    // Invariant across the whole batch: set once before ExecuteIndirect.
+                    unsafe { self.set(list, compute, param, arg_kind, gpu0) };
+                }
+            }
+
+            // `(const_idx, dest_offset, count)` for each varying constant range.
+            let mut var_consts: Vec<(usize, usize, usize)> = Vec::new();
+            for (ci, &(param, start0, len0)) in cs0.iter().enumerate() {
+                let w0 = &batch.const_words[start0..start0 + len0];
+                let mut lo = len0;
+                let mut hi = 0usize;
+                for d in &batch.draws[1..] {
+                    let (_, s, l) = batch.const_spans[d.const_span_start + ci];
+                    let w = &batch.const_words[s..s + l];
+                    if let Some((f, r)) = minimal_const_diff(w0, w) {
+                        lo = lo.min(f);
+                        hi = hi.max(r);
+                    }
+                }
+                if lo > hi {
+                    // Constant parameter is completely invariant across the batch: emit once.
+                    unsafe { self.constants(list, compute, param, w0) };
+                } else {
+                    // If only a subrange varies, make sure the invariant prefix/suffix dwords are set.
+                    if lo > 0 || hi + 1 < len0 {
+                        unsafe { self.constants(list, compute, param, w0) };
+                    }
+                    let count = hi - lo + 1;
+                    var_consts.push((ci, lo, count));
+                    args.push(crate::host::BatchArg::Constant {
+                        param,
+                        dest_offset: lo as u32,
+                        count: count as u32,
+                    });
+                    byte_len += (count as u32) * 4;
+                }
+            }
+
+            // Trailing action argument: DISPATCH_MESH (12 B) or DISPATCH (12 B).
+            byte_len += 12;
+            // Align stride to 8 bytes if any 8-byte VA descriptor is present (4-byte otherwise).
+            let stride = if !var_descs.is_empty() {
+                byte_len.next_multiple_of(8)
+            } else {
+                byte_len
+            };
+            let total_bytes = u64::from(stride) * (n as u64);
+
+            if let Some(sig) = host.batch_signature(root, kind, &args, stride)
+                && let Some((buf, offset, _, dst_ptr)) = list.scratch_view(total_bytes)
+            {
+                let stride_usize = stride as usize;
+                // SAFETY: `dst_ptr` points to `total_bytes` of mapped write-combined scratch memory.
+                unsafe {
+                    for (draw_idx, draw) in batch.draws.iter().enumerate() {
+                        let mut p = dst_ptr.add(draw_idx * stride_usize);
+                        for &di in &var_descs {
+                            let gpu = batch.descs[draw.desc_start + di].2;
+                            std::ptr::copy_nonoverlapping(gpu.to_ne_bytes().as_ptr(), p, 8);
+                            p = p.add(8);
+                        }
+                        for &(ci, lo, count) in &var_consts {
+                            let (_, s, _) = batch.const_spans[draw.const_span_start + ci];
+                            let src = batch.const_words.as_ptr().add(s + lo).cast::<u8>();
+                            std::ptr::copy_nonoverlapping(src, p, count * 4);
+                            p = p.add(count * 4);
+                        }
+                        let g = match kind {
+                            crate::host::BatchKind::DispatchMesh => [draw.groups[0], 1, 1],
+                            crate::host::BatchKind::Dispatch => draw.groups,
+                        };
+                        std::ptr::copy_nonoverlapping(g.as_ptr().cast::<u8>(), p, 12);
+                    }
+                }
+                list.keep(&sig);
+                // SAFETY: open list, live signature & scratch upload buffer in GENERIC_READ state.
+                unsafe {
+                    list.list.ExecuteIndirect(&sig, n as u32, &*buf, offset, None, 0);
+                }
+                list.note_gpu_work();
+
+                // Sync `self.had` to the last draw's root argument values so subsequent
+                // non-batched or batched draws keep exact root-state tracking.
+                let last = &batch.draws[n - 1];
+                for &(param, start, len) in
+                    &batch.const_spans[last.const_span_start..last.const_span_start + last.const_span_len]
+                {
+                    let had = self.at(compute, param);
+                    had.kind = Arg::Constants as u8;
+                    had.words.clear();
+                    had.words.extend_from_slice(&batch.const_words[start..start + len]);
+                }
+                for &(param, arg_kind, gpu) in &batch.descs[last.desc_start..last.desc_start + last.desc_len] {
+                    let had = self.at(compute, param);
+                    (had.kind, had.value) = (arg_kind as u8, gpu);
+                }
+                indirect_ok = true;
+            }
+        }
+
+        if !indirect_ok {
+            emit_direct(self, &batch);
+        }
+
+        self.batch = batch;
+        self.batch.clear();
+        self.capturing = was_capturing;
     }
 }
 
@@ -2445,9 +2860,25 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
-    /// Flushes buffered COM holds into `list`'s deferred holds under one lock
-    /// before `list` is checked for `untouched()` or closed.
+    /// Flushes any buffered consecutive `DispatchMesh`/`Dispatch` batch onto `list`.
+    #[inline]
+    pub(crate) fn flush_batch(&mut self, list: &HostList) {
+        if self.sent.has_batch() {
+            self.sent.flush_batch(list);
+        }
+    }
+
+    /// Invalidates cached VRS rate-image binding when a barrier, compute
+    /// dispatch, copy, or clear may have modified the shading-rate texture.
+    #[inline]
+    pub(crate) fn invalidate_vrs_image(&mut self) {
+        self.vrs_image_bound_list = 0;
+    }
+
+    /// Flushes buffered draws and COM holds into `list` before `list` is
+    /// checked for `untouched()` or closed.
     pub(crate) fn flush_kept(&mut self, list: &HostList) {
+        self.flush_batch(list);
         if self.kept_list == list.id() && !self.kept_unk.is_empty() {
             list.keep_batch(&mut self.kept_unk);
         }
@@ -2502,6 +2933,9 @@ impl State {
             vrs_rate,
             vrs_image,
             vrs_bound_host,
+            targets_bound_list,
+            vrs_rate_bound_list,
+            vrs_image_bound_list,
             quad_mask,
             quad_classed,
             quad_bits,
@@ -2511,7 +2945,7 @@ impl State {
             views,
             host_pipeline,
             host_roots,
-            sent: _,
+            sent,
             host_heaps,
             heap_tables,
             dynamic,
@@ -2570,6 +3004,10 @@ impl State {
         *vrs_rate = None;
         *vrs_image = None;
         *vrs_bound_host = None;
+        *targets_bound_list = 0;
+        *vrs_rate_bound_list = 0;
+        *vrs_image_bound_list = 0;
+        sent.clear_batch();
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
@@ -2663,6 +3101,7 @@ impl State {
 
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         if self.cache_topology(topology) {
+            self.flush_batch(list);
             emit_topology(list, topology);
         }
     }
@@ -2893,24 +3332,43 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.input_vertex = None;
+        let elide = crate::perf_flags::opt_state_elision();
+        let mut changed = !elide;
         for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
+            if let Some(slot) = self.vertex.get_mut(start as usize + i)
+                && (!elide || *slot != *v)
+            {
                 *slot = *v;
+                changed = true;
             }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.input_vertex = None;
+        let elide = crate::perf_flags::opt_state_elision();
+        let mut changed = !elide;
+        let zero = VertexView::default();
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
+            if !elide || *slot != zero {
+                *slot = zero;
+                changed = true;
+            }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
+        let next = view.copied().unwrap_or_default();
+        if crate::perf_flags::opt_state_elision() && self.index == next {
+            return;
+        }
         self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        self.index = next;
     }
 
     /// Render targets and depth, set on the host list at once.
@@ -2918,6 +3376,30 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        let depth_view = crate::descriptor::dsv_record(depth);
+        if crate::perf_flags::opt_state_elision()
+            && self.targets_set
+            && self.targets_bound_list == list.id()
+            && self.depth_handle == depth
+            && self.target_handles.as_slice() == handles
+            && self.depth_view == depth_view
+        {
+            let mut idx = 0usize;
+            let mut same = true;
+            for &h in handles {
+                if let Some(record) = crate::descriptor::rtv_record(h) {
+                    if self.target_views.get(idx) != Some(&record) {
+                        same = false;
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            if same && idx == self.target_views.len() {
+                return;
+            }
+        }
+        self.flush_batch(list);
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -2932,7 +3414,7 @@ impl State {
                 ),
             }
         }
-        self.depth_view = crate::descriptor::dsv_record(depth);
+        self.depth_view = depth_view;
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -3007,6 +3489,7 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        self.targets_bound_list = list.id();
         self.scratch.rtvs = rtvs;
     }
 
@@ -3041,6 +3524,7 @@ impl State {
 
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         if self.cache_viewports(viewports) {
+            self.flush_batch(list);
             crate::draw::viewports(list, viewports);
         }
     }
@@ -3056,6 +3540,7 @@ impl State {
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
         if self.cache_scissors(rects) {
+            self.flush_batch(list);
             crate::draw::scissors(list, rects);
         }
     }
@@ -3072,6 +3557,7 @@ impl State {
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         if self.cache_blend_factor(factor) {
+            self.flush_batch(list);
             crate::draw::blend_factor(list, factor);
         }
     }
@@ -3086,6 +3572,7 @@ impl State {
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
         if self.cache_stencil_ref(reference) {
+            self.flush_batch(list);
             crate::draw::stencil_ref(list, reference);
         }
     }
@@ -3102,19 +3589,37 @@ impl State {
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         if self.cache_depth_bounds(min, max) {
+            self.flush_batch(list);
             crate::draw::depth_bounds(list, min, max);
         }
     }
 
     pub(crate) fn set_shading_rate(&mut self, list: &HostList, base_rate: u32, combiners: Option<[u32; 2]>) {
-        self.vrs_rate = Some((base_rate, combiners));
+        let next = Some((base_rate, combiners));
+        if crate::perf_flags::opt_state_elision()
+            && self.vrs_rate_bound_list == list.id()
+            && self.vrs_rate == next
+        {
+            return;
+        }
+        self.flush_batch(list);
+        self.vrs_rate = next;
+        self.vrs_rate_bound_list = list.id();
         crate::vrs::set_shading_rate(list, base_rate, combiners);
     }
 
     pub(crate) fn set_shading_rate_image(&mut self, list: &HostList, resource: crate::object::This) {
         let addr = resource as usize;
+        if crate::perf_flags::opt_state_elision()
+            && self.vrs_image_bound_list == list.id()
+            && self.vrs_image == Some(addr)
+        {
+            return;
+        }
+        self.flush_batch(list);
         self.vrs_image = Some(addr);
         self.apply_shading_rate_image(list, addr);
+        self.vrs_image_bound_list = list.id();
     }
 
     fn active_rt_size(&self) -> Option<(u32, u32)> {
@@ -3155,6 +3660,7 @@ impl State {
         self.vrs_bound_host = bound;
         if altered {
             // GPU tile downsample altered descriptor heap, compute root signature, and PSO.
+            list.note_gpu_work();
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
             self.host_heaps = [0; 2];
@@ -3166,6 +3672,7 @@ impl State {
     pub(crate) fn host_compute_lost(&mut self) {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.vrs_image_bound_list = 0;
     }
 
     /// `list` is a new host list that continues the title's list (it was
@@ -3191,6 +3698,7 @@ impl State {
     /// the next draw or dispatch sets the heaps, root signatures and
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
+        self.flush_batch(list);
         self.set_again(list);
     }
 
@@ -3202,6 +3710,9 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.targets_bound_list = 0;
+        self.vrs_rate_bound_list = 0;
+        self.vrs_image_bound_list = 0;
     }
 
     fn replay_fixed_state(
@@ -3258,11 +3769,14 @@ impl State {
         );
         if let Some((rate, combiners)) = self.vrs_rate {
             crate::vrs::set_shading_rate(list, rate, combiners);
+            self.vrs_rate_bound_list = list.id();
         }
         if let Some(ref dst) = self.vrs_bound_host {
             crate::vrs::rebind_shading_rate_image(list, dst);
+            self.vrs_image_bound_list = list.id();
         } else if let Some(image_addr) = self.vrs_image {
             self.apply_shading_rate_image(list, image_addr);
+            self.vrs_image_bound_list = list.id();
         }
     }
 
@@ -3523,6 +4037,9 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         INPUT_SETS[usize::from(vertex_stands && index_stands)].fetch_add(1, Ordering::Relaxed);
+        if ((!vertex_stands && slots != 0) || !index_stands) && self.sent.has_batch() {
+            self.flush_batch(list);
+        }
         if !vertex_stands {
             self.input_vertex = None;
             self.input_copies.retain(|c| c.0);
@@ -3656,6 +4173,16 @@ impl State {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
+        let root = p.root.as_raw() as usize;
+        let pso = p.pso.as_raw() as usize;
+        if self.sent.has_batch()
+            && (list.pass_state_left()
+                || self.host_heaps != self.heaps
+                || self.host_roots[usize::from(compute)] != root
+                || self.host_pipeline != pso)
+        {
+            self.flush_batch(list);
+        }
         if list.pass_state_left() {
             self.set_again(list);
         }
@@ -3686,7 +4213,6 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
-        let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
@@ -3708,10 +4234,10 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != pso {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            self.host_pipeline = pso;
             if self.noted_pipelines.insert(self.host_pipeline) {
                 list.used_pipeline_arc(&p.name);
             }
@@ -3911,7 +4437,7 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, &mut self.sent, address, size)) else {
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
@@ -4661,13 +5187,41 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        let asked = [x, y, z];
+        let [x, y, z] = if threads { groups_of(&p, asked) } else { asked };
+        let split_large = matches!(p.group_base, Some(_) if x > crate::indirect::PART);
+        let can_batch = !cfg!(feature = "diagnostics")
+            && crate::perf_flags::opt_draw_batch()
+            && !split_large
+            && !list.queries().open();
+        if can_batch {
+            self.sent.begin_capture();
+            if !self.bind(list, &p, true) {
+                self.sent.abort_capture();
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.observe_rr_dispatch(&p);
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("dispatch"));
+            self.sent.commit_staged(
+                list,
+                crate::host::BatchKind::Dispatch,
+                true,
+                p.pso.as_raw() as usize,
+                &p.root,
+                [x, y, z],
+            );
+            self.invalidate_vrs_image();
+            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.flush_batch(list);
         if !self.bind(list, &p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
         self.observe_rr_dispatch(&p);
-        let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(&p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -4698,6 +5252,8 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        list.note_gpu_work();
+        self.invalidate_vrs_image();
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -5500,6 +6056,49 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        let can_batch = !cfg!(feature = "diagnostics")
+            && crate::perf_flags::opt_draw_batch()
+            && !list.queries().open();
+        if can_batch {
+            if crate::pipeline::is_skipped(self.pipeline as This) {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.quad_variant_ahead();
+            let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            if self.is_masked_out(&p) {
+                return;
+            }
+            if p.compute || !p.mesh {
+                once!(true, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let p = self.quad_pipeline(p);
+            self.sent.begin_capture();
+            if !self.bind(list, &p, false) || !self.input_buffers(list, p.slots, false) {
+                self.sent.abort_capture();
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.targets_used(list);
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("mesh"));
+            self.sent.commit_staged(
+                list,
+                crate::host::BatchKind::DispatchMesh,
+                false,
+                p.pso.as_raw() as usize,
+                &p.root,
+                [x, 1, 1],
+            );
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.flush_batch(list);
         let prepared = self.prepare_for(list, false, true);
         if prepared == Prepare::MaskedOut {
             return;
@@ -5517,6 +6116,7 @@ impl State {
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            list.note_gpu_work();
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -5678,7 +6278,7 @@ impl State {
     /// records. (The translator reads every view descriptor of a table
     /// through the stage's lists; such a stage reads samplers alone through
     /// its tables.)
-    fn mirror_sampler_used(&self, list: &HostList, used: &[UsedResource], compute: bool) {
+    fn mirror_sampler_used(&mut self, list: &HostList, used: &[UsedResource], compute: bool) {
         #[cfg(not(feature = "diagnostics"))]
         {
             let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
@@ -5790,13 +6390,17 @@ impl State {
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
+        let mut viewed = std::mem::take(&mut self.scratch.viewed);
+        let mut kinds = std::mem::take(&mut self.scratch.kinds);
         words.clear();
         starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
+        let lists = (&mut words, &mut starts, &mut selected, &mut viewed, &mut kinds);
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        self.scratch.viewed = viewed;
+        self.scratch.kinds = kinds;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -5820,6 +6424,7 @@ impl State {
     /// The stage reads its lists through one raw view of a scratch chunk: a
     /// list that lies in another chunk than the bind's is copied into it,
     /// its words only, and lies there from then on.
+    #[allow(clippy::type_complexity)]
     fn stage_lists(
         &mut self,
         list: &HostList,
@@ -5827,13 +6432,20 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        scratch: (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        scratch: (
+            &mut Vec<u32>,
+            &mut Vec<Placed>,
+            &mut Vec<u32>,
+            &mut Vec<(u32, ResourceType)>,
+            &mut Vec<Option<ResourceType>>,
+        ),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         let out = self.stage_lists_inner(list, t, plan, compute, made, scratch);
         self.tex_reads.flush(list);
         out
     }
 
+    #[allow(clippy::type_complexity)]
     fn stage_lists_inner(
         &mut self,
         list: &HostList,
@@ -5841,7 +6453,13 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        (words, starts, selected, viewed, kinds): (
+            &mut Vec<u32>,
+            &mut Vec<Placed>,
+            &mut Vec<u32>,
+            &mut Vec<(u32, ResourceType)>,
+            &mut Vec<Option<ResourceType>>,
+        ),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5952,15 +6570,22 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            viewed.clear();
+            viewed.extend(
+                built
+                    .bytes
+                    .iter()
+                    .filter(|&&k| {
+                        let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                        (table_plan.every_slot || slot) && reads.has(u32::from(k))
+                    })
+                    .filter_map(|&k| {
+                        Some((
+                            u32::from(k),
+                            entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?),
+                        ))
+                    }),
+            );
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5980,14 +6605,14 @@ impl State {
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
                 // slot as in the table's list.
-                let kinds: Vec<Option<ResourceType>> = twins
-                    .iter()
-                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
-                    .collect();
+                kinds.clear();
+                kinds.extend(twins.iter().map(|(k, ..)| {
+                    built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e))
+                }));
                 if !twins.is_empty() {
                     crate::halves::add(crate::halves::N::Fresh, 1);
                 }
-                for ((k, view, twin), kind) in twins.iter().zip(kinds) {
+                for ((k, view, twin), &kind) in twins.iter().zip(kinds.iter()) {
                     let Some(kind) = kind else {
                         continue;
                     };
@@ -5999,7 +6624,7 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for (k, kind) in viewed {
+                for &(k, kind) in viewed.iter() {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
@@ -6715,7 +7340,7 @@ impl State {
                     drawstat::add(drawstat::CONSTANTS_NULL, 1);
                     return constants(index);
                 }
-                return match table_constants(list, host, &mut self.memo, address, size) {
+                return match table_constants(list, host, &mut self.memo, &mut self.sent, address, size) {
                     Some(Constants::InHeap(units)) => {
                         count(constant_kind);
                         #[cfg(feature = "diagnostics")]
@@ -6879,7 +7504,7 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
+            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, &mut self.sent, address, size) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the
@@ -7153,6 +7778,7 @@ impl State {
         if self.masked_out() {
             return;
         }
+        self.flush_batch(list);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let prepared = self.prepare(list, false);
@@ -7202,6 +7828,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            list.note_gpu_work();
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -7472,6 +8099,7 @@ impl State {
         if self.masked_out() {
             return;
         }
+        self.flush_batch(list);
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         let prepared = self.prepare(list, true);
@@ -7505,6 +8133,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            list.note_gpu_work();
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
@@ -7557,6 +8186,7 @@ impl State {
         if kind != DISPATCH && self.masked_out() {
             return Prepare::MaskedOut;
         }
+        self.flush_batch(list);
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
@@ -7797,6 +8427,10 @@ impl State {
         };
         if let Some((param, _)) = parts {
             self.sent.forget(true, param);
+        }
+        list.note_gpu_work();
+        if kind == DISPATCH {
+            self.invalidate_vrs_image();
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -9206,5 +9840,37 @@ mod names_the_same_tests {
         cache.clear();
         assert_eq!(cache.key, (0, 0));
         assert!(cache.seen.is_empty());
+    }
+
+    #[test]
+    fn minimal_const_diff_finds_exact_changed_span() {
+        use super::minimal_const_diff;
+
+        assert_eq!(minimal_const_diff(&[], &[]), None);
+        assert_eq!(minimal_const_diff(&[1, 2, 3, 4], &[1, 2, 3, 4]), None);
+        assert_eq!(minimal_const_diff(&[1, 2, 3, 4], &[1, 9, 3, 4]), Some((1, 1)));
+        assert_eq!(minimal_const_diff(&[1, 2, 3, 4], &[9, 2, 3, 4]), Some((0, 0)));
+        assert_eq!(minimal_const_diff(&[1, 2, 3, 4], &[1, 2, 3, 9]), Some((3, 3)));
+        assert_eq!(minimal_const_diff(&[1, 2, 3, 4], &[1, 8, 3, 9]), Some((1, 3)));
+        assert_eq!(minimal_const_diff(&[1, 2, 3, 4], &[7, 8, 9, 10]), Some((0, 3)));
+    }
+
+    #[test]
+    fn state_elision_and_batch_flags_reset_on_clear() {
+        use super::State;
+
+        let mut state = Box::<State>::default();
+        state.targets_bound_list = 11;
+        state.vrs_rate_bound_list = 11;
+        state.vrs_image_bound_list = 11;
+        state.invalidate_vrs_image();
+        assert_eq!(state.vrs_image_bound_list, 0);
+        assert_eq!(state.vrs_rate_bound_list, 11);
+
+        state.clear();
+        assert_eq!(state.targets_bound_list, 0);
+        assert_eq!(state.vrs_rate_bound_list, 0);
+        assert_eq!(state.vrs_image_bound_list, 0);
+        assert!(!state.sent.has_batch());
     }
 }

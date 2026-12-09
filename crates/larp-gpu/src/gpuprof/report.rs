@@ -207,12 +207,22 @@ pub(crate) struct PassRow {
     pub(crate) ms: f64,
 }
 
+/// An idle bubble between consecutive command-list runs on one queue.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct GapRow {
+    pub(crate) queue: usize,
+    pub(crate) ms: f64,
+    pub(crate) before: String,
+    pub(crate) after: String,
+}
+
 /// The sums [`render`] lays out.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Sums {
     /// Per queue: time covered by its lists, and from its first timestamp to its last.
     pub(crate) busy_ms: [f64; 2],
     pub(crate) wall_ms: [f64; 2],
+    pub(crate) gap_ms: [f64; 2],
     pub(crate) lists: [usize; 2],
     /// All stretches of both queues.
     pub(crate) measured_ms: f64,
@@ -220,8 +230,20 @@ pub(crate) struct Sums {
     pub(crate) shaders: Vec<ShaderRow>,
     pub(crate) pipelines: Vec<PipelineRow>,
     pub(crate) passes: Vec<PassRow>,
+    pub(crate) gaps: Vec<GapRow>,
     pub(crate) draws: u64,
     pub(crate) dispatches: u64,
+}
+
+fn run_edge_label(run: &Run, last: bool) -> String {
+    if !run.list.is_empty() {
+        return run.list.to_owned();
+    }
+    let stretch = if last { run.stretches.last() } else { run.stretches.first() };
+    match stretch {
+        Some(st) => st.pass.clone().unwrap_or_else(|| st.name.clone()),
+        None => "-".to_owned(),
+    }
 }
 
 fn programs_text(programs: &[(&'static str, String)]) -> String {
@@ -244,14 +266,15 @@ pub(crate) fn sum(c: &Capture) -> Sums {
             .filter(|r| r.queue == queue && !r.stretches.is_empty())
             .collect();
         let hz = c.hz[queue];
-        let spans: Vec<(u64, u64)> = runs
+        let mut timed: Vec<(u64, u64, &Run)> = runs
             .iter()
-            .map(|r| {
-                let a = r.stretches.iter().map(|x| x.start).min().unwrap_or(0);
-                let b = r.stretches.iter().map(|x| x.end).max().unwrap_or(0);
-                (a, b)
+            .filter_map(|&r| {
+                let a = r.stretches.iter().map(|x| x.start).min()?;
+                let b = r.stretches.iter().map(|x| x.end).max()?;
+                (b > a).then_some((a, b, r))
             })
             .collect();
+        let spans: Vec<(u64, u64)> = timed.iter().map(|&(a, b, _)| (a, b)).collect();
         s.lists[queue] = runs.len();
         s.busy_ms[queue] = ms(union_ticks(spans.clone()), hz);
         if let (Some(a), Some(b)) = (
@@ -260,6 +283,29 @@ pub(crate) fn sum(c: &Capture) -> Sums {
         ) {
             s.wall_ms[queue] = ms(b.saturating_sub(a), hz);
         }
+        timed.sort_unstable_by_key(|&(a, b, _)| (a, b));
+        let mut reach_end: Option<(u64, &Run)> = None;
+        let mut total_gap_ticks = 0u64;
+        for (a, b, run) in timed {
+            if let Some((prev_end, prev_run)) = reach_end {
+                if a > prev_end {
+                    let gap = a - prev_end;
+                    total_gap_ticks += gap;
+                    s.gaps.push(GapRow {
+                        queue,
+                        ms: ms(gap, hz),
+                        before: run_edge_label(prev_run, true),
+                        after: run_edge_label(run, false),
+                    });
+                }
+                if b > prev_end {
+                    reach_end = Some((b, run));
+                }
+            } else {
+                reach_end = Some((b, run));
+            }
+        }
+        s.gap_ms[queue] = ms(total_gap_ticks, hz);
         for run in runs {
             let mut i = 0;
             while i < run.stretches.len() {
@@ -374,6 +420,8 @@ pub(crate) fn sum(c: &Capture) -> Sums {
     });
     s.passes
         .sort_by(|a, b| b.ms.total_cmp(&a.ms).then_with(|| a.what.cmp(&b.what)));
+    s.gaps
+        .sort_by(|a, b| b.ms.total_cmp(&a.ms).then_with(|| a.before.cmp(&b.before)));
     s
 }
 
@@ -535,6 +583,32 @@ pub(crate) fn render(c: &Capture) -> String {
             pct(r.ms, total),
             r.heaviest
         );
+    }
+    if !s.gaps.is_empty() {
+        let _ = writeln!(o);
+        let _ = writeln!(
+            o,
+            "-- Top 15 inter-list GPU gaps (direct total {:.3} ms across {} gaps; compute total {:.3} ms) --",
+            s.gap_ms[0],
+            s.gaps.iter().filter(|g| g.queue == 0).count(),
+            s.gap_ms[1],
+        );
+        let _ = writeln!(
+            o,
+            "{:>3} {:<7} {:>9}  {:<36} -> {}",
+            "#", "queue", "gap ms", "before", "after"
+        );
+        for (i, g) in s.gaps.iter().take(15).enumerate() {
+            let _ = writeln!(
+                o,
+                "{:>3} {:<7} {:>9.3}  {:<36} -> {}",
+                i + 1,
+                QUEUES[g.queue.min(1)],
+                g.ms,
+                cut(&g.before, 36),
+                cut(&g.after, 36),
+            );
+        }
     }
     let _ = writeln!(o, "=== gpu_profile: end ===");
     o
@@ -777,5 +851,36 @@ mod tests {
     fn cut_marks_long_names() {
         assert_eq!(cut("abcdef", 4), "abc~");
         assert_eq!(cut("abc", 4), "abc");
+    }
+
+    #[test]
+    fn inter_list_gaps_sorted_and_rendered() {
+        let c = capture(vec![
+            Run {
+                queue: 0,
+                list: "list-a",
+                stretches: vec![draw("pass-a", "p1", 1, 1_000, 2_000)],
+            },
+            Run {
+                queue: 0,
+                list: "list-b",
+                stretches: vec![draw("pass-b", "p2", 1, 5_000, 6_000)],
+            },
+            Run {
+                queue: 0,
+                list: "list-c",
+                stretches: vec![draw("pass-c", "p3", 1, 7_000, 8_000)],
+            },
+        ]);
+        let s = sum(&c);
+        assert_eq!(s.gaps.len(), 2);
+        assert!((s.gap_ms[0] - 4.0).abs() < 1e-6);
+        assert_eq!(s.gaps[0].before, "list-a");
+        assert_eq!(s.gaps[0].after, "list-b");
+        assert!((s.gaps[0].ms - 3.0).abs() < 1e-6);
+        let text = render(&c);
+        assert!(text.contains("-- Top 15 inter-list GPU gaps (direct total 4.000 ms across 2 gaps"));
+        assert!(text.contains("list-a"));
+        assert!(text.contains("list-b"));
     }
 }

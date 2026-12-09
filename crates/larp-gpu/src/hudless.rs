@@ -259,6 +259,7 @@ pub(crate) fn before_target_draw(
     // ours is a copy's destination; same size, one level, formats of one
     // family.
     unsafe { list.list.CopyResource(&copy, texture) };
+    list.note_gpu_work();
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
     list.keep(&copy);
     // The host copy outlives the title's release of its resource until the

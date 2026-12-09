@@ -3106,6 +3106,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    let mut built_dests: Vec<ID3D12Resource> = Vec::new();
     {
         for (k, job) in jobs.iter_mut().enumerate() {
             let instances = tables.iter().find(|t| t.0 == k);
@@ -3202,6 +3203,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 None => info.ResultDataMaxSizeInBytes,
             };
             l.keep(&resource);
+            if !built_dests.iter().any(|r| r.as_raw() == resource.as_raw()) {
+                built_dests.push(resource.clone());
+            }
             let span = job.span.as_ref().map(|s| s.0.clone());
             keep_span(l, &span);
             // (a prebuilt structure's range: not handed out again before this list has run,
@@ -3388,8 +3392,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        if crate::perf_flags::opt_barriers() && !built_dests.is_empty() {
+            let mut after: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(built_dests.len() + usize::from(post.is_some()));
+            for r in &built_dests {
+                after.push(uav_barrier_for(r));
+            }
+            if let Some(p) = &post {
+                after.push(uav_barrier_for(&p.resource));
+            }
+            l4.ResourceBarrier(&after);
+        } else {
+            l4.ResourceBarrier(&[uav_barrier()]);
+        }
     }
+    l.note_gpu_work();
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }

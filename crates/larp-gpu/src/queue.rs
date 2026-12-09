@@ -382,7 +382,7 @@ fn drain_held(all: bool) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(mut lists, mut order, mut after) => {
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -415,7 +415,71 @@ fn drain_held(all: bool) {
                             // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            let host_queue = crate::queues::for_kind(kind);
+                            // Coalesce consecutive ready `Held::Run` parts separated
+                            // only by already-met waits (never crossing a `Held::Signal`
+                            // or adding an unmet cross-queue fence wait) into one host
+                            // submission to eliminate redundant `submit()` lock trips,
+                            // write-watch asks, and WDDM `ExecuteCommandLists` splits.
+                            if !all && crate::perf_flags::opt_coalesce_submit() {
+                                const COALESCE_MAX_LISTS: usize = 64;
+                                let other = crate::queues::other(host_queue);
+                                while order.len() < COALESCE_MAX_LISTS {
+                                    let mut gates = 0usize;
+                                    let mut extra_after = [0u64; 2];
+                                    let mut can_merge = false;
+                                    for item in held.iter() {
+                                        match item {
+                                            Held::Wait(fence, value) => {
+                                                if crate::fence::value(fence.as_this()) < *value {
+                                                    break;
+                                                }
+                                                gates += 1;
+                                            }
+                                            Held::Value(wait) => {
+                                                let Some(met_after) = value_met(wait) else {
+                                                    break;
+                                                };
+                                                extra_after[0] = extra_after[0].max(met_after[0]);
+                                                extra_after[1] = extra_after[1].max(met_after[1]);
+                                                gates += 1;
+                                            }
+                                            Held::Run(_, next_order, next_after) => {
+                                                if order.len() + next_order.len() > COALESCE_MAX_LISTS {
+                                                    break;
+                                                }
+                                                let need_other = extra_after[other].max(next_after[other]);
+                                                if need_other > after[other]
+                                                    && host.fence_completed(other) < need_other
+                                                {
+                                                    break;
+                                                }
+                                                extra_after[0] = extra_after[0].max(next_after[0]);
+                                                extra_after[1] = extra_after[1].max(next_after[1]);
+                                                can_merge = true;
+                                                break;
+                                            }
+                                            Held::Signal(..) => break,
+                                        }
+                                    }
+                                    if !can_merge {
+                                        break;
+                                    }
+                                    for _ in 0..gates {
+                                        let _ = held.pop_front();
+                                    }
+                                    if let Some(Held::Run(next_lists, next_order, _)) = held.pop_front() {
+                                        let base = lists.len();
+                                        lists.extend(next_lists);
+                                        order.extend(next_order.into_iter().map(|i| i + base));
+                                        after[0] = after[0].max(extra_after[0]);
+                                        after[1] = after[1].max(extra_after[1]);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            host.execute_late(lists, order, host_queue, after);
                         } else {
                             let _ = after;
                             let ran = {
