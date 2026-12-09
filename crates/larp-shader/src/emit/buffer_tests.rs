@@ -909,7 +909,7 @@ mod gpu {
         body.extend(s_mov_lit(22, 0x1400_0000));
         body.push(s_mov_b32(23, 0x80));
         body.extend([0xF090_0108, 1 | 3 << 16 | 5 << 21]);
-        let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {});
+        let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, 0, |_| {});
         let w = 20u32;
         let typed = Typed { slot: 1, format: DXGI_FORMAT_R32_FLOAT, stride: 0, read: None, texture: Some(w) };
         let cases: Vec<[u32; 4]> =
