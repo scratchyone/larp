@@ -127,16 +127,19 @@ pub struct Tables {
 struct Reader<'a>(&'a [u8]);
 
 impl Reader<'_> {
-    fn bytes<const N: usize>(&mut self) -> [u8; N] {
-        let (head, rest) = self.0.split_at(N);
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let (head, rest) = self
+            .0
+            .split_at_checked(N)
+            .ok_or(Error("table file ends early"))?;
         self.0 = rest;
-        head.try_into().unwrap_or([0; N])
+        Ok(head.try_into().unwrap_or([0; N]))
     }
-    fn u8(&mut self) -> u8 {
-        self.bytes::<1>()[0]
+    fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.bytes::<1>()?[0])
     }
-    fn u16(&mut self) -> u16 {
-        u16::from_le_bytes(self.bytes())
+    fn u16(&mut self) -> Result<u16, Error> {
+        Ok(u16::from_le_bytes(self.bytes()?))
     }
 }
 
@@ -176,7 +179,7 @@ impl Tables {
         let mut simd_recip = Box::new([0u32; MODELS * 16]);
         for m in 0..MODELS {
             for f in &mut freq[m] {
-                *f = u32::from(r.u16());
+                *f = u32::from(r.u16()?);
             }
             // Model 16 g + shape has g + 2 buckets; bucket b > 0 holds 2^(b-1) symbols.
             let used = m / 16 + 2;
@@ -216,62 +219,62 @@ impl Tables {
                 }
             }
         }
-        let rank1 = r.bytes();
-        let rank3a = r.bytes();
-        let rank3c = r.bytes();
-        let rank4 = r.bytes();
-        let rank5 = r.bytes();
+        let rank1 = r.bytes()?;
+        let rank3a = r.bytes()?;
+        let rank3c = r.bytes()?;
+        let rank4 = r.bytes()?;
+        let rank5 = r.bytes()?;
         let mut ctrl7 = [0u16; 512];
         for c in &mut ctrl7 {
-            *c = r.u16();
+            *c = r.u16()?;
         }
-        let mut plain = |ep: usize, ix: usize| {
+        let mut plain = |ep: usize, ix: usize| -> Result<Vec<Plain>, Error> {
             (0..DICTIONARY)
-                .map(|_| {
+                .map(|_| -> Result<Plain, Error> {
                     let mut p = Plain::default();
                     for v in &mut p.ep[..ep] {
-                        *v = r.u8();
+                        *v = r.u8()?;
                     }
                     for v in &mut p.ix[..ix] {
-                        *v = r.u8();
+                        *v = r.u8()?;
                     }
-                    p
+                    Ok(p)
                 })
-                .collect::<Vec<_>>()
+                .collect()
         };
-        let bc1 = plain(6, 16);
-        let bc3 = plain(8, 32);
-        let bc4 = plain(2, 16);
-        let bc5 = plain(4, 32);
+        let bc1 = plain(6, 16)?;
+        let bc3 = plain(8, 32)?;
+        let bc4 = plain(2, 16)?;
+        let bc5 = plain(4, 32)?;
         let bc6 = (0..DICTIONARY)
-            .map(|_| {
+            .map(|_| -> Result<(Bc6Ep, Bc6Ix), Error> {
                 // The endpoint entry's mode byte plays no part in decoding.
-                r.u8();
+                let _ = r.u8()?;
                 let mut ep = Bc6Ep::default();
                 for v in ep.e.as_flattened_mut() {
-                    *v = r.u16();
+                    *v = r.u16()?;
                 }
                 let mut ix = Bc6Ix {
-                    mode: r.u8(),
+                    mode: r.u8()?,
                     ..Default::default()
                 };
                 for v in &mut ix.ix {
-                    *v = r.u16() as i16;
+                    *v = r.u16()? as i16;
                 }
-                (ep, ix)
+                Ok((ep, ix))
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
         let bc7 = (0..DICTIONARY)
-            .map(|_| {
+            .map(|_| -> Result<(Bc7Ep, Bc7Ix), Error> {
                 let mut ep = Bc7Ep {
-                    ctrl: r.u16(),
+                    ctrl: r.u16()?,
                     ..Default::default()
                 };
                 for v in ep.rows.as_flattened_mut() {
-                    *v = r.u16();
+                    *v = r.u16()?;
                 }
                 let mut ix = Bc7Ix {
-                    bits: [r.u8(), r.u8()],
+                    bits: [r.u8()?, r.u8()?],
                     ..Default::default()
                 };
                 // The 32 index slots follow the widths. The first word holds
@@ -283,18 +286,18 @@ impl Tables {
                 // word spills into set 1, which no entry uses (0 bits).
                 if old_bc7 {
                     // The reading before the fix: skip the word, 31 indices.
-                    r.u16();
+                    let _ = r.u16()?;
                     for v in &mut ix.ix.as_flattened_mut()[..31] {
-                        *v = r.u16() as i16;
+                        *v = r.u16()? as i16;
                     }
                 } else {
                     for v in ix.ix.as_flattened_mut() {
-                        *v = r.u16() as i16;
+                        *v = r.u16()? as i16;
                     }
                 }
-                (ep, ix)
+                Ok((ep, ix))
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
         Ok(Tables {
             freq,
             start,
@@ -2872,5 +2875,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn reader_past_end_is_error_not_panic() {
+        let mut r = Reader(&[1, 2, 3]);
+        assert_eq!(r.bytes::<2>().unwrap(), [1, 2]);
+        // Only one byte left: reading two used to panic in split_at.
+        assert!(r.bytes::<2>().is_err());
+        // The failed read consumed nothing.
+        assert_eq!(r.u8().unwrap(), 3);
+        assert!(r.u8().is_err());
+        assert!(r.u16().is_err());
+    }
+
+    #[test]
+    fn parse_with_rejects_wrong_size() {
+        assert!(Tables::parse_with(&BUILTIN[..BUILTIN.len() - 1], false).is_err());
+        let mut oversized = BUILTIN.to_vec();
+        oversized.push(0);
+        assert!(Tables::parse_with(&oversized, false).is_err());
+        assert!(Tables::parse_with(&[], true).is_err());
     }
 }
