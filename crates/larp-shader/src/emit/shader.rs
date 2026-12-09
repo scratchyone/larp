@@ -903,6 +903,13 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
+        self.m.preserve_fp_contraction = self.mesh.is_some()
+            || self.geometry.is_some()
+            || (!self.pixel && self.threads.is_none())
+            || self
+                .outputs
+                .iter()
+                .any(|o| o.name == "SV_Position" || o.name.starts_with("SV_Depth"));
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
