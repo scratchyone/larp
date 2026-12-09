@@ -12,9 +12,12 @@
 //! guard, a per-lane `if` around it.
 //!
 //! The control-flow graph keeps its shape and must be reducible (DXIL's
-//! only requirement). Helper lanes of a pixel shader count as live: on PC
+//! only requirement). Helper lanes of a pixel shader run as live lanes: on PC
 //! their side effects are dropped too, and what they compute is only read
-//! through derivatives and quad reads.
+//! through derivatives and quad reads. The mask EXEC holds on entry, before
+//! the program's `s_wqm` adds the helper lanes, is the one place they differ
+//! ([`Atom::Live`]): a program that keeps it and tests it (`s_andn2` of EXEC
+//! and that copy: the helper lanes) sees the host's helper lanes there.
 //!
 //! A pixel program's kill is the exception to "each lane can decide alone"
 //! ([`live_quad_sources`]): the console clears the killed lanes from its live
@@ -67,6 +70,9 @@ pub enum Atom {
     Opaque(Value, Value),
     /// A constant mask other than all lanes or none.
     Constant(u64),
+    /// A pixel program's EXEC on entry, before its `s_wqm`: the lane is not a helper lane.
+    /// Its `s_wqm` is every lane: a host quad that runs has a lane that is not a helper.
+    Live,
 }
 
 impl Atom {
@@ -76,7 +82,7 @@ impl Atom {
         let (a, b) = match self {
             Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Quad(v) | Atom::QuadLive(v) => (Some(v), None),
             Atom::Opaque(lo, hi) => (Some(lo), (hi != lo).then_some(hi)),
-            Atom::Constant(_) => (None, None),
+            Atom::Constant(_) | Atom::Live => (None, None),
         };
         a.into_iter().chain(b)
     }
@@ -843,6 +849,8 @@ struct Lanes<'a> {
     /// back edges), carried across resets so their joins stay in `masks`.
     derived_phis: HashSet<Value>,
     b: Bools,
+    /// A pixel program's EXEC on entry ([`Atom::Live`]); all lanes for any other.
+    live: Bool,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
     /// Other values read as masks: constants, uniform selects, opaque ones.
@@ -946,6 +954,7 @@ impl<'a> Lanes<'a> {
             phis,
             unresolved: HashSet::new(),
             derived_phis: HashSet::new(),
+            live: Bool::TRUE,
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -996,7 +1005,11 @@ impl<'a> Lanes<'a> {
             } else {
                 lo
             };
-            self.masks.insert((lo, hi), Bool::TRUE);
+            let quad_mode = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                i.name().starts_with("s_wqm_b") && i.read(Reg::S(EXEC)) == Some(lo)
+            });
+            self.live = if quad_mode { self.b.atom(Atom::Live, 0) } else { Bool::TRUE };
+            self.masks.insert((lo, hi), self.live);
             self.active.insert(lo);
         }
         let mut execs: Vec<Vec<Option<Bool>>> =
@@ -1548,8 +1561,12 @@ impl<'a> Lanes<'a> {
                 let a = arg(0, self)?;
                 let lo = dst.or(exec_out)?.0;
                 let born = self.born(lo);
-                let q = self.b.atom(Atom::Quad(lo), born);
-                let r = self.b.or(a, q);
+                let r = if a == self.live {
+                    Bool::TRUE
+                } else {
+                    let q = self.b.atom(Atom::Quad(lo), born);
+                    self.b.or(a, q)
+                };
                 (r, Some(r))
             }
             "cselect" => {

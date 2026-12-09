@@ -522,7 +522,10 @@ struct Lower<'a> {
     cur: usize,
     /// The code of lane booleans by DXIL block, by node of [`Self::reordered`] (`true`)
     /// or of the structurisation's table ([`Self::lowered`]).
-    bools: HashMap<(usize, bool, Bool), V>,
+    bools: HashMap<(usize, bool, Bool, bool), V>,
+    /// Lowering a mask a VALU reads as data (`v_cndmask_b32`): [`Atom::Live`] is the lane's
+    /// own answer there, not the whole-quad one guards and branches take.
+    live_data: bool,
     /// The lane booleans as they are lowered ([`Self::boolean`]).
     reordered: Reordered,
     lane_bits: HashMap<Value, V>,
@@ -3383,6 +3386,7 @@ impl<'a> Lower<'a> {
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
+            live_data: false,
             reordered: Reordered::new(&x.st.bools),
             lane_bits: HashMap::new(),
             phi_at: &fixed.phi_at,
@@ -6072,7 +6076,7 @@ impl<'a> Lower<'a> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
         }
-        if let Some(&v) = self.bools.get(&(at, reordered, b)) {
+        if let Some(&v) = self.bools.get(&(at, reordered, b, self.live_data)) {
             return Ok(v);
         }
         let node = if reordered {
@@ -6103,7 +6107,7 @@ impl<'a> Lower<'a> {
                 self.s.m.select(at, a, h, l)
             }
         };
-        self.bools.insert((at, reordered, b), v);
+        self.bools.insert((at, reordered, b, self.live_data), v);
         Ok(v)
     }
 
@@ -6142,6 +6146,18 @@ impl<'a> Lower<'a> {
             // masks. Wrong if such a section had a side effect.
             Atom::Quad(_) => Ok(self.s.m.bool(true)),
             Atom::QuadLive(v) => self.quad_live(v),
+            // A pixel program's EXEC before whole-quad mode: the lane is not a host helper
+            // lane, where a VALU reads the mask as data. As EXEC, a guard or a branch, it is
+            // every lane, as before: helper lanes run with their quad, and exports drop them.
+            Atom::Live => {
+                let t = self.s.m.bool(true);
+                if !self.s.pixel || !self.live_data {
+                    return Ok(t);
+                }
+                self.s.flags |= flags::WAVE_OPS;
+                let helper = self.s.op(at, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+                Ok(self.s.m.bin(at, Bin::Xor, helper, t))
+            }
             // With console lanes, a mask held as a number is the console's:
             // the lane tests its own bit, lanes 32-63 in the high dword the
             // use reads. A dword with no number refuses the program.
@@ -11894,7 +11910,12 @@ impl<'a> Lower<'a> {
                 }
                 let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
                     _ if answer.is_some() => answer.expect("checked"),
-                    Some(m) => self.boolean(m, c)?,
+                    Some(m) => {
+                        self.live_data = true;
+                        let r = self.boolean(m, c);
+                        self.live_data = false;
+                        r?
+                    }
                     // A mask the code holds as a number (a constant bit
                     // pattern: every other lane, every other pair...):
                     // this lane's bit of it. Exact where host lanes are
