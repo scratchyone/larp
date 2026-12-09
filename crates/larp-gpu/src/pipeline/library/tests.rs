@@ -1388,3 +1388,81 @@ fn periodic_flush_defers_small_rolling_batches_until_threshold_or_interval() {
     }
     assert!(domain2.periodic_flush_due(1_000));
 }
+
+#[test]
+fn streaming_library_write_is_byte_identical_to_encode_library() {
+    let blob: Vec<u8> = (0..4099).map(|i| (i * 31) as u8).collect();
+    let stored = [[0x02; 16], [0x01; 16], [0x02; 16], [0xFF; 16]];
+    let warm = [[0x10; 16], [0x05; 16]];
+    let stamp = Some([0x77; 32]);
+
+    let expected = encode_library(&blob, &stored, &warm, stamp);
+    let mut streamed = Vec::new();
+    let written = write_library_streaming(&mut streamed, &blob, &stored, &warm, stamp)
+        .expect("streaming write");
+    assert_eq!(written, expected.len());
+    assert_eq!(streamed, expected);
+}
+
+#[test]
+fn large_library_defers_periodic_flush_until_large_batch_or_long_interval() {
+    assert_eq!(
+        effective_periodic_flush_thresholds(LARGE_LIBRARY_STORED_THRESHOLD - 1),
+        (PERIODIC_FLUSH_MIN_STORES, PERIODIC_FLUSH_MAX_INTERVAL_MS)
+    );
+    assert_eq!(
+        effective_periodic_flush_thresholds(LARGE_LIBRARY_STORED_THRESHOLD),
+        (LARGE_LIBRARY_FLUSH_MIN_STORES, LARGE_LIBRARY_FLUSH_MAX_INTERVAL_MS)
+    );
+
+    let domain = Domain::new("graphics", "graphics.plib", None, true, None);
+    domain
+        .stored_count
+        .store(LARGE_LIBRARY_STORED_THRESHOLD + 10_000, Ordering::Release);
+    for i in 0..PERIODIC_FLUSH_MIN_STORES {
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&i.to_le_bytes());
+        domain.record_stored(id);
+    }
+    // Restore large pre-existing count (record_stored overwrote with HashSet len).
+    domain
+        .stored_count
+        .store(LARGE_LIBRARY_STORED_THRESHOLD + 10_000, Ordering::Release);
+    assert!(!domain.periodic_flush_due(20_000));
+    assert!(!domain.periodic_flush_due(20_000 + PERIODIC_FLUSH_MAX_INTERVAL_MS));
+    assert!(domain.periodic_flush_due(20_000 + LARGE_LIBRARY_FLUSH_MAX_INTERVAL_MS));
+
+    let domain2 = Domain::new("compute", "compute.plib", None, false, None);
+    domain2.dirty.store(true, Ordering::Release);
+    domain2
+        .stored_count
+        .store(LARGE_LIBRARY_STORED_THRESHOLD, Ordering::Release);
+    domain2
+        .dirty_stores
+        .store(LARGE_LIBRARY_FLUSH_MIN_STORES - 1, Ordering::Release);
+    assert!(!domain2.periodic_flush_due(1_000));
+    domain2
+        .dirty_stores
+        .store(LARGE_LIBRARY_FLUSH_MIN_STORES, Ordering::Release);
+    assert!(domain2.periodic_flush_due(1_000));
+}
+
+#[test]
+fn periodic_flush_checks_each_domain_independently() {
+    let backend = LibraryBackend::new(None, None);
+    backend.compute.dirty.store(true, Ordering::Release);
+    backend
+        .compute
+        .dirty_stores
+        .store(PERIODIC_FLUSH_MIN_STORES, Ordering::Release);
+    backend.graphics.dirty.store(true, Ordering::Release);
+    backend
+        .graphics
+        .stored_count
+        .store(LARGE_LIBRARY_STORED_THRESHOLD + 50_000, Ordering::Release);
+    backend.graphics.dirty_stores.store(1, Ordering::Release);
+
+    assert!(backend.any_periodic_flush_due(10_000));
+    assert!(backend.compute.periodic_flush_due(10_000));
+    assert!(!backend.graphics.periodic_flush_due(10_000));
+}

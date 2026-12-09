@@ -189,10 +189,10 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_precise(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_precise(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -228,6 +228,90 @@ pub(crate) extern "system" fn wait(
         "frame wait: returned"
     );
     hr
+}
+
+/// Sleeps for `dur` with sub-millisecond accuracy on Windows using a cached
+/// thread-local `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` timer plus a short
+/// spin tail, avoiding 1–2 ms OS scheduler wake overshoot on frame-cap waits.
+fn sleep_precise(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + dur;
+    // Leave a tiny spin window so timer wake jitter does not overshoot the tick.
+    const SPIN_TAIL: Duration = Duration::from_micros(350);
+    if let Some(bulk) = dur.checked_sub(SPIN_TAIL) {
+        #[cfg(windows)]
+        {
+            if !sleep_high_res_timer(bulk) {
+                std::thread::sleep(bulk);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            std::thread::sleep(bulk);
+        }
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
+#[cfg(windows)]
+fn sleep_high_res_timer(dur: Duration) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+        SetWaitableTimer, WaitForSingleObject,
+    };
+
+    struct HighResTimer(HANDLE);
+    impl Drop for HighResTimer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: handle created by `CreateWaitableTimerExW` and owned by this TLS slot.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static TIMER: HighResTimer = {
+            // TIMER_ALL_ACCESS = 0x001F0003
+            const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+            // SAFETY: null security attributes and name; manual-reset=0, high-res flag.
+            let h = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            HighResTimer(h)
+        };
+    }
+
+    // Relative time in negative 100-nanosecond intervals.
+    let ticks_100ns = (dur.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+    let due_time = -ticks_100ns;
+    TIMER.with(|t| {
+        if t.0.is_null() {
+            return false;
+        }
+        // SAFETY: live thread-local waitable timer handle and valid `due_time` pointer.
+        let ok = unsafe {
+            SetWaitableTimer(t.0, &due_time, 0, None, std::ptr::null(), 0) != 0
+        };
+        if !ok {
+            return false;
+        }
+        // SAFETY: valid waitable timer handle.
+        unsafe { WaitForSingleObject(t.0, INFINITE) };
+        true
+    })
 }
 
 /// Device method: no statistics are kept, so none are returned.
@@ -272,5 +356,17 @@ mod tests {
         set_cap(0);
         assert_eq!(interval(), Some(Duration::from_micros(33_333)));
         *clock() = None;
+    }
+
+    #[test]
+    fn sleep_precise_handles_zero_and_short_durations() {
+        let t0 = Instant::now();
+        sleep_precise(Duration::ZERO);
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        let target = Duration::from_millis(2);
+        let t1 = Instant::now();
+        sleep_precise(target);
+        assert!(t1.elapsed() >= target);
     }
 }

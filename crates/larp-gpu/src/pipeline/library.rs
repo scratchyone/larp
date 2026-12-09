@@ -19,9 +19,9 @@
 //! - `warm_keys: [[u8; 16]; warm_count]`
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -99,12 +99,19 @@ pub(super) fn blake3_128(data: &[u8]) -> [u8; 16] {
     out
 }
 
-pub(super) fn encode_library(
+struct PreparedLibrary {
+    header: [u8; HEADER_SIZE],
+    sorted_stored: Vec<[u8; 16]>,
+    sorted_warm: Vec<[u8; 16]>,
+    total_len: usize,
+}
+
+fn prepare_library(
     d3d_blob: &[u8],
     stored_names: &[[u8; 16]],
     warm_keys: &[[u8; 16]],
     warm_stamp: Option<[u8; 32]>,
-) -> Vec<u8> {
+) -> PreparedLibrary {
     let (stamp_bytes, effective_warm): ([u8; 32], &[[u8; 16]]) = match warm_stamp {
         Some(stamp) => (stamp, warm_keys),
         None => ([0u8; 32], &[]),
@@ -130,26 +137,64 @@ pub(super) fn encode_library(
     let stored_count = u32::try_from(sorted_stored.len()).unwrap_or(u32::MAX);
     let warm_count = u32::try_from(sorted_warm.len()).unwrap_or(u32::MAX);
 
+    let mut header = [0u8; HEADER_SIZE];
+    header[0..8].copy_from_slice(MAGIC);
+    header[8..16].copy_from_slice(&(d3d_blob.len() as u64).to_le_bytes());
+    header[16..32].copy_from_slice(&d3d_blob_blake3_128);
+    header[32..36].copy_from_slice(&stored_count.to_le_bytes());
+    header[36..40].copy_from_slice(&warm_count.to_le_bytes());
+    header[40..72].copy_from_slice(&stamp_bytes);
+    header[72..88].copy_from_slice(&index_blake3_128);
+
     let total_len = HEADER_SIZE
         + d3d_blob.len()
         + sorted_stored.len() * 16
         + sorted_warm.len() * 16;
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&(d3d_blob.len() as u64).to_le_bytes());
-    out.extend_from_slice(&d3d_blob_blake3_128);
-    out.extend_from_slice(&stored_count.to_le_bytes());
-    out.extend_from_slice(&warm_count.to_le_bytes());
-    out.extend_from_slice(&stamp_bytes);
-    out.extend_from_slice(&index_blake3_128);
-    out.extend_from_slice(&[0u8; 40]);
-    debug_assert_eq!(out.len(), HEADER_SIZE);
+    PreparedLibrary {
+        header,
+        sorted_stored,
+        sorted_warm,
+        total_len,
+    }
+}
 
+/// Streams a `VICPLIB1` file directly to `writer` without allocating a second
+/// full-size copy of `d3d_blob` (which can exceed 1.8–3.0 GB on large caches).
+#[cfg(test)]
+pub(super) fn write_library_streaming<W: Write>(
+    writer: &mut W,
+    d3d_blob: &[u8],
+    stored_names: &[[u8; 16]],
+    warm_keys: &[[u8; 16]],
+    warm_stamp: Option<[u8; 32]>,
+) -> std::io::Result<usize> {
+    let prepared = prepare_library(d3d_blob, stored_names, warm_keys, warm_stamp);
+    writer.write_all(&prepared.header)?;
+    writer.write_all(d3d_blob)?;
+    for entry in &prepared.sorted_stored {
+        writer.write_all(entry)?;
+    }
+    for entry in &prepared.sorted_warm {
+        writer.write_all(entry)?;
+    }
+    Ok(prepared.total_len)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn encode_library(
+    d3d_blob: &[u8],
+    stored_names: &[[u8; 16]],
+    warm_keys: &[[u8; 16]],
+    warm_stamp: Option<[u8; 32]>,
+) -> Vec<u8> {
+    let prepared = prepare_library(d3d_blob, stored_names, warm_keys, warm_stamp);
+    let mut out = Vec::with_capacity(prepared.total_len);
+    out.extend_from_slice(&prepared.header);
     out.extend_from_slice(d3d_blob);
-    for entry in &sorted_stored {
+    for entry in &prepared.sorted_stored {
         out.extend_from_slice(entry);
     }
-    for entry in &sorted_warm {
+    for entry in &prepared.sorted_warm {
         out.extend_from_slice(entry);
     }
     out
@@ -580,6 +625,20 @@ unsafe impl Sync for LiveLibrary {}
 pub(super) const PERIODIC_FLUSH_MIN_STORES: u64 = 256;
 /// Maximum interval (5 minutes) before a periodic gameplay sweep flushes a dirty `.plib`.
 pub(super) const PERIODIC_FLUSH_MAX_INTERVAL_MS: u64 = 300_000;
+/// Stored-entry threshold above which a `.plib` is multi-hundred-MB to multi-GB
+/// (e.g. 10k compute = ~1.8 GB, 200k graphics = ~3.0 GB) and periodic gameplay
+/// flushes batch more aggressively to avoid multi-GB serialize/fsync hitches.
+pub(super) const LARGE_LIBRARY_STORED_THRESHOLD: usize = 4_096;
+pub(super) const LARGE_LIBRARY_FLUSH_MIN_STORES: u64 = 4_096;
+pub(super) const LARGE_LIBRARY_FLUSH_MAX_INTERVAL_MS: u64 = 900_000;
+
+pub(super) fn effective_periodic_flush_thresholds(stored_count: usize) -> (u64, u64) {
+    if stored_count >= LARGE_LIBRARY_STORED_THRESHOLD {
+        (LARGE_LIBRARY_FLUSH_MIN_STORES, LARGE_LIBRARY_FLUSH_MAX_INTERVAL_MS)
+    } else {
+        (PERIODIC_FLUSH_MIN_STORES, PERIODIC_FLUSH_MAX_INTERVAL_MS)
+    }
+}
 
 pub(super) struct Domain {
     kind_name: &'static str,
@@ -592,6 +651,7 @@ pub(super) struct Domain {
     serialize_gate: RwLock<()>,
     stripes: [Mutex<()>; 256],
     stored_names: RwLock<HashSet<[u8; 16]>>,
+    stored_count: AtomicUsize,
     prev_stored_names: RwLock<HashSet<[u8; 16]>>,
     warm_keys: RwLock<HashSet<[u8; 16]>>,
     has_warm_keys: AtomicBool,
@@ -654,6 +714,7 @@ impl Domain {
             serialize_gate: RwLock::new(()),
             stripes: [const { Mutex::new(()) }; 256],
             stored_names: RwLock::new(HashSet::new()),
+            stored_count: AtomicUsize::new(0),
             prev_stored_names: RwLock::new(HashSet::new()),
             warm_keys: RwLock::new(HashSet::new()),
             has_warm_keys: AtomicBool::new(false),
@@ -736,6 +797,7 @@ impl Domain {
             let mut stored = self.stored_names.write().unwrap_or_else(|e| e.into_inner());
             stored.clear();
             stored.extend(decoded.stored_names.iter().copied());
+            self.stored_count.store(stored.len(), Ordering::Release);
         }
         let warm_stamp = self.effective_warm_stamp(device);
         if self.is_graphics {
@@ -1137,6 +1199,7 @@ impl Domain {
     fn record_stored(&self, name_id: [u8; 16]) {
         let mut stored = self.stored_names.write().unwrap_or_else(|e| e.into_inner());
         if stored.insert(name_id) {
+            self.stored_count.store(stored.len(), Ordering::Release);
             self.dirty_stores.fetch_add(1, Ordering::Relaxed);
             self.dirty.store(true, Ordering::Release);
         }
@@ -1173,7 +1236,9 @@ impl Domain {
         if !self.is_dirty() {
             return false;
         }
-        if self.dirty_stores.load(Ordering::Acquire) >= PERIODIC_FLUSH_MIN_STORES {
+        let (min_stores, max_interval_ms) =
+            effective_periodic_flush_thresholds(self.stored_count.load(Ordering::Acquire));
+        if self.dirty_stores.load(Ordering::Acquire) >= min_stores {
             return true;
         }
         let last = self.last_flush_ms.load(Ordering::Acquire);
@@ -1186,7 +1251,7 @@ impl Domain {
             );
             return false;
         }
-        now_ms.saturating_sub(last) >= PERIODIC_FLUSH_MAX_INTERVAL_MS
+        now_ms.saturating_sub(last) >= max_interval_ms
     }
 
     fn flush(&self) {
@@ -1203,8 +1268,21 @@ impl Domain {
             return;
         }
 
+        // Query the serialized size briefly under exclusive `serialize_gate`, then
+        // allocate the multi-GB buffer OUTSIDE the lock so concurrent `StorePipeline`
+        // callers never block on VirtualAlloc/page-zeroing.
+        let est_size = {
+            let _gate = self
+                .serialize_gate
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            // SAFETY: exclusive `serialize_gate` prevents concurrent `StorePipeline`.
+            unsafe { live.lib.GetSerializedSize() }
+        };
+        let mut buf = vec![0u8; est_size];
+
         // Snapshot serialized library + indexes under exclusive serialize_gate,
-        // then drop the gate BEFORE touching disk.
+        // then drop the gate BEFORE hashing or touching disk.
         let (d3d_blob, stored_vec, warm_vec, warm_stamp) = {
             let _gate = self
                 .serialize_gate
@@ -1212,7 +1290,9 @@ impl Domain {
                 .unwrap_or_else(|e| e.into_inner());
             // SAFETY: exclusive `serialize_gate` prevents concurrent `StorePipeline`.
             let size = unsafe { live.lib.GetSerializedSize() };
-            let mut buf = vec![0u8; size];
+            if buf.len() != size {
+                buf.resize(size, 0);
+            }
             if size > 0 {
                 // SAFETY: `buf` has exact size reported by `GetSerializedSize`.
                 if let Err(e) = unsafe { live.lib.Serialize(&mut buf) } {
@@ -1245,23 +1325,24 @@ impl Domain {
             (buf, stored_vec, warm_vec, warm_stamp)
         };
 
-        let encoded = encode_library(&d3d_blob, &stored_vec, &warm_vec, warm_stamp);
+        let prepared = prepare_library(&d3d_blob, &stored_vec, &warm_vec, warm_stamp);
+        let total_len = prepared.total_len;
         let min_preserve = self.min_preserve_bytes.load(Ordering::Acquire);
         if min_preserve > 0 {
             let existing_len = std::fs::metadata(dir.join(self.file_name))
                 .map(|m| m.len())
                 .unwrap_or(0);
-            if existing_len > encoded.len() as u64 {
+            if existing_len > total_len as u64 {
                 tracing::warn!(
                     domain = self.kind_name,
                     existing_bytes = existing_len,
-                    new_bytes = encoded.len(),
+                    new_bytes = total_len,
                     "pipeline library: skipping flush to avoid overwriting larger refused .plib on disk"
                 );
                 return;
             }
         }
-        if let Err(e) = self.write_atomic(dir, &encoded) {
+        if let Err(e) = self.write_atomic_prepared(dir, prepared, d3d_blob) {
             self.dirty.store(true, Ordering::Release);
             tracing::warn!(
                 domain = self.kind_name,
@@ -1273,13 +1354,43 @@ impl Domain {
                 domain = self.kind_name,
                 stored = stored_vec.len(),
                 warm = if warm_stamp.is_some() { warm_vec.len() } else { 0 },
-                mb = format_args!("{:.1}", encoded.len() as f64 / 1e6),
+                mb = format_args!("{:.1}", total_len as f64 / 1e6),
                 "pipeline library: flushed"
             );
         }
     }
 
+    #[cfg(test)]
     fn write_atomic(&self, dir: &Path, encoded: &[u8]) -> std::io::Result<()> {
+        self.write_atomic_with(dir, |file| file.write_all(encoded))
+    }
+
+    fn write_atomic_prepared(
+        &self,
+        dir: &Path,
+        prepared: PreparedLibrary,
+        d3d_blob: Vec<u8>,
+    ) -> std::io::Result<()> {
+        self.write_atomic_with(dir, move |file| {
+            let mut writer = BufWriter::with_capacity(1 << 20, file);
+            writer.write_all(&prepared.header)?;
+            writer.write_all(&d3d_blob)?;
+            drop(d3d_blob);
+            for entry in &prepared.sorted_stored {
+                writer.write_all(entry)?;
+            }
+            for entry in &prepared.sorted_warm {
+                writer.write_all(entry)?;
+            }
+            writer.flush()
+        })
+    }
+
+    fn write_atomic_with(
+        &self,
+        dir: &Path,
+        write_body: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -1289,7 +1400,7 @@ impl Domain {
 
         let write_res = (|| -> std::io::Result<()> {
             let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(encoded)?;
+            write_body(&mut file)?;
             file.sync_data()?;
             Ok(())
         })();
@@ -1409,6 +1520,15 @@ impl LibraryBackend {
         self.graphics.flush();
     }
 
+    pub(super) fn flush_periodic(&self, now_ms: u64) {
+        if self.compute.periodic_flush_due(now_ms) {
+            self.compute.flush();
+        }
+        if self.graphics.periodic_flush_due(now_ms) {
+            self.graphics.flush();
+        }
+    }
+
     pub(super) fn evaluate_compaction(&self) {
         let active_compute = super::rolling::active_plib_names(super::rolling::DOMAIN_COMPUTE);
         let active_graphics = super::rolling::active_plib_names(super::rolling::DOMAIN_GRAPHICS);
@@ -1484,23 +1604,46 @@ pub(crate) fn flush() {
     }
 }
 
-pub(crate) fn flush_soon() {
-    if !any_dirty() {
-        return;
+fn flush_periodic() {
+    let now_ms = crate::host::now_ms();
+    if let Some(Some(b)) = BACKEND.get() {
+        b.flush_periodic(now_ms);
     }
+}
+
+fn enqueue_background_flush(all_domains: bool) {
+    static FLUSH_ALL_REQUESTED: AtomicBool = AtomicBool::new(false);
     static SENDER: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+    if all_domains {
+        FLUSH_ALL_REQUESTED.store(true, Ordering::Release);
+    }
     let sender = SENDER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
         let spawned = std::thread::Builder::new()
             .name("larp-pipeline-library-flush".into())
             .spawn(move || {
                 // SAFETY: plain priority adjustment on our own background thread.
+                // `THREAD_MODE_BACKGROUND_BEGIN` lowers CPU, I/O, and memory priority
+                // so multi-GB `.plib` flushes do not starve DirectStorage reads or
+                // evict gameplay working set.
                 unsafe {
                     use windows::Win32::System::Threading::*;
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
                 }
                 while rx.recv().is_ok() {
-                    flush();
+                    let do_all = FLUSH_ALL_REQUESTED.swap(false, Ordering::AcqRel);
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let bg = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).is_ok();
+                        if do_all {
+                            flush();
+                        } else {
+                            flush_periodic();
+                        }
+                        if bg {
+                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+                        }
+                    }
                 }
             });
         match spawned {
@@ -1517,6 +1660,20 @@ pub(crate) fn flush_soon() {
     if let Some(tx) = sender {
         let _ = tx.try_send(());
     }
+}
+
+pub(crate) fn flush_soon() {
+    if !any_dirty() {
+        return;
+    }
+    enqueue_background_flush(true);
+}
+
+pub(crate) fn flush_periodic_soon() {
+    if !any_periodic_flush_due() {
+        return;
+    }
+    enqueue_background_flush(false);
 }
 
 pub(super) enum LibraryOutcome {

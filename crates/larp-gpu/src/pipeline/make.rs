@@ -1444,8 +1444,8 @@ pub(crate) fn feed_watchdog_at(at: usize) {
 fn feeds_always() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("LARP_D3D12_DEBUG").is_some()
-            && std::env::var_os("LARP_D3D12_GBV").is_some()
+        crate::host::parse_opt_in_flag(std::env::var_os("LARP_D3D12_DEBUG").as_deref())
+            && crate::host::parse_opt_in_flag(std::env::var_os("LARP_D3D12_GBV").as_deref())
     })
 }
 
@@ -2883,10 +2883,25 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     cpu_target.min(memory_cap(ram_gib)).max(2)
 }
 
-/// Concurrent rolling upgrades with `steady` workers: `asked`, leaving at
-/// least one worker free for pipelines gameplay asks for meanwhile.
-fn rolling_cap_for(asked: usize, steady: usize) -> usize {
-    asked.min(steady.saturating_sub(1).max(1))
+/// Concurrent rolling upgrades with `workers` live in-play workers: `asked`,
+/// leaving at least one worker free for pipelines gameplay asks for meanwhile.
+fn rolling_cap_for(asked: usize, workers: usize) -> usize {
+    asked.min(workers.saturating_sub(1).max(1))
+}
+
+/// Breather (ms) after each background rolling PSO compile: keeps hot
+/// actively-drawn and active-compute pipelines upgrading at `base_ms`, while
+/// pacing never-drawn long-tail compiles (`is_drawn == false`) gently so they
+/// do not contend with gameplay CPU/driver locks. `base_ms == 0` honours an
+/// explicit `LARP_ROLLING_PACE_MS=0` override.
+fn rolling_pace_ms_for(base_ms: u64, is_drawn: bool) -> u64 {
+    if base_ms == 0 {
+        0
+    } else if is_drawn {
+        base_ms
+    } else {
+        base_ms.max(25)
+    }
 }
 
 /// The most workers a PC's memory lets compile at once.
@@ -2990,7 +3005,7 @@ fn workers() -> bool {
             Lowest,
         }
         let (steady, while_held, in_play) = worker_count();
-        let bg_rolling_cap = rolling_cap_for(super::rolling::bg_concurrency(), steady);
+        let bg_rolling_cap = rolling_cap_for(super::rolling::bg_concurrency(), in_play);
         let bg_rolling_pace_ms = super::rolling::pace_ms();
         let bg_warm_cap = WarmCaps {
             before_play: bg_warm_cap_before_play(steady),
@@ -3090,11 +3105,11 @@ fn workers() -> bool {
                                 finished();
                             }
                             Work::BgRollingUpgrade { p, is_drawn } => {
-                                // Below-normal post-load rolling PSO upgrade: below the
-                                // title's own threads, but not starved by them the way
-                                // `THREAD_PRIORITY_IDLE` was under gameplay load (it stalled
-                                // at 414 of 5,707); never touches WAITING or the progress overlay.
-                                set_prio(&mut prio, WorkerPrio::BelowNormal);
+                                // Lowest normal-class priority post-load rolling PSO upgrade:
+                                // strictly below both title threads (Normal) and DirectStorage
+                                // streaming workers (BelowNormal), yet above `THREAD_PRIORITY_IDLE`
+                                // so it never starves; never touches WAITING or the progress overlay.
+                                set_prio(&mut prio, WorkerPrio::Lowest);
                                 let (upgraded, swapped) = p.upgrade_rolling_once();
                                 if upgraded && p.computes() {
                                     let cs_hot = p.cs_hot();
@@ -3123,8 +3138,9 @@ fn workers() -> bool {
                                         }
                                     }
                                 }
-                                if upgraded && bg_rolling_pace_ms > 0 {
-                                    std::thread::sleep(Duration::from_millis(bg_rolling_pace_ms));
+                                let pace_ms = rolling_pace_ms_for(bg_rolling_pace_ms, is_drawn);
+                                if upgraded && pace_ms > 0 {
+                                    std::thread::sleep(Duration::from_millis(pace_ms));
                                 }
                                 let (remaining, active) = {
                                     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -5161,5 +5177,17 @@ mod tests {
         assert_eq!(rolling_cap_for(2, 2), 1);
         assert_eq!(rolling_cap_for(1, 2), 1);
         assert_eq!(rolling_cap_for(0, 24), 0);
+        // With the in-play worker cap (steady.min(2) == 2), rolling upgrades
+        // use at most 1 worker, leaving 1 worker always free for gameplay PSOs.
+        assert_eq!(rolling_cap_for(2, in_play_workers_for(9)), 1);
+    }
+
+    #[test]
+    fn rolling_pace_keeps_drawn_fast_and_throttles_unasked_long_tail() {
+        assert_eq!(rolling_pace_ms_for(5, true), 5);
+        assert_eq!(rolling_pace_ms_for(5, false), 25);
+        assert_eq!(rolling_pace_ms_for(40, false), 40);
+        assert_eq!(rolling_pace_ms_for(0, true), 0);
+        assert_eq!(rolling_pace_ms_for(0, false), 0);
     }
 }

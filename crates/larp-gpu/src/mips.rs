@@ -227,7 +227,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{self, Relaxed}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -515,10 +515,28 @@ struct Mips {
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+/// Lock-free mirror of whether `Store::kept` is non-empty, and the last frame
+/// on which `Store::trim` already checked the card's budget. Lets
+/// `mips::submission` skip locking `MIPS` (shared with all DirectStorage worker
+/// threads) on redundant within-frame submissions under `Host::submitted`.
+static KEPT_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let (res, evicted) = {
+        let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(Mips::default);
+        let res = f(m);
+        let evicted = m.store.take_evicted();
+        (res, evicted)
+    };
+    if !evicted.is_empty() {
+        let bytes: usize = evicted
+            .iter()
+            .fold(0usize, |acc, (b, _)| acc.saturating_add(*b as usize));
+        crate::host::retire_release(bytes, evicted);
+    }
+    res
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -1944,6 +1962,9 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Evicted/superseded textures deferred for off-lock COM release via
+    /// `host::retire_release` after `MIPS` is unlocked.
+    evicted: Vec<(u64, Stored)>,
 }
 
 impl Store {
@@ -1970,6 +1991,9 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            if self.kept.is_empty() {
+                KEPT_NONEMPTY.store(false, Ordering::Release);
+            }
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -1991,9 +2015,17 @@ impl Store {
             }
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            if self.kept.is_empty() {
+                KEPT_NONEMPTY.store(false, Ordering::Release);
+            }
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        if let Some(old) = self.by_name.insert(
+            name,
+            Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes },
+        ) {
+            self.evicted.push((old.bytes, old));
+        }
         true
     }
 
@@ -2007,13 +2039,16 @@ impl Store {
             return;
         }
         let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
+            if let Some(old) = self.by_name.remove(&name) {
+                self.evicted.push((old.bytes, old));
+            }
             return;
         };
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        KEPT_NONEMPTY.store(true, Ordering::Release);
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -2034,6 +2069,7 @@ impl Store {
             return;
         }
         self.looked = Some(frame);
+        LAST_TRIM_FRAME.store(frame, Ordering::Relaxed);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let Some(f) = crate::cardmem::figures() else {
@@ -2072,14 +2108,23 @@ impl Store {
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
+        if self.kept.is_empty() {
+            KEPT_NONEMPTY.store(false, Ordering::Release);
+        }
         let s = self.by_name.remove(&name)?;
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        let bytes = s.bytes;
+        self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+        self.going.push_back((crate::host::started(), frame, bytes));
+        self.evicted.push((bytes, s));
         add(DROPPED, 1);
-        add(DROPPED_BYTES, s.bytes);
+        add(DROPPED_BYTES, bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
+        Some(bytes)
+    }
+
+    fn take_evicted(&mut self) -> Vec<(u64, Stored)> {
+        std::mem::take(&mut self.evicted)
     }
 }
 
@@ -2239,6 +2284,16 @@ mod kept_cap_tests {
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
+
+    #[test]
+    fn submission_trim_fast_path_skips_empty_or_already_checked_frame() {
+        use super::submission_trim_needed;
+        assert!(!submission_trim_needed(false, u64::MAX, 0));
+        assert!(!submission_trim_needed(false, 5, 6));
+        assert!(submission_trim_needed(true, u64::MAX, 0));
+        assert!(!submission_trim_needed(true, 10, 10));
+        assert!(submission_trim_needed(true, 10, 11));
+    }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
@@ -2246,9 +2301,24 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+#[inline]
+fn submission_trim_needed(kept_nonempty: bool, last_frame: u64, frame: u64) -> bool {
+    kept_nonempty && last_frame != frame
+}
+
 /// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// (`Host::mips_send`). Skips acquiring `MIPS` when no textures are kept or
+/// the per-frame budget check already ran for this frame (`Store::release`
+/// already enforces the cap on every newly kept entry).
 pub(crate) fn submission() {
+    let frame = crate::frame::current();
+    if !submission_trim_needed(
+        KEPT_NONEMPTY.load(Ordering::Acquire),
+        LAST_TRIM_FRAME.load(Ordering::Relaxed),
+        frame,
+    ) {
+        return;
+    }
     with_mips(|m| m.store.trim());
 }
 

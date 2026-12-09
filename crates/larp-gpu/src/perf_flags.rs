@@ -99,15 +99,17 @@ pub(crate) fn opt_spin_park() -> bool {
 
 pub(crate) const DEFAULT_LATE_MOST: usize = 640;
 
+pub(crate) fn parse_late_most(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_LATE_MOST, |n| n.clamp(32, 4096))
+}
+
 #[inline]
 pub(crate) fn late_most() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let cap = std::env::var("LARP_LATE_MOST")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(32, 4096))
-            .unwrap_or(DEFAULT_LATE_MOST);
+        let cap = parse_late_most(std::env::var("LARP_LATE_MOST").ok().as_deref());
         tracing::info!(cap, "perf: in-flight host list cap (LARP_LATE_MOST)");
         cap
     })

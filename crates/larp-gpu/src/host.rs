@@ -2715,7 +2715,7 @@ fn create() -> windows::core::Result<Host> {
     unsafe {
         // The debug layer under its switch, in every build: a fault that
         // shows only at a release build's frame times is looked for there.
-        let debug = std::env::var_os("LARP_D3D12_DEBUG").is_some();
+        let debug = parse_opt_in_flag(std::env::var_os("LARP_D3D12_DEBUG").as_deref());
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -2726,7 +2726,7 @@ fn create() -> windows::core::Result<Host> {
             // descriptor heap indices and the like become messages naming
             // the command instead of page faults. Without state tracking
             // (directly indexed textures are not transitioned).
-            if std::env::var_os("LARP_D3D12_GBV").is_some()
+            if parse_opt_in_flag(std::env::var_os("LARP_D3D12_GBV").as_deref())
                 && let Some(l) = &layer
             {
                 if let Ok(d1) = l.cast::<ID3D12Debug1>() {
@@ -3681,9 +3681,26 @@ fn record_twin_copy(
 /// without, the program of each of the title's draws and dispatches
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
+/// Parses an opt-in boolean environment variable (default off): unset, empty,
+/// or `0` / `off` / `false` / `no` (ASCII case-insensitive, trimmed) is off;
+/// any other value (such as `1`, `on`, `true`, `yes`) is on.
+pub(crate) fn parse_opt_in_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| match v.to_str() {
+        Some(s) => {
+            let t = s.trim();
+            !t.is_empty()
+                && !t.eq_ignore_ascii_case("0")
+                && !t.eq_ignore_ascii_case("off")
+                && !t.eq_ignore_ascii_case("false")
+                && !t.eq_ignore_ascii_case("no")
+        }
+        None => true,
+    })
+}
+
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    *ON.get_or_init(|| parse_opt_in_flag(std::env::var_os("LARP_D3D12_DRED").as_deref()))
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -3707,7 +3724,7 @@ static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 #[cfg(feature = "diagnostics")]
 fn timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_GPU_TIMING").is_some())
+    *ON.get_or_init(|| parse_opt_in_flag(std::env::var_os("LARP_GPU_TIMING").as_deref()))
 }
 
 /// [`timing`] for the other modules.
@@ -3767,7 +3784,9 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_on() || aftermath_wanted() || std::env::var_os("LARP_NAME_OBJECTS").is_some()
+        dred_on()
+            || aftermath_wanted()
+            || parse_opt_in_flag(std::env::var_os("LARP_NAME_OBJECTS").as_deref())
     })
 }
 
@@ -4519,6 +4538,10 @@ struct Deferred {
     /// Indices into `copies` of `Step::GpuWrite` entries so `declared_writes`
     /// avoids rescanning all `Step::Refresh` entries under the submit lock.
     gpu_write_indices: Vec<usize>,
+    /// Whether `copies` contains any step other than `Step::Refresh`. When false
+    /// and no card-order plan targets individual steps, `run_deferred` can feed
+    /// `refresh_spans` directly into `Batch` (one entry per unique shadow buffer).
+    has_non_refresh: bool,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -4665,6 +4688,7 @@ impl Deferred {
             refreshed,
             refresh_spans,
             gpu_write_indices,
+            has_non_refresh,
             textures,
             writes,
             backs,
@@ -4694,6 +4718,7 @@ impl Deferred {
         refreshed.reuse();
         refresh_spans.reuse();
         gpu_write_indices.reuse();
+        *has_non_refresh = false;
         textures.reuse();
         writes.reuse();
         backs.reuse();
@@ -11115,6 +11140,9 @@ impl Host {
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
+        // Release the submission lock before waiting on `WHY_MOST` so Present
+        // (`execute_own`) and unrelated queue work never stall behind this wait.
+        drop(submitted);
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             let cap = crate::perf_flags::late_most();
@@ -11123,10 +11151,6 @@ impl Host {
         } else {
             LINE_MOVED.notify_one();
         }
-        // (The lists of landed flights are reset by the lander, which each
-        // landing wakes: not here, on the thread the frame waits for, nor
-        // on the relay, whose landings every settle waits for.)
-        drop(submitted);
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -13096,6 +13120,7 @@ impl HostList {
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
+        deferred.has_non_refresh = true;
         deferred.refreshed.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
@@ -13245,6 +13270,7 @@ impl HostList {
             return;
         }
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
+        deferred.has_non_refresh = true;
     }
 
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at
@@ -13298,6 +13324,7 @@ impl HostList {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
         if deferred.refreshed.insert(key) {
             deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
+            deferred.has_non_refresh = true;
         }
     }
 
@@ -13315,6 +13342,7 @@ impl HostList {
             .copies
             .push(Step::GpuWrite(shadow.clone(), address, len));
         deferred.gpu_write_indices.push(idx);
+        deferred.has_non_refresh = true;
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -13520,6 +13548,7 @@ impl HostList {
             // list's last run (mesh dispatches: the largest group count
             // asked for, the groups asked in all; with the card's copy, as
             // the list's end copied them here): taken, then zeroed.
+            deferred.has_non_refresh = true;
             deferred.copies.push(Step::Host(Box::new(move || unsafe {
                 let words = at as *mut u32;
                 let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
@@ -13833,22 +13862,27 @@ impl HostList {
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.has_non_refresh = true;
         deferred.refreshed.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Host(Box::new(work)));
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::Host(Box::new(work)));
+        deferred.has_non_refresh = true;
     }
 
     /// As [`HostList::defer_host`], recording the title-memory range
     /// `[src, src + len)` read by `work` so late-wait / relay waits for
     /// in-flight writes to that range.
     pub(crate) fn defer_host_read(&self, src: *const u8, len: usize, work: impl Fn() + Send + 'static) {
-        self.deferred()
+        let mut deferred = self.deferred();
+        deferred
             .copies
             .push(Step::HostRead(src as usize, len, Box::new(work)));
+        deferred.has_non_refresh = true;
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`
@@ -13884,7 +13918,17 @@ impl HostList {
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let has_plan = PLANNED.with(|p| !p.borrow().is_empty());
-        for step in &self.deferred().copies {
+        let deferred = self.deferred();
+        #[cfg(not(feature = "diagnostics"))]
+        if !has_plan && !deferred.has_non_refresh {
+            for (_, &(from, to, idx)) in &deferred.refresh_spans {
+                if let Step::Refresh(shadow, _, _, ask) = &deferred.copies[idx] {
+                    batch.add(shadow, from, to.saturating_sub(from), *ask);
+                }
+            }
+            return;
+        }
+        for step in &deferred.copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
                 use larp_tracy::location as at;
@@ -17256,6 +17300,29 @@ mod execute_own_retirement_tests {
         assert!(dropped_retired.load(Ordering::SeqCst));
         assert!(dropped_release.load(Ordering::SeqCst));
         assert_eq!(retired_waiting(), 0);
+    }
+
+    #[test]
+    fn opt_in_flag_treats_zero_off_false_no_and_empty_as_disabled() {
+        use std::ffi::OsStr;
+        for off in [None, Some(""), Some("  "), Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("No")] {
+            assert!(!parse_opt_in_flag(off.map(OsStr::new)), "{off:?} should be off");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "yes", "force"] {
+            assert!(parse_opt_in_flag(Some(OsStr::new(on))), "{on:?} should be on");
+        }
+    }
+
+    #[test]
+    fn late_most_defaults_to_640_and_clamps_overrides() {
+        use crate::perf_flags::parse_late_most;
+        assert_eq!(parse_late_most(None), 640);
+        assert_eq!(parse_late_most(Some("")), 640);
+        assert_eq!(parse_late_most(Some("bogus")), 640);
+        assert_eq!(parse_late_most(Some("16")), 32);
+        assert_eq!(parse_late_most(Some("256")), 256);
+        assert_eq!(parse_late_most(Some(" 384 ")), 384);
+        assert_eq!(parse_late_most(Some("8192")), 4096);
     }
 }
 
