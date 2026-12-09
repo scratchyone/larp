@@ -317,6 +317,10 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// Preserves unfused `fmul + fadd` / `fmul ± const` rounding in `fuse_dxil_ops`
+    /// (skips `FMad` contraction) so `SV_Position` and depth outputs stay invariant
+    /// across depth-prepass and G-buffer shaders regardless of CSE reuse count.
+    pub(crate) preserve_fp_contraction: bool,
 }
 
 impl Module {

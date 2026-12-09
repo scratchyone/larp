@@ -5262,6 +5262,11 @@ impl Module {
         let mut fusions: Vec<Fusion> = Vec::new();
         let mut consumed = vec![false; self.insts.len()];
         let mut rewritten = vec![false; self.insts.len()];
+        let allow_fmad = !self.preserve_fp_contraction
+            && !self
+                .funcs
+                .iter()
+                .any(|f| f.name.starts_with("dx.op.storeVertexOutput."));
 
         let extract_and_mask = |m: &Self, v: V| -> Option<(u32, V, u32)> {
             let V::Inst(aid) = v else { return None };
@@ -5475,11 +5480,11 @@ impl Module {
                             .map(|(mi, x, y)| (mi, x, y, b))
                             .or_else(|| try_mul(self, b).map(|(mi, x, y)| (mi, x, y, a)));
                         if let Some((mi, x, y, c)) = pair {
-                            if f32t == Some(ty) {
+                            if allow_fmad && f32t == Some(ty) {
                                 consumed[mi as usize] = true;
                                 rewritten[id as usize] = true;
                                 fusions.push(Fusion::FMadF32(id, x, y, c));
-                            } else if f16t == Some(ty) {
+                            } else if allow_fmad && f16t == Some(ty) {
                                 consumed[mi as usize] = true;
                                 rewritten[id as usize] = true;
                                 fusions.push(Fusion::FMadF16(id, x, y, c));
@@ -5491,7 +5496,7 @@ impl Module {
                         }
                     }
                     // FMad (f32) from single-use fmul ± constant
-                    Op::Bin(Bin::Sub, a, b) if f32t == Some(ty) => {
+                    Op::Bin(Bin::Sub, a, b) if allow_fmad && f32t == Some(ty) => {
                         if let V::Inst(mi) = a
                             && uses[mi as usize] == 1
                             && !rewritten[mi as usize]
@@ -11858,6 +11863,85 @@ mod cfg_tests {
         assert!(has_call("dx.op.tertiary.i32", 51), "expected Ibfe");
         assert!(has_call("dx.op.quaternary.i32", 53), "expected Bfi");
         m.write();
+    }
+
+    #[test]
+    fn guarded_fuse_preserves_fp_contraction_for_geometry_stages() {
+        let build = |reuse_mul: bool, use_vertex_output: bool| {
+            let mut m = Module::default();
+            if !use_vertex_output {
+                m.preserve_fp_contraction = true;
+            }
+            let i8t = m.ty(TypeDef::Int(8));
+            let i32t = m.ty(TypeDef::Int(32));
+            let f32t = m.ty(TypeDef::Float);
+            let voidt = m.ty(TypeDef::Void);
+            let src_i_ty = m.ty(TypeDef::Func(i32t, vec![i32t]));
+            let src_i = m.function("src_i", src_i_ty, Some(Attr::ReadOnly), false);
+            let src_f_ty = m.ty(TypeDef::Func(f32t, vec![i32t]));
+            let src_f = m.function("src_f", src_f_ty, Some(Attr::ReadOnly), false);
+            let sink_i_ty = m.ty(TypeDef::Func(voidt, vec![i32t]));
+            let sink_i = m.function("sink_i", sink_i_ty, None, false);
+            let sink_f_ty = m.ty(TypeDef::Func(voidt, vec![f32t]));
+            let sink_f = m.function("sink_f", sink_f_ty, None, false);
+            let sv_ty = m.ty(TypeDef::Func(voidt, vec![i32t, i32t, i32t, i8t, f32t, i32t]));
+            let sv_out = if use_vertex_output {
+                Some(m.function("dx.op.storeVertexOutput.f32", sv_ty, Some(Attr::NoUnwind), false))
+            } else {
+                None
+            };
+            let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+            let _main = m.function("main", main_ty, None, true);
+
+            let b = m.new_block();
+            let (k0, k1, k2, k171) = (m.i32(0), m.i32(1), m.i32(2), m.i32(171));
+            let c0 = m.i8(0);
+            let a = m.call(b, src_f, vec![k0]);
+            let x = m.call(b, src_f, vec![k1]);
+            let c = m.call(b, src_f, vec![k2]);
+            let prod = m.bin(b, Bin::Mul, a, x);
+            let pos = m.bin(b, Bin::Add, prod, c);
+            let k3 = m.f32(3.0f32.to_bits());
+            let sub_k = m.bin(b, Bin::Sub, prod, k3);
+            if let Some(sv) = sv_out {
+                m.call(b, sv, vec![k171, k0, k0, c0, pos, k0]);
+            } else {
+                m.call(b, sink_f, vec![pos]);
+            }
+            if reuse_mul {
+                m.call(b, sink_f, vec![sub_k]);
+            }
+            // Integer IMad must still fuse even when FMad contraction is disabled.
+            let ia = m.call(b, src_i, vec![k0]);
+            let ib = m.call(b, src_i, vec![k1]);
+            let ic = m.call(b, src_i, vec![k2]);
+            let imul = m.bin(b, Bin::Mul, ia, ib);
+            let imad = m.bin(b, Bin::Add, imul, ic);
+            m.call(b, sink_i, vec![imad]);
+            m.terminate(b, Term::Ret);
+            m.optimise(DEAD | FOLD | GUARDED_FUSE);
+            m
+        };
+
+        for (reuse_mul, use_vo) in [(false, false), (true, false), (false, true), (true, true)] {
+            let m = build(reuse_mul, use_vo);
+            let has_call = |name: &str, op: u32| {
+                m.insts.iter().any(|inst| {
+                    matches!(&inst.op, Op::Call(f, args)
+                        if m.funcs[*f as usize].name == name
+                            && args.first().and_then(|&a| m.int_k(a)).is_some_and(|(_, k)| k == u64::from(op)))
+                })
+            };
+            assert!(
+                !has_call("dx.op.tertiary.f32", 46),
+                "geometry/position stages must never contract fmul+fadd into FMad (reuse_mul={reuse_mul}, use_vo={use_vo})"
+            );
+            assert!(
+                has_call("dx.op.tertiary.i32", 48),
+                "integer IMad must still fuse when FMad contraction is disabled"
+            );
+            m.write();
+        }
     }
 
     #[test]
