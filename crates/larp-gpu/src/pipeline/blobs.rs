@@ -1451,7 +1451,7 @@ pub(crate) fn save_soon() {
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
     if lib_flush_due {
-        super::library::flush_soon();
+        super::library::flush_periodic_soon();
     }
     if rolling_dirty {
         super::rolling::flush_soon();
