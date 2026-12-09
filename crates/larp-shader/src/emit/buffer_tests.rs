@@ -209,17 +209,16 @@ mod gpu {
         build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, 0, check)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_cs_full(
+    /// The console program [`build_cs_full`] translates: user data in `s0..s4`, `body`, then
+    /// every lane stores `v0`. `lds_bytes` of group memory.
+    fn cs_native(
         body: &[u32],
         heap: bool,
         threads: [u32; 3],
         wave64: bool,
-        emitted: bool,
         extra_uav: Option<u32>,
         lds_bytes: u32,
-        check: impl FnOnce(&lower::Lowered),
-    ) -> HostShader {
+    ) -> NativeProgram {
         let lds = lds_bytes.div_ceil(512) << 15;
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
@@ -284,14 +283,42 @@ mod gpu {
                 threads,
             });
         }
+        native
+    }
+
+    /// A container with no parts, for translating a program built here.
+    fn no_container() -> crate::dxbc::Container<'static> {
+        crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_cs_full(
+        body: &[u32],
+        heap: bool,
+        threads: [u32; 3],
+        wave64: bool,
+        emitted: bool,
+        extra_uav: Option<u32>,
+        lds_bytes: u32,
+        check: impl FnOnce(&lower::Lowered),
+    ) -> HostShader {
+        let native = cs_native(body, heap, threads, wave64, extra_uav, lds_bytes);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
         let io = io::raise(&p, &native).expect("io::raise");
         if emitted {
-            let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
-            let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
-            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let shader =
+                super::super::emit(&no_container(), &native, &p, &st, &io, &res).expect("emit");
+            if let Ok(mut v) =
+                validator::Validator::load(validator::Validator::default_path().as_deref())
+            {
                 let mut copy = shader.dxil.clone();
                 v.validate(&mut copy).expect("DXIL validation failed");
             }
@@ -1447,6 +1474,53 @@ mod gpu {
         assert!(kept, "split meetings {meetings:?}");
         assert!(meetings[0] > 0, "split meetings {meetings:?}");
         assert_eq!(paired.lds_meetings, [0, 0]);
+    }
+
+    /// A loop each lane leaves on its own whose test counts the lanes still going around below
+    /// each lane (`v_mbcnt` of `exec`). The lowest of them leaves each round, so console lanes
+    /// 0..31 are gone after 32 rounds and lanes 32..63 go around 32 more.
+    fn rank_loop() -> Vec<u32> {
+        let mut body = vec![
+            0xBE8E_047E, // s_mov_b64 s[14:15], exec
+            0xBE8C_047E, // s_mov_b64 s[12:13], exec
+            0xBF82_0001, // s_branch past the head
+            0x87FE_0C00, // head: s_and_b64 exec, s[0:1], s[12:13]
+        ];
+        body.extend([0xD765_0008, 126 | 128 << 9]); // v_mbcnt_lo_u32_b32 v8, exec_lo, 0
+        body.extend([0xD766_0008, 127 | 264 << 9]); // v_mbcnt_hi_u32_b32 v8, exec_hi, v8
+        let first = 0x7C00_0000 | 0xC2 << 17 | 8 << 9 | 128;
+        body.extend([
+            first,                   // v_cmp_eq_u32 vcc, 0, v8
+            s_and_saveexec_vcc64(0), // s_and_saveexec_b64 s[0:1], vcc
+            0x8A8C_7E0C,             // s_andn2_b64 s[12:13], s[12:13], exec
+            0xBF85_FFF7,             // s_cbranch_scc1 head
+            0xBEFE_040E,             // s_mov_b64 exec, s[14:15]
+        ]);
+        body
+    }
+
+    /// [`rank_loop`] in a group of one console wave on a host of 32-lane waves. Lowered once as
+    /// two host waves, the halves exchange their lane masks in the loop's test behind a group
+    /// barrier. `emit` takes the program as lane pairs instead.
+    #[test]
+    fn a_lane_count_in_a_loop_each_lane_leaves_on_its_own_takes_lane_pairs() {
+        let body = rank_loop();
+        let threads = [64, 1, 1];
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        lower::take_loop_barriers();
+        build_cs_full(&body, false, threads, true, false, None, 0, |l| {
+            assert_eq!(l.wave_size, Some(32))
+        });
+        let kept = lower::take_loop_barriers();
+        let emitted = build_cs_full(&body, false, threads, true, true, None, 0, |_| {});
+        lower::TEST_HOST_WAVE32.set(was);
+        let native = cs_native(&body, false, threads, true, None, 0);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let (paired, wave) =
+            super::super::lane_pairs(&no_container(), &native, &p).expect("lane pairs");
+        assert!(kept);
+        assert_eq!(wave, Some(32));
+        assert_eq!(emitted.dxil, paired.dxil);
     }
 
     /// A console mesh program of one wave of 32 lanes with a raw buffer view in its table (user
