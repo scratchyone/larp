@@ -1088,6 +1088,7 @@ pub(crate) fn before_present(
             back_buffer = ?size,
             hudless = has_hudless,
             ui_color = has_ui,
+            camera = f.has_camera(),
             near = constants.camera_near,
             far = constants.camera_far,
             fov = constants.camera_fov,
