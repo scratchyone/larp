@@ -27,7 +27,9 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// Checked offsets for the button prompt hook.
     pub key_prompts: prompts::HookOffsets,
-    /// Title spatial denoiser for RT shadows replaced by DLSS Ray Reconstruction.
+    /// Title denoise stage for RT shadows. Kept intact under RR by default: with it skipped the
+    /// lighting reads raw RT shadow masks and RR alone is left to clean them
+    /// (`LARP_DLSS_RR_DENOISERS=shadows`, `spatial` or `0` to patch).
     pub denoiser_shadow_filters: &'static [CodePatch],
     /// Title spatial denoiser for RT reflections (`SpatialFilter_Std`, `63381c3250b287fa`).
     /// Kept intact by default under RR because `draw.rs::observe_rr_dispatch` captures
@@ -107,7 +109,7 @@ impl KnownBuild {
     /// `LARP_DLSS_RR_DENOISERS` / `LARP_TITLE_DENOISERS` setting and RR state.
     pub fn select_denoiser_patches(&self, setting: &str, rr_active: bool) -> (&'static str, Vec<&'static [CodePatch]>) {
         let setting = setting.trim();
-        if setting == "1" {
+        if !rr_active || setting == "1" {
             ("", Vec::new())
         } else if setting == "0" {
             (
@@ -119,8 +121,8 @@ impl KnownBuild {
                 "LARP_DLSS_RR_DENOISERS=spatial",
                 vec![self.denoiser_shadow_filters, self.denoiser_reflection_filters],
             )
-        } else if rr_active {
-            ("Ray Reconstruction", vec![self.denoiser_shadow_filters])
+        } else if setting.eq_ignore_ascii_case("shadows") {
+            ("LARP_DLSS_RR_DENOISERS=shadows", vec![self.denoiser_shadow_filters])
         } else {
             ("", Vec::new())
         }
@@ -154,13 +156,16 @@ mod tests {
     }
 
     #[test]
-    fn rr_default_keeps_reflection_spatial_filter_for_hit_distance_capture() {
+    fn rr_default_keeps_every_title_denoiser() {
         let build = &KNOWN_BUILDS[0];
-        let (why, lists) = build.select_denoiser_patches("", true);
-        assert_eq!(why, "Ray Reconstruction");
-        assert_eq!(lists.len(), 1);
-        assert_eq!(lists[0].len(), 2);
-        assert!(lists[0].iter().all(|p| p.name.starts_with("shadows:")));
+        let (_, lists) = build.select_denoiser_patches("", true);
+        assert!(lists.is_empty());
+
+        let (why_shadows, shadows) = build.select_denoiser_patches("shadows", true);
+        assert_eq!(why_shadows, "LARP_DLSS_RR_DENOISERS=shadows");
+        assert_eq!(shadows.len(), 1);
+        assert_eq!(shadows[0].len(), 2);
+        assert!(shadows[0].iter().all(|p| p.name.starts_with("shadows:")));
 
         let (_, kept) = build.select_denoiser_patches("1", true);
         assert!(kept.is_empty());
@@ -175,5 +180,7 @@ mod tests {
 
         let (_, off) = build.select_denoiser_patches("", false);
         assert!(off.is_empty());
+        let (_, off_zero) = build.select_denoiser_patches("0", false);
+        assert!(off_zero.is_empty());
     }
 }

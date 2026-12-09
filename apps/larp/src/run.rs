@@ -541,8 +541,8 @@ fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
     let setting = std::env::var("LARP_DLSS_RR_DENOISERS")
         .or_else(|_| std::env::var("LARP_TITLE_DENOISERS"))
         .unwrap_or_default();
-    if setting.trim() == "1" && rr_active {
-        println!("dlss           Ray Reconstruction: title denoisers kept intact (LARP_DLSS_RR_DENOISERS/LARP_TITLE_DENOISERS=1)");
+    if matches!(setting.trim(), "" | "1") && rr_active {
+        println!("dlss           Ray Reconstruction: title denoisers kept intact (LARP_DLSS_RR_DENOISERS=shadows, spatial or 0 skips them)");
     }
     let (why, lists) = build.select_denoiser_patches(&setting, rr_active);
     let mut patched = 0usize;
