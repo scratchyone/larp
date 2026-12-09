@@ -1292,15 +1292,25 @@ thread_local! {
     static LOOP_BARRIERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether the last lowering on this thread kept group barriers in the test of a loop each
-/// lane leaves on its own ([`own_loop_tests`]). The call forgets it. The group's threads pass
-/// such a barrier a different number of times, and then the group's barriers no longer line
-/// up. One host wave reads the other's exchange dwords before they are written, or it waits
-/// at a barrier the other never reaches. CS_Emit_Dynamic_Model_Skinned (ae0deeafe219c15c) has
-/// such a loop at 0x1c00-0x1c5c. Each lane takes a slot of a ring in LDS, and it walks back to
-/// the slot before when that one is full. Three runs on an RTX 4080 under Proton lost the card
-/// (Xid 109). The two that reported their submissions had this program in the oldest one
-/// still running.
+/// Whether the last lowering on this thread ran a console wave as two host waves and put a group
+/// barrier in the test of a loop each lane leaves on its own ([`own_loop_tests`]): one before an
+/// LDS access, one of an exchange between the halves (a lane mask, a lane read, a total over the
+/// wave), or a meeting. The call forgets it. The group's threads pass such a barrier a different
+/// number of times, and then the group's barriers no longer line up. One host wave reads the
+/// other's exchange dwords before they are written, or it waits at a barrier the other never
+/// reaches.
+///
+/// CS_Emit_Dynamic_Model_Skinned (ae0deeafe219c15c) has such a loop at 0x1c00-0x1c5c. Each lane
+/// takes a slot of a ring in LDS, and it walks back to the slot before when that one is full. Three
+/// runs on an RTX 4080 under Proton lost the card (Xid 109). The two that reported their
+/// submissions had this program in the oldest one still running. In
+/// CS_UpdateProjDecalTrailMeshIndices (f38f83439083b9ef), the halves exchange a lane mask in the
+/// test of such a loop.
+///
+/// The lowering does not see whether the lanes in fact leave a loop in the same round, so a loop
+/// that every lane leaves together counts too. CS_IrradianceCache_IntegrateIrradianceSH
+/// (0a5d4f9047b3dce4) leaves one after six rounds, or sooner once a minimum over the console wave,
+/// which the halves exchange in its test, is no longer negative.
 pub(super) fn take_loop_barriers() -> bool {
     LOOP_BARRIERS.take()
 }
@@ -3253,17 +3263,6 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
-                                // (Among them are the tests of loops each lane leaves on its
-                                // own. Their accesses keep a barrier each there
-                                // ([`take_loop_barriers`]).)
-                                let in_loop_tests = p.blocks.iter().enumerate().any(|(b, blk)| {
-                                    tests.get(b).copied().unwrap_or(false)
-                                        && blocks.get(b).copied().unwrap_or(false)
-                                        && blk.insts.iter().any(lds)
-                                });
-                                if in_loop_tests {
-                                    LOOP_BARRIERS.set(true);
-                                }
                                 lds_left = lds_left_out(p, x.st, blocks, meet);
                             }
                             if crosses {
@@ -4247,6 +4246,14 @@ impl<'a> Lower<'a> {
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+        }
+        // (a console wave as two host waves that meet in the test of a loop each lane leaves on
+        // its own: [`take_loop_barriers`])
+        if self.halves.is_some()
+            && let Some(tests) = own_loop_tests(self.x.st)
+            && self.meets.iter().any(|&b| tests.get(b) == Some(&true))
+        {
+            LOOP_BARRIERS.set(true);
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
