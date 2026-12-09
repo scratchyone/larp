@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
@@ -518,17 +518,122 @@ enum PrewarmState {
     Mapped(LoadedMapping),
 }
 
-#[allow(dead_code)]
 enum LibraryBacking {
-    Mapped(MappedFile),
+    Mapped(LoadedMapping),
     Owned(Vec<u8>),
+}
+
+impl LibraryBacking {
+    /// The serialized D3D12 library the live library was created from.
+    fn d3d_blob(&self) -> &[u8] {
+        match self {
+            Self::Mapped(m) => m.d3d_blob(),
+            Self::Owned(v) => v,
+        }
+    }
 }
 
 struct LiveLibrary {
     lib1: Option<ID3D12PipelineLibrary1>,
     lib: ID3D12PipelineLibrary,
     // Declared last so `lib1` and `lib` are released BEFORE backing memory drops.
-    _backing: Option<LibraryBacking>,
+    // Shared: a recycled `.prev` library is made again from the same bytes.
+    backing: Option<Arc<LibraryBacking>>,
+}
+
+impl LiveLibrary {
+    fn from_lib(lib: ID3D12PipelineLibrary, backing: Option<Arc<LibraryBacking>>) -> Self {
+        let lib1 = lib.cast::<ID3D12PipelineLibrary1>().ok();
+        Self { lib1, lib, backing }
+    }
+}
+
+/// The live library of a domain, replaceable while the title runs.
+///
+/// A native `ID3D12PipelineLibrary` holds an internal reference to every
+/// PSO stored into it or loaded from it until the library itself is
+/// released (the runtime hands the same object back on a second load, and
+/// the PSO outlives its last public reference). Holding the library for the
+/// whole process therefore holds every PSO it ever saw: old-generation
+/// PSOs a rolling upgrade superseded, PSOs evicted for residency, and
+/// warm-and-drop PSOs. [`Domain::flush`] replaces the library with one made
+/// again from its own serialized bytes ([`Domain::recycle_asked`]); the
+/// old one goes once its last user lets it go, taking every PSO only it
+/// still held with it. Users hold an `Arc` for the length of one call.
+struct LiveSlot<T> {
+    state: RwLock<SlotState<T>>,
+}
+
+enum SlotState<T> {
+    Unopened,
+    Closed,
+    Open(Arc<T>),
+}
+
+impl<T> LiveSlot<T> {
+    const fn new() -> Self {
+        Self { state: RwLock::new(SlotState::Unopened) }
+    }
+
+    /// Whether an open was tried (whatever it gave). Never waits: while an
+    /// open or a replace holds the slot, as not opened (the prewarm a caller
+    /// then looks at is taken already, and left as it is).
+    fn opened(&self) -> bool {
+        match self.state.try_read() {
+            Ok(state) => !matches!(*state, SlotState::Unopened),
+            Err(std::sync::TryLockError::Poisoned(e)) => !matches!(*e.into_inner(), SlotState::Unopened),
+            Err(std::sync::TryLockError::WouldBlock) => false,
+        }
+    }
+
+    /// The live value now, if open.
+    fn current(&self) -> Option<Arc<T>> {
+        match &*self.state.read().unwrap_or_else(|e| e.into_inner()) {
+            SlotState::Open(v) => Some(Arc::clone(v)),
+            _ => None,
+        }
+    }
+
+    /// The live value, opened by `open` on first use (once: a failed open
+    /// stays closed).
+    fn get_or_open(&self, open: impl FnOnce() -> Option<T>) -> Option<Arc<T>> {
+        {
+            match &*self.state.read().unwrap_or_else(|e| e.into_inner()) {
+                SlotState::Open(v) => return Some(Arc::clone(v)),
+                SlotState::Closed => return None,
+                SlotState::Unopened => {}
+            }
+        }
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, SlotState::Unopened) {
+            *state = match open() {
+                Some(v) => SlotState::Open(Arc::new(v)),
+                None => SlotState::Closed,
+            };
+        }
+        match &*state {
+            SlotState::Open(v) => Some(Arc::clone(v)),
+            _ => None,
+        }
+    }
+
+    /// Puts `next` in place of the open value and hands back the one it
+    /// replaced; `None` (and `next` dropped) when nothing is open.
+    fn replace(&self, next: T) -> Option<Arc<T>> {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        match &mut *state {
+            SlotState::Open(v) => Some(std::mem::replace(v, Arc::new(next))),
+            _ => None,
+        }
+    }
+
+    fn take(&self) -> Option<Arc<T>> {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *state, SlotState::Unopened) {
+            SlotState::Open(v) => Some(v),
+            _ => None,
+        }
+    }
 }
 
 /// Returns the loaded `D3D12Core.dll` path and `VS_FIXEDFILEINFO` version (if available),
@@ -598,7 +703,7 @@ fn open_library_with_fallback(
     let blob_len = loaded.d3d_blob().len();
     // SAFETY: `loaded.d3d_blob()` is 128-byte aligned and outlives `lib` inside `LibraryBacking::Mapped`.
     match unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(loaded.d3d_blob()) } {
-        Ok(lib) => Ok((lib, LibraryBacking::Mapped(loaded.mapping), false)),
+        Ok(lib) => Ok((lib, LibraryBacking::Mapped(loaded), false)),
         Err(first_err) => {
             if blob_len == 0 {
                 drop(loaded);
@@ -613,6 +718,35 @@ fn open_library_with_fallback(
             }
         }
     }
+}
+
+/// A library made on `old`'s device from `backing`'s bytes, kept alive by it.
+fn remake_library(old: &ID3D12PipelineLibrary, backing: &Arc<LibraryBacking>) -> windows::core::Result<LiveLibrary> {
+    let mut device1: Option<ID3D12Device1> = None;
+    // SAFETY: a plain query on a live object, into a local.
+    unsafe { old.GetDevice(&mut device1) }?;
+    let device1 = device1.ok_or_else(windows::core::Error::empty)?;
+    let blob = backing.d3d_blob();
+    let lib = if blob.is_empty() {
+        let mut out: Option<ID3D12PipelineLibrary> = None;
+        // SAFETY: MSDN specifies `pLibraryBlob = NULL, BlobLength = 0` for an empty library.
+        unsafe {
+            (device1.vtable().CreatePipelineLibrary)(
+                device1.as_raw(),
+                std::ptr::null(),
+                0,
+                &ID3D12PipelineLibrary::IID,
+                (&raw mut out).cast(),
+            )
+        }
+        .ok()?;
+        out.ok_or_else(windows::core::Error::empty)?
+    } else {
+        // SAFETY: `blob` lives in `backing`, which the library made here keeps
+        // (`LiveLibrary::backing`, released after the library).
+        unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(blob) }?
+    };
+    Ok(LiveLibrary::from_lib(lib, Some(Arc::clone(backing))))
 }
 
 // SAFETY: D3D12 pipeline libraries are free-threaded; serialization is gated by
@@ -662,8 +796,12 @@ pub(super) struct Domain {
     delete_prev_on_end: AtomicBool,
     prewarm: Mutex<PrewarmState>,
     prev_prewarm: Mutex<PrewarmState>,
-    live: OnceLock<Option<LiveLibrary>>,
-    prev_live: OnceLock<Option<LiveLibrary>>,
+    live: LiveSlot<LiveLibrary>,
+    prev_live: LiveSlot<LiveLibrary>,
+    /// The next [`Domain::flush`] replaces the live libraries with ones made
+    /// again from their bytes ([`LiveSlot`]), letting go of every PSO only
+    /// the old ones held.
+    recycle_asked: AtomicBool,
     write_lock: Mutex<()>,
     write_seq: AtomicU64,
     /// When a refused `.plib` could not be renamed to `.plib.rejected`, holds its byte size
@@ -675,8 +813,8 @@ pub(super) struct Domain {
 impl Drop for Domain {
     fn drop(&mut self) {
         // Drop live COM objects and their file mappings before removing `.old` files.
-        let _ = self.live.take();
-        let _ = self.prev_live.take();
+        drop(self.live.take());
+        drop(self.prev_live.take());
         *self.prewarm.get_mut().unwrap_or_else(|e| e.into_inner()) = PrewarmState::Unloaded;
         *self.prev_prewarm.get_mut().unwrap_or_else(|e| e.into_inner()) = PrewarmState::Unloaded;
         let deletes = std::mem::take(
@@ -725,8 +863,9 @@ impl Domain {
             delete_prev_on_end: AtomicBool::new(false),
             prewarm: Mutex::new(PrewarmState::Unloaded),
             prev_prewarm: Mutex::new(PrewarmState::Unloaded),
-            live: OnceLock::new(),
-            prev_live: OnceLock::new(),
+            live: LiveSlot::new(),
+            prev_live: LiveSlot::new(),
+            recycle_asked: AtomicBool::new(false),
             write_lock: Mutex::new(()),
             write_seq: AtomicU64::new(0),
             min_preserve_bytes: AtomicU64::new(0),
@@ -826,7 +965,7 @@ impl Domain {
         if !self.is_graphics || self.dir.is_none() {
             return false;
         }
-        if self.live.get().is_none() {
+        if !self.live.opened() {
             let mut prewarm = self.prewarm.lock().unwrap_or_else(|e| e.into_inner());
             self.load_file_into_prewarm(&mut prewarm, None);
         }
@@ -839,10 +978,10 @@ impl Domain {
             .contains(key)
     }
 
-    fn open(&self, device: &ID3D12Device) -> Option<&LiveLibrary> {
+    fn open(&self, device: &ID3D12Device) -> Option<Arc<LiveLibrary>> {
         self.dir.as_ref()?;
         self.live
-            .get_or_init(|| {
+            .get_or_open(|| {
                 let device1 = match device.cast::<ID3D12Device1>() {
                     Ok(d) => d,
                     Err(e) => {
@@ -894,7 +1033,7 @@ impl Domain {
                                 Some(LiveLibrary {
                                     lib1,
                                     lib,
-                                    _backing: Some(backing),
+                                    backing: Some(Arc::new(backing)),
                                 })
                             }
                             Err((e, heap_err, d3d_blob_len)) => {
@@ -934,7 +1073,6 @@ impl Domain {
                     }
                 }
             })
-            .as_ref()
     }
 
     fn preserve_refused_on_disk(&self) -> String {
@@ -980,7 +1118,7 @@ impl Domain {
                 Some(LiveLibrary {
                     lib1,
                     lib,
-                    _backing: None,
+                    backing: None,
                 })
             }
             Err(e) => {
@@ -1051,20 +1189,20 @@ impl Domain {
         if self.dir.is_none() {
             return;
         }
-        if self.live.get().is_none() {
+        if !self.live.opened() {
             let mut prewarm = self.prewarm.lock().unwrap_or_else(|e| e.into_inner());
             self.load_file_into_prewarm(&mut prewarm, None);
         }
-        if self.prev_live.get().is_none() {
+        if !self.prev_live.opened() {
             let mut prev = self.prev_prewarm.lock().unwrap_or_else(|e| e.into_inner());
             self.load_prev_into_prewarm(&mut prev);
         }
     }
 
-    fn open_prev(&self, device: &ID3D12Device) -> Option<&LiveLibrary> {
+    fn open_prev(&self, device: &ID3D12Device) -> Option<Arc<LiveLibrary>> {
         self.dir.as_ref()?;
         self.prev_live
-            .get_or_init(|| {
+            .get_or_open(|| {
                 let device1 = device.cast::<ID3D12Device1>().ok()?;
                 let prewarm_state = {
                     let mut prev = self.prev_prewarm.lock().unwrap_or_else(|e| e.into_inner());
@@ -1090,7 +1228,7 @@ impl Domain {
                                 Some(LiveLibrary {
                                     lib1,
                                     lib,
-                                    _backing: Some(backing),
+                                    backing: Some(Arc::new(backing)),
                                 })
                             }
                             Err((e, heap_err, d3d_blob_len)) => {
@@ -1113,7 +1251,6 @@ impl Domain {
                     _ => None,
                 }
             })
-            .as_ref()
     }
 
     fn has_stored_primary(&self, name_id: &[u8; 16]) -> bool {
@@ -1256,15 +1393,17 @@ impl Domain {
 
     fn flush(&self) {
         let Some(dir) = &self.dir else { return };
-        if !self.is_dirty() {
+        if !self.is_dirty() && !self.recycle_asked.load(Ordering::Acquire) {
             return;
         }
-        let Some(Some(live)) = self.live.get() else {
+        let Some(live) = self.live.current() else {
             return;
         };
 
         let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.is_dirty() {
+        let recycle = self.recycle_asked.swap(false, Ordering::AcqRel);
+        let dirty = self.is_dirty();
+        if !dirty && !recycle {
             return;
         }
 
@@ -1282,8 +1421,10 @@ impl Domain {
         let mut buf = vec![0u8; est_size];
 
         // Snapshot serialized library + indexes under exclusive serialize_gate,
-        // then drop the gate BEFORE hashing or touching disk.
-        let (d3d_blob, stored_vec, warm_vec, warm_stamp) = {
+        // then drop the gate BEFORE hashing or touching disk. A recycle puts the library
+        // made again from these bytes in place under the same gate, so no
+        // `StorePipeline` lands in the old library after its bytes were taken.
+        let (d3d_blob, stored_vec, warm_vec, warm_stamp, retired) = {
             let _gate = self
                 .serialize_gate
                 .write()
@@ -1304,6 +1445,12 @@ impl Domain {
                     return;
                 }
             }
+            let backing = Arc::new(LibraryBacking::Owned(buf));
+            let retired = if recycle {
+                self.recycle_primary(&live, &backing)
+            } else {
+                None
+            };
             let stored_vec: Vec<[u8; 16]> = self
                 .stored_names
                 .read()
@@ -1319,13 +1466,41 @@ impl Domain {
                 .copied()
                 .collect();
             let warm_stamp = self.effective_warm_stamp(None);
-            self.dirty.store(false, Ordering::Release);
-            self.dirty_stores.store(0, Ordering::Release);
-            self.last_flush_ms.store(crate::host::now_ms().max(1), Ordering::Release);
-            (buf, stored_vec, warm_vec, warm_stamp)
+            if dirty {
+                self.dirty.store(false, Ordering::Release);
+                self.dirty_stores.store(0, Ordering::Release);
+                self.last_flush_ms.store(crate::host::now_ms().max(1), Ordering::Release);
+            }
+            (backing, stored_vec, warm_vec, warm_stamp, retired)
         };
+        drop(live);
+        if recycle {
+            let prev_retired = self.recycle_prev();
+            let recycled = retired.is_some() || prev_retired.is_some();
+            if recycled {
+                tracing::info!(
+                    domain = self.kind_name,
+                    primary = retired.is_some(),
+                    prev = prev_retired.is_some(),
+                    mb = format_args!("{:.1}", d3d_blob.d3d_blob().len() as f64 / 1e6),
+                    "pipeline library: recycled; PSOs only the old library held (superseded, evicted, warmed) are let go"
+                );
+            }
+            // Every PSO a recorded list names holds its own reference
+            // (`crate::host::HostList::keep`); the retirement waits for the
+            // submissions running now all the same.
+            if let Some(old) = retired {
+                crate::host::retire(old);
+            }
+            if let Some(old) = prev_retired {
+                crate::host::retire(old);
+            }
+        }
+        if !dirty {
+            return;
+        }
 
-        let prepared = prepare_library(&d3d_blob, &stored_vec, &warm_vec, warm_stamp);
+        let prepared = prepare_library(d3d_blob.d3d_blob(), &stored_vec, &warm_vec, warm_stamp);
         let total_len = prepared.total_len;
         let min_preserve = self.min_preserve_bytes.load(Ordering::Acquire);
         if min_preserve > 0 {
@@ -1360,6 +1535,41 @@ impl Domain {
         }
     }
 
+    /// Under `serialize_gate.write()`: puts a library made from `backing`
+    /// (the bytes `live` serialized to just now) in place of `live`, handing
+    /// back the old one. `None`: `live` was replaced already or the driver
+    /// refused its own bytes (the old library stays, as before a recycle).
+    fn recycle_primary(&self, live: &Arc<LiveLibrary>, backing: &Arc<LibraryBacking>) -> Option<Arc<LiveLibrary>> {
+        if !self.live.current().is_some_and(|now| Arc::ptr_eq(&now, live)) {
+            return None;
+        }
+        let next = match remake_library(&live.lib, backing) {
+            Ok(next) => next,
+            Err(e) => {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        domain = self.kind_name,
+                        error = %e,
+                        "pipeline library: recycle refused, the live library is kept (said once)"
+                    );
+                }
+                return None;
+            }
+        };
+        self.live.replace(next)
+    }
+
+    /// Puts a library made again from the `.prev` file's bytes in place of
+    /// the open one. Nothing is stored into it, so its bytes are the same.
+    fn recycle_prev(&self) -> Option<Arc<LiveLibrary>> {
+        let old = self.prev_live.current()?;
+        let backing = old.backing.clone()?;
+        let next = remake_library(&old.lib, &backing).ok()?;
+        drop(old);
+        self.prev_live.replace(next)
+    }
+
     #[cfg(test)]
     fn write_atomic(&self, dir: &Path, encoded: &[u8]) -> std::io::Result<()> {
         self.write_atomic_with(dir, |file| file.write_all(encoded))
@@ -1369,12 +1579,12 @@ impl Domain {
         &self,
         dir: &Path,
         prepared: PreparedLibrary,
-        d3d_blob: Vec<u8>,
+        d3d_blob: Arc<LibraryBacking>,
     ) -> std::io::Result<()> {
         self.write_atomic_with(dir, move |file| {
             let mut writer = BufWriter::with_capacity(1 << 20, file);
             writer.write_all(&prepared.header)?;
-            writer.write_all(&d3d_blob)?;
+            writer.write_all(d3d_blob.d3d_blob())?;
             drop(d3d_blob);
             for entry in &prepared.sorted_stored {
                 writer.write_all(entry)?;
@@ -1611,6 +1821,71 @@ fn flush_periodic() {
     }
 }
 
+/// PSOs the layer let go of since the last recycle: superseded by a
+/// rolling upgrade, replaced, evicted for residency, or warmed and dropped.
+/// Each is still held by the library that stored or loaded it ([`LiveSlot`]).
+static LET_GO: AtomicU64 = AtomicU64::new(0);
+/// `crate::host::now_ms` at the last recycle asked; 0: none yet.
+static LAST_RECYCLE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// PSOs let go between two recycles in the ordinary course.
+pub(super) const RECYCLE_MIN_LET_GO: u64 = 1024;
+/// PSOs let go between two recycles while the card's memory is short
+/// (`crate::cardmem::pressure`) or once a rolling upgrade completes.
+pub(super) const RECYCLE_PRESSURE_MIN_LET_GO: u64 = 64;
+/// The least time between two recycles in the ordinary course: each
+/// serializes the whole library (as a periodic flush does).
+pub(super) const RECYCLE_MIN_INTERVAL_MS: u64 = 60_000;
+/// The least time between two recycles under pressure or when asked.
+pub(super) const RECYCLE_PRESSURE_INTERVAL_MS: u64 = 15_000;
+
+/// The layer let go of `n` PSOs: once a library recycle lets go of them
+/// too, their memory on the card is freed ([`LiveSlot`]).
+pub(crate) fn note_let_go(n: u64) {
+    LET_GO.fetch_add(n, Ordering::Relaxed);
+}
+
+/// Whether a recycle is due with `let_go` PSOs let go since the last one,
+/// `since_ms` after it, the card's memory short (`pressure`) or a recycle
+/// asked for (`urgent`, a rolling upgrade's end).
+pub(super) fn recycle_due(let_go: u64, since_ms: u64, pressure: bool, urgent: bool) -> bool {
+    if pressure || urgent {
+        let_go >= RECYCLE_PRESSURE_MIN_LET_GO && since_ms >= RECYCLE_PRESSURE_INTERVAL_MS
+    } else {
+        let_go >= RECYCLE_MIN_LET_GO && since_ms >= RECYCLE_MIN_INTERVAL_MS
+    }
+}
+
+/// Asks the flush thread to recycle both libraries when [`recycle_due`];
+/// called once a second by the host's sweep (`urgent` false) and when a
+/// rolling upgrade completes (`urgent` true).
+pub(crate) fn recycle_soon(urgent: bool) {
+    let Some(Some(b)) = BACKEND.get() else { return };
+    let let_go = LET_GO.load(Ordering::Relaxed);
+    if let_go == 0 {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let last = LAST_RECYCLE_MS.load(Ordering::Relaxed);
+    let since = if last == 0 { u64::MAX } else { now.saturating_sub(last) };
+    let pressure = !urgent && crate::cardmem::pressure();
+    if !recycle_due(let_go, since, pressure, urgent) {
+        return;
+    }
+    LAST_RECYCLE_MS.store(now.max(1), Ordering::Relaxed);
+    LET_GO.fetch_sub(let_go, Ordering::Relaxed);
+    tracing::debug!(let_go, pressure, urgent, "pipeline library: recycle asked");
+    b.compute.recycle_asked.store(true, Ordering::Release);
+    b.graphics.recycle_asked.store(true, Ordering::Release);
+    flush_soon();
+}
+
+fn any_recycle_asked() -> bool {
+    BACKEND.get().and_then(Option::as_ref).is_some_and(|b| {
+        b.compute.recycle_asked.load(Ordering::Acquire) || b.graphics.recycle_asked.load(Ordering::Acquire)
+    })
+}
+
 fn enqueue_background_flush(all_domains: bool) {
     static FLUSH_ALL_REQUESTED: AtomicBool = AtomicBool::new(false);
     static SENDER: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
@@ -1663,7 +1938,7 @@ fn enqueue_background_flush(all_domains: bool) {
 }
 
 pub(crate) fn flush_soon() {
-    if !any_dirty() {
+    if !any_dirty() && !any_recycle_asked() {
         return;
     }
     enqueue_background_flush(true);
@@ -1772,10 +2047,10 @@ pub(super) fn try_load_existing_only(
         domain,
         &name_id,
         name,
-        || load_from_live(live, &name_w, load).ok(),
+        || load_from_live(&live, &name_w, load).ok(),
         || {
             let prev_live = domain.open_prev(device)?;
-            load_from_live(prev_live, &name_w, load).ok()
+            load_from_live(&prev_live, &name_w, load).ok()
         },
         read_legacy_blob,
         |blob| create_with_blob(blob).ok(),
@@ -1864,7 +2139,7 @@ pub(super) fn execute_with_library(
         let began = Instant::now();
         let loaded = {
             let _call = super::blobs::call("load", name);
-            load_from_live(live, &name_w, load)
+            load_from_live(&live, &name_w, load)
         };
         match loaded {
             Ok(pso) => {
@@ -1894,12 +2169,12 @@ pub(super) fn execute_with_library(
         let began = Instant::now();
         let loaded = {
             let _call = super::blobs::call("load", name);
-            load_from_live(prev_live, &name_w, load)
+            load_from_live(&prev_live, &name_w, load)
         };
         match loaded {
             Ok(pso) => {
                 // Lazily migrate live entry from `.prev.plib` into compact primary `.plib`.
-                let stored = store_pipeline(&live.lib, &name_id, &name_w, &pso, domain);
+                let stored = store_pipeline(&name_id, &name_w, &pso, domain);
                 if stored && let Some(pk) = pending_key {
                     domain.record_warm_key(pk);
                 }
@@ -1930,7 +2205,7 @@ pub(super) fn execute_with_library(
             };
             match made {
                 Ok(pso) => {
-                    let stored = store_pipeline(&live.lib, &name_id, &name_w, &pso, domain);
+                    let stored = store_pipeline(&name_id, &name_w, &pso, domain);
                     if stored && let Some(pk) = pending_key {
                         domain.record_warm_key(pk);
                     }
@@ -1958,7 +2233,7 @@ pub(super) fn execute_with_library(
         create(None)?
     };
     let elapsed = began.elapsed();
-    let stored = store_pipeline(&live.lib, &name_id, &name_w, &pso, domain);
+    let stored = store_pipeline(&name_id, &name_w, &pso, domain);
     if stored && let Some(pk) = pending_key {
         domain.record_warm_key(pk);
     }
@@ -1973,7 +2248,6 @@ pub(super) fn execute_with_library(
 }
 
 fn store_pipeline(
-    lib: &ID3D12PipelineLibrary,
     name_id: &[u8; 16],
     name_w: &[u16; 33],
     pso: &ID3D12PipelineState,
@@ -1992,8 +2266,14 @@ fn store_pipeline(
     if domain.has_stored_primary(name_id) {
         return true;
     }
+    // The library live now, not the one the caller loaded with: a recycle
+    // puts a new one in place under `serialize_gate.write()`, and a store
+    // into the old one after that would be recorded but never serialized.
+    let Some(live) = domain.live.current() else {
+        return false;
+    };
     // SAFETY: `name_w` is NUL-terminated UTF-16 and `pso` is a live COM object.
-    match unsafe { lib.StorePipeline(PCWSTR(name_w.as_ptr()), pso) } {
+    match unsafe { live.lib.StorePipeline(PCWSTR(name_w.as_ptr()), pso) } {
         Ok(()) => {
             domain.record_stored(*name_id);
             true

@@ -1466,3 +1466,212 @@ fn periodic_flush_checks_each_domain_independently() {
     assert!(backend.compute.periodic_flush_due(10_000));
     assert!(!backend.graphics.periodic_flush_due(10_000));
 }
+
+#[test]
+fn a_recycled_slot_lets_go_of_what_only_the_old_library_held() {
+    use std::sync::Weak;
+
+    // A model of a native pipeline library: it holds every PSO stored into it
+    // or loaded from it until the library itself goes.
+    struct Library {
+        held: Mutex<Vec<Arc<String>>>,
+    }
+    impl Library {
+        fn load(&self, pso: &Arc<String>) -> Arc<String> {
+            self.held.lock().unwrap().push(Arc::clone(pso));
+            Arc::clone(pso)
+        }
+    }
+
+    let slot: LiveSlot<Library> = LiveSlot::new();
+    assert!(!slot.opened());
+    assert!(slot.current().is_none());
+    let lib = slot.get_or_open(|| Some(Library { held: Mutex::new(Vec::new()) })).unwrap();
+    assert!(slot.opened());
+
+    // The old-generation PSO a rolling upgrade served first, loaded from the library.
+    let old_gen: Arc<String> = Arc::new("old-gen".to_owned());
+    let weak_old: Weak<String> = Arc::downgrade(&old_gen);
+    let made = lib.load(&old_gen);
+    drop(old_gen);
+    drop(lib);
+
+    // The upgrade swaps the pipeline's PSO: the layer lets go of the old one...
+    let in_flight = Arc::clone(&made); // a recorded list's own hold
+    drop(made);
+    // ...but the library still holds it: nothing on the card is freed.
+    assert!(weak_old.upgrade().is_some());
+
+    // A caller in the middle of a load holds the old library across the recycle.
+    let caller = slot.current().unwrap();
+    let old = slot.replace(Library { held: Mutex::new(Vec::new()) }).unwrap();
+    assert!(Arc::ptr_eq(&old, &caller));
+    assert!(!Arc::ptr_eq(&slot.current().unwrap(), &caller));
+    drop(old);
+    assert!(weak_old.upgrade().is_some(), "the caller's library still holds it");
+    drop(caller);
+    assert!(weak_old.upgrade().is_some(), "the recorded list still names it");
+    drop(in_flight);
+    assert!(weak_old.upgrade().is_none(), "let go once nothing names it");
+
+    // A failed open stays closed, and a closed slot is never replaced.
+    let closed: LiveSlot<Library> = LiveSlot::new();
+    assert!(closed.get_or_open(|| None).is_none());
+    assert!(closed.opened());
+    assert!(closed.get_or_open(|| panic!("opened once")).is_none());
+    assert!(closed.replace(Library { held: Mutex::new(Vec::new()) }).is_none());
+
+    // `take` empties an open slot (the domain's drop).
+    assert!(slot.take().is_some());
+    assert!(!slot.opened());
+}
+
+#[test]
+fn recycles_follow_let_go_pipelines_and_come_sooner_under_pressure() {
+    // Nothing let go: never.
+    assert!(!recycle_due(0, u64::MAX, true, true));
+    // The ordinary course: a batch of let-go PSOs, and a minute between recycles.
+    assert!(!recycle_due(RECYCLE_MIN_LET_GO - 1, u64::MAX, false, false));
+    assert!(recycle_due(RECYCLE_MIN_LET_GO, u64::MAX, false, false));
+    assert!(!recycle_due(RECYCLE_MIN_LET_GO, RECYCLE_MIN_INTERVAL_MS - 1, false, false));
+    assert!(recycle_due(RECYCLE_MIN_LET_GO, RECYCLE_MIN_INTERVAL_MS, false, false));
+    // The card short of memory, or a rolling upgrade's end: fewer and sooner.
+    for (pressure, urgent) in [(true, false), (false, true)] {
+        assert!(!recycle_due(RECYCLE_PRESSURE_MIN_LET_GO - 1, u64::MAX, pressure, urgent));
+        assert!(recycle_due(RECYCLE_PRESSURE_MIN_LET_GO, RECYCLE_PRESSURE_INTERVAL_MS, pressure, urgent));
+        assert!(!recycle_due(RECYCLE_PRESSURE_MIN_LET_GO, RECYCLE_PRESSURE_INTERVAL_MS - 1, pressure, urgent));
+    }
+    // A 6,312-pipeline rolling upgrade asks for a handful of recycles, not thousands.
+    const { assert!(RECYCLE_MIN_LET_GO >= 512 && RECYCLE_PRESSURE_INTERVAL_MS >= 10_000) };
+}
+
+/// A COM object whose last release is seen: given to a PSO as private
+/// data, it goes when the runtime destroys the PSO.
+#[repr(C)]
+struct Sentinel {
+    methods: &'static SentinelMethods,
+    refs: AtomicUsize,
+    gone: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[repr(C)]
+struct SentinelMethods {
+    query: unsafe extern "system" fn(*mut std::ffi::c_void, *const windows::core::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT,
+    add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+}
+
+static SENTINEL_METHODS: SentinelMethods = SentinelMethods {
+    query: sentinel_query,
+    add_ref: sentinel_add_ref,
+    release: sentinel_release,
+};
+
+unsafe extern "system" fn sentinel_query(
+    this: *mut std::ffi::c_void,
+    iid: *const windows::core::GUID,
+    out: *mut *mut std::ffi::c_void,
+) -> windows::core::HRESULT {
+    // SAFETY: COM contract: `out` and `iid` are valid pointers.
+    unsafe {
+        if *iid == windows::core::IUnknown::IID {
+            sentinel_add_ref(this);
+            *out = this;
+            windows::core::HRESULT(0)
+        } else {
+            *out = std::ptr::null_mut();
+            windows::Win32::Foundation::E_NOINTERFACE
+        }
+    }
+}
+
+unsafe extern "system" fn sentinel_add_ref(this: *mut std::ffi::c_void) -> u32 {
+    // SAFETY: `this` is a live `Sentinel`.
+    let s = unsafe { &*this.cast::<Sentinel>() };
+    s.refs.fetch_add(1, Ordering::AcqRel) as u32 + 1
+}
+
+unsafe extern "system" fn sentinel_release(this: *mut std::ffi::c_void) -> u32 {
+    // SAFETY: `this` is a live `Sentinel` made by `Box::into_raw`.
+    let left = unsafe { &*this.cast::<Sentinel>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if left == 0 {
+        // SAFETY: the last reference: made by `Box::into_raw`.
+        let s = unsafe { Box::from_raw(this.cast::<Sentinel>()) };
+        s.gone.store(true, Ordering::Release);
+    }
+    left as u32
+}
+
+#[test]
+#[ignore = "requires a native Windows D3D12 hardware adapter with persistent identity"]
+fn native_library_holds_a_let_go_pso_until_it_is_recycled() {
+    let (device, identity) = select_high_perf_hardware_device();
+    let root = host::root_signature_from_params(
+        &device,
+        &[host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)],
+    )
+    .unwrap();
+    let cs_code = host::compile(CS_SOURCE, s!("main"), s!("cs_5_1")).unwrap();
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: `root` outlives `desc`; `ManuallyDrop` never releases it.
+        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs_code.as_ptr().cast(), BytecodeLength: cs_code.len() },
+        ..Default::default()
+    };
+    let name = blob_name("compute", b"u0", &[&cs_code], "recycle");
+    let id = parse_hex_key_16(&name).unwrap();
+    let scratch = Scratch::new("hw-recycle");
+    let backend = LibraryBackend::new(Some(blobs::native_windows_dir(&scratch.0, identity)), Some(None));
+
+    let out = execute_with_library(
+        &backend,
+        id,
+        &name,
+        "compute",
+        &LibraryLoad::Compute(&device, &desc),
+        false,
+        None,
+        || Found::Absent,
+        // SAFETY: `desc` references a live root signature and bytecode.
+        |_| unsafe { device.CreateComputePipelineState(&desc) },
+    )
+    .unwrap();
+    let LibraryOutcome::Compiled { pso, .. } = out else { panic!("expected a cold compile") };
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sentinel = Box::into_raw(Box::new(Sentinel {
+        methods: &SENTINEL_METHODS,
+        refs: AtomicUsize::new(1),
+        gone: Arc::clone(&gone),
+    }));
+    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x0c1e_5a7d_2b9f_4e61_a3d4_7f80_91b2_c3d4);
+    // SAFETY: a COM object of ours; the `IUnknown` owns the reference it was made with.
+    let unknown = unsafe { windows::core::IUnknown::from_raw(sentinel.cast()) };
+    // SAFETY: a plain call on a live PSO; the runtime takes its own reference.
+    unsafe { pso.SetPrivateDataInterface(&KEY, &unknown) }.unwrap();
+    drop(unknown);
+
+    // The layer lets go of its last public reference: the library still holds it.
+    drop(pso);
+    assert!(!gone.load(Ordering::Acquire), "the library holds a stored PSO past its last public release");
+
+    backend.compute.recycle_asked.store(true, Ordering::Release);
+    backend.compute.flush();
+    assert!(!backend.compute.recycle_asked.load(Ordering::Acquire));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !gone.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(gone.load(Ordering::Acquire), "a recycle lets go of the PSO only the old library held");
+
+    // The recycled library still has it: loaded with no compile.
+    let again = try_load_existing_only(
+        &backend,
+        id,
+        &name,
+        "compute",
+        &LibraryLoad::Compute(&device, &desc),
+        || Found::Absent,
+        |_| panic!("no compile after a recycle"),
+    );
+    assert!(again.is_some());
+}
