@@ -2283,10 +2283,11 @@ fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, c
 }
 
 /// A kind of root argument a bind sends a host list ([`Sent`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 enum Arg {
     Srv = 1,
+    RtasSrv,
     Cbv,
     Uav,
     Table,
@@ -2429,6 +2430,11 @@ impl Sent {
         !self.batch.is_empty()
     }
 
+    #[inline]
+    fn batch_matches(&self, list_id: u64, compute: bool, pso: usize) -> bool {
+        self.batch.list_id == list_id && self.batch.compute == compute && self.batch.pso == pso
+    }
+
     fn begin_capture(&mut self) {
         self.staged.clear();
         self.capturing = true;
@@ -2506,7 +2512,8 @@ impl Sent {
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
         let table = kind == Arg::Table;
-        if self.capturing && !table {
+        let flush_only = matches!(kind, Arg::Table | Arg::RtasSrv);
+        if self.capturing && !flush_only {
             self.staged.descs.push((param, kind, value));
             return;
         }
@@ -2515,7 +2522,7 @@ impl Sent {
             add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
             return;
         }
-        if table && !self.batch.is_empty() {
+        if flush_only && !self.batch.is_empty() {
             self.flush_batch(list);
         }
         let had = self.at(compute, param);
@@ -2525,8 +2532,8 @@ impl Sent {
         // SAFETY: the caller's.
         unsafe {
             match (kind, compute) {
-                (Arg::Srv, false) => l.SetGraphicsRootShaderResourceView(param, value),
-                (Arg::Srv, true) => l.SetComputeRootShaderResourceView(param, value),
+                (Arg::Srv | Arg::RtasSrv, false) => l.SetGraphicsRootShaderResourceView(param, value),
+                (Arg::Srv | Arg::RtasSrv, true) => l.SetComputeRootShaderResourceView(param, value),
                 (Arg::Cbv, false) => l.SetGraphicsRootConstantBufferView(param, value),
                 (Arg::Cbv, true) => l.SetComputeRootConstantBufferView(param, value),
                 (Arg::Uav, false) => l.SetGraphicsRootUnorderedAccessView(param, value),
@@ -2646,157 +2653,42 @@ impl Sent {
             return;
         }
 
-        // Verify uniform parameter layout across all buffered draws (always true for
-        // same PSO unless a draw conditionally skipped a null CBV).
-        let d0 = &batch.draws[0];
-        let cs0 = &batch.const_spans[d0.const_span_start..d0.const_span_start + d0.const_span_len];
-        let ds0 = &batch.descs[d0.desc_start..d0.desc_start + d0.desc_len];
-        let no_dup_params = |cs: &[(u32, usize, usize)], ds: &[(u32, Arg, u64)]| {
-            let mut seen = 0u64;
-            for &(p, _, _) in cs {
-                if p >= 64 || (seen & (1u64 << p)) != 0 {
-                    return false;
-                }
-                seen |= 1u64 << p;
-            }
-            for &(p, _, _) in ds {
-                if p >= 64 || (seen & (1u64 << p)) != 0 {
-                    return false;
-                }
-                seen |= 1u64 << p;
-            }
-            true
-        };
-        let uniform = no_dup_params(cs0, ds0)
-            && batch.draws[1..].iter().all(|d| {
-                if d.const_span_len != d0.const_span_len || d.desc_len != d0.desc_len {
-                    return false;
-                }
-                let cs = &batch.const_spans[d.const_span_start..d.const_span_start + d.const_span_len];
-                let ds = &batch.descs[d.desc_start..d.desc_start + d.desc_len];
-                cs.iter().zip(cs0.iter()).all(|(a, b)| a.0 == b.0 && a.2 == b.2)
-                    && ds.iter().zip(ds0.iter()).all(|(a, b)| a.0 == b.0 && a.1 == b.1)
-            });
-
         let mut indirect_ok = false;
-        if uniform && let (Some(root), Some(host)) = (batch.root.as_ref(), crate::host::host()) {
-            // Identify which descriptors and which constant dword subranges actually vary.
-            // Place 8-byte GPU VA descriptors FIRST so every u64 field is naturally 8-byte aligned.
-            let mut var_descs: Vec<usize> = Vec::new();
-            let mut args: Vec<crate::host::BatchArg> = Vec::new();
-            let mut byte_len: u32 = 0;
-
-            for (di, &(param, arg_kind, gpu0)) in ds0.iter().enumerate() {
-                let varies = batch.draws[1..]
-                    .iter()
-                    .any(|d| batch.descs[d.desc_start + di].2 != gpu0);
-                if varies {
-                    var_descs.push(di);
-                    let arg = match arg_kind {
-                        Arg::Cbv => crate::host::BatchArg::Cbv { param },
-                        Arg::Srv => crate::host::BatchArg::Srv { param },
-                        Arg::Uav => crate::host::BatchArg::Uav { param },
-                        _ => unreachable!(),
-                    };
-                    args.push(arg);
-                    byte_len += 8;
-                } else {
-                    // Invariant across the whole batch: set once before ExecuteIndirect.
-                    unsafe { self.set(list, compute, param, arg_kind, gpu0) };
-                }
-            }
-
-            // `(const_idx, dest_offset, count)` for each varying constant range.
-            let mut var_consts: Vec<(usize, usize, usize)> = Vec::new();
-            for (ci, &(param, start0, len0)) in cs0.iter().enumerate() {
-                let w0 = &batch.const_words[start0..start0 + len0];
-                let mut lo = len0;
-                let mut hi = 0usize;
-                for d in &batch.draws[1..] {
-                    let (_, s, l) = batch.const_spans[d.const_span_start + ci];
-                    let w = &batch.const_words[s..s + l];
-                    if let Some((f, r)) = minimal_const_diff(w0, w) {
-                        lo = lo.min(f);
-                        hi = hi.max(r);
-                    }
-                }
-                if lo > hi {
-                    // Constant parameter is completely invariant across the batch: emit once.
-                    unsafe { self.constants(list, compute, param, w0) };
-                } else {
-                    // If only a subrange varies, make sure the invariant prefix/suffix dwords are set.
-                    if lo > 0 || hi + 1 < len0 {
-                        unsafe { self.constants(list, compute, param, w0) };
-                    }
-                    let count = hi - lo + 1;
-                    var_consts.push((ci, lo, count));
-                    args.push(crate::host::BatchArg::Constant {
-                        param,
-                        dest_offset: lo as u32,
-                        count: count as u32,
-                    });
-                    byte_len += (count as u32) * 4;
-                }
-            }
-
-            // Trailing action argument: DISPATCH_MESH (12 B) or DISPATCH (12 B).
-            byte_len += 12;
-            // Align stride to 8 bytes if any 8-byte VA descriptor is present (4-byte otherwise).
-            let stride = if !var_descs.is_empty() {
-                byte_len.next_multiple_of(8)
-            } else {
-                byte_len
-            };
-            let total_bytes = u64::from(stride) * (n as u64);
-
-            if let Some(sig) = host.batch_signature(root, kind, &args, stride)
+        if let Some(plan) = plan_batch(&batch)
+            && let (Some(root), Some(host)) = (batch.root.as_ref(), crate::host::host())
+        {
+            let total_bytes = u64::from(plan.stride) * (n as u64);
+            if let Some(sig) = host.batch_signature(root, kind, &plan.args, plan.stride)
                 && let Some((buf, offset, _, dst_ptr)) = list.scratch_view(total_bytes)
             {
-                let stride_usize = stride as usize;
-                // SAFETY: `dst_ptr` points to `total_bytes` of mapped write-combined scratch memory.
-                unsafe {
-                    for (draw_idx, draw) in batch.draws.iter().enumerate() {
-                        let mut p = dst_ptr.add(draw_idx * stride_usize);
-                        for &di in &var_descs {
-                            let gpu = batch.descs[draw.desc_start + di].2;
-                            std::ptr::copy_nonoverlapping(gpu.to_ne_bytes().as_ptr(), p, 8);
-                            p = p.add(8);
-                        }
-                        for &(ci, lo, count) in &var_consts {
-                            let (_, s, _) = batch.const_spans[draw.const_span_start + ci];
-                            let src = batch.const_words.as_ptr().add(s + lo).cast::<u8>();
-                            std::ptr::copy_nonoverlapping(src, p, count * 4);
-                            p = p.add(count * 4);
-                        }
-                        let g = match kind {
-                            crate::host::BatchKind::DispatchMesh => [draw.groups[0], 1, 1],
-                            crate::host::BatchKind::Dispatch => draw.groups,
-                        };
-                        std::ptr::copy_nonoverlapping(g.as_ptr().cast::<u8>(), p, 12);
-                    }
+                // Emit invariant root views & constants (plus initializers for partial
+                // constant subranges) only after signature and scratch allocation succeed.
+                for &(param, arg_kind, gpu0) in &plan.inv_descs {
+                    // SAFETY: list/root signature active for this batch.
+                    unsafe { self.set(list, compute, param, arg_kind, gpu0) };
                 }
+                for &(param, start0, len0) in &plan.inv_consts {
+                    // SAFETY: list/root signature active for this batch.
+                    unsafe { self.constants(list, compute, param, &batch.const_words[start0..start0 + len0]) };
+                }
+                for &(param, start0, len0) in &plan.prefix_consts {
+                    // SAFETY: list/root signature active for this batch.
+                    unsafe { self.constants(list, compute, param, &batch.const_words[start0..start0 + len0]) };
+                }
+                // SAFETY: `dst_ptr` points to `total_bytes` of mapped write-combined scratch memory.
+                let out = unsafe { std::slice::from_raw_parts_mut(dst_ptr, total_bytes as usize) };
+                pack_batch_records(&batch, &plan, kind, out);
                 list.keep(&sig);
                 // SAFETY: open list, live signature & scratch upload buffer in GENERIC_READ state.
                 unsafe {
                     list.list.ExecuteIndirect(&sig, n as u32, &*buf, offset, None, 0);
                 }
                 list.note_gpu_work();
-
-                // Sync `self.had` to the last draw's root argument values so subsequent
-                // non-batched or batched draws keep exact root-state tracking.
-                let last = &batch.draws[n - 1];
-                for &(param, start, len) in
-                    &batch.const_spans[last.const_span_start..last.const_span_start + last.const_span_len]
-                {
-                    let had = self.at(compute, param);
-                    had.kind = Arg::Constants as u8;
-                    had.words.clear();
-                    had.words.extend_from_slice(&batch.const_words[start..start + len]);
-                }
-                for &(param, arg_kind, gpu) in &batch.descs[last.desc_start..last.desc_start + last.desc_len] {
-                    let had = self.at(compute, param);
-                    (had.kind, had.value) = (arg_kind as u8, gpu);
-                }
+                // Per D3D12 spec (IndirectDrawing "State leakage"), ExecuteIndirect resets
+                // every root constant it modifies to 0 and every root CBV/SRV/UAV it modifies
+                // to NULL. Forget every varying parameter so subsequent draws never elide a
+                // root bind against stale state; untouched invariant parameters stay valid.
+                self.invalidate_after_indirect(compute, &plan);
                 indirect_ok = true;
             }
         }
@@ -2808,6 +2700,214 @@ impl Sent {
         self.batch = batch;
         self.batch.clear();
         self.capturing = was_capturing;
+    }
+
+    /// Invalidates cached root-argument tracking for every root parameter
+    /// modified by an `ExecuteIndirect` command signature (D3D12 resets modified
+    /// root constants to 0 and modified root descriptors to NULL on return).
+    fn invalidate_after_indirect(&mut self, compute: bool, plan: &BatchPlan) {
+        for v in &plan.varying {
+            self.forget(compute, v.param());
+        }
+    }
+}
+
+/// One root argument that varies across draws in a [`DrawBatch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VaryingArg {
+    Desc {
+        param: u32,
+        di: usize,
+        arg: crate::host::BatchArg,
+    },
+    Const {
+        param: u32,
+        ci: usize,
+        lo: usize,
+        count: usize,
+        arg: crate::host::BatchArg,
+    },
+}
+
+impl VaryingArg {
+    #[inline]
+    fn param(&self) -> u32 {
+        match *self {
+            VaryingArg::Desc { param, .. } | VaryingArg::Const { param, .. } => param,
+        }
+    }
+
+    #[inline]
+    fn batch_arg(&self) -> crate::host::BatchArg {
+        match *self {
+            VaryingArg::Desc { arg, .. } | VaryingArg::Const { arg, .. } => arg,
+        }
+    }
+
+    #[inline]
+    fn byte_len(&self) -> u32 {
+        match *self {
+            VaryingArg::Desc { .. } => 8,
+            VaryingArg::Const { count, .. } => (count as u32) * 4,
+        }
+    }
+}
+
+/// D3D12-spec-compliant `ExecuteIndirect` plan for a [`DrawBatch`]: varying root
+/// arguments are strictly sorted by ascending `RootParameterIndex` and tightly
+/// packed in the indirect argument buffer.
+struct BatchPlan {
+    inv_descs: Vec<(u32, Arg, u64)>,
+    inv_consts: Vec<(u32, usize, usize)>,
+    prefix_consts: Vec<(u32, usize, usize)>,
+    varying: Vec<VaryingArg>,
+    args: Vec<crate::host::BatchArg>,
+    stride: u32,
+}
+
+fn plan_batch(batch: &DrawBatch) -> Option<BatchPlan> {
+    if batch.draws.len() < 2 {
+        return None;
+    }
+    let d0 = &batch.draws[0];
+    let cs0 = &batch.const_spans[d0.const_span_start..d0.const_span_start + d0.const_span_len];
+    let ds0 = &batch.descs[d0.desc_start..d0.desc_start + d0.desc_len];
+    let mut seen = 0u64;
+    for &(p, _, _) in cs0 {
+        if p >= 64 || (seen & (1u64 << p)) != 0 {
+            return None;
+        }
+        seen |= 1u64 << p;
+    }
+    for &(p, _, _) in ds0 {
+        if p >= 64 || (seen & (1u64 << p)) != 0 {
+            return None;
+        }
+        seen |= 1u64 << p;
+    }
+    let uniform = batch.draws[1..].iter().all(|d| {
+        if d.const_span_len != d0.const_span_len || d.desc_len != d0.desc_len {
+            return false;
+        }
+        let cs = &batch.const_spans[d.const_span_start..d.const_span_start + d.const_span_len];
+        let ds = &batch.descs[d.desc_start..d.desc_start + d.desc_len];
+        cs.iter().zip(cs0.iter()).all(|(a, b)| a.0 == b.0 && a.2 == b.2)
+            && ds.iter().zip(ds0.iter()).all(|(a, b)| a.0 == b.0 && a.1 == b.1)
+    });
+    if !uniform {
+        return None;
+    }
+
+    let mut inv_descs = Vec::new();
+    let mut inv_consts = Vec::new();
+    let mut prefix_consts = Vec::new();
+    let mut varying = Vec::new();
+
+    for (di, &(param, arg_kind, gpu0)) in ds0.iter().enumerate() {
+        let varies = batch.draws[1..]
+            .iter()
+            .any(|d| batch.descs[d.desc_start + di].2 != gpu0);
+        if varies {
+            let arg = match arg_kind {
+                Arg::Cbv => crate::host::BatchArg::Cbv { param },
+                Arg::Srv => crate::host::BatchArg::Srv { param },
+                Arg::Uav => crate::host::BatchArg::Uav { param },
+                _ => return None,
+            };
+            varying.push(VaryingArg::Desc { param, di, arg });
+        } else {
+            inv_descs.push((param, arg_kind, gpu0));
+        }
+    }
+
+    for (ci, &(param, start0, len0)) in cs0.iter().enumerate() {
+        let w0 = &batch.const_words[start0..start0 + len0];
+        let mut lo = len0;
+        let mut hi = 0usize;
+        for d in &batch.draws[1..] {
+            let (_, s, l) = batch.const_spans[d.const_span_start + ci];
+            let w = &batch.const_words[s..s + l];
+            if let Some((f, r)) = minimal_const_diff(w0, w) {
+                lo = lo.min(f);
+                hi = hi.max(r);
+            }
+        }
+        if lo > hi {
+            inv_consts.push((param, start0, len0));
+        } else {
+            if lo > 0 || hi + 1 < len0 {
+                prefix_consts.push((param, start0, len0));
+            }
+            let count = hi - lo + 1;
+            let arg = crate::host::BatchArg::Constant {
+                param,
+                dest_offset: lo as u32,
+                count: count as u32,
+            };
+            varying.push(VaryingArg::Const { param, ci, lo, count, arg });
+        }
+    }
+
+    // D3D12 CreateCommandSignature validation requires root-parameter entries to
+    // appear in strictly ascending RootParameterIndex order.
+    varying.sort_unstable_by_key(VaryingArg::param);
+
+    let mut args = Vec::with_capacity(varying.len());
+    let mut byte_len: u32 = 0;
+    for v in &varying {
+        args.push(v.batch_arg());
+        byte_len += v.byte_len();
+    }
+    // Trailing action argument: D3D12_DISPATCH_MESH_ARGUMENTS or D3D12_DISPATCH_ARGUMENTS (12 B).
+    byte_len += 12;
+
+    Some(BatchPlan {
+        inv_descs,
+        inv_consts,
+        prefix_consts,
+        varying,
+        args,
+        stride: byte_len,
+    })
+}
+
+/// Packs all draws of `batch` into tightly-packed D3D12 indirect argument records
+/// matching the exact sorted order of `plan.varying` followed by `[gx, gy, gz]`.
+fn pack_batch_records(
+    batch: &DrawBatch,
+    plan: &BatchPlan,
+    kind: crate::host::BatchKind,
+    out: &mut [u8],
+) {
+    let stride = plan.stride as usize;
+    debug_assert_eq!(out.len(), batch.draws.len() * stride);
+    for (draw_idx, draw) in batch.draws.iter().enumerate() {
+        let mut at = draw_idx * stride;
+        for &v in &plan.varying {
+            match v {
+                VaryingArg::Desc { di, .. } => {
+                    let gpu = batch.descs[draw.desc_start + di].2;
+                    out[at..at + 8].copy_from_slice(&gpu.to_ne_bytes());
+                    at += 8;
+                }
+                VaryingArg::Const { ci, lo, count, .. } => {
+                    let (_, s, _) = batch.const_spans[draw.const_span_start + ci];
+                    for &w in &batch.const_words[s + lo..s + lo + count] {
+                        out[at..at + 4].copy_from_slice(&w.to_ne_bytes());
+                        at += 4;
+                    }
+                }
+            }
+        }
+        let g = match kind {
+            crate::host::BatchKind::DispatchMesh => [draw.groups[0], 1, 1],
+            crate::host::BatchKind::Dispatch => draw.groups,
+        };
+        for w in g {
+            out[at..at + 4].copy_from_slice(&w.to_ne_bytes());
+            at += 4;
+        }
+        debug_assert_eq!(at, (draw_idx + 1) * stride);
     }
 }
 
@@ -4177,6 +4277,7 @@ impl State {
         let pso = p.pso.as_raw() as usize;
         if self.sent.has_batch()
             && (list.pass_state_left()
+                || !self.sent.batch_matches(list.id(), compute, pso)
                 || self.host_heaps != self.heaps
                 || self.host_roots[usize::from(compute)] != root
                 || self.host_pipeline != pso)
@@ -4375,7 +4476,7 @@ impl State {
                         // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
                         arrays[k as usize] = Some(array);
                         // SAFETY: an open list; the structure lives while the list holds it.
-                        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+                        unsafe { self.sent.set(list, compute, param, Arg::RtasSrv, gpu) };
                         continue;
                     }
                     if srv && slot == larp_shader::emit::SLOT_TABLES {
@@ -9872,5 +9973,124 @@ mod names_the_same_tests {
         assert_eq!(state.vrs_rate_bound_list, 0);
         assert_eq!(state.vrs_image_bound_list, 0);
         assert!(!state.sent.has_batch());
+    }
+
+    #[test]
+    fn batch_plan_sorts_root_params_ascending_packs_tightly_and_invalidates_touched_state() {
+        use super::{Arg, BatchEntry, DrawBatch, Sent, pack_batch_records, plan_batch};
+        use crate::host::{BatchArg, BatchKind};
+
+        let mut batch = DrawBatch::default();
+        // Draw 0: params 0 (const), 3 (const, inv), 4 (const, full-vary), 1 (srv), 2 (cbv, inv), 5 (cbv)
+        batch.const_words.extend_from_slice(&[10, 20, 30, 40, 7, 8, 1, 2]);
+        batch.const_spans.extend_from_slice(&[(0, 0, 4), (3, 4, 2), (4, 6, 2)]);
+        batch.descs.extend_from_slice(&[
+            (1, Arg::Srv, 0x1111_0000_2222_0000),
+            (2, Arg::Cbv, 0x5555_0000_6666_0000),
+            (5, Arg::Cbv, 0x7777_0000_8888_0000),
+        ]);
+        batch.draws.push(BatchEntry {
+            const_span_start: 0,
+            const_span_len: 3,
+            desc_start: 0,
+            desc_len: 3,
+            groups: [12, 1, 1],
+        });
+
+        // Draw 1: param 0 varies at dword 1 only; param 4 varies at dwords 0..2; params 1 & 5 vary.
+        let wb = batch.const_words.len();
+        batch.const_words.extend_from_slice(&[10, 99, 30, 40, 7, 8, 3, 4]);
+        batch.const_spans.extend_from_slice(&[(0, wb, 4), (3, wb + 4, 2), (4, wb + 6, 2)]);
+        batch.descs.extend_from_slice(&[
+            (1, Arg::Srv, 0x3333_0000_4444_0000),
+            (2, Arg::Cbv, 0x5555_0000_6666_0000),
+            (5, Arg::Cbv, 0x9999_0000_AAAA_0000),
+        ]);
+        batch.draws.push(BatchEntry {
+            const_span_start: 3,
+            const_span_len: 3,
+            desc_start: 3,
+            desc_len: 3,
+            groups: [34, 1, 1],
+        });
+
+        let plan = plan_batch(&batch).expect("valid uniform batch");
+        assert_eq!(
+            plan.args,
+            vec![
+                BatchArg::Constant { param: 0, dest_offset: 1, count: 1 },
+                BatchArg::Srv { param: 1 },
+                BatchArg::Constant { param: 4, dest_offset: 0, count: 2 },
+                BatchArg::Cbv { param: 5 },
+            ],
+            "D3D12 requires root-parameter indirect args in strictly ascending RootParameterIndex order",
+        );
+        assert_eq!(plan.inv_descs, vec![(2, Arg::Cbv, 0x5555_0000_6666_0000)]);
+        assert_eq!(plan.inv_consts, vec![(3, 4, 2)]);
+        assert_eq!(plan.prefix_consts, vec![(0, 0, 4)]);
+        assert_eq!(plan.stride, 4 + 8 + 8 + 8 + 12);
+
+        let mut buf = vec![0u8; plan.stride as usize * 2];
+        pack_batch_records(&batch, &plan, BatchKind::DispatchMesh, &mut buf);
+
+        let read_u32 = |off: usize| u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+        let read_u64 = |off: usize| u64::from_ne_bytes(buf[off..off + 8].try_into().unwrap());
+        // Record 0
+        assert_eq!(read_u32(0), 20);
+        assert_eq!(read_u64(4), 0x1111_0000_2222_0000);
+        assert_eq!(read_u32(12), 1);
+        assert_eq!(read_u32(16), 2);
+        assert_eq!(read_u64(20), 0x7777_0000_8888_0000);
+        assert_eq!([read_u32(28), read_u32(32), read_u32(36)], [12, 1, 1]);
+        // Record 1
+        let r1 = plan.stride as usize;
+        assert_eq!(read_u32(r1), 99);
+        assert_eq!(read_u64(r1 + 4), 0x3333_0000_4444_0000);
+        assert_eq!(read_u32(r1 + 12), 3);
+        assert_eq!(read_u32(r1 + 16), 4);
+        assert_eq!(read_u64(r1 + 20), 0x9999_0000_AAAA_0000);
+        assert_eq!([read_u32(r1 + 28), read_u32(r1 + 32), read_u32(r1 + 36)], [34, 1, 1]);
+
+        // D3D12 State leakage: ExecuteIndirect resets modified root constants to 0
+        // and modified root views to NULL; Sent must forget every varying param and
+        // preserve untouched invariant params.
+        let mut sent = Sent::default();
+        for p in 0..=5u32 {
+            let h = sent.at(false, p);
+            h.kind = Arg::Srv as u8;
+            h.value = 0xDEAD_0000 + u64::from(p);
+        }
+        sent.invalidate_after_indirect(false, &plan);
+        for p in [0u32, 1, 4, 5] {
+            assert_eq!(sent.at(false, p).kind, 0, "varying param {p} must be forgotten");
+        }
+        for p in [2u32, 3] {
+            assert_eq!(sent.at(false, p).kind, Arg::Srv as u8, "invariant param {p} stays cached");
+        }
+    }
+
+    #[test]
+    fn batch_plan_handles_rootless_invariant_dispatch_batch() {
+        use super::{Arg, BatchEntry, DrawBatch, pack_batch_records, plan_batch};
+        use crate::host::BatchKind;
+
+        let mut batch = DrawBatch::default();
+        batch.const_words.extend_from_slice(&[42, 43, 42, 43]);
+        batch.const_spans.extend_from_slice(&[(0, 0, 2), (0, 2, 2)]);
+        batch.descs.extend_from_slice(&[
+            (1, Arg::Srv, 0xAAAA_0000),
+            (1, Arg::Srv, 0xAAAA_0000),
+        ]);
+        batch.draws.push(BatchEntry { const_span_start: 0, const_span_len: 1, desc_start: 0, desc_len: 1, groups: [8, 4, 1] });
+        batch.draws.push(BatchEntry { const_span_start: 1, const_span_len: 1, desc_start: 1, desc_len: 1, groups: [16, 2, 3] });
+
+        let plan = plan_batch(&batch).expect("valid rootless batch");
+        assert!(plan.args.is_empty());
+        assert_eq!(plan.stride, 12);
+        let mut buf = vec![0u8; 24];
+        pack_batch_records(&batch, &plan, BatchKind::Dispatch, &mut buf);
+        let read_u32 = |off: usize| u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+        assert_eq!([read_u32(0), read_u32(4), read_u32(8)], [8, 4, 1]);
+        assert_eq!([read_u32(12), read_u32(16), read_u32(20)], [16, 2, 3]);
     }
 }

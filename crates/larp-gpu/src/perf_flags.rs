@@ -154,9 +154,27 @@ pub(crate) fn opt_state_elision() -> bool {
 }
 
 #[inline]
+pub(crate) fn env_bool_default_off(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = flag_on_default_off(std::env::var_os(var).as_deref());
+        tracing::info!(on, "perf: {label} ({var})");
+        on
+    })
+}
+
+/// Whether an opt-in (default-OFF) flag is turned on (`1` / `on` / `true`,
+/// trimmed). Unset, empty, `0`, or `off` keep it disabled.
+fn flag_on_default_off(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+}
+
+#[inline]
 pub(crate) fn opt_draw_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_default_off(
         &ON,
         "LARP_OPT_DRAW_BATCH",
         "coalesce consecutive same-PSO DispatchMesh/Dispatch via ExecuteIndirect",
@@ -165,7 +183,7 @@ pub(crate) fn opt_draw_batch() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_on, flag_on_default_off};
     use std::ffi::OsStr;
 
     #[test]
@@ -183,6 +201,17 @@ mod tests {
                 !flag_on(Some(OsStr::new(v))),
                 "{v:?} should turn the flag off"
             );
+        }
+    }
+
+    #[test]
+    fn default_off_flag_requires_explicit_enable() {
+        assert!(!flag_on_default_off(None));
+        for v in ["", "0", "off", "OFF", "false", " 0 "] {
+            assert!(!flag_on_default_off(Some(OsStr::new(v))));
+        }
+        for v in ["1", " 1 ", "on", "ON", "true", "TRUE"] {
+            assert!(flag_on_default_off(Some(OsStr::new(v))));
         }
     }
 }
