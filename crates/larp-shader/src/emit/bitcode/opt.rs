@@ -5270,6 +5270,13 @@ impl Module {
     /// - `select(icmp pred a, b, a/b, b/a)` -> `IMax`/`IMin`/`UMax`/`UMin`
     /// - `fmul + fadd` / `fmul ± const` -> `FMad` (`f32` and `half`)
     /// - `mul + add` (`i32`) -> `IMad`
+    ///
+    /// A float `FMad` rounds differently from the `fmul` and `fadd` it
+    /// replaces, so whether an add fuses depends only on its own operands,
+    /// never on how many other users share its product: two programs that
+    /// compute a value with the same instructions must round it the same
+    /// way even when one of them also reuses the product elsewhere (a
+    /// depth prepass and the pass that tests `EQUAL` against it).
     fn fuse_dxil_ops(&mut self) -> bool {
         if self.blocks.is_empty() || self.insts.is_empty() {
             return false;
@@ -5515,9 +5522,10 @@ impl Module {
                     }
                     // FMad (f32 / half) and IMad (i32) from single-use mul + add
                     Op::Bin(Bin::Add, a, b) => {
+                        let float = f32t == Some(ty) || f16t == Some(ty);
                         let try_mul = |m: &Self, cand: V| -> Option<(u32, V, V)> {
                             let V::Inst(mi) = cand else { return None };
-                            if uses[mi as usize] != 1 || rewritten[mi as usize] {
+                            if (!float && uses[mi as usize] != 1) || rewritten[mi as usize] {
                                 return None;
                             }
                             if let Op::Bin(Bin::Mul, x, y) = m.insts[mi as usize].op {
@@ -5548,7 +5556,6 @@ impl Module {
                     // FMad (f32) from single-use fmul ± constant
                     Op::Bin(Bin::Sub, a, b) if f32t == Some(ty) => {
                         if let V::Inst(mi) = a
-                            && uses[mi as usize] == 1
                             && !rewritten[mi as usize]
                             && let Op::Bin(Bin::Mul, x, y) = self.insts[mi as usize].op
                             && let Some(kb) = self.float_bits_k(b)
@@ -5558,7 +5565,6 @@ impl Module {
                             rewritten[id as usize] = true;
                             fusions.push(Fusion::FMadF32Const(id, x, y, kb ^ 0x8000_0000, 2));
                         } else if let V::Inst(mi) = b
-                            && uses[mi as usize] == 1
                             && !rewritten[mi as usize]
                             && let Op::Bin(Bin::Mul, x, y) = self.insts[mi as usize].op
                         {
@@ -11712,6 +11718,59 @@ mod cfg_tests {
         assert!(has_call("dx.op.binary.i32", 38), "expected IMin");
         assert!(has_call("dx.op.tertiary.i32", 51), "expected Ibfe");
         assert!(has_call("dx.op.quaternary.i32", 53), "expected Bfi");
+        m.write();
+    }
+
+    #[test]
+    fn guarded_fuse_fmad_ignores_other_users_of_the_product() {
+        let mut m = Module::default();
+        let i32t = m.ty(TypeDef::Int(32));
+        let f32t = m.ty(TypeDef::Float);
+        let voidt = m.ty(TypeDef::Void);
+        let src_f_ty = m.ty(TypeDef::Func(f32t, vec![i32t]));
+        let src_f = m.function("src_f", src_f_ty, Some(Attr::ReadOnly), false);
+        let sink_f_ty = m.ty(TypeDef::Func(voidt, vec![f32t]));
+        let sink_f = m.function("sink_f", sink_f_ty, None, false);
+        let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+        let _main = m.function("main", main_ty, None, true);
+
+        let b = m.new_block();
+        let (k0, k1, k2, k3) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3));
+        let fa = m.call(b, src_f, vec![k0]);
+        let fb = m.call(b, src_f, vec![k1]);
+        let fc = m.call(b, src_f, vec![k2]);
+        let fd = m.call(b, src_f, vec![k3]);
+
+        // The product is read on its own and by two adds (`v_mul_f32` and
+        // two `v_mac_f32` of the same operands, merged into one `fmul`).
+        let fmul = m.bin(b, Bin::Mul, fa, fb);
+        let mac_c = m.bin(b, Bin::Add, fmul, fc);
+        let mac_d = m.bin(b, Bin::Add, fd, fmul);
+        m.call(b, sink_f, vec![fmul]);
+        m.call(b, sink_f, vec![mac_c]);
+        m.call(b, sink_f, vec![mac_d]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(DEAD | FOLD | GUARDED_FUSE);
+        let fmads: Vec<Vec<V>> = m.blocks[0]
+            .body
+            .iter()
+            .filter_map(|&id| match &m.insts[id as usize].op {
+                Op::Call(f, args)
+                    if m.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                        && m.int_k(args[0]) == Some((32, 46)) =>
+                {
+                    Some(args[1..].to_vec())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(fmads.contains(&vec![fa, fb, fc]), "the shared product's adds are FMads: {fmads:?}");
+        assert!(fmads.contains(&vec![fa, fb, fd]), "the shared product's adds are FMads: {fmads:?}");
+        assert!(
+            m.blocks[0].body.iter().any(|&id| matches!(m.insts[id as usize].op, Op::Bin(Bin::Mul, x, y) if (x, y) == (fa, fb))),
+            "the product stays for its own reader"
+        );
         m.write();
     }
 
