@@ -465,8 +465,11 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
 }
 
 fn toast(text: &str) {
-    let number = crate::overlay::toast_at_top(text);
     let mut state = lock();
+    if let Some((shown, _)) = state.toast.take() {
+        crate::overlay::hide_top_if(shown);
+    }
+    let number = crate::overlay::toast_at_top(text);
     state.toast = number.map(|n| (n, Instant::now()));
     if number.is_some() {
         WAKE.store(true, Relaxed);
@@ -603,4 +606,30 @@ fn write(capture: &report::Capture) {
         "gpu_profile: {:.2} ms GPU, saved gpu-profile-latest.txt",
         s.busy_ms[0]
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TOAST, lock, toast, turn};
+    use std::time::Instant;
+
+    #[test]
+    fn a_toast_while_one_shows_replaces_it_and_the_last_clears_when_it_expires() {
+        toast("gpu_profile: armed for next frame");
+        let armed = lock().toast.expect("the first toast shows").0;
+        assert_eq!(crate::overlay::top_shown(), Some(armed));
+
+        toast("gpu_profile: 1.00 ms GPU, saved gpu-profile-latest.txt");
+        let written = lock().toast.expect("the second toast replaces the first").0;
+        assert_ne!(written, armed);
+        assert_eq!(crate::overlay::top_shown(), Some(written));
+
+        turn(0);
+        assert_eq!(crate::overlay::top_shown(), Some(written));
+
+        lock().toast = Some((written, Instant::now() - TOAST));
+        turn(0);
+        assert_eq!(crate::overlay::top_shown(), None);
+        assert!(lock().toast.is_none());
+    }
 }
