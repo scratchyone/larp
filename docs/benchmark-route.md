@@ -45,6 +45,16 @@ python tools/frame-report/frame_report.py play.log <start + 30 s> <start + 320 s
 Compare route runs with route runs only: the route runs a little code on
 every script frame, so a free-roam run is not the same measurement.
 
+## A still view, empty streets
+
+`LARP_BENCH_HOLD_S=<seconds>` holds the flight at that moment of the lap
+(0 to 320): the car stays in the air at one place and heading, the camera
+at one angle of its sweep. `LARP_BENCH_EMPTY=1` holds pedestrian and
+traffic density at 0 every frame (no new spawns; actors already near stay).
+Both only act with `LARP_BENCH_ROUTE=downtown`. TAA/upscaler jitter,
+particles, foliage, water and clouds still move, so compare averaged or
+perceptual metrics, not exact pixels.
+
 ## If it stops
 
 `bench route: stopped: <why>` and the player is given back to the game (its

@@ -2,7 +2,7 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -2298,9 +2298,52 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
     // SAFETY: the title's settings manager, at the entry of its update's
     // condition.
     unsafe { larp_hle::settings::asking(manager) };
+    upscaler_mip_bias_once();
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
     original(manager)
+}
+
+/// Where the title keeps the samplers' global mip bias its upscaler sets
+/// and, 8 bytes into its streaming scales, s = exp2(-bias)
+/// (`larp_game::hooks::MipCounts`); 0 when unknown or done.
+static MIP_BIAS_AT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// The bias's bits as first logged; `u64::MAX` before that.
+static MIP_BIAS_SAID: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Learns where the title's upscaler mip bias lies in the image at `base`,
+/// if it is a build we have it for: the first settings ask in the world
+/// logs it, and the first later ask that finds it changed logs it once
+/// more. Only reads; changes nothing. Call before the title runs.
+pub fn upscaler_mip_bias(blake3_hex: &str, base: usize) {
+    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
+        return;
+    };
+    MIP_BIAS_AT[1].store(base + m.scales + 8, Ordering::Relaxed);
+    MIP_BIAS_AT[0].store(base + m.mip_bias, Ordering::Release);
+}
+
+fn upscaler_mip_bias_once() {
+    let at = MIP_BIAS_AT[0].load(Ordering::Acquire);
+    if at == 0 {
+        return;
+    }
+    // SAFETY: two f32 globals of the title's image (the build's table).
+    let (bias, s) = unsafe { ((at as *const f32).read(), (MIP_BIAS_AT[1].load(Ordering::Relaxed) as *const f32).read()) };
+    let said = MIP_BIAS_SAID.load(Ordering::Relaxed);
+    let when = if said == u64::MAX {
+        MIP_BIAS_SAID.store(u64::from(bias.to_bits()), Ordering::Relaxed);
+        "at its first settings ask in the world"
+    } else if said != u64::from(bias.to_bits()) {
+        MIP_BIAS_AT[0].store(0, Ordering::Release);
+        "changed since"
+    } else {
+        return;
+    };
+    tracing::info!(
+        "upscaler: the title's global sampler mip bias {when}: {bias:.3} (its streaming scale exp2(-bias) {s:.4}); \
+         LARP_MIP_LOD_BIAS adds to the sampler descriptors, not to this"
+    );
 }
 
 /// `pass_rain_collision_render_prepare_q` as it was.

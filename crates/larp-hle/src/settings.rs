@@ -1152,6 +1152,18 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    if first && std::env::var("LARP_LOG_SETTINGS_DEFAULTS").is_ok_and(|v| v.trim() == "1") {
+        for o in &s.opts {
+            // SAFETY: the caller's block, before any value of ours is put in.
+            if let Some(was) = unsafe { get(block, o.def.target) } {
+                let at = match o.def.target {
+                    Target::Field { at, .. } | Target::OutputSize { width_at: at, .. } => at,
+                    _ => continue,
+                };
+                println!("settings       title default {:?} +{at:#x} {} = {}", o.def.page, o.def.key, o.number(was));
+            }
+        }
+    }
     let mut ours = Vec::new();
     for o in &mut s.opts {
         if o.def.key == LOD_KEY {
