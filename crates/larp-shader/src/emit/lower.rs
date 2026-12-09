@@ -5935,36 +5935,22 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
-        // Exact clamp for med3(x, lo_const, hi_const):
-        // - med3(x, +0.0, 1.0) is bit-identical to Saturate(x) on all GPUs
-        //   (NaN -> +0.0, -0.0 -> +0.0, <0 -> +0.0, >1 -> 1.0).
-        // - med3(x, lo, hi) with finite non-NaN non-zero lo/hi is bit-identical
-        //   to FMin(FMax(x, lo), hi) on all GPUs (no +/-0.0 sign ambiguity;
-        //   NaN -> lo matches RDNA2 hardware minimum-of-non-NaN).
-        // - General const bounds (including +/-0.0) stay gated on host_float_bits & 4.
-        let kb = [a, b, third].map(|x| self.s.m.float_bits_k(x));
-        let ordered = match kb {
-            [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
-            [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
-            [Some(x), Some(y), None] => Some((third, a, b, x, y)),
-            _ => None,
-        };
-        if let Some((v, k1, k2, b1, b2)) = ordered {
-            let (x, y) = (f32::from_bits(b1), f32::from_bits(b2));
-            if !x.is_nan() && !y.is_nan() {
-                let (lo, hi, lo_b, hi_b) = if x.total_cmp(&y).is_le() {
-                    (k1, k2, b1, b2)
-                } else {
-                    (k2, k1, b2, b1)
-                };
-                if lo_b == 0x0000_0000 && hi_b == 0x3F80_0000 {
-                    return self.unary(7, v);
-                }
-                let neither_zero = (lo_b & 0x7FFF_FFFF) != 0 && (hi_b & 0x7FFF_FFFF) != 0;
-                if neither_zero || (host_float_bits() & 4 != 0) {
-                    let raised = self.binary(35, v, lo);
-                    return self.binary(36, raised, hi);
-                }
+        // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
+        if host_float_bits() & 4 != 0 {
+            let k = [a, b, third].map(|x| self.s.m.float_k(x));
+            let ordered = match k {
+                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                _ => None,
+            };
+            if let Some((v, k1, k2, x, y)) = ordered
+                && !x.is_nan()
+                && !y.is_nan()
+            {
+                let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
+                let raised = self.binary(35, v, lo);
+                return self.binary(36, raised, hi);
             }
         }
         let lo = self.binary(36, a, b);
