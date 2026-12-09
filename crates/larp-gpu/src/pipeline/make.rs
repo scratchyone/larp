@@ -221,16 +221,28 @@ impl Pending {
     /// pipeline was warming-only or evicted, leaves residency untouched at 0 MB
     /// extra RAM while `.plib` + `rolling-fallback.bin` persist the upgraded PSO.
     fn swap_made(&self, val: Arc<HostPipeline>) -> bool {
-        let mut guard = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        let swapped = if matches!(&*guard, Some(Some(_))) {
-            *guard = Some(Some(val));
-            self.made_state.store(MADE_SOME, Ordering::Release);
-            true
-        } else {
-            false
+        let old = {
+            let mut guard = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(&*guard, Some(Some(_))) {
+                let old = guard.replace(Some(val)).flatten();
+                self.made_state.store(MADE_SOME, Ordering::Release);
+                old
+            } else {
+                None
+            }
         };
         self.rolling_stale.store(false, Ordering::Release);
-        swapped
+        // Superseded or not resident, one PSO is let go here: the old one,
+        // or the new one just built. The pipeline library that loaded or
+        // stored it still holds it until a recycle (`library::recycle_soon`).
+        super::library::note_let_go(1);
+        match old {
+            Some(old) => {
+                crate::host::retire(old);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Its shaders.
@@ -268,6 +280,9 @@ impl Pending {
     /// draws drop or, for a quad mask variant, are drawn whole), handing the
     /// one it replaces to the host's retirement (`super::hotreload::put_made_in`).
     pub(super) fn put_made(&self, val: Option<Arc<HostPipeline>>) {
+        if self.get_made().is_some() {
+            super::library::note_let_go(1);
+        }
         super::hotreload::put_made_in(&self.made, &self.made_state, (MADE_SOME, MADE_FAILED), val);
         self.rolling_stale.store(false, Ordering::Release);
     }
@@ -299,6 +314,7 @@ impl Pending {
         if matches!(&*guard, Some(Some(_))) {
             *guard = None;
             self.made_state.store(MADE_NONE, Ordering::Release);
+            super::library::note_let_go(1);
             if self.proactive_mesh.swap(false, Ordering::Relaxed) {
                 KEPT_PROACTIVE_MESH.fetch_sub(1, Ordering::Relaxed);
             }
@@ -483,6 +499,9 @@ impl Pending {
             }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
+            if made.is_some() {
+                super::library::note_let_go(1);
+            }
             drop(made);
             if used_old_gen {
                 self.rolling_stale.store(true, Ordering::Release);
@@ -560,6 +579,7 @@ impl Pending {
         drop(made);
         if warmed {
             WARMED_UNIQUE_MS.fetch_add(1, Ordering::Relaxed);
+            super::library::note_let_go(1);
         }
         warmed
     }
@@ -3207,6 +3227,7 @@ fn workers() -> bool {
                                         );
                                         super::blobs::flush_soon();
                                         super::library::evaluate_compaction();
+                                        super::library::recycle_soon(true);
                                     }
                                 }
                             }
