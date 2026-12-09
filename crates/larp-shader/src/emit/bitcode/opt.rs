@@ -886,6 +886,15 @@ impl Module {
     }
 
     fn effects_with_lane_id(&self, pure_lane_id: bool, pure_helper_lane: bool) -> Vec<Effect> {
+        let pure_helper_lane = pure_helper_lane
+            && !self.blocks.iter().any(|b| {
+                b.body.iter().any(|&id| {
+                    matches!(
+                        &self.insts[id as usize].op,
+                        Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.discard"
+                    )
+                })
+            });
         self.funcs
             .iter()
             .map(|f| {
@@ -4432,14 +4441,15 @@ impl Module {
         true
     }
 
-    /// Folds float bit-pattern idioms over `and(bitcast float x to i32, 0x7FFF_FFFF)`:
-    /// - `icmp ugt/ult (abs_bits, 0x7F80_0000)` -> `fcmp uno float x, x`
-    /// - `icmp ule/uge (abs_bits, 0x7F80_0000)` -> `fcmp ord float x, x`
-    /// - `bitcast i32 abs_bits to float` -> `dx.op.unary.f32(6, x)` (`FAbs`)
-    /// - when `fold_zero` is true (after `simplify_legacy_mul`):
-    ///   `icmp eq (abs_bits, 0)` -> `fcmp oeq float x, 0.0`,
-    ///   `icmp ne (abs_bits, 0)` -> `fcmp une float x, 0.0`.
-    fn fold_float_bit_patterns(&mut self, fold_zero: bool) -> bool {
+    /// Folds sound float bit-pattern idioms over `and(bitcast float x to i32, 0x7FFF_FFFF)`:
+    /// - `bitcast i32 abs_bits to float` -> `dx.op.unary.f32(6, x)` (`FAbs`).
+    ///
+    /// Deliberately leaves integer NaN tests (`icmp ugt/ule (abs_bits, 0x7F80_0000)`)
+    /// untouched so host drivers (NVIDIA) cannot fold `fcmp uno`/`ord` away under
+    /// fast-math (preserving `lower.rs::is_nan_f32` in `med3` and `bvh_box`), and
+    /// leaves exact zero bit-tests (`icmp eq/ne (abs_bits, 0)`) untouched so host
+    /// FTZ does not conflate subnormals with `±0.0`.
+    fn fold_float_bit_patterns(&mut self, _fold_zero: bool) -> bool {
         let Some(f32t) = self
             .types
             .iter()
@@ -4477,93 +4487,28 @@ impl Module {
             }
         };
 
-        enum Rewrite {
-            Cmp(u8, V, V),
-            FAbs(V),
-        }
-        let mut rewrites: Vec<(u32, Rewrite)> = Vec::new();
-        let mut need_fabs = false;
-        let mut need_zero = false;
-
+        let mut rewrites: Vec<(u32, V)> = Vec::new();
         for blk in &self.blocks {
             for &id in &blk.body {
-                match self.insts[id as usize].op {
-                    Op::Cmp(p, a, b) => {
-                        let (abs_v, k, swapped) = match (self.int_k(a), self.int_k(b)) {
-                            (None, Some((32, k))) => (a, k as u32, false),
-                            (Some((32, k)), None) => (b, k as u32, true),
-                            _ => continue,
-                        };
-                        let Some(x) = abs_float_src(self, abs_v) else {
-                            continue;
-                        };
-                        let p_norm = if swapped {
-                            match p {
-                                pred::IUGT => pred::IULT,
-                                pred::IULT => pred::IUGT,
-                                pred::IUGE => pred::IULE,
-                                pred::IULE => pred::IUGE,
-                                other => other,
-                            }
-                        } else {
-                            p
-                        };
-                        if k == 0x7F80_0000 {
-                            if p_norm == pred::IUGT {
-                                rewrites.push((id, Rewrite::Cmp(pred::UNO, x, x)));
-                            } else if p_norm == pred::IULE {
-                                rewrites.push((id, Rewrite::Cmp(pred::ORD, x, x)));
-                            }
-                        } else if fold_zero && k == 0 {
-                            if p_norm == pred::EQ {
-                                need_zero = true;
-                                rewrites.push((id, Rewrite::Cmp(pred::OEQ, x, x)));
-                            } else if p_norm == pred::NE {
-                                need_zero = true;
-                                rewrites.push((id, Rewrite::Cmp(pred::UNE, x, x)));
-                            }
-                        }
-                    }
-                    Op::Cast(Cast::Bitcast, v) if self.insts[id as usize].ty == f32t => {
-                        if let Some(x) = abs_float_src(self, v) {
-                            need_fabs = true;
-                            rewrites.push((id, Rewrite::FAbs(x)));
-                        }
-                    }
-                    _ => {}
+                if let Op::Cast(Cast::Bitcast, v) = self.insts[id as usize].op
+                    && self.insts[id as usize].ty == f32t
+                    && let Some(x) = abs_float_src(self, v)
+                {
+                    rewrites.push((id, x));
                 }
             }
         }
         if rewrites.is_empty() {
             return false;
         }
-        let zero_f = if need_zero { Some(self.f32(0)) } else { None };
-        let fabs_info = if need_fabs {
-            let fty = self.ty(TypeDef::Func(f32t, vec![i32t, f32t]));
-            let V::Func(fid) = self.function("dx.op.unary.f32", fty, Some(Attr::ReadNone), false)
-            else {
-                unreachable!();
-            };
-            let op6 = self.int_const(i32t, 6);
-            Some((fid, op6))
-        } else {
-            None
+        let fty = self.ty(TypeDef::Func(f32t, vec![i32t, f32t]));
+        let V::Func(fid) = self.function("dx.op.unary.f32", fty, Some(Attr::ReadNone), false)
+        else {
+            unreachable!();
         };
-        for (id, rw) in rewrites {
-            match rw {
-                Rewrite::Cmp(p, x, y) => {
-                    let rhs = if p == pred::OEQ || p == pred::UNE {
-                        zero_f.unwrap()
-                    } else {
-                        y
-                    };
-                    self.insts[id as usize].op = Op::Cmp(p, x, rhs);
-                }
-                Rewrite::FAbs(x) => {
-                    let (fid, op6) = fabs_info.unwrap();
-                    self.insts[id as usize].op = Op::Call(fid, vec![op6, x]);
-                }
-            }
+        let op6 = self.int_const(i32t, 6);
+        for (id, x) in rewrites {
+            self.insts[id as usize].op = Op::Call(fid, vec![op6, x]);
         }
         true
     }
@@ -7348,6 +7293,22 @@ impl Module {
                         no_nan: false,
                         no_neg_zero: true,
                     }
+                } else if x > 0.0 && x < f32::MIN_POSITIVE {
+                    // Positive subnormal may FTZ to +0.0 on host GPUs.
+                    Self {
+                        lo: 0.0,
+                        hi: x,
+                        no_nan: true,
+                        no_neg_zero: true,
+                    }
+                } else if x < 0.0 && x > -f32::MIN_POSITIVE {
+                    // Negative subnormal may FTZ to -0.0 on host GPUs.
+                    Self {
+                        lo: x,
+                        hi: 0.0,
+                        no_nan: true,
+                        no_neg_zero: false,
+                    }
                 } else {
                     Self {
                         lo: x,
@@ -7406,6 +7367,62 @@ impl Module {
             }
         };
 
+        // Outward f64 -> f32 rounding with host FTZ awareness:
+        // - Lower bounds round toward -Inf and flush positive subnormals to +0.0.
+        // - Upper bounds round toward +Inf and flush negative subnormals to 0.0.
+        let flush_lo_ftz = |x: f32| -> f32 {
+            if x > 0.0 && x < f32::MIN_POSITIVE { 0.0 } else { x }
+        };
+        let flush_hi_ftz = |x: f32| -> f32 {
+            if x < 0.0 && x > -f32::MIN_POSITIVE { 0.0 } else { x }
+        };
+        let to_f32_down_ftz = |x: f64| -> f32 {
+            let mut r = x as f32;
+            if r.is_finite() && f64::from(r) > x {
+                r = r.next_down();
+            }
+            flush_lo_ftz(r)
+        };
+        let to_f32_up_ftz = |x: f64| -> f32 {
+            let mut r = x as f32;
+            if r.is_finite() && f64::from(r) < x {
+                r = r.next_up();
+            }
+            flush_hi_ftz(r)
+        };
+        let widen_down_ftz = |mut x: f32, ulps: u32| -> f32 {
+            if x == 0.0 {
+                return 0.0;
+            }
+            let nonneg = x > 0.0;
+            for _ in 0..ulps {
+                if !x.is_finite() {
+                    break;
+                }
+                x = x.next_down();
+                if nonneg && x <= 0.0 {
+                    return 0.0;
+                }
+            }
+            flush_lo_ftz(x)
+        };
+        let widen_up_ftz = |mut x: f32, ulps: u32| -> f32 {
+            if x == 0.0 {
+                return 0.0;
+            }
+            let nonpos = x < 0.0;
+            for _ in 0..ulps {
+                if !x.is_finite() {
+                    break;
+                }
+                x = x.next_up();
+                if nonpos && x >= 0.0 {
+                    return 0.0;
+                }
+            }
+            flush_hi_ftz(x)
+        };
+
         let mul_bound = |a: FBound, b: FBound| -> FBound {
             if !(a.is_finite() && b.is_finite()) {
                 return FBound::UNKNOWN;
@@ -7416,13 +7433,13 @@ impl Module {
                 f64::from(a.hi) * f64::from(b.lo),
                 f64::from(a.hi) * f64::from(b.hi),
             ];
-            let lo = corners.iter().copied().fold(f64::INFINITY, f64::min) as f32;
-            let hi = corners.iter().copied().fold(f64::NEG_INFINITY, f64::max) as f32;
+            let lo = to_f32_down_ftz(corners.iter().copied().fold(f64::INFINITY, f64::min));
+            let hi = to_f32_up_ftz(corners.iter().copied().fold(f64::NEG_INFINITY, f64::max));
             if lo.is_finite() && hi.is_finite() {
-                let no_neg_zero = lo > 0.0
-                    || hi < 0.0
+                let no_neg_zero = lo >= f32::MIN_POSITIVE
+                    || hi <= -f32::MIN_POSITIVE
                     || (!a.can_be_neg() && !b.can_be_neg())
-                    || (a.hi < 0.0 && b.hi < 0.0);
+                    || (a.hi <= -f32::MIN_POSITIVE && b.hi <= -f32::MIN_POSITIVE);
                 FBound {
                     lo,
                     hi,
@@ -7438,12 +7455,15 @@ impl Module {
             if !(a.is_finite() && b.is_finite()) {
                 return FBound::UNKNOWN;
             }
-            let lo = (f64::from(a.lo) + f64::from(b.lo)) as f32;
-            let hi = (f64::from(a.hi) + f64::from(b.hi)) as f32;
+            let lo = to_f32_down_ftz(f64::from(a.lo) + f64::from(b.lo));
+            let hi = to_f32_up_ftz(f64::from(a.hi) + f64::from(b.hi));
             if lo.is_finite() && hi.is_finite() {
                 // In IEEE 754 round-to-nearest-even, `x + y` is `-0.0` only when
                 // both `x == -0.0` and `y == -0.0`.
-                let no_neg_zero = lo > 0.0 || hi < 0.0 || a.no_neg_zero || b.no_neg_zero;
+                let no_neg_zero = lo >= f32::MIN_POSITIVE
+                    || hi <= -f32::MIN_POSITIVE
+                    || a.no_neg_zero
+                    || b.no_neg_zero;
                 FBound {
                     lo,
                     hi,
@@ -7784,17 +7804,24 @@ impl Module {
                                     f64::from(ba.hi) / f64::from(bb.lo),
                                     f64::from(ba.hi) / f64::from(bb.hi),
                                 ];
-                                let lo =
-                                    corners.iter().copied().fold(f64::INFINITY, f64::min) as f32;
-                                let hi = corners
-                                    .iter()
-                                    .copied()
-                                    .fold(f64::NEG_INFINITY, f64::max)
-                                    as f32;
+                                // D3D12 fdiv allows up to 2.5 ULP tolerance; widen by 4 ULPs
+                                // outward so near-overflow or near-subnormal quotients stay sound.
+                                let lo = widen_down_ftz(
+                                    to_f32_down_ftz(
+                                        corners.iter().copied().fold(f64::INFINITY, f64::min),
+                                    ),
+                                    4,
+                                );
+                                let hi = widen_up_ftz(
+                                    to_f32_up_ftz(
+                                        corners.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                                    ),
+                                    4,
+                                );
                                 if lo.is_finite() && hi.is_finite() {
-                                    let no_neg_zero = lo > 0.0
-                                        || hi < 0.0
-                                        || (!ba.can_be_neg() && bb.lo > 0.0);
+                                    let no_neg_zero = lo >= f32::MIN_POSITIVE
+                                        || hi <= -f32::MIN_POSITIVE
+                                        || (!ba.can_be_neg() && bb.lo >= f32::MIN_POSITIVE);
                                     FBound {
                                         lo,
                                         hi,
@@ -7890,12 +7917,19 @@ impl Module {
                                         FBound::UNKNOWN
                                     }
                                 }
-                                // Exp (2^x): strictly positive (or +0.0 on underflow)
+                                // Exp (2^x): strictly positive (or +0.0 on underflow/FTZ)
                                 ("dx.op.unary.f32", Some(21)) if args.len() == 2 => {
                                     let a = get_bound(self, &bounds, args[1]);
                                     if a.is_finite() && a.hi <= 126.0 {
-                                        let lo = a.lo.exp2();
-                                        let hi = a.hi.exp2();
+                                        let lo = if a.lo <= -125.0 {
+                                            0.0
+                                        } else {
+                                            widen_down_ftz(to_f32_down_ftz(f64::from(a.lo).exp2()), 4)
+                                        };
+                                        let hi = widen_up_ftz(
+                                            to_f32_up_ftz(f64::from(a.hi).exp2()),
+                                            4,
+                                        );
                                         if lo.is_finite() && hi.is_finite() {
                                             FBound {
                                                 lo,
@@ -7923,40 +7957,69 @@ impl Module {
                                         FBound::UNKNOWN
                                     }
                                 }
-                                // Log2 of strictly positive finite input
+                                // Log2 of strictly positive normal finite input
+                                // (positive subnormals FTZ to 0 -> -Inf on host GPUs).
                                 ("dx.op.unary.f32", Some(23)) if args.len() == 2 => {
                                     let a = get_bound(self, &bounds, args[1]);
-                                    if a.is_finite() && a.lo > 0.0 {
-                                        FBound {
-                                            lo: a.lo.log2(),
-                                            hi: a.hi.log2(),
-                                            no_nan: true,
-                                            no_neg_zero: true,
+                                    if a.is_finite() && a.lo >= f32::MIN_POSITIVE {
+                                        let lo = widen_down_ftz(
+                                            to_f32_down_ftz(f64::from(a.lo).log2()),
+                                            4,
+                                        );
+                                        let hi = widen_up_ftz(
+                                            to_f32_up_ftz(f64::from(a.hi).log2()),
+                                            4,
+                                        );
+                                        if lo.is_finite() && hi.is_finite() {
+                                            FBound {
+                                                lo,
+                                                hi,
+                                                no_nan: true,
+                                                no_neg_zero: true,
+                                            }
+                                        } else {
+                                            FBound::UNKNOWN
                                         }
                                     } else {
                                         FBound::UNKNOWN
                                     }
                                 }
-                                // Sqrt of non-negative finite input
+                                // Sqrt of non-negative finite input (flush subnormal lower
+                                // bound to 0.0 before sqrt so FTZ cannot turn `lo` into a
+                                // falsely normal lower bound).
                                 ("dx.op.unary.f32", Some(24)) if args.len() == 2 => {
                                     let a = get_bound(self, &bounds, args[1]);
                                     if a.is_finite() && a.lo >= 0.0 {
-                                        FBound {
-                                            lo: a.lo.sqrt(),
-                                            hi: a.hi.sqrt(),
-                                            no_nan: true,
-                                            no_neg_zero: a.no_neg_zero,
+                                        let a_lo = flush_lo_ftz(a.lo);
+                                        let lo = to_f32_down_ftz(f64::from(a_lo).sqrt());
+                                        let hi = to_f32_up_ftz(f64::from(a.hi).sqrt());
+                                        if lo.is_finite() && hi.is_finite() {
+                                            FBound {
+                                                lo,
+                                                hi,
+                                                no_nan: true,
+                                                no_neg_zero: a.no_neg_zero,
+                                            }
+                                        } else {
+                                            FBound::UNKNOWN
                                         }
                                     } else {
                                         FBound::UNKNOWN
                                     }
                                 }
-                                // Rsqrt of strictly positive finite input
+                                // Rsqrt of strictly positive normal finite input
+                                // (positive subnormals FTZ to 0 -> +Inf on host GPUs).
                                 ("dx.op.unary.f32", Some(25)) if args.len() == 2 => {
                                     let a = get_bound(self, &bounds, args[1]);
-                                    if a.is_finite() && a.lo > 0.0 {
-                                        let lo = 1.0 / a.hi.sqrt();
-                                        let hi = 1.0 / a.lo.sqrt();
+                                    if a.is_finite() && a.lo >= f32::MIN_POSITIVE {
+                                        let lo = widen_down_ftz(
+                                            to_f32_down_ftz(1.0 / f64::from(a.hi).sqrt()),
+                                            4,
+                                        );
+                                        let hi = widen_up_ftz(
+                                            to_f32_up_ftz(1.0 / f64::from(a.lo).sqrt()),
+                                            4,
+                                        );
                                         if lo.is_finite() && hi.is_finite() {
                                             FBound {
                                                 lo,
@@ -8010,7 +8073,8 @@ impl Module {
                                         (false, false) => f32::NEG_INFINITY,
                                     };
                                     let hi = a.hi.max(b.hi);
-                                    let no_neg_zero = lo > 0.0 || (a.no_neg_zero && b.no_neg_zero);
+                                    let no_neg_zero =
+                                        lo >= f32::MIN_POSITIVE || (a.no_neg_zero && b.no_neg_zero);
                                     FBound {
                                         lo,
                                         hi,
@@ -8030,7 +8094,8 @@ impl Module {
                                         (false, false) => f32::INFINITY,
                                     };
                                     let lo = a.lo.min(b.lo);
-                                    let no_neg_zero = hi < 0.0 || (a.no_neg_zero && b.no_neg_zero);
+                                    let no_neg_zero =
+                                        hi <= -f32::MIN_POSITIVE || (a.no_neg_zero && b.no_neg_zero);
                                     FBound {
                                         lo,
                                         hi,
@@ -8038,12 +8103,45 @@ impl Module {
                                         no_neg_zero,
                                     }
                                 }
-                                // FMad(a, b, c)
+                                // FMad(a, b, c): DXIL allows either fused FMA or unfused fl(a*b)+c,
+                                // so join the unfused bound with exact 8-corner f64 fused bounds.
                                 ("dx.op.tertiary.f32", Some(46)) if args.len() == 4 => {
                                     let a = get_bound(self, &bounds, args[1]);
                                     let b = get_bound(self, &bounds, args[2]);
                                     let c = get_bound(self, &bounds, args[3]);
-                                    add_bound(mul_bound(a, b), c)
+                                    let unfused = add_bound(mul_bound(a, b), c);
+                                    if unfused.is_finite() {
+                                        let mut min_v = f64::INFINITY;
+                                        let mut max_v = f64::NEG_INFINITY;
+                                        for &av in &[a.lo, a.hi] {
+                                            for &bv in &[b.lo, b.hi] {
+                                                for &cv in &[c.lo, c.hi] {
+                                                    let v = f64::from(av) * f64::from(bv)
+                                                        + f64::from(cv);
+                                                    min_v = min_v.min(v);
+                                                    max_v = max_v.max(v);
+                                                }
+                                            }
+                                        }
+                                        let lo = to_f32_down_ftz(min_v);
+                                        let hi = to_f32_up_ftz(max_v);
+                                        if lo.is_finite() && hi.is_finite() {
+                                            let fused = FBound {
+                                                lo,
+                                                hi,
+                                                no_nan: true,
+                                                no_neg_zero: unfused.no_neg_zero
+                                                    && (lo >= f32::MIN_POSITIVE
+                                                        || hi <= -f32::MIN_POSITIVE
+                                                        || c.no_neg_zero),
+                                            };
+                                            unfused.join(fused)
+                                        } else {
+                                            FBound::UNKNOWN
+                                        }
+                                    } else {
+                                        FBound::UNKNOWN
+                                    }
                                 }
                                 _ => FBound::UNKNOWN,
                             }
@@ -8065,7 +8163,9 @@ impl Module {
                 break;
             }
         }
-        let _ = fb_converged;
+        if ms_ps_hot && !fb_converged {
+            bounds.fill(FBound::UNKNOWN);
+        }
 
         // Pass 2: track downstream sink properties for each f32 instruction:
         // - `all_nan_zero_sink`: every use maps NaN, -0.0 and +0.0 identically
@@ -8252,7 +8352,8 @@ impl Module {
                                 None
                             };
                             let pos = other.is_some_and(|o| {
-                                m.float_k(o).is_some_and(|k| k.is_finite() && k > 0.0)
+                                m.float_k(o)
+                                    .is_some_and(|k| k.is_finite() && k >= f32::MIN_POSITIVE)
                                     || (guarded_fuse && {
                                         let ob = get_bound(m, &bounds, o);
                                         ob.no_nan && ob.lo >= f32::MIN_POSITIVE
@@ -10662,6 +10763,47 @@ mod finite_mul_tests {
         // subnormal (< f32::MIN_POSITIVE) so `oeq(subnorm, 0)` MUST stay.
         assert_eq!(count_selects(&m), 1);
     }
+
+    #[test]
+    fn finite_mul_keeps_guard_for_log2_rsqrt_and_rcp_sqrt_of_subnormal() {
+        for op_kind in 0..3u32 {
+            let (mut m, b, f32t, i32t) = mk_module();
+            let u0 = emit_unknown_f32(&mut m, b, f32t, "u0");
+            let u1 = emit_unknown_f32(&mut m, b, f32t, "u1");
+            let sat = emit_unary_f32(&mut m, b, f32t, i32t, 7, u0); // [0.0, 1.0]
+            let c140 = m.f32(140.0f32.to_bits());
+            let exp_in = m.bin(b, Bin::Sub, sat, c140); // [-140.0, -139.0]
+            // 2^[-140, -139] lies in positive f32 subnormals (FTZ -> +0.0 on GPU).
+            let subnorm = emit_unary_f32(&mut m, b, f32t, i32t, 21, exp_in);
+            // Under host FTZ:
+            // - op 0: log2(0.0) = -Inf
+            // - op 1: rsqrt(0.0) = +Inf
+            // - op 2: 1.0 / sqrt(0.0) = +Inf (even though IEEE sqrt(2^-140) = 2^-70 is normal!)
+            let inf_cand = match op_kind {
+                0 => emit_unary_f32(&mut m, b, f32t, i32t, 23, subnorm),
+                1 => emit_unary_f32(&mut m, b, f32t, i32t, 25, subnorm),
+                _ => {
+                    let sq = emit_unary_f32(&mut m, b, f32t, i32t, 24, subnorm);
+                    let one = m.f32(1.0f32.to_bits());
+                    m.bin(b, Bin::SDiv, one, sq)
+                }
+            };
+            // `sat` is finite `[0, 1]` and can be `0.0`, so `0 * ±Inf = NaN` if
+            // the `legacy_mul` guard is stripped.
+            let sat2 = emit_unary_f32(&mut m, b, f32t, i32t, 7, u1);
+            let prod = emit_legacy_mul(&mut m, b, sat2, inf_cand);
+            let one = m.f32(1.0f32.to_bits());
+            let sum = m.bin(b, Bin::Add, prod, one);
+            emit_sink(&mut m, b, f32t, sum);
+
+            m.optimise(DEAD | FOLD | FINITE_MUL | BIT_ALG | MINCUT_RETYPE | GUARDED_FUSE | MS_PS_HOT);
+            assert_eq!(
+                count_selects(&m),
+                1,
+                "FTZ subnormal op_kind={op_kind} can produce ±Inf so legacy_mul guard must stay"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -11488,9 +11630,12 @@ mod cfg_tests {
         let V::Inst(ord_id) = is_ord else { unreachable!() };
         let V::Inst(zero_id) = is_zero else { unreachable!() };
         let V::Inst(abs_id) = abs_f else { unreachable!() };
-        assert!(matches!(m.insts[nan_id as usize].op, Op::Cmp(pred::UNO, _, _)));
-        assert!(matches!(m.insts[ord_id as usize].op, Op::Cmp(pred::ORD, _, _)));
-        assert!(matches!(m.insts[zero_id as usize].op, Op::Cmp(pred::OEQ, _, _)));
+        // Integer NaN/Ord tests must NOT fold to `fcmp uno/ord` (which NVIDIA
+        // fast-math can fold away, defeating `lower.rs::is_nan_f32`), and
+        // `|x| == 0` bit tests must NOT fold to `fcmp oeq` (FTZ conflates subnormals).
+        assert!(matches!(m.insts[nan_id as usize].op, Op::Cmp(pred::IUGT, _, _)));
+        assert!(matches!(m.insts[ord_id as usize].op, Op::Cmp(pred::IULE, _, _)));
+        assert!(matches!(m.insts[zero_id as usize].op, Op::Cmp(pred::EQ, _, _)));
         assert!(matches!(&m.insts[abs_id as usize].op, Op::Call(f, args)
             if m.funcs[*f as usize].name == "dx.op.unary.f32"
             && m.int_k(args[0]) == Some((32, 6))));
@@ -11932,6 +12077,50 @@ mod cfg_tests {
         };
         assert_eq!(count_fn("dx.op.createHandleFromHeap"), 1, "const-index createHandleFromHeap should hoist and merge");
         assert_eq!(count_fn("dx.op.isHelperLane.i1"), 1, "isHelperLane should hoist and merge as pure");
+        m.write();
+    }
+
+    #[test]
+    fn ms_ps_hot_does_not_cse_or_hoist_is_helper_lane_across_discard() {
+        let mut m = Module::default();
+        let i1t = m.ty(TypeDef::Int(1));
+        let i32t = m.ty(TypeDef::Int(32));
+        let voidt = m.ty(TypeDef::Void);
+        let src_i_ty = m.ty(TypeDef::Func(i32t, vec![i32t]));
+        let src_i = m.function("src_i", src_i_ty, Some(Attr::ReadOnly), false);
+        let helper_ty = m.ty(TypeDef::Func(i1t, vec![i32t]));
+        let helper_fn = m.function("dx.op.isHelperLane.i1", helper_ty, Some(Attr::ReadOnly), false);
+        let discard_ty = m.ty(TypeDef::Func(voidt, vec![i32t, i1t]));
+        let discard_fn = m.function("dx.op.discard", discard_ty, Some(Attr::NoUnwind), false);
+        let use_b_ty = m.ty(TypeDef::Func(voidt, vec![i1t]));
+        let use_b = m.function("use_b", use_b_ty, None, false);
+        let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+        let _main = m.function("main", main_ty, None, true);
+
+        let b0 = m.new_block();
+        let k0 = m.i32(0);
+        let k82 = m.i32(82);
+        let k221 = m.i32(221);
+        let cond_v = m.call(b0, src_i, vec![k0]);
+        let cond = m.cmp(b0, pred::NE, cond_v, k0);
+        let before = m.call(b0, helper_fn, vec![k221]);
+        m.call(b0, use_b, vec![before]);
+        m.call(b0, discard_fn, vec![k82, cond]);
+        let after = m.call(b0, helper_fn, vec![k221]);
+        m.call(b0, use_b, vec![after]);
+        m.terminate(b0, Term::Ret);
+
+        m.optimise(DEAD | FOLD | REUSE | HOIST | MS_PS_HOT | MESH_PSO_OPT);
+        let count_helper = m
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.body.iter())
+            .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(fid, _) if m.funcs[*fid as usize].name == "dx.op.isHelperLane.i1"))
+            .count();
+        assert_eq!(
+            count_helper, 2,
+            "isHelperLane must not be CSE'd across dx.op.discard (which demotes active lanes to helper lanes)"
+        );
         m.write();
     }
 
