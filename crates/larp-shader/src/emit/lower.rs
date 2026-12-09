@@ -707,6 +707,9 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Loop headers (of [`Self::counters`]) whose every way out is a uniform branch: the
+    /// wave runs them as one, as the console does ([`uniform_loop`]).
+    uniform_loops: HashSet<usize>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -863,6 +866,30 @@ struct Span {
 /// program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+
+/// Whether every way out of the loop with header `header` is a branch on a condition the
+/// whole wave shares ([`crate::structure::Atom::Uniform`] only): its lanes then go round
+/// it together, as many times as the console's wave does. The loop is the blocks that
+/// reach one of its back edges without passing the header.
+fn uniform_loop(p: &crate::ir::Program, st: &crate::structure::Structured, header: usize, rpo: &[usize]) -> bool {
+    use crate::structure::{Atom, LaneExit};
+    let latches: Vec<usize> = p.blocks[header].preds.iter().copied().filter(|&q| rpo[q] != usize::MAX && rpo[header] <= rpo[q]).collect();
+    let mut body: HashSet<usize> = HashSet::from([header]);
+    let mut work = latches;
+    while let Some(q) = work.pop() {
+        if body.insert(q) {
+            work.extend(p.blocks[q].preds.iter().copied().filter(|&r| rpo[r] != usize::MAX));
+        }
+    }
+    body.iter().all(|&b| match st.exits[b] {
+        LaneExit::Branch { when, taken, not_taken } => {
+            (body.contains(&taken) && body.contains(&not_taken))
+                || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)))
+        }
+        LaneExit::Jump(_) => true,
+        LaneExit::End | LaneExit::Indirect => false,
+    })
+}
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -3442,6 +3469,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            uniform_loops: HashSet::new(),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -4063,6 +4091,9 @@ impl<'a> Lower<'a> {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
+                if uniform_loop(p, self.x.st, b, &self.rpo) {
+                    self.uniform_loops.insert(b);
+                }
             }
         }
         if !self.left.is_empty() {
@@ -15949,7 +15980,14 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
+        // A pixel loop the wave runs as one ([`uniform_loop`]) is cut at 4,096, as a compute
+        // loop: the clustered lights of the tiled lighting programs (`TL_PS_*`) walk the
+        // words of the light mask from the wave's least first word to its greatest last
+        // (16-bit indices, a word per 32 lights), and a wave whose tiles reach lights more
+        // than 4,096 apart took more than 128 words: every lane of it was discarded, no
+        // light at all, black squares on the characters their own lights reach.
         let limit = match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel && self.uniform_loops.contains(&to) => 1 << 12,
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
