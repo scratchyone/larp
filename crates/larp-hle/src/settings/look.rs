@@ -55,6 +55,10 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
+    /// Reloads the shader replacements now (`larp_gpu::shader_reload`).
+    ShaderReload,
+    /// Watches the shader replacements' folder (`larp_gpu::shader_reload`).
+    ShaderWatch,
 }
 
 struct Section {
@@ -81,6 +85,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
+            ("look.section.shaders", &["*shader_reload", "*shader_watch"]),
         ],
     ),
     (
@@ -172,6 +177,12 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
                             }
+                            if k == "*shader_reload" {
+                                return Some(Item::ShaderReload);
+                            }
+                            if k == "*shader_watch" {
+                                return Some(Item::ShaderWatch);
+                            }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
                             }
@@ -233,6 +244,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
+        Item::ShaderWatch => Some((2, usize::from(larp_gpu::shader_reload::watching()))),
         _ => None,
     }
 }
@@ -270,7 +282,8 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart => {}
+        Item::ShaderWatch => larp_gpu::shader_reload::set_watching(to != 0),
+        Item::Restart | Item::ShaderReload => {}
     }
 }
 
@@ -345,6 +358,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         s.menu.note = Some(t("look.restart.failed").to_owned());
                     }
                 }
+            }
+            Some(Item::ShaderReload) => {
+                if act & CONFIRM != 0 {
+                    larp_gpu::shader_reload::request();
+                    s.menu.note = Some(t("look.shader_reload.asked").to_owned());
+                }
+            }
+            Some(Item::ShaderWatch) => {
+                let on = larp_gpu::shader_reload::watching();
+                larp_gpu::shader_reload::set_watching(act & RESET == 0 && !on);
             }
             Some(Item::Style) => {
                 if act & RESET == 0 || menu::classic(s) {
@@ -543,6 +566,25 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::ShaderReload => Line::Row {
+                    label: t("look.shader_reload.label").to_owned(),
+                    value: t("look.shader_reload.value").to_owned(),
+                    values: vec![t("look.shader_reload.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::ShaderWatch => {
+                    let on = larp_gpu::shader_reload::watching();
+                    Line::Row {
+                        label: t("look.shader_watch.label").to_owned(),
+                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                        control: Control::Switch(on),
+                        dim: false,
+                        pending: false,
+                    }
+                }
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     let pending = on != crate::vehicle::keyboard_driving();
@@ -658,6 +700,21 @@ fn view(s: &State) -> View {
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
             Vec::new(),
+            Vec::new(),
+        ),
+        Some(Item::ShaderReload) => (
+            t("look.shader_reload.label").to_owned(),
+            t("look.shader_reload.about").to_owned(),
+            Vec::new(),
+            larp_gpu::shader_reload::last().into_iter().collect(),
+        ),
+        Some(Item::ShaderWatch) => (
+            t("look.shader_watch.label").to_owned(),
+            t("look.shader_watch.about").to_owned(),
+            vec![
+                (t("menu.choice.off").to_owned(), !larp_gpu::shader_reload::watching()),
+                (t("menu.choice.on").to_owned(), larp_gpu::shader_reload::watching()),
+            ],
             Vec::new(),
         ),
         Some(Item::KeyboardDriving) => (

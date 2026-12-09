@@ -233,6 +233,45 @@ impl Pending {
         swapped
     }
 
+    /// Its shaders.
+    pub(super) fn shaders(&self) -> &[Arc<Shader>] {
+        &self.shaders
+    }
+
+    /// Whether it is a quad mask variant (`super::quad_pipeline`).
+    pub(super) fn is_quad_variant(&self) -> bool {
+        self.base.is_some()
+    }
+
+    /// Whether its host pipeline was made, or found not makeable.
+    pub(super) fn made_or_failed(&self) -> bool {
+        self.is_made()
+    }
+
+    /// Whether it is left out (`LARP_LEAVE_OUT`, ...): never made.
+    pub(super) fn left_out(&self) -> bool {
+        left_out(&self.shaders).is_some()
+    }
+
+    /// Makes its host pipeline again, from the translations in use now and
+    /// never an older translator's (`super::hotreload`); nothing is swapped.
+    pub(super) fn build_again(&self) -> Option<HostPipeline> {
+        let (graphics, quad) = match &self.base {
+            None => (self.graphics.as_deref(), false),
+            Some(base) => (base.graphics.as_deref(), true),
+        };
+        HostPipeline::new_with_mode(&self.shaders, graphics, quad, BuildMode::ForceNewGen, Some(&self.key))
+            .map(|b| b.host)
+    }
+
+    /// Puts `val` in place of its host pipeline (`None`: not makeable, its
+    /// draws drop or, for a quad mask variant, are drawn whole), handing the
+    /// one it replaces to the host's retirement (`super::hotreload::put_made_in`).
+    pub(super) fn put_made(&self, val: Option<Arc<HostPipeline>>) {
+        super::hotreload::put_made_in(&self.made, &self.made_state, (MADE_SOME, MADE_FAILED), val);
+        self.rolling_stale.store(false, Ordering::Release);
+    }
+
     fn rolling_tier(&self, keep_drawn: bool, keep_mesh: bool) -> u8 {
         let active = keep_drawn
             || self.asked.load(Ordering::Relaxed) != u64::MAX
@@ -279,6 +318,7 @@ impl Pending {
         if self.is_made() {
             return;
         }
+        let reloads = crate::shader_replace::generation();
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             self.set_made(None);
@@ -427,6 +467,11 @@ impl Pending {
                 self.rolling_stale.store(true, Ordering::Release);
             }
             self.set_made(made.map(Arc::new));
+            // A reload of the replacements committed while it was made, and
+            // missed it (`super::hotreload`): made again with them.
+            if crate::shader_replace::generation() != reloads {
+                super::hotreload::made_during_reload(self, reloads);
+            }
             if used_old_gen {
                 enqueue_bg_rolling_upgrade(self, self.rolling_tier(keep_drawn, keep_mesh));
             }
@@ -1798,6 +1843,12 @@ fn quad_key(key: &str) -> String {
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
 static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+
+/// Every title pipeline (and quad mask variant) for which `pick` holds.
+pub(super) fn every_where(pick: impl Fn(&Pending) -> bool) -> Vec<Arc<Pending>> {
+    let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    shared.as_ref().map_or_else(Vec::new, |all| all.values().filter(|p| pick(p)).cloned().collect())
+}
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
@@ -3552,6 +3603,8 @@ mod tests {
             legacy_quad_host: OnceLock::new(),
             legacy_translated: OnceLock::new(),
             legacy_quad_translated: OnceLock::new(),
+            base_tag: Default::default(),
+            reloaded: Default::default(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }

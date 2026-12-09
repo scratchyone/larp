@@ -14869,6 +14869,7 @@ impl Meter {
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         crate::gpuprof::frame();
+        crate::shader_reload::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -18941,6 +18942,54 @@ mod safe_stamp_tests {
         assert_eq!(retirement_stamp_from(true, 10, 12), Some(11));
         assert_eq!(retirement_stamp_from(false, 11, 10), Some(11));
         assert_eq!(retirement_stamp_from(true, 11, 10), Some(11));
+    }
+
+    #[test]
+    fn a_pipeline_replaced_by_a_shader_reload_lives_until_running_submissions_finish() {
+        use crate::pipeline::hotreload::put_made_in;
+        use std::sync::atomic::AtomicU8;
+        const SOME: u8 = 1;
+        const FAILED: u8 = 2;
+
+        // Submission 12 runs (11 finished): it may run the old pipeline.
+        let _state = StateGuard::enter(12, 11);
+        let old_dropped = Arc::new(AtomicBool::new(false));
+        let new_dropped = Arc::new(AtomicBool::new(false));
+        let made = Mutex::new(Some(Some(Arc::new(FlagOnDrop(old_dropped.clone())))));
+        let state = AtomicU8::new(SOME);
+        // A recording thread took the old one before the swap.
+        let recording = made.lock().unwrap().clone().flatten().unwrap();
+        put_made_in(&made, &state, (SOME, FAILED), Some(Arc::new(FlagOnDrop(new_dropped.clone()))));
+        assert_eq!(state.load(Ordering::SeqCst), SOME);
+        drop(recording);
+        assert!(!old_dropped.load(Ordering::SeqCst), "retired, not dropped, while submission 12 runs");
+        bury(11);
+        assert!(!old_dropped.load(Ordering::SeqCst));
+        bury(12);
+        assert!(old_dropped.load(Ordering::SeqCst), "dropped once submission 12 finished");
+        assert!(!new_dropped.load(Ordering::SeqCst), "the new one is in use");
+
+        // Not makeable now (a quad mask variant with no pixel program left): retired the same way.
+        STARTED.store(13, Ordering::SeqCst);
+        FINISHED.store(12, Ordering::SeqCst);
+        put_made_in(&made, &state, (SOME, FAILED), None);
+        assert_eq!(state.load(Ordering::SeqCst), FAILED);
+        assert!(made.lock().unwrap().as_ref().is_some_and(Option::is_none));
+        assert!(!new_dropped.load(Ordering::SeqCst));
+        bury(13);
+        assert!(new_dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_pipeline_replaced_by_a_shader_reload_while_idle_is_dropped_at_once() {
+        use crate::pipeline::hotreload::put_made_in;
+        use std::sync::atomic::AtomicU8;
+        let _state = StateGuard::enter(10, 10);
+        let old_dropped = Arc::new(AtomicBool::new(false));
+        let made = Mutex::new(Some(Some(Arc::new(FlagOnDrop(old_dropped.clone())))));
+        let state = AtomicU8::new(1);
+        put_made_in(&made, &state, (1, 2), Some(Arc::new(FlagOnDrop(Arc::new(AtomicBool::new(false))))));
+        assert!(old_dropped.load(Ordering::SeqCst), "nothing runs: nothing to wait for");
     }
 
     #[test]
