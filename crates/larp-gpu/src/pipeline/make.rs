@@ -852,6 +852,8 @@ fn keep_proactive_mesh(is_mesh: bool) -> bool {
 /// (302 ms -> 18-20 ms) even on a cold `.nvph`.
 static WARMED_MESH_SHADERS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
 static WARMED_UNIQUE_MS: AtomicU64 = AtomicU64::new(0);
+/// Of [`WARMED_UNIQUE_MS`], those warmed after the render phases were built.
+static WARMED_IN_PLAY: AtomicU64 = AtomicU64::new(0);
 static BG_WARM_STARTED: OnceLock<Instant> = OnceLock::new();
 
 fn parse_warm_unique_ms(value: Option<&str>) -> bool {
@@ -878,6 +880,57 @@ fn warm_unique_ms_enabled() -> bool {
 
 fn bg_warm_concurrency(steady_workers: usize) -> usize {
     (steady_workers / 4).clamp(1, 2)
+}
+
+/// Background workers (rolling upgrades and unique-MS warms together) the
+/// warm lane may fill during play: never every in-play worker, so a pipeline
+/// a draw asks for is taken at once instead of waiting behind a warm (an
+/// unseen `(MS, root)` costs NVIDIA's backend 100-300 ms) or being made on
+/// the title's own thread ([`wait_for`]). With one in-play worker the warm
+/// waits for the next run's menu instead.
+fn bg_warm_cap_in_play(in_play: usize, steady: usize) -> usize {
+    in_play.saturating_sub(1).min(bg_warm_concurrency(steady))
+}
+
+/// Workers the warm lane may fill between the end of the menu hold and the
+/// title's render phases (`PHASES_DONE`): the title stands at its menu or
+/// loading screen, so every steady worker but one (for the pipelines the
+/// world load creates) warms there.
+fn bg_warm_cap_before_play(steady: usize) -> usize {
+    steady.saturating_sub(1).max(1)
+}
+
+/// Whether the warm lane may run before the title's render phases: once the
+/// menu hold is over (the listed pipelines are made and the title has its
+/// input), never during the hold itself.
+fn warm_open_before_play(listed_queued: bool, holding: bool) -> bool {
+    listed_queued && !holding
+}
+
+/// Sleep after each warm made during play (`LARP_WARM_UNIQUE_MS_PACE_MS`,
+/// default [`DEFAULT_WARM_PACE_MS`], at most 5 s, 0 = unpaced): the slot
+/// stays taken meanwhile, so the warm holds at most part of one core while
+/// the title plays.
+const DEFAULT_WARM_PACE_MS: u64 = 8;
+
+fn parse_warm_pace_ms(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_WARM_PACE_MS, |ms| ms.min(5_000))
+}
+
+fn warm_pace_ms() -> u64 {
+    static PACE: OnceLock<u64> = OnceLock::new();
+    *PACE.get_or_init(|| {
+        parse_warm_pace_ms(std::env::var("LARP_WARM_UNIQUE_MS_PACE_MS").ok().as_deref())
+    })
+}
+
+/// Whether the warm lane runs now ([`PHASES_DONE`] or
+/// [`warm_open_before_play`]).
+fn warm_lane_open() -> bool {
+    PHASES_DONE.load(Ordering::Acquire)
+        || warm_open_before_play(LISTED_QUEUED.load(Ordering::Relaxed), holding_input())
 }
 
 fn claim_unique_mesh_in(
@@ -1956,9 +2009,6 @@ pub fn wait_until_all_made() {
         let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         (queue.bg_warm_unique_ms.len(), queue.bg_rolling_len())
     };
-    if bg_warm_queued > 0 {
-        let _ = BG_WARM_STARTED.set(Instant::now());
-    }
     if bg_rolling_queued > 0 {
         let _ = BG_ROLLING_STARTED.set(Instant::now());
     }
@@ -2309,8 +2359,11 @@ struct Queue {
     bg_rolling_long_tail: VecDeque<Arc<Pending>>,
     bg_rolling_making: usize,
     /// Lowest-priority post-load unique-MS warm-and-drop lane (`LARP_WARM_UNIQUE_MS`).
-    /// Never counted in `WAITING`, never blocks `HOLD` or `wait_until_all_made()`,
-    /// and drained gently only after `PHASES_DONE` with capped concurrency.
+    /// Never counted in `WAITING`, never blocks `HOLD` or `wait_until_all_made()`.
+    /// Drained from the end of the menu hold on all but one steady worker
+    /// while the title stands at its menu or loading screen
+    /// ([`Queue::pop_before_play`]); what is left at `PHASES_DONE` drains
+    /// paced, never on the last free in-play worker ([`bg_warm_cap_in_play`]).
     bg_warm_unique_ms: VecDeque<Arc<Pending>>,
     bg_warm_making: usize,
 }
@@ -2437,7 +2490,8 @@ impl Queue {
     /// work (`compute` -> `drawn/in-play` -> `queued`), then the other rolling
     /// upgrades (`drawn` -> `mesh/compute` -> `long_tail`) and unique-MS
     /// warm-and-drop only when all higher lanes are empty and active
-    /// background workers are below `bg_warm_cap` (1-2 idle cores).
+    /// background jobs (rolling and warm together) are below `bg_warm_cap`
+    /// ([`Queue::pop_bg_warm`]).
     fn pop_with_bg(
         &mut self,
         slots: Option<usize>,
@@ -2487,13 +2541,31 @@ impl Queue {
                 return Some(Work::BgRollingUpgrade { p, is_drawn });
             }
         }
-        if self.bg_warm_making >= bg_warm_cap {
+        self.pop_bg_warm(bg_warm_cap)
+    }
+
+    /// The next unique-MS warm-and-drop while fewer than `cap` background
+    /// jobs (rolling upgrades included) are under way: a warm never takes
+    /// the last worker the rolling lane left free. Skips pipelines a draw
+    /// asked for or that are made since they were queued.
+    fn pop_bg_warm(&mut self, cap: usize) -> Option<Work> {
+        if self.bg_warm_making + self.bg_rolling_making >= cap {
             return None;
         }
         let p = std::iter::from_fn(|| self.bg_warm_unique_ms.pop_front())
             .find(|p| !p.is_made() && p.asked.load(Ordering::Relaxed) == u64::MAX)?;
         self.bg_warm_making += 1;
         Some(Work::BgWarmUniqueMs(p))
+    }
+
+    /// [`Queue::pop`]'s normal work, then a warm with up to `warm_cap`
+    /// under way: between the menu hold and the render phases, when no
+    /// rolling upgrade runs yet ([`warm_open_before_play`]).
+    fn pop_before_play(&mut self, slots: Option<usize>, warm_cap: usize) -> Option<Work> {
+        if let Some((p, compute_slot)) = self.pop(slots) {
+            return Some(Work::Pipeline { p, compute_slot });
+        }
+        self.pop_bg_warm(warm_cap)
     }
 
     fn bg_rolling_done(&mut self) -> (usize, usize) {
@@ -2578,8 +2650,7 @@ fn enqueue_bg_rolling_upgrade(p: &Arc<Pending>, tier: u8) {
 fn enqueue_bg_warm_unique_ms(p: &Arc<Pending>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     queue.push_bg_warm_unique_ms(p.clone());
-    if PHASES_DONE.load(Ordering::Acquire) {
-        let _ = BG_WARM_STARTED.set(Instant::now());
+    if warm_lane_open() {
         AVAILABLE.notify_one();
     }
 }
@@ -2643,25 +2714,35 @@ fn publish_phase_flag<Q>(queue: &Mutex<Q>, available: &Condvar, flag: &AtomicBoo
     available.notify_all();
 }
 
+/// How many background jobs the unique-MS warm lane may keep under way in
+/// each phase ([`bg_warm_cap_before_play`], [`bg_warm_cap_in_play`]).
+#[derive(Clone, Copy)]
+struct WarmCaps {
+    before_play: usize,
+    in_play: usize,
+}
+
 fn next_work(
     worker: usize,
     steady: usize,
     in_play: usize,
     bg_rolling_cap: usize,
-    bg_warm_cap: usize,
+    bg_warm_cap: WarmCaps,
 ) -> Option<Work> {
     wait_or_retire(
         &QUEUE,
         &AVAILABLE,
         || leaves_for_phase(worker, steady, in_play, holding_input(), PHASES_DONE.load(Ordering::Acquire)),
         |queue| {
-            let allow_bg = PHASES_DONE.load(Ordering::Acquire);
-            queue.pop_with_bg(
-                super::host::isolated_compute_slots(),
-                allow_bg,
-                bg_rolling_cap,
-                bg_warm_cap,
-            )
+            let slots = super::host::isolated_compute_slots();
+            if PHASES_DONE.load(Ordering::Acquire) {
+                queue.pop_with_bg(slots, true, bg_rolling_cap, bg_warm_cap.in_play)
+            } else if warm_open_before_play(LISTED_QUEUED.load(Ordering::Relaxed), holding_input())
+            {
+                queue.pop_before_play(slots, bg_warm_cap.before_play)
+            } else {
+                queue.pop_with_bg(slots, false, bg_rolling_cap, bg_warm_cap.in_play)
+            }
         },
     )
 }
@@ -2857,7 +2938,21 @@ fn workers() -> bool {
         let (steady, while_held, in_play) = worker_count();
         let bg_rolling_cap = rolling_cap_for(super::rolling::bg_concurrency(), steady);
         let bg_rolling_pace_ms = super::rolling::pace_ms();
-        let bg_warm_cap = bg_warm_concurrency(steady);
+        let bg_warm_cap = WarmCaps {
+            before_play: bg_warm_cap_before_play(steady),
+            in_play: bg_warm_cap_in_play(in_play, steady),
+        };
+        let bg_warm_pace_ms = warm_pace_ms();
+        if warm_unique_ms_enabled() {
+            tracing::info!(
+                before_play = bg_warm_cap.before_play,
+                in_play = bg_warm_cap.in_play,
+                in_play_pace_ms = bg_warm_pace_ms,
+                "pipelines: unique-mesh-shader warm-and-drop runs from the end of the menu hold, \
+                 at most this many at once before the render phases and in play \
+                 (LARP_WARM_UNIQUE_MS_PACE_MS paces it in play)"
+            );
+        }
         for i in 0..while_held {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
@@ -3065,7 +3160,14 @@ fn workers() -> bool {
                                 // Lowest-priority post-load warm-and-drop: never competes
                                 // with gameplay CPU, never touches WAITING or progress overlay.
                                 set_prio(&mut prio, WorkerPrio::Lowest);
-                                p.warm_unique_ms_once();
+                                let _ = BG_WARM_STARTED.set(Instant::now());
+                                let did_warm = p.warm_unique_ms_once();
+                                if did_warm && PHASES_DONE.load(Ordering::Acquire) {
+                                    WARMED_IN_PLAY.fetch_add(1, Ordering::Relaxed);
+                                    if bg_warm_pace_ms > 0 {
+                                        std::thread::sleep(Duration::from_millis(bg_warm_pace_ms));
+                                    }
+                                }
                                 let (remaining, active) = {
                                     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                                     q.bg_warm_done()
@@ -3079,6 +3181,9 @@ fn workers() -> bool {
                                             .map_or(0, |t| t.elapsed().as_secs());
                                         tracing::info!(
                                             warmed_unique_ms = warmed,
+                                            warmed_in_play = WARMED_IN_PLAY.load(Ordering::Relaxed),
+                                            in_play = PHASES_DONE.load(Ordering::Acquire),
+                                            made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
                                             elapsed_s,
                                             "pipelines: post-load background unique-mesh-shader warm-and-drop complete"
                                         );
@@ -4702,6 +4807,83 @@ mod tests {
         }
         assert_eq!(queue.bg_warm_done(), (0, 0));
         assert!(queue.pop_with_bg(None, true, 1, 2).is_none());
+    }
+
+    #[test]
+    fn bg_warm_caps_leave_an_in_play_worker_free_and_use_the_menu_before_play() {
+        // windy: 12 logical, 31 GiB -> steady 9, in play 2. The old cap
+        // (`bg_warm_concurrency(9)` = 2) took both in-play workers.
+        assert_eq!(bg_warm_cap_in_play(2, 9), 1);
+        assert_eq!(bg_warm_cap_in_play(2, 2), 1);
+        assert_eq!(bg_warm_cap_in_play(1, 1), 0);
+        assert_eq!(bg_warm_cap_in_play(1, 9), 0);
+        for (in_play, steady) in [(1, 1), (2, 2), (2, 4), (2, 9), (2, 24)] {
+            assert!(bg_warm_cap_in_play(in_play, steady) < in_play);
+        }
+        assert_eq!(bg_warm_cap_before_play(9), 8);
+        assert_eq!(bg_warm_cap_before_play(2), 1);
+        assert_eq!(bg_warm_cap_before_play(1), 1);
+
+        // Never during the hold, and not before the listed pipelines are queued.
+        assert!(!warm_open_before_play(false, false));
+        assert!(!warm_open_before_play(true, true));
+        assert!(!warm_open_before_play(false, true));
+        assert!(warm_open_before_play(true, false));
+
+        assert_eq!(parse_warm_pace_ms(None), DEFAULT_WARM_PACE_MS);
+        assert_eq!(parse_warm_pace_ms(Some("0")), 0);
+        assert_eq!(parse_warm_pace_ms(Some(" 25 ")), 25);
+        assert_eq!(parse_warm_pace_ms(Some("99999")), 5_000);
+        assert_eq!(parse_warm_pace_ms(Some("fast")), DEFAULT_WARM_PACE_MS);
+    }
+
+    #[test]
+    fn bg_warm_before_play_stays_behind_normal_work_and_counts_rolling_against_its_cap() {
+        let mut queue = Queue::new();
+        let w1 = pending("mesh", "w1");
+        let w2 = pending("mesh", "w2");
+        let w3 = pending("mesh", "w3");
+        for p in [&w1, &w2, &w3] {
+            queue.push_bg_warm_unique_ms(p.clone());
+        }
+
+        // Normal work (world load creations) goes first.
+        let normal = pending("vertex", "load");
+        assert_eq!(queue.push(&normal, QUEUED), Some(true));
+        match queue.pop_before_play(None, 2) {
+            Some(Work::Pipeline { p, .. }) => assert_eq!(p.shaders[0].hash, "load"),
+            _ => panic!("expected the world load's pipeline ahead of warms"),
+        }
+
+        // Up to the cap at once before play.
+        assert!(matches!(queue.pop_before_play(None, 2), Some(Work::BgWarmUniqueMs(_))));
+        assert!(matches!(queue.pop_before_play(None, 2), Some(Work::BgWarmUniqueMs(_))));
+        assert!(queue.pop_before_play(None, 2).is_none());
+        let _ = queue.bg_warm_done();
+        let _ = queue.bg_warm_done();
+
+        // In play a rolling upgrade under way fills the warm's only slot: the
+        // second in-play worker stays free for a draw's pipeline.
+        let stale = pending("vertex", "stale");
+        stale.rolling_stale.store(true, Ordering::Release);
+        assert_eq!(queue.push_bg_rolling(&stale, ROLLING_LONG_TAIL), Some(true));
+        assert!(matches!(
+            queue.pop_with_bg(None, true, 2, bg_warm_cap_in_play(2, 9)),
+            Some(Work::BgRollingUpgrade { .. })
+        ));
+        assert!(queue.pop_with_bg(None, true, 2, bg_warm_cap_in_play(2, 9)).is_none());
+        let req = pending("vertex", "asked");
+        assert_eq!(queue.push(&req, REQUESTED), Some(true));
+        match queue.pop_with_bg(None, true, 2, bg_warm_cap_in_play(2, 9)) {
+            Some(Work::Pipeline { p, .. }) => assert_eq!(p.shaders[0].hash, "asked"),
+            _ => panic!("expected the asked pipeline on the free worker"),
+        }
+        let _ = queue.bg_rolling_done();
+        assert!(matches!(
+            queue.pop_with_bg(None, true, 2, bg_warm_cap_in_play(2, 9)),
+            Some(Work::BgWarmUniqueMs(_))
+        ));
+        assert!(queue.pop_with_bg(None, true, 2, bg_warm_cap_in_play(2, 9)).is_none());
     }
 
     #[test]
