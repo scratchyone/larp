@@ -89,6 +89,28 @@ natives! {
     SET_WEATHER_TYPE = "SET_WEATHER_TYPE", 0x01F6_A4A5_A6E8_B0E5, 0x3E9_20D0;
     REQUEST_COLLISION_AT_COORD = "REQUEST_COLLISION_AT_COORD", 0x9D5F_CC36_F5C8_DF0E, 0x446_9E80;
     SET_MAX_WANTED_LEVEL = "SET_MAX_WANTED_LEVEL", 0x11DC_91E6_D75B_42D3, 0x3E9_0B70;
+    PED_DENSITY = "SET_PED_DENSITY_MULTIPLIER_THIS_FRAME", 0x20E1_0293_D13A_DD21, 0x4BD_8960;
+    SCENARIO_PED_DENSITY = "SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME", 0x5E3F_C767_85AA_9EBC, 0x4BD_B5E0;
+    VEHICLE_DENSITY = "SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", 0x03D8_4ECC_9F9C_8B14, 0x4A9_2990;
+    RANDOM_VEHICLE_DENSITY = "SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", 0x6F1E_15F3_E06E_2BBB, 0x4A9_0FD0;
+    PARKED_VEHICLE_DENSITY = "SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", 0xC729_E2B5_0120_5689, 0x4A9_08C0;
+}
+
+/// `LARP_BENCH_EMPTY=1`: no pedestrians or traffic (the density natives at 0 every frame).
+fn empty() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_BENCH_EMPTY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_BENCH_HOLD_S=<seconds>`: the flight held at that moment of the lap, a still view.
+fn hold() -> Option<f32> {
+    static AT: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        std::env::var("LARP_BENCH_HOLD_S")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|s: &f32| s.is_finite() && *s >= 0.0)
+    })
 }
 
 /// PLAYER_PED_ID's handler's first 14 bytes (`push rsi; push rdi; push rbx;
@@ -987,8 +1009,19 @@ impl Flight {
     /// One frame of the flight.
     fn step(&mut self) -> Step<()> {
         let now = Instant::now();
-        let t = self.start.elapsed().as_secs_f32();
+        let t = hold().unwrap_or_else(|| self.start.elapsed().as_secs_f32());
         let dt = now.duration_since(self.last).as_secs_f32();
+        if empty() {
+            for n in [
+                PED_DENSITY,
+                SCENARIO_PED_DENSITY,
+                VEHICLE_DENSITY,
+                RANDOM_VEHICLE_DENSITY,
+                PARKED_VEHICLE_DENSITY,
+            ] {
+                call(n, &[f(0.0)])?;
+            }
+        }
         self.last = now;
         let ((x, y), heading, laps) = flight_at(t);
         // Follow the ground, smoothed over time; the last height where it
