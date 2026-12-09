@@ -3121,12 +3121,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
-            // buffer and address, its range of a slab): the map is not locked over the host's
-            // calls below.
+            // buffer and address, its range of a slab, whether it takes a compaction copy): the
+            // map is not locked over the host's calls below.
             let mapped = map_read()
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.compactable));
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
             if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
@@ -3144,7 +3144,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
-            let compactable = flags & ALLOW_COMPACTION != 0;
+            // A qword of the post-build buffer only for a full build with ALLOW_COMPACTION (an
+            // update emits none, above); the record's flag is the full build's it stands on.
+            let emits_size = flags & ALLOW_COMPACTION != 0;
+            let compactable = keeps_compaction(updating, flags, mapped.as_ref().is_some_and(|s| s.6));
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
@@ -3249,7 +3252,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 range
             };
             // Its compacted size's qword.
-            let slot = post.as_ref().filter(|_| compactable).map(|p| {
+            let slot = post.as_ref().filter(|_| emits_size).map(|p| {
                 slots += 1;
                 (p.clone(), slots - 1)
             });
@@ -3415,6 +3418,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     drop(jobs);
     passes
+}
+
+/// Whether the structure a build leaves takes a compaction copy: a full build's
+/// `ALLOW_COMPACTION`; an update's, the structure's it updates (`standing`). The host update is
+/// recorded without the flag ([`record_jobs`]), but a structure's compaction is that of the full
+/// build it stands on (D3D12: an update keeps its source's flags), and the title compacts its
+/// skinned bottom levels after updating them: a record that lost the flag made each such
+/// compaction a clone at the full size, larger than the range the title allocated at the
+/// compacted size, refused, and every instance of it traced as nothing.
+fn keeps_compaction(updating: bool, flags: u32, standing: bool) -> bool {
+    if updating { standing } else { flags & ALLOW_COMPACTION != 0 }
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
@@ -5049,6 +5063,28 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::{ALLOW_COMPACTION, keeps_compaction};
+
+    const ALLOW_UPDATE: u32 = 0x1;
+
+    #[test]
+    fn a_full_build_takes_compaction_from_its_own_flags() {
+        assert!(keeps_compaction(false, ALLOW_UPDATE | ALLOW_COMPACTION, false));
+        assert!(!keeps_compaction(false, ALLOW_UPDATE, true));
+    }
+
+    #[test]
+    fn an_update_recorded_without_allow_compaction_keeps_the_full_builds_compaction() {
+        // The host update strips ALLOW_COMPACTION (no post-build size on an update); the skinned
+        // bottom level the title compacts after its updates must still take the compaction copy.
+        let host_update_flags = (ALLOW_UPDATE | ALLOW_COMPACTION | 0x20) & !ALLOW_COMPACTION;
+        assert!(keeps_compaction(true, host_update_flags, true));
+        assert!(!keeps_compaction(true, host_update_flags | ALLOW_COMPACTION, false));
     }
 }
 
