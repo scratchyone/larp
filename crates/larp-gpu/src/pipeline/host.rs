@@ -575,6 +575,9 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
+    /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch.
+    pub(crate) pso_unk: Option<windows::core::IUnknown>,
+    pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Created on the first indirect dispatch that needs a group base.
     pub(crate) split_signature: std::sync::OnceLock<Option<ID3D12CommandSignature>>,
     /// Vertex, then pixel stage, or the compute stage.
@@ -1133,6 +1136,8 @@ fn try_serve_old_gen_without_new_translation(
             host: HostPipeline {
                 compute: true,
                 mesh: false,
+                pso_unk: old_pso.cast::<windows::core::IUnknown>().ok(),
+                root_unk: root.cast::<windows::core::IUnknown>().ok(),
                 pso: old_pso,
                 root,
                 stages: bound,
@@ -1233,6 +1238,8 @@ fn try_serve_old_gen_without_new_translation(
             host: HostPipeline {
                 compute: false,
                 mesh: true,
+                pso_unk: old_pso.cast::<windows::core::IUnknown>().ok(),
+                root_unk: root.cast::<windows::core::IUnknown>().ok(),
                 pso: old_pso,
                 root,
                 stages: bound,
@@ -1380,6 +1387,8 @@ fn try_serve_old_gen_without_new_translation(
         host: HostPipeline {
             compute: false,
             mesh: false,
+            pso_unk: old_pso.cast::<windows::core::IUnknown>().ok(),
+            root_unk: root.cast::<windows::core::IUnknown>().ok(),
             pso: old_pso,
             root,
             stages: bound,
@@ -1877,6 +1886,8 @@ impl HostPipeline {
                         host: HostPipeline {
                             compute: true,
                             mesh: false,
+                            pso_unk: old_pso.cast::<windows::core::IUnknown>().ok(),
+                            root_unk: root.cast::<windows::core::IUnknown>().ok(),
                             pso: old_pso,
                             root,
                             stages: bound,
@@ -1994,6 +2005,8 @@ impl HostPipeline {
                 host: HostPipeline {
                     compute: true,
                     mesh: false,
+                    pso_unk: pso.cast::<windows::core::IUnknown>().ok(),
+                    root_unk: root.cast::<windows::core::IUnknown>().ok(),
                     pso,
                     root,
                     stages: bound,
@@ -2140,6 +2153,8 @@ impl HostPipeline {
                         host: HostPipeline {
                             compute: false,
                             mesh: true,
+                            pso_unk: old_pso.cast::<windows::core::IUnknown>().ok(),
+                            root_unk: root.cast::<windows::core::IUnknown>().ok(),
                             pso: old_pso,
                             root,
                             stages: bound,
@@ -2196,6 +2211,8 @@ impl HostPipeline {
                 host: HostPipeline {
                     compute: false,
                     mesh: true,
+                    pso_unk: pso.cast::<windows::core::IUnknown>().ok(),
+                    root_unk: root.cast::<windows::core::IUnknown>().ok(),
                     pso,
                     root,
                     stages: bound,
@@ -2381,6 +2398,8 @@ impl HostPipeline {
                     host: HostPipeline {
                         compute: false,
                         mesh: false,
+                        pso_unk: old_pso.cast::<windows::core::IUnknown>().ok(),
+                        root_unk: root.cast::<windows::core::IUnknown>().ok(),
                         pso: old_pso,
                         root,
                         stages: bound,
@@ -2486,6 +2505,8 @@ impl HostPipeline {
             host: HostPipeline {
                 compute: false,
                 mesh: false,
+                pso_unk: pso.cast::<windows::core::IUnknown>().ok(),
+                root_unk: root.cast::<windows::core::IUnknown>().ok(),
                 pso,
                 root,
                 stages: bound,
