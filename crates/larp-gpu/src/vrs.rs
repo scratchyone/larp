@@ -269,19 +269,17 @@ pub(crate) fn set_shading_rate(list: &HostList, base_rate: u32, combiners: Optio
     if !caps.tier2() {
         return;
     }
-    let Ok(list5) = list.list.cast::<ID3D12GraphicsCommandList5>() else {
-        return;
-    };
     let rate = decode_shading_rate(base_rate, caps.additional_rates);
     let decoded = decode_combiners(combiners, caps);
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("VRS RATE {:#x} combiners {:?}", rate.0, decoded.map(|[a, b]| [a.0, b.0]))
     });
-    // SAFETY: `list5` is an open direct graphics command list on a Tier 2 VRS device,
-    // and `decoded` (when `Some`) is a 2-element array of valid `D3D12_SHADING_RATE_COMBINER`s.
+    // SAFETY: `list.list7` (inherits ID3D12GraphicsCommandList5) is an open direct graphics
+    // command list on a Tier 2 VRS device, and `decoded` (when `Some`) is a 2-element array
+    // of valid `D3D12_SHADING_RATE_COMBINER`s.
     unsafe {
-        list5.RSSetShadingRate(rate, decoded.as_ref().map(|c| c.as_ptr()));
+        list.list7.RSSetShadingRate(rate, decoded.as_ref().map(|c| c.as_ptr()));
     }
 }
 
@@ -299,12 +297,9 @@ pub(crate) fn rebind_shading_rate_image(list: &HostList, dst: &ID3D12Resource) {
     if !host.vrs_caps().tier2() {
         return;
     }
-    let Ok(list5) = list.list.cast::<ID3D12GraphicsCommandList5>() else {
-        return;
-    };
     list.keep(dst);
     // SAFETY: `dst` is a validated `R8_UINT` host shading-rate image kept alive until list finishes.
-    unsafe { list5.RSSetShadingRateImage(Some(dst)) };
+    unsafe { list.list7.RSSetShadingRateImage(Some(dst)) };
 }
 
 /// Records `ID3D12GraphicsCommandList5::RSSetShadingRateImage` on `list` when
@@ -339,9 +334,7 @@ pub(crate) fn set_shading_rate_image(
     if !caps.tier2() {
         return (false, None);
     }
-    let Ok(list5) = list.list.cast::<ID3D12GraphicsCommandList5>() else {
-        return (false, None);
-    };
+    let list5: &ID3D12GraphicsCommandList5 = &list.list7;
     let Some(tex) = image else {
         #[cfg(feature = "diagnostics")]
         crate::capture::op(std::ptr::from_ref(list) as usize, || "VRS IMAGE null".to_owned());
