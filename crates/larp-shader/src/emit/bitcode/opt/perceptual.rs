@@ -41,7 +41,8 @@
 //! verification (several frames, FLIP and HDR error), not here.
 
 use super::super::{Attr, Bin, Cast, Module, Op, Term, TypeDef, V, for_each_operand, successors};
-use super::Effect;
+use super::{Effect, map_operands};
+use super::super::pred;
 
 /// Classify and count only ([`stats`]); the DXIL is unchanged.
 pub const CLASSIFY: u32 = 1;
@@ -66,6 +67,14 @@ pub const BRANCHES: u32 = 64;
 /// Alpha of render target 0 is tolerant too (off: exact, since alpha to
 /// coverage would turn it into coverage; only for pipelines without it).
 pub const RT0_ALPHA: u32 = 128;
+/// Every legacy-multiply guard on a tolerant value becomes the plain product,
+/// with no proof that `0 * Inf` / `0 * NaN` cannot happen (where it does, the
+/// legacy `+0` becomes NaN). Only the perceptual verification can accept it.
+pub const UNGUARD: u32 = 256;
+/// Each tolerant colour or texture store writes `0` for a NaN (two
+/// instructions a store), so a NaN [`UNGUARD`] lets in stays one pixel and
+/// never reaches an upscaler's history.
+pub const SCRUB: u32 = 512;
 
 /// What makes a value exact, for the census ([`Stats::guards_exact_by`]).
 pub const SEED_POSITION: u32 = 0;
@@ -149,6 +158,9 @@ pub struct Stats {
     /// tolerant values (what `arcp` may turn into a hardware reciprocal).
     pub fdivs: u32,
     pub tolerant_fdivs: u32,
+    /// Guards [`UNGUARD`] made plain products, and stores [`SCRUB`] guarded.
+    pub unguarded: u32,
+    pub scrubbed: u32,
 }
 
 thread_local! {
@@ -567,6 +579,15 @@ impl Module {
                 }
             }
         }
+        if bits & UNGUARD != 0 {
+            st.unguarded = self.perceptual_unguard();
+            if st.unguarded > 0 && passes & super::DEAD != 0 {
+                self.drop_dead_insts();
+            }
+        }
+        if bits & SCRUB != 0 {
+            st.scrubbed = self.perceptual_scrub();
+        }
         if bits & FMAD != 0 {
             st.fmads = self.perceptual_fmad();
             if st.fmads > 0 && passes & super::DEAD != 0 {
@@ -589,6 +610,118 @@ impl Module {
         st.guards_after = self.live_insts().into_iter().filter(|&i| self.is_legacy_guard(i)).count() as u32;
         LAST.set(Some(st));
         st
+    }
+
+    /// The two factors of a legacy-multiply guard `select(c, +0.0, a * b)`
+    /// whose `c` is `a == 0`, `b == 0`, or their `or`.
+    fn guard_factors(&self, i: u32) -> Option<V> {
+        let Op::Select(c, t, V::Inst(m)) = self.insts[i as usize].op else { return None };
+        if self.float_bits_k(t) != Some(0) {
+            return None;
+        }
+        let Op::Bin(Bin::Mul, a, b) = self.insts[m as usize].op else { return None };
+        let zero_test = |v: V| -> Option<V> {
+            let V::Inst(ci) = v else { return None };
+            let Op::Cmp(pred::OEQ, x, y) = self.insts[ci as usize].op else { return None };
+            if self.float_bits_k(y).is_some_and(|k| k & 0x7FFF_FFFF == 0) {
+                Some(x)
+            } else if self.float_bits_k(x).is_some_and(|k| k & 0x7FFF_FFFF == 0) {
+                Some(y)
+            } else {
+                None
+            }
+        };
+        let factor = |x: V| x == a || x == b;
+        let ok = match zero_test(c) {
+            Some(x) => factor(x),
+            None => match c {
+                V::Inst(oi) => match self.insts[oi as usize].op {
+                    Op::Bin(Bin::Or, c1, c2) => {
+                        zero_test(c1).is_some_and(factor) && zero_test(c2).is_some_and(factor)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            },
+        };
+        ok.then_some(V::Inst(m))
+    }
+
+    /// [`UNGUARD`]: tolerant guards become their plain product.
+    fn perceptual_unguard(&mut self) -> u32 {
+        let (exact, _) = self.perceptual_classify();
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut n = 0;
+        for i in self.live_insts() {
+            if exact[i as usize] {
+                continue;
+            }
+            if let Some(m) = self.guard_factors(i) {
+                repl[i as usize] = Some(m);
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return 0;
+        }
+        let resolve = |v: V| match v {
+            V::Inst(i) => repl[i as usize].unwrap_or(v),
+            _ => v,
+        };
+        for b in 0..self.blocks.len() {
+            let ids: Vec<u32> = self.blocks[b].phis.iter().chain(&self.blocks[b].body).copied().collect();
+            for i in ids {
+                map_operands(&mut self.insts[i as usize].op, resolve);
+            }
+        }
+        n
+    }
+
+    /// [`SCRUB`]: each tolerant store's float values pass through
+    /// `select(uno(v, v), +0.0, v)`, placed just before the store.
+    fn perceptual_scrub(&mut self) -> u32 {
+        let (_, sign_blind) = self.perceptual_classify();
+        let zero = self.f32(0);
+        let mut n = 0;
+        for b in 0..self.blocks.len() {
+            let mut k = 0;
+            while k < self.blocks[b].body.len() {
+                let id = self.blocks[b].body[k];
+                if !sign_blind.get(id as usize).copied().unwrap_or(false) {
+                    k += 1;
+                    continue;
+                }
+                let Op::Call(f, args) = self.insts[id as usize].op.clone() else {
+                    k += 1;
+                    continue;
+                };
+                let name = &self.funcs[f as usize].name;
+                let slots: Vec<usize> = if name.contains("storeOutput.") {
+                    vec![4]
+                } else {
+                    (5..9).collect()
+                };
+                let mut args = args;
+                let start = self.blocks[b].body.len();
+                for &s in &slots {
+                    let v = args[s];
+                    if !self.is_f32(self.type_of(v)) || matches!(v, V::Const(_)) {
+                        continue;
+                    }
+                    let nan = self.cmp(b, pred::UNO, v, v);
+                    args[s] = self.select(b, nan, zero, v);
+                }
+                let made: Vec<u32> = self.blocks[b].body.drain(start..).collect();
+                let added = made.len();
+                for (j, m) in made.into_iter().enumerate() {
+                    self.blocks[b].body.insert(k + j, m);
+                }
+                self.insts[id as usize].op = Op::Call(f, args);
+                n += u32::from(added > 0);
+                k += added + 1;
+            }
+        }
+        n
     }
 
     /// [`FMAD`]: every tolerant f32 `fadd` with an f32 `fmul` operand becomes
@@ -877,5 +1010,37 @@ mod tests {
             assert_eq!(p.exact(v), exact, "asked {asked}");
             set_test_bits(old);
         }
+    }
+
+    #[test]
+    fn unguard_takes_only_tolerant_guards_and_scrub_guards_the_store() {
+        for (sig, left, scrubbed) in [(0, 0, 1), (1, 1, 0)] {
+            let mut p = ps();
+            let (x, y) = (p.read("x"), p.read("y"));
+            let one = p.m.f32(1f32.to_bits());
+            let r = p.m.bin(p.b, Bin::SDiv, one, x);
+            let g = p.legacy(r, y);
+            p.store(sig, g);
+            p.m.optimise(PASSES);
+            let st = p.m.perceptual(UNGUARD | SCRUB, PASSES);
+            assert_eq!(p.guards(), left, "sig {sig}");
+            assert_eq!(st.scrubbed, scrubbed);
+            p.m.write();
+        }
+    }
+
+    #[test]
+    fn unguard_leaves_a_select_that_is_not_a_guard() {
+        let mut p = ps();
+        let (x, y, c) = (p.read("x"), p.read("y"), p.read("c"));
+        let mul = p.m.bin(p.b, Bin::Mul, x, y);
+        let zero = p.m.f32(0);
+        let half = p.m.f32(0.5f32.to_bits());
+        let cond = p.m.cmp(p.b, pred::OLT, c, half);
+        let s = p.m.select(p.b, cond, zero, mul);
+        p.store(0, s);
+        p.m.optimise(DEAD);
+        let st = p.m.perceptual(UNGUARD, DEAD);
+        assert_eq!(st.unguarded, 0);
     }
 }
