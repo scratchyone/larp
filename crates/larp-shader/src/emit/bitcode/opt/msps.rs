@@ -43,6 +43,9 @@ impl Bits {
     pub(super) fn get(&self, i: u32) -> bool {
         self.0[i as usize / 64] >> (i % 64) & 1 != 0
     }
+    pub(super) fn clear(&mut self, i: u32) {
+        self.0[i as usize / 64] &= !(1 << (i % 64));
+    }
     pub(super) fn set(&mut self, i: u32) {
         self.0[i as usize / 64] |= 1 << (i % 64);
     }
@@ -255,6 +258,12 @@ impl Module {
         let mut read = Bits::new(n_insts);
         // (value, block, clone placed before this user or at the end).
         let mut plans: Vec<(u32, usize, Option<u32>, Vec<u32>)> = Vec::new();
+        // With `wide`: the most values live at once, each block's values
+        // live after each of its instructions, and the blocks where a leaf
+        // kept live this round overlaps the value it replaces.
+        let mut peak: Option<u32> = None;
+        let mut pressure: std::collections::HashMap<usize, Vec<u32>> = Default::default();
+        let mut extended_in: Vec<usize> = Vec::new();
         for &d in order.iter().rev() {
             for &v in self.blocks[d].body.iter().rev() {
                 if moved.get(v) || read.get(v) || !self.is_cheap_remat(v, wide) {
@@ -388,6 +397,7 @@ impl Module {
                 // and the leaf now lives to the block's end: only where the
                 // leaf was live past that use already is the leaf in `v`'s
                 // place rather than beside it.
+                let mut overlap = None;
                 if wide && let Some(o) = extended {
                     let body = &self.blocks[d].body;
                     let reads = |id: u32, x: u32| {
@@ -409,8 +419,25 @@ impl Module {
                     } else {
                         body.iter().rposition(|&id| reads(id, v))
                     };
-                    if v_last.is_some_and(|vl| last(o).is_none_or(|ol| vl > ol)) {
-                        continue;
+                    // Between the leaf's last read and `v`'s, both are
+                    // live: only where that stays within the program's peak,
+                    // and for one value of a block a round.
+                    if let Some(vl) = v_last
+                        && last(o).is_none_or(|ol| vl > ol)
+                    {
+                        let ol = last(o).unwrap_or(0);
+                        let peak =
+                            *peak.get_or_insert_with(|| self.peak_pressure(&order, &live_out));
+                        let press = pressure
+                            .entry(d)
+                            .or_insert_with(|| self.pressure_after(d, &live_out[d]).0);
+                        let extra = self.value_weight(o);
+                        if extended_in.contains(&d)
+                            || press[ol..vl].iter().any(|&p| p + extra > peak)
+                        {
+                            continue;
+                        }
+                        overlap = Some(d);
                     }
                 }
                 // Made again in a loop `v` is not in, it runs each time
@@ -418,6 +445,9 @@ impl Module {
                 // what is live there anyway.
                 if in_loop && (extended.is_some() || tree.len() > 1) {
                     continue;
+                }
+                if let Some(d) = overlap {
+                    extended_in.push(d);
                 }
                 for &t in &tree {
                     moved.set(t);

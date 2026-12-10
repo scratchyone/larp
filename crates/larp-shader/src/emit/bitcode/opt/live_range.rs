@@ -10,7 +10,8 @@
 //!
 //! Two moves, neither of which changes a value or an effect (only
 //! instructions without an effect that cannot fault move or are made
-//! again):
+//! again), kept only when the program's peak of values live at once is no
+//! higher than before them:
 //!
 //! - [`Module::remat_cheap_values`] (`msps`) for every stage, with
 //!   [`Module::is_cheap_live_range`]'s values as well: a half widened to a
@@ -42,6 +43,86 @@ impl Module {
             Some(TypeDef::Int(64) | TypeDef::Double) => 2,
             _ => 0,
         }
+    }
+
+    /// [`LIVE_RANGE`](super::LIVE_RANGE): see the module notes. Kept only
+    /// where the program's peak is no higher than before (each move keeps
+    /// it so on its own; several in one round could, in principle, meet).
+    pub(super) fn shorten_live_ranges(&mut self) {
+        let peak = self.live_peak();
+        let saved = (self.insts.clone(), self.blocks.clone());
+        if self.remat_cheap_values(true) {
+            self.drop_dead_insts();
+        }
+        self.sink_within_blocks();
+        if self.live_peak() > peak {
+            (self.insts, self.blocks) = saved;
+        }
+    }
+
+    /// The most values (by [`Module::value_weight`]) live at once.
+    fn live_peak(&self) -> u32 {
+        let (_, _, _, order, _) = self.natural_loops();
+        let mut placed = vec![usize::MAX; self.insts.len()];
+        for &b in &order {
+            for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                placed[id as usize] = b;
+            }
+        }
+        let (_, live_out) = self.liveness(&order, &placed);
+        self.peak_pressure(&order, &live_out)
+    }
+
+    /// The weight of the values live just after each instruction of block
+    /// `b`, and of those live into it, from the values live out of it.
+    pub(super) fn pressure_after(&self, b: usize, live_out: &Bits) -> (Vec<u32>, u32) {
+        let body = &self.blocks[b].body;
+        let mut live = live_out.clone();
+        let mut cur: u32 = 0;
+        for (w, &word) in live.0.iter().enumerate() {
+            let mut x = word;
+            while x != 0 {
+                let i = w as u32 * 64 + x.trailing_zeros();
+                cur += self.value_weight(i);
+                x &= x - 1;
+            }
+        }
+        if let Some(Term::CondBr(V::Inst(c), _, _)) = self.blocks[b].term
+            && !live.get(c)
+        {
+            live.set(c);
+            cur += self.value_weight(c);
+        }
+        let mut after = vec![0; body.len()];
+        for k in (0..body.len()).rev() {
+            after[k] = cur;
+            let id = body[k];
+            if live.get(id) {
+                live.clear(id);
+                cur -= self.value_weight(id);
+            }
+            for_each_operand(&self.insts[id as usize].op, |v| {
+                if let V::Inst(u) = v
+                    && !live.get(u)
+                {
+                    live.set(u);
+                    cur += self.value_weight(u);
+                }
+            });
+        }
+        (after, cur)
+    }
+
+    /// The most values live at once in the blocks of `order`.
+    pub(super) fn peak_pressure(&self, order: &[usize], live_out: &[Bits]) -> u32 {
+        order
+            .iter()
+            .map(|&b| {
+                let (after, entry) = self.pressure_after(b, &live_out[b]);
+                after.into_iter().max().unwrap_or(0).max(entry)
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     /// Whether instruction `id` is one [`LIVE_RANGE`](super::LIVE_RANGE)

@@ -963,14 +963,11 @@ impl Module {
         } else if cs_hot {
             self.sink_single_branch();
         }
-        let live_range = passes & LIVE_RANGE != 0;
-        if ((self.is_mesh_or_pixel && passes & MS_PS_REMAT != 0) || live_range)
-            && self.remat_cheap_values(live_range)
-        {
+        if self.is_mesh_or_pixel && passes & MS_PS_REMAT != 0 && self.remat_cheap_values(false) {
             self.drop_dead_insts();
         }
-        if live_range {
-            self.sink_within_blocks();
+        if passes & LIVE_RANGE != 0 {
+            self.shorten_live_ranges();
         }
     }
 
