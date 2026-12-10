@@ -505,7 +505,7 @@ fn generic<B: Reading>(w: &mut Wave<B>, it: &Inst, exec: &B) -> Result<(), Unsup
     let lanes = w.lanes;
     let Some(op) = find_op(name) else { return unsupported(name) };
     if name.starts_with("v_fma_mix") {
-        return unsupported(format!("{name}: mixed-precision operand convention not settled"));
+        return fma_mix(w, it, op, exec);
     }
     let mut srcs: Vec<Operand> = v.src.clone();
     // v_mac/v_fmac read their destination as the addend.
@@ -590,6 +590,40 @@ fn generic<B: Reading>(w: &mut Wave<B>, it: &Inst, exec: &B) -> Result<(), Unsup
         };
         new.push(dwords(&x));
     }
+    write_lanes(w, r, &new, &en)
+}
+
+/// `v_fma_mix*` (HOME-3026's shape): three raw source dwords, the modifier bits
+/// as one 16-bit control word, and for the f16 forms the old destination; the op
+/// applies op_sel/op_sel_hi/neg/abs(neg_hi)/clamp itself.
+fn fma_mix<B: Reading>(w: &mut Wave<B>, it: &Inst, op: &crate::ops::Op, exec: &B) -> Result<(), Unsupported> {
+    let v = it.v;
+    if v.src.len() != 3 || v.omod != 0 {
+        return unsupported(format!("{}: operands", it.name));
+    }
+    let ctl = (v.opsel & 7) as u128
+        | ((v.opsel_hi & 7) as u128) << 3
+        | ((v.neg & 7) as u128) << 6
+        | ((v.neg_hi & 7) as u128) << 9
+        | (v.clamp as u128) << 12;
+    let (r, _) = vreg(&v.dst)?;
+    let mut new = Vec::new();
+    for l in 0..w.lanes {
+        let mut vals = Vec::with_capacity(5);
+        for o in &v.src {
+            vals.push(raw(w, it, o, Ty::B32, l, 0)?);
+        }
+        vals.push(B::lit(16, ctl));
+        if op.src.len() == 5 {
+            vals.push(w.v(r, l)?);
+        }
+        if vals.len() != op.src.len() {
+            return unsupported(format!("{}: {} sources for {}", it.name, vals.len(), op.src.len()));
+        }
+        let out = (B::lane_fn(op))(&LaneIn { mode: w.mode.clone(), src: vals });
+        new.push(dwords(&out.d.unwrap().resize(32)));
+    }
+    let en: Vec<B> = (0..w.lanes).map(|l| exec.bit(l)).collect();
     write_lanes(w, r, &new, &en)
 }
 
