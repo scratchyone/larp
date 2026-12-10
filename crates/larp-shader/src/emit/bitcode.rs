@@ -1050,7 +1050,69 @@ impl Module {
         (rpo, preds, idom)
     }
 
+    /// What `larp-tune`'s cost model reads of a finished module: counts of the instructions
+    /// in its blocks by kind (`dx.op` calls by opcode), blocks, branches and back edges.
+    pub(crate) fn tune_features(&self) -> Vec<(String, u32)> {
+        let mut n: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        let mut add = |k: String| *n.entry(k).or_default() += 1;
+        let float = |m: &Self, t: Ty| matches!(m.types.get(t.0 as usize), Some(TypeDef::Float | TypeDef::Half | TypeDef::Double));
+        for (b, block) in self.blocks.iter().enumerate() {
+            add("blocks".into());
+            for &i in block.phis.iter().chain(&block.body) {
+                let inst = &self.insts[i as usize];
+                add("insts".into());
+                let f = if float(self, inst.ty) { "f" } else { "i" };
+                add(match &inst.op {
+                    Op::Bin(op, ..) => format!("bin.{op:?}.{f}"),
+                    Op::Cast(c, _) => format!("cast.{c:?}"),
+                    Op::Cmp(p, ..) => format!("cmp.{}", if *p < 32 { "f" } else { "i" }),
+                    Op::Select(..) => "select".into(),
+                    Op::Extract(..) => "extract".into(),
+                    Op::Call(func, args) => {
+                        let code = args.first().and_then(|a| match a {
+                            V::Const(c) => match self.consts.get(*c as usize) {
+                                Some((_, Const::Int(k))) => Some(*k),
+                                _ => None,
+                            },
+                            _ => None,
+                        });
+                        match code {
+                            Some(k) if self.funcs.get(*func as usize).is_some_and(|f| f.name.starts_with("dx.op.")) => {
+                                format!("dxop.{k}")
+                            }
+                            _ => "call".into(),
+                        }
+                    }
+                    Op::Phi(..) => "phi".into(),
+                    Op::Gep(..) => "gep".into(),
+                    Op::Load(..) => "load".into(),
+                    Op::Store(..) => "store".into(),
+                    Op::AtomicRmw(..) | Op::CmpXchg(..) => "atomic".into(),
+                });
+            }
+            match block.term {
+                Some(Term::CondBr(_, t, e)) => {
+                    add("condbr".into());
+                    if t <= b || e <= b {
+                        add("backedge".into());
+                    }
+                }
+                Some(Term::Br(t)) if t <= b => add("backedge".into()),
+                _ => {}
+            }
+        }
+        n.into_iter().collect()
+    }
+
     pub fn write(&self) -> Vec<u8> {
+        let bytes = self.write_bytes();
+        if super::tune::recording() {
+            super::tune::record(&bytes, self.tune_features());
+        }
+        bytes
+    }
+
+    fn write_bytes(&self) -> Vec<u8> {
         let est_words = self
             .insts
             .len()

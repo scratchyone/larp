@@ -2549,6 +2549,9 @@ pub fn host_float_bits() -> u32 {
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
         return bits & 0b111;
     }
+    if let Some(bits) = super::tune::current().host_float {
+        return resolve_host_float_bits(bits, host_nvidia());
+    }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
         std::env::var("LARP_HOST_FLOAT").ok().and_then(|v| {

@@ -115,6 +115,7 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+pub mod tune;
 pub mod validator;
 mod wave;
 
@@ -235,6 +236,9 @@ pub fn loop_report() -> bool {
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if let Some(passes) = tune::current().opt {
+        return passes & bitcode::opt::ALL;
+    }
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
@@ -340,6 +344,14 @@ pub struct HostShader {
 pub const EVERY_ENTRY: u32 = u32::MAX;
 
 impl HostShader {
+    /// Everything the host binds for the shader, all but its DXIL, as 16 hex digits
+    /// (FNV-1a 64 of the fields' debug form): two translations of one program with the same
+    /// digest take the same root signature and bindings (`larp-tune`'s variants).
+    pub fn interface_digest(&self) -> String {
+        let bare = HostShader { dxil: Vec::new(), ..self.clone() };
+        tune::fnv16(format!("{bare:?}").as_bytes())
+    }
+
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
     pub fn user_data_dwords(&self) -> u32 {
