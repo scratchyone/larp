@@ -308,6 +308,69 @@ static void zfight(const Geometry& g, FILE* zf) {
   }
 }
 
+static double median(std::vector<double> v);
+static void bindprobe(const Geometry& g, int reps, int warm) {
+  ID3D12RootSignature* rsBp;
+  { CD3DX12_ROOT_PARAMETER p[4]; p[0].InitAsConstants(8, 0); p[1].InitAsShaderResourceView(0); p[2].InitAsShaderResourceView(1); p[3].InitAsShaderResourceView(2);
+    ID3DBlob *sb, *eb; CD3DX12_ROOT_SIGNATURE_DESC d(4, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED);
+    eb = nullptr; if (FAILED(D3D12SerializeRootSignature(&d, D3D_ROOT_SIGNATURE_VERSION_1, &sb, &eb))) { fprintf(stderr, "rs serialize failed: %s\n", eb ? (char*)eb->GetBufferPointer() : "?"); exit(2); }
+    CK(dev->CreateRootSignature(0, sb->GetBufferPointer(), sb->GetBufferSize(), IID_PPV_ARGS(&rsBp))); }
+  const UINT HANDLE = 37;
+  ID3D12DescriptorHeap* heap; { D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 64, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE }; CK(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))); }
+  { D3D12_SHADER_RESOURCE_VIEW_DESC sd{}; sd.Format = DXGI_FORMAT_UNKNOWN; sd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER; sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sd.Buffer.NumElements = g.l128.meshlets; sd.Buffer.StructureByteStride = 16;
+    D3D12_CPU_DESCRIPTOR_HANDLE h = cpuStart(heap); h.ptr += (SIZE_T)HANDLE * dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    dev->CreateShaderResourceView(g.l128.hdr, &sd, h); }
+  std::vector<uint32_t> tab(64, 0); tab[3] = (10u << 4) | 5u; tab[10] = HANDLE; tab[4] = HANDLE;
+  ID3D12Resource* tabBuf = upload(tab.data(), tab.size() * 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  const char* modes[4] = { "none", "rootconst", "table1", "chain2" }; const UINT slot[4] = { 0, HANDLE, 4, 3 };
+  ID3D12PipelineState* pso[4]; ID3D12RootSignature* keep = rsGfx; rsGfx = rsBp;
+  for (int m = 0; m < 4; m++) { char nm[64]; snprintf(nm, sizeof nm, "bp_ms_%s", modes[m]); const Blob* b = findBlob(nm); if (!b) { fprintf(stderr, "missing %s\n", nm); exit(2); } pso[m] = makeMeshPso(b, findBlob("ps_f32_k16_A")); }
+  rsGfx = keep;
+  const UINT ND = 4900; const UINT sizes[3] = { 1, 4, 16 };
+  FILE* f = fopen("bindprobe.csv", "w"); fprintf(f, "groups_per_draw,draws,mode,median_ms,min_ms,max_ms,ns_per_draw_vs_none,rt_hash,covered_px\n");
+  printf("bind probe: MS K=16 light, %u draws/pass, pass timestamps only, median of %d\n", ND, reps);
+  for (UINT n : sizes) {
+    ID3D12CommandAllocator* al[4]; ID3D12GraphicsCommandList6* ls[4];
+    for (int m = 0; m < 4; m++) {
+      CK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al[m])));
+      CK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al[m], nullptr, IID_PPV_ARGS(&ls[m])));
+      auto l = ls[m]; auto rtv = cpuStart(rtvHeap); auto dsv = cpuStart(dsvHeap);
+      UINT clr[4] = { 0, 0, 0, 0 }; l->ClearRenderTargetView(rtv, (float*)clr, 0, nullptr); l->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+      l->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+      D3D12_VIEWPORT vp{ 0, 0, (float)W_RT, (float)H_RT, 0, 1 }; D3D12_RECT sc{ 0, 0, (LONG)W_RT, (LONG)H_RT }; l->RSSetViewports(1, &vp); l->RSSetScissorRects(1, &sc);
+      l->SetDescriptorHeaps(1, &heap); l->SetGraphicsRootSignature(rsBp);
+      l->SetGraphicsRootShaderResourceView(1, g.l128.hdr->GetGPUVirtualAddress()); l->SetGraphicsRootShaderResourceView(2, g.l128.prim->GetGPUVirtualAddress());
+      l->SetGraphicsRootShaderResourceView(3, tabBuf->GetGPUVirtualAddress()); l->SetPipelineState(pso[m]);
+      l->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+      for (UINT i = 0; i < ND; i++) {
+        UINT first = (i * n) % (g.l128.meshlets - n);
+        UINT32 rc[8] = { first, fbits(1.0f), fbits(2.0f / QUADS_X), fbits(2.0f / GRID_ROWS), slot[m], 0, 0, 0 };
+        l->SetGraphicsRoot32BitConstants(0, 8, rc, 0); l->DispatchMesh(n, 1, 1);
+      }
+      l->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 1); l->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, rbQuery, 0);
+      CK(l->Close());
+    }
+    std::vector<double> t[4];
+    for (int r = 0; r < warm + reps; r++) for (int m = 0; m < 4; m++) {
+      runList(ls[m]); UINT64* p; CK(rbQuery->Map(0, nullptr, (void**)&p)); double ms = (p[1] - p[0]) * 1000.0 / tsFreq; rbQuery->Unmap(0, nullptr);
+      if (r >= warm) t[m].push_back(ms);
+    }
+    double base = median(t[0]);
+    for (int m = 0; m < 4; m++) {
+      runList(ls[m]); uint64_t hr, hd; hashTargets(hr, hd);
+      double md = median(t[m]), mn = *std::min_element(t[m].begin(), t[m].end()), mx = *std::max_element(t[m].begin(), t[m].end());
+      fprintf(f, "%u,%u,%s,%.4f,%.4f,%.4f,%.1f,%016llx,%llu\n", n, ND, modes[m], md, mn, mx, (md - base) * 1e6 / ND, (unsigned long long)hr, (unsigned long long)g_cov);
+      printf("  %2u groups/draw %-9s %7.3f ms (min %.3f max %.3f)  %+7.1f ns/draw vs none  rt %016llx cov %llu\n", n, modes[m], md, mn, mx, (md - base) * 1e6 / ND, (unsigned long long)hr, (unsigned long long)g_cov);
+    }
+    double c2 = median(t[3]), rcm = median(t[1]);
+    printf("  => %2u groups/draw: (chain2 - rootconst) = %.3f ms per %u draws = %.1f ns/draw; x6688 draws = %.3f ms/frame\n", n, c2 - rcm, ND, (c2 - rcm) * 1e6 / ND, (c2 - rcm) / ND * 6688);
+    fflush(f); fflush(stdout);
+    waitIdle(); for (int m = 0; m < 4; m++) { ls[m]->Release(); al[m]->Release(); }
+  }
+  fclose(f);
+}
+
 static bool larpRunning() {
   HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); PROCESSENTRY32W e{ sizeof(e) }; bool found = false;
   if (Process32FirstW(s, &e)) do { if (_wcsicmp(e.szExeFile, L"larp.exe") == 0) found = true; } while (Process32NextW(s, &e));
@@ -317,10 +380,11 @@ static bool larpRunning() {
 static double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0 : v[v.size() / 2]; }
 
 int main(int argc, char** argv) {
-  int reps = 11, warm = 2, pdReps = 3; bool quick = false, debug = false, zonly = false;
+  int reps = 11, warm = 2, pdReps = 3; bool quick = false, debug = false, zonly = false, bponly = false;
   for (int i = 1; i < argc; i++) { if (!strcmp(argv[i], "--quick")) quick = true; if (!strcmp(argv[i], "--reps") && i + 1 < argc) reps = atoi(argv[++i]);
     if (!strcmp(argv[i], "--debug")) debug = true;
     if (!strcmp(argv[i], "--zfight")) zonly = true;
+    if (!strcmp(argv[i], "--bindprobe")) bponly = true;
     if (!strcmp(argv[i], "--small")) { W_RT = 480; H_RT = 270; GRID_ROWS = 20; QUADS_X = 228; }
     if (!strcmp(argv[i], "--k") && i + 1 < argc) onlyK = atoi(argv[++i]);
     if (!strcmp(argv[i], "--w") && i + 1 < argc) onlyW = argv[++i]; }
@@ -391,6 +455,7 @@ int main(int argc, char** argv) {
     l->ResourceBarrier(1, &b); CK(l->Close()); runList(l); l->Release(); }
   for (auto& g : geos) printf("geometry %s: %u meshlets(128) %u meshlets(64) %u tris, %u verts/meshlet\n", g.name, g.l128.meshlets, g.l64.meshlets, g.totalPrims, 2 * (g.q128 + 1));
 
+  if (bponly) { bindprobe(geos[0], reps, warm); printf("done in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()); return 0; }
   { FILE* zf = fopen("zfight.csv", "w"); fprintf(zf, "K,alu,depth_writer,equal_tester,covered_px,passed_px,fail_px,depth_hash\n");
     printf("z-fight test (geometry full, 8 draws, PS writes 1 on EQUAL pass):\n"); zfight(geos[0], zf); fclose(zf); }
   if (zonly) { printf("done in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()); return 0; }

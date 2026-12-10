@@ -181,6 +181,19 @@ def zf_vs(k, op, w):
 def ps_mark(k):
     return out_struct(k, False) + "uint main(VOut i) : SV_Target { return 1u; }\n"
 
+BP_MODES = {
+  "none": "  uint4 h = g_hdr[g];",
+  "rootconst": "  StructuredBuffer<uint4> hb = ResourceDescriptorHeap[g_pad0];\n  uint4 h = hb[g];",
+  "table1": "  uint hi = g_tab[g_pad0];\n  StructuredBuffer<uint4> hb = ResourceDescriptorHeap[hi];\n  uint4 h = hb[g];",
+  "chain2": "  uint sl = g_tab[g_pad0];\n  uint hi = g_tab[sl >> 4];\n  StructuredBuffer<uint4> hb = ResourceDescriptorHeap[hi];\n  uint4 h = hb[g];",
+}
+
+def bp_ms(mode):
+    src = ms_src(16, 0, 0, False, 128)
+    src = src.replace("StructuredBuffer<uint>  g_prim : register(t1);", "StructuredBuffer<uint>  g_prim : register(t1);\nStructuredBuffer<uint> g_tab : register(t2);")
+    assert "  uint4 h = g_hdr[g];" in src
+    return src.replace("  uint4 h = g_hdr[g];", BP_MODES[mode])
+
 def main():
     blobs = []  # (name, path)
     errors = []
@@ -215,6 +228,8 @@ def main():
                 p, e = compile(nm, src, prof, False, gis)
                 if p: blobs.append((nm, p))
                 else: errors.append((nm, e))
+    for m in BP_MODES:
+        add(f"bp_ms_{m}", bp_ms(m), "ms_6_6")
     # dedupe names (k2 of 32 == 16 etc.)
     seen, uniq = set(), []
     for n, p in blobs:
