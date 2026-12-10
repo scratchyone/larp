@@ -10935,6 +10935,7 @@ impl Host {
     /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
         with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+            let _in = crate::stall::doing(crate::stall::Doing::Present, 0);
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
             unsafe { swap_chain.Present(0, present_flags()) }
         })

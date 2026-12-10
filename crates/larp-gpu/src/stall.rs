@@ -49,11 +49,24 @@ pub(crate) enum Doing {
     PipelineWait,
     /// Making a pipeline on this thread (a draw or dispatch waits for it).
     PipelineMake,
+    /// In the swap chain's Present (the system's, or Streamline's with its
+    /// frame generation).
+    Present,
+    /// In a call into Streamline other than the Present (argument: which,
+    /// [`SL_BEFORE_PRESENT`] and on).
+    Streamline,
 }
+
+/// [`Doing::Streamline`]'s arguments: its options and tags before the
+/// Present, what DLSS-G showed after it, Reflex's sleep and a PCL marker.
+pub(crate) const SL_BEFORE_PRESENT: u64 = 1;
+pub(crate) const SL_AFTER_PRESENT: u64 = 2;
+pub(crate) const SL_REFLEX_SLEEP: u64 = 3;
+pub(crate) const SL_PCL_MARKER: u64 = 4;
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 12] = [
+        const ALL: [Doing; 14] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -66,6 +79,8 @@ impl Doing {
             Doing::WideWait,
             Doing::PipelineWait,
             Doing::PipelineMake,
+            Doing::Present,
+            Doing::Streamline,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -174,6 +189,8 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::WideWait => at!("wait: the other threads' refresh jobs"),
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
+        Doing::Present => at!("swap chain: in its Present"),
+        Doing::Streamline => at!("a call into Streamline"),
     })
 }
 
@@ -202,6 +219,11 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
     Noted { before: Some(before), zone }
+}
+
+/// [`doing`] a call into Streamline, `which` of [`SL_BEFORE_PRESENT`] and on.
+pub(crate) fn in_streamline(which: u64) -> Noted {
+    doing(Doing::Streamline, which)
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since
@@ -253,7 +275,17 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_stall_s;
+    use super::{Doing, parse_stall_s};
+
+    #[test]
+    fn every_noted_doing_reads_back_as_itself() {
+        // A slot stores `what as u32`; a variant missing from `Doing::from`
+        // would read as `Nothing`, and its thread would drop out of the report.
+        for n in 0..=Doing::Streamline as u32 {
+            assert_eq!(Doing::from(n) as u32, n);
+        }
+        assert_eq!(Doing::from(Doing::Streamline as u32 + 1), Doing::Nothing);
+    }
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {

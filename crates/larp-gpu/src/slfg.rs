@@ -799,6 +799,7 @@ pub(crate) fn reflex_set(mode: u32) -> i32 {
 pub(crate) fn reflex_sleep(frame: u64) -> i32 {
     let (Some(sl), Some(sleep)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.reflex_sleep)) else { return -1 };
     let Some(token) = frame_token(sl, index(frame)) else { return -1 };
+    let _in = crate::stall::in_streamline(crate::stall::SL_REFLEX_SLEEP);
     // SAFETY: a live frame token.
     unsafe { sleep(token) }
 }
@@ -807,6 +808,7 @@ pub(crate) fn reflex_sleep(frame: u64) -> i32 {
 pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
     let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker)) else { return -1 };
     let Some(token) = frame_token(sl, index(frame)) else { return -1 };
+    let _in = crate::stall::in_streamline(crate::stall::SL_PCL_MARKER);
     // SAFETY: a live frame token.
     unsafe { marker(kind, token) }
 }
@@ -847,6 +849,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         return;
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let _in = crate::stall::in_streamline(crate::stall::SL_BEFORE_PRESENT);
     PRESENTS.fetch_add(1, Relaxed);
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1031,6 +1034,7 @@ pub(crate) fn after_present() {
         return;
     }
     let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
+    let _in = crate::stall::in_streamline(crate::stall::SL_AFTER_PRESENT);
     let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
     if !on {
         return;
