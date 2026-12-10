@@ -2794,6 +2794,29 @@ pub fn emit_compute(f: &Function, setup: ComputeSetup, opts: Options) -> Result<
             b.tail = Some(t);
         }
     }
+    // Dead phis (escaping values and loop-carried keys nobody reads on that path): drop
+    // until stable. Operand words are scanned conservatively (a literal equal to a phi id
+    // keeps it).
+    loop {
+        let mut used: HashSet<u32> = HashSet::new();
+        for b in &e.blocks {
+            used.extend(b.code.code.iter().copied());
+            used.extend(b.tail.as_ref().unwrap().code.iter().copied());
+            for (id, _, inc) in &b.phis {
+                used.extend(inc.iter().map(|(v, _)| *v).filter(|v| v != id));
+            }
+        }
+        let mut removed = 0;
+        for b in &mut e.blocks {
+            let before = b.phis.len();
+            b.phis.retain(|(id, _, _)| used.contains(id));
+            removed += before - b.phis.len();
+        }
+        if removed == 0 {
+            break;
+        }
+        e.stats.phis -= removed;
+    }
     // Capabilities and modes.
     let r = &e.reflect;
     if r.float16 {
