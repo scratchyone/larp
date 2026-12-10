@@ -3824,6 +3824,9 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// `LARP_INCR`: the executions the list recorded and their predicates
+    /// (`crate::incr`), decided at its submission.
+    pub(crate) incr: Mutex<crate::incr::Log>,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -8806,6 +8809,7 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                incr: Mutex::default(),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -11451,6 +11455,7 @@ impl Host {
                         crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
                         read_backs(flight.lists[i].host());
                         crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
+                        crate::incr::landed(flight.lists[i].host());
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                     if let Some(card) = flight.card {
@@ -12896,6 +12901,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                crate::incr::submitted(list);
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -13894,6 +13900,7 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.incr.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
@@ -13925,8 +13932,10 @@ impl HostList {
     /// recorded into this list, invalidating any cached back-to-back global
     /// barriers. Single relaxed atomic load in the common case (no barrier cached).
     #[inline]
+    #[track_caller]
     pub(crate) fn note_gpu_work(&self) {
         self.bump_inline();
+        crate::incr::work(self);
         if self.had_barriers.load(Ordering::Relaxed) {
             self.had_barriers.store(false, Ordering::Relaxed);
             self.last_globals.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -14772,6 +14781,7 @@ impl HostList {
             }
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            crate::incr::wrote(self, Some(Vec::new()));
             self.note_gpu_work();
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -22464,6 +22474,7 @@ pub(crate) mod pix_test_support {
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
+                incr: Mutex::default(),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),

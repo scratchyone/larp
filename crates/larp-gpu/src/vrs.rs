@@ -872,6 +872,8 @@ fn downsample_rate_image(
             additional_rates,
         },
     );
+    // The shading-rate image is the layer's own.
+    crate::incr::wrote(list, Some(Vec::new()));
     list.note_gpu_work();
     // SAFETY: an open direct list on a Tier 2 device; `dst` is kept below.
     unsafe { list5.RSSetShadingRateImage(Some(&dst)) };

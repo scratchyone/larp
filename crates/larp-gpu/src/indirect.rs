@@ -695,6 +695,8 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootUnorderedAccessView(3, budget);
         l.Dispatch(1, 1, 1);
     }
+    // The clamp writes the layer's scratch alone.
+    crate::incr::wrote(list, Some(Vec::new()));
     list.note_gpu_work();
     true
 }
@@ -727,6 +729,7 @@ fn clamp_into_at(
     }
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
+        crate::incr::wrote(list, Some(Vec::new()));
         list.note_gpu_work();
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
     }

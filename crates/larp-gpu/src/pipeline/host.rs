@@ -778,6 +778,8 @@ pub(crate) struct HostPipeline {
     /// pointwise (`crate::render_graph::fusion`), found at its first
     /// dispatch with the census on.
     pub(crate) pointwise: std::sync::OnceLock<bool>,
+    /// `LARP_INCR`: its serial and its program's class (`crate::incr`).
+    pub(crate) incr: crate::incr::PipelineFacts,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
 }
@@ -1334,6 +1336,7 @@ fn try_serve_old_gen_without_new_translation(
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
                 pointwise: std::sync::OnceLock::new(),
+                incr: crate::incr::PipelineFacts::new(),
                 group_base,
             },
             used_old_gen: true,
@@ -1437,6 +1440,7 @@ fn try_serve_old_gen_without_new_translation(
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
                 pointwise: std::sync::OnceLock::new(),
+                incr: crate::incr::PipelineFacts::new(),
                 group_base: None,
             },
             used_old_gen: true,
@@ -1586,6 +1590,7 @@ fn try_serve_old_gen_without_new_translation(
             split_signature: std::sync::OnceLock::new(),
             card_name: std::sync::OnceLock::new(),
             pointwise: std::sync::OnceLock::new(),
+            incr: crate::incr::PipelineFacts::new(),
             group_base: None,
             state: String::new(),
         },
@@ -2170,6 +2175,7 @@ impl HostPipeline {
                             split_signature: std::sync::OnceLock::new(),
                             card_name: std::sync::OnceLock::new(),
                             pointwise: std::sync::OnceLock::new(),
+                            incr: crate::incr::PipelineFacts::new(),
                             group_base,
                         },
                         used_old_gen: true,
@@ -2292,6 +2298,7 @@ impl HostPipeline {
                     split_signature: std::sync::OnceLock::new(),
                     card_name: std::sync::OnceLock::new(),
                     pointwise: std::sync::OnceLock::new(),
+                    incr: crate::incr::PipelineFacts::new(),
                     group_base,
                 },
                 used_old_gen: false,
@@ -2441,6 +2448,7 @@ impl HostPipeline {
                             split_signature: std::sync::OnceLock::new(),
                             card_name: std::sync::OnceLock::new(),
                             pointwise: std::sync::OnceLock::new(),
+                            incr: crate::incr::PipelineFacts::new(),
                             group_base: None,
                         },
                         used_old_gen: true,
@@ -2500,6 +2508,7 @@ impl HostPipeline {
                     split_signature: std::sync::OnceLock::new(),
                     card_name: std::sync::OnceLock::new(),
                     pointwise: std::sync::OnceLock::new(),
+                    incr: crate::incr::PipelineFacts::new(),
                     group_base: None,
                 },
                 used_old_gen: false,
@@ -2687,6 +2696,7 @@ impl HostPipeline {
                         split_signature: std::sync::OnceLock::new(),
                         card_name: std::sync::OnceLock::new(),
                         pointwise: std::sync::OnceLock::new(),
+                        incr: crate::incr::PipelineFacts::new(),
                         group_base: None,
                         state: String::new(),
                     },
@@ -2805,6 +2815,7 @@ impl HostPipeline {
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
                 pointwise: std::sync::OnceLock::new(),
+                incr: crate::incr::PipelineFacts::new(),
                 group_base: None,
                 state: {
                     let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);

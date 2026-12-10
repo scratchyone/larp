@@ -127,7 +127,7 @@ impl Affine {
 }
 
 /// Follows values to their definitions.
-struct Follow<'a> {
+pub(crate) struct Follow<'a> {
     defs: HashMap<Value, &'a Inst>,
     ids: HashMap<Value, Input>,
     inputs: HashMap<Value, ()>,
@@ -136,7 +136,7 @@ struct Follow<'a> {
 }
 
 impl<'a> Follow<'a> {
-    fn new(p: &'a Program, cs: &ComputeIo) -> Follow<'a> {
+    pub(crate) fn new(p: &'a Program, cs: &ComputeIo) -> Follow<'a> {
         let mut defs = HashMap::new();
         for b in &p.blocks {
             for i in &b.insts {
@@ -305,7 +305,7 @@ fn components(dim: u8) -> Option<(usize, usize)> {
 
 /// Whether the image instruction `inst` loads or stores at its thread's
 /// pixel only.
-fn at_own_pixel(f: &mut Follow, inst: &Inst) -> bool {
+pub(crate) fn at_own_pixel(f: &mut Follow, inst: &Inst) -> bool {
     let Fields::Image { addr, dim, a16, .. } = &inst.fields else {
         return false;
     };

@@ -192,11 +192,12 @@ fn flag_on_default_off(value: Option<&std::ffi::OsStr>) -> bool {
 #[inline]
 pub(crate) fn opt_draw_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    // `LARP_INCR` follows each execution by itself.
     env_bool_default_off(
         &ON,
         "LARP_OPT_DRAW_BATCH",
         "coalesce consecutive same-PSO DispatchMesh/Dispatch/DrawInstanced/DrawIndexedInstanced via ExecuteIndirect, opt-in",
-    )
+    ) && !crate::incr::on()
 }
 
 /// With [`opt_draw_batch`] on: whether title `DrawInstanced` /

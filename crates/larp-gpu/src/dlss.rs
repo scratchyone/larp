@@ -2007,6 +2007,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    // `LARP_INCR`: what the upscaler writes of the title's.
+    let incr_out = out;
     let reactive = resource(0xD8);
     let reactive_state: u32 = read(desc, 0x100);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
@@ -2170,6 +2172,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     rr_feature.history.evaluated(dispatch, result);
                     (result, rr_reset)
                 };
+                crate::incr::wrote_resources(list, &[incr_out]);
                 state.after_foreign(list);
                 let hit_present = guides.hit.is_some();
                 let hit_src = guides.hit_source_size;
@@ -2217,6 +2220,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             } else {
                 list.hold(Box::new(guides));
                 if made_rr {
+                    crate::incr::wrote_resources(list, &[incr_out]);
                     state.after_foreign(list);
                     crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
                 }
@@ -2234,6 +2238,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 if made_here || rr_converted {
                     // A failed creation may have set heaps, a root signature or
                     // a pipeline of NGX's: the title's next draw sets its own.
+                    crate::incr::wrote_resources(list, &[incr_out]);
                     state.after_foreign(list);
                     crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
                 }
@@ -2278,6 +2283,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::barriers::title_transition(list, reactive as usize, u32::MAX, NON_PIXEL_SHADER_RESOURCE, initial);
             }
             // NGX left the list in a state of its own.
+            crate::incr::wrote_resources(list, &[incr_out]);
             state.after_foreign(list);
             // The list's run needs the feature: released only after it.
             list.hold(Box::new(feature));
