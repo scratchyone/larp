@@ -1253,6 +1253,16 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
+        #[cfg(feature = "attrib")]
+        {
+            self.m.invariant_sigs = self
+                .outputs
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e.kind, 3 | 6 | 7 | 17 | 18 | 19))
+                .map(|(i, _)| i as i64)
+                .collect();
+        }
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
