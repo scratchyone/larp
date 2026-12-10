@@ -265,6 +265,9 @@ fn model(name: &str, args: &[C], w: u32) -> C {
                 *init.inexact.entry(n.to_owned()).or_default() += 1;
                 rdna2_sem::uf::reference(n, args, w)
             }
+            // Format conversions are built for every format and then selected: the
+            // uninterpreted case of a format the semantics knows is never chosen.
+            n if n.starts_with("fmt_") && rdna2_sem::mem::format::info(args[0].v as u32).is_some() => C::new(w, 0),
             n => {
                 init.undecided.insert(n.to_owned());
                 C::new(w, 0)

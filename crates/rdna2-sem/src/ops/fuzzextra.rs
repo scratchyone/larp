@@ -304,6 +304,9 @@ pub fn ops() -> Vec<Op> {
         cmp_op!("v_cmp_tru_f16", v_cmp_tru_f16, F16),
         // Like v_cmp_class_f32: S0 the value (f16), S1 the class mask (no modifiers on it).
         Op { src: &[Ty::F16, Ty::B32], dst: None, sd: true, ..op!("v_cmp_class_f16", v_cmp_class_f16, [F16, B32] -> F16) },
+        // v_cmpx_class: `wave::find_op` derives no v_cmpx from the class compares.
+        Op { name: "v_cmpx_class_f32", ..farith::ops().into_iter().find(|o| o.name == "v_cmp_class_f32").unwrap() },
+        Op { src: &[Ty::F16, Ty::B32], dst: None, sd: true, ..op!("v_cmpx_class_f16", v_cmp_class_f16, [F16, B32] -> F16) },
         // Integer compares.
         icmp_op!("v_cmp_f_i32", cmp_f, B32),
         icmp_op!("v_cmp_t_i32", cmp_t, B32),

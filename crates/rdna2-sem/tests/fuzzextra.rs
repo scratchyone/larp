@@ -94,6 +94,18 @@ fn class16(x: u32) -> u32 {
     }
 }
 
+fn class32(x: u32) -> u32 {
+    let (s, e, mant) = (x >> 31, x >> 23 & 0xff, x & 0x7f_ffff);
+    let neg = s == 1;
+    match (e, mant) {
+        (0xff, 0) => if neg { 2 } else { 9 },
+        (0xff, m) => if m & 0x40_0000 == 0 { 0 } else { 1 },
+        (0, 0) => if neg { 5 } else { 6 },
+        (0, _) => if neg { 4 } else { 7 },
+        _ => if neg { 3 } else { 8 },
+    }
+}
+
 fn find_lsb(x: u128, w: u32) -> u128 {
     if x & m(w) == 0 { 0xffff_ffff } else { x.trailing_zeros() as u128 }
 }
@@ -108,10 +120,11 @@ fn reference(name: &str, mode: u32, s: &[u128]) -> (Option<u128>, Option<bool>) 
     let d = |x: u128, w: u32| (Some(x & m(w)), None);
     let dz = |x: u128, w: u32| (Some(x & m(w)), Some(x & m(w) != 0));
     let bit = |b: bool| (None, Some(b));
-    if let Some(r) = name.strip_prefix("v_cmp_") {
+    if let Some(r) = name.strip_prefix("v_cmp_").or(name.strip_prefix("v_cmpx_")) {
         let (p, t) = r.rsplit_once('_').unwrap();
         if p == "class" {
-            return bit(s[1] >> class16(s[0] as u32) & 1 == 1);
+            let c = if t == "f16" { class16(s[0] as u32) } else { class32(s[0] as u32) };
+            return bit(s[1] >> c & 1 == 1);
         }
         let w: u32 = t[1..].parse().unwrap();
         let (a, b) = (s[0] & m(w), s[1] & m(w));
