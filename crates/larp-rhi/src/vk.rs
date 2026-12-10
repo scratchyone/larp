@@ -15,6 +15,9 @@ use ash::vk;
 
 use crate::*;
 
+mod accel;
+pub use accel::{Accel, Probe};
+
 
 /// Options for making the device. The extension lists are what Streamline
 /// (`slGetFeatureRequirements`) or another layer asks for on top.
@@ -65,6 +68,9 @@ pub(crate) struct Inner {
     buffer_type_bits: u32,
     texture_type_bits: u32,
     samplers: Mutex<HashMap<SamplerDesc, vk::Sampler>>,
+    /// VK_KHR_acceleration_structure + VK_KHR_ray_query, when both are there.
+    accel: Option<ash::khr::acceleration_structure::Device>,
+    accel_scratch_align: u64,
 }
 
 impl Drop for Inner {
@@ -278,11 +284,14 @@ pub struct List {
     point: vk::PipelineBindPoint,
     /// `set_primitive` was called since `begin`.
     primitive_set: bool,
+    /// Query pools of compacted sizes recorded on this list (freed at the next begin).
+    accel_queries: Vec<vk::QueryPool>,
 }
 unsafe impl Send for List {}
 
 impl Drop for List {
     fn drop(&mut self) {
+        self.free_accel_queries();
         unsafe { self.inner.device.destroy_command_pool(self.pool, None) }
     }
 }
@@ -577,11 +586,15 @@ impl VkDevice {
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut fdb = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
         let mut fr2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut fas = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+        let mut frq = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
         let mut f2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut f12)
             .push_next(&mut f13)
             .push_next(&mut fdb)
-            .push_next(&mut fr2);
+            .push_next(&mut fr2)
+            .push_next(&mut fas)
+            .push_next(&mut frq);
         unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
         let core = f2.features;
         let mut fms = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
@@ -693,6 +706,18 @@ impl VkDevice {
             want_exts.push(e.clone());
         }
         let mut ems = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true).task_shader(fms.task_shader == vk::TRUE);
+        let ray_query = has(ash::khr::acceleration_structure::NAME)
+            && has(ash::khr::ray_query::NAME)
+            && has(ash::khr::deferred_host_operations::NAME)
+            && fas.acceleration_structure == vk::TRUE
+            && frq.ray_query == vk::TRUE;
+        if ray_query {
+            want_exts.push(ash::khr::acceleration_structure::NAME.to_owned());
+            want_exts.push(ash::khr::ray_query::NAME.to_owned());
+            want_exts.push(ash::khr::deferred_host_operations::NAME.to_owned());
+        }
+        let mut eas = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
+        let mut erq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
         let dev_ext_ptrs: Vec<*const c_char> = want_exts.iter().map(|e| e.as_ptr()).collect();
         let dinfo = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
@@ -703,7 +728,17 @@ impl VkDevice {
             .push_next(&mut edb)
             .push_next(&mut er2);
         let dinfo = if mesh { dinfo.push_next(&mut ems) } else { dinfo };
+        let dinfo = if ray_query { dinfo.push_next(&mut eas).push_next(&mut erq) } else { dinfo };
         let device = unsafe { instance.create_device(pdev, &dinfo, None) }.context("vkCreateDevice")?;
+        let accel = ray_query.then(|| ash::khr::acceleration_structure::Device::new(&instance, &device));
+        let accel_scratch_align = if ray_query {
+            let mut ap = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut ap);
+            unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
+            u64::from(ap.min_acceleration_structure_scratch_offset_alignment).max(1)
+        } else {
+            256
+        };
         let mesh_fns = mesh.then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
         let db = ash::ext::descriptor_buffer::Device::new(&instance, &device);
         let debug = debug_utils.then(|| ash::ext::debug_utils::Device::new(&instance, &device));
@@ -875,6 +910,8 @@ impl VkDevice {
             buffer_type_bits,
             texture_type_bits,
             samplers: Mutex::new(HashMap::new()),
+            accel,
+            accel_scratch_align,
             null_descriptors: Default::default(),
         });
         let null_descriptors = {
@@ -1319,6 +1356,7 @@ impl Device for VkDevice {
             graphics: slot.flags.contains(vk::QueueFlags::GRAPHICS),
             point: vk::PipelineBindPoint::COMPUTE,
             primitive_set: false,
+            accel_queries: Vec::new(),
         })
     }
 
@@ -1410,6 +1448,12 @@ fn buffer_info(desc: &BufferDesc, reserved: bool) -> vk::BufferCreateInfo<'stati
     if desc.usage.contains(BufferUsage::UNIFORM) {
         usage |= U::UNIFORM_BUFFER;
     }
+    if desc.usage.contains(BufferUsage::ACCEL_STORAGE) {
+        usage |= U::ACCELERATION_STRUCTURE_STORAGE_KHR;
+    }
+    if desc.usage.contains(BufferUsage::ACCEL_INPUT) {
+        usage |= U::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+    }
     let mut info = vk::BufferCreateInfo::default().size(desc.size).usage(usage);
     if reserved {
         info = info.flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
@@ -1482,6 +1526,7 @@ fn buffer_image_copy(t: &Texture, layout: BufferLayout, r: TexRegion) -> vk::Buf
 
 impl CommandList<VkDevice> for List {
     fn begin(&mut self) -> Result<()> {
+        self.free_accel_queries();
         let d = &self.inner.device;
         unsafe {
             d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())?;

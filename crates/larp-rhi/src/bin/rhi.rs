@@ -24,6 +24,36 @@ fn conform<D: Device>(dev: D, filter: Option<&str>) -> i32 {
     bad
 }
 
+/// `rhi accel [vulkan]`: the ray-tracing checks (larp_rhi::accel_check) and
+/// bottom-level build cost at three sizes.
+fn accel<D>(dev: D) -> i32
+where
+    D: larp_rhi::accel::RayQueryProbe,
+    D::List: larp_rhi::accel::AccelList<D>,
+{
+    let caps = dev.caps().clone();
+    println!("# backend {} adapter {} driver {} ray_query {}", dev.backend(), caps.adapter, caps.driver, dev.ray_query());
+    let h = match Harness::new(dev) {
+        Ok(h) => h,
+        Err(e) => { println!("harness FAIL {e:#}"); return 2; }
+    };
+    let mut bad = 0;
+    match larp_rhi::accel_check::rayquery(&h) {
+        Ok(bytes) => println!("{:<24} ok   {} {}", "rayquery", blake3::hash(&bytes).to_hex(), bytes.len()),
+        Err(e) => { bad += 1; println!("{:<24} FAIL {e:#}", "rayquery") }
+    }
+    for n in [16u32, 128, 512] {
+        match larp_rhi::accel_check::build_cost(&h, n, 5) {
+            Ok((s, compacted, ms)) => println!(
+                "build_cost tris {:>7} result {} scratch {} update_scratch {} compacted {} ms/build {:.3}",
+                2 * n * n, s.result, s.build_scratch, s.update_scratch, compacted, ms
+            ),
+            Err(e) => { bad += 1; println!("build_cost tris {} FAIL {e:#}", 2 * n * n) }
+        }
+    }
+    bad
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("conform");
@@ -41,6 +71,10 @@ fn main() {
         #[cfg(windows)]
         ("conform", BackendKind::D3d12) => match larp_rhi::d3d12::D3d12Device::new(&Default::default()) {
             Ok(d) => conform(d, filter),
+            Err(e) => { println!("device FAIL {e:#}"); 2 }
+        },
+        ("accel", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&Default::default()) {
+            Ok(d) => accel(d),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
         ("bench", _) => { larp_rhi::bench::main(backend, &args[3..]); 0 }

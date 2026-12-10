@@ -19,6 +19,8 @@
 //! Nothing in `larp-gpu` depends on this crate yet: the shipping D3D12 path is
 //! untouched (`docs/backend-rhi.md`).
 
+pub mod accel;
+pub mod accel_check;
 pub mod bench;
 pub mod conformance;
 #[cfg(windows)]
@@ -115,6 +117,8 @@ flags!(
     VERTEX = 16,
     INDIRECT = 32,
     UNIFORM = 64,
+    ACCEL_STORAGE = 128,
+    ACCEL_INPUT = 256,
 );
 
 flags!(
