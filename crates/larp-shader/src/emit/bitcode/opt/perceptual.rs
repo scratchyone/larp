@@ -603,7 +603,10 @@ mod tests {
 
     #[test]
     fn assumed_finite_reads_drop_only_tolerant_guards() {
-        for (sig, bits, left) in [(0, ASSUME_FINITE, 0), (1, ASSUME_FINITE, 1), (0, SIGN_BLIND, 1)] {
+        // Assumed-finite reads alone still leave -0.0 where the legacy rule
+        // gives +0.0; the colour store must also be blind to the sign of zero.
+        let both = ASSUME_FINITE | SIGN_BLIND;
+        for (sig, bits, left) in [(0, both, 0), (1, both, 1), (0, ASSUME_FINITE, 1), (0, SIGN_BLIND, 1)] {
             let mut p = ps();
             let (x, y) = (p.read("x"), p.read("y"));
             let g = p.legacy(x, y);
