@@ -21,6 +21,9 @@ use crate::{ExprDag, Kind, Ty};
 pub enum Mode {
     Ieee,
     Ftz,
+    /// Every float operation an uninterpreted function: equality here holds
+    /// for any float semantics at all, so it implies both environments.
+    Abstract,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -129,6 +132,11 @@ impl Enc {
                         _ => format!("(bvsle {x} {y})"),
                     };
                     return b1(c);
+                }
+                if self.mode == Mode::Abstract && (o.starts_with("fcmp.") || matches!(o, "fadd" | "fsub" | "fmul" | "uitofp" | "sitofp")) {
+                    let args: Vec<(Ty, String)> = (0..n.args.len()).map(|k| (aty(k), a(k))).collect();
+                    let name = format!("abs_{}_{}_{}", o.replace('.', "_"), t.name(), args.iter().map(|x| x.0.name()).collect::<Vec<_>>().join("_"));
+                    return self.uf(&name, &args, t);
                 }
                 if let Some(p) = o.strip_prefix("fcmp.") {
                     let ft = aty(0);
@@ -264,6 +272,9 @@ pub fn check(old: &ExprDag, new: &ExprDag, mode: Mode, ms: u64) -> Verdict {
 
 /// Proven in both environments.
 pub fn proven(old: &ExprDag, new: &ExprDag, ms: u64) -> Verdict {
+    if check(old, new, Mode::Abstract, ms) == Verdict::Proven {
+        return Verdict::Proven;
+    }
     let mut worst = Verdict::Proven;
     for m in [Mode::Ieee, Mode::Ftz] {
         match check(old, new, m, ms) {
