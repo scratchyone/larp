@@ -200,6 +200,8 @@ pub struct Recorder<D: Device> {
     targets: Option<Targets<D>>,
     open: bool,
     viewport: Option<Viewport>,
+    /// `RSSetShadingRateImage`: on Vulkan an attachment of the pass.
+    shading_rate: Option<*const D::Texture>,
     pub stats: Stats,
 }
 
@@ -217,6 +219,7 @@ impl<D: Device> Recorder<D> {
             targets: None,
             open: false,
             viewport: None,
+            shading_rate: None,
             stats: Stats::default(),
         }
     }
@@ -228,6 +231,21 @@ impl<D: Device> Recorder<D> {
         self.targets = None;
         self.open = false;
         self.viewport = None;
+        self.shading_rate = None;
+    }
+
+    /// `RSSetShadingRateImage`: another image (or none) closes an open
+    /// pass; the next draw opens one with it.
+    ///
+    /// # Safety
+    /// As [`Recorder::set_targets`].
+    pub unsafe fn set_shading_rate_image(&mut self, list: &mut D::List, image: Option<&D::Texture>) {
+        let image = image.map(std::ptr::from_ref);
+        if image == self.shading_rate {
+            return;
+        }
+        self.outside_render(list);
+        self.shading_rate = image;
     }
 
     /// `Set{Graphics,Compute}RootSignature`: a new layout leaves every
@@ -362,7 +380,9 @@ impl<D: Device> Recorder<D> {
             store: !read_only,
             read_only: *read_only,
         });
-        list.begin_render(&RenderDesc { colors: &colors, depth, width: t.width, height: t.height });
+        // SAFETY: as the targets.
+        let shading_rate_image = self.shading_rate.map(|t| unsafe { &*t });
+        list.begin_render(&RenderDesc { colors: &colors, depth, width: t.width, height: t.height, shading_rate_image });
         self.open = true;
         self.stats.passes += 1;
     }
@@ -374,7 +394,7 @@ impl<D: Device> Recorder<D> {
     pub unsafe fn clear_color(&mut self, list: &mut D::List, target: Target<'_, D>, width: u32, height: u32, color: [f32; 4]) {
         self.outside_render(list);
         let colors = [RenderTarget { texture: target.texture, mip: target.mip, layer: target.layer, load: LoadOp::Clear(color), store: true }];
-        list.begin_render(&RenderDesc { colors: &colors, depth: None, width, height });
+        list.begin_render(&RenderDesc { colors: &colors, depth: None, width, height, shading_rate_image: None });
         list.end_render();
         self.stats.passes += 1;
     }
@@ -410,7 +430,7 @@ impl<D: Device> Recorder<D> {
             store: true,
             read_only: false,
         };
-        list.begin_render(&RenderDesc { colors: &[], depth: Some(depth), width, height });
+        list.begin_render(&RenderDesc { colors: &[], depth: Some(depth), width, height, shading_rate_image: None });
         list.end_render();
         self.stats.passes += 1;
         Ok(())
@@ -448,6 +468,11 @@ impl<D: Device> Recorder<D> {
 
     pub fn set_depth_bounds(&mut self, list: &mut D::List, min: f32, max: f32) {
         list.set_depth_bounds(min, max);
+    }
+
+    /// `RSSetShadingRate`.
+    pub fn set_shading_rate(&mut self, list: &mut D::List, rate: larp_rhi::ShadingRate, combiners: [larp_rhi::ShadingCombiner; 2]) {
+        list.set_shading_rate(rate, combiners);
     }
 
     fn before(&mut self, list: &mut D::List, point: Point) {

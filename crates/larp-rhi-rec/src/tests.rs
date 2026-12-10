@@ -295,3 +295,22 @@ fn records_with_an_argument_outside_the_layout_record_nothing() {
     assert_eq!(r.execute_records(&mut l, Action::Dispatch, &args, 16, &bytes[..16], &Identity), Err(Unsupported::Param(0)));
     assert!(l.ops.is_empty());
 }
+
+#[test]
+fn another_shading_rate_image_closes_the_pass() {
+    let (mut r, mut l) = rec();
+    let (rt, vrs) = (Obj(1), Obj(3));
+    unsafe {
+        r.set_targets(&mut l, &[Target { texture: &rt, mip: 0, layer: 0 }], None, 8, 8);
+        r.action(&mut l, Action::Draw, &[3, 1, 0, 0, 0]);
+        r.set_shading_rate_image(&mut l, None);
+        r.action(&mut l, Action::Draw, &[3, 1, 0, 0, 0]);
+        r.set_shading_rate_image(&mut l, Some(&vrs));
+        r.action(&mut l, Action::Draw, &[3, 1, 0, 0, 0]);
+    }
+    let open = Op::BeginRender { colors: vec![(1, LoadOp::Load)], depth: None, size: (8, 8) };
+    assert_eq!(
+        l.ops,
+        [open.clone(), Op::Draw(3, 1, 0, 0), Op::Draw(3, 1, 0, 0), Op::EndRender, open, Op::Draw(3, 1, 0, 0)]
+    );
+}

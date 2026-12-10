@@ -97,6 +97,12 @@ impl Device for Mock {
     fn create_query_pool(&self, _: QueryKind, _: u32) -> Result<Obj> {
         unimplemented!()
     }
+    fn reset_queries_host(&self, _: &Obj, _: u32, _: u32) {
+        unimplemented!()
+    }
+    fn calibrate(&self, _: QueueKind) -> Option<(u64, u64)> {
+        unimplemented!()
+    }
     fn create_list(&self, _: QueueKind) -> Result<MockList> {
         Ok(MockList::default())
     }
@@ -210,6 +216,9 @@ impl CommandList<Mock> for MockList {
     }
     fn set_depth_bounds(&mut self, a: f32, b: f32) {
         self.ops.push(Op::DepthBounds(a, b));
+    }
+    fn set_shading_rate(&mut self, _: ShadingRate, _: [ShadingCombiner; 2]) {
+        self.ops.push(Op::Other("shading rate"));
     }
     fn reset_queries(&mut self, _: &Obj, _: u32, _: u32) {}
     fn timestamp(&mut self, _: &Obj, _: u32) {}
