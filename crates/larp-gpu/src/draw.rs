@@ -3972,29 +3972,6 @@ impl State {
         self.vrs_image_bound_list = list.id();
     }
 
-    fn active_rt_size(&self) -> Option<(u32, u32)> {
-        let bound = self
-            .targets
-            .iter()
-            .copied()
-            .find(|&a| a != 0)
-            .or_else(|| (self.depth != 0).then_some(self.depth));
-        if let Some(addr) = bound
-            && let Some((tex, _)) = crate::resource::host_side(addr as crate::object::This)
-        {
-            // SAFETY: plain query on a live D3D12 resource.
-            let d = unsafe { tex.texture.GetDesc() };
-            if d.Width > 0 && d.Height > 0 && d.Width <= u64::from(u32::MAX) {
-                return Some((d.Width as u32, d.Height));
-            }
-        }
-        self.viewports.first().and_then(|vp| {
-            let w = vp.Width.round() as i64;
-            let h = vp.Height.round() as i64;
-            (w > 0 && h > 0).then_some((w as u32, h as u32))
-        })
-    }
-
     fn apply_shading_rate_image(&mut self, list: &HostList, resource_addr: usize) {
         let host_tex = if resource_addr == 0 {
             None
@@ -4005,8 +3982,7 @@ impl State {
             const SHADING_RATE_SOURCE: u32 = 0x100_0000;
             list.uses(resource_addr as crate::object::This, copy, SHADING_RATE_SOURCE);
         }
-        let rt_size = self.active_rt_size();
-        let (altered, bound) = crate::vrs::set_shading_rate_image(list, host_tex.as_ref(), rt_size);
+        let (altered, bound) = crate::vrs::set_shading_rate_image(list, host_tex.as_ref());
         self.vrs_bound_host = bound;
         if altered {
             // GPU tile downsample altered descriptor heap, compute root signature, and PSO.

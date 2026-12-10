@@ -233,27 +233,19 @@ fn shader_readable(desc: &D3D12_RESOURCE_DESC) -> bool {
     desc.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 == 0
 }
 
-/// Determines the integer downsample factor from console VRS tiles (8x8) to host
-/// VRS tiles (e.g. 16x16 -> factor 2). Returns 1 when a direct 1:1 bind is valid.
-pub(crate) const fn tile_downsample_factor(
-    console_tile: u32,
-    host_tile: u32,
-    img_w: u32,
-    img_h: u32,
-    rt_size: Option<(u32, u32)>,
-) -> u32 {
+/// The integer downsample factor from console VRS tiles (8x8) to host VRS tiles
+/// (16x16: 2). Returns 1 when the image binds as it is.
+///
+/// A title's rate image is always in the console's tiles: the device never
+/// tells it the host's tile size (`crate::device` refuses the
+/// `D3D12_OPTIONS6` query). So the factor does not depend on the image's size
+/// or on the render target bound when the image is set. A 240x135 image (a
+/// 1920x1080 render in 8x8 tiles) set while the title's 3840x2160 output is
+/// still the bound target looks sized for 16x16 tiles, but bound as it is it
+/// would stretch its rates over twice the width and height.
+pub(crate) const fn tile_downsample_factor(console_tile: u32, host_tile: u32) -> u32 {
     if console_tile == 0 || host_tile == 0 || host_tile <= console_tile {
         return 1;
-    }
-    if let Some((rt_w, rt_h)) = rt_size
-        && rt_w > 0
-        && rt_h > 0
-    {
-        let host_w = rt_w.div_ceil(host_tile);
-        let host_h = rt_h.div_ceil(host_tile);
-        if img_w <= host_w.saturating_add(1) && img_h <= host_h.saturating_add(1) {
-            return 1;
-        }
     }
     if host_tile.is_multiple_of(console_tile) {
         host_tile / console_tile
@@ -363,7 +355,8 @@ pub(crate) fn rebind_shading_rate_image(list: &HostList, dst: &ID3D12Resource) {
 
 /// `RSSetShadingRateImage` onto `list`, when `LARP_VRS` is on and the host has
 /// Tier 2. When the host's tiles are a multiple of the console's 8x8 (16x16 on
-/// NVIDIA), the image is first downsampled on the GPU ([`downsample_rate_image`]).
+/// NVIDIA), the image is first downsampled on the GPU ([`downsample_rate_image`]),
+/// whatever its size ([`tile_downsample_factor`]).
 ///
 /// Returns whether a downsample pass was recorded (the list's descriptor heap,
 /// compute root signature and pipeline are then ours, not the title's), and
@@ -371,9 +364,8 @@ pub(crate) fn rebind_shading_rate_image(list: &HostList, dst: &ID3D12Resource) {
 pub(crate) fn set_shading_rate_image(
     list: &HostList,
     image: Option<&Arc<HostTexture>>,
-    rt_size: Option<(u32, u32)>,
 ) -> (bool, Option<ID3D12Resource>) {
-    let bound = bind_shading_rate_image(list, image, rt_size);
+    let bound = bind_shading_rate_image(list, image);
     if image.is_some() {
         let outcome = match &bound {
             (_, None) => Outcome::Unbound,
@@ -388,7 +380,6 @@ pub(crate) fn set_shading_rate_image(
 fn bind_shading_rate_image(
     list: &HostList,
     image: Option<&Arc<HostTexture>>,
-    rt_size: Option<(u32, u32)>,
 ) -> (bool, Option<ID3D12Resource>) {
     if !enabled() || on_compute_list(list) {
         return (false, None);
@@ -437,7 +428,7 @@ fn bind_shading_rate_image(
             return (false, None);
         }
     };
-    let scale = tile_downsample_factor(CONSOLE_TILE_SIZE, caps.tile_size, img_w, img_h, rt_size);
+    let scale = tile_downsample_factor(CONSOLE_TILE_SIZE, caps.tile_size);
     if scale == 1 {
         if desc.Format != DXGI_FORMAT_R8_UINT {
             unsafe { list5.RSSetShadingRateImage(None) };
@@ -1617,23 +1608,16 @@ mod tests {
 
     #[test]
     fn tile_downsample_factor_matches_amd_and_nvidia() {
-        // 8x8 host tiles: bound as they are.
-        assert_eq!(
-            tile_downsample_factor(8, 8, 240, 135, Some((1920, 1080))),
-            1
-        );
-        // 16x16 host tiles, an 8x8-tile image for 1080p (240x135): 2x.
-        assert_eq!(
-            tile_downsample_factor(8, 16, 240, 135, Some((1920, 1080))),
-            2
-        );
-        // 16x16 host tiles, an image already sized for them (120x68 for 1080p): 1:1.
-        assert_eq!(
-            tile_downsample_factor(8, 16, 120, 68, Some((1920, 1080))),
-            1
-        );
-        // Unknown target size on 16x16 host tiles: the 2x tile ratio.
-        assert_eq!(tile_downsample_factor(8, 16, 240, 135, None), 2);
+        // 8x8 host tiles (AMD): bound as they are.
+        assert_eq!(tile_downsample_factor(8, 8), 1);
+        // 16x16 host tiles (NVIDIA): 2x, whatever the image's or target's size.
+        // A 240x135 image (1920x1080 in 8x8 tiles) bound while a 3840x2160
+        // target is still set is the case the old size guess bound 1:1.
+        assert_eq!(tile_downsample_factor(8, 16), 2);
+        assert_eq!(tile_downsample_factor(8, 32), 4);
+        // No VRS, or tiles that are no multiple of the console's: as they are.
+        assert_eq!(tile_downsample_factor(8, 0), 1);
+        assert_eq!(tile_downsample_factor(8, 12), 1);
     }
 
     #[test]
