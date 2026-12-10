@@ -9,8 +9,8 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 ### Capturing & Releasing the Mouse
 - In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. `mnk` keeps the configured bindings available regardless of past controller input.
 - While captured, a sampled short button/trigger press remains available to the next current pad reading for up to 100 ms. This does not change key bindings, extend mouse movement or generate repeated presses.
-- **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
-- **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **Capture mouse:** In the world the mouse is captured (pointer hidden and centre-locked) on its own: when the window comes to the front without a click (start, `Alt+Tab`, taskbar), when the F10 menu, the world map or startup shader compilation goes away, and on the first mouse move over the window. Clicking the window back in front captures it without firing. A controller in use hides the pointer without capturing; moving the mouse past a few pixels hands the camera back to it.
+- **Release mouse:** Press **`F10`** (opens the settings overlay), open the world map (unless `LARP_MAP_MOUSE=wheel`) or **`Alt+Tab`** out of the window; the pointer shows only then. **`F6`** releases it on purpose and keeps it free until you click the window or press `F6` again.
 
 ### Default PC Keyboard & Mouse Bindings
 

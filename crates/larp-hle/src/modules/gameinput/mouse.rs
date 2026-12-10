@@ -5,8 +5,11 @@
 //!   MMB = Right Stick Click, XButton1 = LB, XButton2 = RB
 //! - Scroll wheel (`WM_MOUSEWHEEL`) for weapon/radio cycling (`LARP_WHEEL_SENS`, `LARP_WHEEL_SCROLL_INVERT`)
 //! - Natural PC action-game keybinds + customizable `controls.ini` beside `larp`
-//! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
-//!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
+//! - In the world the cursor is hidden and captured with no click needed
+//!   (`pointer_want`): on keyboard activation, when the F10 menu, the mouse map
+//!   or shader prewarm goes away, and on the first move over the client; a click
+//!   activation captures on the click without firing. Released on focus loss,
+//!   `F10` menu open, the mouse map, or `Alt+Tab`; `F6` keeps it free until a click
 //! - In gamepad-only mode, hide the OS cursor only over the client area while
 //!   the game window is foreground; keep title-bar and resize cursors visible
 //! - While captured, the OS cursor is centre-locked (`ClipCursor` 1×1) so relative
@@ -3006,7 +3009,11 @@ pub(super) fn poll_pointer() {
     }
     #[cfg(windows)]
     {
-        let hwnd = PRESENTATION_HWND.load(Ordering::Acquire);
+        // The window Raw Input follows is the one that last had focus.
+        let hwnd = match raw_input_hwnd() {
+            0 => PRESENTATION_HWND.load(Ordering::Acquire),
+            focused => focused,
+        };
         if hwnd != 0 {
             use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
             let _ = unsafe {
