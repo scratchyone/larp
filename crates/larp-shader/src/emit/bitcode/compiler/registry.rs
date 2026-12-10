@@ -133,6 +133,8 @@ pub(crate) const PASSES: &[PassInfo] = &[
     lowering("lane-reach", opt::LANE_REACH),
     // Guarded runs of selects as branches.
     opt_in("guard-regions", opt::GUARD_REGIONS, Stage::Module, "LARP_OPT_GUARD_REGIONS"),
+    // Register pressure: cheap values made again or moved to their uses.
+    module("live-range", opt::LIVE_RANGE),
 ];
 
 const fn same(a: &str, b: &str) -> bool {

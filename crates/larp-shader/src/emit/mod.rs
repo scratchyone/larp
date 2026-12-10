@@ -250,6 +250,10 @@ pub fn loop_report() -> bool {
 ///   4294967296 (bit 32) lane conditions (branches, guards, mask joins)
 ///   written for the lanes that reach them: a branch on EXEC where every lane
 ///   has it is a branch on its compare alone.
+///   17179869184 (bit 34) register pressure of every stage: cheap values
+///   (halves widened to floats, integer arithmetic and casts, selects) made
+///   again at later uses and moved down to their first use within a block
+///   where what they are made of is live anyway.
 ///
 /// Opt-in passes, off by default and outside `ALL`: each is on with its
 /// switch (`1`, `on` or `true`), or when `LARP_SHADER_OPT` or

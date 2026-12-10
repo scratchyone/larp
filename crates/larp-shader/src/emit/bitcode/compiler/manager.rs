@@ -13,14 +13,14 @@
 
 use super::super::Module;
 use super::super::opt::{
-    BARRIER_FENCES, CS_HOT, DEAD, GUARDED_FUSE, GUARD_REGIONS, HOIST, MESH_PSO_OPT, MODULE, MS_PS_HOT, MS_PS_REMAT,
+    BARRIER_FENCES, CS_HOT, DEAD, GUARDED_FUSE, GUARD_REGIONS, HOIST, LIVE_RANGE, MESH_PSO_OPT, MODULE, MS_PS_HOT, MS_PS_REMAT,
     WAVE_BARRIERS,
 };
 use super::analysis::{AnalysisCache, Preserved, Stats};
 
 /// The switches [`front`] reads: every module pass but the ones the later
 /// steps run (with none of these on, `optimise_front` does nothing).
-const FRONT: u64 = MODULE & !(DEAD | WAVE_BARRIERS | MS_PS_REMAT | BARRIER_FENCES);
+const FRONT: u64 = MODULE & !(DEAD | WAVE_BARRIERS | MS_PS_REMAT | BARRIER_FENCES | LIVE_RANGE);
 use super::verify::verify_module;
 
 /// What a step did.
@@ -135,6 +135,13 @@ fn guard_regions(m: &mut Module, _: &mut AnalysisCache, _: u64) -> Outcome {
     }
 }
 
+/// [`LIVE_RANGE`]: register pressure of every stage, after every other
+/// step; kept only where the peak is no higher.
+fn live_range(m: &mut Module, _: &mut AnalysisCache, _: u64) -> Outcome {
+    m.shorten_live_ranges();
+    Outcome::LEGACY
+}
+
 /// The clean-up, in order.
 pub(crate) const STANDARD: &[Step] = &[
     Step {
@@ -184,6 +191,12 @@ pub(crate) const STANDARD: &[Step] = &[
         switches: GUARD_REGIONS,
         enabled: |_, p| p & GUARD_REGIONS != 0,
         run: guard_regions,
+    },
+    Step {
+        name: "live-range",
+        switches: LIVE_RANGE,
+        enabled: |_, p| p & LIVE_RANGE != 0,
+        run: live_range,
     },
 ];
 

@@ -89,6 +89,7 @@ use std::hash::{Hash, Hasher};
 mod guard_regions;
 mod guarded_facts;
 mod mesh_counts;
+mod live_range;
 mod mesh_pso;
 mod msps;
 mod pages;
@@ -258,6 +259,14 @@ pub const LANE_REACH: u64 = 1 << 32;
 /// Opt-in, not in [`ALL`]: on with `LARP_OPT_GUARD_REGIONS=1` (`emit::shader_opt`), until a
 /// GPU measurement says whether the branches cost less than the selects did.
 pub const GUARD_REGIONS: u64 = 1 << 33;
+/// Register pressure of every stage, after every other pass: the cheap
+/// values `MS_PS_REMAT` makes again, in compute and vertex programs too,
+/// and with halves widened to floats (`legacyF16ToF32`, so a packed dword
+/// stays live in place of its two floats), integer casts, integers
+/// converted to floats and selects; then, within a block, such values
+/// moved down to their first use where what they are made of is live
+/// there anyway (`live_range`). Values and effects are unchanged.
+pub const LIVE_RANGE: u64 = 1 << 34;
 /// The passes over the module.
 pub const MODULE: u64 = DEAD
     | FOLD
@@ -284,7 +293,8 @@ pub const MODULE: u64 = DEAD
     | MESH_COUNTS
     | PAGES
     | BARRIER_FENCES
-    | FINITE_SRC;
+    | FINITE_SRC
+    | LIVE_RANGE;
 /// Every pass on by default.
 pub const ALL: u64 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT | LANE_REACH;
 /// The opt-in passes: off by default, each on with its `LARP_OPT_*` switch
@@ -1023,7 +1033,7 @@ impl Module {
 
     /// [`MS_PS_REMAT`] and the clean-up after it (`compiler::manager`).
     pub(super) fn remat_and_drop_dead(&mut self) {
-        if self.remat_cheap_values() {
+        if self.remat_cheap_values(false) {
             self.drop_dead_insts();
         }
     }

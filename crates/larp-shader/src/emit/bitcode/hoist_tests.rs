@@ -5,7 +5,7 @@
 //! (`LARP_LL_DIR`, ignored by default).
 
 use super::interp::{check_dominance, run};
-use super::opt::{CFG, HOIST, MODULE, MS_PS_REMAT, MS_PS_UNIFORM};
+use super::opt::{CFG, HOIST, LIVE_RANGE, MODULE, MS_PS_REMAT, MS_PS_UNIFORM};
 use super::{Attr, Bin, Module, Term, Ty, V, pred};
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_TABLES};
 
@@ -356,9 +356,11 @@ fn hoisted_programs_compute_the_same() {
         // [`CFG`] merges blocks (fewer entered); it has its own check below
         // and in `cfg_tests`.
         let mut without = Gen::program(seed);
-        without.optimise(MODULE & !HOIST & !CFG);
+        // [`LIVE_RANGE`] makes values again where they are used (more
+        // instructions, fewer registers); it has its own check below.
+        without.optimise(MODULE & !HOIST & !CFG & !LIVE_RANGE);
         let mut with = Gen::program(seed);
-        with.optimise(MODULE & !CFG);
+        with.optimise(MODULE & !CFG & !LIVE_RANGE);
         let mut full = Gen::program(seed);
         full.optimise(MODULE);
         check_dominance(&full).unwrap_or_else(|e| panic!("program {seed}: {e}"));
@@ -602,7 +604,7 @@ fn rematerialized_programs_compute_the_same_and_hold_no_more_values() {
         // keep hash maps, so two runs of them need not agree).
         let mut with = Gen::program(seed);
         with.is_mesh_or_pixel = true;
-        with.optimise(MODULE & !MS_PS_REMAT & !MS_PS_UNIFORM);
+        with.optimise(MODULE & !MS_PS_REMAT & !MS_PS_UNIFORM & !LIVE_RANGE);
         let before: Vec<_> = (0..24).map(|s| run(&with, s, 4000)).collect();
         let a = with.max_live_for_tests();
         let n = count(&with).0;
@@ -628,6 +630,48 @@ fn rematerialized_programs_compute_the_same_and_hold_no_more_values() {
     }
     eprintln!("rematerialized in {changed} of 400 programs; fewer values live at once in {fewer}");
     assert!(changed > 20);
+}
+
+/// [`LIVE_RANGE`]: a program of any stage with cheap values made again at
+/// later uses and moved down to their uses computes what it computed, and
+/// no point of it holds more values than before.
+#[test]
+fn live_range_programs_compute_the_same_and_hold_no_more_values() {
+    for graphics in [false, true] {
+        let mut fewer = 0;
+        let mut changed = 0;
+        for seed in 0..400u64 {
+            let original = Gen::program(seed);
+            let mut with = Gen::program(seed);
+            with.is_mesh_or_pixel = graphics;
+            with.optimise(MODULE & !LIVE_RANGE & !MS_PS_UNIFORM);
+            let before: Vec<_> = (0..24).map(|s| run(&with, s, 4000)).collect();
+            let a = with.max_live_for_tests();
+            let dump_before = dump(&with);
+            with.optimise(LIVE_RANGE);
+            check_dominance(&with).unwrap_or_else(|e| panic!("program {seed}: {e}"));
+            for (s, x) in before.iter().enumerate() {
+                let y = run(&with, s as u64, 4000);
+                if x.blocks != y.blocks || x.finished != y.finished || x.effects != y.effects {
+                    panic!("program {seed}: seed {s}: runs differ");
+                }
+                super::cfg_tests::same_effects(&run(&original, s as u64, 4000), &y)
+                    .unwrap_or_else(|e| panic!("program {seed}: seed {s}: {e}"));
+            }
+            let b = with.max_live_for_tests();
+            if b > a {
+                eprintln!("BEFORE\n{dump_before}\nAFTER\n{}", dump(&with));
+            }
+            assert!(b <= a, "program {seed}: {a} values live at once became {b}");
+            fewer += usize::from(b < a);
+            changed += usize::from(dump(&with) != dump_before);
+            let _ = with.write();
+        }
+        eprintln!(
+            "graphics {graphics}: changed {changed} of 400 programs; fewer values live at once in {fewer}"
+        );
+        assert!(changed > 20 && fewer > 0);
+    }
 }
 
 fn dump(m: &Module) -> String {
