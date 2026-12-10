@@ -43,7 +43,7 @@ fn setup() {
     larp_shader::emit::set_view_title_limit(606_783);
 }
 
-fn counted(c: &[u8]) -> Result<(String, usize, spec::Stats, spec::Ceiling), String> {
+fn counted(c: &[u8]) -> Result<(String, usize, spec::Stats, [spec::Ceiling; 3]), String> {
     let _ = spec::last_stats();
     let r = std::panic::catch_unwind(|| larp_shader::emit::translate(c)).map_err(|_| "panic".to_owned())?;
     let h = r.map_err(|e| e.to_string().replace([',', '\n'], ";"))?;
@@ -116,7 +116,7 @@ fn main() {
                 }
                 let base = counted(c);
                 let line = match base {
-                    Err(e) => format!("{i},{h},,,,,,,,,,,,,,{e}"),
+                    Err(e) => format!("{i},{h},ERR {e}"),
                     Ok((stage, _, s, k)) => {
                         let mut l = format!(
                             "{i},{h},{stage},{},{},{},{},{},{},{}",
@@ -142,7 +142,12 @@ fn main() {
                 Some(line)
             });
             let mut f = std::fs::File::create(&a[3]).unwrap();
-            let mut head = "i,hash,stage,insts,reads,samples,branches,blocks,seeds,int_ops,float_ops,const_branches,dead_max,dead_min".to_owned();
+            let mut head = "i,hash,stage,insts,reads,samples,branches,blocks".to_owned();
+            for p in ["c", "cs", "csb"] {
+                for f in ["seeds", "int_ops", "float_ops", "const_branches", "dead_max", "dead_min"] {
+                    head += &format!(",{p}_{f}");
+                }
+            }
             if zeros {
                 head += ",z_insts,z_reads,z_samples,z_branches,z_blocks,guard_dwords";
             }
