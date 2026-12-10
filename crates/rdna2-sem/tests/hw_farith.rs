@@ -2,10 +2,16 @@
 //!
 //! `data/anyps5_farith.txt` holds input/result rows taken (as facts, not code) from
 //! the expectation tables of AnyPS5's execution tests
-//! (github.com/boykopovar/AnyPS5, GPL-2.0, `core/libs/prx/libSceAgcDriver/tests/
+//! (github.com/boykopovar/AnyPS5 at 59176bb9, licensed GPL-2.0-only; whether these
+//! measured values may ship in this GPL-3.0-or-later crate is an open licensing
+//! question, `core/libs/prx/libSceAgcDriver/tests/
 //! execution/`: F32ArithmeticNan, F16ArithmeticNan, F64ArithmeticNan, F32MinMaxNan,
 //! F16MinMaxNan, VopcCompareTable, VCmpF32DenormalModes, VCmpF32Denormals,
-//! VCmpF16DenormalModes), which that project records as measured on RDNA2 (gfx1031-gfx1036).
+//! VCmpF16DenormalModes, F32SeparateRounding, F64AddMulDirectedRounding,
+//! F64AddMulDenormalModes, F32FmaFlushedInvalidProduct, F16FmaDenormalModes,
+//! Float16FmaRounding, F32FmaDenormalMode1), which that project records as measured
+//! on RDNA2 (gfx1031-gfx1036), and the gfx10.1 mad rows (F32MadDenormalModes,
+//! FmaLegacy, MacLegacy) it records as measured on gfx1010 (RX 5700 XT).
 //! Each line: `source row op MODE src... = result` or `source grid op MODE
 //! v0,..,v15 = mask` (all pairs of 16 values), hex. MODE is the 32-bit MODE value
 //! the test's float mode gives. Ops starting with `@` are not registered opcodes
