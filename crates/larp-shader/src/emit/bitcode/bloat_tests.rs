@@ -626,9 +626,9 @@ fn max_min_fixup_dropped_when_neg_zero_unobservable_and_kept_when_observable() {
 #[test]
 #[ignore]
 fn diff_two_ll_dirs() {
-    let dir_a = std::env::var("LARP_DIFF_A").expect("LARP_DIFF_A");
-    let dir_b = std::env::var("LARP_DIFF_B").expect("LARP_DIFF_B");
-    let seeds: u64 = std::env::var("LARP_LL_SEEDS")
+    let dir_a = larp_core::switch::var("LARP_DIFF_A").expect("LARP_DIFF_A");
+    let dir_b = larp_core::switch::var("LARP_DIFF_B").expect("LARP_DIFF_B");
+    let seeds: u64 = larp_core::switch::var("LARP_LL_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(16);

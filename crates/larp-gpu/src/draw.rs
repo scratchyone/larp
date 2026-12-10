@@ -12293,8 +12293,8 @@ mod command_bench {
     #[ignore = "benchmark"]
     fn command_stream_10k_draws_3k_dispatches() {
         let w = workload(512, 128, 200);
-        let reps = std::env::var("LARP_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
-        let threads: Vec<usize> = std::env::var("LARP_BENCH_THREADS")
+        let reps = larp_core::switch::var("LARP_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        let threads: Vec<usize> = larp_core::switch::var("LARP_BENCH_THREADS")
             .ok()
             .map(|v| v.split(',').filter_map(|t| t.trim().parse().ok()).collect())
             .unwrap_or_else(|| vec![1, 6]);

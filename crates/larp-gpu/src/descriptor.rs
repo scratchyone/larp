@@ -863,7 +863,7 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
 fn ownerless_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("LARP_OWNERLESS_VIEWS")
+        larp_core::switch::var("LARP_OWNERLESS_VIEWS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(1 << 20)

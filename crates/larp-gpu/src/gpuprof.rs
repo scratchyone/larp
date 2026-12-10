@@ -624,7 +624,7 @@ fn folder() -> PathBuf {
         }
         tried.push(bin.join("logs"));
     }
-    if let Some(data) = std::env::var_os("LARP_DATA_DIR").filter(|v| !v.is_empty()) {
+    if let Some(data) = larp_core::switch::var_os("LARP_DATA_DIR").filter(|v| !v.is_empty()) {
         let data = PathBuf::from(data);
         tried.push(data.join("logs"));
         tried.push(data);

@@ -115,7 +115,7 @@ mod barrier_plan;
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
 fn pool_bytes() -> u64 {
-    let mb = std::env::var("LARP_RT_POSITIONS_MB")
+    let mb = larp_core::switch::var("LARP_RT_POSITIONS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| (1..4096).contains(&mb))

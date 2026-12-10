@@ -77,7 +77,7 @@ fn color_flags(color_space: DXGI_COLOR_SPACE_TYPE) -> u32 {
 fn switches() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
-        let Ok(list) = std::env::var("LARP_MVFG_OFF") else { return 0 };
+        let Ok(list) = larp_core::switch::var("LARP_MVFG_OFF") else { return 0 };
         let mut flags = 0;
         for name in list.split(',').map(str::trim) {
             flags |= match name {

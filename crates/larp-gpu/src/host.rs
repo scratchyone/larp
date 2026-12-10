@@ -1368,7 +1368,7 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 /// out.
 fn host_ram_floor_mb() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref()))
+    *FLOOR.get_or_init(|| host_ram_floor_from(larp_core::switch::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref()))
 }
 
 /// `LARP_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
@@ -1498,7 +1498,7 @@ pub(crate) fn d3d12_gbv_on() -> bool {
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_NOTE_BUFFERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_NOTE_BUFFERS"))
 }
 
 /// `LARP_NOTE_BUFFERS=1`: a log line for each host buffer of 1 MiB or
@@ -2765,7 +2765,7 @@ fn failure_text_detects_existing_dred_report() {
 /// `breadcrumbs_trace`: whole names between commas or semicolons, as it
 /// reads them).
 fn vkd3d_reports_faults() -> Option<String> {
-    let config = std::env::var("VKD3D_CONFIG").ok()?;
+    let config = larp_core::switch::var("VKD3D_CONFIG").ok()?;
     config
         .split([',', ';'])
         .any(|o| o == "fault" || o == "breadcrumbs" || o == "breadcrumbs_sync" || o == "breadcrumbs_trace")
@@ -8030,7 +8030,7 @@ fn late_helper() {
 /// `-1` = `THREAD_PRIORITY_BELOW_NORMAL`), unless `LARP_THREAD_PRIORITY=0`.
 pub(crate) fn set_thread_priority(delta: i32) {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    if !*ENABLED.get_or_init(|| std::env::var_os("LARP_THREAD_PRIORITY").is_none_or(|v| v != "0")) {
+    if !*ENABLED.get_or_init(|| larp_core::switch::flag("LARP_THREAD_PRIORITY", true)) {
         return;
     }
     use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
@@ -17844,7 +17844,7 @@ mod meter_tests {
     /// a process with the variable set for another test (or by the caller)
     /// fails, so that isolation is never skipped.
     fn alone(name: &str, body: impl FnOnce()) {
-        match std::env::var(ALONE) {
+        match larp_core::switch::var(ALONE) {
             Ok(of) if of == name => return body(),
             Ok(of) => panic!("{ALONE} is {of:?} in the process of test {name:?}"),
             Err(_) => start_alone(name),
@@ -18051,7 +18051,7 @@ mod meter_tests {
     /// process, so the second is counted in a process of its own.
     #[test]
     fn a_debug_second_leaves_the_host_uncreated() {
-        if std::env::var_os(UNCREATED_CHILD).is_some() {
+        if larp_core::switch::var_os(UNCREATED_CHILD).is_some() {
             let lines = Arc::new(Mutex::new(Vec::new()));
             let capture = Lines(lines.clone(), tracing::Level::DEBUG);
             let budget = tracing::subscriber::with_default(capture, || {
@@ -20088,7 +20088,7 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = std::env::var("LARP_NO_TEARING")
+            let no_tearing = larp_core::switch::var("LARP_NO_TEARING")
                 .ok()
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
@@ -20186,8 +20186,8 @@ impl Host {
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
-            let display_mode = std::env::var("LARP_DISPLAY_MODE")
-                .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
+            let display_mode = larp_core::switch::var("LARP_DISPLAY_MODE")
+                .or_else(|_| larp_core::switch::var("DARNER_DISPLAY_MODE"))
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
@@ -21398,7 +21398,7 @@ fn switch_borderless(hwnd: HWND) {
         // Never under Wine, where the trim stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
         let env_on = |name: &str| {
-            std::env::var(name)
+            larp_core::switch::var(name)
                 .ok()
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
         };
@@ -22423,7 +22423,7 @@ mod switch_tests {
     /// `=1` and `on` turn them on.
     #[test]
     fn set_switches_read_by_their_words() {
-        match std::env::var(EXPECT).as_deref() {
+        match larp_core::switch::var(EXPECT).as_deref() {
             Ok("on") => {
                 assert!(super::dred_on(), "LARP_D3D12_DRED");
                 assert!(super::names_on(), "LARP_NAME_OBJECTS");
@@ -22486,7 +22486,7 @@ mod timing_switch_tests {
     /// every build; `1` and `on` turn it off.
     #[test]
     fn timing_reads_its_words() {
-        match std::env::var(EXPECT).as_deref() {
+        match larp_core::switch::var(EXPECT).as_deref() {
             Ok("on") => {
                 assert!(super::timing_on(), "timing_on");
                 assert!(!super::late(), "late");

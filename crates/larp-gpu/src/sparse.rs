@@ -219,7 +219,7 @@ fn tier(device: &ID3D12Device) -> i32 {
     // mapping node` and `gpu_vaspace.c:1846/4155` asserts: the GPU virtual address space
     // map/unmap paths that vkd3d's sparse binding (UpdateTileMappings -> vkQueueBindSparse)
     // drives at every chunk map/unmap. Whole buffers take no such path.
-    let no_sparse = match std::env::var("LARP_WINE_NO_SPARSE") {
+    let no_sparse = match larp_core::switch::var("LARP_WINE_NO_SPARSE") {
         Ok(v) => v != "0",
         Err(_) => crate::host::on_wine(),
     };

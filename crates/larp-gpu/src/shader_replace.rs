@@ -393,7 +393,7 @@ pub fn open() -> Result<(), String> {
 /// shader is the translation's, to tell a fault that goes with a
 /// replacement from one that does not without moving the folder.
 fn switched_off() -> bool {
-    std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| off_value(&v))
+    larp_core::switch::var("LARP_SHADER_REPLACE").is_ok_and(|v| off_value(&v))
 }
 
 /// Whether a `LARP_SHADER_REPLACE` value is an off value: `0`, `off` or
@@ -499,7 +499,7 @@ pub(super) fn missing_wide_variants() -> usize {
 /// [`switched_off`]), else the
 /// first that exists of [`candidates`].
 fn folder() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE").as_deref().and_then(named_folder) {
+    if let Some(dir) = larp_core::switch::var_os("LARP_SHADER_REPLACE").as_deref().and_then(named_folder) {
         return Ok(dir);
     }
     let exe = std::env::current_exe()
@@ -1219,7 +1219,7 @@ pub(crate) fn apply_in(snap: &Snapshot, hash: &str, stage: &str, host: &mut Host
     let base = snap.entry(hash, stage)?;
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
-    let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
+    let env = larp_core::switch::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
         let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
             (h.nvidia_driver_version(), h.is_nvidia_blackwell())
@@ -1266,7 +1266,7 @@ pub(crate) fn apply_in(snap: &Snapshot, hash: &str, stage: &str, host: &mut Host
             }
         }
     } else if stage == "compute" && hash == "b8f3f7979d6bbc50" {
-        let env_b8 = std::env::var("LARP_B8F3F797_REPLACE").ok();
+        let env_b8 = larp_core::switch::var("LARP_B8F3F797_REPLACE").ok();
         let discrete_nv = crate::host::host().is_some_and(|h| h.is_discrete_nvidia());
         let wave32 = larp_shader::emit::host_uses_wave32();
         match b8f3f797_replace_policy(hash, stage, env_b8.as_deref(), discrete_nv, wave32) {

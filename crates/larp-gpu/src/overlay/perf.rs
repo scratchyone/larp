@@ -74,7 +74,7 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let start = start_size(std::env::var("LARP_PERF_OVERLAY").ok().as_deref());
+    let start = start_size(larp_core::switch::var("LARP_PERF_OVERLAY").ok().as_deref());
     let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }

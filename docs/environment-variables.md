@@ -31,6 +31,8 @@ The bundled `series-s.cmd` and `series-x.cmd` launchers clear inherited `LARP_*`
 
 The Windows NVIDIA v1.3.0 launcher ignores both files. To override a variable on that version, set it after the cleanup block in `Larp\bin\launch.ps1` and reapply the edit after updating that script. Running `larp.exe run` directly inherits the shell environment.
 
+On/off switches take `1`/`0`, `on`/`off`, `true`/`false` or `yes`/`no` (any case). Any other value reads as on and logs a warning naming the variable. Developers adding a variable: see [switches.md](switches.md).
+
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|

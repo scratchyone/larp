@@ -230,7 +230,7 @@ const MAX_BRIDGED_GAP_BYTES: u64 = 512 << 10;
 fn coalesce_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_HEAP_COALESCE")
+        !larp_core::switch::var("LARP_HEAP_COALESCE")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
@@ -546,7 +546,7 @@ pub fn transient_pool(range: (usize, usize)) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_HEAP_CHECK"))
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {

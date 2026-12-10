@@ -463,21 +463,21 @@ fn view_reads_stay_in_their_branch() {
 #[test]
 #[ignore]
 fn translations_compute_the_same() {
-    let dir = std::env::var("LARP_LL_DIR").expect("LARP_LL_DIR");
-    let dxil_dir = std::env::var("LARP_DXIL_DIR").ok();
-    let out = std::env::var("LARP_LL_OUT").expect("LARP_LL_OUT");
-    let seeds: u64 = std::env::var("LARP_LL_SEEDS")
+    let dir = larp_core::switch::var("LARP_LL_DIR").expect("LARP_LL_DIR");
+    let dxil_dir = larp_core::switch::var("LARP_DXIL_DIR").ok();
+    let out = larp_core::switch::var("LARP_LL_OUT").expect("LARP_LL_OUT");
+    let seeds: u64 = larp_core::switch::var("LARP_LL_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8);
-    let only = std::env::var("LARP_LL_ONLY").ok();
+    let only = larp_core::switch::var("LARP_LL_ONLY").ok();
     // the passes of the module compared with the original (`LARP_LL_PASSES`, default MODULE)
-    let passes: u32 = std::env::var("LARP_LL_PASSES")
+    let passes: u32 = larp_core::switch::var("LARP_LL_PASSES")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(MODULE);
     // the passes the base leaves out (`LARP_LL_BASE_OFF`, default HOIST)
-    let base_off: u32 = std::env::var("LARP_LL_BASE_OFF")
+    let base_off: u32 = larp_core::switch::var("LARP_LL_BASE_OFF")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(HOIST);

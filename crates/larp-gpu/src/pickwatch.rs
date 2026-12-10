@@ -72,7 +72,7 @@ pub(crate) fn wanted() -> Option<&'static Watch> {
     static WANTED: OnceLock<Option<Watch>> = OnceLock::new();
     WANTED
         .get_or_init(|| {
-            let text = std::env::var("LARP_WATCH_PICKS").ok()?;
+            let text = larp_core::switch::var("LARP_WATCH_PICKS").ok()?;
             let watch = parse(text.trim());
             match &watch {
                 Some(w) => tracing::debug!(

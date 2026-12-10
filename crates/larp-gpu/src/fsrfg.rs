@@ -279,7 +279,7 @@ impl Context {
         } else {
             Vec::new()
         };
-        let requested = std::env::var("LARP_FSR_FG_VERSION").ok();
+        let requested = larp_core::switch::var("LARP_FSR_FG_VERSION").ok();
         let pinned = resolve_fg_version_override(library, requested.as_deref(), &offered);
         let mut handle = create_fg_context_with_fallback(library, pinned.as_ref(), &offered, |override_id| {
             let mut ov = override_id.map(|id| ffx::OverrideVersion {

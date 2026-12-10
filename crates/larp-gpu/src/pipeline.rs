@@ -370,7 +370,7 @@ impl Shader {
         }
         // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
         // translated (`.dxil`), by the hash crash reports name it with
-        if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+        if let Some(dir) = larp_core::switch::var_os("LARP_SHADER_SAVE") {
             let dir = std::path::PathBuf::from(dir);
             let _ = std::fs::create_dir_all(&dir);
             let stem = format!("{}.{}", self.hash, self.stage);
@@ -1119,7 +1119,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
+        let value = larp_core::switch::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
     if hashes.is_empty() {
@@ -1505,7 +1505,7 @@ pub use host::run_blob_compiler;
 /// `false`/`off`) restores the previous behavior.
 pub(crate) fn ram_fix_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_ram_fix(std::env::var("LARP_PIPELINE_RAM_FIX").ok().as_deref()))
+    *ON.get_or_init(|| parse_ram_fix(larp_core::switch::var("LARP_PIPELINE_RAM_FIX").ok().as_deref()))
 }
 
 pub(crate) fn parse_ram_fix(raw: Option<&str>) -> bool {

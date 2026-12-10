@@ -139,7 +139,7 @@ fn parse_one_queue(value: Option<&str>) -> bool {
 fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_one_queue(std::env::var("LARP_ONE_QUEUE").ok().as_deref());
+        let on = parse_one_queue(larp_core::switch::var("LARP_ONE_QUEUE").ok().as_deref());
         if on {
             tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
         }
