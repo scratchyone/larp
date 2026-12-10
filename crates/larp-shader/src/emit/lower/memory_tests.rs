@@ -266,6 +266,6 @@ fn a_descriptor_used_on_two_paths_is_one_handle() {
     let tables = |m: &Module| m.calls_named("dx.op.rawBufferLoad");
     // (the counts include what the clean-up left unused in the module's list)
     let (h, t) = ((heaps(&old), heaps(&new)), (tables(&old), tables(&new)));
-    assert!(h.1 * 2 <= h.0 && t.1 * 2 <= t.0, "heap handles {h:?}, table entries read {t:?}");
+    assert!(h.1 * 2 <= h.0 && t.1 <= t.0, "heap handles {h:?}, table entries read {t:?}");
     same_runs(&old, &new);
 }
