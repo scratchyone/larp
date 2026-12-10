@@ -333,36 +333,72 @@ impl Module {
             return Err("no vertex outputs");
         }
 
-        // What they need: their values, every branch, and what those read.
+        // What they need: their values, the branches they are control
+        // dependent on (and those that pick a needed join's value), and what
+        // those read; a first-lane read of a value every thread of the group
+        // computes alike is that value.
         let n = self.insts.len();
-        let mut need = vec![false; n];
-        let mut work: Vec<u32> = Vec::new();
-        let mark = |need: &mut Vec<bool>, work: &mut Vec<u32>, v: V| {
-            if let V::Inst(i) = v
-                && !need[i as usize]
-            {
-                need[i as usize] = true;
-                work.push(i);
+        let nb = self.blocks.len();
+        let mut block_of = vec![usize::MAX; n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                block_of[i as usize] = b;
             }
-        };
+        }
+        let (ipdom, deps) = self.control_dependence(&reached)?;
+        let firsts: Vec<(u32, V)> = (0..nb)
+            .filter(|&b| reached[b])
+            .flat_map(|b| self.blocks[b].body.iter().copied())
+            .filter_map(|i| match &self.insts[i as usize].op {
+                Op::Call(f, args) if self.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst.") => {
+                    Some((i, args[1]))
+                }
+                _ => None,
+            })
+            .collect();
+        let alike = self.group_uniform(&firsts.iter().map(|f| f.1).collect::<Vec<_>>());
+        let first_of: std::collections::HashMap<u32, V> = firsts
+            .iter()
+            .zip(&alike)
+            .filter(|(_, a)| **a)
+            .map(|(f, _)| *f)
+            .collect();
+        let mut need = vec![false; n];
+        let mut branch = vec![false; nb];
+        let mut work: Vec<u32> = outputs.clone();
         for &i in &outputs {
             need[i as usize] = true;
-            work.push(i);
         }
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if reached[b]
-                && let Some(Term::CondBr(c, ..)) = blk.term
-            {
-                mark(&mut need, &mut work, c);
-            }
-        }
+        let mut blocks: Vec<usize> = Vec::new();
         let mut private_read: HashSet<u32> = HashSet::new();
         loop {
-            while let Some(i) = work.pop() {
+            while !work.is_empty() || !blocks.is_empty() {
+                // A block that runs: the branches it depends on.
+                while let Some(b) = blocks.pop() {
+                    for &a in &deps[b] {
+                        if !branch[a] {
+                            branch[a] = true;
+                            blocks.push(a);
+                            if let Some(Term::CondBr(V::Inst(c), ..)) = self.blocks[a].term
+                                && !need[c as usize]
+                            {
+                                need[c as usize] = true;
+                                work.push(c);
+                            }
+                        }
+                    }
+                }
+                let Some(i) = work.pop() else { continue };
+                let b = block_of[i as usize];
+                if b != usize::MAX {
+                    blocks.push(b);
+                }
                 let op = &self.insts[i as usize].op;
+                let mut reads = Vec::new();
                 match op {
-                    Op::Call(f, _) => match (roles[*f as usize], effects[*f as usize]) {
+                    Op::Call(f, args) => match (roles[*f as usize], effects[*f as usize]) {
                         (Role::Vertex | Role::Flat | Role::ThreadInGroup | Role::Group | Role::Thread, _) => {}
+                        (_, Effect::Lanes) if first_of.contains_key(&i) => reads.push(args[1]),
                         (_, Effect::Lanes) => return Err("a wave operation in the vertex part"),
                         (_, Effect::Writes) => return Err("the vertex part reads an effect's result"),
                         _ => {}
@@ -380,10 +416,34 @@ impl Module {
                     Op::AtomicRmw(..) | Op::CmpXchg(..) => {
                         return Err("the vertex part reads an atomic's result");
                     }
+                    Op::Phi(inc) => {
+                        // the branch that picks its value
+                        for &(_, p) in inc {
+                            if p < nb && reached[p] && !branch[p] {
+                                branch[p] = true;
+                                blocks.push(p);
+                                if let Some(Term::CondBr(V::Inst(c), ..)) = self.blocks[p].term
+                                    && !need[c as usize]
+                                {
+                                    need[c as usize] = true;
+                                    work.push(c);
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
-                let op = op.clone();
-                for_each_operand(&op, |v| mark(&mut need, &mut work, v));
+                if reads.is_empty() {
+                    for_each_operand(op, |v| reads.push(v));
+                }
+                for v in reads {
+                    if let V::Inst(j) = v
+                        && !need[j as usize]
+                    {
+                        need[j as usize] = true;
+                        work.push(j);
+                    }
+                }
             }
             // A thread's own memory read: its stores too.
             let mut more = false;
@@ -407,12 +467,49 @@ impl Module {
             }
         }
 
-        // The rest goes; the thread and its group come from the vertex's index.
-        for b in 0..self.blocks.len() {
+        // The rest goes: a branch nothing needed depends on goes straight to
+        // where its ways meet (or returns, where they never do); blocks no
+        // longer reached are left empty.
+        for b in 0..nb {
+            if reached[b] && !branch[b] && matches!(self.blocks[b].term, Some(Term::CondBr(..))) {
+                self.blocks[b].term = Some(match ipdom[b] {
+                    Some(d) => Term::Br(d),
+                    None => Term::Ret,
+                });
+            }
             let blk = &mut self.blocks[b];
             blk.phis.retain(|&i| need[i as usize]);
             blk.body.retain(|&i| need[i as usize]);
         }
+        let now = self.reached();
+        for b in 0..nb {
+            if !now[b] {
+                let blk = &mut self.blocks[b];
+                blk.phis.clear();
+                blk.body.clear();
+                blk.term = Some(Term::Ret);
+            }
+        }
+        for b in 0..nb {
+            for k in 0..self.blocks[b].phis.len() {
+                let p = self.blocks[b].phis[k];
+                if let Op::Phi(inc) = &mut self.insts[p as usize].op {
+                    inc.retain(|x| x.1 < nb && now[x.1]);
+                }
+            }
+        }
+        let firsts: Vec<(V, V)> = first_of
+            .iter()
+            .filter(|(i, _)| need[**i as usize])
+            .map(|(&i, &x)| (V::Inst(i), x))
+            .collect();
+        for &(f, _) in &firsts {
+            let V::Inst(i) = f else { unreachable!() };
+            for blk in &mut self.blocks {
+                blk.body.retain(|&x| x != i);
+            }
+        }
+        self.replace_uses(&firsts);
         let i32t = self.int(32);
         let i8t = self.int(8);
         let void = self.void();
@@ -471,6 +568,106 @@ impl Module {
             self.insts[i as usize].op = Op::Call(f_out, vec![k5, args[1], args[2], args[3], args[4]]);
         }
         Ok(())
+    }
+
+    /// The immediate postdominator of each reached block (`None`: the
+    /// program's end, past every return), and the blocks each block is
+    /// control dependent on. An error when a reached block never returns.
+    fn control_dependence(&self, reached: &[bool]) -> Result<(Vec<Option<usize>>, Vec<Vec<usize>>), &'static str> {
+        let nb = self.blocks.len();
+        let exit = nb;
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb + 1];
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); nb + 1];
+        for b in 0..nb {
+            if !reached[b] {
+                continue;
+            }
+            let mut s: Vec<usize> = super::successors(self.blocks[b].term).iter().copied().collect();
+            if matches!(self.blocks[b].term, Some(Term::Ret) | None) {
+                s.push(exit);
+            }
+            for &t in &s {
+                preds[t].push(b);
+            }
+            succs[b] = s;
+        }
+        // Dominators of the reversed graph (Cooper, Harvey and Kennedy), from the end.
+        let mut order = Vec::new();
+        let mut seen = vec![false; nb + 1];
+        let mut stack = vec![(exit, 0usize)];
+        seen[exit] = true;
+        while let Some(&mut (x, ref mut k)) = stack.last_mut() {
+            if *k < preds[x].len() {
+                let p = preds[x][*k];
+                *k += 1;
+                if !seen[p] {
+                    seen[p] = true;
+                    stack.push((p, 0));
+                }
+            } else {
+                order.push(x);
+                stack.pop();
+            }
+        }
+        if (0..nb).any(|b| reached[b] && !seen[b]) {
+            return Err("a loop with no way out");
+        }
+        order.reverse();
+        let mut rank = vec![usize::MAX; nb + 1];
+        for (k, &x) in order.iter().enumerate() {
+            rank[x] = k;
+        }
+        let mut idom = vec![usize::MAX; nb + 1];
+        idom[exit] = exit;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &x in &order[1..] {
+                let mut new = usize::MAX;
+                for &s in &succs[x] {
+                    if idom[s] == usize::MAX {
+                        continue;
+                    }
+                    new = if new == usize::MAX {
+                        s
+                    } else {
+                        let (mut a, mut b) = (new, s);
+                        while a != b {
+                            while rank[a] > rank[b] {
+                                a = idom[a];
+                            }
+                            while rank[b] > rank[a] {
+                                b = idom[b];
+                            }
+                        }
+                        a
+                    };
+                }
+                if idom[x] != new {
+                    idom[x] = new;
+                    changed = true;
+                }
+            }
+        }
+        // Edge a -> s: every block from s up to (not including) a's immediate
+        // postdominator depends on a.
+        let mut deps: Vec<Vec<usize>> = vec![Vec::new(); nb];
+        for a in 0..nb {
+            if !reached[a] {
+                continue;
+            }
+            for &s in &succs[a] {
+                let mut y = s;
+                while y != idom[a] && y != exit {
+                    if !deps[y].contains(&a) {
+                        deps[y].push(a);
+                    }
+                    y = idom[y];
+                }
+            }
+        }
+        let ipdom = (0..nb).map(|b| (reached[b] && idom[b] != exit).then_some(idom[b])).collect();
+        Ok((ipdom, deps))
     }
 
     /// Runs `f` with block `b`, and moves what it adds to `b`'s end to

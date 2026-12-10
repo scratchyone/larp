@@ -27,6 +27,10 @@ struct Shape {
     prim_out: bool,
     /// The vertex part writes a UAV.
     uav: bool,
+    /// As the console's programs run: the primitive first, then the vertex,
+    /// the vertex count read from the first lane (a value every lane holds
+    /// alike), and a primitive's dword too (one no vertex needs).
+    console_order: bool,
 }
 
 /// A mesh program shaped as the lowering makes the console's meshlet
@@ -61,6 +65,7 @@ fn template(s: Shape) -> (Module, MeshCounts) {
     let f_tid = decl(&mut m, "dx.op.flattenedThreadIdInGroup.i32", i32t, vec![], Attr::ReadNone);
     let f_gid = decl(&mut m, "dx.op.groupId.i32", i32t, vec![i32t], Attr::ReadNone);
     let f_wave = decl(&mut m, "dx.op.waveReadLaneFirst.f32", f32t, vec![f32t], Attr::NoUnwind);
+    let f_wave_i = decl(&mut m, "dx.op.waveReadLaneFirst.i32", i32t, vec![i32t], Attr::NoUnwind);
     let f_counts = decl(&mut m, "dx.op.setMeshOutputCounts", void, vec![i32t, i32t], Attr::NoUnwind);
     let f_indices = decl(&mut m, "dx.op.emitIndices", void, vec![i32t; 4], Attr::NoUnwind);
     let f_vf = decl(
@@ -102,6 +107,7 @@ fn template(s: Shape) -> (Module, MeshCounts) {
     );
 
     let e = m.new_block();
+    let vtop = m.new_block();
     let (first, top, vert, head, body, vend, pcheck, prim, out) = (
         m.new_block(),
         m.new_block(),
@@ -157,8 +163,17 @@ fn template(s: Shape) -> (Module, MeshCounts) {
     let hi = m.bin(first, Bin::Shl, np, k12);
     let m0 = m.bin(first, Bin::Or, hi, nv);
     m.terminate(first, Term::Br(top));
-    let lane_v = m.cmp(top, pred::IULT, flat, nv);
-    m.terminate(top, Term::CondBr(lane_v, vert, pcheck));
+    let k118 = k(&mut m, 118);
+    if s.console_order {
+        m.terminate(top, Term::Br(pcheck));
+        let first_v = m.call(vtop, f_wave_i, vec![k118, nv]);
+        let lane_v = m.cmp(vtop, pred::IULT, flat, first_v);
+        m.terminate(vtop, Term::CondBr(lane_v, vert, out));
+    } else {
+        let lane_v = m.cmp(top, pred::IULT, flat, nv);
+        m.terminate(top, Term::CondBr(lane_v, vert, pcheck));
+        m.terminate(vtop, Term::Ret);
+    }
 
     // The vertex: its data, float work, a loop of its own count, outputs.
     let base = m.bin(vert, Bin::Add, data, flat);
@@ -205,16 +220,18 @@ fn template(s: Shape) -> (Module, MeshCounts) {
         let off = m.bin(vend, Bin::Mul, flat, k16);
         m.call(vend, f_store, vec![k140, uav, off, u, gx, u, u, u, mask, align]);
     }
-    m.terminate(vend, Term::Br(pcheck));
+    m.terminate(vend, Term::Br(if s.console_order { out } else { pcheck }));
 
     // The primitive: three corners of a dword, cut to the vertices, culled
     // past the lanes (as the lowering does) and by the sign bit.
     let lane_p = m.cmp(pcheck, pred::IULT, flat, np);
-    m.terminate(pcheck, Term::CondBr(lane_p, prim, out));
+    let after_prims = if s.console_order { vtop } else { out };
+    m.terminate(pcheck, Term::CondBr(lane_p, prim, after_prims));
     let pat = m.bin(prim, Bin::Add, data, flat);
     let k4 = k(&mut m, 4);
     let pat = m.bin(prim, Bin::Mul, pat, k4);
     let d = read(&mut m, prim, pat, 1);
+    let d = if s.console_order { m.call(prim, f_wave_i, vec![k118, d]) } else { d };
     let mut culled = m.cmp(prim, pred::SLT, d, z);
     let mut bounds = Vec::new();
     let mut corners = Vec::new();
@@ -234,7 +251,7 @@ fn template(s: Shape) -> (Module, MeshCounts) {
         let (k172, k2) = (m.i32(172), m.i32(2));
         m.call(prim, f_pi, vec![k172, k2, z, c0, flat, flat]);
     }
-    m.terminate(prim, Term::Br(out));
+    m.terminate(prim, Term::Br(after_prims));
     m.terminate(out, Term::Ret);
     let V::Inst(m0_at) = m0 else { unreachable!() };
     let plan = MeshCounts {
@@ -409,6 +426,19 @@ fn check_stages(meshes: &[&Module], cs: &Module, vs: &Module, runs: Runs, seeds:
 /// The split of `ms` (with the clean-up's passes `passes` over each
 /// stage), checked against `ms` and `reference` ([`check_stages`]).
 fn check_split(ms: &Module, reference: &[&Module], passes: u64, seeds: u64, groups: u32, narrow: u64) -> (usize, usize) {
+    check_split_as(ms, reference, passes, seeds, groups, narrow, false)
+}
+
+/// [`check_split`], first-lane reads giving the thread's own value when `uniform`.
+fn check_split_as(
+    ms: &Module,
+    reference: &[&Module],
+    passes: u64,
+    seeds: u64,
+    groups: u32,
+    narrow: u64,
+    uniform: bool,
+) -> (usize, usize) {
     let mut cs = ms.clone();
     cs.mesh_index_program(LANES, MAX_PRIMS).expect("index program");
     let mut vs = ms.clone();
@@ -424,7 +454,7 @@ fn check_split(ms: &Module, reference: &[&Module], passes: u64, seeds: u64, grou
         let _ = m.write();
     }
     let meshes: Vec<&Module> = std::iter::once(ms).chain(reference.iter().copied()).collect();
-    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform: false };
+    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform };
     check_stages(&meshes, &cs, &vs, runs, seeds, groups)
 }
 
@@ -448,6 +478,32 @@ fn a_meshlet_program_with_its_counts_declared_splits_the_same() {
         let (p, v) = check_split(&counted, &[&ms], passes, 48, 2, !0);
         assert!(p > 1000 && v > 1000, "too little checked: {p} primitives, {v} vertices");
     }
+}
+
+#[test]
+fn a_program_in_the_consoles_order_splits_the_same() {
+    let (ms, plan) = template(Shape { console_order: true, ..Shape::default() });
+    let mut counted = ms.clone();
+    assert!(counted.exact_mesh_counts(&plan, LANES, MAX_PRIMS).is_some());
+    for (a, b) in [(&ms, &counted), (&counted, &ms)] {
+        for passes in [0, super::opt::MODULE] {
+            let (p, v) = check_split_as(a, &[b], passes, 48, 2, !0, true);
+            assert!(p > 1000 && v > 1000, "too little checked: {p} primitives, {v} vertices");
+        }
+    }
+    // the vertex program keeps no primitive work and no lane reads
+    let mut vs = ms.clone();
+    vs.mesh_vertex_program(LANES).unwrap();
+    let names: Vec<&str> = vs
+        .blocks
+        .iter()
+        .flat_map(|b| &b.body)
+        .filter_map(|&i| match &vs.insts[i as usize].op {
+            super::Op::Call(f, _) => Some(vs.funcs[*f as usize].name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(!names.iter().any(|n| n.contains("wave") || n.contains("emitIndices")), "{names:?}");
 }
 
 #[test]
