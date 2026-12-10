@@ -834,6 +834,45 @@ impl Module {
         self.named.push((name.into(), nodes));
     }
 
+    /// Replaces the named metadata `name` (or adds it), keeping its place.
+    pub fn set_named_md(&mut self, name: &str, nodes: Vec<Md>) {
+        match self.named.iter_mut().find(|(n, _)| n == name) {
+            Some(entry) => entry.1 = nodes,
+            None => self.named.push((name.into(), nodes)),
+        }
+    }
+
+    /// Bytes of the group-shared (address space 3) globals.
+    pub fn group_shared_bytes(&self) -> u32 {
+        self.globals.iter().filter(|g| g.space == 3).map(|g| self.alloc_bytes(g.ty)).sum()
+    }
+
+    fn alloc_bytes(&self, ty: Ty) -> u32 {
+        match &self.types[ty.0 as usize] {
+            TypeDef::Int(bits) => bits.div_ceil(8),
+            TypeDef::Half => 2,
+            TypeDef::Float => 4,
+            TypeDef::Double => 8,
+            TypeDef::Ptr(..) => 4,
+            TypeDef::Array(n, t) => n * self.alloc_bytes(*t),
+            TypeDef::Struct(_, fields) => fields.iter().map(|t| self.alloc_bytes(*t)).sum(),
+            TypeDef::Void | TypeDef::Func(..) => 0,
+        }
+    }
+
+    /// Whether a call to `dx.op.barrier` takes the thread group (any mode
+    /// but a constant 2, the device-wide UAV fence alone), as the
+    /// validator's `RequiresGroup` feature reads it.
+    pub fn group_barrier(&self) -> bool {
+        self.insts.iter().any(|i| match &i.op {
+            Op::Call(f, args) => {
+                self.funcs[*f as usize].name == "dx.op.barrier"
+                    && args.get(1).and_then(|&m| self.int_value(m)).is_some_and(|m| m != 2)
+            }
+            _ => false,
+        })
+    }
+
     /// The module as bitcode.
     /// Which instructions are written: every body instruction, the branch
     /// conditions, and whatever they read, transitively (a phi nothing reads
