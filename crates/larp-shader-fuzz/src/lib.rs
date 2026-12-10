@@ -6,4 +6,5 @@
 //! the differential harness runs two translators on them and compares.
 
 pub mod corpus;
+pub mod encode;
 pub mod profile;
