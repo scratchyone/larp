@@ -691,6 +691,13 @@ impl VkDevice {
                 .clone()
         });
 
+        let desc_sizes = [
+            db_props.sampled_image_descriptor_size,
+            db_props.storage_image_descriptor_size,
+            db_props.storage_buffer_descriptor_size,
+            db_props.sampler_descriptor_size,
+        ];
+
         // The bindless sets: one binding each, so each heap region starts at
         // the binding's offset 0.
         let rs = if options.resource_slots == 0 { 1 << 16 } else { options.resource_slots };
@@ -730,16 +737,13 @@ impl VkDevice {
         for k in 0..4 {
             binding_offsets[k] = unsafe { db_tmp.get_descriptor_set_layout_binding_offset(set_layouts[k], 0) };
         }
+        if std::env::var_os("LARP_RHI_DEBUG").is_some() {
+            eprintln!("vk: desc sizes {desc_sizes:?} binding offsets {binding_offsets:?} align {}", db_props.descriptor_buffer_offset_alignment);
+        }
         let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).offset(0).size(PUSH_BYTES)];
         let linfo = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&push);
         let layout = unsafe { device.create_pipeline_layout(&linfo, None) }.context("pipeline layout")?;
 
-        let desc_sizes = [
-            db_props.sampled_image_descriptor_size,
-            db_props.storage_image_descriptor_size,
-            db_props.storage_buffer_descriptor_size,
-            db_props.sampler_descriptor_size,
-        ];
 
         // Memory type bits of buffers and of optimal textures, for heaps.
         let probe_buf = unsafe {

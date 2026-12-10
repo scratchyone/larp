@@ -4,7 +4,7 @@ fn main() {
     let step: u32 = std::env::args().nth(1).unwrap().parse().unwrap();
     let dev = vk::VkDevice::new(&vk::Options { resource_slots: 1024, sampler_slots: 16, ..Default::default() }).unwrap();
     let h = Harness::new(dev).unwrap();
-    eprintln!("harness");
+    eprintln!("harness caps {:?}", h.dev.caps());
     let p = h.dev.create_compute_pipeline(&ComputeDesc { code: shaders::CS_FILL, subgroup: None, label: "f" }).unwrap();
     eprintln!("pipeline");
     if step == 0 { return; }
