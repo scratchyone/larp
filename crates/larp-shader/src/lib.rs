@@ -148,6 +148,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_EDGE_FLAGS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_PERCEPTUAL",
+    "LARP_PERCEPTUAL_INPUT_LOG2",
 ];
 
 /// Content-addressed BLAKE3 digest of emitted host DXIL stage bytecode.

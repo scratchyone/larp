@@ -83,6 +83,7 @@ use std::hash::{Hash, Hasher};
 mod guarded_facts;
 mod mesh_pso;
 mod msps;
+pub(crate) mod perceptual;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -8505,6 +8506,34 @@ impl Module {
         cs_hot: bool,
         mesh_pso_opt: bool,
     ) -> bool {
+        self.simplify_legacy_mul_in(
+            bit_alg,
+            deep_nz,
+            guarded_fuse,
+            ms_ps_hot,
+            cs_hot,
+            mesh_pso_opt,
+            None,
+        )
+    }
+
+    /// [`Self::simplify_legacy_mul`], or with `perc` its perceptual form
+    /// ([`perceptual`]): only guards whose value reaches nothing but tolerant
+    /// sinks are touched, the tolerant colour stores in `perc` see `-0.0` and
+    /// `+0.0` alike, and with [`perceptual::Perc::assume`] the values a program
+    /// reads (inputs, constants, texture and buffer reads) count as finite
+    /// with that bound on their magnitude.
+    #[allow(clippy::too_many_arguments)]
+    fn simplify_legacy_mul_in(
+        &mut self,
+        bit_alg: bool,
+        deep_nz: bool,
+        guarded_fuse: bool,
+        ms_ps_hot: bool,
+        cs_hot: bool,
+        mesh_pso_opt: bool,
+        perc: Option<&perceptual::Perc>,
+    ) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -9650,6 +9679,22 @@ impl Module {
                         }
                         _ => FBound::UNKNOWN,
                     };
+                    let bnd = match perc.and_then(|p| p.assume) {
+                        Some(k)
+                            if !bnd.no_nan
+                            && bnd.lo == f32::NEG_INFINITY
+                            && bnd.hi == f32::INFINITY
+                            && self.perceptual_read(i) =>
+                        {
+                            FBound {
+                                lo: -k,
+                                hi: k,
+                                no_nan: true,
+                                no_neg_zero: false,
+                            }
+                        }
+                        _ => bnd,
+                    };
                     if !ms_ps_hot {
                         bounds[i as usize] = bnd;
                     } else if !computed[i as usize] || !fbound_eq(bounds[i as usize], bnd) {
@@ -9719,6 +9764,9 @@ impl Module {
             false
         };
         let use_is_nz_insensitive = |m: &Self, target: u32, user: u32, nz: &[bool], users_map: &[Vec<u32>]| -> (bool, bool) {
+            if perc.is_some_and(|p| p.sign_blind.get(user as usize).copied().unwrap_or(false)) {
+                return (false, true);
+            }
             let op = &m.insts[user as usize].op;
             match op {
                 Op::Phi(_) => (false, bit_alg && nz[user as usize]),
@@ -10034,6 +10082,9 @@ impl Module {
 
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
+                if perc.is_some_and(|p| !p.tolerant.get(i as usize).copied().unwrap_or(false)) {
+                    continue;
+                }
                 // Fold `is_nan_f32(x)` = `iugt(and(bitcast(x), 0x7FFF_FFFF), 0x7F80_0000)` -> false
                 // whenever float bounds prove `x` cannot be NaN.
                 if let Some(fv) = false_i1

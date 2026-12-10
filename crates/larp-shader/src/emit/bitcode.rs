@@ -321,6 +321,13 @@ pub(crate) struct Module {
     /// (skips `FMad` contraction) so `SV_Position` and depth outputs stay invariant
     /// across depth-prepass and G-buffer shaders regardless of CSE reuse count.
     pub(crate) preserve_fp_contraction: bool,
+    /// The perceptual tier's tolerant sinks: colour outputs as (signature id,
+    /// component mask) ([`opt::perceptual`]).
+    pub(crate) perc_outputs: Vec<(u32, u8)>,
+    /// Texture stores may be tolerant sinks (compute and pixel programs).
+    pub(crate) perc_texture_stores: bool,
+    /// Fast-math flags of float binary instructions, by instruction.
+    pub(crate) fmf: FxHashMap<u32, u8>,
     /// True when lowering a compute shader (`Shader::threads.is_some()`).
     pub(crate) is_compute: bool,
     /// True when lowering a mesh or pixel shader.
@@ -1350,7 +1357,12 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => match self.fmf.get(&i) {
+                        Some(&f) if f != 0 => {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(f)])
+                        }
+                        _ => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    },
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),

@@ -913,8 +913,20 @@ impl Shader {
         self.m.is_compute = self.threads.is_some();
         self.m.is_mesh_or_pixel = self.mesh.is_some() || self.pixel;
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let perc = super::bitcode::opt::perceptual::bits();
+        if perc != 0 && self.pixel && self.mesh.is_none() && self.geometry.is_none() {
+            self.m.perc_outputs = (0u32..)
+                .zip(&self.outputs)
+                .filter(|(_, o)| o.kind == 16 && o.comp == 9)
+                .map(|(id, o)| (id, if o.index == 0 { 0b0111 } else { 0b1111 }))
+                .collect();
+        }
+        self.m.perc_texture_stores = self.pixel || self.threads.is_some();
         if passes != 0 {
             self.m.optimise(passes);
+            if perc != 0 {
+                self.m.perceptual(perc, passes);
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
