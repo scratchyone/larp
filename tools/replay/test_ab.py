@@ -82,6 +82,7 @@ class Ab(unittest.TestCase):
         last = p.stdout.strip().splitlines()[-1]
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertTrue(last.startswith("DONE ") and "VALID" in last and "NOT VALID" not in last, last)
+        self.assertIn("correctness=EXACT", last)  # the fake's arms write equal oracles (HOME-3152)
         with open(os.path.join(out, "ab-runs.json"), encoding="utf-8-sig") as fh:
             meta = json.load(fh)
         self.assertEqual([r["id"] for r in meta["runs"]], ["A-r01", "B-r01", "A-r02", "B-r02", "A-r03", "B-r03", "A-r04", "B-r04"])

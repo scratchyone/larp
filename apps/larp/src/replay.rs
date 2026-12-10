@@ -69,9 +69,16 @@ pub(crate) fn run(
     }
     prepare()?;
     larp_gpu::replay::bench::start(&out, frames, repeat_index)?;
+    larp_gpu::replay::probe::start(&out)?;
+    // `LARP_REPLAY_VERIFY=1`: the seed against the capture's card.pack, and
+    // each frame against its golden oracle (`verify.tsv`).
+    if repeat_index == 0 && std::env::var_os("LARP_REPLAY_VERIFY").is_some_and(|v| v == "1") {
+        larp_gpu::replay::verify::start(&out, dir)?;
+    }
     let options = larp_gpu::replay::play::Options {
         last_frame: frames.map_or(0, |(_, end)| end),
         trim: std::env::var_os("LARP_REPLAY_TRIM").is_some_and(|v| v == "1"),
+        window: std::env::var("LARP_REPLAY_WINDOW_INDEX").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
     };
     let played = larp_gpu::replay::play::play(dir, &options);
     let written = larp_gpu::replay::bench::finish();
@@ -163,13 +170,19 @@ impl Side {
         Side { name: path.display().to_string(), root }
     }
 
+    /// `checkpoints.tsv` (HOME-3152's probe) first, so a frame's
+    /// checkpoints come before its end, then `oracle.tsv`.
     fn oracle(&self) -> Result<Vec<oracle::Entry>> {
-        let p = self.root.join("oracle.tsv");
-        match std::fs::read_to_string(&p) {
-            Ok(text) => oracle::parse(&text).with_context(|| p.display().to_string()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e).with_context(|| p.display().to_string()),
+        let mut out = Vec::new();
+        for name in ["checkpoints.tsv", "oracle.tsv"] {
+            let p = self.root.join(name);
+            match std::fs::read_to_string(&p) {
+                Ok(text) => out.extend(oracle::parse(&text).with_context(|| p.display().to_string())?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| p.display().to_string()),
+            }
         }
+        Ok(out)
     }
 
     fn timing(&self) -> Result<Vec<timing::Row>> {

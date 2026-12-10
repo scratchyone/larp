@@ -46,7 +46,8 @@ pub enum Ev {
     Memory = 2,
     /// A frame was presented: `frame: u64`.
     Frame = 3,
-    /// The window of fully played frames starts here: `frame: u64`.
+    /// A window of fully played frames starts here: `frame: u64`, then
+    /// (from multi-window captures on) `index: u32` (0 for the first).
     Window = 4,
     /// A block of memory this layer gave out: `address: u64`, `len: u64`,
     /// `why: u8` (the next creation record's memory).
@@ -69,6 +70,8 @@ pub enum Ev {
     /// A fence's value at the window's start: `fence: u64` (the run's
     /// object), `value: u64`.
     Fence = 12,
+    /// A window ends (its K frames played): `index: u32`.
+    WindowEnd = 13,
 }
 
 enum Sink {

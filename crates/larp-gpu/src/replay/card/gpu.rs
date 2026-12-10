@@ -279,10 +279,16 @@ pub(super) fn snapshot(sink: &mut dyn Sink) -> anyhow::Result<Tally> {
         // will not either until its first use, as in the run).
         let Some((copy, twin)) = &t.made else { continue };
         let key = texture_key(t);
-        read_texture(host, sink, &mut tally, copy, key, t.placed.unwrap_or_default(), texture_flags(t, copy))?;
+        if sink.wants(&key) {
+            read_texture(host, sink, &mut tally, copy, key, t.placed.unwrap_or_default(), texture_flags(t, copy))?;
+        }
         if let Some(twin) = twin {
-            read_texture(host, sink, &mut tally, &twin.colour, Key { kind: kind::TWIN, ..key }, [0; 14], 0)?;
-            if let Some(plane) = &twin.plane {
+            if sink.wants(&Key { kind: kind::TWIN, ..key }) {
+                read_texture(host, sink, &mut tally, &twin.colour, Key { kind: kind::TWIN, ..key }, [0; 14], 0)?;
+            }
+            if let Some(plane) = &twin.plane
+                && sink.wants(&Key { kind: kind::TWIN_PLANE, ..key })
+            {
                 read_texture(host, sink, &mut tally, plane, Key { kind: kind::TWIN_PLANE, ..key }, [0; 14], 0)?;
             }
         }
@@ -310,6 +316,9 @@ fn snapshot_buffers(host: &Host, sink: &mut dyn Sink, tally: &mut Tally) -> anyh
         let key = buffer_key(start, len, c.replay_window());
         if !seen.insert(key) {
             tally.skip(key, "a second copy of one title range");
+            continue;
+        }
+        if !sink.wants(&key) {
             continue;
         }
         let bytes = c.replay_bytes();
@@ -356,9 +365,23 @@ fn read_buffer(host: &Host, buffer: &ID3D12Resource, bytes: u64) -> anyhow::Resu
 /// and each subresource's meta and bytes.
 type Pieces = Vec<(u32, TextureMeta, Vec<u8>)>;
 
+/// Sends to the card what the layer has queued for the next submission
+/// (texture events' uploads, buffer objects' and taken buffers' bytes, card
+/// copies' changed ranges: a submission's preludes) and waits for it. In a
+/// trimmed play the lists the window submits were recorded before the
+/// seed, from title memory that was not the run's yet; their queued sends
+/// would otherwise land after the seed and over it.
+fn flush(host: &Host) -> anyhow::Result<()> {
+    let list = host.new_list()?;
+    close_and_run(host, list);
+    host.replay_drain();
+    Ok(())
+}
+
 pub(super) fn seed(source: &dyn Source) -> anyhow::Result<Tally> {
     let host = crate::host::host().ok_or_else(|| anyhow::anyhow!("card seed: no host device"))?;
     let mut tally = Tally::default();
+    flush(host)?;
     let keys = super::seed_order(source.keys());
     // Textures by (kind, address, variant), subresources in order.
     let mut textures: BTreeMap<(u64, u64, u16), Pieces> = BTreeMap::new();
@@ -438,6 +461,10 @@ pub(super) fn seed(source: &dyn Source) -> anyhow::Result<Tally> {
     }
     drop(ours);
     seed_buffers(host, source, &buffers, &mut tally)?;
+    // Placed views' textures (census row 4): read again from the restored
+    // memory, sent ahead of the window's first submission.
+    let refilled = crate::texevents::replay_refill();
+    tally.pieces[usize::from(kind::VIEW_ENTRY)] += refilled as u64;
     tracing::info!(tally = %tally.line(), "replay: the card's state of title resources seeded");
     Ok(tally)
 }
@@ -554,54 +581,89 @@ fn write_texture(host: &Host, tally: &mut Tally, texture: &HostTexture, base: Ke
     Ok(())
 }
 
-/// Puts back the buffer copies the player has: their bytes where the copy
-/// is in the PC's memory, and their per-page stamps
-/// ([`super::restored_stamps`]). A copy the player has not made is made at
-/// its first use from restored title memory: right where no page was
-/// stale; counted otherwise.
+/// Puts back the buffer copies: their bytes and their per-page stamps
+/// ([`super::restored_stamps`]). A copy only the card held in the run
+/// (owned, taken, readback, fed) that the player has not made is made now
+/// (its first sends go to the card before the seed's bytes, [`flush`]); a
+/// mirrored copy the player has not made is made at its first use from
+/// restored title memory, as a refresh of the run's would have been.
 fn seed_buffers(host: &Host, source: &dyn Source, keys: &[Key], tally: &mut Tally) -> anyhow::Result<()> {
-    let _ = host;
     if keys.is_empty() {
         return Ok(());
     }
-    let ours: BTreeMap<Key, Arc<crate::shadow::Shadow>> = crate::shadow::replay_copies()
+    let mut have = player_copies();
+    let mut metas = Vec::with_capacity(keys.len());
+    let mut made = 0;
+    // Bookkeeping first (the bytes are read again below, one copy at a
+    // time: all of them may be gigabytes).
+    for key in keys {
+        let (meta, _) = source.get(key)?;
+        let Meta::Buffer(m) = Meta::decode(&meta)? else { anyhow::bail!("card seed: {key:?} has no buffer meta") };
+        if !have.contains_key(key) && key.kind == kind::BUFFER && m.flags & flag::CARD_ONLY != 0 {
+            match crate::shadow::find(m.start, m.len) {
+                Some(c) if c.replay_range() == (m.start, m.len) => made += 1,
+                _ => tally.skip(*key, "a card-only copy the player could not make"),
+            }
+        }
+        metas.push((*key, m));
+    }
+    if made > 0 {
+        have = player_copies();
+        flush(host)?;
+    }
+    let now = crate::watch::replay_stamp();
+    for (key, m) in metas {
+        let Some(copy) = have.get(&key) else {
+            continue;
+        };
+        let (_, bytes) = source.get(&key)?;
+        if copy.replay_range() != (m.start, m.len) || copy.replay_bytes() != bytes.len() as u64 {
+            tally.skip(key, "the player's copy is of another range");
+            continue;
+        }
+        if !copy.replay_seed_cpu(&bytes) {
+            write_buffer(host, &copy.buffer, &bytes)?;
+            copy.replay_seeded_on_card();
+        }
+        if !copy.replay_set_stamps(&super::restored_stamps(&m.stale, now)) {
+            tally.skip(key, "page count differs");
+            continue;
+        }
+        tally.add(&key, bytes.len());
+    }
+    // Card copies' CPU sides go to their card sides now, so that the card
+    // holds the seed when the window begins (and a check reads it there).
+    flush(host)
+}
+
+/// The player's buffer copies by key.
+fn player_copies() -> BTreeMap<Key, Arc<crate::shadow::Shadow>> {
+    crate::shadow::replay_copies()
         .into_iter()
         .map(|c| {
             let (start, len) = c.replay_range();
             (buffer_key(start, len, c.replay_window()), c)
         })
-        .collect();
-    let now = crate::watch::replay_stamp();
-    for key in keys {
-        let (meta, bytes) = source.get(key)?;
-        let Meta::Buffer(m) = Meta::decode(&meta)? else { anyhow::bail!("card seed: {key:?} has no buffer meta") };
-        let Some(copy) = ours.get(key) else {
-            if m.flags & flag::CARD_ONLY != 0 || m.stale.iter().any(|&s| s) {
-                tally.skip(*key, "the player has no such copy yet: made later from title memory");
-            }
-            continue;
-        };
-        if copy.replay_range() != (m.start, m.len) || copy.replay_bytes() != bytes.len() as u64 {
-            tally.skip(*key, "the player's copy is of another range");
-            continue;
-        }
-        match copy.replay_cpu() {
-            Some(data) => {
-                // SAFETY: the copy's bytes in the PC's memory, at least
-                // `replay_bytes` of them; every queue is idle.
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
-            }
-            None => {
-                tally.skip(*key, "copy in the card's memory: bytes not seeded yet");
-                continue;
-            }
-        }
-        if !copy.replay_set_stamps(&super::restored_stamps(&m.stale, now)) {
-            tally.skip(*key, "page count differs");
-            continue;
-        }
-        tally.add(key, bytes.len());
+        .collect()
+}
+
+/// Writes `bytes` at the start of `buffer` (in the card's memory) by a copy
+/// on the card. Buffers rest in the common state between lists, which a
+/// copy's destination promotes from (as [`read_buffer`]'s source does).
+fn write_buffer(host: &Host, buffer: &ID3D12Resource, bytes: &[u8]) -> anyhow::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
     }
+    let len = bytes.len() as u64;
+    let (upload, data) = host
+        .upload_buffer(Pool::Diagnostics, len)
+        .ok_or_else(|| anyhow::anyhow!("card seed: no upload buffer of {len} bytes"))?;
+    // SAFETY: the upload buffer is mapped whole, `len` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+    let list = host.new_list()?;
+    // SAFETY: an open list; both buffers live until it has run.
+    unsafe { list.list.CopyBufferRegion(buffer, 0, &upload, 0, len) };
+    close_and_run(host, list);
     Ok(())
 }
 

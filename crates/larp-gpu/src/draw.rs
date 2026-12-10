@@ -4707,7 +4707,7 @@ impl State {
             .and_then(|view| {
                 crate::descriptor::host::buffer_range(view)
                     .map(|range| range.0)
-                    .or_else(|| crate::bvh::structure_view(view))
+                    .or_else(|| crate::bvh::structure_view(view).map(crate::rt::host_address))
             })
             .unwrap_or(0);
         if address == 0 {

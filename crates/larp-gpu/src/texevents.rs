@@ -1902,6 +1902,33 @@ pub(crate) fn placed(view: &View) {
     add(EVENT_US, began.elapsed().as_micros() as u64);
 }
 
+/// The replay lab's seed (`crate::replay::card`, HOME-3145): title memory
+/// has just been put back as the run had it at the window, and the uploads
+/// of the registry's placed views were read (by the creation stream, before
+/// that) from memory that was not the run's yet. Each entry's texture is
+/// read again from its address, as at a 0x230 event that names the same
+/// texture with the same levels (the title keeps a view's memory as it is
+/// from the event to its release, so what lies there now is what the run's
+/// event read); the uploads go ahead of the next submission, behind any
+/// queued before. Mip handles' textures are not title memory's: left. How
+/// many were queued.
+pub(crate) fn replay_refill() -> usize {
+    let mut queued = 0;
+    with_registry(|r| {
+        for (&address, e) in &r.entries {
+            if e.hosted.kind == MIP_HANDLE || e.hosted.tiled.is_some() {
+                continue;
+            }
+            e.hosted.queued.fetch_add(1, Relaxed);
+            let late = Late::new(e.hosted.clone(), e.shape.clone(), address);
+            with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame: crate::frame::current() }));
+            send_late(&late);
+            queued += 1;
+        }
+    });
+    queued
+}
+
 /// The record of an event, of key `key` (as `crate::descriptor::host`
 /// `HostHeap::mirror` reads it), is about to be written at `handle`: the
 /// title's own slot of the texture ([`hold`]). Noted with the record

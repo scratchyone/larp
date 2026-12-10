@@ -149,6 +149,7 @@ static RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// The address range `[base, base + len)` was reserved for pieces (by the
 /// front end, beside the arena, before the title runs).
 pub fn open(base: usize, len: usize) {
+    crate::replay::side::words(crate::replay::side::Side::PiecesOpen, &[base as u64, len as u64]);
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
@@ -188,6 +189,7 @@ pub fn holds(at: u64, len: u64) -> bool {
 static CLASSES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
 pub fn classes(placed: usize, vertex: usize) {
+    crate::replay::side::words(crate::replay::side::Side::PiecesClasses, &[placed as u64, vertex as u64]);
     CLASSES[0].store(placed, Relaxed);
     CLASSES[1].store(vertex, Relaxed);
 }
@@ -800,6 +802,20 @@ fn said_once(once: &'static std::sync::Once, text: &'static str) {
 /// (counted) when the card or the range has no room: the buffer is then
 /// served from title memory as any other.
 pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) -> Option<u64> {
+    let got = make_unrecorded(object, vtable, system, len, bind);
+    if crate::replay::capturing() {
+        crate::replay::side::words_bytes(
+            crate::replay::side::Side::PiecesMake,
+            &[object as u64, vtable as u64, system as u64, len as u64, u64::from(bind)],
+            system,
+            len,
+            got.unwrap_or(0),
+        );
+    }
+    got
+}
+
+fn make_unrecorded(object: usize, vtable: usize, system: usize, len: usize, bind: u16) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
     }
@@ -907,6 +923,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
 /// The piece made at `address` was not used after all (the title's
 /// creation failed after it): released at once.
 pub fn unmade(address: u64) {
+    crate::replay::side::words(crate::replay::side::Side::PiecesUnmade, &[address]);
     let mut g = state();
     if let Some(s) = g.as_mut() {
         s.release(address);
@@ -918,6 +935,7 @@ pub fn unmade(address: u64) {
 /// the arena with no piece is counted (one refused a piece, or one over a
 /// piece's address: the compute graph's).
 pub fn ended(object: usize, system: usize) {
+    crate::replay::side::words(crate::replay::side::Side::PiecesEnded, &[object as u64, system as u64]);
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
@@ -1033,6 +1051,9 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
 /// bytes at `system` (`crate::streamed::filled`): those bytes of its pieces
 /// go up again.
 pub(crate) fn filled(system: usize, len: usize) {
+    if crate::replay::capturing() && len != 0 {
+        crate::replay::side::words_bytes(crate::replay::side::Side::PiecesFilled, &[system as u64, len as u64], system, len, 0);
+    }
     if RANGE[1].load(Relaxed) == 0 || len == 0 {
         return;
     }
@@ -1069,6 +1090,7 @@ pub(crate) fn filled(system: usize, len: usize) {
 /// The streaming allocator takes the memory `[system, system + len)` back
 /// (`crate::pager`): the pieces whose system copies meet it are released.
 pub(crate) fn released(system: usize, len: usize) {
+    crate::replay::side::words(crate::replay::side::Side::PiecesReleased, &[system as u64, len as u64]);
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
