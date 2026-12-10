@@ -19,10 +19,12 @@
   "limits": {
     "boot_to_world_s": 300,
     "scene_s": 180,
-    "capture_bytes": 32212254720,
-    "library_bytes": 161061273600,
+    "capture_bytes": 12884901888,
+    "library_bytes": 64424509440,
     "drive_free_floor_bytes": 42949672960,
-    "replay_s": 300
+    "replay_s": 300,
+    "shared_root": "D:\\larp-scratch",
+    "shared_cap_bytes": 161061273600
   },
   "log_checks": {
     "stop": [
