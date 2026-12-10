@@ -628,6 +628,9 @@ fn act_on(s: &mut State, act: u32) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
+            None if crate::autoq::on() && larp_game::settings::driven_by_auto(s.opts[o].def.key) => {
+                s.menu.note = Some(format!("Auto quality drives this now: {}", crate::autoq::status()));
+            }
             None => s.menu.edit = Some(index(s.opts[o].wanted)),
         }
     } else if act & BACK != 0 {
