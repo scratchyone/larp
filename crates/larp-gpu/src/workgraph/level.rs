@@ -138,6 +138,11 @@ struct State {
     stats: Stats,
 }
 
+// SAFETY: the pipelines held are only read (their programs' containers and
+// translations, their root signatures), and D3D12 objects are free-threaded;
+// the state is under its lock.
+unsafe impl Send for State {}
+
 #[derive(Default, Clone, Copy)]
 struct Stats {
     levels: u64,
