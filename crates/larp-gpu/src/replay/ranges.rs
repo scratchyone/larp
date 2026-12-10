@@ -721,13 +721,14 @@ mod tests {
     #[test]
     fn blocks_are_held_given_up_and_a_taken_one_is_named() {
         use windows_sys::Win32::System::Memory::{
-            MEM_RELEASE, MEM_RESERVE, MEM_TOP_DOWN, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+            MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
             VirtualQuery,
         };
         // Three free 64 KiB-aligned blocks: reserve a span, then let it go.
         let span = 4 * GRANULE;
         // SAFETY: a reservation of ours, released at once.
         // (Top down: away from where the heaps grow while the test runs.)
+        const MEM_TOP_DOWN: u32 = 0x0010_0000;
         let base = unsafe { VirtualAlloc(std::ptr::null(), span, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS) } as usize;
         assert_ne!(base, 0);
         // SAFETY: ours.
