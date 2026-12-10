@@ -168,6 +168,11 @@ pub fn s_load_dwordx4(dst: u8, base: u8) -> Vec<u32> {
     vec![0x3D << 26 | 0x02 << 18 | u32::from(dst) << 6 | u32::from(base >> 1), 125 << 25]
 }
 
+/// SMEM `s_buffer_load_dwordx8 s[dst:dst+7], s[base:base+3], 0`.
+pub fn s_buffer_load_dwordx8(dst: u8, base: u8) -> Vec<u32> {
+    vec![0x3D << 26 | 0x0B << 18 | u32::from(dst) << 6 | u32::from(base >> 1), 125 << 25]
+}
+
 /// MUBUF `op vdata, vaddr, s[srsrc:+3], 0 offen offset:off` (soffset inline 0).
 pub fn mubuf_offen(op: u8, vdata: u8, vaddr: u8, srsrc: u8, off: u16) -> Vec<u32> {
     vec![

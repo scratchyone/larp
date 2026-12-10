@@ -4,3 +4,4 @@ pub mod enc;
 pub mod inputs;
 pub mod prog;
 pub mod run;
+pub mod wave_ref;

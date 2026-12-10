@@ -259,3 +259,30 @@ fn f32_to_f16_exhaustive() {
         }
     }
 }
+
+#[test]
+fn from_narrow_ints() {
+    for x in 0..=0xffffu128 {
+        let o = fp::from_int(F32, &C::new(16, x), true, &ctl(0)).v;
+        assert_eq!(o, (x as u16 as i16 as f32).to_bits() as u128, "i16 {x:#x}");
+        let o = fp::from_int(F32, &C::new(16, x), false, &ctl(0)).v;
+        assert_eq!(o, (x as f32).to_bits() as u128, "u16 {x:#x}");
+        let o = fp::from_int(F16, &C::new(8, x & 0xff), false, &ctl(0)).v;
+        let mut li = false;
+        let t: Half = Single::from_bits(((x & 0xff) as f32).to_bits() as u128).convert_r(Round::NearestTiesToEven, &mut li).value;
+        assert_eq!(o, t.to_bits(), "u8->f16 {x:#x}");
+    }
+}
+
+/// ∞ × NaN − ∞ is the NaN operand, not the invalid-operation default NaN
+/// (found by HOME-3026 through v_pk_fma_f16).
+#[test]
+fn fma_inf_times_nan_minus_inf() {
+    use rdna2_sem::mode::ctl16;
+    let c = ctl16(&C::u32(0x193));
+    let r = fp::fma(F16, &C::new(16, 0x7c00), &C::new(16, 0x7e01), &C::new(16, 0xfc00), &c).v;
+    assert_eq!(r, 0x7e01);
+    // the invalid product still beats a NaN addend
+    let r = fp::fma(F16, &C::new(16, 0x7c00), &C::new(16, 0), &C::new(16, 0x7e01), &c).v;
+    assert_eq!(r, 0xfe00);
+}
