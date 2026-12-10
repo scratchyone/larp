@@ -858,10 +858,12 @@ impl VkDevice {
                 out
             };
             let s = i.sampler(SamplerDesc { filter: Filter::Point, address: AddressMode::Clamp });
+            let no_image = vk::DescriptorImageInfo::default();
+            let no_buffer = vk::DescriptorAddressInfoEXT::default().address(0).range(vk::WHOLE_SIZE);
             [
-                get(vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorDataEXT { p_sampled_image: std::ptr::null() }, 0),
-                get(vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorDataEXT { p_storage_image: std::ptr::null() }, 1),
-                get(vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorDataEXT { p_storage_buffer: std::ptr::null() }, 2),
+                get(vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorDataEXT { p_sampled_image: &no_image }, 0),
+                get(vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorDataEXT { p_storage_image: &no_image }, 1),
+                get(vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorDataEXT { p_storage_buffer: &no_buffer }, 2),
                 get(vk::DescriptorType::SAMPLER, vk::DescriptorDataEXT { p_sampler: &s }, 3),
             ]
         };
