@@ -873,6 +873,7 @@ impl Val {
 
 /// Runs `m`'s `main` as one thread, with memory and inputs made of `seed`,
 /// entering at most `limit` blocks.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run(m: &Module, seed: u64, limit: usize) -> Record {
     run_narrow(m, seed, limit, !0)
 }
@@ -912,6 +913,7 @@ pub(crate) fn run_narrow(m: &Module, seed: u64, limit: usize, narrow: u64) -> Re
 
 /// Whether every value `m` reads is made where every path to the read has
 /// made it (SSA dominance), each block's own values before their reads.
+#[cfg(test)]
 pub(crate) fn check_dominance(m: &Module) -> Result<(), String> {
     let n = m.blocks.len();
     let reached = m.reached();

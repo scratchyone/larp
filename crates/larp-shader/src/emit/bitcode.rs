@@ -11,8 +11,10 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub(crate) mod compiler;
 pub mod opt;
 mod pairs;
-#[cfg(test)]
+#[cfg(any(test, feature = "midir"))]
 pub(crate) mod interp;
+#[cfg(feature = "midir")]
+pub mod bridge;
 #[cfg(test)]
 pub(crate) mod ll;
 #[cfg(test)]

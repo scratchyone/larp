@@ -922,8 +922,12 @@ impl Shader {
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         self.set_opt_context();
+        #[cfg(feature = "midir")]
+        super::bitcode::bridge::before(&mut self.m);
         if passes != 0 {
             self.m.optimise(passes);
+            #[cfg(feature = "midir")]
+            super::bitcode::bridge::after(&mut self.m);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

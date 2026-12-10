@@ -98,6 +98,9 @@
 
 mod alike;
 mod bitcode;
+/// The mid-level IR's door into the DXIL module (`larp-midir`).
+#[cfg(feature = "midir")]
+pub use bitcode::bridge as midir_bridge;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
