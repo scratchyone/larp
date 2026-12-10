@@ -654,8 +654,9 @@ pub struct DirRewrites {
 
 /// Runs facts + idioms on a DIR function and rewrites it in place with plain DIR ops (T3's
 /// emission contract): LM_NATIVE/LM_SIGN_SINK → FMul; LMAD_NATIVE → FMul + FAdd;
-/// LM_DROP_A/B → FCmp(Eq) + Select(+0, FMul); MM_NOFIX/MM_SIGN_SINK → FMax/FMin{ieee:true};
-/// MED3_NONAN → FMin/FMax{ieee:true} median chain; MUL24_NATIVE → IMul. Other rules are
+/// LM_DROP_A/B → FCmp(Eq) + Select(+0, FMul); MM_NOFIX/MM_SIGN_SINK → the same FMax/FMin with
+/// its dst in `f.facts_native` (emitted bare); MED3_NONAN → FMin/FMax median chain, all in
+/// `f.facts_native`; MUL24_NATIVE → IMul. Other rules are
 /// recorded by [`find`] but not applied here.
 pub fn rewrite_function(f: &mut crate::ir::Function) -> DirRewrites {
     use crate::ir::{Inst, Region, Ty, V};
@@ -722,20 +723,22 @@ pub fn rewrite_function(f: &mut crate::ir::Function) -> DirRewrites {
                                 }
                                 true
                             }
-                            (MM_NOFIX | MM_SIGN_SINK, Op::FMax { .. }) => {
-                                insts.push(fin(Op::FMax { ieee: true }, i.args.clone()));
+                            (MM_NOFIX | MM_SIGN_SINK, Op::FMax { .. } | Op::FMin { .. }) => {
+                                // same op; the emitter lowers it bare (no both-zero fixup)
+                                f.facts_native.insert(dst);
+                                insts.push(i.clone());
                                 true
                             }
-                            (MM_NOFIX | MM_SIGN_SINK, Op::FMin { .. }) => {
-                                insts.push(fin(Op::FMin { ieee: true }, i.args.clone()));
-                                true
-                            }
-                            (MED3_NONAN, Op::FMed3 { .. }) => {
+                            (MED3_NONAN, Op::FMed3 { ieee }) => {
+                                // the median chain of bare FMin/FMax, as the reference's med3
+                                // computes it when no operand is NaN
+                                let ieee = *ieee;
                                 let (a, b, c) = (i.args[0], i.args[1], i.args[2]);
-                                let lo = tmp(f, insts, Op::FMin { ieee: true }, i.ty, vec![a, b]);
-                                let hi = tmp(f, insts, Op::FMax { ieee: true }, i.ty, vec![a, b]);
-                                let t = tmp(f, insts, Op::FMin { ieee: true }, i.ty, vec![hi, c]);
-                                insts.push(fin(Op::FMax { ieee: true }, vec![lo, t]));
+                                let lo = tmp(f, insts, Op::FMin { ieee }, i.ty, vec![a, b]);
+                                let hi = tmp(f, insts, Op::FMax { ieee }, i.ty, vec![a, b]);
+                                let t = tmp(f, insts, Op::FMin { ieee }, i.ty, vec![hi, c]);
+                                insts.push(fin(Op::FMax { ieee }, vec![lo, t]));
+                                f.facts_native.extend([lo, hi, t, dst]);
                                 true
                             }
                             (MUL24_NATIVE, Op::IMul24 { hi: false, signed: false }) => {
