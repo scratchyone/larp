@@ -41,8 +41,12 @@ side() { # side <label> <rev[+patch]>
   cp -r "$harness" "$wt/crates/larp-shader-fuzz"
   if [ -n "$patch" ]; then git -C "$wt" apply "$(realpath "$patch")"; fi
   local t0=$(date +%s.%N)
-  (cd "$wt" && cargo build -q --release -p larp-shader-fuzz --bin fuzz-diff)
-  cp "$CARGO_TARGET_DIR/release/fuzz-diff" "$work/bin/fuzz-diff-$label"
+  # One target dir per side: cargo keys workspace crates by their path inside the
+  # workspace, so two worktrees sharing a target dir share artifacts, and an older
+  # checkout's sources look fresh next to the other side's build (its mtimes are
+  # older): one side would silently run the other side's translator.
+  (cd "$wt" && CARGO_TARGET_DIR="$CARGO_TARGET_DIR/side-$label" cargo build -q --release -p larp-shader-fuzz --bin fuzz-diff)
+  cp "$CARGO_TARGET_DIR/side-$label/release/fuzz-diff" "$work/bin/fuzz-diff-$label"
   echo "[$label] $spec built in $(echo "$(date +%s.%N) - $t0" | bc) s"
   rm -rf "$work/run-$label"
   local extra=""; [ "$label" = old ] && extra=${OLD_ENV:-}; [ "$label" = new ] && extra=${NEW_ENV:-}
@@ -57,8 +61,8 @@ echo "dxil: $nd of $nt translations differ between old and new"
 if [ -n "$tonly" ]; then exit 0; fi
 
 # The harness: this checkout, Windows build.
-(cd "$repo" && cargo build -q --release -p larp-shader-fuzz --features exec --target x86_64-pc-windows-gnu --bin fuzz-diff)
-cp "$CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/fuzz-diff.exe" "$work/bin/"
+(cd "$repo" && CARGO_TARGET_DIR="$CARGO_TARGET_DIR/harness" cargo build -q --release -p larp-shader-fuzz --features exec --target x86_64-pc-windows-gnu --bin fuzz-diff)
+cp "$CARGO_TARGET_DIR/harness/x86_64-pc-windows-gnu/release/fuzz-diff.exe" "$work/bin/"
 cp "$VKD3D"/x64/d3d12.dll "$VKD3D"/x64/d3d12core.dll "$work/bin/"
 z() { echo "Z:${1//\//\\}"; }
 rm -rf "$work/exec"; mkdir -p "$work/exec"
