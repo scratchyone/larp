@@ -14,6 +14,21 @@ use crate::prog::{self, LANES, MARKER, RECORD_DWORDS};
 /// out, f16/f64 kept, round to nearest even everywhere.
 pub const TITLE_MODE: u32 = 0xC0;
 
+thread_local! {
+    static MODE: std::cell::Cell<u32> = const { std::cell::Cell::new(TITLE_MODE) };
+}
+
+/// The MODE the reference runs under (default [`TITLE_MODE`]; DX10_CLAMP is bit 8,
+/// IEEE bit 9). larp models only FLOAT_MODE 0xC0, so other values ask what the title's
+/// program resource bits are.
+pub fn set_mode(m: u32) {
+    MODE.with(|c| c.set(m));
+}
+
+pub fn mode() -> u32 {
+    MODE.with(|c| c.get())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Form {
     /// A scalar ALU op (one case per run).
@@ -22,6 +37,10 @@ pub struct Form {
     pub e64: bool,
     pub wave64: bool,
     pub mods: Mods,
+    /// EXEC while the op runs (0: every lane). The result registers hold a
+    /// marker value before, and EXEC is full again for the stores, so inactive
+    /// lanes are compared too (they must keep it).
+    pub exec: u64,
 }
 
 impl Form {
@@ -35,6 +54,9 @@ impl Form {
         }
         if m.clamp {
             s += " clamp";
+        }
+        if self.exec != 0 {
+            s += &format!(" exec={:#x}", self.exec);
         }
         s
     }
@@ -222,12 +244,12 @@ fn mac_preload(op: &Op) -> Vec<u32> {
 pub fn forms(op: &Op) -> Vec<Form> {
     let mut v = Vec::new();
     for wave64 in [false, true] {
-        let f = Form { salu: true, e64: false, wave64, mods: Mods::default() };
+        let f = Form { salu: true, e64: false, wave64, mods: Mods::default(), exec: 0 };
         if body(op, f).is_ok() {
             v.push(f);
         }
         for e64 in [false, true] {
-            let f = Form { salu: false, e64, wave64, mods: Mods { opsel_hi: 7, ..Mods::default() } };
+            let f = Form { salu: false, e64, wave64, mods: Mods { opsel_hi: 7, ..Mods::default() }, exec: 0 };
             let f = if enc::places().get(op.name).is_some_and(|p| p.enc == Encoding::Vop3p) { f } else { Form { mods: Mods::default(), ..f } };
             if body(op, f).is_ok() {
                 v.push(f);
@@ -244,7 +266,7 @@ pub fn mod_forms(op: &Op) -> Vec<Form> {
     let Some(place) = enc::places().get(op.name) else { return Vec::new() };
     let n = op.src.iter().filter(|t| **t != Ty::Bit).count() as u8;
     let all = (1u8 << n) - 1;
-    let base = Form { salu: false, e64: true, wave64: false, mods: Mods::default() };
+    let base = Form { salu: false, e64: true, wave64: false, mods: Mods::default(), exec: 0 };
     let mut v = Vec::new();
     if place.enc == Encoding::Vop3p {
         let d = Mods { opsel_hi: 7, ..Mods::default() };
@@ -273,6 +295,12 @@ pub fn mod_forms(op: &Op) -> Vec<Form> {
         }
         v.extend(ms.into_iter().map(|m| Form { mods: m, ..base }));
     }
+    if place.enc != Encoding::Vop3p && !matches!(place.enc, Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk) {
+        for (wave64, exec) in [(false, 0x6996_5AA5u64), (true, 0xF0F0_0FF0_3C3C_A55Au64)] {
+            v.push(Form { salu: false, e64: false, wave64, mods: Mods::default(), exec });
+            v.push(Form { salu: false, e64: true, wave64, mods: Mods::default(), exec });
+        }
+    }
     v.retain(|f| body(op, *f).is_ok());
     v
 }
@@ -280,6 +308,29 @@ pub fn mod_forms(op: &Op) -> Vec<Form> {
 pub fn translate(op: &Op, form: Form) -> Result<(Translated, Vec<String>, Vec<u32>), String> {
     let body = body(op, form)?;
     let d_dwords = op.dst.map_or(0, |t| if t.width() == 64 { 2 } else { 1 });
+    let body = if form.exec != 0 && !form.salu {
+        let mov = enc::places()["v_mov_b32"].op;
+        let smov = enc::places()["s_mov_b32"].op;
+        let mut w = Vec::new();
+        for r in [prog::DST, prog::DST + 1, 10] {
+            w.extend(enc::vop1(mov, r, 255));
+            w.push(0x5EED_0000 | u32::from(r));
+        }
+        w.extend(enc::sop1(smov, 126, 255));
+        w.push(form.exec as u32);
+        if form.wave64 {
+            w.extend(enc::sop1(smov, 127, 255));
+            w.push((form.exec >> 32) as u32);
+        }
+        w.extend(body);
+        w.extend(enc::sop1(smov, 126, enc::ic(0) + 65));
+        if form.wave64 {
+            w.extend(enc::sop1(smov, 127, enc::ic(0) + 65));
+        }
+        w
+    } else {
+        body
+    };
     let (code, threads) = if form.salu {
         (prog::scalar_program(&body, d_dwords, op.sd), 1)
     } else {
@@ -353,12 +404,12 @@ fn wave_reference(code: &[u32], op: &Op, form: Form, cases: &[Vec<u64>], rng_hi:
         let mut out = Vec::new();
         for r in rec.iter_mut().take(cases.len()) {
             let mut one = [*r];
-            crate::wave_ref::run(code, form.wave64, 1, TITLE_MODE, &mut one)?;
+            crate::wave_ref::run(code, form.wave64, 1, mode(), &mut one)?;
             out.push(shape(&one[0]));
         }
         return Ok(out);
     }
-    crate::wave_ref::run(code, form.wave64, cases.len(), TITLE_MODE, &mut rec)?;
+    crate::wave_ref::run(code, form.wave64, cases.len(), mode(), &mut rec)?;
     Ok(rec.iter().take(cases.len()).map(|r| shape(r)).collect())
 }
 
@@ -478,6 +529,16 @@ pub fn check_with(op: &Op, form: Form, cases: &[Vec<u64>], keep_examples: usize,
     let approximate_def = matches!(op.def, Def::Uf(_));
     let mut hi = Rng::new(0x5151);
     for batch in cases.chunks(LANES as usize) {
+        // Whole groups only: a short last batch is padded with its first case (and
+        // the padding is not counted).
+        let full: Vec<Vec<u64>>;
+        let real = batch.len();
+        let batch = if real < LANES as usize && !form.salu {
+            full = batch.iter().cloned().chain(std::iter::repeat_n(batch[0].clone(), LANES as usize - real)).collect();
+            &full[..]
+        } else {
+            batch
+        };
         let noise = hi.next();
         let got = match execute(&t, op, form.salu, batch, &NV_GUESS, noise, &mut rep) {
             Ok(g) => g,
@@ -487,7 +548,7 @@ pub fn check_with(op: &Op, form: Form, cases: &[Vec<u64>], keep_examples: usize,
             }
         };
         let want: Vec<_> = match reference_from {
-            Reference::Lane => batch.iter().map(|c| reference(op, c, TITLE_MODE)).collect(),
+            Reference::Lane => batch.iter().map(|c| reference(op, c, mode())).collect(),
             Reference::Wave => match wave_reference(&code, op, form, batch, noise) {
                 Ok(w) => w,
                 Err(e) => {
@@ -499,7 +560,7 @@ pub fn check_with(op: &Op, form: Form, cases: &[Vec<u64>], keep_examples: usize,
         let keep = HostModel { f32_denorm: Denorm::Preserve, ..NV_GUESS };
         let kept = execute(&t, op, form.salu, batch, &keep, noise, &mut Report::default()).ok();
         let mut pending: Vec<usize> = Vec::new();
-        for (lane, g) in got.iter().enumerate() {
+        for (lane, g) in got.iter().enumerate().take(real) {
             rep.cases += 1;
             match g {
                 None => {
@@ -593,7 +654,7 @@ pub fn run_both(
     let t = harness::translate(&prog::native_threads(code, wave64, threads)).map_err(|e| format!("translate: {e}"))?;
     let got = run_translated(&t, init, host)?;
     let mut want = init.to_vec();
-    crate::wave_ref::run(code, wave64, init.len(), TITLE_MODE, &mut want)?;
+    crate::wave_ref::run(code, wave64, init.len(), mode(), &mut want)?;
     Ok((got, want))
 }
 
