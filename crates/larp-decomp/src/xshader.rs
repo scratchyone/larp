@@ -424,6 +424,74 @@ pub fn specialize(f: &Function, key: &Key, prov: &dyn Provenance) -> Specialised
     Specialised { function, guard, reads: p.reads, folds: p.folds, pruned: p.pruned, insts_before: count(&f.body), insts_after }
 }
 
+/// What [`cut_outputs`] removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cut {
+    pub function: Function,
+    /// Exports dropped whole, and channels disabled in the ones kept.
+    pub exports_dropped: usize,
+    pub channels_dropped: usize,
+    pub insts_before: usize,
+    pub insts_after: usize,
+}
+
+/// Drops the parameter outputs no consumer reads (VS/MS → PS interface, T7), then the
+/// code that only fed them. `read(target, channel)` says whether the paired stage reads
+/// that channel (true for every non-parameter target: position, primitive, MRT...).
+///
+/// Assumes an [`Op::Export`]'s arg `c` is channel `c` (bit `c` of `en`). Obligation for
+/// T4 (pipeline-level): every input the paired stage reads is in the kept set (a check on
+/// its signature/loads), so the pair computes the same; the rest is effect-free DCE.
+pub fn cut_outputs(f: &Function, read: &dyn Fn(crate::ir::ExpTarget, u8) -> bool) -> Cut {
+    let mut function = f.clone();
+    let (mut exports_dropped, mut channels_dropped) = (0, 0);
+    let mut undef: Option<V> = None;
+    fn walk(rs: &mut [Region], f: &mut Function, read: &dyn Fn(crate::ir::ExpTarget, u8) -> bool, undef: &mut Option<V>, ed: &mut usize, cd: &mut usize) {
+        for r in rs.iter_mut() {
+            match r {
+                Region::Block(is) => {
+                    let mut out = Vec::with_capacity(is.len());
+                    for mut i in std::mem::take(is) {
+                        if let Op::Export { target, en, compr, done, vm } = i.op {
+                            let keep: u8 = (0..4u8).filter(|c| en & (1 << c) != 0 && read(target, *c)).fold(0, |m, c| m | (1 << c));
+                            if keep == 0 && !done && !compr {
+                                *ed += 1;
+                                continue;
+                            }
+                            if keep != en && !compr {
+                                *cd += (en & !keep).count_ones() as usize;
+                                for c in 0..4usize {
+                                    if keep & (1 << c) == 0 && c < i.args.len() {
+                                        let u = *undef.get_or_insert_with(|| f.new_value(Ty::F32, crate::ir::Uniformity::Uniform));
+                                        i.args[c] = u;
+                                    }
+                                }
+                                i.op = Op::Export { target, en: keep, compr, done, vm };
+                            }
+                        }
+                        out.push(i);
+                    }
+                    *is = out;
+                }
+                Region::If { then, els, .. } => {
+                    walk(then, f, read, undef, ed, cd);
+                    walk(els, f, read, undef, ed, cd);
+                }
+                Region::Loop(b) => walk(b, f, read, undef, ed, cd),
+                _ => {}
+            }
+        }
+    }
+    let mut body = std::mem::take(&mut function.body);
+    walk(&mut body, &mut function, read, &mut undef, &mut exports_dropped, &mut channels_dropped);
+    if let Some(u) = undef {
+        body.insert(0, Region::Block(vec![Inst { op: Op::Undef, ty: Ty::F32, dst: Some(u), args: Vec::new(), origin: Origin::NONE }]));
+    }
+    function.body = dce(body);
+    let insts_after = count(&function.body);
+    Cut { function, exports_dropped, channels_dropped, insts_before: count(&f.body), insts_after }
+}
+
 /// The certificate as text, one obligation per line, for T4's checker and for review.
 pub fn certificate(s: &Specialised) -> String {
     let mut out = String::new();
@@ -596,6 +664,28 @@ mod tests {
         let s = specialize(&f, &Key(HashMap::from([(ConstRef::UserData { sgpr: 0 }, 1)])), &NoViews);
         let Region::Loop(lb) = s.function.body.last().unwrap() else { panic!("{}", s.function) };
         assert_eq!(lb.last(), Some(&Region::Break));
+    }
+
+    #[test]
+    fn unread_parameter_channels_and_their_code_are_cut() {
+        let mut b = B::new();
+        let (a, i0) = b.inst(Op::SysVal(SysVal::Input { reg: Reg::V(0) }), Ty::F32, Vec::new());
+        let (sq, i1) = b.inst(Op::FMul, Ty::F32, vec![a, a]);
+        let (cu, i2) = b.inst(Op::FMul, Ty::F32, vec![sq, a]);
+        let exp = |target: u8, en: u8, done: bool, args: Vec<V>| Inst {
+            op: Op::Export { target: ExpTarget(target), en, compr: false, done, vm: false },
+            ty: Ty::VOID,
+            dst: None,
+            args,
+            origin: Origin::NONE,
+        };
+        let mut f = b.f;
+        f.body = vec![Region::Block(vec![i0, i1, i2, exp(12, 1, false, vec![a]), exp(32, 3, false, vec![a, cu]), exp(33, 1, true, vec![sq])])];
+        // The pixel stage reads param 32 channel 0 only; param 33 not at all (but it is the
+        // `done` export, kept with its channel disabled).
+        let c = cut_outputs(&f, &|t, ch| t.0 < 32 || (t.0 == 32 && ch == 0));
+        assert_eq!(c.channels_dropped, 2);
+        assert!(c.function.insts().iter().all(|i| !matches!(i.op, Op::FMul)), "{}", c.function);
     }
 
     #[test]
