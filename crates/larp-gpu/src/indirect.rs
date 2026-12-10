@@ -874,6 +874,12 @@ mod clamp_shader_tests {
     use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
 
     #[test]
+    fn coarse_split_packs_the_word_as_the_program_reads_it() {
+        assert_eq!(larp_shader::emit::GROUP_COARSE_COUNT_BITS, 18);
+        assert!(SOURCE.contains("dst_args[at] = (part << 18) | n;"));
+    }
+
+    #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
         assert!(SOURCE.contains("InterlockedAdd(budget[6], n, was)"));
         assert!(SOURCE.contains("InterlockedAdd(budget[5], changed_count, was)"));

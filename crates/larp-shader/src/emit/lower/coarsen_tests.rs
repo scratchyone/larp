@@ -199,6 +199,9 @@ fn eligible_programs_run_two_or_four_console_groups_a_host_group() {
             assert!(word_index(&coarse.user, USER_GROUP_BASE).is_none());
             let bad = mismatches((&base.module, &base.user), (&coarse.module, &coarse.user), threads, k, 5, 2, &[1, 2], &[0, 1, 7, 8, 30, 31]);
             assert!(bad.is_empty(), "{threads:?} k {k}: {bad:#?}");
+            // the check sees a wrong numbering: this program read as running `6 - k` groups
+            let wrong = mismatches((&base.module, &base.user), (&coarse.module, &coarse.user), threads, 6 - k, 5, 2, &[1], &[0, 31]);
+            assert!(!wrong.is_empty(), "{threads:?} k {k}: a wrong numbering passed");
         }
     }
 }

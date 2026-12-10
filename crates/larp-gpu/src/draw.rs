@@ -1933,6 +1933,27 @@ impl<T> Picked<T> {
 }
 
 #[cfg(test)]
+mod coarse_parts_tests {
+    use super::coarse_parts;
+
+    #[test]
+    fn parts_number_every_console_group_once() {
+        for k in [2, 4] {
+            for x in [0, 1, 2, 3, 5, 64, 65_535, 65_536, 131_070, 131_071, 262_140, 262_141, 1_000_000] {
+                let mut next = 0u64;
+                for (word, groups) in coarse_parts(x, k) {
+                    let (part, count) = (word >> 18, word & ((1 << 18) - 1));
+                    assert_eq!(u64::from(part) * 65_535 * u64::from(k), next, "x {x} k {k}");
+                    assert!(groups <= 65_535 && count > 0 && groups == count.div_ceil(k));
+                    next += u64::from(count);
+                }
+                assert_eq!(next, u64::from(x), "x {x} k {k}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod picked_same_tests {
     use super::Picked;
 
@@ -5573,20 +5594,12 @@ impl State {
         if let Some((param, dword, k)) = p.group_coarse {
             // A host group runs `k` console groups: each part numbers the
             // console groups it runs (`larp_shader::emit::USER_GROUP_COARSE`).
-            let span = crate::indirect::PART * k;
-            let parts = x.div_ceil(span);
-            if parts >= 1 << (32 - larp_shader::emit::GROUP_COARSE_COUNT_BITS) {
-                once!(groups = x, "dispatch: more groups than a coarsened program numbers; the rest are dropped");
-            }
-            let parts = parts.min((1 << (32 - larp_shader::emit::GROUP_COARSE_COUNT_BITS)) - 1);
             // SAFETY: an open list with everything set; the parameter and
             // dword are the pipeline's.
             unsafe {
-                for part in 0..parts {
-                    let count = (x - part * span).min(span);
-                    let word = (part << larp_shader::emit::GROUP_COARSE_COUNT_BITS) | count;
+                for (word, groups) in coarse_parts(x, k) {
                     list.list.SetComputeRoot32BitConstant(param, word, dword);
-                    list.list.Dispatch(count.div_ceil(k), y, z);
+                    list.list.Dispatch(groups, y, z);
                 }
                 list.list.SetComputeRoot32BitConstant(param, larp_shader::emit::GROUP_COARSE_AS_MADE, dword);
             }
@@ -9111,6 +9124,25 @@ impl State {
         }
         Prepare::Ready
     }
+}
+
+/// The parts a direct dispatch of `x` console groups in x runs in when a host
+/// group of its program runs `k` of them: each part's
+/// `larp_shader::emit::USER_GROUP_COARSE` word and its host groups in x.
+/// Parts past those the word numbers (over a billion console groups) are
+/// left out.
+fn coarse_parts(x: u32, k: u32) -> impl Iterator<Item = (u32, u32)> {
+    use larp_shader::emit::GROUP_COARSE_COUNT_BITS;
+    let span = crate::indirect::PART * k;
+    let most = (1u32 << (32 - GROUP_COARSE_COUNT_BITS)) - 1;
+    let parts = x.div_ceil(span);
+    if parts > most {
+        once!(groups = x, "dispatch: more groups than a coarsened program numbers; the rest are dropped");
+    }
+    (0..parts.min(most)).map(move |part| {
+        let count = (x - part * span).min(span);
+        ((part << GROUP_COARSE_COUNT_BITS) | count, count.div_ceil(k))
+    })
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
