@@ -106,14 +106,14 @@ fn main() {
     let rows = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..threads {
-            s.spawn(|| {
+            std::thread::Builder::new().stack_size(1 << 29).spawn_scoped(s, || {
                 loop {
                     let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some((i, c)) = picked.get(k) else { break };
                     let r = std::panic::catch_unwind(|| row(*i, c)).unwrap_or_else(|_| format!("{i}\t?\t\tpanic"));
                     rows.lock().unwrap().push((*i, r));
                 }
-            });
+            }).expect("thread");
         }
     });
     let mut rows = rows.into_inner().unwrap();
