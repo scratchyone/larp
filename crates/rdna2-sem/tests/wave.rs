@@ -936,3 +936,46 @@ fn wave64_lane_local_block_equals_two_wave32_halves() {
         assert_eq!(j.exec(), w.exec());
     }
 }
+
+#[test]
+fn cmpx_writes_exec_only() {
+    const V_CMPX_LT_F32: u32 = 0x11;
+    for lanes in [32u32, 64] {
+        for vop3_form in [false, true] {
+            let mut w = wave(lanes);
+            for l in 0..lanes {
+                w.set_v(2, l, C::u32(if l % 3 == 0 { F1 } else { F3 })).unwrap();
+            }
+            fill(&mut w, 3, F2);
+            let ex = 0xffff_0000_ffff_0fffu64;
+            set_exec(&mut w, ex);
+            w.set_mask(VCC as u8, &C::new(lanes, 0x1234)).unwrap();
+            let p = if vop3_form {
+                vop3(V_CMPX_LT_F32, EXEC, [v(2), v(3), 0], M::default()).to_vec()
+            } else {
+                vec![vopc(V_CMPX_LT_F32, v(2), 3)]
+            };
+            run(&mut w, &p);
+            let want: u64 =
+                (0..lanes).filter(|l| l % 3 == 0 && ex >> l & 1 == 1).map(|l| 1u64 << l).sum();
+            assert_eq!(w.exec_u(), want, "wave{lanes} vop3 {vop3_form}");
+            assert_eq!(w.vcc().v, 0x1234, "VCC untouched");
+        }
+    }
+    // the compares no family registers as v_cmp: u64 and u16
+    const V_CMPX_LT_U64: u32 = 0xf1;
+    const V_CMPX_NE_U16: u32 = 0xbd;
+    let mut w = wave(32);
+    for l in 0..32 {
+        w.set_v(4, l, C::u32(l)).unwrap();
+        w.set_v(5, l, C::u32(if l < 8 { 1 } else { 0 })).unwrap();
+        w.set_v(6, l, C::u32(10)).unwrap();
+        w.set_v(7, l, C::u32(0)).unwrap();
+        w.set_v(8, l, C::u32(0x5_0007)).unwrap();
+    }
+    run(&mut w, &[vopc(V_CMPX_LT_U64, v(6), 4)]); // {v7:v6} = 10 < {v5:v4}
+    assert_eq!(w.exec_u(), 0xff | (0..32).filter(|l| *l > 10).map(|l| 1u64 << l).sum::<u64>());
+    set_exec(&mut w, u64::MAX);
+    run(&mut w, &[vopc(V_CMPX_NE_U16, v(8), 0)]); // low half 7 != lane id
+    assert_eq!(w.exec_u(), 0xffff_ffff & !(1 << 7));
+}

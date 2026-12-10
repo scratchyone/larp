@@ -618,7 +618,20 @@ pub fn find_op(name: &str) -> Option<&'static ops::Op> {
     use std::collections::HashMap;
     use std::sync::OnceLock;
     static T: OnceLock<HashMap<&'static str, ops::Op>> = OnceLock::new();
-    T.get_or_init(|| ops::all().into_iter().map(|o| (o.name, o)).collect()).get(name)
+    T.get_or_init(|| {
+        let mut t: HashMap<&'static str, ops::Op> = ops::all().into_iter().map(|o| (o.name, o)).collect();
+        // v_cmpx_<p>_<t> is v_cmp_<p>_<t> per lane; valu writes EXEC.
+        let x: Vec<ops::Op> = t
+            .values()
+            .filter_map(|o| o.name.strip_prefix("v_cmp_").filter(|r| !r.starts_with("class")).map(|r| (o, r)))
+            .map(|(o, r)| ops::Op { name: Box::leak(format!("v_cmpx_{r}").into_boxed_str()), ..o.clone() })
+            .collect();
+        for o in x {
+            t.entry(o.name).or_insert(o);
+        }
+        t
+    })
+    .get(name)
 }
 
 /// Error of [`run`].
