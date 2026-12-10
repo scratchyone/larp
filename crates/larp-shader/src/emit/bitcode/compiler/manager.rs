@@ -13,8 +13,8 @@
 
 use super::super::Module;
 use super::super::opt::{
-    BARRIER_FENCES, CS_HOT, DEAD, GUARDED_FUSE, GUARD_REGIONS, HOIST, LIVE_RANGE, MESH_PSO_OPT, MODULE, MS_PS_HOT, MS_PS_REMAT,
-    WAVE_BARRIERS,
+    BARRIER_FENCES, CS_HOT, DEAD, GUARD_REGIONS, GUARDED_FUSE, HOIST, LIVE_RANGE, MESH_PSO_OPT,
+    MODULE, MS_PS_HOT, MS_PS_REMAT, WAVE_BARRIERS,
 };
 use super::analysis::{AnalysisCache, Preserved, Stats};
 

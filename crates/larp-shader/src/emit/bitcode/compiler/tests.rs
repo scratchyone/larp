@@ -92,22 +92,39 @@ fn every_switch_has_one_bit_and_one_name() {
     assert_eq!(registry::find("cs-hot").unwrap().bit, 1 << 21);
     assert_eq!(registry::find("mesh-pso-opt").unwrap().bit, 1 << 22);
     assert_eq!(registry::find("ms-ps-uniform").unwrap().bit, 1 << 24);
-    assert_eq!(FREE_BIT, 1 << 31);
+    assert_eq!(FREE_BIT, 1 << 37);
     assert_eq!(registry::names(DEAD | CS_HOT), ["dead", "cs-hot"]);
 }
 
 #[test]
 fn opt_in_passes_are_on_by_their_switch_alone() {
-    let env = |on: &'static [&'static str]| move |name: &str| on.contains(&name).then(|| " on ".to_string());
+    let env = |on: &'static [&'static str]| {
+        move |name: &str| on.contains(&name).then(|| " on ".to_string())
+    };
     assert_eq!(registry::opt_ins(env(&[])), 0);
-    assert_eq!(registry::opt_ins(env(&["LARP_OPT_ROOT_CBV"])), opt::ROOT_CBV);
+    assert_eq!(
+        registry::opt_ins(env(&["LARP_OPT_ROOT_CBV"])),
+        opt::ROOT_CBV
+    );
     assert_eq!(registry::opt_ins(|_| Some("0".to_string())), 0);
-    assert_eq!(registry::opt_ins(|n| (n == "LARP_OPT_CS_COARSEN").then(|| "4".into())), opt::CS_COARSEN);
-    assert_eq!(registry::opt_ins(|n| (n == "LARP_OPT_ROOT_CBV").then(|| "4".into())), 0);
+    assert_eq!(
+        registry::opt_ins(|n| (n == "LARP_OPT_CS_COARSEN").then(|| "4".into())),
+        opt::CS_COARSEN
+    );
+    assert_eq!(
+        registry::opt_ins(|n| (n == "LARP_OPT_ROOT_CBV").then(|| "4".into())),
+        0
+    );
     let every: Vec<&str> = PASSES.iter().filter_map(|p| p.opt_in).collect();
-    assert_eq!(registry::opt_ins(|name| every.contains(&name).then(|| "1".to_string())), opt::OPT_IN);
+    assert_eq!(
+        registry::opt_ins(|name| every.contains(&name).then(|| "1".to_string())),
+        opt::OPT_IN
+    );
     assert_eq!(registry::apply(ALL, "+root-cbv").0, ALL | opt::ROOT_CBV);
-    assert_eq!(registry::apply(ALL | opt::OPT_IN, "all").0, ALL | opt::OPT_IN);
+    assert_eq!(
+        registry::apply(ALL | opt::OPT_IN, "all").0,
+        ALL | opt::OPT_IN
+    );
 }
 
 #[test]

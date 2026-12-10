@@ -12333,22 +12333,31 @@ mod tests {
             DEAD, FOLD, REUSE, FACTS, LOADS, FIRST, FIXED, COALESCE, WRAP, FINITE_MUL, HOIST, CFG,
             WAVE_BARRIERS, F16_HW_NEAREST, BIT_ALG, NATIVE_BFE, NATIVE_16BIT, BITCAST_CARRIERS,
             MINCUT_RETYPE, GUARDED_FUSE, MS_PS_HOT, CS_HOT, MESH_PSO_OPT, MS_PS_REMAT, MS_PS_UNIFORM,
-            WIDEN_LOADS, MESH_COUNTS, PAGES, BARRIER_FENCES, FINITE_SRC,
+            WIDEN_LOADS, MESH_COUNTS, PAGES, BARRIER_FENCES, FINITE_SRC, SCEV, LANE_REACH, LIVE_RANGE,
         ];
+        let opt_in = [ROOT_CBV, GUARD_REGIONS, CS_COARSEN, DXC_O3];
         let mut seen = 0u64;
-        for bit in passes {
+        for bit in passes.into_iter().chain(opt_in) {
             assert_eq!(bit.count_ones(), 1, "{bit:#x} is not one bit");
             assert_eq!(seen & bit, 0, "{bit:#x} is taken twice");
             seen |= bit;
         }
-        assert_eq!(seen, ALL);
-        assert_eq!(ROOT_CBV.count_ones(), 1);
-        assert_eq!(ALL & ROOT_CBV, 0);
+        assert_eq!(seen, KNOWN);
+        assert_eq!(opt_in.iter().fold(0, |a, b| a | b), OPT_IN);
+        assert_eq!(ALL & OPT_IN, 0);
         assert_eq!((CS_HOT, MESH_PSO_OPT), (1 << 21, 1 << 22));
         assert_eq!(
             (WIDEN_LOADS, MESH_COUNTS, PAGES, ROOT_CBV, BARRIER_FENCES, FINITE_SRC),
             (1 << 25, 1 << 26, 1 << 27, 1 << 28, 1 << 29, 1 << 30)
         );
+        assert_eq!(
+            (SCEV, LANE_REACH, GUARD_REGIONS, LIVE_RANGE, CS_COARSEN, DXC_O3),
+            (1 << 31, 1 << 32, 1 << 33, 1 << 34, 1 << 35, 1 << 36)
+        );
+        // stage2-v21.1's and stage2-v21.2-shaders' default sets, as numbers.
+        assert_eq!(ALL & ((1 << 25) - 1), 0x01FF_FFFF);
+        assert_eq!(ALL & ((1 << 31) - 1), 0x6FFF_FFFF);
+        assert_eq!(ALL, 0x5_EFFF_FFFF);
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -145,7 +145,12 @@ pub(crate) const PASSES: &[PassInfo] = &[
     // Title memory pages looked up once per aligned node.
     module("pages", opt::PAGES),
     // Tables' constants through root constant buffer views.
-    opt_in("root-cbv", opt::ROOT_CBV, Stage::Lowering, "LARP_OPT_ROOT_CBV"),
+    opt_in(
+        "root-cbv",
+        opt::ROOT_CBV,
+        Stage::Lowering,
+        "LARP_OPT_ROOT_CBV",
+    ),
     // Group barriers keep a UAV fence only where it orders UAV accesses.
     module("barrier-fences", opt::BARRIER_FENCES),
     // Float facts of depth compares and signed-zero max fixups.
@@ -153,13 +158,24 @@ pub(crate) const PASSES: &[PassInfo] = &[
     // Lane conditions written for the lanes that reach them.
     lowering("lane-reach", opt::LANE_REACH),
     // Guarded runs of selects as branches.
-    opt_in("guard-regions", opt::GUARD_REGIONS, Stage::Module, "LARP_OPT_GUARD_REGIONS"),
+    opt_in(
+        "guard-regions",
+        opt::GUARD_REGIONS,
+        Stage::Module,
+        "LARP_OPT_GUARD_REGIONS",
+    ),
     // Register pressure: cheap values made again or moved to their uses.
     module("live-range", opt::LIVE_RANGE),
     // Loop induction variables merged; compares the loop count settles.
     module("scev", opt::SCEV),
     // Compute groups of 32 threads run two (or four) to a host group.
-    opt_in_when("cs-coarsen", opt::CS_COARSEN, Stage::Lowering, "LARP_OPT_CS_COARSEN", coarsen_on),
+    opt_in_when(
+        "cs-coarsen",
+        opt::CS_COARSEN,
+        Stage::Lowering,
+        "LARP_OPT_CS_COARSEN",
+        coarsen_on,
+    ),
     // DXC's LLVM optimizer over the written DXIL, in process.
     opt_in("dxc-o3", opt::DXC_O3, Stage::Output, "LARP_OPT_DXC_O3"),
 ];
