@@ -30,7 +30,9 @@ fn row(i: usize, c: &[u8], dir: Option<&str>) -> String {
     if !native.wave64 {
         return format!("{i},{stage},0,{group},{lds},,,,,,,,");
     }
+    let only = std::env::var("WAVE_CENSUS_STAGE").ok();
     if let Some(d) = dir
+        && only.as_deref().is_none_or(|o| o == stage)
         && let Ok(Ok(h)) = std::panic::catch_unwind(|| larp_shader::emit::translate(c))
     {
         let _ = std::fs::write(format!("{d}/{i:05}.dxil"), &h.dxil);
