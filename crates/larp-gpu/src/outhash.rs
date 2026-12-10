@@ -32,7 +32,7 @@
 //! - **What it costs.** A copy of each written range and a read of it;
 //!   counted per frame (`report`), and under its own zone in the card's
 //!   times (`crate::cardzones`). Past `LARP_OUTHASH_FRAME_MB` copied in a
-//!   frame (default 4096), or with the arena (`LARP_OUTHASH_ARENA_MB`,
+//!   frame (default 2048), or with the arena (`LARP_OUTHASH_ARENA_MB`,
 //!   default 1024) full, a range is cut: the tape says so (`oh_cut`), and
 //!   the census takes it as unknown.
 //! - **Tiles.** With `LARP_OUTHASH_TILES=1` the tile hashes go in the line
@@ -99,7 +99,7 @@ fn config() -> &'static Config {
     CONFIG.get_or_init(|| Config {
         tiles: var("LARP_OUTHASH_TILES", 0) != 0,
         arena: var("LARP_OUTHASH_ARENA_MB", 1024).clamp(16, 16 << 10) << 20,
-        frame_bytes: var("LARP_OUTHASH_FRAME_MB", 4096) << 20,
+        frame_bytes: var("LARP_OUTHASH_FRAME_MB", 2048) << 20,
         keep: var("LARP_OUTHASH_KEEP", 64).max(2),
     })
 }
@@ -575,9 +575,10 @@ fn texture(w: &mut Work, list: &HostList, copies: &mut Copies, k: u32, resource:
     let mut subs = Vec::with_capacity(n as usize);
     for index in 0..n {
         let layout = list.layout_now_sub(&tex, index);
-        // Undefined: nothing to hash. A compute list cannot move a texture
-        // out of a target's layout.
-        if layout == LAYOUT_UNDEFINED || (compute && matches!(layout, 2 | 4 | 5)) {
+        // Undefined: nothing to hash. A compute list moves a texture only
+        // between the layouts its queue has.
+        let moved = !crate::barriers::holds(layout, ACCESS_COPY_SOURCE);
+        if layout == LAYOUT_UNDEFINED || (compute && moved && !matches!(layout, 3 | 6 | 8 | 24..=29)) {
             give_parts(w, &parts);
             return Entry::Cut { k };
         }
