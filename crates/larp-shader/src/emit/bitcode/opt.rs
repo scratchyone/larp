@@ -82,6 +82,8 @@ use std::hash::{Hash, Hasher};
 
 mod guarded_facts;
 mod mesh_pso;
+mod mesh_split;
+pub(crate) use mesh_split::INDEX_SPACE as SPLIT_INDEX_SPACE;
 mod msps;
 
 use super::{

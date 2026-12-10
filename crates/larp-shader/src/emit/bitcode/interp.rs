@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use super::opt::{Effect, effect};
 use super::{Bin, Cast, Const, Module, Op, Term, Ty, TypeDef, V};
-use crate::emit::shader::{CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_TABLES};
+use crate::emit::shader::{CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_TABLES, USER_DATA_SPACE};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Val {
@@ -50,6 +50,11 @@ fn mix(mut h: u64, x: u64) -> u64 {
 fn hash_all(seed: u64, xs: &[u64]) -> u64 {
     xs.iter().fold(seed, |h, &x| mix(h, x))
 }
+
+/// The byte offset raw accesses are clamped to (`shader.rs`, `Shader::op`):
+/// it and every place above it lie past every host view, so a read there
+/// gives zeros and a store there is dropped.
+const PAST_EVERY_VIEW: u64 = 0x7fff_ffc0;
 
 /// A handle of one of the host's own tables (`t<slot>` in ROOT_CBV_SPACE).
 const HOST_TABLE: u64 = 0xb0a7_0000_0000_0000;
@@ -100,6 +105,9 @@ fn f16_round(x: f64) -> u64 {
     let a = x.abs();
     if a == 0.0 {
         return sign;
+    }
+    if a.is_infinite() {
+        return sign | 0x7C00;
     }
     let e = if a < 2f64.powi(-14) { -14 } else { a.log2().floor() as i32 };
     let e = if 2f64.powi(e) > a {
@@ -167,8 +175,41 @@ pub(crate) struct Record {
     pub zero_divisions: Vec<u32>,
 }
 
+/// One compute thread's ids and the user-data dwords the host sets for it ([`run_thread`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Thread {
+    /// `SV_GroupID`.
+    pub group: [u32; 3],
+    /// `SV_GroupIndex`; the thread's lane is its low 5 bits (host waves of 32).
+    pub flat: u32,
+    /// The group's size as the program declares it (`numthreads`).
+    pub threads: [u32; 3],
+    /// User-data dwords by index: what a read of them gives.
+    pub user: Vec<(u32, u32)>,
+    /// A vertex program's `SV_VertexID` (input element 0): what an
+    /// integer input read gives.
+    pub vertex: Option<u32>,
+    /// A first-lane read (`waveReadLaneFirst`) gives the thread's own value,
+    /// as it does of a value every lane of the wave holds alike.
+    pub own_first_lane: bool,
+    /// With [`run_group_as`]: the group runs as host waves of this many
+    /// threads (aligned runs of the index), and a first-lane read gives the
+    /// value of the first thread of the wave to make that read (that run of it); 0: off.
+    pub wave: u32,
+}
+
+/// Where [`Thread::wave`]'s first-lane reads keep their values (a handle no view has).
+const FIRST_LANES: u64 = 0x0f15_0000_0000_0000;
+
+/// The handle of the user-data buffer while a [`Thread`] runs.
+const USER_TABLE: u64 = 0x05e7_0000_0000_0000;
+
 struct Machine<'a> {
     m: &'a Module,
+    /// The compute thread [`run_thread`] runs as.
+    coarse_thread: Option<Thread>,
+    /// Each first-lane read's runs so far ([`Thread::wave`]).
+    first_reads: HashMap<u32, u64>,
     seed: u64,
     vals: Vec<Option<Val>>,
     mem: HashMap<(u64, u64), u64>,
@@ -178,6 +219,22 @@ struct Machine<'a> {
     effects: Vec<Effect>,
     /// Kept bits of the values made up for calls and memory ([`run_narrow`]).
     narrow: u64,
+    /// The thread's index in its group, when it runs with others ([`run_group`]).
+    thread: Option<u64>,
+    /// Where the thread is: its block, the block it came from, and the next
+    /// instruction of the block (0: the block is yet to be entered).
+    b: usize,
+    from: usize,
+    k: usize,
+}
+
+/// Why a thread stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Ret,
+    Limit,
+    /// At a group barrier, which it runs past next time ([`run_group`]).
+    Barrier,
 }
 
 impl Machine<'_> {
@@ -617,6 +674,60 @@ impl Machine<'_> {
     }
 
     fn call(&mut self, f: u32, args: &[V], ty: Ty) -> Val {
+        let Some(t) = self.coarse_thread.clone() else {
+            return self.call_any(f, args, ty);
+        };
+        let name = self.m.funcs[f as usize].name.clone();
+        let short = name.strip_prefix("dx.op.").unwrap_or(&name);
+        let arg = |s: &mut Self, k: usize| s.get(args[k]).s();
+        let [x, y, _] = t.threads;
+        match short {
+            _ if t.own_first_lane && short.starts_with("waveReadLaneFirst.") => return self.get(args[1]),
+            _ if t.wave > 0 && short.starts_with("waveReadLaneFirst.") => {
+                let x = self.get(args[1]).s();
+                let n = self.first_reads.entry(self.at).or_insert(0);
+                let key = (FIRST_LANES | u64::from(t.flat / t.wave), u64::from(self.at) << 32 | *n);
+                *n += 1;
+                return Val::S(*self.mem.entry(key).or_insert(x));
+            }
+            "loadInput.i32" if t.vertex.is_some() => return Val::S(u64::from(t.vertex.unwrap_or(0))),
+            "groupId.i32" => return Val::S(u64::from(t.group[arg(self, 1) as usize])),
+            "flattenedThreadIdInGroup.i32" => return Val::S(u64::from(t.flat)),
+            "waveGetLaneIndex" => return Val::S(u64::from(t.flat & 31)),
+            "threadIdInGroup.i32" => {
+                let id = [t.flat % x, t.flat / x % y, t.flat / (x * y)];
+                return Val::S(u64::from(id[arg(self, 1) as usize]));
+            }
+            "threadId.i32" => {
+                let c = arg(self, 1) as usize;
+                let id = [t.flat % x, t.flat / x % y, t.flat / (x * y)];
+                return Val::S(u64::from(t.group[c].wrapping_mul(t.threads[c]).wrapping_add(id[c])));
+            }
+            "createHandleFromBinding" => {
+                let mut a = Vec::new();
+                self.get(args[1]).flat(&mut a);
+                if a == [0, 0, u64::from(USER_DATA_SPACE), 2] {
+                    return Val::S(USER_TABLE);
+                }
+            }
+            _ => {}
+        }
+        let v = self.call_any(f, args, ty);
+        if short.starts_with("cbufferLoadLegacy") && arg(self, 1) == USER_TABLE {
+            let row = arg(self, 2) as u32;
+            if let Val::A(mut cols) = v {
+                for &(index, value) in &t.user {
+                    if index / 4 == row {
+                        cols[(index % 4) as usize] = Val::S(u64::from(value));
+                    }
+                }
+                return Val::A(cols);
+            }
+        }
+        v
+    }
+
+    fn call_any(&mut self, f: u32, args: &[V], ty: Ty) -> Val {
         let func = &self.m.funcs[f as usize];
         let name = func.name.clone();
         let short = name.strip_prefix("dx.op.").unwrap_or(&name).to_string();
@@ -637,6 +748,12 @@ impl Machine<'_> {
         };
         if short == "annotateHandle" {
             return self.get(args[1]);
+        }
+        if let Some(t) = self.thread
+            && (short.starts_with("flattenedThreadIdInGroup")
+                || (short.starts_with("threadIdInGroup") && a.get(1) == Some(&0)))
+        {
+            return Val::S(t);
         }
         // The host's own tables in ROOT_CBV_SPACE, recognised by their reads below.
         if short == "createHandleFromBinding"
@@ -675,6 +792,10 @@ impl Machine<'_> {
                     let mut out = Vec::new();
                     for k in 0..4u64 {
                         let place = (base + 4 * k) & 0xffff_ffff;
+                        if place >= PAST_EVERY_VIEW {
+                            out.push(Val::S(0));
+                            continue;
+                        }
                         let x = self
                             .mem
                             .get(&(handle, place))
@@ -699,7 +820,7 @@ impl Machine<'_> {
                     let base = a[2].wrapping_add(a[3]) & 0xffff_ffff;
                     let mask = a[8];
                     for k in 0..4u64 {
-                        if mask >> k & 1 != 0 {
+                        if mask >> k & 1 != 0 && (base + 4 * k) & 0xffff_ffff < PAST_EVERY_VIEW {
                             self.mem
                                 .insert((handle, (base + 4 * k) & 0xffff_ffff), a[4 + k as usize]);
                         }
@@ -721,33 +842,35 @@ impl Machine<'_> {
         }
     }
 
-    fn run(&mut self, limit: usize) {
+    fn run(&mut self, limit: usize) -> Stop {
         let m = self.m;
-        let mut b = 0usize;
-        let mut from = usize::MAX;
         loop {
-            self.rec.blocks += 1;
-            if self.rec.blocks > limit {
-                return;
-            }
+            let (b, from) = (self.b, self.from);
             let blk = &m.blocks[b];
-            // phis together, from the block we came from
-            let mut phi_vals = Vec::new();
-            for &p in &blk.phis {
-                let Op::Phi(inc) = &m.insts[p as usize].op else {
-                    unreachable!()
-                };
-                let v = inc
-                    .iter()
-                    .find(|(_, pb)| *pb == from)
-                    .map(|(v, _)| self.get(*v))
-                    .unwrap_or_else(|| panic!("phi %{p} has no value from block {from}"));
-                phi_vals.push((p, v));
+            if self.k == 0 {
+                self.rec.blocks += 1;
+                if self.rec.blocks > limit {
+                    return Stop::Limit;
+                }
+                // phis together, from the block we came from
+                let mut phi_vals = Vec::new();
+                for &p in &blk.phis {
+                    let Op::Phi(inc) = &m.insts[p as usize].op else {
+                        unreachable!()
+                    };
+                    let v = inc
+                        .iter()
+                        .find(|(_, pb)| *pb == from)
+                        .map(|(v, _)| self.get(*v))
+                        .unwrap_or_else(|| panic!("phi %{p} has no value from block {from}"));
+                    phi_vals.push((p, v));
+                }
+                for (p, v) in phi_vals {
+                    self.vals[p as usize] = Some(v);
+                }
             }
-            for (p, v) in phi_vals {
-                self.vals[p as usize] = Some(v);
-            }
-            for &i in &blk.body {
+            while let Some(&i) = blk.body.get(self.k) {
+                self.k += 1;
                 self.rec.steps += 1;
                 let inst = &m.insts[i as usize];
                 let ty = inst.ty;
@@ -796,12 +919,16 @@ impl Machine<'_> {
                     }
                     Op::Load(p) => {
                         let at = self.get(*p).s();
-                        let x = self
-                            .mem
-                            .get(&(0, at))
-                            .copied()
-                            .unwrap_or_else(|| hash_all(self.seed ^ 2, &[at]));
-                        Some(self.shaped(ty, x))
+                        Some(match self.mem.get(&(0, at)).copied() {
+                            // what was stored, whole (only made-up values are cut)
+                            Some(x) => {
+                                let narrow = std::mem::replace(&mut self.narrow, !0);
+                                let v = self.shaped(ty, x);
+                                self.narrow = narrow;
+                                v
+                            }
+                            None => self.shaped(ty, hash_all(self.seed ^ 2, &[at])),
+                        })
                     }
                     Op::Store(p, v) => {
                         let at = self.get(*p).s();
@@ -843,19 +970,21 @@ impl Machine<'_> {
                 if let Some(v) = v {
                     self.vals[i as usize] = Some(v);
                 }
-            }
-            match blk.term {
-                Some(Term::Br(t)) => {
-                    from = b;
-                    b = t;
+                let barrier = |f: u32| m.funcs[f as usize].name == "dx.op.barrier";
+                if self.thread.is_some() && matches!(inst.op, Op::Call(f, _) if barrier(f)) {
+                    return Stop::Barrier;
                 }
+            }
+            self.k = 0;
+            self.from = b;
+            match blk.term {
+                Some(Term::Br(t)) => self.b = t,
                 Some(Term::CondBr(c, t, f)) => {
-                    from = b;
-                    b = if self.get(c).s() & 1 != 0 { t } else { f };
+                    self.b = if self.get(c).s() & 1 != 0 { t } else { f };
                 }
                 Some(Term::Ret) | None => {
                     self.rec.finished = true;
-                    return;
+                    return Stop::Ret;
                 }
             }
         }
@@ -881,33 +1010,136 @@ pub(crate) fn run(m: &Module, seed: u64, limit: usize) -> Record {
 /// `narrow`: small values take the branches that compare them with small
 /// constants (a lane index, a count, a flag) both ways.
 pub(crate) fn run_narrow(m: &Module, seed: u64, limit: usize, narrow: u64) -> Record {
-    let mut mach = Machine {
-        narrow,
-        m,
-        seed,
-        vals: vec![None; m.insts.len()],
-        mem: HashMap::new(),
-        rec: Record {
-            effects: Vec::new(),
-            blocks: 0,
-            finished: false,
-            steps: 0,
-            lanes: Vec::new(),
-            zero_divisions: Vec::new(),
-        },
-        at: 0,
-        effects: m.funcs.iter().map(effect).collect(),
-    };
+    run_with(m, seed, limit, narrow, None)
+}
+
+/// [`run`] as compute thread `thread`: its ids and user-data dwords are what `thread` says.
+pub(crate) fn run_thread(m: &Module, seed: u64, limit: usize, thread: Thread) -> Record {
+    run_with(m, seed, limit, !0, Some(thread))
+}
+
+/// [`run_thread`] with made-up values cut to the bits of `narrow` ([`run_narrow`]).
+pub(crate) fn run_thread_narrow(m: &Module, seed: u64, limit: usize, narrow: u64, thread: Thread) -> Record {
+    run_with(m, seed, limit, narrow, Some(thread))
+}
+
+fn run_with(m: &Module, seed: u64, limit: usize, narrow: u64, thread: Option<Thread>) -> Record {
+    let mut mach = Machine::new(m, seed, narrow, None);
+    mach.coarse_thread = thread;
     mach.run(limit);
-    let mut r = mach.rec;
-    // the final memory is part of what the run did
-    let mut mem: Vec<_> = mach.mem.into_iter().collect();
+    let mem = std::mem::take(&mut mach.mem);
+    finish(mach.rec, mem)
+}
+
+/// Runs `m`'s `main` as the `threads` threads of one group: the same inputs
+/// and memory (`seed`), each its own index in the group
+/// (`flattenedThreadIdInGroup`, `threadIdInGroup`'s x), one memory for all.
+/// Every thread runs up to its next group barrier before any runs past it;
+/// panics when they do not all meet as many barriers. Each thread's record,
+/// in order, with the memory the group left.
+pub(crate) fn run_group(
+    m: &Module,
+    seed: u64,
+    threads: u32,
+    limit: usize,
+    narrow: u64,
+) -> Vec<Record> {
+    let mut machines: Vec<Machine> = (0..threads)
+        .map(|t| Machine::new(m, seed, narrow, Some(u64::from(t))))
+        .collect();
+    let mut mem = HashMap::new();
+    let mut meetings = 0;
+    loop {
+        let mut stops = Vec::new();
+        for mach in &mut machines {
+            mach.mem = std::mem::take(&mut mem);
+            stops.push(mach.run(limit));
+            mem = std::mem::take(&mut mach.mem);
+        }
+        if stops.iter().all(|&s| s != Stop::Barrier) {
+            break;
+        }
+        assert!(
+            stops.iter().all(|&s| s == Stop::Barrier),
+            "seed {seed}: after {meetings} barriers, some threads meet another and some do not"
+        );
+        meetings += 1;
+    }
+    machines
+        .into_iter()
+        .map(|mach| finish(mach.rec, mem.clone()))
+        .collect()
+}
+
+/// [`run_group`] with each thread as `threads[t]` says ([`run_thread`]), its
+/// index in the group `threads[t].flat`; made-up values cut to `narrow`.
+pub(crate) fn run_group_as(m: &Module, seed: u64, limit: usize, narrow: u64, threads: Vec<Thread>) -> Vec<Record> {
+    let mut machines: Vec<Machine> = threads
+        .into_iter()
+        .map(|t| {
+            let mut mach = Machine::new(m, seed, narrow, Some(u64::from(t.flat)));
+            mach.coarse_thread = Some(t);
+            mach
+        })
+        .collect();
+    let mut mem = HashMap::new();
+    let mut meetings = 0;
+    loop {
+        let mut stops = Vec::new();
+        for mach in &mut machines {
+            mach.mem = std::mem::take(&mut mem);
+            stops.push(mach.run(limit));
+            mem = std::mem::take(&mut mach.mem);
+        }
+        if stops.iter().all(|&s| s != Stop::Barrier) {
+            break;
+        }
+        assert!(
+            stops.iter().all(|&s| s == Stop::Barrier),
+            "seed {seed}: after {meetings} barriers, some threads meet another and some do not"
+        );
+        meetings += 1;
+    }
+    machines.into_iter().map(|mach| finish(mach.rec, mem.clone())).collect()
+}
+
+/// `rec` with the final memory, which is part of what the run did.
+fn finish(mut rec: Record, mem: HashMap<(u64, u64), u64>) -> Record {
+    let mut mem: Vec<_> = mem.into_iter().collect();
     mem.sort_unstable();
-    r.effects.push((
+    rec.effects.push((
         u64::MAX,
         mem.into_iter().flat_map(|((h, p), x)| [h, p, x]).collect(),
     ));
-    r
+    rec
+}
+
+impl<'a> Machine<'a> {
+    fn new(m: &'a Module, seed: u64, narrow: u64, thread: Option<u64>) -> Self {
+        Machine {
+            narrow,
+            m,
+            seed,
+            vals: vec![None; m.insts.len()],
+            mem: HashMap::new(),
+            rec: Record {
+                effects: Vec::new(),
+                blocks: 0,
+                finished: false,
+                steps: 0,
+                lanes: Vec::new(),
+                zero_divisions: Vec::new(),
+            },
+            at: 0,
+            effects: m.funcs.iter().map(effect).collect(),
+            thread,
+            coarse_thread: None,
+            first_reads: HashMap::new(),
+            b: 0,
+            from: usize::MAX,
+            k: 0,
+        }
+    }
 }
 
 /// Whether every value `m` reads is made where every path to the read has

@@ -18,11 +18,14 @@
 //!   `DrawIndexedInstanced(x * max_prims * 3, 1, 0, 0, 0)`, `R32_UINT`
 //!   indices, triangle lists.
 
-use super::HostShader;
+//!
+//! How the two programs are made, and what is refused: `bitcode::opt::mesh_split`.
+
+use super::{HostShader, HwStage, translate_mesh_for};
 use crate::ShaderError;
 
 /// The register space of the index program's index buffer (`u0`).
-pub const SPLIT_INDEX_SPACE: u32 = 7;
+pub const SPLIT_INDEX_SPACE: u32 = super::bitcode::opt::SPLIT_INDEX_SPACE;
 
 /// A mesh program split into a vertex program and an index program.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +43,52 @@ pub struct MeshSplit {
 /// The VS-split of the mesh program `container` for a pipeline with the
 /// pixel stage `pixel` (as [`super::translate_mesh_for`]). An error when the
 /// split is not provably exact: the host keeps the mesh pipeline.
-pub fn translate_mesh_split(_container: &[u8], _pixel: Option<&[u8]>) -> Result<MeshSplit, ShaderError> {
-    Err(ShaderError::Unsupported { offset: 0, what: "mesh split: not implemented" })
+pub fn translate_mesh_split(container: &[u8], pixel: Option<&[u8]>) -> Result<MeshSplit, ShaderError> {
+    split_of(|| translate_mesh_for(container, pixel)).map(|(_, split)| split)
+}
+
+/// [`translate_mesh_split`] of the mesh program as [`super::translate`] makes it
+/// (every output kept: no pixel stage to cut them for), with that translation.
+pub fn split_mesh_program(container: &[u8]) -> Result<(HostShader, MeshSplit), ShaderError> {
+    split_of(|| super::translate(container))
+}
+
+fn split_of(translate: impl FnOnce() -> Result<HostShader, ShaderError>) -> Result<(HostShader, MeshSplit), ShaderError> {
+    let (ms, splits) = super::shader::splitting(translate);
+    let ms = ms?;
+    if ms.stage != HwStage::Ms {
+        return Err(refused("not a mesh program"));
+    }
+    let (_, _, split) = splits
+        .into_iter()
+        .rev()
+        .find(|(dxil, ..)| *dxil == ms.dxil)
+        .ok_or(refused("the translation was not split"))?;
+    let split = split.map_err(refused)?;
+    let stage = |stage, dxil| HostShader { stage, dxil, ..ms.clone() };
+    let split = MeshSplit {
+        vs: stage(HwStage::Vs, split.vs),
+        index_cs: stage(HwStage::Cs, split.cs),
+        lanes: split.lanes,
+        max_prims: split.max_prims,
+    };
+    Ok((ms, split))
+}
+
+/// A key of the computation of the position (and depth) outputs of the mesh
+/// program in `container` (as [`super::translate`] makes it): a hash of what
+/// their stores need, by operation and type down to constants, inputs and
+/// memory reads, before the clean-up. Two programs that compute their
+/// positions by the same operations from the same inputs have the same key,
+/// whether or not they split; programs that differ only in branches may share
+/// one (a key groups more programs, never fewer). None: not a mesh program,
+/// one that does not translate, or one that stores no position.
+pub fn mesh_position_class(container: &[u8]) -> Option<[u8; 32]> {
+    let (ms, splits) = super::shader::splitting(|| super::translate(container));
+    let ms = ms.ok()?;
+    splits.into_iter().rev().find(|(dxil, ..)| *dxil == ms.dxil).and_then(|(_, class, _)| class)
+}
+
+fn refused(what: &'static str) -> ShaderError {
+    ShaderError::Unsupported { offset: 0, what }
 }
