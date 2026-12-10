@@ -21,8 +21,8 @@
 //! data. Then the title's own dispatch runs as recorded.
 //!
 //! A program is timed only where the live translation is the pack's
-//! reference: the same interface digest
-//! (`larp_shader::emit::HostShader::interface_digest`) and the same DXIL
+//! reference: the same interface digest ([`interface_digest`], as
+//! `larp-tune` computes it) and the same DXIL
 //! bytes as `dxil/<reference>.dxil`. Each command of a listed program that
 //! is not timed gets a `skip` line saying why.
 //!
@@ -230,6 +230,18 @@ pub(crate) fn present() {
     }
 }
 
+/// Everything the host binds for a translation, all but its DXIL, as 16 hex
+/// digits: FNV-1a 64 of the debug form of the `HostShader` with its DXIL
+/// emptied. The generator's `HostShader::interface_digest`
+/// (`gtasix/SCR-1651/knobs-b13`) computes the same; it is not taken from
+/// there because a change to `larp-shader`'s sources changes the
+/// translation cache's key (`crate::shader_cache`), and the lane must run
+/// on the live build's warm cache.
+pub(crate) fn interface_digest(host: &larp_shader::emit::HostShader) -> String {
+    let bare = larp_shader::emit::HostShader { dxil: Vec::new(), ..host.clone() };
+    plan::fnv16(format!("{bare:?}").as_bytes())
+}
+
 // ----------------------------------------------------------------------------
 // One dispatch.
 
@@ -316,7 +328,7 @@ pub(crate) fn dispatch(list: &HostList, d: Dispatch<'_>) {
     let root = d.p.root.as_raw() as usize;
     let live = std::ptr::from_ref(t) as usize;
     if lane.made.get(&program).is_none_or(|m| m.root != root || m.live != live) {
-        let made = if t.host.interface_digest() == entry.interface {
+        let made = if interface_digest(&t.host) == entry.interface {
             make(lane, &entry, &t.host.dxil, &d.p.root)
         } else {
             Err("interface differs from the pack's (another translator or a fallback pipeline)".to_owned())

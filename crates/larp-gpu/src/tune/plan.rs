@@ -629,6 +629,12 @@ pub(crate) fn hash16(hasher: &blake3::Hasher) -> String {
     })
 }
 
+/// FNV-1a 64 of `bytes`, as 16 hex digits.
+pub(crate) fn fnv16(bytes: &[u8]) -> String {
+    let h = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+    format!("{h:016x}")
+}
+
 /// Nanoseconds between two card timestamps at `frequency` ticks a second.
 pub(crate) fn ticks_ns(begin: u64, end: u64, frequency: u64) -> Option<u64> {
     let ticks = end.checked_sub(begin)?;

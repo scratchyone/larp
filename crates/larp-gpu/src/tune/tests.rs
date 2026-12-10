@@ -274,3 +274,31 @@ fn lines_are_the_packs_format() {
     assert_eq!(ticks_ns(3000, 1000, 1), None);
     assert_eq!(ticks_ns(0, 1, 0), None);
 }
+
+#[test]
+fn interface_digest_is_fnv1a_of_the_shader_less_its_dxil() {
+    assert_eq!(fnv16(b""), "cbf29ce484222325");
+    assert_eq!(fnv16(b"a"), "af63dc4c8601ec8c");
+    let a = larp_shader::emit::HostShader {
+        stage: larp_shader::HwStage::Cs,
+        dxil: vec![1, 2, 3],
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: vec![3],
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    };
+    let b = larp_shader::emit::HostShader { dxil: vec![9; 40], ..a.clone() };
+    let bare = larp_shader::emit::HostShader { dxil: Vec::new(), ..a.clone() };
+    assert_eq!(super::interface_digest(&a), super::interface_digest(&b));
+    assert_eq!(super::interface_digest(&a), fnv16(format!("{bare:?}").as_bytes()));
+    let c = larp_shader::emit::HostShader { root_srvs: vec![4], ..a.clone() };
+    assert_ne!(super::interface_digest(&a), super::interface_digest(&c));
+}
