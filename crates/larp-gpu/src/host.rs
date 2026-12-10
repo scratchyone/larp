@@ -16844,6 +16844,9 @@ pub(crate) struct PresentPlane {
 }
 
 struct Presenter {
+    /// The swap chain's own queue, where it has one ([`PresentQueue`]).
+    /// First, so it is dropped (and idle) before the swap chain.
+    present_queue: Option<PresentQueue>,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -16858,8 +16861,6 @@ struct Presenter {
     ahead: Vec<(HostList, u64, Option<crate::planes::Composer>, crate::slfg::Hudless)>,
     hwnd: HWND,
     meter: Meter,
-    /// The swap chain's own queue, where it has one ([`PresentQueue`]).
-    present_queue: Option<PresentQueue>,
 }
 
 /// The direct queue the swap chain was made on where it is not the title's
@@ -16886,9 +16887,19 @@ impl PresentQueue {
         // SAFETY: our fence; a null event blocks until the value is reached.
         unsafe {
             if self.fence.GetCompletedValue() < self.presented {
-                let _ = self.fence.SetEventOnCompletion(self.presented, HANDLE::default());
+                if let Err(e) = self.fence.SetEventOnCompletion(self.presented, HANDLE::default()) {
+                    tracing::warn!(error = %e, "present queue: could not wait for its last Present");
+                }
             }
         }
+    }
+}
+
+impl Drop for PresentQueue {
+    /// Whatever drops the presenter (a window change, shutdown): its queue's
+    /// presents have run before the swap chain goes.
+    fn drop(&mut self) {
+        self.idle();
     }
 }
 
