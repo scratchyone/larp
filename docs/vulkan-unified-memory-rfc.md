@@ -377,3 +377,57 @@ live sparse-bind and placed-map tests. It has run end to end on lavapipe, both
 natively and as the Windows build under Wine. It has not run on the RTX 5070 Ti
 yet.
 
+
+## 8. Register pressure (the 5070 Ti run, and the optimizer)
+
+The 5070 Ti run of the section 7.4 probe compiled the first 200 wave32 programs both ways.
+The SPIR-V path came out at a median of 128 registers per lane, against 80 for the DXIL
+path. It used fewer registers on 10 programs and more on 124. Branch
+`moonshot/vulkan-spirv-optimizer` changes only `larp-spirv` (and the probe).
+
+### 8.1 Where the registers went
+
+Most of the excess came from joins the emitter made, not from work the program does:
+- **Loop-carried copies.** A value made in a loop's body and read only inside the loop
+  still got a loop-header phi. The merge of its block's reached-`if` kept the old value
+  for lanes that skipped the block. One program's loop carried 282 such phis.
+- **Dead IR phis.** larp-shader's IR keeps a phi for every register a loop or join
+  changes, read or not. Each one was set on every edge and carried round.
+- **Uniform values made divergent.** Each block closed its reached-`if` before the
+  blocks it dominates. So a scalar value loaded under a divergent branch (a descriptor
+  the console keeps in SGPRs) reached its later readers only through a phi at a
+  divergent merge, which the driver must treat as per-lane.
+
+### 8.2 What the emitter does now
+
+- A block's `if` stays open over the blocks it dominates (dominator-tree order within
+  each loop). The blocks after a loop that something in the loop dominates are emitted
+  right after it.
+- At a join that is still made, lanes that skipped the defining block carry `OpUndef`.
+  This applies when nothing outside the defining block's innermost loop reads the value.
+- A phi's value starts each trip round a loop as `OpUndef` when only that loop reads it.
+- Phis that nothing but dead phis read are not set on any edge.
+- `opt.rs`: single-valued phis fold to their value, then everything nothing reads is
+  removed.
+
+### 8.3 Measured (no card yet)
+
+| | Stage 2 | Optimizer |
+| --- | ---: | ---: |
+| Translated, `spirv-val` vulkan1.3 | 1,388 / 1,388 | 1,388 / 1,388 |
+| Function instructions, all 1,388 | 79.0 M | **57.6 M** |
+| ACO VGPRs, sum over the card's 200 (DXIL path: 24,112) | 29,904 | **22,008** |
+| … programs at or below the DXIL path | 55 | **141** |
+| … programs spilling VGPRs | 54 | **0** |
+
+ACO numbers come from Mesa's RADV on a null GFX1201 device, with the probe's own
+pipelines and statistics. On Stage 2's build they track the 5070 Ti's register counts
+(Pearson 0.96, Spearman 0.97, over the 200). They are a proxy until the card runs again.
+
+A differential run on lavapipe executed both builds of each of the 108 translated
+programs that use no images, with four random title memories each. All the title memory
+they wrote was the same, except:
+- one program whose results differ only in the sign of NaNs, which IEEE leaves open;
+- one run where both builds faulted at wild addresses.
+
+`spirv-opt -O` on top cuts the ACO sum by 1.5% more, and no program gets worse.
