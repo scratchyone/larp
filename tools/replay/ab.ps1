@@ -62,36 +62,7 @@ param(
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 
-function Fail([string]$why) {
-    Write-Output "FAIL $why"
-    exit 1
-}
-
-function Get-Field($obj, [string]$name, $default) {
-    if ($null -ne $obj -and ($obj.PSObject.Properties.Name -contains $name) -and $null -ne $obj.$name) { return $obj.$name }
-    return $default
-}
-
-function Get-EnvMap($obj) {
-    $map = [ordered]@{}
-    if ($null -eq $obj) { return $map }
-    foreach ($p in $obj.PSObject.Properties) { $map[$p.Name] = $p.Value }
-    return $map
-}
-
-function Get-Sha256([string]$path) {
-    return (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
-}
-
-function Test-Stop {
-    # Rachel is playing, or a run shows a window: stop now.
-    $game = @(Get-Process -Name 'PlayGTAVI' -ErrorAction SilentlyContinue)
-    if ($game.Count -gt 0) { return 'PlayGTAVI.exe is running' }
-    return $null
-}
-
-# Secrets never reach a run.
-$SecretPattern = '(?i)(_API_KEY|_TOKEN|_SECRET|_PASSWORD|SSH_KEY)$'
+. (Join-Path $PSScriptRoot 'replaylib.ps1')
 
 try {
     $m = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
@@ -165,10 +136,7 @@ foreach ($arm in 'A', 'B') {
 
 # Every variable either arm sets: a run sets its own and removes the rest.
 $touched = @($armInfo['A'].env.Keys) + @($armInfo['B'].env.Keys) | Sort-Object -Unique
-foreach ($k in @([Environment]::GetEnvironmentVariables('Process').Keys)) {
-    if ($k -match $SecretPattern) { [Environment]::SetEnvironmentVariable($k, $null, 'Process') }
-}
-[Environment]::SetEnvironmentVariable('LARP_ENGINE_DLL', $null, 'Process')
+Clear-Secrets
 
 $golden = Join-Path $capture 'golden'
 $hasGolden = Test-Path -LiteralPath (Join-Path $golden 'oracle.tsv') -PathType Leaf
@@ -190,41 +158,6 @@ $runs = @()
 $warmed = @()
 $stopAll = $null
 
-function Start-Larp([string]$bin, [string[]]$arguments, [string]$log) {
-    $exe = Join-Path $bin 'larp.exe'
-    $quoted = $arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
-    $sp = @{ FilePath = $exe; ArgumentList = $quoted; WorkingDirectory = $bin; PassThru = $true
-              RedirectStandardOutput = "$log.out.txt"; RedirectStandardError = "$log.err.txt" }
-    if ($PSVersionTable.PSEdition -ne 'Core' -or $IsWindows) { $sp.WindowStyle = 'Hidden' }  # (Linux: its own tests)
-    $p = Start-Process @sp
-    $null = $p.Handle  # keeps the exit code readable in 5.1
-    return $p
-}
-
-function Wait-Larp($p, [int]$seconds) {
-    # 'exit', 'timeout' or the reason everything stops.
-    $deadline = (Get-Date).AddSeconds($seconds)
-    while (-not $p.WaitForExit(1000)) {
-        $why = Test-Stop
-        if (-not $why) {
-            $p.Refresh()
-            if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $why = "run PID $($p.Id) showed a window" }
-        }
-        if ($why) {
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-            $p.WaitForExit(10000) | Out-Null
-            return $why
-        }
-        if ((Get-Date) -gt $deadline) {
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-            $p.WaitForExit(10000) | Out-Null
-            return 'timeout'
-        }
-    }
-    $p.WaitForExit()
-    return 'exit'
-}
-
 foreach ($step in $plan) {
     $arm = $step[0]; $i = $step[1]
     $isWarm = $step.Count -gt 2
@@ -234,11 +167,7 @@ foreach ($step in $plan) {
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $info = $armInfo[$arm]
-    foreach ($k in $touched) {
-        $v = $null
-        if ($info.env.Contains($k) -and $null -ne $info.env[$k]) { $v = [string]$info.env[$k] }
-        [Environment]::SetEnvironmentVariable($k, $v, 'Process')
-    }
+    Set-RunEnv $touched $info.env
     $arguments = @('replay', $capture, "--out=$dir", '--repeat=1')
     if ($Frames) { $arguments += "--frames=$Frames" }
     $started = Get-Date
@@ -305,32 +234,29 @@ if ($NoVerdict) {
 }
 
 # The verdict: python next to this script; Windows python, else WSL's.
-$verdictPy = Join-Path $PSScriptRoot 'abverdict.py'
-$cmd = $null
-if ($Python) { $cmd = @($Python) }
-elseif (Get-Command py -ErrorAction SilentlyContinue) { $cmd = @('py', '-3') }
-elseif (Get-Command python -ErrorAction SilentlyContinue) { $cmd = @('python') }
-elseif (Get-Command python3 -ErrorAction SilentlyContinue) { $cmd = @('python3') }
-function To-Wsl([string]$p) { $full = [IO.Path]::GetFullPath($p); return '/mnt/' + $full.Substring(0, 1).ToLowerInvariant() + ($full.Substring(2) -replace '\\', '/') }
-if ($cmd) {
-    $vargs = @($verdictPy, $Out)
-} elseif (Get-Command wsl -ErrorAction SilentlyContinue) {
-    $cmd = @('wsl', '-e', 'python3')
-    $vargs = @((To-Wsl $verdictPy), (To-Wsl $Out))
-} else {
+$py = Find-Python $Python
+if (-not $py) {
     Write-Output "DONE $Out runs=$($runs.Count) failed=$failed verdict=none (no python; run abverdict.py $Out)"
     exit 0
 }
-$exe = $cmd[0]
-$rest = @($cmd | Select-Object -Skip 1) + $vargs
-$ErrorActionPreference = 'Continue'  # 5.1 turns a native program's stderr into errors
-$vout = & $exe @rest 2>&1
-$vcode = $LASTEXITCODE
-$ErrorActionPreference = 'Stop'
-$vout | ForEach-Object { Write-Output "$_" }
-if ($vcode -ne 0) { Fail "abverdict exited $vcode ($Out)" }
-$line = @($vout | Where-Object { "$_" -like 'abverdict:*' } | Select-Object -Last 1)
+$v = Invoke-Python $py (Join-Path $PSScriptRoot 'abverdict.py') @("@$Out")
+$v.out | ForEach-Object { Write-Output $_ }
+if ($v.code -ne 0) { Fail "abverdict exited $($v.code) ($Out)" }
+$line = @($v.out | Where-Object { "$_" -like 'abverdict:*' } | Select-Object -Last 1)
 $summary = if ($line) { ("$($line[0])" -replace '^abverdict:\s*', '' -replace ';.*$', '') } else { '?' }
-if ($failed -gt 0) { Fail "$failed of $($runs.Count) runs failed; $Out $summary" }
-Write-Output "DONE $Out runs=$($runs.Count) failed=0 $summary"
+
+# Correctness (HOME-3152's oracle.py): B's first run against A's under the manifest's tier, A's second
+# run as A's own determinism; no probe or bisect here (tools/replay/oracle.ps1 does those).
+$correct = 'correctness=none'
+if ($okA.Count -ge 1 -and $okB.Count -ge 1) {
+    $tier = [string](Get-Field $m 'tier' 'exact')
+    $cargs = @('verdict', '--capture', "@$capture", '--base', "@$($okA[0].dir)", '--cand', "@$($okB[0].dir)", '--tier', $tier, '--out', "@$(Join-Path $Out 'correctness')")
+    if ($okA.Count -ge 2) { $cargs += @('--base2', "@$($okA[1].dir)") }
+    $c = Invoke-Python $py (Join-Path $PSScriptRoot 'oracle.py') $cargs
+    $c.out | ForEach-Object { Write-Output $_ }
+    $cl = @($c.out | Where-Object { "$_" -like 'oracle verdict:*' } | Select-Object -Last 1)
+    $correct = if ($c.code -eq 0 -and $cl) { 'correctness=' + ("$($cl[0])" -replace '^oracle verdict:\s*', '') } else { "correctness=error($($c.code))" }
+}
+if ($failed -gt 0) { Fail "$failed of $($runs.Count) runs failed; $Out $summary $correct" }
+Write-Output "DONE $Out runs=$($runs.Count) failed=0 $summary $correct"
 exit 0

@@ -133,6 +133,12 @@ pub(crate) fn frame_presented() {
         tracing::warn!("replay: something showed the window; hidden again");
     }
     super::bench::presented();
+    super::probe::presented(frame() - 1);
+}
+
+/// The frame being played: presents played so far.
+pub(crate) fn frame() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
 }
 
 thread_local! {
@@ -287,7 +293,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
             }
             continue;
         }
-        if skip.skipped(r) {
+        if skip.skipped(r) || super::probe::skip(r) {
             continue;
         }
         // References: the title also counts them in its inlined code (the
