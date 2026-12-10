@@ -103,6 +103,10 @@ impl Drop for Inner {
             for l in self.set_layouts {
                 self.device.destroy_descriptor_set_layout(l, None);
             }
+            if let Some(t) = self.title.take() {
+                self.device.destroy_pipeline_layout(t.layout, None);
+                self.device.destroy_descriptor_set_layout(t.set, None);
+            }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
@@ -1974,7 +1978,14 @@ impl Device for VkDevice {
 
     fn wait_idle(&self) -> Result<()> {
         // Hold every queue's lock: vkDeviceWaitIdle needs them all.
-        let locks: Vec<_> = self.inner.queues.iter().map(|q| q.lock.lock().unwrap()).collect();
+        // Kinds may share one queue (lavapipe): lock each slot once.
+        let mut slots: Vec<&Arc<QueueSlot>> = Vec::new();
+        for q in &self.inner.queues {
+            if !slots.iter().any(|s| Arc::ptr_eq(s, q)) {
+                slots.push(q);
+            }
+        }
+        let locks: Vec<_> = slots.iter().map(|q| q.lock.lock().unwrap()).collect();
         let r = unsafe { self.inner.device.device_wait_idle() };
         drop(locks);
         Ok(r?)
