@@ -631,6 +631,7 @@ impl VkDevice {
         let mut e12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .timeline_semaphore(true)
+            .draw_indirect_count(f12.draw_indirect_count == vk::TRUE)
             .descriptor_indexing(f12.descriptor_indexing == vk::TRUE)
             .runtime_descriptor_array(true)
             .shader_sampled_image_array_non_uniform_indexing(f12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE)
