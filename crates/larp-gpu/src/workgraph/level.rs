@@ -77,6 +77,8 @@ pub(crate) fn enabled() -> bool {
 /// A program's node, ready for graphs.
 struct Program {
     id: u32,
+    /// Its pipeline's name, for the verify line.
+    name: Arc<str>,
     /// The `lib_6_8` node library.
     library: Vec<u8>,
     local: ID3D12RootSignature,
@@ -136,6 +138,23 @@ struct State {
     graphs: HashMap<(Vec<u32>, u8), Seen>,
     jobs: Option<Sender<Job>>,
     stats: Stats,
+    /// Programs whose graph result differed from their dispatches'
+    /// (`LARP_FRAMEC_WG_VERIFY`): never in a graph again this run.
+    blacklist: std::collections::HashSet<u32>,
+    verify: VerifyStats,
+}
+
+#[derive(Default)]
+struct VerifyStats {
+    levels: u64,
+    dispatches: u64,
+    bytes: u64,
+    /// Levels left plain: a write that is not a whole-dword span of a host
+    /// buffer copy (a texture, say), or too much to copy.
+    skipped: u64,
+    /// Mismatched dwords by program: its name and count.
+    mismatches: HashMap<u32, (Arc<str>, u64)>,
+    checked_ranges: u64,
 }
 
 // SAFETY: the pipelines held are only read (their programs' containers and
@@ -281,7 +300,7 @@ fn make_program(id: u32, p: &HostPipeline) -> Option<Program> {
             _ => Param::View,
         }));
         let local = serialize(device, params, &[], D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE)?;
-        Some(Program { id, library, local, params: layout, size: at })
+        Some(Program { id, name: p.name.clone(), library, local, params: layout, size: at })
     }
 }
 
@@ -387,7 +406,12 @@ fn make_graph(programs: &[Arc<Program>], max_grid: [u32; 3]) -> Option<Graph> {
 
 /// A default-heap buffer for unordered access, `size` bytes.
 fn uav_buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
-    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    buffer(device, D3D12_HEAP_TYPE_DEFAULT, size, true)
+}
+
+/// A buffer of `size` bytes in `heap`.
+fn buffer(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, size: u64, uav: bool) -> Option<ID3D12Resource> {
+    let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size,
@@ -396,12 +420,17 @@ fn uav_buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
         MipLevels: 1,
         SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
         ..Default::default()
+    };
+    let state = match heap {
+        D3D12_HEAP_TYPE_READBACK => D3D12_RESOURCE_STATE_COPY_DEST,
+        _ if uav => D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        _ => D3D12_RESOURCE_STATE_COMMON,
     };
     let mut out: Option<ID3D12Resource> = None;
     // SAFETY: plain descriptions.
-    unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut out) }.ok()?;
+    unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out) }.ok()?;
     out
 }
 
@@ -448,7 +477,23 @@ fn worker(rx: Receiver<Job>) {
 #[derive(Default)]
 pub(crate) struct ListArena {
     inner: Mutex<Vec<(ID3D12Resource, u64, *mut u8, u64)>>,
+    /// `LARP_FRAMEC_WG_VERIFY`: the list's mismatch counters and what they
+    /// count.
+    verify: Mutex<Counters>,
 }
+
+/// A list's mismatch counters: a buffer of [`SLOTS`] dwords the compare
+/// adds into, its read-back copy, and the program each used slot counts.
+#[derive(Default)]
+struct Counters {
+    made: Option<(ID3D12Resource, ID3D12Resource, *const u32)>,
+    /// Program of each slot used since the list was cleared.
+    programs: Vec<(u32, Arc<str>)>,
+    /// Buffers the list's verified levels copied to, held until it ran.
+    held: Vec<ID3D12Resource>,
+}
+
+const SLOTS: usize = 1024;
 
 // SAFETY: the mapped pointers are only written under the lock, by the
 // list's recording thread.
@@ -481,9 +526,91 @@ impl ListArena {
         Some((gpu, cpu))
     }
 
-    /// The list ran: its tables go.
+    /// The list ran: its tables go, and what its verified levels counted
+    /// is read.
     pub(crate) fn clear(&self) {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut c = self.verify.lock().unwrap_or_else(|e| e.into_inner());
+        if c.programs.is_empty() {
+            c.held.clear();
+            return;
+        }
+        let Some((_, _, back)) = &c.made else { return };
+        let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+        for (slot, (program, name)) in c.programs.iter().enumerate() {
+            // SAFETY: the read-back buffer of `SLOTS` dwords, mapped whole;
+            // the list's submissions ran.
+            let n = u64::from(unsafe { back.add(slot).read_volatile() });
+            if n > 0 {
+                let e = s.verify.mismatches.entry(*program).or_insert_with(|| (name.clone(), 0));
+                e.1 += n;
+                if s.blacklist.insert(*program) {
+                    tracing::warn!("framec wg verify: {name}: {n} dwords differ between its graph node and its dispatch; no more graphs for it");
+                }
+            }
+        }
+        drop(s);
+        c.programs.clear();
+        c.held.clear();
+    }
+
+    /// A counter slot for `program`, and the counters' buffer: made, and
+    /// zeroed, by the list's first verified level.
+    fn slot(&self, list: &ID3D12GraphicsCommandList, program: &Program) -> Option<(u32, u64)> {
+        let mut c = self.verify.lock().unwrap_or_else(|e| e.into_inner());
+        if c.programs.len() >= SLOTS {
+            return None;
+        }
+        if c.made.is_none() {
+            let device = &crate::host::host()?.device;
+            let counters = buffer(device, D3D12_HEAP_TYPE_DEFAULT, 4 * SLOTS as u64, true)?;
+            let back = buffer(device, D3D12_HEAP_TYPE_READBACK, 4 * SLOTS as u64, false)?;
+            let mut p = std::ptr::null_mut();
+            // SAFETY: a read-back buffer, mapped whole for the run.
+            unsafe { back.Map(0, None, Some(&mut p)) }.ok()?;
+            c.made = Some((counters, back, p.cast()));
+        }
+        let (counters, _, _) = c.made.as_ref()?;
+        if c.programs.is_empty() {
+            // Zeroed from upload memory of the list's.
+            drop(c);
+            let (_, cpu) = self.take(4 * SLOTS as u64)?;
+            let zeros = self.chunk_of(cpu)?;
+            c = self.verify.lock().unwrap_or_else(|e| e.into_inner());
+            let (counters, _, _) = c.made.as_ref()?;
+            // SAFETY: an open list; both buffers live until it ran.
+            unsafe {
+                std::ptr::write_bytes(cpu, 0, 4 * SLOTS);
+                list.CopyBufferRegion(counters, 0, &zeros.0, zeros.1, 4 * SLOTS as u64);
+            }
+        }
+        let (counters, _, _) = c.made.as_ref()?;
+        // SAFETY: a live buffer.
+        let gpu = unsafe { counters.GetGPUVirtualAddress() };
+        c.programs.push((program.id, program.name.clone()));
+        Some(((c.programs.len() - 1) as u32, gpu))
+    }
+
+    /// The upload buffer and offset a pointer [`ListArena::take`] gave lies in.
+    fn chunk_of(&self, cpu: *mut u8) -> Option<(ID3D12Resource, u64)> {
+        let chunks = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        chunks.iter().find_map(|(b, _, base, used)| {
+            let at = (cpu as usize).checked_sub(*base as usize)? as u64;
+            (at < *used).then(|| (b.clone(), at))
+        })
+    }
+
+    fn hold(&self, r: ID3D12Resource) {
+        self.verify.lock().unwrap_or_else(|e| e.into_inner()).held.push(r);
+    }
+
+    fn read_back(&self, list: &ID3D12GraphicsCommandList, slots: std::ops::Range<u32>) {
+        let c = self.verify.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((counters, back, _)) = &c.made {
+            let (at, len) = (u64::from(slots.start) * 4, u64::from(slots.end - slots.start) * 4);
+            // SAFETY: an open list; both buffers live until it ran.
+            unsafe { list.CopyBufferRegion(back, at, counters, at, len) };
+        }
     }
 }
 
@@ -491,14 +618,37 @@ impl ListArena {
 /// `list`, with its tables from `arena`: true if recorded (the list's
 /// heaps, compute root signature and pipeline state are then the graph's),
 /// false if nothing was recorded (the caller records plain dispatches).
-pub(crate) fn launch(list: &ID3D12GraphicsCommandList, arena: &ListArena, nodes: &[Node]) -> bool {
+pub(crate) fn launch(list: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsCommandList7, arena: &ListArena, nodes: &[Node]) -> Launch {
+    let Some((graph, order)) = prepare(nodes) else { return Launch::Plain };
+    if verifying() {
+        return verify_begin(list, list7, arena, &graph, nodes, &order);
+    }
+    if record(list, arena, &graph, nodes, &order) { Launch::Graph } else { Launch::Plain }
+}
+
+/// What [`launch`] recorded.
+pub(crate) enum Launch {
+    /// Nothing: the caller records the level's dispatches.
+    Plain,
+    /// The level, as one work graph launch.
+    Graph,
+    /// The level as a graph whose results were kept aside, the level's
+    /// memory as it was before it: the caller records the dispatches, then
+    /// [`verify_end`] compares.
+    Verify(Verify),
+}
+
+/// The compiled graph for `nodes`, with the nodes in its order; `None` to
+/// record them plain (and why, in the census).
+fn prepare(nodes: &[Node]) -> Option<(Arc<Graph>, Vec<(Arc<Program>, usize)>)> {
     if !enabled() || nodes.len() < FEWEST || nodes.len() > MOST {
-        return false;
+        return None;
     }
     let heaps = [raw(&nodes[0].heaps[0]), raw(&nodes[0].heaps[1])];
     let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
     s.stats.levels += 1;
-    report(&mut s.stats);
+    report(&mut s);
+    let blacklist = s.blacklist.clone();
     // Every node's program, and what does not fit a graph.
     let mut programs: Vec<(Arc<Program>, usize)> = Vec::with_capacity(nodes.len());
     let mut missing = false;
@@ -508,7 +658,7 @@ pub(crate) fn launch(list: &ID3D12GraphicsCommandList, arena: &ListArena, nodes:
             || n.groups.contains(&0)
         {
             s.stats.not_fit += 1;
-            return false;
+            return None;
         }
         let key = Arc::as_ptr(&n.pipeline) as usize;
         let jobs = s.jobs.clone();
@@ -518,42 +668,46 @@ pub(crate) fn launch(list: &ID3D12GraphicsCommandList, arena: &ListArena, nodes:
             }
             (Arc::clone(&n.pipeline), Made::Pending)
         }) {
-            (_, Made::Ready(p)) => programs.push((Arc::clone(p), i)),
+            (_, Made::Ready(p)) if !blacklist.contains(&p.id) => programs.push((Arc::clone(p), i)),
+            (_, Made::Ready(_)) => {
+                s.stats.no_program += 1;
+                return None;
+            }
             (_, Made::Pending) => missing = true,
             (_, Made::Never) => {
                 s.stats.no_program += 1;
-                return false;
+                return None;
             }
         }
     }
     if missing {
         s.stats.pending += 1;
-        return false;
+        return None;
     }
     // The structure: the programs in order of their ids (the level's order
     // is free: no two of its dispatches have a hazard).
     programs.sort_by_key(|(p, i)| (p.id, *i));
     let Some(class) = nodes.iter().map(|n| grid_class(n.groups)).try_fold(0u8, |c, g| g.map(|k| c.max(k))) else {
         s.stats.not_fit += 1;
-        return false;
+        return None;
     };
     let key = (programs.iter().map(|(p, _)| p.id).collect::<Vec<_>>(), class);
     if !s.graphs.contains_key(&key) {
         if s.graphs.len() >= MOST_GRAPHS {
             s.stats.not_fit += 1;
-            return false;
+            return None;
         }
         s.graphs.insert(key.clone(), Seen::default());
     }
     let jobs = s.jobs.clone();
-    let Some(seen) = s.graphs.get_mut(&key) else { return false };
+    let Some(seen) = s.graphs.get_mut(&key) else { return None };
     seen.count += 1;
     let graph = match &seen.made {
         Some(Made::Ready(g)) => Arc::clone(g),
-        Some(Made::Never) => return false,
+        Some(Made::Never) => return None,
         Some(Made::Pending) => {
             s.stats.pending += 1;
-            return false;
+            return None;
         }
         None => {
             if seen.count >= RECUR {
@@ -563,13 +717,13 @@ pub(crate) fn launch(list: &ID3D12GraphicsCommandList, arena: &ListArena, nodes:
                 }
             }
             s.stats.pending += 1;
-            return false;
+            return None;
         }
     };
     s.stats.launched += 1;
     s.stats.dispatches += nodes.len() as u64;
     drop(s);
-    record(list, arena, &graph, nodes, &programs)
+    Some((graph, programs))
 }
 
 fn raw<T: Interface>(o: &Option<T>) -> usize {
@@ -639,8 +793,250 @@ fn record(list: &ID3D12GraphicsCommandList, arena: &ListArena, graph: &Graph, no
     true
 }
 
+pub(crate) fn verifying() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FRAMEC_WG_VERIFY").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("framec wg: LARP_FRAMEC_WG_VERIFY=1, every graph level is run plain as well and compared; the plain result is kept");
+        }
+        on
+    })
+}
+
+/// A written range of a verified level: the host buffer copy it lies in,
+/// its offset there and GPU address, its bytes, where it is kept aside, and
+/// the counter it is compared into.
+struct Range {
+    buffer: ID3D12Resource,
+    offset: u64,
+    gpu: u64,
+    len: u64,
+    aside: u64,
+    slot: u32,
+}
+
+/// A level being verified ([`Launch::Verify`]).
+pub(crate) struct Verify {
+    ranges: Vec<Range>,
+    /// The graph's results, kept aside.
+    results: ID3D12Resource,
+    counters: u64,
+    slots: std::ops::Range<u32>,
+    dispatches: u64,
+}
+
+/// The most bytes a level's writes may be for it to be verified.
+const MOST_VERIFIED: u64 = 64 << 20;
+
+/// One barrier over all memory, between copies and compute work on the
+/// same buffers.
+fn barrier_all(list7: &ID3D12GraphicsCommandList7) {
+    let access = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE
+        | D3D12_BARRIER_ACCESS_COPY_DEST
+        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+    let global = [D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: access,
+        AccessAfter: access,
+    }];
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: global.as_ptr() },
+    };
+    // SAFETY: an open list; the group points at `global`.
+    unsafe { list7.Barrier(&[group]) };
+}
+
+/// The level's writes, each in a host buffer copy: `None` (the level stays
+/// plain) if a write is not a dword-aligned span of one copy.
+fn written(nodes: &[Node], order: &[(Arc<Program>, usize)], arena: &ListArena, list: &ID3D12GraphicsCommandList) -> Option<(Vec<Range>, u64)> {
+    let mut ranges: Vec<Range> = Vec::new();
+    let mut counters = 0;
+    let mut aside = 0u64;
+    for (program, i) in order {
+        for &(start, end) in &nodes[*i].writes {
+            let len = end.checked_sub(start)?;
+            if len == 0 || start % 4 != 0 || len % 4 != 0 {
+                return None;
+            }
+            let copy = crate::shadow::find(start, len)?;
+            if copy.left(start) < len {
+                return None;
+            }
+            let gpu = copy.gpu(start);
+            let buffer = copy.buffer.clone();
+            // SAFETY: a live buffer.
+            let offset = gpu.checked_sub(unsafe { buffer.GetGPUVirtualAddress() })?;
+            if ranges.iter().any(|r| r.gpu == gpu && r.len == len) {
+                continue;
+            }
+            aside += len.next_multiple_of(256);
+            if aside > MOST_VERIFIED {
+                return None;
+            }
+            let (slot, at) = arena.slot(list, program)?;
+            counters = at;
+            ranges.push(Range { buffer, offset, gpu, len, aside: aside - len.next_multiple_of(256), slot });
+        }
+    }
+    (!ranges.is_empty()).then_some((ranges, counters))
+}
+
+/// Records, for `nodes`: their writes kept aside (as before the level), the
+/// graph, its results kept aside, and the writes put back as before; the
+/// caller then records the dispatches plain and [`verify_end`].
+fn verify_begin(
+    list: &ID3D12GraphicsCommandList,
+    list7: &ID3D12GraphicsCommandList7,
+    arena: &ListArena,
+    graph: &Graph,
+    nodes: &[Node],
+    order: &[(Arc<Program>, usize)],
+) -> Launch {
+    let skip = || {
+        state().lock().unwrap_or_else(|e| e.into_inner()).verify.skipped += 1;
+        Launch::Plain
+    };
+    let Some((ranges, counters)) = written(nodes, order, arena, list) else { return skip() };
+    let Some(device) = crate::host::host().map(|h| &h.device) else { return skip() };
+    let size = ranges.iter().map(|r| r.aside + r.len.next_multiple_of(256)).max().unwrap_or(256);
+    let (Some(before), Some(results)) =
+        (buffer(device, D3D12_HEAP_TYPE_DEFAULT, size, false), buffer(device, D3D12_HEAP_TYPE_DEFAULT, size, false))
+    else {
+        return skip();
+    };
+    let first = ranges.iter().map(|r| r.slot).min().unwrap_or(0);
+    let end = ranges.iter().map(|r| r.slot).max().unwrap_or(0) + 1;
+    // SAFETY: an open list; every buffer is live until the list ran (the
+    // copies are held by the shadow table and the list, ours by the arena).
+    unsafe {
+        barrier_all(list7);
+        for r in &ranges {
+            list.CopyBufferRegion(&before, r.aside, &r.buffer, r.offset, r.len);
+        }
+        barrier_all(list7);
+    }
+    if !record(list, arena, graph, nodes, order) {
+        // Nothing launched: the level's memory is as it was.
+        return skip();
+    }
+    // SAFETY: as above.
+    unsafe {
+        barrier_all(list7);
+        for r in &ranges {
+            list.CopyBufferRegion(&results, r.aside, &r.buffer, r.offset, r.len);
+        }
+        barrier_all(list7);
+        for r in &ranges {
+            list.CopyBufferRegion(&r.buffer, r.offset, &before, r.aside, r.len);
+        }
+        barrier_all(list7);
+    }
+    arena.hold(before);
+    arena.hold(results.clone());
+    Launch::Verify(Verify { ranges, results, counters, slots: first..end, dispatches: nodes.len() as u64 })
+}
+
+/// After the level's plain dispatches: compares the graph's results with
+/// theirs, word for word, into the list's counters (read when the list ran).
+pub(crate) fn verify_end(list: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsCommandList7, arena: &ListArena, v: Verify) {
+    let Some(compare) = compare() else { return };
+    barrier_all(list7);
+    // SAFETY: an open list; the compare's root signature and pipeline live
+    // for the run; the buffers are held until the list ran.
+    unsafe {
+        list.SetComputeRootSignature(&compare.0);
+        list.SetPipelineState(&compare.1);
+        let results = v.results.GetGPUVirtualAddress();
+        for r in &v.ranges {
+            let words = r.len / 4;
+            let mut done = 0u64;
+            while done < words {
+                let n = (words - done).min(64 * 65535);
+                let k = [n as u32, r.slot];
+                list.SetComputeRoot32BitConstants(0, 2, k.as_ptr().cast(), 0);
+                list.SetComputeRootShaderResourceView(1, results + r.aside + 4 * done);
+                list.SetComputeRootShaderResourceView(2, r.gpu + 4 * done);
+                list.SetComputeRootUnorderedAccessView(3, v.counters);
+                list.Dispatch(n.div_ceil(64) as u32, 1, 1);
+                done += n;
+            }
+        }
+    }
+    barrier_all(list7);
+    arena.read_back(list, v.slots.clone());
+    let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+    s.verify.levels += 1;
+    s.verify.dispatches += v.dispatches;
+    s.verify.bytes += v.ranges.iter().map(|r| r.len).sum::<u64>();
+    s.verify.checked_ranges += v.ranges.len() as u64;
+}
+
+/// The compare: word `i` of the two root views differs: count it in
+/// counter `slot`.
+fn compare() -> Option<&'static (ID3D12RootSignature, ID3D12PipelineState)> {
+    struct Compare((ID3D12RootSignature, ID3D12PipelineState));
+    // SAFETY: D3D12 root signatures and pipelines are free-threaded.
+    unsafe impl Send for Compare {}
+    // SAFETY: as above.
+    unsafe impl Sync for Compare {}
+    static MADE: OnceLock<Option<Compare>> = OnceLock::new();
+    const SOURCE: &str = "
+        cbuffer K : register(b0) { uint words; uint slot; };
+        ByteAddressBuffer a : register(t0);
+        ByteAddressBuffer b : register(t1);
+        RWByteAddressBuffer counts : register(u0);
+        [numthreads(64, 1, 1)]
+        void main(uint3 id : SV_DispatchThreadID) {
+            if (id.x < words && a.Load(id.x * 4) != b.Load(id.x * 4)) {
+                uint was;
+                counts.InterlockedAdd(slot * 4, 1, was);
+            }
+        }";
+    MADE.get_or_init(|| {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::core::s;
+        let device = &crate::host::host()?.device;
+        let mut code: Option<ID3DBlob> = None;
+        // SAFETY: the source and names live through the call.
+        unsafe {
+            D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("wgverify"), None, None, s!("main"), s!("cs_5_0"), 0, 0, &mut code, None)
+        }
+        .ok()?;
+        let code = code?;
+        let root = crate::host::root_signature_from_params(
+            device,
+            &[
+                crate::host::root_param_constants(0, 2),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            ],
+        )
+        .ok()?;
+        // SAFETY: the blob's own bytes.
+        let pso: ID3D12PipelineState = unsafe {
+            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                ..Default::default()
+            })
+        }
+        .ok()?;
+        Some(Compare((root, pso)))
+    })
+    .as_ref()
+    .map(|c| &c.0)
+}
+
 /// The census line, every ten seconds.
-fn report(stats: &mut Stats) {
+fn report(st: &mut State) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
@@ -653,7 +1049,23 @@ fn report(stats: &mut Stats) {
         return;
     }
     *last = Some(now);
-    let t = std::mem::take(stats);
+    if verifying() {
+        let v = std::mem::take(&mut st.verify);
+        let mut worst: Vec<_> = v.mismatches.values().cloned().collect();
+        worst.sort_by(|a, b| b.1.cmp(&a.1));
+        let names: Vec<String> = worst.iter().take(8).map(|(n, c)| format!("{n}: {c}")).collect();
+        tracing::info!(
+            "framec wg verify, over {secs:.1} s: {} levels ({} dispatches, {} ranges, {} bytes) run as graph and plain and compared; \
+             {} levels left plain (a write not in a host buffer copy, or too large); mismatched dwords by program: [{}]",
+            v.levels,
+            v.dispatches,
+            v.checked_ranges,
+            v.bytes,
+            v.skipped,
+            names.join(", "),
+        );
+    }
+    let t = std::mem::take(&mut st.stats);
     let per = |n: u64| n as f64 / secs;
     tracing::info!(
         "framec wg (LARP_FRAMEC_WG), per second over {secs:.1} s: {:.0} levels, {:.0} launched as graphs ({:.0} dispatches); \

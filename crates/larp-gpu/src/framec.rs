@@ -53,6 +53,9 @@ pub(crate) struct Node {
     /// More groups in x than the host runs in one dispatch: run in parts,
     /// the base of each in this root constant (parameter, dword).
     pub(crate) parts: Option<(u32, u32)>,
+    /// The title memory it writes, with `LARP_FRAMEC_WG_VERIFY` (for the
+    /// work graph backend's check of a level against its dispatches).
+    pub(crate) writes: Vec<crate::render_graph::Span>,
 }
 
 /// What the host list has set, as the windows recorded it.
@@ -85,10 +88,31 @@ impl LevelSink<Node, Global> for Plain<'_> {
     fn level(&mut self, nodes: &[Node]) {
         // `LARP_FRAMEC_WG`: the level as one work graph launch where one is
         // compiled; it leaves the heaps, root signature and pipeline unknown.
-        if crate::workgraph::level::launch(self.list, self.wg, nodes) {
+        // With `LARP_FRAMEC_WG_VERIFY` the dispatches run after it as well,
+        // on the memory as it was, and the two are compared after them.
+        use crate::workgraph::level::{Launch, launch, verify_end};
+        let verify = match launch(self.list, self.list7, self.wg, nodes) {
+            Launch::Graph => {
+                *self.real = Real::default();
+                return;
+            }
+            Launch::Verify(v) => {
+                *self.real = Real::default();
+                Some(v)
+            }
+            Launch::Plain => None,
+        };
+        self.plain(nodes);
+        if let Some(v) = verify {
+            verify_end(self.list, self.list7, self.wg, v);
             *self.real = Real::default();
-            return;
         }
+    }
+}
+
+impl Plain<'_> {
+    /// Records `nodes` as one dispatch each.
+    fn plain(&mut self, nodes: &[Node]) {
         let l = self.list;
         let real = &mut *self.real;
         for n in nodes {
@@ -199,7 +223,10 @@ impl Sched {
     }
 
     /// Holds a dispatch with `access`, grouped by `group`.
-    pub(crate) fn hold(&self, access: &Access, group: u64, node: Node) {
+    pub(crate) fn hold(&self, access: &Access, group: u64, mut node: Node) {
+        if crate::workgraph::level::verifying() {
+            node.writes = access.writes.clone();
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.window.dispatch(access, group, node);
         self.holds.store(true, Ordering::Relaxed);

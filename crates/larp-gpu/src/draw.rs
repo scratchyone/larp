@@ -3907,6 +3907,7 @@ impl State {
             args,
             groups,
             parts: p.group_base,
+            writes: Vec::new(),
         };
         sched.hold(&access, p.pso.as_raw() as u64, node);
         list.note_gpu_work();
