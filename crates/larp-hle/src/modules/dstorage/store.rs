@@ -14,11 +14,24 @@
 //! `index.bin`, one fixed record per entry (key, where its data record
 //! starts, its lengths, the decoded bytes' CRC-32, the record's own CRC-32),
 //! written after the data record. Both start with the store's identity: a
-//! magic and the BLAKE3 of the store's format, the BCPack decoder's source
-//! and tables, and this module's sources; another identity empties both.
+//! magic and the BLAKE3 of the store's format, the BCPack decoder's output
+//! version and tables, and the BC7 A/B switch.
+//!
+//! A store is never emptied or cut short for another identity: when
+//! `data.bin` and `index.bin` are not this identity's pair (another
+//! decoder's, an older format's, or a pair that does not match), they are
+//! left exactly as they are and this identity keeps its own pair beside
+//! them, `data.<tag>.bin` and `index.<tag>.bin`, `<tag>` the first
+//! [`TAG_BYTES`] bytes of the identity in hex. A pair of its own that is
+//! not its own either is left as it is too, and nothing is stored or
+//! served.
+//!
 //! At the start the index is read whole: a record whose CRC fails or that
 //! points past the data is ignored, a torn record at the end and data no
-//! record names (a run killed while writing) are cut off. A hit reads the
+//! record names (a run killed while writing) are cut off, the data only
+//! when it is at most one queue's worth ([`QUEUE_BYTES`]), which is all a
+//! killed run can leave; more is left in place and the store appends after
+//! it. A hit reads the
 //! record and checks its magic, key, path and CRC before it is served; one
 //! that fails is dropped from the index and decoded again.
 //!
@@ -59,6 +72,8 @@ pub(crate) fn check() -> bool {
 }
 
 const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";
+/// Bytes of the identity that name a pair of files of its own.
+const TAG_BYTES: usize = 6;
 /// The layout of the two files.
 const FORMAT: u32 = 1;
 /// Magic and identity.
@@ -284,7 +299,10 @@ impl Hasher for KeyHasher {
 type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
 
 struct Store {
-    data: PathBuf,
+    /// The store's folder.
+    dir: PathBuf,
+    /// The data file in use, set once the store is read ([`load`]).
+    data: OnceLock<PathBuf>,
     cap: u64,
     /// [`MAX_ENTRIES`], smaller in tests.
     max_entries: usize,
@@ -297,7 +315,8 @@ struct Store {
 impl Store {
     fn new(dir: &Path, cap: u64) -> Self {
         Self {
-            data: dir.join("data.bin"),
+            dir: dir.to_path_buf(),
+            data: OnceLock::new(),
             cap,
             max_entries: MAX_ENTRIES,
             index: RwLock::new(IndexMap::default()),
@@ -398,8 +417,8 @@ pub(crate) fn open(dir: PathBuf) {
     }
 }
 
-/// The store's identity: its format and the decoder (its source and
-/// tables), which fix an entry's bytes. A change to what a key means or
+/// The store's identity: its format and the decoder (its output version
+/// and tables), which fix an entry's bytes. A change to what a key means or
 /// to the stages before the decoder (`super::unpacked_source`) raises
 /// [`FORMAT`].
 fn identity() -> [u8; 32] {
@@ -477,9 +496,82 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
     Ok(())
 }
 
-/// Opens the two files (emptied if another identity made them) and reads
-/// the index.
+/// What a file of the store is to an identity whose header is `header`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Found {
+    /// Not there, or empty.
+    Nothing,
+    /// Starts with `header`.
+    Ours,
+    /// Anything else: never written to, cut or emptied.
+    Other,
+}
+
+/// What `file` is to `header`, read without changing it.
+fn found_in(file: &std::fs::File, header: &[u8; HEADER as usize]) -> std::io::Result<Found> {
+    if file.metadata()?.len() == 0 {
+        return Ok(Found::Nothing);
+    }
+    let mut start = [0u8; HEADER as usize];
+    Ok(if read_all_at(file, &mut start, 0).is_ok() && start == *header {
+        Found::Ours
+    } else {
+        Found::Other
+    })
+}
+
+/// [`found_in`] of the file at `path`, opened for reading only.
+fn found_at(path: &Path, header: &[u8; HEADER as usize]) -> std::io::Result<Found> {
+    match OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)
+    {
+        Ok(file) => found_in(&file, header),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Found::Nothing),
+        Err(error) => Err(error),
+    }
+}
+
+/// The names of the pair of files of its own an identity keeps when
+/// `data.bin` and `index.bin` are not its pair.
+fn own_names(identity: &[u8; 32]) -> (String, String) {
+    let tag: String = identity[..TAG_BYTES].iter().map(|b| format!("{b:02x}")).collect();
+    (format!("data.{tag}.bin"), format!("index.{tag}.bin"))
+}
+
+/// Opens this identity's two files and reads the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
+    load_as(store, dir, &identity())
+}
+
+/// [`load`] for `identity`: `data.bin` and `index.bin` when both are its
+/// own or neither is there, else its own pair beside them ([`own_names`]).
+/// A file that is not its own is never written to, cut or emptied.
+fn load_as(store: &Store, dir: &Path, identity: &[u8; 32]) -> std::io::Result<Files> {
+    let mut header = [0u8; HEADER as usize];
+    header[..16].copy_from_slice(MAGIC);
+    header[16..].copy_from_slice(identity);
+    let plain = ("data.bin".to_owned(), "index.bin".to_owned());
+    let (data_name, index_name) = match (
+        found_at(&dir.join(&plain.0), &header)?,
+        found_at(&dir.join(&plain.1), &header)?,
+    ) {
+        (Found::Ours, Found::Ours) | (Found::Nothing, Found::Nothing) => plain,
+        (data, index) => {
+            let own = own_names(identity);
+            tracing::warn!(
+                dir = %dir.display(),
+                ?data,
+                ?index,
+                own_data = %own.0,
+                own_index = %own.1,
+                "dstorage store: data.bin and index.bin are not this decoder's (another decoder, format or a broken pair); \
+                 left untouched, this decoder keeps its own pair beside them"
+            );
+            own
+        }
+    };
     let open = |name: &str| {
         OpenOptions::new()
             .read(true)
@@ -490,31 +582,26 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             .share_mode(FILE_SHARE_READ)
             .open(dir.join(name))
     };
-    let (data, index) = (open("data.bin")?, open("index.bin")?);
-    let mut header = [0u8; HEADER as usize];
-    header[..16].copy_from_slice(MAGIC);
-    header[16..].copy_from_slice(&identity());
-    let ours = |file: &std::fs::File| {
-        let mut found = [0u8; HEADER as usize];
-        read_all_at(file, &mut found, 0).is_ok() && found == header
-    };
-    if !(ours(&data) && ours(&index)) {
-        let had = data.metadata()?.len();
-        data.set_len(0)?;
-        index.set_len(0)?;
-        write_all_at(&data, &header, 0)?;
-        write_all_at(&index, &header, 0)?;
-        tracing::info!(
-            dir = %dir.display(),
-            emptied_mb = had >> 20,
-            "dstorage store: new (another decoder, format or none before)"
-        );
-        return Ok(Files {
-            data,
-            index,
-            data_end: HEADER,
-            index_end: HEADER,
-        });
+    let (data, index) = (open(&data_name)?, open(&index_name)?);
+    match (found_in(&data, &header)?, found_in(&index, &header)?) {
+        (Found::Ours, Found::Ours) => {}
+        (Found::Nothing, Found::Nothing) => {
+            write_all_at(&data, &header, 0)?;
+            write_all_at(&index, &header, 0)?;
+            tracing::info!(dir = %dir.display(), data = %data_name, "dstorage store: new");
+            let _ = store.data.set(dir.join(&data_name));
+            return Ok(Files {
+                data,
+                index,
+                data_end: HEADER,
+                index_end: HEADER,
+            });
+        }
+        (found_data, found_index) => {
+            return Err(std::io::Error::other(format!(
+                "{data_name} ({found_data:?}) and {index_name} ({found_index:?}) are not this decoder's pair; left untouched"
+            )));
+        }
     }
     let data_len = data.metadata()?.len();
     let index_len = index.metadata()?.len();
@@ -561,7 +648,16 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     if index_len > index_end {
         index.set_len(index_end)?;
     }
-    if data_len > data_end {
+    let unindexed = data_len.saturating_sub(data_end);
+    if unindexed > QUEUE_BYTES {
+        tracing::warn!(
+            dir = %dir.display(),
+            data = %data_name,
+            unindexed_mb = unindexed >> 20,
+            "dstorage store: more data than any killed run leaves is named by no index record; left in place"
+        );
+        data_end = data_len;
+    } else if unindexed > 0 {
         data.set_len(data_end)?;
     }
     ENTRIES.store(map.len() as u64, Relaxed);
@@ -573,9 +669,11 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         cap_gb = store.cap >> 30,
         bad_records = bad,
         torn_index_bytes = index_len - index_end,
-        unindexed_data_bytes = data_len - data_end,
+        unindexed_data_bytes = unindexed,
+        data = %data_name,
         "dstorage store: read"
     );
+    let _ = store.data.set(dir.join(&data_name));
     *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
     Ok(Files {
         data,
@@ -697,7 +795,7 @@ fn write_with(store: &Store, mut files: Files, writing: &AtomicBool) {
     let mut index_buf = Vec::new();
     let mut summary = Summary::new();
     let mut room = Room::new();
-    let dir = store.data.parent().map(Path::to_path_buf).unwrap_or_default();
+    let dir = store.dir.clone();
     loop {
         {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -1019,7 +1117,7 @@ impl Wanted<'_> {
         let (mut record, read) = READER.with(|cell| {
             let mut reader = cell.borrow_mut();
             let mut record = std::mem::take(&mut reader.scratch);
-            let Some(file) = reader.file_for(&store.data) else {
+            let Some(file) = store.data.get().and_then(|path| reader.file_for(path)) else {
                 reader.return_scratch(record);
                 return (Vec::new(), None);
             };
@@ -1274,6 +1372,148 @@ mod tests {
         let bytes = Kept::record(&key, &file.path, &payload);
         PENDING.fetch_add(bytes.0.len() as u64, Relaxed);
         Entry { key, bytes }
+    }
+
+    const ID_A: [u8; 32] = [0xA1; 32];
+    const ID_B: [u8; 32] = [0xB2; 32];
+
+    /// A file's length, bytes and BLAKE3, to show it was not changed.
+    fn snapshot(path: &Path) -> (u64, Vec<u8>, [u8; 32]) {
+        let bytes = std::fs::read(path).expect("read file");
+        (bytes.len() as u64, bytes.clone(), *blake3::hash(&bytes).as_bytes())
+    }
+
+    fn forget_reader() {
+        READER.with(|c| c.borrow_mut().open = None);
+    }
+
+    /// Opens `dir` as `identity`, stores `payload` at `offset` and checks it
+    /// is served, then closes it; the data file it used.
+    fn store_one(dir: &Path, identity: &[u8; 32], offset: u64, payload: &[u8]) -> PathBuf {
+        let store = Store::new(dir, 64 << 20);
+        let mut files = load_as(&store, dir, identity).expect("load");
+        let file = fake_file("G:\\data\\textures.rpf");
+        let entry = make_entry(&file, offset, payload.to_vec());
+        let wanted = Wanted { key: entry.key, file: &file };
+        let mut buf = Vec::new();
+        assert_eq!(append_entry(&store, &mut files, &entry, &mut buf).expect("append"), WriteOutcome::Stored);
+        assert_eq!(wanted.get_from(&store).expect("hit").bytes(), payload);
+        forget_reader();
+        store.data.get().expect("data path").clone()
+    }
+
+    /// Opens `dir` as `identity` and checks `payload` at `offset` is served
+    /// from what is already there; the data file it used.
+    fn served(dir: &Path, identity: &[u8; 32], offset: u64, payload: &[u8]) -> PathBuf {
+        let store = Store::new(dir, 64 << 20);
+        let files = load_as(&store, dir, identity).expect("reload");
+        let file = fake_file("G:\\data\\textures.rpf");
+        let key = fake_key(&file, offset, payload.len() as u32);
+        assert_eq!(Wanted { key, file: &file }.get_from(&store).expect("stored hit").bytes(), payload);
+        assert_eq!(store.index.read().unwrap().len(), 1);
+        drop(files);
+        forget_reader();
+        store.data.get().expect("data path").clone()
+    }
+
+    /// Identity A's store and identity B's pair of its own beside it.
+    fn a_then_b(dir: &Path) -> ([PathBuf; 4], [(u64, Vec<u8>, [u8; 32]); 2]) {
+        let a_data = store_one(dir, &ID_A, 0x1000, &[0x5A; 3000]);
+        assert_eq!(a_data, dir.join("data.bin"));
+        let before = [snapshot(&dir.join("data.bin")), snapshot(&dir.join("index.bin"))];
+        let b_data = store_one(dir, &ID_B, 0x2000, &[0x6B; 5000]);
+        let (own_data, own_index) = own_names(&ID_B);
+        assert_eq!(own_data, "data.b2b2b2b2b2b2.bin");
+        assert_eq!(b_data, dir.join(&own_data));
+        let paths = [dir.join("data.bin"), dir.join("index.bin"), dir.join(own_data), dir.join(own_index)];
+        (paths, before)
+    }
+
+    /// Another identity's `data.bin` and `index.bin` stay byte for byte as
+    /// they were, and the new identity stores into a pair of its own.
+    #[test]
+    fn another_identity_leaves_data_bin_untouched_and_keeps_its_own_pair() {
+        let dir = TempDir::new("never-truncate-1");
+        let (paths, before) = a_then_b(&dir.0);
+        assert_eq!(snapshot(&paths[0]), before[0], "data.bin changed");
+        assert_eq!(snapshot(&paths[1]), before[1], "index.bin changed");
+        assert!(before[0].0 > HEADER + 3000, "data.bin held A's entry");
+        assert!(snapshot(&paths[2]).0 > HEADER + 5000, "B's own data holds its entry");
+        assert_eq!(snapshot(&paths[3]).0, HEADER + INDEX_RECORD as u64);
+    }
+
+    /// The same other identity again reuses its own pair, and leaves
+    /// `data.bin` and `index.bin` as they are.
+    #[test]
+    fn the_other_identity_again_reuses_its_own_pair() {
+        let dir = TempDir::new("never-truncate-2");
+        let (paths, before) = a_then_b(&dir.0);
+        let own = [snapshot(&paths[2]), snapshot(&paths[3])];
+        assert_eq!(served(&dir.0, &ID_B, 0x2000, &[0x6B; 5000]), paths[2]);
+        assert_eq!(snapshot(&paths[0]), before[0], "data.bin changed");
+        assert_eq!(snapshot(&paths[1]), before[1], "index.bin changed");
+        assert_eq!([snapshot(&paths[2]), snapshot(&paths[3])], own, "B's own pair changed on reload");
+    }
+
+    /// The first identity again reuses `data.bin` and `index.bin` with
+    /// nothing moved, and leaves the other's pair as it is.
+    #[test]
+    fn the_first_identity_again_reuses_data_bin() {
+        let dir = TempDir::new("never-truncate-3");
+        let (paths, before) = a_then_b(&dir.0);
+        let own = [snapshot(&paths[2]), snapshot(&paths[3])];
+        assert_eq!(served(&dir.0, &ID_A, 0x1000, &[0x5A; 3000]), paths[0]);
+        assert_eq!(snapshot(&paths[0]), before[0], "data.bin changed");
+        assert_eq!(snapshot(&paths[1]), before[1], "index.bin changed");
+        assert_eq!([snapshot(&paths[2]), snapshot(&paths[3])], own, "B's own pair changed");
+    }
+
+    /// A pair of its own that is not its own either (a hash prefix shared,
+    /// or a file put there) fails the store and is left as it is.
+    #[test]
+    fn a_foreign_own_pair_fails_the_store_and_is_left_untouched() {
+        let dir = TempDir::new("never-truncate-4");
+        std::fs::write(dir.0.join("data.bin"), [1u8; 100]).unwrap();
+        std::fs::write(dir.0.join("index.bin"), [2u8; 100]).unwrap();
+        let (own_data, own_index) = own_names(&ID_B);
+        std::fs::write(dir.0.join(&own_data), [3u8; 200]).unwrap();
+        let files = [dir.0.join("data.bin"), dir.0.join("index.bin"), dir.0.join(own_data), dir.0.join(own_index)];
+        let before: Vec<_> = files[..3].iter().map(|p| snapshot(p)).collect();
+        assert!(load_as(&Store::new(&dir.0, 64 << 20), &dir.0, &ID_B).is_err());
+        let after: Vec<_> = files[..3].iter().map(|p| snapshot(p)).collect();
+        assert_eq!(after, before);
+    }
+
+    /// Only one half of the pair there (the other deleted): the half that
+    /// is there is left as it is, and a pair of its own is used.
+    #[test]
+    fn half_a_pair_is_left_untouched() {
+        let dir = TempDir::new("never-truncate-5");
+        store_one(&dir.0, &ID_A, 0x1000, &[0x5A; 3000]);
+        std::fs::remove_file(dir.0.join("index.bin")).unwrap();
+        let before = snapshot(&dir.0.join("data.bin"));
+        let used = store_one(&dir.0, &ID_A, 0x3000, &[0x7C; 1000]);
+        assert_eq!(used, dir.0.join(own_names(&ID_A).0));
+        assert_eq!(snapshot(&dir.0.join("data.bin")), before);
+    }
+
+    /// Data that no index record names is cut off only up to a queue's
+    /// worth, all a killed run can leave; more stays and is appended after.
+    #[test]
+    fn a_large_unindexed_tail_is_not_cut_off() {
+        let dir = TempDir::new("never-truncate-6");
+        store_one(&dir.0, &ID_A, 0x1000, &[0x5A; 3000]);
+        let data = dir.0.join("data.bin");
+        let indexed = snapshot(&data).0;
+        let big = indexed + QUEUE_BYTES + 1;
+        OpenOptions::new().write(true).open(&data).unwrap().set_len(big).unwrap();
+        let store = Store::new(&dir.0, 1 << 40);
+        let files = load_as(&store, &dir.0, &ID_A).expect("reload");
+        assert_eq!(files.data_end, big);
+        drop(files);
+        forget_reader();
+        assert_eq!(std::fs::metadata(&data).unwrap().len(), big);
+        served(&dir.0, &ID_A, 0x1000, &[0x5A; 3000]);
     }
 
     #[test]
@@ -1591,7 +1831,7 @@ mod tests {
         let reader_file = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(&store.data)
+            .open(store.data.get().expect("data path"))
             .expect("open data");
         let start = RECORD_HEAD + loc.path_len as usize;
         let need = loc.record_len() as usize;
@@ -1624,7 +1864,7 @@ mod tests {
                     let f = OpenOptions::new()
                         .read(true)
                         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                        .open(&store.data)
+                        .open(store.data.get().expect("data path"))
                         .expect("open data");
                     let mut local = 0u64;
                     for _ in 0..per_thread {
