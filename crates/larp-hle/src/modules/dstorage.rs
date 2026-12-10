@@ -160,7 +160,12 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let seeks = seek_penalty(&file);
     tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
+    let mut file = File::new(file, seeks, id);
+    if larp_gpu::streamtape::on() {
+        file.taped = larp_gpu::streamtape::hash(name.as_bytes());
+        larp_gpu::streamtape::event("F", larp_gpu::streamtape::now_us(), format_args!("{:#x},{}", file.taped, name.replace(',', ";")));
+    }
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     put(out, file)
 }
 
@@ -297,13 +302,15 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// The hash of its path on the stream tape (0 with the tape off).
+    taped: u64,
 }
 
 impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id, taped: 0 }
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -697,6 +704,12 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
+        let taped = larp_gpu::streamtape::on().then(larp_gpu::streamtape::now_us);
+        let into_kind = match job.into {
+            Some(Destination::Title) => 0,
+            Some(Destination::Buffer(_)) => 1,
+            _ => 2,
+        };
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
@@ -717,6 +730,9 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        if let Some(began) = taped {
+            tape_ran(began, &job, into_kind, *result.as_ref().unwrap_or(&Served::Failed));
+        }
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -859,6 +875,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let taped = larp_gpu::streamtape::on().then(larp_gpu::streamtape::now_us);
         let mut reads = 0;
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
@@ -866,10 +883,14 @@ impl Lanes {
             match command {
                 Command::Read(request, into) => {
                     reads += 1;
+                    if let Some(us) = taped {
+                        tape_submitted(us, seq, id, lane.class, &request);
+                    }
                     lane.reads.push_back((seq, request, now, into));
                 }
                 Command::Status(mut status) => {
                     status.submitted = now;
+                    status.taped = taped.unwrap_or(0);
                     lane.statuses.push_back((seq, status));
                 }
             }
@@ -918,6 +939,12 @@ impl Lane {
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
             stats::status_written(status.submitted);
+            if status.taped != 0 {
+                let us = larp_gpu::streamtape::now_us();
+                stats::tape::add(stats::tape::STATUSES, 1);
+                stats::tape::add(stats::tape::STATUS_US, us.saturating_sub(status.taped));
+                larp_gpu::streamtape::event("W", us, format_args!("{:#x},{}", status.array as usize, status.taped));
+            }
         }
     }
 }
@@ -1057,6 +1084,8 @@ struct Status {
     index: u32,
     /// When the title submitted it.
     submitted: Stamp,
+    /// The same on the stream tape's clock (0 with the tape off).
+    taped: u64,
 }
 
 impl Drop for Status {
@@ -1100,6 +1129,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
             array,
             index,
             submitted: Stamp::now(),
+            taped: 0,
         }),
     );
 }
@@ -1161,7 +1191,13 @@ fn queue(this: QueueRef, command: Command) {
             .unwrap_or_else(|e| e.into_inner());
     }
     if let Some((since, capacity, waiting, running)) = full {
-        ROOM_WAITS.note(since.elapsed(), capacity, waiting, running);
+        let waited = since.elapsed();
+        ROOM_WAITS.note(waited, capacity, waiting, running);
+        if larp_gpu::streamtape::on() {
+            let us = waited.as_micros() as u64;
+            stats::tape::add(stats::tape::ROOM_WAIT_US, us);
+            larp_gpu::streamtape::event("Q", larp_gpu::streamtape::us_of(since), format_args!("{id},{us}"));
+        }
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1283,6 +1319,73 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
         "dstorage: request failed: {why}"
     );
     hr
+}
+
+/// The stream tape's line for a read moved to the workers.
+fn tape_submitted(us: u64, seq: u64, queue: u64, class: usize, request: &Request) {
+    stats::tape::group();
+    stats::tape::add(stats::tape::SUBMITTED, 1);
+    stats::tape::add(stats::tape::SUBMITTED_BYTES, u64::from(request.destination_size));
+    larp_gpu::streamtape::event("S", us, format_args!("{seq},{queue},{class}"));
+}
+
+/// The hash of a request's name on the stream tape (0: none), said once
+/// with its text.
+fn tape_name(name: *const c_char) -> u64 {
+    if name.is_null() {
+        return 0;
+    }
+    // SAFETY: the title's NUL-terminated name, alive while its request is.
+    let bytes = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
+    let hash = larp_gpu::streamtape::hash(bytes);
+    static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+    if SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(hash) {
+        let text = String::from_utf8_lossy(bytes).replace(['\n', ','], ";");
+        larp_gpu::streamtape::event("N", larp_gpu::streamtape::now_us(), format_args!("{hash:#x},{text}"));
+    }
+    hash
+}
+
+/// The stream tape's line for a read run from `began`.
+fn tape_ran(began: u64, job: &Job, into: u8, served: Served) {
+    stats::tape::group();
+    let end = larp_gpu::streamtape::now_us();
+    let phases = stats::tape::take();
+    let r = &job.request;
+    let file = if r.options & MEMORY_SOURCE != 0 || r.source.is_null() {
+        0
+    } else {
+        // SAFETY: a file object we created; the title keeps it open until completion.
+        unsafe { &*r.source.cast::<Instance<File>>() }.state.taped
+    };
+    let served = served as u64;
+    use stats::tape::*;
+    add(DONE, 1);
+    add(DESTINATION_BYTES, u64::from(r.destination_size));
+    add(SOURCE_BYTES, u64::from(r.source_size));
+    add(SERVED + served as usize, 1);
+    add(INTO_MIPS, u64::from(into == 1));
+    add(BUSY_US, end.saturating_sub(began));
+    larp_gpu::streamtape::event(
+        "R",
+        end,
+        format_args!(
+            "{},{},{began},{served},{:#x},{file:#x},{},{},{},{into},{},{},{},{},{},{:#x},{:#x}",
+            job.seq,
+            job.lane,
+            r.options,
+            r.offset,
+            r.source_size,
+            r.destination_size,
+            phases[0],
+            phases[1],
+            phases[2],
+            phases[3],
+            phases[4],
+            r.destination as usize,
+            tape_name(r.name),
+        ),
+    );
 }
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
@@ -1969,7 +2072,7 @@ mod queue_tests {
     fn test_status(array: Array, index: u32) -> Command {
         add_ref_instance(array);
         unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
-        Command::Status(Status { array, index, submitted: Stamp::now() })
+        Command::Status(Status { array, index, submitted: Stamp::now(), taped: 0 })
     }
 
     #[test]

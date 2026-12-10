@@ -1673,6 +1673,7 @@ impl Flight {
             }
         }
         let z = scene.height(&pose, self.ground);
+        tape_place(t, x, y, z);
         let p = vector(x, y, z);
         let e = self.mover;
         if let Some(view) = scene.path_view(t, self.ground) {
@@ -2517,5 +2518,23 @@ mod tests {
         // SAFETY: deliberately faults; the guard catches it.
         let caught = unsafe { guarded(fault as *const () as usize, 0, 0) };
         assert!(matches!(caught, Err(Fault(_))));
+    }
+}
+
+/// The flight's place on the stream tape (`larp_gpu::streamtape` gauges,
+/// centimetres as two's complement, and the flight's time in ms).
+fn tape_place(t: f32, x: f32, y: f32, z: f32) {
+    if !larp_gpu::streamtape::on() {
+        return;
+    }
+    static PLACE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for (i, name) in ["route_ms", "route_x_cm", "route_y_cm", "route_z_cm"].into_iter().enumerate() {
+            larp_gpu::streamtape::gauge(name, &PLACE[i]);
+        }
+    });
+    for (i, v) in [t * 1000.0, x * 100.0, y * 100.0, z * 100.0].into_iter().enumerate() {
+        PLACE[i].store(v as i64 as u64, Relaxed);
     }
 }

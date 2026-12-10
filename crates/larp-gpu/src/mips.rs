@@ -229,6 +229,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::{self, Relaxed}};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1526,6 +1527,7 @@ fn detile(
     hashes: bool,
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
+    let _timed = crate::streamtape::on().then(|| TapeTimer(Instant::now()));
     let mut d = Detiled {
         upload: None,
         base: std::ptr::null(),
@@ -3281,6 +3283,29 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = (i, n, &FRAME);
+    if crate::streamtape::on() {
+        TAPE[i].fetch_add(n, Relaxed);
+    }
+}
+
+/// [`FRAME`]'s counts since the start, for the stream tape (only with it on).
+static TAPE: [AtomicU64; COUNTS + 1] = [const { AtomicU64::new(0) }; COUNTS + 1];
+/// The last: microseconds in [`detile`].
+const TAPE_DETILE_US: usize = COUNTS;
+const TAPE_NAMES: [&str; COUNTS + 1] = ["handed_whole", "handed_in_place", "grown", "shrunk", "released", "reads", "read_bytes", "detiled_bytes", "card_copies", "card_bytes", "views", "views_device", "exchanged", "slots_remade", "objects_asked", "no_upload", "not_detiled", "loaded_handed", "loaded_released", "loaded_bytes", "unnamed", "objects_made", "images_upload", "images_card", "wait_us", "discarded_bytes", "reset_bytes", "shared_bytes", "outside_arena", "outside_bytes", "notes_unused", "from_shown", "from_kept", "not_found", "reads_saved", "read_bytes_saved", "kept_entered", "dropped", "dropped_bytes", "superseded", "not_indexed", "check_compared", "check_different", "check_uncompared", "early_made", "early_not_made", "early_already", "early_unheld", "early_held_back", "early_full", "early_no_thread", "early_panicked", "early_held_bytes", "detile_us"];
+
+/// Adds its time to [`TAPE_DETILE_US`] when it goes.
+struct TapeTimer(Instant);
+
+impl Drop for TapeTimer {
+    fn drop(&mut self) {
+        TAPE[TAPE_DETILE_US].fetch_add(self.0.elapsed().as_micros() as u64, Relaxed);
+    }
+}
+
+/// Puts the handles' counts on the stream tape.
+pub(crate) fn tape_group() {
+    crate::streamtape::group("mips", &TAPE, &TAPE_NAMES);
 }
 
 /// The drain made `n` slots showing a handle again (`Host::texture_send`).

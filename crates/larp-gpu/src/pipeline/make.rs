@@ -1825,6 +1825,15 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// waits for one draw add up; the scopes do not nest.
 static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
 
+/// Puts the pipeline counts on the stream tape (cumulative gauges).
+pub(crate) fn tape_gauges() {
+    crate::streamtape::gauge("pso_blocked_us", &BLOCKED_US);
+    crate::streamtape::gauge("pso_made_here", &MADE_HERE);
+    crate::streamtape::gauge("pso_compiled", &super::blobs::MADE);
+    crate::streamtape::gauge("pso_loaded", &super::blobs::LOADED);
+    crate::streamtape::gauge("pso_waiting", &WAITING);
+}
+
 /// [`BLOCKED_US`] in ms, for the log.
 fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
