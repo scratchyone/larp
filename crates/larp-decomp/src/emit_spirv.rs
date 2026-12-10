@@ -1358,12 +1358,14 @@ impl<'f> SpirvEmitter<'f> {
                 out.push(self.i(code, self.t.bool_, &[sg, a[0][0]])?);
             }
             Op::Ballot => {
+                // Wave32 host: the mask's high half (a T5-retargeted wave64 ballot) is 0.
                 self.rule(Rule::WaveOp);
-                if s != Scalar::I32 {
-                    return Err(EmitError::Unsupported("wave64 ballot (T5 makes wave32)".into()));
-                }
                 let b = self.ballot(a[0][0])?;
-                out.push(b);
+                out.push(match s {
+                    Scalar::I32 => b,
+                    Scalar::I64 => self.zext64(b)?,
+                    _ => return Err(EmitError::Malformed("ballot type".into())),
+                });
             }
             Op::ActiveCount => {
                 self.rule(Rule::WaveOp);
@@ -2553,6 +2555,17 @@ pub fn emit_compute(f: &Function, setup: ComputeSetup, opts: Options) -> Result<
     stats.blocks = e.blocks.len();
     stats.insts = function_insts(&words).unwrap_or(counted);
     Ok(SpirvShader { words, entry: "main", stage: Stage::Compute, reflect: e.reflect, stats })
+}
+
+/// [`emit_compute`], with a wave64 lift first retargeted to wave32 by T5's pass
+/// (`wave::retarget`, which refuses what is not exact at wave32).
+pub fn emit_compute_any(f: &Function, setup: ComputeSetup, opts: Options) -> Result<SpirvShader> {
+    if !f.wave64 {
+        return emit_compute(f, setup, opts);
+    }
+    let shared_lds = setup.threads.iter().product::<u32>() > 32 && setup.lds_bytes > 0;
+    let r = crate::wave::retarget(f, shared_lds).map_err(|why| EmitError::Unsupported(format!("wave64: {why}")))?;
+    emit_compute(&r.function, setup, opts)
 }
 
 /// Instructions between OpFunction and OpFunctionEnd (inclusive), the count compared

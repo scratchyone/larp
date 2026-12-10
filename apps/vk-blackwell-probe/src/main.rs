@@ -701,7 +701,7 @@ fn v5_program(
     container: &[u8],
     native: &larp_shader::native::NativeProgram,
 ) -> Result<larp_spirv::Spirv, larp_shader::ShaderError> {
-    use larp_decomp::emit_spirv::{ComputeSetup, Options, emit_compute};
+    use larp_decomp::emit_spirv::{ComputeSetup, Options, emit_compute_any};
     let refuse = |what: String| larp_shader::ShaderError::Unsupported { offset: 0, what: Box::leak(what.into_boxed_str()) };
     let (n, p) = larp_shader::emit::decomp_input(container)?;
     let StageIo::Cs(cs) = &n.io else { return Err(refuse("not compute".into())) };
@@ -710,7 +710,7 @@ fn v5_program(
     let l = larp_decomp::lift(&larp_decomp::LiftInput { program: &p, structured: &st, native: Some(&n), io: io.as_ref(), resources: None })
         .map_err(|e| refuse(format!("v5 lift: {e}").chars().take(60).collect()))?;
     let setup = ComputeSetup::from_native(cs);
-    let s = emit_compute(&l.function, setup, Options::default())
+    let s = emit_compute_any(&l.function, setup, Options::default())
         .map_err(|e| refuse(format!("v5 emit: {e}").chars().take(60).collect()))?;
     let _ = native;
     Ok(larp_spirv::Spirv {

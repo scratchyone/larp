@@ -12,7 +12,7 @@
 use std::time::Instant;
 
 use larp_decomp::candidate::final_reference_insts;
-use larp_decomp::emit_spirv::{ComputeSetup, Options, emit_compute};
+use larp_decomp::emit_spirv::{ComputeSetup, Options, emit_compute_any};
 use larp_decomp::lift::{LiftInput, lift};
 use larp_shader::native::StageIo;
 
@@ -61,7 +61,7 @@ fn row(i: usize, c: &[u8], dump: Option<&str>) -> Option<String> {
     let machine = l.function.machine_ops();
     let wave = if l.function.wave64 { "w64" } else { "w32" };
     let setup = ComputeSetup::from_native(cs);
-    let r = emit_compute(&l.function, setup, Options::default());
+    let r = emit_compute_any(&l.function, setup, Options::default());
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     Some(match r {
         Ok(s) => {
