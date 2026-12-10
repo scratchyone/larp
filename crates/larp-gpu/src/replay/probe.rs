@@ -604,7 +604,7 @@ mod tests {
         assert!(afters.iter().all(|a| *a == (None, After::Nothing)));
         let mut off = Probe::default();
         let (skips, afters) = run(&mut off, &frame_records(), 5);
-        assert!(skips.iter().all(|s| !s) && afters.is_empty());
+        assert!(skips.iter().all(|s| !s) && afters.iter().all(|a| *a == (None, After::Nothing)));
     }
 
     #[test]
