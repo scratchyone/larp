@@ -30,6 +30,17 @@ use std::time::Duration;
 /// once the card is done (they land on threads of their own).
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// How long a frame's end waits for its lists' times. The title records a
+/// frame's lists up to a present ahead, so some of a frame's lists are
+/// submitted only in the next: waiting the full patience for them cost
+/// 5 s a frame (cap2rep1). `LARP_REPLAY_TIMING_WAIT_MS`, default 250.
+fn timing_patience() -> Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("LARP_REPLAY_TIMING_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(250)
+    }))
+}
+
 /// The timing and picture writer of one replay.
 pub struct Bench {
     out: PathBuf,
@@ -69,7 +80,7 @@ impl Bench {
     /// its picture.
     pub fn frame_end(&mut self, frame: u64, repeat: u32) -> anyhow::Result<()> {
         if self.timed
-            && let Some(capture) = crate::gpuprof::replay_frame_end(PATIENCE)
+            && let Some(capture) = crate::gpuprof::replay_frame_end(timing_patience())
         {
             if capture.lists_missing != 0 || capture.marks_dropped != 0 {
                 tracing::warn!(
