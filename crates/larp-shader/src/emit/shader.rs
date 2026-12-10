@@ -918,7 +918,10 @@ impl Shader {
             self.m.perc_outputs = (0u32..)
                 .zip(&self.outputs)
                 .filter(|(_, o)| o.kind == 16 && o.comp == 9)
-                .map(|(id, o)| (id, if o.index == 0 { 0b0111 } else { 0b1111 }))
+                .map(|(id, o)| {
+                    let rt0_alpha = perc & super::bitcode::opt::perceptual::RT0_ALPHA != 0;
+                    (id, if o.index == 0 && !rt0_alpha { 0b0111 } else { 0b1111 })
+                })
                 .collect();
         }
         self.m.perc_texture_stores = self.pixel || self.threads.is_some();

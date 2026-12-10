@@ -40,7 +40,7 @@
 //! (temporal history) or the CPU reads. Those are guarded by the perceptual
 //! verification (several frames, FLIP and HDR error), not here.
 
-use super::super::{Attr, Bin, Cast, Module, Op, Term, TypeDef, V, for_each_operand};
+use super::super::{Attr, Bin, Cast, Module, Op, Term, TypeDef, V, for_each_operand, successors};
 use super::Effect;
 
 /// Classify and count only ([`stats`]); the DXIL is unchanged.
@@ -58,6 +58,14 @@ pub const ARCP_NSZ: u32 = 16;
 /// may be read back as data by a later pass (a depth pyramid, particle
 /// state), which only the frame-level verification can rule out.
 pub const TEX_STORES: u32 = 32;
+/// A branch whose two ways differ only in tolerant values (no exact effect
+/// between the branch and where its ways meet, no exact value merged there,
+/// not a loop) decides nothing exact: its condition follows those values
+/// instead of being exact.
+pub const BRANCHES: u32 = 64;
+/// Alpha of render target 0 is tolerant too (off: exact, since alpha to
+/// coverage would turn it into coverage; only for pipelines without it).
+pub const RT0_ALPHA: u32 = 128;
 
 /// What makes a value exact, for the census ([`Stats::guards_exact_by`]).
 pub const SEED_POSITION: u32 = 0;
@@ -212,6 +220,7 @@ impl Module {
         let mut work: Vec<u32> = Vec::new();
         let mut lds_values: Vec<V> = Vec::new();
         let mut lds_loads: Vec<u32> = Vec::new();
+        let mut branches: Vec<(usize, V)> = Vec::new();
         let push = |work: &mut Vec<u32>, cat: u32, v: V| {
             if let V::Inst(i) = v
                 && cats & (1 << cat) != 0
@@ -304,9 +313,14 @@ impl Module {
                 }
             }
             if let Some(Term::CondBr(c, ..)) = blk.term {
-                push(&mut work, SEED_BRANCH, c);
+                if bits() & BRANCHES != 0 {
+                    branches.push((b, c));
+                } else {
+                    push(&mut work, SEED_BRANCH, c);
+                }
             }
         }
+        let ipdom = if branches.is_empty() { Vec::new() } else { self.post_dominators(&reached) };
         let mut lds_done = false;
         loop {
             while let Some(i) = work.pop() {
@@ -319,6 +333,18 @@ impl Module {
                     }
                 });
             }
+            let before = branches.len();
+            branches.retain(|&(b, c)| {
+                if self.branch_decides_exact(b, &ipdom, &exact, &sign_blind) {
+                    push(&mut work, SEED_BRANCH, c);
+                    false
+                } else {
+                    true
+                }
+            });
+            if branches.len() != before {
+                continue;
+            }
             if lds_done || !lds_loads.iter().any(|&l| exact[l as usize]) {
                 break;
             }
@@ -330,6 +356,133 @@ impl Module {
             });
         }
         (exact, sign_blind)
+    }
+
+    /// Immediate post-dominator of each reached block (`None` for the exit
+    /// side: blocks that return, and blocks that never reach a return).
+    fn post_dominators(&self, reached: &[bool]) -> Vec<Option<usize>> {
+        let n = self.blocks.len();
+        let exit = n;
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &s in successors(blk.term).iter() {
+                preds[s].push(b);
+            }
+            if matches!(blk.term, Some(Term::Ret)) {
+                preds[exit].push(b);
+            }
+        }
+        // Post-order of the reversed graph from the exit.
+        let mut order = Vec::with_capacity(n + 1);
+        let mut seen = vec![false; n + 1];
+        let mut stack = vec![(exit, 0usize)];
+        seen[exit] = true;
+        while let Some(&mut (x, ref mut k)) = stack.last_mut() {
+            if let Some(&p) = preds[x].get(*k) {
+                *k += 1;
+                if !seen[p] {
+                    seen[p] = true;
+                    stack.push((p, 0));
+                }
+            } else {
+                order.push(x);
+                stack.pop();
+            }
+        }
+        let mut num = vec![usize::MAX; n + 1];
+        for (i, &x) in order.iter().enumerate() {
+            num[x] = i;
+        }
+        let mut idom: Vec<Option<usize>> = vec![None; n + 1];
+        idom[exit] = Some(exit);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &x in order.iter().rev() {
+                if x == exit {
+                    continue;
+                }
+                let succ: Vec<usize> = if matches!(self.blocks[x].term, Some(Term::Ret)) {
+                    vec![exit]
+                } else {
+                    successors(self.blocks[x].term).iter().copied().collect()
+                };
+                let mut new: Option<usize> = None;
+                for s in succ {
+                    if idom[s].is_none() {
+                        continue;
+                    }
+                    new = Some(match new {
+                        None => s,
+                        Some(mut a) => {
+                            let mut b = s;
+                            while a != b {
+                                while num[a] < num[b] {
+                                    a = idom[a].unwrap();
+                                }
+                                while num[b] < num[a] {
+                                    b = idom[b].unwrap();
+                                }
+                            }
+                            a
+                        }
+                    });
+                }
+                if new.is_some() && idom[x] != new {
+                    idom[x] = new;
+                    changed = true;
+                }
+            }
+        }
+        idom.truncate(n);
+        idom.into_iter().map(|d| d.filter(|&d| d != exit)).collect()
+    }
+
+    /// Whether the branch ending block `b` decides anything exact: an exact
+    /// effect or an exact merged value between it and its post-dominator, a
+    /// way back to `b` (a loop), or no post-dominator to bound it.
+    fn branch_decides_exact(&self, b: usize, ipdom: &[Option<usize>], exact: &[bool], sign_blind: &[bool]) -> bool {
+        let effects = self.effects();
+        let stop = ipdom[b];
+        let mut seen = vec![false; self.blocks.len()];
+        let mut work: Vec<usize> = successors(self.blocks[b].term).iter().copied().collect();
+        let exact_phis = |x: usize| self.blocks[x].phis.iter().any(|&p| exact[p as usize]);
+        if let Some(p) = stop
+            && exact_phis(p)
+        {
+            return true;
+        }
+        while let Some(x) = work.pop() {
+            if Some(x) == stop || std::mem::replace(&mut seen[x], true) {
+                continue;
+            }
+            if x == b {
+                return true;
+            }
+            let blk = &self.blocks[x];
+            if stop.is_none() && matches!(blk.term, Some(Term::Ret)) {
+                // Both ways run to the end: whatever this way does is decided.
+                return true;
+            }
+            if exact_phis(x) {
+                return true;
+            }
+            for &i in &blk.body {
+                let effect = match &self.insts[i as usize].op {
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                    Op::Call(f, _) => effects[*f as usize] == Effect::Writes && !sign_blind[i as usize],
+                    _ => false,
+                };
+                if effect {
+                    return true;
+                }
+            }
+            work.extend(successors(blk.term).iter().copied());
+        }
+        false
     }
 
     /// The guard a legacy multiply leaves, `select(c, +0.0, fmul)`.
