@@ -1378,6 +1378,44 @@ fn hw_cvt_denormal_modes() {
     }
 }
 
+/// NaN quieting of v_fract_f32 / v_floor_f32 by IEEE mode
+/// (tests/data/anyps5_nan_quieting.txt, gfx1035/gfx1036).
+#[test]
+fn hw_nan_quieting() {
+    let (fract, floor) = (op("v_fract_f32"), op("v_floor_f32"));
+    let rows = hex_rows(include_str!("data/anyps5_nan_quieting.txt"));
+    assert_eq!(rows.len(), 32);
+    for r in &rows {
+        for ieee in [0u32, 1] {
+            let raw = 0xc0 | 1 << 8 | ieee << 9;
+            let e = &r[1 + 2 * ieee as usize..3 + 2 * ieee as usize];
+            assert_eq!(ours(&fract, &[r[0] as u64], raw) as u32, e[0], "fract {:#x} ieee {ieee}", r[0]);
+            assert_eq!(ours(&floor, &[r[0] as u64], raw) as u32, e[1], "floor {:#x} ieee {ieee}", r[0]);
+        }
+    }
+}
+
+/// v_cvt_f32_f64 in the directed f32 round modes with every denormal field, plain
+/// and with neg / abs (tests/data/anyps5_cvt_f32_f64.txt, gfx1031).
+#[test]
+fn hw_cvt_f32_f64_directed() {
+    let o = op("v_cvt_f32_f64");
+    let text = include_str!("data/anyps5_cvt_f32_f64.txt");
+    let mut n = 0;
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let raw = u32::from_str_radix(w[0], 16).unwrap() | 1 << 8;
+        let x = u64::from_str_radix(w[1], 16).unwrap();
+        let e: Vec<u32> = w[2..7].iter().map(|v| u32::from_str_radix(v, 16).unwrap()).collect();
+        let s = 1u64 << 63;
+        for (k, v) in [x, x ^ s, x & !s, x | s, x].into_iter().enumerate() {
+            assert_eq!(ours(&o, &[v], raw) as u32, e[k], "cvt_f32_f64 col {k} {x:#018x} mode {raw:#x}");
+        }
+        n += 1;
+    }
+    assert_eq!(n, 12 * 96);
+}
+
 /// Measured single rows quoted in AnyPS5's notes (gfx1036/gfx1030).
 #[test]
 fn hw_rows() {
