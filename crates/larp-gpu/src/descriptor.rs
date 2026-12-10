@@ -1406,6 +1406,10 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             // The words are read before the stripe is read again.
             fence(Ordering::Acquire);
             if stripe.load(Ordering::Relaxed) == before {
+                // SAFETY: the words just read, as bytes.
+                crate::replay::side::journal_read(handle as *const u8, unsafe {
+                    std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), N * 4)
+                });
                 #[cfg(feature = "diagnostics")]
                 if again {
                     RECORDS[READS_RETRIED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

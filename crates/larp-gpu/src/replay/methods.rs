@@ -59,7 +59,9 @@ extern "system" fn w_list_0(this: This, iid: *const u8, out: *mut u8) -> i32 {
     let mut r = Rec::new(1, 0);
     r.p(this);
     r.bytes(iid, 16);
+    let journaled = super::side::journal_begin();
     let ret = f(this, iid, out);
+    if journaled { super::side::journal_flush(); }
     r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
@@ -73,7 +75,9 @@ extern "system" fn w_list_1(this: This) -> u32 {
     if !super::capturing() { return f(this); }
     let mut r = Rec::new(1, 1);
     r.p(this);
+    let journaled = super::side::journal_begin();
     let ret = f(this);
+    if journaled { super::side::journal_flush(); }
     r.v(ret);
     r.finish();
     ret
@@ -86,7 +90,9 @@ extern "system" fn w_list_2(this: This) -> u32 {
     if !super::capturing() { return f(this); }
     let mut r = Rec::new(1, 2);
     r.p(this);
+    let journaled = super::side::journal_begin();
     let ret = f(this);
+    if journaled { super::side::journal_flush(); }
     r.v(ret);
     r.finish();
     ret
@@ -100,7 +106,9 @@ extern "system" fn w_newer_list_0(this: This, iid: *const u8, out: *mut u8) -> i
     let mut r = Rec::new(2, 0);
     r.p(this);
     r.bytes(iid, 16);
+    let journaled = super::side::journal_begin();
     let ret = f(this, iid, out);
+    if journaled { super::side::journal_flush(); }
     r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
@@ -114,7 +122,9 @@ extern "system" fn w_newer_list_1(this: This) -> u32 {
     if !super::capturing() { return f(this); }
     let mut r = Rec::new(2, 1);
     r.p(this);
+    let journaled = super::side::journal_begin();
     let ret = f(this);
+    if journaled { super::side::journal_flush(); }
     r.v(ret);
     r.finish();
     ret
@@ -127,7 +137,9 @@ extern "system" fn w_newer_list_2(this: This) -> u32 {
     if !super::capturing() { return f(this); }
     let mut r = Rec::new(2, 2);
     r.p(this);
+    let journaled = super::side::journal_begin();
     let ret = f(this);
+    if journaled { super::side::journal_flush(); }
     r.v(ret);
     r.finish();
     ret
@@ -1173,7 +1185,9 @@ extern "system" fn w_list_9(this: This) -> i32 {
     if !super::capturing() { return f(this); }
     let mut r = Rec::new(1, 9);
     r.p(this);
+    let journaled = super::side::journal_begin();
     let ret = f(this);
+    if journaled { super::side::journal_flush(); }
     r.v(ret);
     r.finish();
     ret
@@ -1189,7 +1203,9 @@ extern "system" fn w_list_10(this: This, allocator: This, pipeline: This) -> i32
     r.p(allocator);
     r.p(pipeline);
     custom::pre_list_reset(this, allocator, pipeline);
+    let journaled = super::side::journal_begin();
     let ret = f(this, allocator, pipeline);
+    if journaled { super::side::journal_flush(); }
     r.v(ret);
     r.finish();
     ret
@@ -1206,7 +1222,9 @@ extern "system" fn w_list_12(this: This, a: u32, b: u32, c: u32, d: u32) {
     r.v(b);
     r.v(c);
     r.v(d);
+    let journaled = super::side::journal_begin();
     let ret = f(this, a, b, c, d);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1223,7 +1241,9 @@ extern "system" fn w_list_13(this: This, a: u32, b: u32, c: u32, d: i32, e: u32)
     r.v(c);
     r.v(d);
     r.v(e);
+    let journaled = super::side::journal_begin();
     let ret = f(this, a, b, c, d, e);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1238,7 +1258,9 @@ extern "system" fn w_list_14(this: This, x: u32, y: u32, z: u32) {
     r.v(x);
     r.v(y);
     r.v(z);
+    let journaled = super::side::journal_begin();
     let ret = f(this, x, y, z);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1255,7 +1277,9 @@ extern "system" fn w_list_15(this: This, dst: This, dst_offset: u64, src: This, 
     r.p(src);
     r.v(src_offset);
     r.v(len);
+    let journaled = super::side::journal_begin();
     let ret = f(this, dst, dst_offset, src, src_offset, len);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1273,7 +1297,9 @@ extern "system" fn w_list_16(this: This, dst: *const u8, x: u32, y: u32, z: u32,
     r.v(z);
     { let n: usize = { 48 }; r.bytes(src, n); }
     { let n: usize = { 24 }; r.bytes(source_box, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, dst, x, y, z, src, source_box);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1287,7 +1313,9 @@ extern "system" fn w_list_17(this: This, dst: This, src: This) {
     r.p(this);
     r.p(dst);
     r.p(src);
+    let journaled = super::side::journal_begin();
     let ret = f(this, dst, src);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1304,7 +1332,9 @@ extern "system" fn w_list_19(this: This, dst: This, dst_sub: u32, src: This, src
     r.p(src);
     r.v(src_sub);
     r.v(format);
+    let journaled = super::side::journal_begin();
     let ret = f(this, dst, dst_sub, src, src_sub, format);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1317,7 +1347,9 @@ extern "system" fn w_list_20(this: This, t: u32) {
     let mut r = Rec::new(1, 20);
     r.p(this);
     r.v(t);
+    let journaled = super::side::journal_begin();
     let ret = f(this, t);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1331,7 +1363,9 @@ extern "system" fn w_list_21(this: This, count: u32, viewports: *const u8) {
     r.p(this);
     r.v(count);
     { let n: usize = { let count = count as usize; count*24 }; r.bytes(viewports, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, count, viewports);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1345,7 +1379,9 @@ extern "system" fn w_list_22(this: This, count: u32, rects: *const u8) {
     r.p(this);
     r.v(count);
     { let n: usize = { let count = count as usize; count*16 }; r.bytes(rects, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, count, rects);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1358,7 +1394,9 @@ extern "system" fn w_list_23(this: This, factor: *const u8) {
     let mut r = Rec::new(1, 23);
     r.p(this);
     { let n: usize = { 16 }; r.bytes(factor, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, factor);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1371,7 +1409,9 @@ extern "system" fn w_list_24(this: This, reference: u32) {
     let mut r = Rec::new(1, 24);
     r.p(this);
     r.v(reference);
+    let journaled = super::side::journal_begin();
     let ret = f(this, reference);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1384,7 +1424,9 @@ extern "system" fn w_list_25(this: This, pipeline: This) {
     let mut r = Rec::new(1, 25);
     r.p(this);
     r.p(pipeline);
+    let journaled = super::side::journal_begin();
     let ret = f(this, pipeline);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1398,7 +1440,9 @@ extern "system" fn w_list_26(this: This, count: u32, barriers: *const u8) -> u32
     r.p(this);
     r.v(count);
     custom::enc_barriers(&mut r, count as u64, barriers);
+    let journaled = super::side::journal_begin();
     let ret = f(this, count, barriers);
+    if journaled { super::side::journal_flush(); }
     r.v(ret);
     r.finish();
     ret
@@ -1414,7 +1458,9 @@ extern "system" fn w_list_28(this: This, heap: This, kind: u32, index: u32) {
     r.p(heap);
     r.v(kind);
     r.v(index);
+    let journaled = super::side::journal_begin();
     let ret = f(this, heap, kind, index);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1429,7 +1475,9 @@ extern "system" fn w_list_29(this: This, heap: This, kind: u32, index: u32) {
     r.p(heap);
     r.v(kind);
     r.v(index);
+    let journaled = super::side::journal_begin();
     let ret = f(this, heap, kind, index);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1447,7 +1495,9 @@ extern "system" fn w_list_30(this: This, heap: This, kind: u32, first: u32, coun
     r.v(count);
     r.p(buffer);
     r.v(offset);
+    let journaled = super::side::journal_begin();
     let ret = f(this, heap, kind, first, count, buffer, offset);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1461,7 +1511,9 @@ extern "system" fn w_list_32(this: This, count: u32, heaps: *const u8) {
     r.p(this);
     r.v(count);
     { let n: usize = { let count = count as usize; count*8 }; r.bytes(heaps, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, count, heaps);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1475,7 +1527,9 @@ extern "system" fn w_list_35(this: This, slot: u32, handle: u64) {
     r.p(this);
     r.v(slot);
     r.v(handle);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, handle);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1489,7 +1543,9 @@ extern "system" fn w_list_36(this: This, slot: u32, handle: u64) {
     r.p(this);
     r.v(slot);
     r.v(handle);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, handle);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1504,7 +1560,9 @@ extern "system" fn w_list_37(this: This, slot: u32, value: u32, offset: u32) {
     r.v(slot);
     r.v(value);
     r.v(offset);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, value, offset);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1519,7 +1577,9 @@ extern "system" fn w_list_38(this: This, slot: u32, value: u32, offset: u32) {
     r.v(slot);
     r.v(value);
     r.v(offset);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, value, offset);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1535,7 +1595,9 @@ extern "system" fn w_list_39(this: This, slot: u32, count: u32, values: *const u
     r.v(count);
     { let n: usize = { let count = count as usize; count*4 }; r.bytes(values, n); }
     r.v(offset);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, count, values, offset);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1551,7 +1613,9 @@ extern "system" fn w_list_40(this: This, slot: u32, count: u32, values: *const u
     r.v(count);
     { let n: usize = { let count = count as usize; count*4 }; r.bytes(values, n); }
     r.v(offset);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, count, values, offset);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1566,7 +1630,9 @@ extern "system" fn w_list_41(this: This, slot: u32, address: u64) {
     r.v(slot);
     r.v(address);
     super::mem::address_used(address);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, address);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1581,7 +1647,9 @@ extern "system" fn w_list_42(this: This, slot: u32, address: u64) {
     r.v(slot);
     r.v(address);
     super::mem::address_used(address);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, address);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1596,7 +1664,9 @@ extern "system" fn w_list_43(this: This, slot: u32, address: u64) {
     r.v(slot);
     r.v(address);
     super::mem::address_used(address);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, address);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1611,7 +1681,9 @@ extern "system" fn w_list_44(this: This, slot: u32, address: u64) {
     r.v(slot);
     r.v(address);
     super::mem::address_used(address);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, address);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1626,7 +1698,9 @@ extern "system" fn w_list_45(this: This, slot: u32, address: u64) {
     r.v(slot);
     r.v(address);
     super::mem::address_used(address);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, address);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1641,7 +1715,9 @@ extern "system" fn w_list_46(this: This, slot: u32, address: u64) {
     r.v(slot);
     r.v(address);
     super::mem::address_used(address);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, address);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1654,7 +1730,9 @@ extern "system" fn w_list_47(this: This, view: *const u8) {
     let mut r = Rec::new(1, 47);
     r.p(this);
     { let n: usize = { 16 }; r.bytes(view, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, view);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1669,7 +1747,9 @@ extern "system" fn w_list_48(this: This, start: u32, count: u32, views: *const u
     r.v(start);
     r.v(count);
     { let n: usize = { let count = count as usize; count*16 }; r.bytes(views, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, start, count, views);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1685,7 +1765,9 @@ extern "system" fn w_list_50(this: This, count: u32, handles: *const u8, one_ran
     { let n: usize = { let count = count as usize; let one_range = one_range as i64; if one_range != 0 { count.min(1) * 8 } else { count * 8 } }; r.bytes(handles, n); }
     r.v(one_range);
     { let n: usize = { 8 }; r.bytes(depth, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, count, handles, one_range, depth);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1703,7 +1785,9 @@ extern "system" fn w_list_51(this: This, handle: u64, flags: u32, depth: f32, st
     r.v(stencil);
     r.v(count);
     { let n: usize = { let count = count as usize; count*16 }; r.bytes(rects, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, handle, flags, depth, stencil, count, rects);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1719,7 +1803,9 @@ extern "system" fn w_list_52(this: This, handle: u64, color: *const u8, count: u
     { let n: usize = { 16 }; r.bytes(color, n); }
     r.v(count);
     { let n: usize = { let count = count as usize; count*16 }; r.bytes(rects, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, handle, color, count, rects);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1734,7 +1820,9 @@ extern "system" fn w_list_56(this: This, metadata: u32, data: *const u8, size: u
     r.v(metadata);
     { let n: usize = { let size = size as usize; size }; r.bytes(data, n); }
     r.v(size);
+    let journaled = super::side::journal_begin();
     let ret = f(this, metadata, data, size);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1749,7 +1837,9 @@ extern "system" fn w_list_57(this: This, metadata: u32, data: *const u8, size: u
     r.v(metadata);
     { let n: usize = { let size = size as usize; size }; r.bytes(data, n); }
     r.v(size);
+    let journaled = super::side::journal_begin();
     let ret = f(this, metadata, data, size);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1761,7 +1851,9 @@ extern "system" fn w_list_58(this: This) {
     if !super::capturing() { return f(this); }
     let mut r = Rec::new(1, 58);
     r.p(this);
+    let journaled = super::side::journal_begin();
     let ret = f(this);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1779,7 +1871,9 @@ extern "system" fn w_list_59(this: This, signature: This, max: u32, arguments: T
     r.v(offset);
     r.p(count);
     r.v(count_offset);
+    let journaled = super::side::journal_begin();
     let ret = f(this, signature, max, arguments, offset, count, count_offset);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1797,7 +1891,9 @@ extern "system" fn w_list_60(this: This, dst: u64, src: u64, len: u64, flags: u3
     super::mem::address_used(src);
     r.v(len);
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, dst, src, len, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1811,7 +1907,9 @@ extern "system" fn w_list_68(this: This, min: f32, max: f32) {
     r.p(this);
     r.v(min);
     r.v(max);
+    let journaled = super::side::journal_begin();
     let ret = f(this, min, max);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1828,7 +1926,9 @@ extern "system" fn w_list_69(this: This, address: u64, value: u32, flush: u32, f
     r.v(value);
     r.v(flush);
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, address, value, flush, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1845,7 +1945,9 @@ extern "system" fn w_list_70(this: This, address: u64, value: u64, flush: u32, f
     r.v(value);
     r.v(flush);
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, address, value, flush, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1863,7 +1965,9 @@ extern "system" fn w_list_71(this: This, address: u64, comparison: u32, referenc
     r.v(reference);
     r.v(mask);
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, address, comparison, reference, mask, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1880,7 +1984,9 @@ extern "system" fn w_list_72(this: This, address: u64, comparison: u32, referenc
     r.v(comparison);
     r.v(reference);
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, address, comparison, reference, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1896,7 +2002,9 @@ extern "system" fn w_list_78(this: This, x: u32, y: u32, z: u32, flags: u32) {
     r.v(y);
     r.v(z);
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, x, y, z, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1915,7 +2023,9 @@ extern "system" fn w_list_83(this: This, dst: *const u8, x: u32, y: u32, z: u32,
     { let n: usize = { 48 }; r.bytes(src, n); }
     { let n: usize = { 24 }; r.bytes(source_box, n); }
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, dst, x, y, z, src, source_box, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1930,7 +2040,9 @@ extern "system" fn w_list_84(this: This, dst: This, src: This, flags: u32) {
     r.p(dst);
     r.p(src);
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, dst, src, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1946,7 +2058,9 @@ extern "system" fn w_list_98(this: This, x: u32, flags: u64, indirect: u64, payl
     r.v(flags);
     r.v(indirect);
     r.v(payload);
+    let journaled = super::side::journal_begin();
     let ret = f(this, x, flags, indirect, payload);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1960,7 +2074,9 @@ extern "system" fn w_list_124(this: This, base_rate: u32, combiners: *const u8) 
     r.p(this);
     r.v(base_rate);
     { let n: usize = { 8 }; r.bytes(combiners, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, base_rate, combiners);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1973,7 +2089,9 @@ extern "system" fn w_list_125(this: This, image: This) {
     let mut r = Rec::new(1, 125);
     r.p(this);
     r.p(image);
+    let journaled = super::side::journal_begin();
     let ret = f(this, image);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -1985,7 +2103,9 @@ extern "system" fn w_list_126(this: This, settings: *const u8) {
     if !super::capturing() { return f(this, settings); }
     let mut r = Rec::new(1, 126);
     r.p(this);
+    let journaled = super::side::journal_begin();
     let ret = f(this, settings);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2000,7 +2120,9 @@ extern "system" fn w_list_127(this: This, x: u32, y: u32, z: u32) {
     r.v(x);
     r.v(y);
     r.v(z);
+    let journaled = super::side::journal_begin();
     let ret = f(this, x, y, z);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2016,7 +2138,9 @@ extern "system" fn w_list_129(this: This, flags: u32, control: u32, address: u64
     r.v(control);
     r.v(address);
     r.v(size);
+    let journaled = super::side::journal_begin();
     let ret = f(this, flags, control, address, size);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2032,7 +2156,9 @@ extern "system" fn w_list_130(this: This, flags: u32, control: u32, address: u64
     r.v(control);
     r.v(address);
     r.v(size);
+    let journaled = super::side::journal_begin();
     let ret = f(this, flags, control, address, size);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2048,7 +2174,9 @@ extern "system" fn w_list_137(this: This, allocator: This, pipeline: This, flags
     r.p(pipeline);
     r.v(flags);
     custom::pre_list_reset_x(this, allocator, pipeline, flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, allocator, pipeline, flags);
+    if journaled { super::side::journal_flush(); }
     r.v(ret);
     r.finish();
     ret
@@ -2283,7 +2411,9 @@ extern "system" fn w_newer_list_9(this: This) -> i32 {
     if !super::capturing() { return f(this); }
     let mut r = Rec::new(2, 9);
     r.p(this);
+    let journaled = super::side::journal_begin();
     let ret = f(this);
+    if journaled { super::side::journal_flush(); }
     r.v(ret);
     r.finish();
     ret
@@ -2299,7 +2429,9 @@ extern "system" fn w_newer_list_10(this: This, allocator: This, pipeline: This) 
     r.p(allocator);
     r.p(pipeline);
     custom::pre_list_reset(this, allocator, pipeline);
+    let journaled = super::side::journal_begin();
     let ret = f(this, allocator, pipeline);
+    if journaled { super::side::journal_flush(); }
     r.v(ret);
     r.finish();
     ret
@@ -2316,7 +2448,9 @@ extern "system" fn w_newer_list_12(this: This, a: u32, b: u32, c: u32, d: u32) {
     r.v(b);
     r.v(c);
     r.v(d);
+    let journaled = super::side::journal_begin();
     let ret = f(this, a, b, c, d);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2333,7 +2467,9 @@ extern "system" fn w_newer_list_13(this: This, a: u32, b: u32, c: u32, d: i32, e
     r.v(c);
     r.v(d);
     r.v(e);
+    let journaled = super::side::journal_begin();
     let ret = f(this, a, b, c, d, e);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2348,7 +2484,9 @@ extern "system" fn w_newer_list_14(this: This, x: u32, y: u32, z: u32) {
     r.v(x);
     r.v(y);
     r.v(z);
+    let journaled = super::side::journal_begin();
     let ret = f(this, x, y, z);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2365,7 +2503,9 @@ extern "system" fn w_newer_list_15(this: This, dst: This, dst_offset: u64, src: 
     r.p(src);
     r.v(src_offset);
     r.v(len);
+    let journaled = super::side::journal_begin();
     let ret = f(this, dst, dst_offset, src, src_offset, len);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2383,7 +2523,9 @@ extern "system" fn w_newer_list_16(this: This, dst: *const u8, x: u32, y: u32, z
     r.v(z);
     { let n: usize = { 48 }; r.bytes(src, n); }
     { let n: usize = { 24 }; r.bytes(source_box, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, dst, x, y, z, src, source_box);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2397,7 +2539,9 @@ extern "system" fn w_newer_list_17(this: This, dst: This, src: This) {
     r.p(this);
     r.p(dst);
     r.p(src);
+    let journaled = super::side::journal_begin();
     let ret = f(this, dst, src);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2414,7 +2558,9 @@ extern "system" fn w_newer_list_19(this: This, dst: This, dst_sub: u32, src: Thi
     r.p(src);
     r.v(src_sub);
     r.v(format);
+    let journaled = super::side::journal_begin();
     let ret = f(this, dst, dst_sub, src, src_sub, format);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2427,7 +2573,9 @@ extern "system" fn w_newer_list_20(this: This, t: u32) {
     let mut r = Rec::new(2, 20);
     r.p(this);
     r.v(t);
+    let journaled = super::side::journal_begin();
     let ret = f(this, t);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2441,7 +2589,9 @@ extern "system" fn w_newer_list_21(this: This, count: u32, viewports: *const u8)
     r.p(this);
     r.v(count);
     { let n: usize = { let count = count as usize; count*24 }; r.bytes(viewports, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, count, viewports);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2455,7 +2605,9 @@ extern "system" fn w_newer_list_22(this: This, count: u32, rects: *const u8) {
     r.p(this);
     r.v(count);
     { let n: usize = { let count = count as usize; count*16 }; r.bytes(rects, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, count, rects);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2468,7 +2620,9 @@ extern "system" fn w_newer_list_23(this: This, factor: *const u8) {
     let mut r = Rec::new(2, 23);
     r.p(this);
     { let n: usize = { 16 }; r.bytes(factor, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, factor);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2481,7 +2635,9 @@ extern "system" fn w_newer_list_24(this: This, reference: u32) {
     let mut r = Rec::new(2, 24);
     r.p(this);
     r.v(reference);
+    let journaled = super::side::journal_begin();
     let ret = f(this, reference);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2494,7 +2650,9 @@ extern "system" fn w_newer_list_25(this: This, pipeline: This) {
     let mut r = Rec::new(2, 25);
     r.p(this);
     r.p(pipeline);
+    let journaled = super::side::journal_begin();
     let ret = f(this, pipeline);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2508,7 +2666,9 @@ extern "system" fn w_newer_list_26(this: This, count: u32, barriers: *const u8) 
     r.p(this);
     r.v(count);
     custom::enc_barriers(&mut r, count as u64, barriers);
+    let journaled = super::side::journal_begin();
     let ret = f(this, count, barriers);
+    if journaled { super::side::journal_flush(); }
     r.v(ret);
     r.finish();
     ret
@@ -2524,7 +2684,9 @@ extern "system" fn w_newer_list_28(this: This, heap: This, kind: u32, index: u32
     r.p(heap);
     r.v(kind);
     r.v(index);
+    let journaled = super::side::journal_begin();
     let ret = f(this, heap, kind, index);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2539,7 +2701,9 @@ extern "system" fn w_newer_list_29(this: This, heap: This, kind: u32, index: u32
     r.p(heap);
     r.v(kind);
     r.v(index);
+    let journaled = super::side::journal_begin();
     let ret = f(this, heap, kind, index);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2557,7 +2721,9 @@ extern "system" fn w_newer_list_30(this: This, heap: This, kind: u32, first: u32
     r.v(count);
     r.p(buffer);
     r.v(offset);
+    let journaled = super::side::journal_begin();
     let ret = f(this, heap, kind, first, count, buffer, offset);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2571,7 +2737,9 @@ extern "system" fn w_newer_list_32(this: This, count: u32, heaps: *const u8) {
     r.p(this);
     r.v(count);
     { let n: usize = { let count = count as usize; count*8 }; r.bytes(heaps, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, count, heaps);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2585,7 +2753,9 @@ extern "system" fn w_newer_list_35(this: This, slot: u32, handle: u64) {
     r.p(this);
     r.v(slot);
     r.v(handle);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, handle);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2599,7 +2769,9 @@ extern "system" fn w_newer_list_36(this: This, slot: u32, handle: u64) {
     r.p(this);
     r.v(slot);
     r.v(handle);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, handle);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2614,7 +2786,9 @@ extern "system" fn w_newer_list_37(this: This, slot: u32, value: u32, offset: u3
     r.v(slot);
     r.v(value);
     r.v(offset);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, value, offset);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2629,7 +2803,9 @@ extern "system" fn w_newer_list_38(this: This, slot: u32, value: u32, offset: u3
     r.v(slot);
     r.v(value);
     r.v(offset);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, value, offset);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2645,7 +2821,9 @@ extern "system" fn w_newer_list_39(this: This, slot: u32, count: u32, values: *c
     r.v(count);
     { let n: usize = { let count = count as usize; count*4 }; r.bytes(values, n); }
     r.v(offset);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, count, values, offset);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2661,7 +2839,9 @@ extern "system" fn w_newer_list_40(this: This, slot: u32, count: u32, values: *c
     r.v(count);
     { let n: usize = { let count = count as usize; count*4 }; r.bytes(values, n); }
     r.v(offset);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, count, values, offset);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2676,7 +2856,9 @@ extern "system" fn w_newer_list_41(this: This, slot: u32, address: u64) {
     r.v(slot);
     r.v(address);
     super::mem::address_used(address);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, address);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2691,7 +2873,9 @@ extern "system" fn w_newer_list_42(this: This, slot: u32, address: u64) {
     r.v(slot);
     r.v(address);
     super::mem::address_used(address);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, address);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2706,7 +2890,9 @@ extern "system" fn w_newer_list_43(this: This, slot: u32, address: u64) {
     r.v(slot);
     r.v(address);
     super::mem::address_used(address);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, address);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2721,7 +2907,9 @@ extern "system" fn w_newer_list_44(this: This, slot: u32, address: u64) {
     r.v(slot);
     r.v(address);
     super::mem::address_used(address);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, address);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2736,7 +2924,9 @@ extern "system" fn w_newer_list_45(this: This, slot: u32, address: u64) {
     r.v(slot);
     r.v(address);
     super::mem::address_used(address);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, address);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2751,7 +2941,9 @@ extern "system" fn w_newer_list_46(this: This, slot: u32, address: u64) {
     r.v(slot);
     r.v(address);
     super::mem::address_used(address);
+    let journaled = super::side::journal_begin();
     let ret = f(this, slot, address);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2764,7 +2956,9 @@ extern "system" fn w_newer_list_47(this: This, view: *const u8) {
     let mut r = Rec::new(2, 47);
     r.p(this);
     { let n: usize = { 16 }; r.bytes(view, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, view);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2779,7 +2973,9 @@ extern "system" fn w_newer_list_48(this: This, start: u32, count: u32, views: *c
     r.v(start);
     r.v(count);
     { let n: usize = { let count = count as usize; count*16 }; r.bytes(views, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, start, count, views);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2795,7 +2991,9 @@ extern "system" fn w_newer_list_50(this: This, count: u32, handles: *const u8, o
     { let n: usize = { let count = count as usize; let one_range = one_range as i64; if one_range != 0 { count.min(1) * 8 } else { count * 8 } }; r.bytes(handles, n); }
     r.v(one_range);
     { let n: usize = { 8 }; r.bytes(depth, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, count, handles, one_range, depth);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2813,7 +3011,9 @@ extern "system" fn w_newer_list_51(this: This, handle: u64, flags: u32, depth: f
     r.v(stencil);
     r.v(count);
     { let n: usize = { let count = count as usize; count*16 }; r.bytes(rects, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, handle, flags, depth, stencil, count, rects);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2829,7 +3029,9 @@ extern "system" fn w_newer_list_52(this: This, handle: u64, color: *const u8, co
     { let n: usize = { 16 }; r.bytes(color, n); }
     r.v(count);
     { let n: usize = { let count = count as usize; count*16 }; r.bytes(rects, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, handle, color, count, rects);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2844,7 +3046,9 @@ extern "system" fn w_newer_list_56(this: This, metadata: u32, data: *const u8, s
     r.v(metadata);
     { let n: usize = { let size = size as usize; size }; r.bytes(data, n); }
     r.v(size);
+    let journaled = super::side::journal_begin();
     let ret = f(this, metadata, data, size);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2859,7 +3063,9 @@ extern "system" fn w_newer_list_57(this: This, metadata: u32, data: *const u8, s
     r.v(metadata);
     { let n: usize = { let size = size as usize; size }; r.bytes(data, n); }
     r.v(size);
+    let journaled = super::side::journal_begin();
     let ret = f(this, metadata, data, size);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2871,7 +3077,9 @@ extern "system" fn w_newer_list_58(this: This) {
     if !super::capturing() { return f(this); }
     let mut r = Rec::new(2, 58);
     r.p(this);
+    let journaled = super::side::journal_begin();
     let ret = f(this);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2889,7 +3097,9 @@ extern "system" fn w_newer_list_61(this: This, signature: This, max: u32, argume
     r.v(offset);
     r.p(count);
     r.v(count_offset);
+    let journaled = super::side::journal_begin();
     let ret = f(this, signature, max, arguments, offset, count, count_offset);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2907,7 +3117,9 @@ extern "system" fn w_newer_list_62(this: This, dst: u64, src: u64, len: u64, fla
     super::mem::address_used(src);
     r.v(len);
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, dst, src, len, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2921,7 +3133,9 @@ extern "system" fn w_newer_list_70(this: This, min: f32, max: f32) {
     r.p(this);
     r.v(min);
     r.v(max);
+    let journaled = super::side::journal_begin();
     let ret = f(this, min, max);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2938,7 +3152,9 @@ extern "system" fn w_newer_list_71(this: This, address: u64, value: u32, flush: 
     r.v(value);
     r.v(flush);
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, address, value, flush, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2955,7 +3171,9 @@ extern "system" fn w_newer_list_72(this: This, address: u64, value: u64, flush: 
     r.v(value);
     r.v(flush);
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, address, value, flush, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2973,7 +3191,9 @@ extern "system" fn w_newer_list_73(this: This, address: u64, comparison: u32, re
     r.v(reference);
     r.v(mask);
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, address, comparison, reference, mask, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -2990,7 +3210,9 @@ extern "system" fn w_newer_list_74(this: This, address: u64, comparison: u32, re
     r.v(comparison);
     r.v(reference);
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, address, comparison, reference, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -3006,7 +3228,9 @@ extern "system" fn w_newer_list_80(this: This, x: u32, y: u32, z: u32, flags: u3
     r.v(y);
     r.v(z);
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, x, y, z, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -3025,7 +3249,9 @@ extern "system" fn w_newer_list_85(this: This, dst: *const u8, x: u32, y: u32, z
     { let n: usize = { 48 }; r.bytes(src, n); }
     { let n: usize = { 24 }; r.bytes(source_box, n); }
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, dst, x, y, z, src, source_box, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -3040,7 +3266,9 @@ extern "system" fn w_newer_list_86(this: This, dst: This, src: This, flags: u32)
     r.p(dst);
     r.p(src);
     r.v(flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, dst, src, flags);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -3056,7 +3284,9 @@ extern "system" fn w_newer_list_100(this: This, x: u32, flags: u64, indirect: u6
     r.v(flags);
     r.v(indirect);
     r.v(payload);
+    let journaled = super::side::journal_begin();
     let ret = f(this, x, flags, indirect, payload);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -3070,7 +3300,9 @@ extern "system" fn w_newer_list_126(this: This, base_rate: u32, combiners: *cons
     r.p(this);
     r.v(base_rate);
     { let n: usize = { 8 }; r.bytes(combiners, n); }
+    let journaled = super::side::journal_begin();
     let ret = f(this, base_rate, combiners);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -3083,7 +3315,9 @@ extern "system" fn w_newer_list_127(this: This, image: This) {
     let mut r = Rec::new(2, 127);
     r.p(this);
     r.p(image);
+    let journaled = super::side::journal_begin();
     let ret = f(this, image);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -3095,7 +3329,9 @@ extern "system" fn w_newer_list_128(this: This, settings: *const u8) {
     if !super::capturing() { return f(this, settings); }
     let mut r = Rec::new(2, 128);
     r.p(this);
+    let journaled = super::side::journal_begin();
     let ret = f(this, settings);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -3110,7 +3346,9 @@ extern "system" fn w_newer_list_129(this: This, x: u32, y: u32, z: u32) {
     r.v(x);
     r.v(y);
     r.v(z);
+    let journaled = super::side::journal_begin();
     let ret = f(this, x, y, z);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -3126,7 +3364,9 @@ extern "system" fn w_newer_list_131(this: This, flags: u32, control: u32, addres
     r.v(control);
     r.v(address);
     r.v(size);
+    let journaled = super::side::journal_begin();
     let ret = f(this, flags, control, address, size);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -3142,7 +3382,9 @@ extern "system" fn w_newer_list_132(this: This, flags: u32, control: u32, addres
     r.v(control);
     r.v(address);
     r.v(size);
+    let journaled = super::side::journal_begin();
     let ret = f(this, flags, control, address, size);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -3158,7 +3400,9 @@ extern "system" fn w_newer_list_139(this: This, allocator: This, pipeline: This,
     r.p(pipeline);
     r.v(flags);
     custom::pre_list_reset_x(this, allocator, pipeline, flags);
+    let journaled = super::side::journal_begin();
     let ret = f(this, allocator, pipeline, flags);
+    if journaled { super::side::journal_flush(); }
     r.v(ret);
     r.finish();
     ret
@@ -3174,7 +3418,9 @@ extern "system" fn w_newer_list_59(this: This, opcode: u8, data: *const u8, size
     r.v(opcode);
     { let n: usize = { let size = size as usize; size }; r.bytes(data, n); }
     r.v(size);
+    let journaled = super::side::journal_begin();
     let ret = f(this, opcode, data, size);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -3187,7 +3433,9 @@ extern "system" fn w_newer_list_142(this: This, mask: u64) {
     let mut r = Rec::new(2, 142);
     r.p(this);
     r.v(mask);
+    let journaled = super::side::journal_begin();
     let ret = f(this, mask);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -3201,7 +3449,9 @@ extern "system" fn w_newer_list_146(this: This, count: u32, groups: *const u8) {
     r.p(this);
     r.v(count);
     custom::enc_groups(&mut r, count as u64, groups);
+    let journaled = super::side::journal_begin();
     let ret = f(this, count, groups);
+    if journaled { super::side::journal_flush(); }
     r.finish();
     ret
 }
@@ -3215,7 +3465,9 @@ extern "system" fn w_newer_list_148(this: This, size: u32, alignment: u32) -> *m
     r.p(this);
     r.v(size);
     r.v(alignment);
+    let journaled = super::side::journal_begin();
     let ret = f(this, size, alignment);
+    if journaled { super::side::journal_flush(); }
     r.p(ret);
     custom::post_upload(&mut r, ret, this, size, alignment);
     r.finish();

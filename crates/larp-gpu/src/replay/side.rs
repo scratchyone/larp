@@ -190,6 +190,53 @@ fn journal_end() -> Journal {
     JOURNAL.with(|j| j.borrow_mut().take()).unwrap_or_default()
 }
 
+/// A list method returned: what the layer read of title memory inside it
+/// (descriptor records at binds and draws, `crate::host::read_into`'s
+/// reads) goes into the stream ahead of the call's record as an
+/// [`Ev::Journal`] event, but for bytes the same as the last journaled at
+/// that address. The player writes them back before it plays the call:
+/// the title writes descriptor tables and binds them between submissions,
+/// where no memory event carries them yet.
+pub(crate) fn journal_flush() {
+    let journal = journal_end();
+    if journal.0.is_empty() {
+        return;
+    }
+    static LAST: std::sync::Mutex<Option<std::collections::HashMap<u64, u64>>> = std::sync::Mutex::new(None);
+    let fresh: Vec<(u64, Vec<u8>)> = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let last = last.get_or_insert_default();
+        journal
+            .0
+            .into_iter()
+            .filter(|(at, b)| {
+                let h = u64::from_le_bytes(blake3::hash(b).as_bytes()[..8].try_into().unwrap_or_default());
+                last.insert(*at, h) != Some(h)
+            })
+            .collect()
+    };
+    if fresh.is_empty() || !super::capturing() {
+        return;
+    }
+    let mut r = Rec::event(Ev::Journal);
+    Journal(fresh).put(&mut r);
+    r.finish();
+}
+
+/// Plays an [`Ev::Journal`] event: the run's bytes back at their addresses.
+pub(crate) fn play_journal(rd: &mut Rd<'_>) -> Vec<(u64, u64)> {
+    let mut written = Vec::new();
+    for (at, bytes) in Journal::read(rd).0 {
+        let to = super::play::commit(at as usize, bytes.len());
+        if !to.is_null() {
+            // SAFETY: committed at the run's address, `bytes.len()` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len()) };
+            written.push((at, bytes.len() as u64));
+        }
+    }
+    written
+}
+
 /// `crate::host::read_into` read `bytes` of title memory at `at`.
 #[inline]
 pub(crate) fn journal_read(at: *const u8, bytes: &[u8]) {

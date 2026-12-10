@@ -285,6 +285,11 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                         }
                         memory_bytes += u64::from(len);
                     }
+                    s if s == Ev::Journal as u16 => {
+                        for (at, len) in super::side::play_journal(&mut rd) {
+                            translate_records(at, len);
+                        }
+                    }
                     s if s == Ev::Side as u16 => {
                         let blocks = pending.remove(&r.thread).unwrap_or_default();
                         BLOCKS.with(|b| *b.borrow_mut() = blocks);

@@ -253,7 +253,12 @@ def emit(out):
                 raise Exception(e)
         for h in pre:
             w(f'    custom::pre_{h}({names});\n')
+        journaled = t in ('LIST', 'NEWER_LIST')
+        if journaled:
+            w('    let journaled = super::side::journal_begin();\n')
         w(f'    let ret = f({names});\n')
+        if journaled:
+            w('    if journaled { super::side::journal_flush(); }\n')
         for a, b, e in args:
             if e == 'oo':
                 w(f'    r.v::<u64>(if {a}.is_null() {{ 0 }} else {{ unsafe {{ {a}.cast::<u64>().read_unaligned() }} }});\n')

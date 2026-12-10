@@ -72,6 +72,9 @@ pub enum Ev {
     Fence = 12,
     /// A window ends (its K frames played): `index: u32`.
     WindowEnd = 13,
+    /// What the layer read of title memory inside the list call recorded
+    /// next on this thread (`side::journal_flush`).
+    Journal = 14,
 }
 
 enum Sink {
