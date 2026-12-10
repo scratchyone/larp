@@ -79,8 +79,7 @@ fn diamond(p: u8, swap: bool, negate: bool) -> Module {
     let q = k.m.bin(f, Bin::Mul, y, z);
     k.m.terminate(f, Term::Br(j));
     let phi = k.m.phi(j, k.f32t);
-    let V::Inst(pi) = phi else { unreachable!() };
-    k.m.set_phi(pi, vec![(s, t), (q, f)]);
+    k.m.set_phi(phi, vec![(s, t), (q, f)]);
     k.store(j, 0, phi);
     k.m.terminate(j, Term::Ret);
     k.m
