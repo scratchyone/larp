@@ -186,3 +186,85 @@ fn accesses_more_than_a_page_apart_group_apart() {
     let groups = memory::group(&p, &[a(0, 5), a(65_532, 6), a(65_533, 7), a(70_000, 8)]);
     assert_eq!(groups.groups.iter().map(|g| (g.base, g.accesses)).collect::<Vec<_>>(), vec![(0, 2), (65_533, 2)]);
 }
+
+const fn s_cmp_eq_u32(src0: u8, src1: u8) -> u32 {
+    0xBF00_0000 | 0x06 << 16 | (src1 as u32) << 8 | src0 as u32
+}
+
+const fn s_cbranch_scc0(rel_dwords: i16) -> u32 {
+    0xBF84_0000 | (rel_dwords as u16) as u32
+}
+
+const fn s_branch(rel_dwords: i16) -> u32 {
+    0xBF82_0000 | (rel_dwords as u16) as u32
+}
+
+/// A compute program that stores v1 (root constant s1) through the view in the table at s0
+/// at byte 0 where s1 is 0, else at byte 4: one descriptor used on two exclusive paths.
+fn two_paths() -> NativeProgram {
+    let mut words = vec![s_mov_b32(4, 0), s_mov_b32(5, 0x80)];
+    words.extend_from_slice(&s_load_dwordx4(8, 4));
+    words.push(v_mov_b32(1, 1));
+    words.push(s_cmp_eq_u32(1, 0x80));
+    words.push(s_cbranch_scc0(3));
+    words.extend_from_slice(&buffer_store_dword(1, 8, 0));
+    words.push(s_branch(2));
+    words.extend_from_slice(&buffer_store_dword(1, 8, 4));
+    words.push(S_ENDPGM);
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 1, slot: 1 },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1, threads: [32, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+/// `native` lowered with the default passes plus `extra`: the finished module.
+fn lowered_with(native: &NativeProgram, extra: u64) -> Module {
+    super::super::with_shader_opt(super::super::bitcode::opt::ALL | extra, || {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, native).expect("io::raise");
+        super::lower(&Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        LAST_MODULE.with(|m| m.borrow_mut().take()).expect("a finished module")
+    })
+}
+
+#[test]
+fn a_descriptor_used_on_two_paths_is_one_handle() {
+    let native = two_paths();
+    let old = lowered_with(&native, 0);
+    let new = lowered_with(&native, super::super::bitcode::opt::DESC_HOIST);
+    let heaps = |m: &Module| m.calls_named("dx.op.createHandleFromHeap");
+    let tables = |m: &Module| m.calls_named("dx.op.rawBufferLoad");
+    assert_eq!((heaps(&old), heaps(&new)), (2, 1), "heap handles");
+    assert_eq!((tables(&old), tables(&new)), (2, 1), "table entries read");
+    same_runs(&old, &new);
+}
