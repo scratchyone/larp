@@ -3,7 +3,7 @@
 //! The default runs edge grids and random inputs; the `#[ignore]`d ones are
 //! exhaustive (run them on a big box: `cargo test --release -- --ignored`).
 
-use rdna2_sem::bv::{Bv, C};
+use rdna2_sem::bv::C;
 use rdna2_sem::fp::{self, Ctl, F16, F32, F64, Fmt};
 use rustc_apfloat::ieee::{Double, Half, Single};
 use rustc_apfloat::{Float, FloatConvert, Round};
@@ -194,12 +194,57 @@ fn compare_random() {
 #[test]
 #[ignore]
 fn f16_add_mul_exhaustive() {
-    for a in 0..=0xffffu128 {
-        for b in 0..=0xffffu128 {
-            check2!(F16, Half, a, b, fp::add, add_r);
-            check2!(F16, Half, a, b, fp::mul, mul_r);
+    let n = std::thread::available_parallelism().map_or(4, |n| n.get()) as u128;
+    std::thread::scope(|s| {
+        for t in 0..n {
+            s.spawn(move || {
+                let mut a = t;
+                while a <= 0xffff {
+                    for b in 0..=0xffffu128 {
+                        check2!(F16, Half, a, b, fp::add, add_r);
+                        check2!(F16, Half, a, b, fp::mul, mul_r);
+                    }
+                    a += n;
+                }
+            });
         }
-    }
+    });
+}
+
+#[test]
+#[ignore]
+fn f16_fma_random_large() {
+    let n = std::thread::available_parallelism().map_or(4, |n| n.get()) as u64;
+    std::thread::scope(|s| {
+        for t in 0..n {
+            s.spawn(move || {
+                let mut g = Rng(0x9e37_79b9 + t);
+                for _ in 0..25_000_000 / n {
+                    let (a, b, c) = (g.f(F16), g.f(F16), g.f(F16));
+                    fma_check(F16, a, b, c);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+#[ignore]
+fn f32_random_large() {
+    let n = std::thread::available_parallelism().map_or(4, |n| n.get()) as u64;
+    std::thread::scope(|s| {
+        for t in 0..n {
+            s.spawn(move || {
+                let mut g = Rng(0x51_7cc1_b727_220a + t);
+                for _ in 0..20_000_000 / n {
+                    let (a, b, c) = (g.f(F32), g.f(F32), g.f(F32));
+                    check2!(F32, Single, a, b, fp::add, add_r);
+                    check2!(F32, Single, a, b, fp::mul, mul_r);
+                    fma_check(F32, a, b, c);
+                }
+            });
+        }
+    });
 }
 
 #[test]
@@ -212,5 +257,19 @@ fn f32_to_f16_exhaustive() {
             let t: Half = Single::from_bits(x).convert_r(rr, &mut li).value;
             assert!(same(F16, o, t.to_bits()), "f32->f16 {x:#x} rm {r}");
         }
+    }
+}
+
+#[test]
+fn from_narrow_ints() {
+    for x in 0..=0xffffu128 {
+        let o = fp::from_int(F32, &C::new(16, x), true, &ctl(0)).v;
+        assert_eq!(o, (x as u16 as i16 as f32).to_bits() as u128, "i16 {x:#x}");
+        let o = fp::from_int(F32, &C::new(16, x), false, &ctl(0)).v;
+        assert_eq!(o, (x as f32).to_bits() as u128, "u16 {x:#x}");
+        let o = fp::from_int(F16, &C::new(8, x & 0xff), false, &ctl(0)).v;
+        let mut li = false;
+        let t: Half = Single::from_bits(((x & 0xff) as f32).to_bits() as u128).convert_r(Round::NearestTiesToEven, &mut li).value;
+        assert_eq!(o, t.to_bits(), "u8->f16 {x:#x}");
     }
 }
