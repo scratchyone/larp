@@ -94,7 +94,9 @@ impl SpliceEnv {
     /// The reference's value of machine value `ir` as DIR scalar `s` (bit-reinterpreted
     /// from the lowering's i32, or its lane bit).
     fn value(&mut self, e: &mut Emitter<'_, '_>, ir: u32, s: Scalar) -> Result<Val> {
-        let &(v, bit) = self.reference.get(&ir).ok_or_else(|| EmitError::Env("no reference value".into()))?;
+        let &(v, bit) = self.reference.get(&ir).ok_or_else(|| {
+            EmitError::Env(format!("no reference value (table {}, %{ir})", if self.reference.is_empty() { "empty" } else { "has others" }))
+        })?;
         let v = self.copy(e, v)?;
         self.spliced += 1;
         match (s, bit) {
