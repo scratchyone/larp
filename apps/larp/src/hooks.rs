@@ -2697,6 +2697,88 @@ pub fn time_step(blake3_hex: &str, base: usize) {
     );
 }
 
+/// What `LARP_FRAME_COUNTS` asks for: the title's longest frame-counted
+/// timeouts scaled to the frames of the same seconds at the cap (`scaled`),
+/// or the title's counts (`stock`, the default).
+fn frame_counts_scaled(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::word_in("LARP_FRAME_COUNTS", value, &["scaled", "stock"]) == Some("scaled")
+}
+
+/// The image the frame counts are in, their table, and the count each
+/// holds now.
+static FRAME_COUNTS: std::sync::OnceLock<(usize, &'static [larp_game::hooks::FrameCount])> = std::sync::OnceLock::new();
+static FRAME_COUNTS_NOW: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// The counts for each cap the title's settings are applied with: the same
+/// wall time at `fps` frames a second as at the title's 30; a count its
+/// immediate cannot hold keeps the title's.
+fn frame_counts_follow(fps: u32) {
+    let Some(&(base, table)) = FRAME_COUNTS.get() else { return };
+    let mut now = FRAME_COUNTS_NOW.lock().unwrap_or_else(|e| e.into_inner());
+    let mut said = Vec::with_capacity(table.len());
+    for (c, held) in table.iter().zip(now.iter_mut()) {
+        let (want, note) = match c.scaled(fps) {
+            Some(v) => (v, ""),
+            None => (c.frames, " (the title's: the scaled count does not fit)"),
+        };
+        if want == *held {
+            said.push(format!("title+{:#x} {} → {want}{note}", c.at, c.frames));
+            continue;
+        }
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`; each write checks the instruction's opcode and the count
+        // it holds, and changes only the count, with one store.
+        match unsafe { larp_loader::set_immediate(base + c.at, c.opcode, c.width(), *held, want) } {
+            Ok(()) => {
+                *held = want;
+                said.push(format!("title+{:#x} {} → {want}{note}", c.at, c.frames));
+            }
+            Err(e) => said.push(format!("title+{:#x} {} kept at {held}: {e}", c.at, c.frames)),
+        }
+    }
+    tracing::info!("hook: frame counts at a cap of {fps}: {}", said.join(", "));
+}
+
+/// Scales the title's longest timeouts counted in frames to the frame-rate
+/// cap (`larp_game::hooks::FrameCount`), so that they last as many seconds
+/// at 40, 60 or any cap as at the title's 30. The time step
+/// ([`time_step`]) keeps the world to real time; these never read it. Off
+/// by default (`LARP_FRAME_COUNTS=scaled` turns it on): what each count
+/// guards is not known. The counts follow every cap the title's settings
+/// are applied with, F10's included. Every count's opcode and stock count
+/// are checked against the image before the title runs; a count that does
+/// not match is left alone and said so. Call before the title runs.
+pub fn frame_counts(blake3_hex: &str, base: usize) {
+    if !frame_counts_scaled(std::env::var_os("LARP_FRAME_COUNTS").as_deref()) {
+        return;
+    }
+    let Some(h) = larp_game::hooks::hooks(blake3_hex).filter(|h| !h.frame_counts.is_empty()) else {
+        tracing::warn!("hook: none for this build (frame counts): the title's counts are kept");
+        return;
+    };
+    let mut table = Vec::new();
+    for c in h.frame_counts {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`; a read of its code before any of it runs.
+        let there = unsafe { std::slice::from_raw_parts((base + c.at - c.opcode.len()) as *const u8, c.opcode.len() + c.width()) };
+        if there == c.instruction(c.frames).as_slice() && c.in_one_line() {
+            table.push(*c);
+        } else {
+            tracing::warn!("hook: frame counts: title+{:#x} is not the {}-frame count expected ({there:02X?}); left alone", c.at, c.frames);
+        }
+    }
+    let table: &'static [larp_game::hooks::FrameCount] = Box::leak(table.into_boxed_slice());
+    *FRAME_COUNTS_NOW.lock().unwrap_or_else(|e| e.into_inner()) = table.iter().map(|c| c.frames).collect();
+    if FRAME_COUNTS.set((base, table)).is_err() || !larp_gpu::frame::on_cap_change(frame_counts_follow) {
+        tracing::warn!("hook: frame counts: already following the cap; not again");
+        return;
+    }
+    tracing::info!(
+        "hook: frame counts: {} of the title's frame-counted timeouts follow the frame-rate cap (LARP_FRAME_COUNTS=scaled)",
+        table.len()
+    );
+}
+
 /// Says every 10 s how fast the title's game time ran against the wall
 /// clock (1.000 is real time; 0 while the game is paused), so a frame rate's
 /// game speed is read from the log (`LARP_TIME_STEP`). Read only. Call
@@ -2730,6 +2812,23 @@ pub fn game_time_watch(blake3_hex: &str, base: usize) {
     });
     if let Err(error) = started {
         tracing::warn!("game time: not watched, its thread did not start: {error}");
+    }
+}
+
+#[cfg(test)]
+mod frame_counts_tests {
+    use super::frame_counts_scaled;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_title_s_counts_are_the_default_and_scaled_is_asked_for() {
+        assert!(!frame_counts_scaled(None));
+        assert!(!frame_counts_scaled(Some(OsStr::new(""))));
+        assert!(!frame_counts_scaled(Some(OsStr::new("stock"))));
+        assert!(frame_counts_scaled(Some(OsStr::new("scaled"))));
+        assert!(frame_counts_scaled(Some(OsStr::new(" Scaled "))));
+        // Anything else: a warning, and the default.
+        assert!(!frame_counts_scaled(Some(OsStr::new("1"))));
     }
 }
 

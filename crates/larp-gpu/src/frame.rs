@@ -68,16 +68,31 @@ pub(crate) fn target_fps() -> f32 {
     1.0 / current_interval().as_secs_f32()
 }
 
+/// What else follows the cap: called with each new one, on the thread that
+/// applies the title's settings, before the title runs a frame at it.
+static ON_CAP: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
+
+/// Has `follow` called with every new cap from now on (one follower; a
+/// second is refused, `false`).
+pub fn on_cap_change(follow: fn(u32)) -> bool {
+    ON_CAP.set(follow).is_ok()
+}
+
 /// The title's settings are about to be applied with this cap.
 pub fn set_cap(fps: u32) {
-    let mut clock = clock();
-    if CAP.swap(fps, Ordering::Relaxed) == fps {
-        return;
+    {
+        let mut clock = clock();
+        if CAP.swap(fps, Ordering::Relaxed) == fps {
+            return;
+        }
+        if let Some(c) = clock.as_mut() {
+            let interval = current_interval();
+            tracing::info!(?interval, "frame interval: the title's new cap");
+            restart(c, interval);
+        }
     }
-    if let Some(c) = clock.as_mut() {
-        let interval = current_interval();
-        tracing::info!(?interval, "frame interval: the title's new cap");
-        restart(c, interval);
+    if let Some(follow) = ON_CAP.get() {
+        follow(fps);
     }
 }
 
@@ -350,8 +365,16 @@ mod tests {
 
     #[test]
     fn the_clock_keeps_to_the_cap_and_to_the_title_without_one() {
+        // What follows the cap (the frame counts) sees each new one, once.
+        static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        fn follow(fps: u32) {
+            SEEN.lock().unwrap().push(fps);
+        }
+        assert!(on_cap_change(follow));
+        assert!(!on_cap_change(follow), "one follower");
         let interval = || clock().as_ref().map(|c| c.interval);
         // A cap seen before the clock is made by a wait.
+        set_cap(40);
         set_cap(40);
         next_tick(ORIGIN);
         assert_eq!(interval(), Some(Duration::from_millis(25)));
@@ -361,6 +384,7 @@ mod tests {
         // The cap taken away: the title's last interval again.
         set_cap(0);
         assert_eq!(interval(), Some(Duration::from_micros(33_333)));
+        assert_eq!(*SEEN.lock().unwrap(), [40, 0]);
         *clock() = None;
     }
 

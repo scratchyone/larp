@@ -333,6 +333,45 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
     Ok(())
 }
 
+/// Changes the immediate of one instruction of title code at `target`
+/// (`width` 1 or 4 bytes) from `old` to `new`, while the title may run it:
+/// the bytes before it (`opcode`, the start of the instruction) and `old`
+/// are compared first, and the immediate is written with one store, so a
+/// thread that runs the instruction meanwhile takes the old count or the
+/// new one, never a mix. On an error the code is as it was.
+///
+/// # Safety
+/// `target` is mapped code, `opcode` the whole instruction's bytes before
+/// an immediate of `width` bytes at `target`, and that immediate lies in
+/// one cache line.
+pub unsafe fn set_immediate(target: usize, opcode: &[u8], width: usize, old: u32, new: u32) -> Result<(), DetourError> {
+    if !matches!(width, 1 | 4) || target % 64 + width > 64 {
+        return Err(DetourError::Length(width));
+    }
+    let start = target - opcode.len();
+    // SAFETY: mapped code, by contract; made writable for the one store and
+    // given its protection back.
+    unsafe {
+        let there = std::slice::from_raw_parts(start as *const u8, opcode.len() + width);
+        if there[..opcode.len()] != *opcode || there[opcode.len()..] != old.to_le_bytes()[..width] {
+            return Err(DetourError::OtherCode(target));
+        }
+        let mut before = 0u32;
+        if VirtualProtect(target as *const _, width, PAGE_EXECUTE_READWRITE, &mut before) == 0 {
+            return Err(DetourError::Protect(target));
+        }
+        // One `mov` of the whole immediate, aligned or not (in one line).
+        if width == 4 {
+            std::arch::asm!("mov dword ptr [{p}], {v:e}", p = in(reg) target, v = in(reg) new, options(nostack, preserves_flags));
+        } else {
+            std::arch::asm!("mov byte ptr [{p}], {v}", p = in(reg) target, v = in(reg_byte) new as u8, options(nostack, preserves_flags));
+        }
+        VirtualProtect(target as *const _, width, before, &mut before);
+        FlushInstructionCache(GetCurrentProcess(), target as *const _, width);
+    }
+    Ok(())
+}
+
 /// Puts `stub` (position-independent code that ends in `ret` and leaves
 /// every register the title's code at `target` still needs) in a page of
 /// ours near `target` and writes a call to it over the instructions `old`
@@ -461,6 +500,48 @@ mod tests {
             }
             assert_ne!(UnmapViewOfFile(ro), 0);
             assert_ne!(CloseHandle(mapping), 0);
+        }
+    }
+
+    /// A frame count in a `cmp` changes, live, from the title's to another
+    /// and back; other bytes, a wrong old count or a split line are refused
+    /// and leave the code as it was.
+    #[test]
+    fn set_immediate_changes_only_the_count_of_code_that_runs() {
+        // SAFETY: a fresh page of ours, run only through the functions below.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!page.is_null());
+            // 0x00: cmp ecx, 1F5h (81 F9 imm32); setae al; movzx eax, al; ret
+            // 0x40: cmp ecx, 3Bh  (83 F9 imm8);  setae al; movzx eax, al; ret
+            let wide = [0x81, 0xF9, 0xF5, 0x01, 0x00, 0x00, 0x0F, 0x93, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3];
+            let narrow = [0x83, 0xF9, 0x3B, 0x0F, 0x93, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3];
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), page, wide.len());
+            std::ptr::copy_nonoverlapping(narrow.as_ptr(), page.add(0x40), narrow.len());
+            let expired_wide: extern "system" fn(u32) -> u32 = std::mem::transmute(page);
+            let expired_narrow: extern "system" fn(u32) -> u32 = std::mem::transmute(page.add(0x40));
+            let base = page as usize;
+            assert_eq!((expired_wide(501), expired_wide(1001)), (1, 1));
+            assert_eq!(expired_narrow(59), 1);
+
+            set_immediate(base + 2, &[0x81, 0xF9], 4, 501, 1002).expect("the wide count");
+            set_immediate(base + 0x42, &[0x83, 0xF9], 1, 59, 118).expect("the narrow count");
+            assert_eq!((expired_wide(1001), expired_wide(1002)), (0, 1));
+            assert_eq!((expired_narrow(117), expired_narrow(118)), (0, 1));
+            assert_eq!(std::slice::from_raw_parts(page, 6), [0x81, 0xF9, 0xEA, 0x03, 0x00, 0x00]);
+
+            // Another opcode, another old count, a width or line it cannot store whole.
+            assert!(matches!(set_immediate(base + 2, &[0x83, 0xF9], 4, 1002, 7), Err(DetourError::OtherCode(_))));
+            assert!(matches!(set_immediate(base + 2, &[0x81, 0xF9], 4, 501, 7), Err(DetourError::OtherCode(_))));
+            assert!(matches!(set_immediate(base + 2, &[0x81, 0xF9], 2, 1002, 7), Err(DetourError::Length(2))));
+            assert!(matches!(set_immediate(base + 62, &[0x81, 0xF9], 4, 0, 7), Err(DetourError::Length(4))));
+            assert_eq!(expired_wide(1002), 1);
+
+            set_immediate(base + 2, &[0x81, 0xF9], 4, 1002, 501).expect("back to the title's");
+            set_immediate(base + 0x42, &[0x83, 0xF9], 1, 118, 59).expect("back to the title's");
+            assert_eq!(std::slice::from_raw_parts(page, wide.len()), wide);
+            assert_eq!(std::slice::from_raw_parts(page.add(0x40), narrow.len()), narrow);
+            assert_ne!(VirtualFree(page.cast(), 0, MEM_RELEASE), 0);
         }
     }
 
