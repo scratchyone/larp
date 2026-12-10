@@ -54,6 +54,8 @@ fn dxc_bitcode_marks_only_lane_dependent_ops() {
 /// `LARP_DXC_A` (the lowering's `.ll`s) against `LARP_DXC_B` (DXC's), as
 /// `dxc -dumpbin` prints them, over `LARP_LL_SEEDS` seeds: the same effects
 /// and lane results. A file the reader cannot take is listed, not failed.
+/// DXC's run gets twice the blocks: one that stops short of the lowering's
+/// end still fails.
 fn dxc_results_compute_the_same() {
     let dir_a = std::env::var("LARP_DXC_A").expect("LARP_DXC_A");
     let dir_b = std::env::var("LARP_DXC_B").expect("LARP_DXC_B");
@@ -82,7 +84,10 @@ fn dxc_results_compute_the_same() {
         };
         let mut ok = true;
         for s in 0..seeds {
-            let (ra, rb) = (run(&ma, s, 3000), run(&mb, s, 3000));
+            // DXC's modules may enter more blocks for the same work (loop
+            // simplification gives a loop's back edges one latch block):
+            // they get twice the lowering's budget.
+            let (ra, rb) = (run(&ma, s, 3000), run(&mb, s, 6000));
             let eff_ok = if ra.finished {
                 rb.finished && ra.effects == rb.effects
             } else {
