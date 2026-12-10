@@ -553,6 +553,12 @@ pub(crate) struct State {
     ready: crate::pipeline::ReadyCache,
     /// `LARP_DEPTH_REUSE`: the open depth pass (`crate::depthreuse`).
     depth_reuse: crate::depthreuse::Track,
+    /// `LARP_DEPTH_REUSE=verify`: the pass drawn again into planes of ours,
+    /// and the last draw as the host recorded it.
+    #[cfg(feature = "diagnostics")]
+    depth_verify: Option<crate::depthreuse::card::Verify>,
+    #[cfg(feature = "diagnostics")]
+    depth_replay: Option<crate::depthreuse::card::Replay>,
 }
 
 #[derive(Default)]
@@ -3511,6 +3517,10 @@ impl State {
             tex_reads,
             ready,
             depth_reuse,
+            #[cfg(feature = "diagnostics")]
+            depth_verify,
+            #[cfg(feature = "diagnostics")]
+            depth_replay,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -3592,6 +3602,16 @@ impl State {
         kept_unk.reuse();
         tex_reads.clear();
         ready.clear();
+        // (A reset list records nothing more: a verified pass left open
+        // gives its planes back unread.)
+        #[cfg(feature = "diagnostics")]
+        if let Some(v) = depth_verify.take() {
+            v.end(None, None);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            *depth_replay = None;
+        }
         depth_reuse.end();
     }
 
@@ -3957,7 +3977,10 @@ impl State {
         }
         self.depth_view = depth_view;
         if crate::depthreuse::on() {
-            self.depth_reuse.targets(depth_view.map_or(0, |r| r.view_key()));
+            let view = depth_view.map_or(0, |r| r.view_key());
+            #[cfg(feature = "diagnostics")]
+            self.depth_verify_end(list, Some(view));
+            self.depth_reuse.targets(view);
         }
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
@@ -6683,6 +6706,10 @@ impl State {
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            #[cfg(feature = "diagnostics")]
+            {
+                self.depth_replay = Some(crate::depthreuse::card::Replay::Mesh(x));
+            }
             list.note_gpu_work();
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -8655,6 +8682,11 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            {
+                self.depth_replay = (hud.is_none() && frontend.is_none())
+                    .then_some(crate::depthreuse::card::Replay::Draw(count, instances, from, first_instance));
+            }
             list.note_gpu_work();
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
@@ -8684,14 +8716,30 @@ impl State {
     }
 
     /// `LARP_DEPTH_REUSE`: the list closes; its open depth pass ends.
-    pub(crate) fn depth_reuse_end(&mut self) {
+    pub(crate) fn depth_reuse_end(&mut self, list: &HostList) {
+        #[cfg(feature = "diagnostics")]
+        self.depth_verify_end(list, None);
+        let _ = list;
         self.depth_reuse.end();
+    }
+
+    /// `LARP_DEPTH_REUSE=verify`: the verified pass ends (only if it is of
+    /// another view than `staying`), with the census's pass of its view.
+    #[cfg(feature = "diagnostics")]
+    fn depth_verify_end(&mut self, list: &HostList, staying: Option<usize>) {
+        if self.depth_verify.as_ref().is_none_or(|v| Some(v.view) == staying) {
+            return;
+        }
+        let Some(v) = self.depth_verify.take() else { return };
+        let pass = self.depth_reuse.open().filter(|p| p.depth == v.view).cloned();
+        v.end(Some(list), pass.as_ref());
     }
 
     /// `LARP_DEPTH_REUSE`: the title cleared depth view `record` (flags: 1
     /// depth, 2 stencil), the whole of it unless `rects`.
     pub(crate) fn depth_cleared(
         &mut self,
+        list: &HostList,
         record: &crate::descriptor::RtvRecord,
         flags: u32,
         depth: f32,
@@ -8704,7 +8752,24 @@ impl State {
         } else {
             Start::Clear { depth_bits: depth.to_bits(), stencil: (flags & 2 != 0).then_some(stencil) }
         };
-        self.depth_reuse.cleared(record.view_key(), start);
+        let view = record.view_key();
+        #[cfg(feature = "diagnostics")]
+        if self.depth_verify.as_ref().is_some_and(|v| v.view == view) {
+            // Its pass ends here: end it with the pass before the census does.
+            let pass = self.depth_reuse.open().filter(|p| p.depth == view).cloned();
+            if let Some(v) = self.depth_verify.take() {
+                v.end(Some(list), pass.as_ref());
+            }
+        }
+        self.depth_reuse.cleared(view, start);
+        #[cfg(feature = "diagnostics")]
+        if crate::depthreuse::mode() == crate::depthreuse::Mode::Verify
+            && start != Start::Prior
+            && self.depth_verify.is_none()
+        {
+            self.depth_verify = crate::depthreuse::card::Verify::begin(list, view, record, start, (flags, depth, stencil));
+        }
+        let _ = list;
     }
 
     /// `LARP_DEPTH_REUSE`: a title draw of `shape` was recorded on `list`
@@ -8718,9 +8783,21 @@ impl State {
             return;
         };
         let d = self.depth_reuse_draw(&view, shape);
-        self.depth_reuse.draw(view.view_key(), d);
+        let key = view.view_key();
+        self.depth_reuse.draw(key, d);
         if list.queries().open() {
             self.depth_reuse.disqualify(crate::depthreuse::Reason::Query);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let replay = self.depth_replay.take();
+            let queried = list.queries().open();
+            if let Some(v) = self.depth_verify.as_mut().filter(|v| v.view == key) {
+                let class = if queried { crate::depthreuse::Class::No(crate::depthreuse::Reason::Query) } else { d.class };
+                if v.draw(list, d.key, class, d.unknown, replay) {
+                    self.targets_viewed(list);
+                }
+            }
         }
     }
 
@@ -9110,6 +9187,12 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            {
+                self.depth_replay = hud
+                    .is_none()
+                    .then_some(crate::depthreuse::card::Replay::Indexed(indices, instances, first, base, first_instance));
+            }
             list.note_gpu_work();
             if hud.is_some() {
                 scissors(list, &self.scissors);

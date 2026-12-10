@@ -1025,7 +1025,7 @@ extern "system" fn close(this: This) -> HRESULT {
         let state = unsafe { &(*this.cast::<List>()).state };
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
         s.flush_kept(host);
-        s.depth_reuse_end();
+        s.depth_reuse_end(host);
         drop(s);
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
@@ -2030,7 +2030,7 @@ extern "system" fn clear_dsv(
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
     };
     list.note_gpu_work();    if crate::depthreuse::on() {
-        with_state(this, |_, s| s.depth_cleared(&record, flags, depth, stencil, rects.is_some()));
+        with_state(this, |list, s| s.depth_cleared(list, &record, flags, depth, stencil, rects.is_some()));
     }
 }
 
