@@ -61,11 +61,12 @@ That shape caused four problems:
 flowchart LR
   L[lowering<br/>lower.rs] --> M[(Module<br/>SSA, one function)]
   M --> PM[PassManager::run]
-  PM -->|step| S1[front<br/>legacy passes]
+  PM -->|steps| S1[front<br/>16 steps + fix-point rounds]
   PM -->|step| S2[wave-barriers]
   PM -->|step| S3[dead]
   PM -->|step| S4[mesh-pso-tail / cs-sink]
   PM -->|step| S5[ms-ps-remat]
+  PM -->|opt-in| S6[midir-pressure<br/>LARP_OPT_MIDIR_PRESSURE]
   AC[(AnalysisCache<br/>Cfg · DomTree · PostDomTree<br/>LoopInfo · DefUse<br/>Uniformity · Liveness)] <-->|get / invalidate| PM
   V[verify_module] -. LARP_SHADER_VERIFY / tests .-> PM
   PM --> W[Module::write<br/>DXIL bitcode]
@@ -100,6 +101,9 @@ here, with tests, for the passes below.
 ### `PassManager` (`compiler/manager.rs`)
 
 The pipeline is a static list of `Step { name, switches, enabled, run }`.
+`run` is a `Run`: one `Pass`, a nested list of `Steps`, or a `Fixpoint`
+(its steps in order, again while any changed the module, at most
+`rounds(switches)` times).
 `Module::optimise(passes)` is `PassManager::new(passes).run(self)`, so no
 call site changes: `Shader::finish` and the ~100 tests that call
 `optimise` with a mask work as before.
@@ -113,9 +117,59 @@ Ported steps take their analyses from the cache:
   counts and `DefUse::use_count`. Edges kept.
 
 In a `CS_HOT` compute program, those three steps compute the graph and the
-tree once between them. Before, each built its own. `front`,
-`mesh-pso-tail` and `ms-ps-remat` are the old code, run as it was, keeping
-nothing.
+tree once between them. Before, each built its own.
+
+The front (`compiler/front.rs`) is no longer one legacy step. Every pass
+before the barrier clean-up is its own registered step, in the order and
+under the switches the old `optimise_front` block ran them:
+
+| Step | Switches | What it runs |
+|---|---|---|
+| `mesh-pso-head` | `mesh-pso-opt` | packed i64 compares, zombie waterfall loops, `licm` |
+| `rounds` (fix-point, 6 rounds with `cfg`+`fold`, else 4) | fold, reuse, facts, loads, fixed, hoist | `merge` → `mesh-pso-narrow` → `hoist` → `retype` → `prune` → `simplify-cfg` |
+| `coalesce` | `coalesce` | wide raw loads, then `merge` |
+| `wrap`, `wrap-rounds` (fix-point, 4) | `wrap` + `fold` | `unwrap_shifted`, then `merge` → `prune` |
+| `forward-loads`, `uniform-reads` | `cs-hot` / `ms-ps-uniform` | overlapping raw loads forwarded, uniform lane reads dropped |
+| `finite-mul` | `finite-mul` | legacy-multiply guards |
+| `retype-tail` | `bitcast-carriers` / `mincut-retype` | raw-load and carrier retyping, the legacy multiplies it opens up, native bitfield extracts |
+| `fuse-dxil-ops` | `guarded-fuse` | native DXIL fusion |
+| `ms-ps-hoist` | `ms-ps-hot` + `hoist` | hoisting with helper lanes pure |
+| `forward-loads`, `uniform-reads` (again) | as above | as above |
+| `mesh-pso-post` | `mesh-pso-opt` | anticipable SRV loads, `licm`, `simplify_cfg`, `coalesce` |
+| `countbits` | `cs-hot` + `bit-alg` | `countbits(x) == 0` as `x == 0` |
+
+The front steps keep the cache themselves. Each transform runs through one
+helper that compares the blocks' edges before and after. When they match it
+keeps the control-flow analyses (`Cfg`, `DomTree`, `PostDomTree`,
+`LoopInfo`) and drops the per-value ones. When they differ it drops
+everything. The comparison is exact, not a hash, and is O(blocks). The
+dead-code sweeps between transforms read `Cfg::reached` from the cache
+instead of walking the graph again. The steps then report
+`Outcome::tracked`. That way the analyses a front step leaves valid reach
+`wave-barriers`, `dead` and `cs-sink` without being recomputed. The
+switch-name check (`the_pipeline_steps_answer_to_registered_switches`) walks
+into the nested steps.
+
+`mesh-pso-tail` and `ms-ps-remat` are still the old code, run as it was,
+keeping nothing.
+
+**Opt-in steps.** After the standard pipeline, `OPT_IN` holds steps that no
+`LARP_SHADER_OPT` bit turns on. Each one answers to an environment switch
+listed in `larp_shader::SWITCHES`, so the shader cache keys on it. The only
+one so far is `midir-pressure`. With `LARP_OPT_MIDIR_PRESSURE=1` it runs
+the mid-level IR's Pressure mode (`crates/larp-midir`, `docs/midir.md`) on
+compute programs.
+
+- larp-shader can't depend on larp-midir, because larp-midir depends on
+  larp-shader. So the pass comes in through the `midir` bridge:
+  `larp_midir::install()` registers it with `bridge::register_pressure`,
+  and larp-gpu calls `install` where it sets the host's NVIDIA flags.
+- A program that never calls `install` gets one warning and no change.
+- A program the mid-level IR refuses (or panics on) keeps the code it came
+  with.
+- The step runs where HOME-2949's measurement hook ran, after the whole
+  clean-up. Its output is byte-identical to that hook's Pressure-mode DXIL
+  on the top 20.
 
 The output is byte-identical to the monolithic `optimise` on the real
 corpus (see the PR for the census numbers). Porting a pass means three
@@ -188,12 +242,9 @@ registering each one when it is rebased onto this branch.
 
 ### 2. Port the front, one pass at a time
 
-`optimise_front` still holds the fix-point rounds of `merge` (FOLD, REUSE,
-FACTS, LOADS, FIXED), `hoist`, `licm`, the retyping passes and
-`simplify_cfg`. The next steps:
+Done: the front is a list of registered steps, with the rounds as a
+`Run::Fixpoint` (see "PassManager" above). What is left:
 
-- Model the round as a `FixPoint { steps, rounds: 4 | 6 }` step. It keeps
-  the exact order and the `changed` short-circuit.
 - `merge` and `hoist` each compute `dominator_tree()` every round. If
   `merge` keeps the edges (it rewrites operands and conditions; `prune` and
   `simplify_cfg` change edges), `hoist` can reuse its tree. That needs a
