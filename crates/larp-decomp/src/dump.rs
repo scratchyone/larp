@@ -56,7 +56,8 @@ pub fn inst(func: &Function, i: &Inst) -> String {
             Some(Uniformity::QuadUniform) => " q",
             _ => "",
         };
-        let _ = write!(s, "{d}: {}{u} = ", i.ty);
+        let inv = if func.invariant.contains(&d) { " !inv" } else { "" };
+        let _ = write!(s, "{d}: {}{u}{inv} = ", i.ty);
     }
     s.push_str(&op_text(&i.op));
     for (k, a) in i.args.iter().enumerate() {

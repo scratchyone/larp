@@ -195,6 +195,18 @@ pub enum Space {
     Gds,
 }
 
+/// Address fields of a memory op beyond its argument values: the instruction's
+/// immediate offset and, for buffer ops, which of the address dwords are an index and an
+/// offset (`idxen`, `offen`; the address args are in ISA order: index, then offset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Addr {
+    /// LDS ops: `offset0 | offset1 << 8` (`read2`/`write2`: two offsets, scaled as the
+    /// opcode name says).
+    pub offset: i32,
+    pub idxen: bool,
+    pub offen: bool,
+}
+
 /// Where a descriptor came from. The resolved binding is `resource::Resources`'s; the
 /// DIR keeps the value(s) carrying the descriptor dwords as the op's arguments and this
 /// as the static summary T2/T3 refine.
@@ -247,8 +259,6 @@ pub struct ExpTarget(pub u8);
 /// System values the hardware places in registers before the program starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SysVal {
-    /// The lane's index in the wave (`v_mbcnt` of all ones; also what lane-ops use).
-    LaneId,
     /// A register the hardware or a fetch routine set up on entry, by its ISA name: the
     /// meaning is `native::NativeProgram`'s and `io::Io`'s (user SGPRs, thread ids,
     /// barycentrics, vertex inputs). `dword` indexes multi-dword inputs.
@@ -313,7 +323,8 @@ pub enum Op {
     FAdd,
     FSub,
     FMul,
-    /// Fused a*b+c, one rounding.
+    /// Fused a*b+c, one rounding to the result type (`v_fma_mix*`: f32 args, an f16
+    /// result).
     Fma,
     /// `v_mad_f32`/`v_mac_f32`: a*b rounded, then +c rounded (not fused).
     FMad,
@@ -450,6 +461,8 @@ pub enum Op {
     Shuffle(Vec<u8>),
 
     // ---- lane ops ----
+    /// The lane's index in the console wave (0..32 or 0..64), I32.
+    LaneId,
     /// Value of the first active lane.
     ReadFirstLane,
     /// Value in lane arg 1 (uniform).
@@ -458,30 +471,44 @@ pub enum Op {
     WriteLane,
     /// Mask of active lanes whose I1 arg is set; `ty` is I32 (wave32) or I64 (wave64).
     Ballot,
+    /// The largest (unsigned) arg over the active lanes.
+    WaveMax,
+    /// (cond: I1, x): `x` of the lowest active lane whose `cond` is set, in every lane
+    /// (undefined when none is; `v_readfirstlane` with an empty EXEC reads lane 0). What a
+    /// wave (scalar) register holds after a join lanes
+    /// reach by different ways: the value of the way the console's wave took last.
+    ReadFirstWhere,
     /// Lane's bit: is any active lane's I1 arg set / are all of them.
     WaveAny,
     WaveAll,
-    /// Count of set bits of a ballot below this lane (`v_mbcnt` pair).
-    MbCnt,
     /// Number of active lanes / lane id of the first active lane.
     ActiveCount,
     FirstActiveLane,
-    /// Cross-lane read under a permutation; out-of-range / inactive source lanes take arg 1
-    /// (the old value), per ISA `bound_ctrl`/`fi`.
+    /// Cross-lane read of arg 0 under a permutation (extra args: selects or addresses).
+    /// A lane whose source lane is out of range, or inactive without `fi`, reads 0 with
+    /// `bound_ctrl` and else the last arg (the old value); a DPP lane whose row or bank
+    /// mask bit is clear also takes the last arg.
     Lanes(LaneShuffle),
+    /// Whether this lane writes the result of an ALU op with DPP `shuffle`: its row and
+    /// bank are enabled by the masks, and its source lane is valid (in range, and active
+    /// or `fi`) or `bound_ctrl` is set. Lanes that do not write keep their old value.
+    DppWrites(LaneShuffle),
     /// Pixel derivatives (`coarse`, x or y).
     Derivative { y: bool, coarse: bool },
-    /// Whole-quad: is any lane of the quad's I1 set (`s_wqm` on a mask).
+    /// Whole-quad: is the I1 set in any of the quad's four lanes, inactive (helper or
+    /// killed) lanes included (`s_wqm` on a mask, a pixel program's live mask).
     QuadAny,
 
     // ---- memory / resources ----
-    /// Load `ty` from `space`. Args: (descriptor or address, offset/index operands in ISA
-    /// order). `format` is the MTBUF format when typed.
-    Load { space: Space, format: Option<u8>, glc: bool, slc: bool, dlc: bool },
-    /// Store arg data (last arg).
-    Store { space: Space, format: Option<u8>, glc: bool, slc: bool, dlc: bool },
-    /// Returns the pre-op value when `ret`.
-    Atomic { space: Space, op: AtomicOp, ret: bool },
+    /// Load `ty` from `space`. Args: the descriptor (`<4 x i32>`) or 64-bit base address
+    /// (`i64`), then the address dwords in ISA order (I32 each), then the scalar offset
+    /// (`soffset`, I32) where the encoding has one. `name` is the ISA opcode (format, sign
+    /// and width variants live there).
+    Load { space: Space, name: &'static str, addr: Addr, format: Option<u8>, glc: bool, slc: bool, dlc: bool },
+    /// As [`Op::Load`], with the data to store as the last arg.
+    Store { space: Space, name: &'static str, addr: Addr, format: Option<u8>, glc: bool, slc: bool, dlc: bool },
+    /// As [`Op::Load`], data (then compare value) last; returns the pre-op value when `ret`.
+    Atomic { space: Space, name: &'static str, addr: Addr, op: AtomicOp, ret: bool },
     /// Args: (image desc, sampler desc, address components in ISA order).
     Sample { desc: DescRef, samp: SampRef, mode: SampleMode, info: ImageInfo },
     Gather { desc: DescRef, samp: SampRef, mode: SampleMode, info: ImageInfo },
@@ -503,7 +530,9 @@ pub enum Op {
     Fence(&'static str),
     /// Discard the lane (the lane leaves the program; pixel shaders).
     Kill,
-    /// `s_sendmsg` and friends that have effects (GS emit/cut, done), by ISA name and imm.
+    /// `s_sendmsg` and friends that have effects (GS emit/cut, done), and `s_setreg*`
+    /// (a hardware register such as MODE set: args are the source values), by ISA name and
+    /// imm.
     Message { name: &'static str, imm: u16 },
 
     // ---- escape hatch ----
@@ -607,11 +636,23 @@ pub struct Function {
     pub values: Vec<ValueInfo>,
     pub vars: Vec<VarInfo>,
     pub map: Correspondence,
+    /// The INVARIANT slice (DESIGN.md 4.1): every value position, depth and clip/cull
+    /// exports depend on (data, variables, and the conditions of the regions around
+    /// them). It must be bit-identical across pipelines, so no pass may rewrite it: it is
+    /// emitted as the reference emits it.
+    pub invariant: std::collections::HashSet<V>,
 }
 
 impl Function {
     pub fn new(wave64: bool) -> Function {
-        Function { wave64, body: Vec::new(), values: Vec::new(), vars: Vec::new(), map: Correspondence::default() }
+        Function {
+            wave64,
+            body: Vec::new(),
+            values: Vec::new(),
+            vars: Vec::new(),
+            map: Correspondence::default(),
+            invariant: std::collections::HashSet::new(),
+        }
     }
 
     pub fn new_value(&mut self, ty: Ty, uniformity: Uniformity) -> V {
@@ -646,6 +687,72 @@ impl Function {
         let mut out = Vec::new();
         walk(&self.body, &mut out);
         out
+    }
+
+    /// Marks [`Self::invariant`]: the backward slice of the position (`exp pos0-3`: position
+    /// and clip/cull distances) and depth (`exp mrtz`) exports.
+    pub fn mark_invariant(&mut self) {
+        let mut def: std::collections::HashMap<V, &Inst> = std::collections::HashMap::new();
+        let mut sets: std::collections::HashMap<Var, Vec<&Inst>> = std::collections::HashMap::new();
+        let mut work: Vec<V> = Vec::new();
+        fn walk<'a>(
+            rs: &'a [Region],
+            conds: &mut Vec<V>,
+            def: &mut std::collections::HashMap<V, &'a Inst>,
+            sets: &mut std::collections::HashMap<Var, Vec<&'a Inst>>,
+            work: &mut Vec<V>,
+            set_conds: &mut std::collections::HashMap<*const Inst, Vec<V>>,
+        ) {
+            for r in rs {
+                match r {
+                    Region::Block(is) => {
+                        for i in is {
+                            if let Some(d) = i.dst {
+                                def.insert(d, i);
+                            }
+                            if let Op::VarSet(v) = i.op {
+                                sets.entry(v).or_default().push(i);
+                                set_conds.insert(i as *const Inst, conds.clone());
+                            }
+                            if let Op::Export { target: ExpTarget(t), .. } = i.op
+                                && (t == 8 || (12..=15).contains(&t))
+                            {
+                                work.extend(i.args.iter().copied());
+                                work.extend(conds.iter().copied());
+                            }
+                        }
+                    }
+                    Region::If { cond, then, els } => {
+                        conds.push(*cond);
+                        walk(then, conds, def, sets, work, set_conds);
+                        walk(els, conds, def, sets, work, set_conds);
+                        conds.pop();
+                    }
+                    Region::Loop(b) => walk(b, conds, def, sets, work, set_conds),
+                    _ => {}
+                }
+            }
+        }
+        let mut set_conds = std::collections::HashMap::new();
+        walk(&self.body, &mut Vec::new(), &mut def, &mut sets, &mut work, &mut set_conds);
+        let mut seen = std::collections::HashSet::new();
+        let mut vars_seen = std::collections::HashSet::new();
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            let Some(i) = def.get(&v) else { continue };
+            work.extend(i.args.iter().copied());
+            if let Op::VarGet(var) = i.op
+                && vars_seen.insert(var)
+            {
+                for s in sets.get(&var).into_iter().flatten() {
+                    work.extend(s.args.iter().copied());
+                    work.extend(set_conds.get(&(*s as *const Inst)).into_iter().flatten().copied());
+                }
+            }
+        }
+        self.invariant = seen;
     }
 
     /// Number of [`Op::Machine`] instructions (0 = fully lifted).

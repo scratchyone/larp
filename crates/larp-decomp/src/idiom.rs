@@ -173,7 +173,8 @@ pub fn sign_dead(dag: &ExprDag, facts: &FactTable) -> Vec<bool> {
         .collect();
     loop {
         let mut changed = false;
-        for i in 0..dag.nodes.len() {
+        // users mostly come after their operands: a reverse sweep settles chains in one pass
+        for i in (0..dag.nodes.len()).rev() {
             if !dead[i] {
                 continue;
             }
@@ -665,8 +666,13 @@ pub fn rewrite_function(f: &mut crate::ir::Function) -> DirRewrites {
     for r in &rws {
         by_node.insert(r.node, r.rule);
     }
+    // DESIGN.md 4.1: the position/depth/clip slice is emitted as the reference emits it.
+    f.mark_invariant();
     let mut want: std::collections::HashMap<V, RuleId> = Default::default();
     for (&v, &n) in &dd.map {
+        if f.invariant.contains(&v) {
+            continue;
+        }
         if let Some(&r) = by_node.get(&n) {
             want.insert(v, r);
         }

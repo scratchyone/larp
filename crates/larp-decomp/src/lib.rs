@@ -8,11 +8,13 @@
 pub mod dag;
 pub mod dir_dag;
 pub mod dump;
+pub mod eval;
 pub mod facts;
 pub mod idiom;
 pub mod isa_dag;
 pub mod ir;
 pub mod lift;
+pub mod structurize;
 
 pub use ir::{Function, Inst, Op, Origin, Region, Scalar, Ty, Uniformity, V, Var};
 pub use lift::{LiftError, LiftInput, Lifted, lift};
