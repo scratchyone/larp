@@ -672,3 +672,50 @@ fn reserved_texture_tiles_bind_and_hold_texels() -> Result<()> {
     ensure!(dev.wait_timeline(&tl, 3, 20_000)?, "unbind not done");
     Ok(())
 }
+
+#[test]
+fn zeroing_and_heap_views_alias_like_d3d12() -> Result<()> {
+    let dev = device();
+    let mem = Memory::new(dev.clone());
+    let tl = dev.create_timeline(0)?;
+    let size = 2 * STEP;
+    let lead = STEP;
+    let (z, heap) = mem.uav_buffer_in_heap(size, lead)?;
+    let whole = mem.uav_buffer_from(&heap, 0, lead + size)?;
+    let back = mem.readback(lead + size)?;
+    // Zero first (wait on the zeroing), then dirty bytes 100..300 of the
+    // buffer from `lead`, and read the heap through the view from 0.
+    let bytes = pattern(200, 4);
+    let up = mem.upload(200)?;
+    fill(up.mapped().context("map")?, &bytes);
+    run(&dev, &tl, 1, &[(&*z.timeline, z.value)], |l| {
+        l.copy_buffer(up.buffer(), 0, &z.buffer, 100, 200);
+        l.barriers(&[all_copies()], &[], &[]);
+        l.copy_buffer(&whole, 0, back.buffer(), 0, lead + size);
+    })?;
+    let out = read(back.mapped().context("map")?, (lead + size) as usize);
+    let at = (lead + 100) as usize;
+    ensure!(
+        out[at..at + 200] == bytes[..],
+        "the view from 0 does not show the buffer's bytes"
+    );
+    ensure!(
+        out[..at].iter().chain(&out[at + 200..]).all(|&b| b == 0),
+        "heap not zero around the write"
+    );
+    // zero() over a dirty range clears exactly that range.
+    let (t, v) = mem.zero(&z.buffer, 150, 100)?;
+    run(&dev, &tl, 2, &[(&*t, v)], |l| {
+        l.copy_buffer(&whole, 0, back.buffer(), 0, lead + size)
+    })?;
+    let out = read(back.mapped().context("map")?, (lead + size) as usize);
+    ensure!(
+        out[at..at + 50] == bytes[..50] && out[at + 150..at + 200] == bytes[150..],
+        "zero() cleared too much"
+    );
+    ensure!(
+        out[at + 50..at + 150].iter().all(|&b| b == 0),
+        "zero() did not clear its range"
+    );
+    Ok(())
+}

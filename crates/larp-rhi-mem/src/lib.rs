@@ -67,6 +67,29 @@ impl<D: Device> HostBuffer<D> {
 pub struct Memory<D: Device> {
     pub dev: Arc<D>,
     pub pools: Arc<Pools<D>>,
+    /// Zeroing of card memory ([`Memory::zero`]): a zeroed source, the
+    /// timeline its copies signal and the next value.
+    zero: std::sync::Mutex<Option<ZeroState<D>>>,
+}
+
+struct ZeroState<D: Device> {
+    source: D::Buffer,
+    timeline: Arc<D::Timeline>,
+    next: u64,
+    /// Lists in flight with the value that frees them.
+    lists: Vec<(u64, D::List)>,
+}
+
+/// Bytes of the zeroed source card memory is cleared from.
+const ZERO_SOURCE: u64 = 4 << 20;
+
+/// A card buffer that is zero once `timeline` reaches `value` (D3D12's
+/// committed memory is zero at creation; Vulkan's is not, so the first use
+/// waits on this).
+pub struct Zeroed<D: Device> {
+    pub buffer: D::Buffer,
+    pub timeline: Arc<D::Timeline>,
+    pub value: u64,
 }
 
 /// Usage every host buffer of ours carries: copies both ways and raw
@@ -78,14 +101,157 @@ pub const HOST_USAGE: BufferUsage =
 impl<D: Device> Memory<D> {
     pub fn new(dev: Arc<D>) -> Self {
         let pools = Pools::new(dev.clone());
-        Memory { dev, pools }
+        Memory {
+            dev,
+            pools,
+            zero: std::sync::Mutex::new(None),
+        }
     }
 
     pub fn with_pools(pools: Arc<Pools<D>>) -> Self {
         Memory {
             dev: pools.device().clone(),
             pools,
+            zero: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Zeroes `size` bytes of `buffer` at `offset` on the card (copies from
+    /// a zeroed source, on the copy queue where there is one): returns the
+    /// timeline and value after which they are zero. The RHI has no fill
+    /// command; copies work on every backend.
+    pub fn zero(
+        &self,
+        buffer: &D::Buffer,
+        offset: u64,
+        size: u64,
+    ) -> Result<(Arc<D::Timeline>, u64)> {
+        use larp_rhi::{CommandList, QueueKind};
+        let mut z = self.zero.lock().unwrap_or_else(|e| e.into_inner());
+        if z.is_none() {
+            let source = self.dev.create_buffer(
+                &BufferDesc {
+                    size: ZERO_SOURCE,
+                    usage: BufferUsage::COPY_SRC,
+                    mem: MemKind::Upload,
+                },
+                Placement::Committed,
+            )?;
+            let p = self
+                .dev
+                .mapped(&source)
+                .ok_or_else(|| anyhow::anyhow!("zero source not mapped"))?;
+            // SAFETY: a live mapping of ZERO_SOURCE bytes.
+            unsafe { std::ptr::write_bytes(p, 0, ZERO_SOURCE as usize) };
+            *z = Some(ZeroState {
+                source,
+                timeline: Arc::new(self.dev.create_timeline(0)?),
+                next: 1,
+                lists: Vec::new(),
+            });
+        }
+        let z = z.as_mut().expect("made above");
+        let queue = if self.dev.caps().queues[QueueKind::Copy as usize] {
+            QueueKind::Copy
+        } else {
+            QueueKind::Graphics
+        };
+        let done = self.dev.timeline_value(&z.timeline);
+        let mut list = match z.lists.iter().position(|(v, _)| *v <= done) {
+            Some(i) => z.lists.swap_remove(i).1,
+            None => self.dev.create_list(queue)?,
+        };
+        list.begin()?;
+        let mut at = 0;
+        while at < size {
+            let n = (size - at).min(ZERO_SOURCE);
+            list.copy_buffer(&z.source, 0, buffer, offset + at, n);
+            at += n;
+        }
+        list.end()?;
+        let v = z.next;
+        z.next += 1;
+        self.dev.submit(queue, &[&list], &[], &[(&z.timeline, v)])?;
+        z.lists.push((v, list));
+        Ok((z.timeline.clone(), v))
+    }
+
+    /// `Host::uav_buffer`: a committed card buffer shaders write and
+    /// indirect execution reads, zero once [`Zeroed::value`] is reached.
+    pub fn uav_buffer(&self, size: u64) -> Result<Zeroed<D>> {
+        let size = size.max(1).next_multiple_of(4);
+        let usage = HOST_USAGE | BufferUsage::INDIRECT;
+        let buffer = self.dev.create_buffer(
+            &BufferDesc {
+                size,
+                usage,
+                mem: MemKind::Device,
+            },
+            Placement::Committed,
+        )?;
+        let (timeline, value) = self.zero(&buffer, 0, size)?;
+        Ok(Zeroed {
+            buffer,
+            timeline,
+            value,
+        })
+    }
+
+    /// `Host::owned_title_buffer`: a card buffer for title memory the GPU
+    /// owns, committed (zero) or placed at `placement` (not zeroed, as
+    /// D3D12's placed resources are not).
+    pub fn owned_title_buffer(
+        &self,
+        size: u64,
+        placement: Option<(&D::Heap, u64)>,
+    ) -> Result<HostBufferOrZeroed<D>> {
+        let desc = BufferDesc {
+            size: size.max(1),
+            usage: HOST_USAGE | BufferUsage::INDIRECT,
+            mem: MemKind::Device,
+        };
+        Ok(match placement {
+            Some((heap, at)) => HostBufferOrZeroed::Placed(
+                self.dev.create_buffer(&desc, Placement::Placed(heap, at))?,
+            ),
+            None => HostBufferOrZeroed::Zeroed(self.uav_buffer(size)?),
+        })
+    }
+
+    /// `Host::uav_buffer_in_heap`: a card heap of `lead + size` bytes of
+    /// its own, zero, with a buffer over its bytes from `lead` on; further
+    /// buffers over the same bytes come from [`Memory::uav_buffer_from`].
+    pub fn uav_buffer_in_heap(&self, size: u64, lead: u64) -> Result<(Zeroed<D>, D::Heap)> {
+        let heap = self.dev.create_heap(&larp_rhi::HeapDesc {
+            size: lead + size,
+            mem: MemKind::Device,
+            usage: larp_rhi::HeapUse::Buffers,
+        })?;
+        let whole = self.uav_buffer_from(&heap, 0, lead + size)?;
+        let (timeline, value) = self.zero(&whole, 0, lead + size)?;
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
+        // The zeroing copy names `whole`: it lives until the copy has run.
+        let _ = self.dev.wait_timeline(&timeline, value, 20_000);
+        drop(whole);
+        Ok((
+            Zeroed {
+                buffer,
+                timeline,
+                value,
+            },
+            heap,
+        ))
+    }
+
+    /// `Host::uav_buffer_from`: a buffer of `size` bytes over `heap`'s
+    /// bytes from `from` (a multiple of 64 KiB).
+    pub fn uav_buffer_from(&self, heap: &D::Heap, from: u64, size: u64) -> Result<D::Buffer> {
+        let desc = BufferDesc {
+            size: size.max(1),
+            usage: HOST_USAGE | BufferUsage::INDIRECT,
+            mem: MemKind::Device,
+        };
+        self.dev.create_buffer(&desc, Placement::Placed(heap, from))
     }
 
     fn committed(&self, kind: Kind, size: u64, usage: BufferUsage) -> Result<HostBuffer<D>> {
@@ -196,6 +362,12 @@ impl<D: Device> Memory<D> {
             size,
         })
     }
+}
+
+/// What [`Memory::owned_title_buffer`] makes.
+pub enum HostBufferOrZeroed<D: Device> {
+    Placed(D::Buffer),
+    Zeroed(Zeroed<D>),
 }
 
 /// A host copy of title memory (`shadow.rs`'s buffer): zeroed shared
