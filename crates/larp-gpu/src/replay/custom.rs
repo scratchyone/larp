@@ -367,8 +367,12 @@ pub(super) fn pre_descriptor_heap(_: This, desc: *const u8, _: *const u8, _: *mu
     if desc.is_null() {
         return;
     }
+    // As `crate::descriptor::create_heap` takes it: a placement only when
+    // its size is the heap's.
+    let (kind, count): (u32, u32) = (read(desc, 0), read(desc, 4));
     let (address, size): (u64, u64) = (read(desc, 16), read(desc, 24));
-    if address != 0 && size != 0 {
+    let wanted = crate::descriptor::heap_bytes(kind, count);
+    if address != 0 && Some(size) == wanted && crate::regions::extent_of(address as usize).is_some() {
         super::mem::track(address as usize, size as usize, None);
     }
 }

@@ -158,22 +158,8 @@ pub(crate) fn before_submission(lists: &[u8]) {
             }
         }
         let shadow = r.shadow.get_or_insert_with(|| vec![0; r.len]);
-        // SAFETY: a tracked range is memory the title and the card share.
-        let now = unsafe { std::slice::from_raw_parts(at as *const u8, r.len) };
-        let mut off = 0;
-        while off < r.len {
-            let end = (off + PAGE).min(r.len);
-            if now[off..end] != shadow[off..end] {
-                let mut stop = end;
-                while stop < r.len && now[stop..(stop + PAGE).min(r.len)] != shadow[stop..(stop + PAGE).min(r.len)] {
-                    stop = (stop + PAGE).min(r.len);
-                }
-                shadow[off..stop].copy_from_slice(&now[off..stop]);
-                send(at + off, &shadow[off..stop]);
-                off = stop;
-            } else {
-                off = end;
-            }
+        for (from, to) in committed(at, r.len) {
+            compare(at, from - at, to - at, shadow);
         }
     }
     for l in lists.chunks(8) {
@@ -182,6 +168,60 @@ pub(crate) fn before_submission(lists: &[u8]) {
             for &(at, len) in blocks {
                 // SAFETY: the list's live upload block.
                 send(at, unsafe { std::slice::from_raw_parts(at as *const u8, len) });
+            }
+        }
+    }
+}
+
+/// The committed, readable runs of `[at, at + len)`.
+fn committed(at: usize, len: usize) -> Vec<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let end = at + len;
+    let mut p = at;
+    while p < end {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space.
+        if unsafe { VirtualQuery(p as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let region_end = (info.BaseAddress as usize + info.RegionSize).min(end);
+        if info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && info.Protect != 0 {
+            match out.last_mut() {
+                Some(last) if last.1 == p => last.1 = region_end,
+                _ => out.push((p, region_end)),
+            }
+        }
+        if region_end <= p {
+            break;
+        }
+        p = region_end;
+    }
+    out
+}
+
+/// Sends the pages of `[at + from, at + to)` that differ from `shadow`.
+fn compare(at: usize, from: usize, to: usize, shadow: &mut [u8]) {
+    // SAFETY: committed, readable memory of a tracked range.
+    let now = unsafe { std::slice::from_raw_parts((at + from) as *const u8, to - from) };
+    let shadow = &mut shadow[from..to];
+    let len = to - from;
+    {
+        let r_len = len;
+        let at = at + from;
+        let mut off = 0;
+        while off < r_len {
+            let end = (off + PAGE).min(r_len);
+            if now[off..end] != shadow[off..end] {
+                let mut stop = end;
+                while stop < r_len && now[stop..(stop + PAGE).min(r_len)] != shadow[stop..(stop + PAGE).min(r_len)] {
+                    stop = (stop + PAGE).min(r_len);
+                }
+                shadow[off..stop].copy_from_slice(&now[off..stop]);
+                send(at + off, &shadow[off..stop]);
+                off = stop;
+            } else {
+                off = end;
             }
         }
     }

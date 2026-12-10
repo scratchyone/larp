@@ -2046,6 +2046,12 @@ fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
     (record.tag == tag).then_some(record)
 }
 
+/// The bytes a heap of `count` descriptors of `kind` takes, as
+/// [`create_heap`] reckons them.
+pub(crate) fn heap_bytes(kind: u32, count: u32) -> Option<u64> {
+    increment(kind).map(|i| u64::from(i) * u64::from(count.max(1)))
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_heap(
     _: This,
