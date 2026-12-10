@@ -178,6 +178,33 @@ struct Machine<'a> {
     effects: Vec<Effect>,
     /// Kept bits of the values made up for calls and memory ([`run_narrow`]).
     narrow: u64,
+    /// The user-data buffer's handle (`b0` in `USER_DATA_SPACE`), once made, for
+    /// [`with_user_model`].
+    user_handle: Option<u64>,
+}
+
+thread_local! {
+    /// See [`with_user_model`].
+    static USER_MODEL: std::cell::RefCell<Option<Vec<crate::emit::UserData>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with the user-data buffer's dwords made as the host gives them to a
+/// translation whose user data is `user`, rather than made up per row: each dword is
+/// a value of what it holds (root parameter, slot, dword), so two translations of one
+/// program read the same value for the same thing at whatever index; a table's list
+/// offset (`RootType::Table`) is a multiple of 32, as the host's are; `USER_ZERO` is 0;
+/// and a list word the host gives (`USER_TABLE_WORD`, slot, entry) is the dword the
+/// run's `t<SLOT_TABLES>` holds at entry `entry` of that table's list.
+pub(crate) fn with_user_model<R>(user: Vec<crate::emit::UserData>, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<Vec<crate::emit::UserData>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            USER_MODEL.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = USER_MODEL.with(|c| c.borrow_mut().replace(user));
+    let _reset = Reset(prev);
+    f()
 }
 
 impl Machine<'_> {
@@ -612,6 +639,33 @@ impl Machine<'_> {
         Some(r)
     }
 
+    /// User-data dword `index` under [`with_user_model`].
+    fn user_dword(&self, index: u32) -> u64 {
+        use crate::RootType;
+        let value = |root: RootType, slot: u8, dword: u32| -> u64 {
+            let code = match root {
+                RootType::Other(k) => 0x100_0000_0000 | u64::from(k),
+                other => u64::from(format!("{other:?}").bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)))),
+            };
+            hash_all(self.seed, &[0x7573_6572, code, u64::from(slot), u64::from(dword)]) & 0xffff_ffff
+        };
+        let Some(u) = USER_MODEL.with(|c| c.borrow().as_ref().and_then(|us| us.iter().find(|u| u.index == index).copied())) else {
+            return hash_all(self.seed, &[0x6e6f_6e65, u64::from(index)]) & 0xffff_ffff;
+        };
+        match u.root {
+            RootType::Table => value(RootType::Table, u.slot, 0) & !31,
+            RootType::Other(k) if k == crate::emit::USER_ZERO => 0,
+            RootType::Other(k) if k == crate::emit::USER_TABLE_WORD => {
+                let list = value(RootType::Table, u.slot, 0) & !31;
+                let place = (((list >> 5) + u64::from(u.dword)) * 4) & 0xffff_ffff;
+                let handle = HOST_TABLE | u64::from(SLOT_TABLES);
+                let x = self.mem.get(&(handle, place)).copied().unwrap_or_else(|| hash_all(self.seed, &[handle, place]));
+                host_contract(handle, x & 0xffff_ffff)
+            }
+            root => value(root, u.slot, u.dword),
+        }
+    }
+
     fn note(&mut self, what: u64, args: Vec<u64>) {
         self.rec.effects.push((what, args));
     }
@@ -645,6 +699,25 @@ impl Machine<'_> {
             && a[4] == 0
         {
             return Val::S(HOST_TABLE | a[1]);
+        }
+        if short == "createHandleFromBinding"
+            && a.len() >= 5
+            && a[1] == 0
+            && a[3] == u64::from(crate::emit::USER_DATA_SPACE)
+            && a[4] == 2
+            && USER_MODEL.with(|c| c.borrow().is_some())
+        {
+            let v = self.shaped(ty, hash_all(nh, &a));
+            self.user_handle = Some(v.s());
+            return v;
+        }
+        if short.starts_with("cbufferLoadLegacy")
+            && a.len() >= 3
+            && self.user_handle == Some(a[1])
+            && let Some(row) = USER_MODEL.with(|c| c.borrow().as_ref().map(|_| a[2]))
+        {
+            let out = (0..4).map(|c| Val::S(self.user_dword((row * 4 + c) as u32))).collect();
+            return Val::A(out);
         }
         if let Some(v) = self.arithmetic(&short, &a, ty) {
             let float_op = ["unary.f32", "binary.f32", "tertiary.f32"].contains(&short.as_str());
@@ -897,6 +970,7 @@ pub(crate) fn run_narrow(m: &Module, seed: u64, limit: usize, narrow: u64) -> Re
         },
         at: 0,
         effects: m.funcs.iter().map(effect).collect(),
+        user_handle: None,
     };
     mach.run(limit);
     let mut r = mach.rec;

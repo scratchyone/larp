@@ -12,6 +12,14 @@ thread_local! {
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called with each module a translation on this thread makes, once its clean-up
+    /// passes ran (tests: `table_words_tests`).
+    pub(crate) static OBSERVE: std::cell::RefCell<Option<Box<dyn Fn(&super::bitcode::Module)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -925,6 +933,12 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            #[cfg(test)]
+            OBSERVE.with(|o| {
+                if let Some(f) = o.borrow().as_ref() {
+                    f(&self.m);
+                }
+            });
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
