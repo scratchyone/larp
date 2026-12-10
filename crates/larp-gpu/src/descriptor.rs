@@ -2111,7 +2111,7 @@ extern "system" fn start(this: This) -> u64 {
 }
 
 /// IUnknown 3, object 4, device child 1, heap 3.
-static FUNCTIONS: Table<24> = {
+pub(crate) static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<DESCRIPTOR_HEAP, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
@@ -2119,7 +2119,7 @@ static FUNCTIONS: Table<24> = {
     f[8] = desc as *const (); // 0x40
     f[9] = start as *const (); // 0x48 CPU
     f[10] = start as *const (); // 0x50 GPU
-    Table(f)
+    Table::new(f)
 };
 
 #[cfg(test)]

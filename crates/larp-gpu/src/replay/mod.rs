@@ -49,6 +49,11 @@
 //! - Records are in the order the calls returned, across all threads.
 
 pub(crate) mod card;
+mod custom;
+mod methods;
+pub(crate) mod mem;
+pub mod play;
+pub(crate) mod rec;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -95,24 +100,14 @@ pub fn set_mode(mode: Mode) {
     CAPTURING.store(mode == Mode::Capture, Ordering::Relaxed);
 }
 
-thread_local! {
-    static FORCED: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
-}
-
 /// While playing: the address (and length) the next block of memory this
-/// layer gives out on this thread must have, as the run had it. The player
-/// sets it around a creation call; [`forced_address`] takes it.
-pub(crate) fn force_next_address(at: usize, len: usize) {
-    FORCED.with(|f| f.set(Some((at, len))));
-}
-
-/// The address the block being given out must have, if a player forces one
-/// (taken: the next block is free again).
+/// layer gives out must have, as the run had it ([`rec::Ev::Block`]
+/// events of the call's thread, taken in order).
 pub(crate) fn forced_address() -> Option<(usize, usize)> {
     if !replaying() {
         return None;
     }
-    FORCED.with(|f| f.take())
+    play::BLOCKS.with(|b| b.borrow_mut().pop_front())
 }
 
 /// While playing: the player's object for an object of the captured run
@@ -149,4 +144,109 @@ impl ObjectMap {
         let mut map = self.0.write().unwrap_or_else(|e| e.into_inner());
         map.remove(&run);
     }
+}
+
+/// The capture's folder and its last frame, from the environment
+/// (`LARP_REPLAY_CAPTURE=<dir>`, `LARP_REPLAY_FRAMES=<last frame>`, default
+/// 600).
+struct Config {
+    dir: std::path::PathBuf,
+    last: u64,
+}
+
+static CONFIG: std::sync::OnceLock<Option<Config>> = std::sync::OnceLock::new();
+static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Starts a capture if the environment asks for one: the first call into
+/// this layer that can come before the device (a reservation, the
+/// device's creation) calls it. The tables get their recording methods
+/// here, before any object of theirs exists.
+pub(crate) fn init() {
+    CONFIG.get_or_init(|| {
+        if mode() == Mode::Replay {
+            return None;
+        }
+        let dir = std::env::var_os("LARP_REPLAY_CAPTURE")?;
+        let dir = std::path::PathBuf::from(dir);
+        let last = std::env::var("LARP_REPLAY_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| rec::open(&dir.join("calls.bin"))) {
+            tracing::error!(%e, dir = %dir.display(), "replay capture: the folder could not be made; no capture");
+            return None;
+        }
+        methods::install();
+        set_mode(Mode::Capture);
+        let mut r = rec::Rec::event(rec::Ev::Meta);
+        let meta = format!(
+            "version=1\nengine={}\nlast={last}\npid={}\n",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id()
+        );
+        r.raw(meta.as_bytes());
+        r.finish();
+        tracing::info!(dir = %dir.display(), last, methods = methods::METHODS.len(), "replay capture: recording from here");
+        Some(Config { dir, last })
+    });
+}
+
+/// The device was made (as `crate::device::create` hands it out): its
+/// address in this run and its creation parameters' first word.
+pub(crate) fn device_made(device: crate::object::This, version: u32, newer: bool) {
+    if !capturing() {
+        return;
+    }
+    let mut r = rec::Rec::event(rec::Ev::Device);
+    r.p(device).v(version).v(u8::from(newer));
+    r.finish();
+}
+
+/// The runtime reserved title memory (`crate::regions::reserved`).
+pub(crate) fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, placed: bool) {
+    init();
+    if !capturing() {
+        return;
+    }
+    let mut r = rec::Rec::event(rec::Ev::Reserved);
+    r.v(base as u64).v(len as u64).v(kind).v(flags).v(protect).v(u8::from(placed));
+    r.finish();
+    mem::reserved_seen(base, len, kind & 0x0020_0000 != 0);
+}
+
+/// The runtime remapped title memory.
+pub(crate) fn remapped(at: usize, len: usize) {
+    if !capturing() {
+        return;
+    }
+    let mut r = rec::Rec::event(rec::Ev::Remapped);
+    r.v(at as u64).v(len as u64);
+    r.finish();
+}
+
+/// A present returned: the frame's end; past the last frame, the capture
+/// ends.
+pub(crate) fn frame_presented() {
+    let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut r = rec::Rec::event(rec::Ev::Frame);
+    r.v(frame);
+    r.finish();
+    let Some(Some(config)) = CONFIG.get() else { return };
+    if frame >= config.last {
+        finish(config);
+    }
+}
+
+fn finish(config: &Config) {
+    if !CAPTURING.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    rec::Rec::event(rec::Ev::End).finish();
+    let bytes = rec::close();
+    if let Err(e) = std::fs::write(config.dir.join("ranges.tsv"), mem::ranges_tsv()) {
+        tracing::error!(%e, "replay capture: ranges.tsv not written");
+    }
+    tracing::info!(bytes, frames = FRAME.load(Ordering::Relaxed), "replay capture: done");
+}
+
+/// Ends recording at once (the stream failed).
+pub(crate) fn stop_capturing() {
+    CAPTURING.store(false, Ordering::Relaxed);
 }
