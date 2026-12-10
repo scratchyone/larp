@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""corpusq: query the decoded created-shaders.bin corpus (one row per GFX10 instruction).
+
+  corpusq 'op=image_gather4_l and dim in (2d_array,cube)' --hot
+  corpusq 'op=exp and done and not vm' --before 'op=exp and vm'
+  corpusq 'op~^s_cbranch_vccn?z$' --since wr_vcc --between wr_exec
+  corpusq --fields            # every column you can filter on
+  corpusq --sql 'SELECT ...'  # raw SQL over tables programs, insts, resources, hot, hot_by_hash and view x
+
+Expression syntax: FIELD OP VALUE joined by and/or/not and parentheses.
+  OP: = != < <= > >=, ~ / !~ (regex), in (a,b,...), not in (...). A bare field means "is set / non-zero" (done, vm, clamp, glc...).
+  VALUE: number (12, 0xC000), bare word or 'quoted string'; * in a = value is a glob (op=image_gather4*).
+  Arithmetic on numeric fields is allowed: 'offset & 0xE000 = 0xC000', 'src1_imm >= wave'.
+Context flags (all relative to the matching instruction, in code order within its program, not control flow):
+  --before E      some earlier instruction matches E       --not-before E   none does
+  --after E       some later instruction matches E         --not-after E    none does
+  --prog-has E    the program has an instruction matching E (anywhere)   --prog-lacks E
+  --since L [--since-is S] [--between E] [--not-between E]
+                  W = the last earlier instruction matching L (must exist); W must match S; some/no instruction
+                  strictly between W and the match satisfies E.
+Output: matching instructions, programs, per-stage split, example hashes (hottest first), and with --hot the
+F11 GPU ms of matching programs (max over captures) and the hottest ones.
+"""
+import argparse, re, sys, os, duckdb
+
+DB = os.environ.get('CORPUSQ_DB', os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'corpus.duckdb'))
+
+TOK = re.compile(r"""\s*(?:(?P<num>0x[0-9a-fA-F]+(?![\w])|-?\d+(?:\.\d+)?(?![A-Za-z_\d]))|(?P<str>'[^']*'|"[^"]*")|(?P<op><=|>=|!=|!~|<<|>>|[=<>~(),&|+\-*/%^])|(?P<word>[A-Za-z_\d][\w.*\[\]:]*|\*[\w.*]*))""")
+KW = {'and', 'or', 'not', 'in', 'is', 'null'}
+
+
+class Expr:
+    def __init__(self, cols):
+        self.cols = cols  # name -> type
+
+    def tokens(self, s):
+        out, pos = [], 0
+        s = s.strip()
+        while pos < len(s):
+            m = TOK.match(s, pos)
+            if not m or m.end() == pos:
+                raise SystemExit(f'corpusq: cannot parse near: {s[pos:pos+30]!r}')
+            pos = m.end()
+            kind = m.lastgroup
+            out.append((kind, m.group(kind)))
+            if kind == 'op' and m.group(kind) in ('~', '!~'):
+                while pos < len(s) and s[pos] == ' ':
+                    pos += 1
+                if pos < len(s) and s[pos] in '\'"':
+                    continue
+                depth, st = 0, pos
+                while pos < len(s):
+                    ch = s[pos]
+                    if ch == '(':
+                        depth += 1
+                    elif ch == ')':
+                        if depth == 0:
+                            break
+                        depth -= 1
+                    elif ch.isspace() and depth == 0:
+                        break
+                    pos += 1
+                out.append(('str', "'" + s[st:pos].replace("'", "''") + "'"))
+        return out
+
+    def compile(self, s, alias):
+        self.t = self.tokens(s)
+        self.i = 0
+        self.a = alias
+        r = self.orx()
+        if self.i != len(self.t):
+            raise SystemExit(f'corpusq: unexpected {self.t[self.i][1]!r}')
+        return r
+
+    def peek(self):
+        return self.t[self.i] if self.i < len(self.t) else (None, None)
+
+    def take(self, v=None):
+        k, x = self.peek()
+        if v is not None and (x is None or x.lower() != v):
+            raise SystemExit(f'corpusq: expected {v!r}, got {x!r}')
+        self.i += 1
+        return k, x
+
+    def orx(self):
+        r = [self.andx()]
+        while (self.peek()[1] or '').lower() == 'or':
+            self.take(); r.append(self.andx())
+        return r[0] if len(r) == 1 else '(' + ' OR '.join(r) + ')'
+
+    def andx(self):
+        r = [self.notx()]
+        while (self.peek()[1] or '').lower() == 'and':
+            self.take(); r.append(self.notx())
+        return r[0] if len(r) == 1 else '(' + ' AND '.join(r) + ')'
+
+    def notx(self):
+        if (self.peek()[1] or '').lower() == 'not':
+            self.take(); return f'(NOT coalesce({self.notx()}, false))'
+        return self.cmp()
+
+    def col(self, w):
+        if w == 'wave':
+            return f'{self.a}.wave'
+        if w not in self.cols:
+            raise SystemExit(f'corpusq: unknown field {w!r} (corpusq --fields lists them)')
+        return f'{self.a}.{w}'
+
+    def arith(self):
+        # term (arith-op term)*; returns (sql, type)
+        parts, typ = [], None
+        while True:
+            k, x = self.peek()
+            if x == '(' :
+                # parenthesised boolean group, handled by caller
+                break
+            if k == 'word' and x.lower() not in KW and (x in self.cols or x == 'wave'):
+                self.take(); parts.append(self.col(x)); typ = typ or ('num' if x == 'wave' else self.cols[x])
+            elif k == 'num':
+                self.take(); parts.append(str(int(x, 16)) if x.lower().startswith('0x') else x); typ = typ or 'num'
+            else:
+                break
+            k, x = self.peek()
+            if k == 'op' and x in ('&', '|', '+', '-', '*', '/', '%', '<<', '>>', '^'):
+                self.take(); parts.append({'^': 'xor'}.get(x, x)); continue
+            break
+        if not parts:
+            return None, None
+        if len(parts) > 1 and any(p == 'xor' for p in parts):
+            raise SystemExit('corpusq: ^ is not supported')
+        return ('(' + ' '.join(parts) + ')' if len(parts) > 1 else parts[0]), typ
+
+    def value(self, typ):
+        k, x = self.take()
+        if k == 'num':
+            return str(int(x, 16)) if x.lower().startswith('0x') else (x if typ == 'num' else f"'{x}'")
+        if k == 'str':
+            return "'" + x[1:-1].replace("'", "''") + "'"
+        if k == 'word':
+            if x in self.cols or x == 'wave':
+                return self.col(x)
+            return "'" + x.replace("'", "''") + "'"
+        raise SystemExit(f'corpusq: expected a value, got {x!r}')
+
+    def cmp(self):
+        if self.peek()[1] == '(':
+            self.take(); r = self.orx(); self.take(')'); return '(' + r + ')'
+        lhs, typ = self.arith()
+        if lhs is None:
+            raise SystemExit(f'corpusq: expected a field, got {self.peek()[1]!r}')
+        k, x = self.peek()
+        xl = (x or '').lower()
+        if k == 'op' and x in ('=', '!=', '<', '<=', '>', '>='):
+            self.take()
+            if typ == 'num':
+                rhs, _ = self.arith()
+                if rhs is None:
+                    rhs = self.value(typ)
+            else:
+                rhs = self.value(typ)
+            if '*' in rhs and rhs.startswith("'") and x in ('=', '!='):
+                return f"({lhs} {'NOT ' if x == '!=' else ''}LIKE {rhs.replace('*', '%')})"
+            return f'({lhs} {x} {rhs})'
+        if k == 'op' and x in ('~', '!~'):
+            self.take(); rhs = self.value('str')
+            return f"({'NOT ' if x == '!~' else ''}regexp_matches({lhs}, {rhs}))"
+        neg = False
+        if xl == 'not' and self.i + 1 < len(self.t) and self.t[self.i + 1][1].lower() == 'in':
+            self.take(); neg = True; xl = 'in'
+        if xl == 'in':
+            self.take(); self.take('(')
+            vals = [self.value(typ)]
+            while self.peek()[1] == ',':
+                self.take(); vals.append(self.value(typ))
+            self.take(')')
+            return f"({lhs} {'NOT ' if neg else ''}IN ({', '.join(vals)}))"
+        if xl == 'is':
+            self.take(); n = False
+            if (self.peek()[1] or '').lower() == 'not':
+                self.take(); n = True
+            self.take('null')
+            return f"({lhs} IS {'NOT ' if n else ''}NULL)"
+        # bare field: set / non-zero
+        return f"(coalesce({lhs}, 0) <> 0)" if typ == 'num' else f"({lhs} IS NOT NULL)"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('expr', nargs='?')
+    for f in ('before', 'after', 'not_before', 'not_after', 'prog_has', 'prog_lacks', 'since', 'since_is', 'between', 'not_between'):
+        ap.add_argument('--' + f.replace('_', '-'), action='append', default=[])
+    ap.add_argument('--stage', help='comma list: cs,ps,ms,vs')
+    ap.add_argument('--hot', action='store_true', help='join the F11 hot lists (GPU ms per program hash)')
+    ap.add_argument('--examples', type=int, default=5)
+    ap.add_argument('--group', help='also count by this field (or SQL expression over x)')
+    ap.add_argument('--show', type=int, default=0, help='print N matching instructions with SP3 text')
+    ap.add_argument('--hashes', action='store_true', help='print every matching program hash')
+    ap.add_argument('--sql')
+    ap.add_argument('--fields', action='store_true')
+    ap.add_argument('--db', default=DB)
+    a = ap.parse_args()
+    db = duckdb.connect(a.db, read_only=True)
+    db.execute('SET threads=2')
+    cols = {}
+    for name, typ in db.execute("SELECT column_name, data_type FROM information_schema.columns WHERE table_name='x'").fetchall():
+        cols[name] = 'num' if typ in ('INTEGER', 'BIGINT', 'DOUBLE', 'HUGEINT') else 'str'
+    if a.fields:
+        meta = dict(db.execute('SELECT k, v FROM meta').fetchall())
+        print(f"corpus sha256 {meta.get('corpus_sha256')}, built {meta.get('built')}")
+        for n, t in cols.items():
+            print(f'  {n:18} {t}')
+        print('  wave               num (32 or 64)')
+        return
+    if a.sql:
+        cur = db.execute(a.sql)
+        print('\t'.join(d[0] for d in cur.description))
+        for r in cur.fetchall():
+            print('\t'.join('' if v is None else str(v) for v in r))
+        return
+    if not a.expr:
+        ap.error('give an expression, --sql or --fields')
+    E = Expr(cols)
+    where = [E.compile(a.expr, 'x')]
+    for f in a.before:
+        where.append(f'EXISTS (SELECT 1 FROM x y WHERE y.pid = x.pid AND y.idx < x.idx AND {E.compile(f, "y")})')
+    for f in a.not_before:
+        where.append(f'NOT EXISTS (SELECT 1 FROM x y WHERE y.pid = x.pid AND y.idx < x.idx AND {E.compile(f, "y")})')
+    for f in a.after:
+        where.append(f'EXISTS (SELECT 1 FROM x y WHERE y.pid = x.pid AND y.idx > x.idx AND {E.compile(f, "y")})')
+    for f in a.not_after:
+        where.append(f'NOT EXISTS (SELECT 1 FROM x y WHERE y.pid = x.pid AND y.idx > x.idx AND {E.compile(f, "y")})')
+    for f in a.prog_has:
+        where.append(f'x.pid IN (SELECT y.pid FROM x y WHERE {E.compile(f, "y")})')
+    for f in a.prog_lacks:
+        where.append(f'x.pid NOT IN (SELECT y.pid FROM x y WHERE {E.compile(f, "y")})')
+    if a.stage:
+        where.append('x.stage IN (' + ','.join(f"'{s.strip().lower()}'" for s in a.stage.split(',')) + ')')
+    since = ''
+    if a.since:
+        lw = ' AND '.join(E.compile(f, 'w') for f in a.since)
+        since = f'(SELECT max(w.idx) FROM x w WHERE w.pid = x.pid AND w.idx < x.idx AND {lw})'
+        where.append(f'{since} IS NOT NULL')
+        for f in a.since_is:
+            where.append(f'EXISTS (SELECT 1 FROM x s WHERE s.pid = x.pid AND s.idx = {since} AND {E.compile(f, "s")})')
+        for f in a.between:
+            where.append(f'EXISTS (SELECT 1 FROM x y WHERE y.pid = x.pid AND y.idx > {since} AND y.idx < x.idx AND {E.compile(f, "y")})')
+        for f in a.not_between:
+            where.append(f'NOT EXISTS (SELECT 1 FROM x y WHERE y.pid = x.pid AND y.idx > {since} AND y.idx < x.idx AND {E.compile(f, "y")})')
+    elif a.since_is or a.between or a.not_between:
+        ap.error('--since-is/--between need --since')
+    w = ' AND '.join(where)
+    if a.group:
+        a.group = re.sub(r'(?<![\w."])(offset)(?![\w"])', r'"\1"', a.group)
+    db.execute(f'CREATE TEMP TABLE m AS SELECT x.pid, x.idx, x.hash, x.stage, x.wave, x.text{", " + a.group + " AS grp" if a.group else ""} FROM x WHERE {w}')
+    n_i, n_p = db.execute('SELECT count(*), count(DISTINCT pid) FROM m').fetchone()
+    tot = db.execute('SELECT count(*) FROM programs').fetchone()[0]
+    print(f'matches: {n_i} instructions in {n_p} of {tot} programs')
+    for st, wv, ni, np_ in db.execute('SELECT stage, wave, count(*), count(DISTINCT pid) FROM m GROUP BY ALL ORDER BY ALL').fetchall():
+        print(f'  {st} wave{wv}: {np_} programs, {ni} instructions')
+    if a.group:
+        print(f'by {a.group}:')
+        for g, ni, np_ in db.execute('SELECT grp, count(*), count(DISTINCT pid) FROM m GROUP BY grp ORDER BY 3 DESC, 1 LIMIT 40').fetchall():
+            print(f'  {g}: {np_} programs, {ni} instructions')
+    if n_p == 0:
+        return
+    if a.hot:
+        hp, hs, hm = db.execute('''SELECT count(*), sum(hot_ms), max(hot_ms) FROM (SELECT DISTINCT hash FROM m) JOIN hot_by_hash USING (hash)''').fetchone()
+        print(f'hot: {hp} matching programs appear in the F11 hot lists; summed hot ms {hs or 0:.3f} (each program at its max over captures; '
+              f'vs/ps of one draw both carry its time)')
+        for h, st, ms, ncap, src, ni in db.execute('''SELECT hash, any_value(stage), hot_ms, hot_captures, hot_source, count(*)
+               FROM m JOIN hot_by_hash USING (hash) GROUP BY hash, hot_ms, hot_captures, hot_source ORDER BY hot_ms DESC LIMIT 15''').fetchall():
+            print(f'  {st} {h}  {ms:.3f} ms (max of {ncap} captures, {src})  {ni} matching instructions')
+    ex = db.execute(f'''SELECT hash, any_value(stage), count(*), max(coalesce(hot_ms, 0)) FROM m LEFT JOIN hot_by_hash USING (hash)
+                        GROUP BY hash ORDER BY 4 DESC, 3 DESC, 1 LIMIT {a.examples}''').fetchall()
+    print('examples: ' + ', '.join(f'{st} {h} ({n})' for h, st, n, _ in ex))
+    if a.hashes:
+        for (h,) in db.execute('SELECT DISTINCT hash FROM m ORDER BY 1').fetchall():
+            print(h)
+    if a.show:
+        for h, st, idx, text in db.execute(f'SELECT hash, stage, idx, text FROM m ORDER BY pid, idx LIMIT {a.show}').fetchall():
+            print(f'  {st} {h} #{idx}: {text}')
+
+
+if __name__ == '__main__':
+    main()
