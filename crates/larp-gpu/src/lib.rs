@@ -71,6 +71,8 @@ mod constcheck;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
+mod outhash;
+#[cfg(feature = "diagnostics")]
 mod copystat;
 /// The diagnostics build's counting allocator, for the binary to wrap its
 /// own in.
