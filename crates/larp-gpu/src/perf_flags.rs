@@ -240,6 +240,15 @@ pub(crate) fn opt_merge_groups() -> bool {
     opt_in(&ON, "LARP_OPT_MERGE_GROUPS", "one ExecuteCommandLists per submission while the other queue is idle")
 }
 
+/// `LARP_OPT_NRC=1`: the online neural radiance cache (`crate::nrc`), a
+/// prototype: the host device makes its passes' pipelines; no title pass
+/// is changed yet.
+#[inline]
+pub(crate) fn opt_nrc() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    opt_in(&ON, "LARP_OPT_NRC", "online neural radiance cache (prototype: pipelines only)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{flag_on, flag_on_default_off};

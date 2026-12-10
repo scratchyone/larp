@@ -3424,6 +3424,9 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(native_16bit, "host device: native 16-bit shader ops");
             larp_shader::emit::set_host_native16(native_16bit);
         }
+        if crate::perf_flags::opt_nrc() {
+            crate::nrc::gpu::pipelines(&device, o4.Native16BitShaderOpsSupported.as_bool());
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

@@ -97,6 +97,7 @@ mod host;
 /// running title ([`power::acquire`]).
 pub mod power;
 pub mod nvapi;
+pub mod nrc;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
