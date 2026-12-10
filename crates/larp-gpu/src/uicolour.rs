@@ -37,17 +37,23 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// t0 the frame as shown, t1 the frame without the interface, t2 what the
-/// composite left of what lies under the interface; u0 the interface.
+/// composite left of what lies under the interface; u0 the interface; b0
+/// the size and whether the frame drew no interface composite (`none`:
+/// the interface is nothing, and nothing is read).
 const SOURCE: &str = r"
 Texture2D<float4> Shown : register(t0);
 Texture2D<float4> Bare : register(t1);
 Texture2D<float> Under : register(t2);
 RWTexture2D<float4> Interface : register(u0);
-cbuffer Size : register(b0) { uint2 size; };
+cbuffer Size : register(b0) { uint2 size; uint none; };
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= size)) {
+        return;
+    }
+    if (none != 0) {
+        Interface[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
     float under = saturate(Under[id.xy]);
@@ -123,7 +129,7 @@ impl Shared {
             range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, TABLE - 1),
         ];
         let params = [
-            crate::host::root_param_constants(0, 2),
+            crate::host::root_param_constants(0, 3),
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -195,20 +201,24 @@ pub(crate) fn sizes_match(size: [u32; 2], pictures: &[[u32; 2]]) -> bool {
 /// layout a shader reads), `bare` (the frame without the interface, in
 /// the state of a non-pixel shader's read) and `under` (what the composite
 /// left of what lies under the interface, of [`UNDER_FORMAT`], in
-/// `crate::hudless::INTERFACE_REST`). False, with nothing recorded, where
-/// the pass is not made or the pictures are not all of `size`.
+/// `crate::hudless::INTERFACE_REST`; `None` where the frame drew no
+/// interface composite: the interface is nothing). False, with nothing
+/// recorded, where the pass is not made or the pictures are not all of
+/// `size`.
 pub(crate) fn record(
     list: &ID3D12GraphicsCommandList,
     size: [u32; 2],
     shown: &ID3D12Resource,
     bare: &ID3D12Resource,
-    under: &ID3D12Resource,
+    under: Option<&ID3D12Resource>,
     output: &ID3D12Resource,
 ) -> bool {
     let Some(host) = crate::host::host() else { return false };
     let device = &host.device;
     let Ok(shared) = shared(device) else { return false };
-    let pictures = [shown, bare, under];
+    // With no interface, the view of what lies under it is never read: the
+    // frame as shown stands in its place.
+    let pictures = [shown, bare, under.unwrap_or(shown)];
     // SAFETY: live resources.
     let descs = pictures.map(|p| unsafe { p.GetDesc() });
     if !sizes_match(size, &descs.map(|d| [d.Width as u32, d.Height])) {
@@ -253,7 +263,8 @@ pub(crate) fn record(
         list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
         list.SetComputeRootSignature(&shared.root);
         list.SetPipelineState(&shared.pso);
-        list.SetComputeRoot32BitConstants(0, 2, size.as_ptr().cast(), 0);
+        let constants = [size[0], size[1], u32::from(under.is_none())];
+        list.SetComputeRoot32BitConstants(0, 3, constants.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, table);
         list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
     }

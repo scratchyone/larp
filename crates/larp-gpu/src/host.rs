@@ -3850,6 +3850,10 @@ pub(crate) struct HostList {
     /// interface after its copy (`crate::hudless::under_replay`); taken at
     /// submission.
     hdr_interface: std::sync::atomic::AtomicBool,
+    /// The linear scene texture the HDR interface composite drew into in
+    /// this list where no copy was made in front of it
+    /// (`crate::hudless::composite_uncopied`); taken at submission.
+    hdr_drawn: std::sync::atomic::AtomicUsize,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -8732,6 +8736,7 @@ impl Host {
                 hdr_scene: std::sync::atomic::AtomicUsize::new(0),
                 hdr_read: std::sync::atomic::AtomicUsize::new(0),
                 hdr_interface: std::sync::atomic::AtomicBool::new(false),
+                hdr_drawn: std::sync::atomic::AtomicUsize::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
@@ -12675,6 +12680,7 @@ impl Host {
                 crate::hudless::submitted_hdr_scene(
                     list.hdr_scene.swap(0, Ordering::Relaxed),
                     list.hdr_interface.swap(false, Ordering::Relaxed),
+                    list.hdr_drawn.swap(0, Ordering::Relaxed),
                 );
                 crate::hudless::submitted(list.take_hudless(), this_submission);
                 crate::hudless::submitted_hdr_read(list.hdr_read.swap(0, Ordering::Relaxed));
@@ -13660,6 +13666,7 @@ impl HostList {
         self.hdr_scene.store(0, Ordering::Relaxed);
         self.hdr_read.store(0, Ordering::Relaxed);
         self.hdr_interface.store(false, Ordering::Relaxed);
+        self.hdr_drawn.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
@@ -14346,6 +14353,13 @@ impl HostList {
     /// As [`HostList::mark_hdr_interface`].
     pub(crate) fn hdr_interface(&self) -> bool {
         self.hdr_interface.load(Ordering::Relaxed)
+    }
+
+    /// The HDR interface composite drew into the linear scene texture at
+    /// `source` (its host texture's address) in this list with no copy in
+    /// front of it (`crate::hudless::composite_uncopied`).
+    pub(crate) fn mark_hdr_drawn(&self, source: usize) {
+        self.hdr_drawn.store(source, Ordering::Relaxed);
     }
 
     /// Marks this host list as title-owned so `Host::submit` may skip it when untouched.
@@ -19204,7 +19218,7 @@ impl Host {
                 scene.color_space,
                 color_space,
                 read_now || !copy_compatible,
-                hudless.as_ref().map(|taken| taken.texture.clone()),
+                hudless.as_ref().filter(|taken| !taken.shown).map(|taken| taken.texture.clone()),
             )
         {
             p.meter.frame(p.hwnd);
@@ -19317,7 +19331,9 @@ impl Host {
             // Streamline's HUD-free tag uses the same dimensions, crop,
             // placement, exposure and encoding as the composed back buffer.
             let sl_hudless = if streamline && (!over.is_empty() || hudless.is_some()) {
-                let separate = hudless.as_ref().filter(|_| over.is_empty())
+                // A frame that drew no interface composite is its own colour
+                // without the interface (`crate::hudless::Taken::shown`).
+                let separate = hudless.as_ref().filter(|taken| over.is_empty() && !taken.shown)
                     .map(|taken| (&taken.texture, D3D12_RESOURCE_STATE_COPY_DEST));
                 let (bare, source_state) = separate.unwrap_or((texture, D3D12_RESOURCE_STATE_COMMON));
                 let (to_read, from_read) = if separate.is_none() {
@@ -19348,9 +19364,16 @@ impl Host {
             // under the interface (`crate::uicolour`), with HDR10 output or
             // without: with the colour without it, DLSS-G moves the scene
             // and puts the interface back unmoved (user interface
-            // recomposition). Only where the picture is the back buffer as it
-            // is (`whole`), as the replay is of it.
-            let sl_interface = match (&sl_hudless, hudless.as_ref().and_then(|taken| taken.under.as_ref())) {
+            // recomposition). A frame that drew no interface composite has
+            // nothing of an interface: it is tagged as such, so that DLSS-G
+            // has both for it too. Only where the picture is the back buffer
+            // as it is (`whole`), as the replay is of it.
+            let under = hudless.as_ref().and_then(|taken| match (&taken.under, taken.shown) {
+                (Some(under), _) => Some(Some(under)),
+                (None, true) => Some(None),
+                (None, false) => None,
+            });
+            let sl_interface = match (&sl_hudless, under) {
                 (Some((bare, _)), Some(under)) if streamline && whole => {
                     let (to_read, from_read) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                     crate::barriers::record_textures(list, &to_read);
@@ -22086,6 +22109,7 @@ pub(crate) mod pix_test_support {
             hdr_scene: std::sync::atomic::AtomicUsize::new(0),
             hdr_read: std::sync::atomic::AtomicUsize::new(0),
             hdr_interface: std::sync::atomic::AtomicBool::new(false),
+            hdr_drawn: std::sync::atomic::AtomicUsize::new(0),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),

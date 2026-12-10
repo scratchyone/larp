@@ -834,9 +834,6 @@ struct State {
     dynamic_offered: bool,
     /// Whether `enable_user_interface_recomposition` was set on the last options call.
     ui_recomp: bool,
-    /// Presents in a row without both the colour without the interface and
-    /// the interface tagged, while recomposition is on ([`keep_recomposing`]).
-    ui_missing: u32,
     /// Back-buffer size given on the last `slDLSSGSetOptions` call.
     color_size: [u32; 2],
     /// The input copies tagged last: kept until a later present.
@@ -1009,7 +1006,9 @@ impl Hudless {
     /// from `shown` (the frame as shown, which is the back buffer, in a
     /// layout a shader reads), `bare` (this slot's output of
     /// [`Hudless::record`]) and `under` (what the interface composite left
-    /// of what lies under the interface, `crate::hudless::Taken::under`).
+    /// of what lies under the interface, `crate::hudless::Taken::under`;
+    /// `None`: the frame drew no interface composite, and the interface is
+    /// nothing).
     /// Recorded on `list`; the output rests in NON_PIXEL_SHADER_RESOURCE
     /// after it. None where it is not made.
     pub(crate) fn interface(
@@ -1019,7 +1018,7 @@ impl Hudless {
         size: [u32; 2],
         shown: &ID3D12Resource,
         bare: &ID3D12Resource,
-        under: &ID3D12Resource,
+        under: Option<&ID3D12Resource>,
     ) -> Option<ID3D12Resource> {
         if self.interface.as_ref().is_none_or(|(made, _)| *made != size) {
             let mut texture = None;
@@ -1203,26 +1202,24 @@ pub(crate) fn before_present(
             state.kept.remove(0);
         }
     }
-    let both = has_hudless && has_ui;
-    state.ui_missing = if both || !state.ui_recomp { 0 } else { state.ui_missing.saturating_add(1) };
-    let recompose = keep_recomposing(both, state.ui_recomp, state.ui_missing);
+    let recompose = keep_recomposing(has_hudless && has_ui, state.ui_recomp);
     switch(functions, state, tagged, wanted, size, recompose);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
 }
 
-/// Presents in a row without the interface tagged after which user
-/// interface recomposition is turned off again: a frame now and then
-/// without it (its copy not paired, a menu) does not set DLSS-G's options
-/// back and forth.
-const UI_RECOMP_GRACE: u32 = 120;
-
 /// Whether DLSS-G recomposes the interface for this present: `both` the
 /// colour without the interface and the interface are tagged; `on` it
-/// recomposes now; `missing` presents in a row without them since.
-fn keep_recomposing(both: bool, on: bool, missing: u32) -> bool {
-    both || (on && missing < UI_RECOMP_GRACE)
+/// recomposes now. Once on, it stays on as long as frame generation does
+/// (until it is switched off, or the swap chain is resized): every change
+/// of it is a `slDLSSGSetOptions` call, and DLSS-G can stall the presents
+/// around one (in play: two calls 327 ms apart with frame generation's mode
+/// and count unchanged, next to a 363 ms and a 773 ms frame). A present
+/// without them tags none (null tags), which DLSS-G takes as that frame
+/// having none, as it did through the runs of such presents before.
+fn keep_recomposing(both: bool, on: bool) -> bool {
+    both || on
 }
 
 fn switch(
@@ -1314,6 +1311,8 @@ fn switch(
         dynamic,
         target_fps = if dynamic { format!("{}", f32::from_bits(target)) } else { "-".to_owned() },
         times = if on { generated + 1 } else { 1 },
+        recompose = ui_recomp,
+        back_buffer = ?size,
         code,
         result = abi::result_name(code),
         "Streamline: DLSS Frame Generation switched (times: the fixed count, or the fallback while dynamic)"
@@ -1566,11 +1565,30 @@ mod tests {
 
     #[test]
     fn recomposition_outlasts_a_few_frames_without_the_interface() {
-        assert!(keep_recomposing(true, false, 0));
-        assert!(!keep_recomposing(false, false, 0));
-        assert!(keep_recomposing(false, true, 1));
-        assert!(keep_recomposing(false, true, UI_RECOMP_GRACE - 1));
-        assert!(!keep_recomposing(false, true, UI_RECOMP_GRACE));
+        assert!(keep_recomposing(true, false));
+        assert!(!keep_recomposing(false, false));
+        assert!(keep_recomposing(false, true));
+        assert!(keep_recomposing(true, true));
+    }
+
+    /// Presents as in play: a third of them without the interface tagged,
+    /// spread out, then a long run without it (a cut, a menu over the
+    /// frame), then with it again. Recomposition changes once, when it
+    /// first can: DLSS-G's options are set once, not on every run.
+    #[test]
+    fn recomposition_changes_once_through_runs_of_frames_without_the_interface() {
+        let mut tagged: Vec<bool> = (0..3000).map(|i| (i * 7919) % 100 >= 31).collect();
+        tagged.splice(1000..1000, std::iter::repeat_n(false, 600));
+        tagged.extend(std::iter::repeat_n(true, 50));
+        let mut on = false;
+        let mut changes = 0;
+        for both in tagged {
+            let next = keep_recomposing(both, on);
+            changes += u32::from(next != on);
+            on = next;
+        }
+        assert!(on);
+        assert_eq!(changes, 1);
     }
 
     #[test]
