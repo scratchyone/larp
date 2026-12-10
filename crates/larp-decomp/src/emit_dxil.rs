@@ -382,6 +382,26 @@ impl<'b, 'm> Emitter<'b, 'm> {
         self.push(ty, OpDef::Cmp(pred, a, b))
     }
 
+    /// The negation of an i1: `x` for `x ^ true`, a constant folded, else `x ^ true`.
+    /// (Compares are not inverted here: the clean-up's patterns read the original
+    /// predicates, and an inverted copy of a compare with other uses costs one more.)
+    pub fn not1(&mut self, v: Val) -> Result<Val> {
+        if let Val::Inst(i) = v {
+            let op = self.insts[i as usize].op.clone();
+            match op {
+                OpDef::Bin(12, x, y) if self.br.const_int(y).is_some_and(|k| k & 1 == 1) && self.type_of_val(x) == self.type_of_val(v) => {
+                    return Ok(x);
+                }
+                _ => {}
+            }
+        }
+        if let Some(k) = self.br.const_int(v) {
+            return Ok(self.konst(Scalar::I1, u64::from(k & 1 == 0)));
+        }
+        let m = self.konst(Scalar::I1, 1);
+        self.bin(12, v, m)
+    }
+
     pub fn select(&mut self, c: Val, a: Val, b: Val) -> Result<Val> {
         let ty = self.type_of_val(a);
         self.push(ty, OpDef::Select(c, a, b))
@@ -529,7 +549,18 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 }
                 let c = *self.val(*cond)?.first().ok_or_else(|| EmitError::Malformed("empty cond".into()))?;
                 let (tb, eb, join) = (self.new_block(), self.new_block(), self.new_block());
-                self.terminate(TermDef::CondBr(c, tb, eb));
+                // a branch on `x ^ true` is the branch on `x` with its targets swapped
+                let negated = match c {
+                    Val::Inst(i) => match self.insts[i as usize].op.clone() {
+                        OpDef::Bin(12, x, k) if self.br.const_int(k).is_some_and(|k| k & 1 == 1) && self.type_of_val(x) == self.int_ty(1) => Some(x),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                self.terminate(match negated {
+                    Some(x) => TermDef::CondBr(x, eb, tb),
+                    None => TermDef::CondBr(c, tb, eb),
+                });
                 let entry_defs = self.defs.clone();
                 let mut edges = Vec::new();
                 for (b, body) in [(tb, then), (eb, els)] {
@@ -984,6 +1015,8 @@ impl<'b, 'm> Emitter<'b, 'm> {
                     if neg {
                         let z = me.konst(s, 0);
                         me.bin(1, z, el(0, e))
+                    } else if s == Scalar::I1 {
+                        me.not1(el(0, e))
                     } else {
                         let m = me.konst(s, u64::MAX);
                         me.bin(12, el(0, e), m)
@@ -996,13 +1029,9 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 each!(|me: &mut Self, e| {
                     let m = me.konst(s, u64::MAX);
                     match i.op {
-                        Op::AndNot => {
-                            let nb = me.bin(12, el(1, e), m)?;
-                            me.bin(10, el(0, e), nb)
-                        }
-                        Op::OrNot => {
-                            let nb = me.bin(12, el(1, e), m)?;
-                            me.bin(11, el(0, e), nb)
+                        Op::AndNot | Op::OrNot => {
+                            let nb = if s == Scalar::I1 { me.not1(el(1, e))? } else { me.bin(12, el(1, e), m)? };
+                            me.bin(if matches!(i.op, Op::AndNot) { 10 } else { 11 }, el(0, e), nb)
                         }
                         Op::Nand => {
                             let x = me.bin(10, el(0, e), el(1, e))?;

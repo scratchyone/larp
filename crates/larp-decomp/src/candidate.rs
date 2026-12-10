@@ -145,6 +145,15 @@ impl EmitHook {
                     br.replace_code(snap.insts, snap.blocks);
                 }
             }
+            // T3c: exact CFG clean-ups the emitter's region-by-region shape needs, and
+            // the booleans the branches above a block already decide.
+            crate::shrink::cfg(br);
+            if std::env::var_os("SHRINK_NO_FACTS").is_none() {
+                crate::shrink::branch_facts(br);
+            }
+            if std::env::var_os("SHRINK_NO_IFCVT").is_none() && crate::shrink::if_convert(br) > 0 {
+                crate::shrink::cfg(br);
+            }
             if diff {
                 for (k, r) in seeds.clone().zip(&ref_runs) {
                     let c = br.record(k, 200_000, u64::MAX);
@@ -173,6 +182,14 @@ impl Hook for EmitHook {
     fn after_clean_up(&mut self, br: &mut Bridge<'_>) {
         if self.at == At::AfterCleanUp {
             self.run(br);
+        }
+        // T3c: again on the cleaned-up body (the clean-up folds discard conditions to
+        // constants and empties blocks).
+        if matches!(self.out.borrow().as_ref(), Some(Ok(_))) {
+            if std::env::var_os("SHRINK_NO_FACTS").is_none() {
+                crate::shrink::branch_facts(br);
+            }
+            crate::shrink::cfg(br);
         }
         *self.final_insts.borrow_mut() = br.reached_insts();
         *self.kept.borrow_mut() = Some(larp_shader::emit::bitcode::check_bridge::Kept::of(br));

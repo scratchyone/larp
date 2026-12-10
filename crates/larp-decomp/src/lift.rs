@@ -523,13 +523,12 @@ impl<'a> L<'a> {
             Atom::Opaque(lo, hi) => {
                 let lo = self.dword_as(lo, Ty::I32)?;
                 let hi = self.dword_as(hi, Ty::I32)?;
-                let m = self.emit(Op::Vector, Ty::v(Scalar::I32, 2), vec![lo, hi]);
-                let m = self.cast(m, Ty::I64);
-                Ok(self.lane_bit_of(m))
+                Ok(self.lane_bit_of(lo, hi))
             }
             Atom::Constant(c) => {
-                let m = self.k64(c);
-                Ok(self.lane_bit_of(m))
+                let lo = self.k32(c as u32);
+                let hi = self.k32((c >> 32) as u32);
+                Ok(self.lane_bit_of(lo, hi))
             }
             Atom::Quad(v) => {
                 let b = self.mask_bit(v)?;
@@ -578,16 +577,23 @@ impl<'a> L<'a> {
             Some((&h, _)) => self.dword_as(h, Ty::I32)?,
             None => self.k32(0),
         };
-        let m = self.emit(Op::Vector, Ty::v(Scalar::I32, 2), vec![lo, hi]);
-        let m = self.cast(m, Ty::I64);
-        Ok(self.lane_bit_of(m))
+        Ok(self.lane_bit_of(lo, hi))
     }
 
-    /// The lane's bit of a 64-bit mask.
-    fn lane_bit_of(&mut self, m: V) -> V {
+    /// The lane's bit of the 64-bit mask `hi:lo`, in 32-bit integers (as today's path:
+    /// no 64-bit integer ops, which the container's feature flags would have to declare).
+    /// A wave32 program's lanes are 0..32, so its bit is in `lo`.
+    fn lane_bit_of(&mut self, lo: V, hi: V) -> V {
         let lane = self.lane_id();
-        let lane = self.emit(Op::Ext { signed: false }, Ty::I64, vec![lane]);
-        let s = self.emit(Op::LShr, Ty::I64, vec![m, lane]);
+        let w = if self.wave64 {
+            let k = self.k32(32);
+            let low = self.emit(Op::ICmp(Cc::Lt), Ty::I1, vec![lane, k]);
+            self.emit(Op::Select, Ty::I32, vec![low, lo, hi])
+        } else {
+            lo
+        };
+        // (the shift is masked to 0..32: lane - 32 for the high half)
+        let s = self.emit(Op::LShr, Ty::I32, vec![w, lane]);
         self.emit(Op::Trunc, Ty::I1, vec![s])
     }
 
@@ -680,9 +686,7 @@ impl<'a> L<'a> {
                     Some(h) => self.dword_as(h, Ty::I32)?,
                     None => self.k32(0),
                 };
-                let m = self.emit(Op::Vector, Ty::v(Scalar::I32, 2), vec![lo, hi]);
-                let m = self.cast(m, Ty::I64);
-                Ok(self.lane_bit_of(m))
+                Ok(self.lane_bit_of(lo, hi))
             }
         }
     }
@@ -759,7 +763,18 @@ impl<'a> L<'a> {
                     };
                     let wty = if self.wave64 { Ty::I64 } else { Ty::I32 };
                     let m = self.emit(Op::Ballot, wty, vec![b]);
-                    let m = if self.wave64 { m } else { self.emit(Op::Ext { signed: false }, Ty::I64, vec![m]) };
+                    if !self.wave64 {
+                        // a wave32 mask's high half is 0 (in 32-bit integers, as today's path)
+                        let x = match (regs.len(), regs[0]) {
+                            (2, _) => {
+                                let z = self.k32(0);
+                                self.emit(Op::Vector, Ty::v(Scalar::I32, 2), vec![m, z])
+                            }
+                            (_, Reg::S(c)) if c == EXEC => m,
+                            _ => self.k32(0),
+                        };
+                        return Ok(self.cast(x, ty));
+                    }
                     let x = match (regs.len(), regs[0]) {
                         (2, _) => m,
                         (_, Reg::S(c)) if c == EXEC => self.emit(Op::Trunc, Ty::I32, vec![m]),
@@ -2820,6 +2835,21 @@ impl<'a> L<'a> {
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
                 let (m, acc) = (i!(0), i!(1));
                 let lane = self.lane_id();
+                if !self.wave64 {
+                    // lanes 0..32: the bits below the lane are all in the low half, in
+                    // 32-bit integers (no 64-bit integer ops, as today's path)
+                    let r = if name.contains("_hi_") {
+                        acc
+                    } else {
+                        let one = self.k32(1);
+                        let bit = self.emit(Op::Shl, i32, vec![one, lane]);
+                        let below = self.emit(Op::ISub, i32, vec![bit, one]);
+                        let x = self.emit(Op::And, i32, vec![m, below]);
+                        let c = self.emit(Op::BitCount, i32, vec![x]);
+                        self.emit(Op::IAdd, i32, vec![c, acc])
+                    };
+                    return self.write_op(inst, &v.dst, r, guard);
+                }
                 let lane = self.emit(Op::Ext { signed: false }, Ty::I64, vec![lane]);
                 let m64 = self.emit(Op::Ext { signed: false }, Ty::I64, vec![m]);
                 let m64 = if name.contains("_hi_") {
