@@ -328,8 +328,9 @@ pub(crate) fn tag(stage: &str) -> &'static str {
     }
 }
 
-/// A captured list landed on host queue `queue`: its stretches.
-pub(crate) fn landed(queue: usize, list: &'static str, stretches: Vec<report::Stretch>) {
+/// A captured list landed on host queue `queue`: its stretches, and how
+/// its submission came to the queue.
+pub(crate) fn landed(queue: usize, list: &'static str, stretches: Vec<report::Stretch>, sent: report::Sent) {
     let mut state = lock();
     if state.phase != Phase::Idle {
         state.runs.push(report::Run {
@@ -337,6 +338,7 @@ pub(crate) fn landed(queue: usize, list: &'static str, stretches: Vec<report::St
             list,
             stretches,
         });
+        state.sent.push(sent);
     }
 }
 
@@ -440,6 +442,8 @@ struct State {
     frame: u64,
     presents: u64,
     runs: Vec<report::Run>,
+    /// How each of `runs` came to its queue, in the same order.
+    sent: Vec<report::Sent>,
     brackets: Vec<Bracket>,
     /// Bracket lists not read back when their capture was: kept alive
     /// rather than released while the card may still run them.
@@ -455,6 +459,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     frame: 0,
     presents: 0,
     runs: Vec::new(),
+    sent: Vec::new(),
     brackets: Vec::new(),
     unread: Vec::new(),
     toast: None,
@@ -505,6 +510,7 @@ fn turn(frame: u64) {
             OPEN.store(0, Relaxed);
             DROPPED.store(0, Relaxed);
             state.runs.clear();
+            state.sent.clear();
             state.brackets.clear();
             (state.phase, state.frame, state.presents) = (Phase::Recording, frame, 0);
             ACTIVE.store(true, Relaxed);
@@ -539,6 +545,7 @@ fn finish(state: &mut State, open: u64) -> report::Capture {
     let host = crate::host::host();
     let hz = [0, 1].map(|q| host.and_then(|h| h.queue_clock(q)).map_or(0, |(_, hz)| hz));
     let mut runs = std::mem::take(&mut state.runs);
+    let sent = std::mem::take(&mut state.sent);
     for b in std::mem::take(&mut state.brackets) {
         match b.slots.read(2) {
             Some(t) => runs.push(report::Run {
@@ -560,6 +567,7 @@ fn finish(state: &mut State, open: u64) -> report::Capture {
     report::Capture {
         frame: state.frame,
         runs,
+        sent,
         hz,
         lists_missing: open,
         marks_dropped: DROPPED.load(Relaxed),

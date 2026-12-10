@@ -537,7 +537,7 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
             close_on(list, &layer.zones);
             // (A send ahead goes to its queue right after its close.)
             if layer.ahead
-                && times()
+                && noting()
                 && let Some(host) = crate::host::host()
             {
                 layer.sent = Sending::now(host, crate::queues::GRAPHICS);
@@ -561,14 +561,14 @@ static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
 pub(crate) fn behind(queue: usize, what: u8) {
-    if times() {
+    if noting() {
         WAITS[queue].fetch_or(what, Ordering::Relaxed);
     }
 }
 
 /// What a submission stood behind, for the report: the waits `behind`
 /// (`WAIT_` bits) put on its queue ahead of it.
-fn behind_name(behind: u8) -> &'static str {
+pub(crate) fn behind_name(behind: u8) -> &'static str {
     match behind {
         0 => "no wait put on the queue",
         WAIT_COPY => "behind a wait for the copy queue",
@@ -578,40 +578,145 @@ fn behind_name(behind: u8) -> &'static str {
     }
 }
 
+/// Whether sends and the waits ahead of them are noted: with the sums on,
+/// or while the one-frame capture (`crate::gpuprof`) takes marks, whose
+/// table of gaps between lists says how each next list came to its queue.
+#[inline(always)]
+fn noting() -> bool {
+    times() || crate::gpuprof::active()
+}
+
 /// How lists came to their queue: the submission they were sent as, by a
 /// number of its own (0: none taken); what the queue's clock read before
 /// the call that sent its first lists (0: not read); and the waits put on
-/// the queue ahead of them (`WAIT_` bits).
+/// the queue ahead of them (`WAIT_` bits). Then what the sending thread
+/// did before that call, from the layer's taking of the submission
+/// ([`preparing`]): microseconds in all, of them the microseconds it
+/// stood waiting for flights to land and for what ([`blocked`]); and the
+/// reads of the layer's own that waited for the card since the queue's
+/// last send ([`read_waited`]), and their microseconds.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    prep_us: u32,
+    blocked_us: u32,
+    blocked_why: &'static str,
+    reads: u32,
+    read_us: u32,
 }
 
+/// Reads of the layer's own the card ran and a thread waited for, since
+/// the graphics queue's last send ([`read_waited`]): count, microseconds.
+static READS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 impl Sending {
+    const NONE: Sending =
+        Sending { submission: 0, clock: 0, behind: 0, prep_us: 0, blocked_us: 0, blocked_why: "", reads: 0, read_us: 0 };
+
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+        let (prep_us, blocked_us, blocked_why) = match PREPARING.take() {
+            Some(p) => (clamp_u32(p.since.elapsed().as_micros() as u64), clamp_u32(p.blocked_us), p.why),
+            None => (0, 0, ""),
+        };
+        let (reads, read_us) = if queue == crate::queues::GRAPHICS {
+            (READS[0].swap(0, Ordering::Relaxed), READS[1].swap(0, Ordering::Relaxed))
+        } else {
+            (0, 0)
+        };
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
             clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            prep_us,
+            blocked_us,
+            blocked_why,
+            reads: clamp_u32(reads),
+            read_us: clamp_u32(read_us),
         }
     }
+
+    /// For the capture's table of gaps.
+    pub(crate) fn report(self) -> crate::gpuprof::report::Sent {
+        crate::gpuprof::report::Sent {
+            submission: self.submission,
+            clock: self.clock,
+            behind: self.behind,
+            prep_us: self.prep_us,
+            blocked_us: self.blocked_us,
+            blocked_why: self.blocked_why,
+            reads: self.reads,
+            read_us: self.read_us,
+        }
+    }
+}
+
+fn clamp_u32(n: u64) -> u32 {
+    n.min(u64::from(u32::MAX)) as u32
+}
+
+/// A submission's taking by the layer on this thread ([`preparing`]): when,
+/// and the waits for flights since ([`blocked`]), the longest's reason.
+#[derive(Clone, Copy)]
+struct Preparing {
+    since: std::time::Instant,
+    blocked_us: u64,
+    longest_us: u64,
+    why: &'static str,
 }
 
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(Sending::NONE) };
+    /// The submission this thread prepares, from the layer's taking of it
+    /// to its first lists' send.
+    static PREPARING: Cell<Option<Preparing>> = const { Cell::new(None) };
+}
+
+/// The layer takes a submission on this thread, before anything of its
+/// preparing (with sends noted only): the time to its first lists' send is
+/// the layer's, told apart in the capture from the title's before it.
+pub(crate) fn preparing() {
+    if noting() {
+        PREPARING.set(Some(Preparing { since: std::time::Instant::now(), blocked_us: 0, longest_us: 0, why: "" }));
+    }
+}
+
+/// The thread preparing a submission stood `us` microseconds waiting for
+/// flights to land, for `why` (with sends noted only).
+pub(crate) fn blocked(why: &'static str, us: u64) {
+    if !noting() {
+        return;
+    }
+    if let Some(mut p) = PREPARING.get() {
+        p.blocked_us += us;
+        if us >= p.longest_us {
+            (p.longest_us, p.why) = (us, why);
+        }
+        PREPARING.set(Some(p));
+    }
+}
+
+/// A read of the layer's own went to the graphics queue behind everything
+/// sent to it and a thread waited `us` microseconds for the card to run it
+/// (with sends noted only): the next submission there was not sent
+/// meanwhile.
+pub(crate) fn read_waited(us: u64) {
+    if noting() {
+        READS[0].fetch_add(1, Ordering::Relaxed);
+        READS[1].fetch_add(us, Ordering::Relaxed);
+    }
 }
 
 /// Before lists of the submission this thread prepares go to host queue
 /// `queue`: noted at the first of them, for the time between lists
-/// ([`between`]). With the sums on only.
+/// ([`between`]) and the capture's gaps. With sends noted only.
 pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
-    if !times() {
+    if !noting() {
         return;
     }
     if SENT.get().submission == 0 {
@@ -765,7 +870,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending, what: &'static str) {
                 }
             })
             .collect();
-        crate::gpuprof::landed(queue, what, stretches);
+        crate::gpuprof::landed(queue, what, stretches, sent.report());
         &captured
     } else {
         let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {

@@ -134,12 +134,36 @@ pub(crate) struct Run {
     pub(crate) stretches: Vec<Stretch>,
 }
 
+/// How a captured list's submission came to its queue
+/// (`crate::cardzones::Sending`): the submission's own number (0: not
+/// known); the queue's clock just before the call that sent its first
+/// lists (0: not read); the waits put on the queue ahead of it
+/// (`crate::cardzones::WAIT_` bits); and on the sending thread, from the
+/// layer's taking of the submission to that call, the microseconds in all,
+/// of them those it stood waiting for flights to land and for what (the
+/// longest wait's reason); and the layer's own reads that waited for the
+/// card since the queue's send before.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Sent {
+    pub(crate) submission: u64,
+    pub(crate) clock: u64,
+    pub(crate) behind: u8,
+    pub(crate) prep_us: u32,
+    pub(crate) blocked_us: u32,
+    pub(crate) blocked_why: &'static str,
+    pub(crate) reads: u32,
+    pub(crate) read_us: u32,
+}
+
 /// Everything one capture gathered.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Capture {
     /// The frame presented when the capture began (the host's count).
     pub(crate) frame: u64,
     pub(crate) runs: Vec<Run>,
+    /// How each of `runs` came to its queue, in their order (missing or
+    /// default: not known, as for the brackets of the layer's own).
+    pub(crate) sent: Vec<Sent>,
     /// Timestamp ticks per second, per host queue.
     pub(crate) hz: [u64; 2],
     /// Captured lists that did not land in time (or were run and waited
@@ -214,6 +238,98 @@ pub(crate) struct GapRow {
     pub(crate) ms: f64,
     pub(crate) before: String,
     pub(crate) after: String,
+    /// Of `ms`, how the next list came to the queue ([`gap_cause`]).
+    pub(crate) cause: GapCause,
+}
+
+/// What a gap before a list was ([`gap_cause`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct GapCause {
+    /// When the list's submission was sent is known.
+    pub(crate) known: bool,
+    /// The two lists are of one submission: the queue had the next.
+    pub(crate) inside: bool,
+    /// The queue had nothing: the next submission was not sent yet.
+    pub(crate) unsent_ms: f64,
+    /// Of `unsent_ms`, the layer's preparing of the submission (no more
+    /// than all of it), and of that its waits for flights to land.
+    pub(crate) layer_ms: f64,
+    pub(crate) blocked_ms: f64,
+    pub(crate) blocked_why: &'static str,
+    /// The layer's own reads that waited for the card meanwhile.
+    pub(crate) reads: u32,
+    pub(crate) read_ms: f64,
+    /// The queue had the list and did not begin it, and the waits it was
+    /// told to make ahead of it (`crate::cardzones::WAIT_` bits).
+    pub(crate) had_ms: f64,
+    pub(crate) behind: u8,
+}
+
+impl GapCause {
+    /// Of the time the queue had nothing: the time before the layer took
+    /// the submission (the title's own, and the layer's calls for it
+    /// other than the submission).
+    pub(crate) fn before_layer_ms(&self) -> f64 {
+        (self.unsent_ms - self.layer_ms).max(0.0)
+    }
+
+    fn text(&self) -> String {
+        if !self.known {
+            return "when it was sent not read".to_owned();
+        }
+        if self.inside {
+            return "lists of one submission: the queue had it".to_owned();
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if self.unsent_ms > 0.0 {
+            let mut t = format!("not sent {:.3}: layer preparing {:.3}", self.unsent_ms, self.layer_ms);
+            if self.blocked_ms > 0.0 {
+                let _ = write!(t, " (waited {:.3} for flights: {})", self.blocked_ms, self.blocked_why);
+            }
+            let _ = write!(t, ", before the layer's call {:.3}", self.before_layer_ms());
+            if self.reads > 0 {
+                let _ = write!(t, ", {} own read-back(s) waited {:.3}", self.reads, self.read_ms);
+            }
+            parts.push(t);
+        }
+        if self.had_ms > 0.0 {
+            parts.push(format!("queue had it {:.3}, {}", self.had_ms, crate::cardzones::behind_name(self.behind)));
+        }
+        parts.join("; ")
+    }
+}
+
+/// How the gap from `prev_end` (the end of the list that reached
+/// furthest, of submission `prev`) to `start` (the next list's first
+/// timestamp, of submission `next`) came about, at `hz` ticks a second:
+/// split where the next submission was sent (its clock, clamped into the
+/// gap) into the time the queue had nothing and the time it had the list,
+/// and the first by the layer's preparing of it.
+pub(crate) fn gap_cause(prev: &Sent, next: &Sent, prev_end: u64, start: u64, hz: u64) -> GapCause {
+    let gap = start.saturating_sub(prev_end);
+    if next.submission != 0 && next.submission == prev.submission {
+        return GapCause { known: true, inside: true, had_ms: ms(gap, hz), ..Default::default() };
+    }
+    if next.clock == 0 {
+        return GapCause::default();
+    }
+    let cut = next.clock.clamp(prev_end, start.max(prev_end));
+    let unsent_ms = ms(cut - prev_end, hz);
+    let had_ms = ms(start.max(prev_end) - cut, hz);
+    let layer_ms = (f64::from(next.prep_us) / 1e3).min(unsent_ms);
+    let blocked_ms = (f64::from(next.blocked_us) / 1e3).min(layer_ms);
+    GapCause {
+        known: true,
+        inside: false,
+        unsent_ms,
+        layer_ms,
+        blocked_ms,
+        blocked_why: if blocked_ms > 0.0 { next.blocked_why } else { "" },
+        reads: next.reads,
+        read_ms: f64::from(next.read_us) / 1e3,
+        had_ms,
+        behind: next.behind,
+    }
 }
 
 /// The sums [`render`] lays out.
@@ -266,6 +382,10 @@ pub(crate) fn sum(c: &Capture) -> Sums {
             .filter(|r| r.queue == queue && !r.stretches.is_empty())
             .collect();
         let hz = c.hz[queue];
+        let sent_of = |r: &Run| -> Sent {
+            let at = (r as *const Run as usize).wrapping_sub(c.runs.as_ptr() as usize) / std::mem::size_of::<Run>().max(1);
+            c.sent.get(at).copied().unwrap_or_default()
+        };
         let mut timed: Vec<(u64, u64, &Run)> = runs
             .iter()
             .filter_map(|&r| {
@@ -296,6 +416,7 @@ pub(crate) fn sum(c: &Capture) -> Sums {
                         ms: ms(gap, hz),
                         before: run_edge_label(prev_run, true),
                         after: run_edge_label(run, false),
+                        cause: gap_cause(&sent_of(prev_run), &sent_of(run), prev_end, a, hz),
                     });
                 }
                 if b > prev_end {
@@ -593,20 +714,43 @@ pub(crate) fn render(c: &Capture) -> String {
             s.gaps.iter().filter(|g| g.queue == 0).count(),
             s.gap_ms[1],
         );
+        for queue in 0..2 {
+            let gaps: Vec<&GapRow> = s.gaps.iter().filter(|g| g.queue == queue).collect();
+            if gaps.is_empty() {
+                continue;
+            }
+            let sum = |f: &dyn Fn(&GapCause) -> f64| gaps.iter().map(|g| f(&g.cause)).sum::<f64>();
+            let unknown: f64 = gaps.iter().filter(|g| !g.cause.known).map(|g| g.ms).sum();
+            let _ = writeln!(
+                o,
+                "{} queue gaps by how the next list came: no submission sent yet {:.3} ms (the layer preparing it {:.3}, of that \
+                 waiting for flights to land {:.3}; before the layer took it {:.3}); the queue had the list {:.3} ms (lists of one \
+                 submission {:.3}); when it was sent not read {:.3} ms",
+                QUEUES[queue],
+                sum(&|c| c.unsent_ms),
+                sum(&|c| c.layer_ms),
+                sum(&|c| c.blocked_ms),
+                sum(&|c| c.before_layer_ms()),
+                sum(&|c| c.had_ms),
+                sum(&|c| if c.inside { c.had_ms } else { 0.0 }),
+                unknown,
+            );
+        }
         let _ = writeln!(
             o,
-            "{:>3} {:<7} {:>9}  {:<36} -> {}",
-            "#", "queue", "gap ms", "before", "after"
+            "{:>3} {:<7} {:>9}  {:<36} -> {:<36}  {}",
+            "#", "queue", "gap ms", "before", "after", "how the next list came (ms)"
         );
         for (i, g) in s.gaps.iter().take(15).enumerate() {
             let _ = writeln!(
                 o,
-                "{:>3} {:<7} {:>9.3}  {:<36} -> {}",
+                "{:>3} {:<7} {:>9.3}  {:<36} -> {:<36}  {}",
                 i + 1,
                 QUEUES[g.queue.min(1)],
                 g.ms,
                 cut(&g.before, 36),
                 cut(&g.after, 36),
+                g.cause.text(),
             );
         }
     }
@@ -882,5 +1026,97 @@ mod tests {
         assert!(text.contains("-- Top 15 inter-list GPU gaps (direct total 4.000 ms across 2 gaps"));
         assert!(text.contains("list-a"));
         assert!(text.contains("list-b"));
+    }
+
+    fn sent(submission: u64, clock: u64) -> Sent {
+        Sent { submission, clock, ..Default::default() }
+    }
+
+    #[test]
+    fn gap_split_where_the_next_submission_was_sent() {
+        // Gap 1000..2200 us; sent at 1900: 0.9 ms with nothing on the queue,
+        // 0.3 ms the queue had it behind a wait for the copy queue.
+        let next = Sent {
+            behind: crate::cardzones::WAIT_COPY,
+            prep_us: 700,
+            blocked_us: 500,
+            blocked_why: "title memory read",
+            ..sent(2, 1_900)
+        };
+        let c = gap_cause(&sent(1, 500), &next, 1_000, 2_200, 1_000_000);
+        assert!(c.known && !c.inside);
+        assert!((c.unsent_ms - 0.9).abs() < 1e-9);
+        assert!((c.had_ms - 0.3).abs() < 1e-9);
+        assert!((c.layer_ms - 0.7).abs() < 1e-9);
+        assert!((c.blocked_ms - 0.5).abs() < 1e-9);
+        assert!((c.before_layer_ms() - 0.2).abs() < 1e-9);
+        assert_eq!(c.blocked_why, "title memory read");
+        let text = c.text();
+        assert!(text.contains("not sent 0.900: layer preparing 0.700 (waited 0.500 for flights: title memory read)"));
+        assert!(text.contains("queue had it 0.300, behind a wait for the copy queue"));
+    }
+
+    #[test]
+    fn gap_layer_time_is_capped_by_the_idle_time() {
+        // The layer took the submission long before the queue ran dry: only
+        // the idle part is the layer's, and nothing is left for the title.
+        let next = Sent { prep_us: 5_000, blocked_us: 4_000, blocked_why: "x", ..sent(3, 1_400) };
+        let c = gap_cause(&sent(2, 10), &next, 1_000, 1_400, 1_000_000);
+        assert!((c.unsent_ms - 0.4).abs() < 1e-9);
+        assert!((c.layer_ms - 0.4).abs() < 1e-9);
+        assert!((c.blocked_ms - 0.4).abs() < 1e-9);
+        assert_eq!(c.before_layer_ms(), 0.0);
+        assert_eq!(c.had_ms, 0.0);
+    }
+
+    #[test]
+    fn gap_sent_before_the_queue_ran_dry_is_all_had() {
+        // Sent at 800, before the list ahead ended at 1000: the clock is
+        // clamped into the gap, and the whole gap is the queue's to explain.
+        let next = Sent { behind: crate::cardzones::WAIT_OTHER, ..sent(4, 800) };
+        let c = gap_cause(&sent(3, 1), &next, 1_000, 1_250, 1_000_000);
+        assert_eq!(c.unsent_ms, 0.0);
+        assert!((c.had_ms - 0.25).abs() < 1e-9);
+        assert_eq!(c.text(), "queue had it 0.250, behind a wait for the other queue");
+    }
+
+    #[test]
+    fn gap_inside_one_submission_and_unknown() {
+        let inside = gap_cause(&sent(5, 100), &sent(5, 100), 1_000, 1_100, 1_000_000);
+        assert!(inside.known && inside.inside);
+        assert!((inside.had_ms - 0.1).abs() < 1e-9);
+        let unknown = gap_cause(&sent(5, 100), &Sent::default(), 1_000, 1_100, 1_000_000);
+        assert!(!unknown.known);
+        assert_eq!(unknown.text(), "when it was sent not read");
+    }
+
+    #[test]
+    fn gaps_carry_their_runs_sends_and_render_the_split() {
+        let mut c = capture(vec![
+            Run {
+                queue: 0,
+                list: "layer: copies back behind the lists",
+                stretches: vec![own("layer: copies back behind the lists", 1_000, 2_000)],
+            },
+            Run {
+                queue: 0,
+                list: "layer: uploads into texture objects",
+                stretches: vec![own("layer: uploads into texture objects", 2_176, 2_200)],
+            },
+        ]);
+        c.sent = vec![
+            sent(10, 900),
+            Sent { prep_us: 1_100, blocked_us: 1_000, blocked_why: "title memory read", ..sent(11, 2_150) },
+        ];
+        let s = sum(&c);
+        assert_eq!(s.gaps.len(), 1);
+        let g = &s.gaps[0].cause;
+        assert!((g.unsent_ms - 1.150).abs() < 1e-9);
+        assert!((g.layer_ms - 1.100).abs() < 1e-9);
+        assert!((g.had_ms - 0.026).abs() < 1e-9);
+        let text = render(&c);
+        assert!(text.contains("direct queue gaps by how the next list came: no submission sent yet 1.150 ms"));
+        assert!(text.contains("waited 1.000 for flights: title memory read"));
+        assert!(text.contains("queue had it 0.026, no wait put on the queue"));
     }
 }

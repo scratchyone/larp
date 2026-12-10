@@ -5705,6 +5705,20 @@ const WHY_RUN: usize = 7;
 const WHY_MOST: usize = 8;
 const WHY_FENCE: usize = 10;
 
+/// What a `WHY_` place settled for, as the frame line's settles say it.
+fn why_name(why: usize) -> &'static str {
+    match why {
+        WHY_SYNC => "a synchronous submission or present",
+        WHY_VALUE => "a wait for a memory value",
+        WHY_STALE => "title memory changed under shader writes",
+        WHY_READ => "title memory read",
+        WHY_RUN => "a step of ours",
+        WHY_MOST => "lists in the air",
+        WHY_FENCE => "a blocking fence wait",
+        _ => "other",
+    }
+}
+
 /// Since the last frame-rate line: submissions sent without a wait;
 /// settles; settles by reason ([`WHY_SYNC`]..; 3, 9 and 11 unused);
 /// microseconds settles waited for the card; value waits met by a flight's
@@ -7022,6 +7036,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
+    crate::cardzones::blocked(why_name(why), us);
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
@@ -11196,6 +11211,7 @@ impl Host {
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
+        crate::cardzones::preparing();
         late_threads();
         self.sweep(true);
         let active = enter_submit_guard();
@@ -11311,6 +11327,7 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
+        crate::cardzones::preparing();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
