@@ -30,7 +30,8 @@
 //! ```ini
 //! clock_sweep = 06:00 -> 20:00, 70[, hold|loop|bounce]  ; replaces `clock`; over 70 s of the flight
 //! timelapse_hours_per_s = 0.2   ; the sweep's pace instead of its seconds, or alone: from `clock` on
-//! camera = car                  ; follow (the game's, default), free, orbit or car: a script camera
+//! camera = car                  ; follow (the game's, default), free, orbit, car or path: a script camera
+//! smooth_s = 2                  ; path: seconds of the path its place and look are averaged over (0: none)
 //! camera_pos = x, y, z          ; free: where it stands
 //! orbit_radius = 4.5            ; orbit: metres out (orbit_height 1.5, orbit_speed 6 deg/s,
 //! orbit_start = 0               ;   orbit_start degrees off the subject's heading,
@@ -45,12 +46,20 @@
 //! car_model = 0x2C2AED8CDC208C27  ; the 64-bit model key of the car made (scout logs them)
 //! ```
 //!
-//! Under the follow camera `heading` is `look = heading`. A script camera
-//! takes none of `look`, `pitch`, `yaw` and `sweep`, which steer the game's.
+//! Under the follow camera `heading` is `look = heading`. The free, orbit
+//! and car cameras take none of `look`, `pitch`, `yaw` and `sweep`, which
+//! steer the game's.
+//!
+//! `camera = path` is a script camera that flies the path itself: the
+//! waypoints (or orbit) and heights are its own, and `look`, `pitch`, `yaw`
+//! and `sweep` turn it as they turn the follow camera. No car is made: the
+//! player goes along hidden, frozen and without collision, so the world
+//! streams and populates around the camera, and nothing is in the picture
+//! or has physics to tumble with.
 
 use std::f32::consts::TAU;
 
-use super::cinema::{self, Camera, Cinema, Subject, SweepEnd, Target, Timelapse, Vec3};
+use super::cinema::{self, Camera, Cinema, Subject, SweepEnd, Target, Timelapse, Vec3, View};
 
 /// The weather types a scene may ask for: the ones ViceMenu sets on
 /// 1.0.2.1 (its `kWeathers`), hashed with `joaat` when set.
@@ -73,6 +82,12 @@ pub(super) const WEATHERS: &[&str] = &[
 pub(super) const DEFAULT_REFERENCE: f32 = 5.0;
 /// The camera pitch (radians) without a `pitch` or a point to look at.
 pub(super) const DEFAULT_PITCH: f32 = -0.15;
+/// The seconds of path a path camera is averaged over unless `smooth_s` says.
+pub(super) const DEFAULT_SMOOTH: f32 = 2.0;
+/// The moments of the path averaged for one view of a path camera.
+const SMOOTH_SAMPLES: usize = 9;
+/// How far ahead of a path camera the point it is aimed at is (m).
+const PATH_REACH: f32 = 50.0;
 /// Points on an `orbit`.
 const ORBIT_POINTS: usize = 48;
 /// The world's half size (m): coordinates past it are refused.
@@ -291,6 +306,66 @@ impl Scene {
         (heading, relative, self.pitch.unwrap_or(pitch))
     }
 
+    /// A path camera's view `seconds` into the flight over a smoothed
+    /// ground height (as [`Scene::height`]); none for other cameras. The
+    /// place and the scene's look (without `yaw` and `sweep`) are averaged
+    /// over `smooth` seconds of the path around the moment, a pure function
+    /// of the moment, so a held or frame-locked flight shows the same view
+    /// on every run; `yaw` and `sweep` are added at the moment itself.
+    pub(super) fn path_view(&self, seconds: f32, ground: Option<f32>) -> Option<View> {
+        let Camera::Path { smooth } = self.cinema.camera else {
+            return None;
+        };
+        let n = if smooth > 0.0 { SMOOTH_SAMPLES } else { 1 };
+        let mut eye = (0.0, 0.0, 0.0);
+        let mut sum = (0.0, 0.0, 0.0);
+        let mut middle = (0.0, 1.0, 0.0);
+        for i in 0..n {
+            let s = if n == 1 {
+                seconds
+            } else {
+                seconds + smooth * (i as f32 / (n - 1) as f32 - 0.5)
+            }
+            .max(0.0);
+            let pose = self.pose(s);
+            let z = self.height(&pose, ground);
+            let (heading, _, pitch) = self.aim(&pose, z, s);
+            let d = cinema::direction(heading, pitch);
+            eye = (eye.0 + pose.at.0, eye.1 + pose.at.1, eye.2 + z);
+            sum = (sum.0 + d.0, sum.1 + d.1, sum.2 + d.2);
+            if i == n / 2 {
+                middle = d;
+            }
+        }
+        let k = n as f32;
+        let eye = (eye.0 / k, eye.1 / k, eye.2 / k);
+        let len = (sum.0 * sum.0 + sum.1 * sum.1 + sum.2 * sum.2).sqrt();
+        // Looks that cancel out (a there-and-back turn along the travel)
+        // take the moment's own.
+        let d = if len > 0.3 * k {
+            (sum.0 / len, sum.1 / len, sum.2 / len)
+        } else {
+            middle
+        };
+        let turn = self.yaw + sweep_of(self.sweep.0, self.sweep.1, seconds);
+        let flat = d.0.hypot(d.1);
+        let d = if turn != 0.0 && flat > 1e-6 {
+            let h = heading((0.0, 0.0), (d.0, d.1)) + turn.to_degrees();
+            let (fx, fy) = cinema::forward(h);
+            (fx * flat, fy * flat, d.2)
+        } else {
+            d
+        };
+        Some(View {
+            eye,
+            target: (
+                eye.0 + d.0 * PATH_REACH,
+                eye.1 + d.1 * PATH_REACH,
+                eye.2 + d.2 * PATH_REACH,
+            ),
+        })
+    }
+
     /// The clock (hour, minute, second) `seconds` into the flight.
     pub(super) fn clock_at(&self, seconds: f32) -> (u8, u8, u8) {
         cinema::clock_at(self.clock, self.cinema.timelapse, seconds)
@@ -323,6 +398,9 @@ impl Scene {
             }
         }
         match c.subject {
+            _ if matches!(c.camera, Camera::Path { .. }) => {
+                line += ", nothing carrying it (the player hidden)"
+            }
             Subject::Car => {}
             Subject::Player => line += ", the player on foot",
             Subject::CurrentVehicle => line += ", the player's own vehicle",
@@ -344,6 +422,7 @@ enum Mode {
     Free,
     Orbit,
     Car,
+    Path,
 }
 
 impl Mode {
@@ -353,6 +432,7 @@ impl Mode {
             Mode::Free => "free",
             Mode::Orbit => "orbit",
             Mode::Car => "car",
+            Mode::Path => "path",
         }
     }
 }
@@ -397,6 +477,7 @@ struct Draft {
     keep_vehicle: Option<bool>,
     heading: Option<f32>,
     car_model: Option<u64>,
+    smooth: Option<f32>,
 }
 
 impl Draft {
@@ -435,6 +516,7 @@ impl Draft {
             keep_vehicle: None,
             heading: None,
             car_model: None,
+            smooth: None,
         }
     }
 
@@ -488,8 +570,29 @@ impl Draft {
                 mode.name()
             ));
         }
+        if self.smooth.is_some() && mode != Mode::Path {
+            return Err(format!(
+                "`smooth_s` is for `camera = path`, not `camera = {}`",
+                mode.name()
+            ));
+        }
         let subject = Target::Subject((0.0, 0.0, 0.0));
         let camera = match mode {
+            Mode::Path => {
+                let given = [
+                    ("camera_look_at", self.camera_look.is_some()),
+                    ("heading", self.heading.is_some()),
+                ]
+                .into_iter()
+                .find(|&(_, given)| given);
+                if let Some((key, _)) = given {
+                    return Err(format!(
+                        "`{key}` is not for `camera = path`, which looks with `look`, `pitch`, `yaw` and `sweep`"
+                    ));
+                }
+                let smooth = self.smooth.unwrap_or(DEFAULT_SMOOTH);
+                return Ok((Camera::Path { smooth }, None, self.look));
+            }
             Mode::Follow => {
                 let script = [
                     ("camera_look_at", self.camera_look.is_some()),
@@ -500,7 +603,7 @@ impl Draft {
                 .find(|&(_, given)| given);
                 if let Some((key, _)) = script {
                     return Err(format!(
-                        "`{key}` needs a script camera (`camera = free`, `orbit` or `car`)"
+                        "`{key}` needs a script camera (`camera = free`, `orbit`, `car` or `path`)"
                     ));
                 }
                 // Under the game's camera the car's heading is where it looks.
@@ -605,11 +708,23 @@ impl Draft {
     fn cinema(&self) -> Result<(Cinema, (u8, u8), Option<Look>), String> {
         let (camera, heading, look) = self.camera()?;
         let (clock, timelapse) = self.clock()?;
+        let path = matches!(camera, Camera::Path { .. });
+        if path
+            && (self.subject.is_some_and(|s| s != Subject::Player)
+                || self.keep_vehicle == Some(true)
+                || self.car_model.is_some())
+        {
+            return Err(
+                "`camera = path` carries nothing (the player goes along hidden): no `subject`, `keep_vehicle` or `car_model`"
+                    .into(),
+            );
+        }
         let subject = match (self.subject, self.keep_vehicle) {
             (Some(s), Some(true)) if s != Subject::CurrentVehicle => {
                 return Err("`keep_vehicle = true` and `subject` disagree".into());
             }
             (None, Some(true)) => Subject::CurrentVehicle,
+            (s, _) if path => s.unwrap_or(Subject::Player),
             (s, _) => s.unwrap_or(Subject::Car),
         };
         if self.car_model.is_some() && subject == Subject::Player {
@@ -804,7 +919,8 @@ fn apply(d: &mut Draft, key: &str, value: &str) -> Result<(), String> {
                 "free" => Mode::Free,
                 "orbit" => Mode::Orbit,
                 "car" | "mounted" => Mode::Car,
-                _ => return Err("camera is follow, free, orbit or car".into()),
+                "path" => Mode::Path,
+                _ => return Err("camera is follow, free, orbit, car or path".into()),
             });
         }
         "camera_pos" => d.camera_pos = Some(point(value)?),
@@ -869,6 +985,13 @@ fn apply(d: &mut Draft, key: &str, value: &str) -> Result<(), String> {
         "orbit_start" => d.orbit_start = Some(numbers(value, 1, 1)?[0]),
         "orbit_center" | "orbit_centre" => d.orbit_center = Some(point(value)?),
         "car_offset" => d.car_offset = Some(offset(value)?),
+        "smooth_s" => {
+            let s = numbers(value, 1, 1)?[0];
+            if !(0.0..=30.0).contains(&s) {
+                return Err(format!("smooth_s {s} is not in 0..30 s"));
+            }
+            d.smooth = Some(s);
+        }
         "subject" => {
             d.subject = Some(match value.to_ascii_lowercase().as_str() {
                 "car" => Subject::Car,
@@ -1488,5 +1611,100 @@ clock_sweep = 20:00 -> 20:00, loop
             let e = parse_file(text, "f").unwrap_err();
             assert!(e.contains(wanted), "{text:?}: {e}");
         }
+    }
+
+    #[test]
+    fn a_path_camera_reads_its_keys_and_carries_nothing() {
+        let text = "camera = path\nfov = 50\nsmooth_s = 3\nheights = ground, 0\nlook = heading 70\npitch = -4\nclosed = false\nwaypoint = 0, 0, 1.7, 2\nwaypoint = 0, 100, 1.7, 2\n";
+        let s = &parse_file(text, "walk").unwrap()[0];
+        assert_eq!(s.cinema.camera, Camera::Path { smooth: 3.0 });
+        assert!(s.cinema.camera.detached());
+        assert_eq!(s.cinema.subject, Subject::Player);
+        assert_eq!(s.cinema.fov, Some(50.0));
+        assert_eq!(s.look, Look::Heading(70.0));
+        assert!(s.about.contains("path camera") && s.about.contains("the player hidden"));
+        let plain = &parse_file("camera = path\nwaypoint = 1, 2, 3, 4\n", "p").unwrap()[0];
+        assert_eq!(
+            plain.cinema.camera,
+            Camera::Path {
+                smooth: DEFAULT_SMOOTH
+            }
+        );
+        let w = "waypoint = 1, 2, 3, 4\n";
+        for (text, wanted) in [
+            (
+                format!("camera = path\nsubject = car\n{w}"),
+                "carries nothing",
+            ),
+            (
+                format!("camera = path\nkeep_vehicle = true\n{w}"),
+                "carries nothing",
+            ),
+            (
+                format!("camera = path\ncar_model = 0x2C2AED8CDC208C27\n{w}"),
+                "carries nothing",
+            ),
+            (
+                format!("camera = path\ncamera_look_at = 1, 2, 3\n{w}"),
+                "is not for `camera = path`",
+            ),
+            (
+                format!("camera = path\nheading = 10\n{w}"),
+                "is not for `camera = path`",
+            ),
+            (
+                format!("camera = path\ncar_offset = 0, 1, 1\n{w}"),
+                "is for `camera = car`",
+            ),
+            (
+                format!("smooth_s = 2\n{w}"),
+                "`smooth_s` is for `camera = path`",
+            ),
+            (format!("camera = path\nsmooth_s = 31\n{w}"), "not in 0..30"),
+        ] {
+            let e = parse_file(&text, "f").unwrap_err();
+            assert!(e.contains(wanted), "{text:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_path_camera_moves_along_its_path_smoothly_and_holds_still() {
+        let text = "camera = path\nheights = ground, 0\nlook = heading 90\npitch = 0\nclosed = false\nwaypoint = 0, 0, 1.7, 2, 4\nwaypoint = 0, 100, 1.7, 2\n";
+        let s = &parse_file(text, "walk").unwrap()[0];
+        // 4 s held at the start, 50 s up, 50 s back.
+        assert_eq!(s.lap(), 104.0);
+        let at = |t: f32| s.path_view(t, Some(1.0)).unwrap();
+        // Held: still, 1.7 m over the ground, looking west, level.
+        let held = at(1.5);
+        assert!(
+            held.eye.0.abs() < 1e-3 && held.eye.1.abs() < 1e-3,
+            "{held:?}"
+        );
+        assert!((held.eye.2 - 2.7).abs() < 1e-3);
+        let (heading, pitch) = held.aim();
+        assert!((heading - 90.0).abs() < 1e-3 && pitch.abs() < 1e-3);
+        // Mid-leg it moves at the leg's speed.
+        let (a, b) = (at(20.0), at(21.0));
+        assert!(((b.eye.1 - a.eye.1) - 2.0).abs() < 1e-3, "{a:?} {b:?}");
+        // Easing out of the hold: no step in speed, slower than the leg at first.
+        let step = |t: f32| at(t + 0.05).eye.1 - at(t).eye.1;
+        assert!(step(4.0) < step(6.0) && step(4.0) > 0.0);
+        // Every view is a continuous function of the moment.
+        let mut last = at(0.0).eye;
+        for i in 1..=2080 {
+            let e = at(i as f32 * 0.05).eye;
+            let d = ((e.0 - last.0).powi(2) + (e.1 - last.1).powi(2)).sqrt();
+            assert!(d < 0.11, "a jump of {d} m at {} s", i as f32 * 0.05);
+            last = e;
+        }
+        // Without smoothing it is the path itself.
+        let sharp = &parse_file(&format!("smooth_s = 0\n{text}"), "s").unwrap()[0];
+        assert_eq!(
+            sharp.path_view(20.0, Some(1.0)).unwrap().eye.1,
+            s.pose(20.0).at.1
+        );
+        // Other cameras have no path view.
+        let follow = &parse_file("waypoint = 1, 2, 3, 4\n", "f").unwrap()[0];
+        assert_eq!(follow.path_view(1.0, None), None);
     }
 }
