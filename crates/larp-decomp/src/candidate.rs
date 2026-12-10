@@ -404,13 +404,35 @@ pub fn invariant_outputs(container: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// The machine instructions (origins) the reference's discards were made for.
+/// The machine instructions (origins) the reference's discards were made for, except the
+/// loop-limit abort's (the emitter makes its own, `Rule::LoopLimit`).
 fn reference_discards(br: &Bridge<'_>, origins: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    use larp_shader::emit::decomp_bridge::OpDef;
+    use larp_shader::emit::decomp_bridge::{OpDef, TermDef, Val};
     let s = br.snapshot();
     let Some(d) = s.funcs.iter().position(|f| f.name == "dx.op.discard") else { return Vec::new() };
+    // the abort block: the not-taken side of `icmp ult (add counter, 1), limit` on a back edge
+    let counted = |c: Val| match c {
+        Val::Inst(k) => match s.insts[k as usize].op {
+            OpDef::Cmp(36, Val::Inst(n), _) => {
+                matches!(s.insts[n as usize].op, OpDef::Bin(0, Val::Inst(p), _) if matches!(s.insts[p as usize].op, OpDef::Phi(_)))
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    let aborts: std::collections::HashSet<usize> = s
+        .blocks
+        .iter()
+        .filter_map(|b| match b.term {
+            Some(TermDef::CondBr(c, _, f)) if counted(c) && s.blocks[f].body.len() == 1 => Some(f),
+            _ => None,
+        })
+        .collect();
     let mut out = Vec::new();
-    for b in &s.blocks {
+    for (k, b) in s.blocks.iter().enumerate() {
+        if aborts.contains(&k) {
+            continue;
+        }
         for &i in &b.body {
             if matches!(&s.insts[i as usize].op, OpDef::Call(f, _) if *f as usize == d) {
                 out.push(origins.get(i as usize).copied().unwrap_or((u32::MAX, u32::MAX)));
