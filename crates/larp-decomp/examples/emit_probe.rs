@@ -74,6 +74,9 @@ fn row(i: usize, c: &[u8]) -> String {
                 let _ = std::fs::write(format!("{dir}/{i}.ref.dxil"), &reference.dxil);
             }
             let mut diff = interface_diff(&reference, &cand.shader).join(";");
+            if cand.emit.native_isa_semantic > 0 {
+                diff = format!("{diff} native-isa:{}", cand.emit.native_isa_semantic);
+            }
             if let Some(d) = take_last_diff() {
                 diff = format!("{diff} INTERP-DIFF {}", d.chars().take(400).collect::<String>());
             }
