@@ -1571,6 +1571,20 @@ impl CommandList<VkDevice> for List {
         ];
         let indices = [0u32, 0, 0, 1];
         let offsets = [resources.regions[0], resources.regions[1], resources.regions[2], 0];
+        let dbg = std::env::var("LARP_RHI_DBG_BIND").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        if dbg == 1 {
+            unsafe {
+                i.db.cmd_bind_descriptor_buffers(self.cmd, &infos[..1]);
+                i.db.cmd_set_descriptor_buffer_offsets(self.cmd, vk::PipelineBindPoint::COMPUTE, i.layout, 0, &indices[..3], &offsets[..3]);
+            }
+            return;
+        }
+        if dbg == 2 {
+            unsafe {
+                i.db.cmd_bind_descriptor_buffers(self.cmd, &infos);
+            }
+            return;
+        }
         unsafe {
             i.db.cmd_bind_descriptor_buffers(self.cmd, &infos);
             i.db.cmd_set_descriptor_buffer_offsets(self.cmd, vk::PipelineBindPoint::COMPUTE, i.layout, 0, &indices, &offsets);
