@@ -229,3 +229,6 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+/// Host objects of either backend (D3D12 or, with `vulkan`, larp-rhi).
+pub mod host_handle;
