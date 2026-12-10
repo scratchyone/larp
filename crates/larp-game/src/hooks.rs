@@ -801,6 +801,81 @@ pub fn title_step(measured: f32, floor: f32) -> f32 {
     floor.max((1.0f32 / 15.0).min(measured))
 }
 
+/// The frame rate the title's frame counts are written for: its console's
+/// 30 frames a second.
+pub const TITLE_FPS: u32 = 30;
+
+/// One of the title's longest timeouts counted in frames: `frame - stamp`
+/// (the frame count of a time set, `+0xabbef44` and its kin) compared with
+/// an immediate, or a look back of that many frames. At 30 frames a second
+/// the counts are whole seconds (501 frames 16.7 s, 300 10 s, 90 3 s, 59
+/// 2 s, 31 1 s, 30 a look back of 1 s); at 60 they run out in half the
+/// wall time, the time step ([`TimeStep`]) notwithstanding, because they
+/// count frames and never read it. What each guards is not known (no
+/// symbols): the count is all that changes, to the frames of the same
+/// seconds at the cap ([`FrameCount::scaled`]). Only the immediate is
+/// rewritten, never the opcode.
+///
+/// The places, opcodes and counts are El1xr's (`kylepelham/El1xr`
+/// `third_party/victory/crates/victory-loader/src/frame_counts.rs`,
+/// GPL-3.0, "physdetach r3", read statically from 1.0.2.1); the code here
+/// is ours. The shorter timeouts (3 to 11 frames), the "every N frames"
+/// schedulers and the per-frame guards are left alone on purpose: they
+/// work per frame (`reports/HOME-2926.md`).
+#[derive(Debug, Clone, Copy)]
+pub struct FrameCount {
+    /// Offset in the image of the count (the instruction's immediate).
+    pub at: usize,
+    /// The instruction's bytes before its immediate, compared first.
+    pub opcode: &'static [u8],
+    /// A 4-byte immediate; else one byte, sign-extended by the instruction.
+    pub wide: bool,
+    /// The title's count: frames at [`TITLE_FPS`].
+    pub frames: u32,
+}
+
+impl FrameCount {
+    /// The bytes of the immediate.
+    pub fn width(&self) -> usize {
+        if self.wide { 4 } else { 1 }
+    }
+
+    /// The largest count the immediate holds (a one-byte one is sign-extended).
+    pub fn most(&self) -> u32 {
+        if self.wide { i32::MAX as u32 } else { i8::MAX as u32 }
+    }
+
+    /// The count of the same wall time at `fps` frames a second, rounded;
+    /// the title's own at 0 (no cap) or 30; `None` where it does not fit
+    /// the immediate (the title's count is then kept).
+    pub fn scaled(&self, fps: u32) -> Option<u32> {
+        if fps == 0 {
+            return Some(self.frames);
+        }
+        let v = (u64::from(self.frames) * u64::from(fps) + u64::from(TITLE_FPS / 2)) / u64::from(TITLE_FPS);
+        (1..=u64::from(self.most())).contains(&v).then_some(v as u32)
+    }
+
+    /// The immediate's bytes for `count` (little-endian, `width` of them).
+    pub fn immediate(&self, count: u32) -> Vec<u8> {
+        count.to_le_bytes()[..self.width()].to_vec()
+    }
+
+    /// The instruction as it stands with `count`: its opcode bytes, then
+    /// the immediate. What is compared before each write.
+    pub fn instruction(&self, count: u32) -> Vec<u8> {
+        [self.opcode, &self.immediate(count)].concat()
+    }
+
+    /// Whether the immediate lies in one 64-byte cache line once mapped at
+    /// a 64 KiB-aligned base, so one store changes it whole for a thread
+    /// that runs the instruction meanwhile (the count changes with the cap,
+    /// live).
+    pub fn in_one_line(&self) -> bool {
+        self.at % 64 + self.width() <= 64
+    }
+}
+
 /// The streaming pager's entry points, which the layer's allocator
 /// (`larp_gpu::pager`) replaces whole: every call the rest of the title
 /// makes into the pager for memory, and the readback's destination, which
@@ -1447,6 +1522,9 @@ pub struct Hooks {
     pub lod_scale: Option<LodScale>,
     /// The frame timer's step floors (`apps/larp` `hooks.rs` `time_step`).
     pub time_step: Option<TimeStep>,
+    /// The longest frame-counted timeouts, scaled to the cap's frames
+    /// (`apps/larp` `hooks.rs` `frame_counts`).
+    pub frame_counts: &'static [FrameCount],
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -1935,6 +2013,22 @@ const HOOKS: &[Hooks] = &[Hooks {
         min_step: 0x684_7660,
         game_time: 0xABB_EF40,
     }),
+    frame_counts: &[
+        // cmp eax, 1F5h; jae
+        FrameCount { at: 0x25E_1970, opcode: &[0x3D], wide: true, frames: 501 },
+        // cmp ecx, 12Ch; jae
+        FrameCount { at: 0x590_2957, opcode: &[0x81, 0xF9], wide: true, frames: 300 },
+        // cmp eax, 5Ah; jb
+        FrameCount { at: 0x31B_2497, opcode: &[0x83, 0xF8], wide: false, frames: 90 },
+        // cmp edx, 3Bh
+        FrameCount { at: 0x3CC_B9D9, opcode: &[0x83, 0xFA], wide: false, frames: 59 },
+        // cmp r8d, 3Bh
+        FrameCount { at: 0x558_BFB9, opcode: &[0x41, 0x83, 0xF8], wide: false, frames: 59 },
+        // cmp eax, 1Fh
+        FrameCount { at: 0x278_9336, opcode: &[0x83, 0xF8], wide: false, frames: 31 },
+        // sub ebp, 1Eh; cmovb (frame - 30: a look back of one second)
+        FrameCount { at: 0x4A7_1EEE, opcode: &[0x83, 0xED], wide: false, frames: 30 },
+    ],
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
@@ -2335,6 +2429,56 @@ mod tests {
         assert!((speed(&[1.0 / 140.0; 140], 1.0 / 240.0) - 1.0).abs() < 1e-4);
         // Below 15 fps the title's own 1/15 s cap stays.
         assert!((speed(&[0.1; 10], min_step) - (1.0 / 15.0) / 0.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_frame_counts_keep_their_seconds_at_every_cap_and_never_change_an_opcode() {
+        let h = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").expect("1.0.2.1");
+        let counts = h.frame_counts;
+        assert_eq!(counts.iter().map(|c| c.frames).collect::<Vec<_>>(), [501, 300, 90, 59, 59, 31, 30]);
+        for c in counts {
+            // At 30 and with no cap: the title's own count, its own bytes.
+            assert_eq!(c.scaled(TITLE_FPS), Some(c.frames));
+            assert_eq!(c.scaled(0), Some(c.frames));
+            assert_eq!(c.instruction(c.frames).len(), c.opcode.len() + c.width());
+            assert!(c.in_one_line(), "title+{:#x}: one store changes the count whole", c.at);
+            // The opcodes the counts sit in: cmp eax/ecx imm32, cmp r32 imm8, sub ebp imm8.
+            assert!(
+                matches!(c.opcode, [0x3D] | [0x81, 0xF9] | [0x83, 0xF8] | [0x83, 0xFA] | [0x41, 0x83, 0xF8] | [0x83, 0xED]),
+                "title+{:#x}: {:02X?}",
+                c.at,
+                c.opcode
+            );
+            assert_eq!(c.wide, matches!(c.opcode, [0x3D] | [0x81, _]), "an 81/3D opcode takes an imm32, 83 an imm8");
+            for fps in [20, 30, 40, 45, 60, 120, 144, 240] {
+                if let Some(v) = c.scaled(fps) {
+                    // The same wall time to within half a frame of the cap.
+                    let seconds = f64::from(c.frames) / f64::from(TITLE_FPS);
+                    assert!((f64::from(v) / f64::from(fps) - seconds).abs() <= 0.5 / f64::from(fps) + 1e-9);
+                    assert_eq!(c.immediate(v).len(), c.width());
+                }
+            }
+        }
+        let by = |frames: u32| counts.iter().find(|c| c.frames == frames).unwrap();
+        // The 40 and 60 caps F10 offers.
+        assert_eq!(by(501).scaled(40), Some(668));
+        assert_eq!(by(501).scaled(60), Some(1002));
+        assert_eq!(by(300).scaled(60), Some(600));
+        assert_eq!(by(90).scaled(40), Some(120));
+        assert_eq!(by(90).scaled(60), None, "180 is past a sign-extended imm8");
+        assert_eq!(by(59).scaled(40), Some(79));
+        assert_eq!(by(59).scaled(60), Some(118));
+        assert_eq!(by(59).scaled(120), None);
+        assert_eq!(by(31).scaled(60), Some(62));
+        assert_eq!(by(31).scaled(120), Some(124));
+        assert_eq!(by(30).scaled(60), Some(60));
+        assert_eq!(by(30).scaled(240), None);
+        assert_eq!(by(30).scaled(1), Some(1));
+        // The bytes as the title has them: cmp eax, 1F5h and cmp edx, 3Bh.
+        assert_eq!(by(501).instruction(501), [0x3D, 0xF5, 0x01, 0x00, 0x00]);
+        assert_eq!(by(501).instruction(1002), [0x3D, 0xEA, 0x03, 0x00, 0x00]);
+        assert_eq!(counts[3].instruction(59), [0x83, 0xFA, 0x3B]);
+        assert_eq!(counts[3].instruction(118), [0x83, 0xFA, 0x76]);
     }
 
     #[test]
