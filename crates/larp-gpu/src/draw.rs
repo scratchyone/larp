@@ -8775,6 +8775,9 @@ impl State {
     /// `LARP_DEPTH_REUSE`: a title draw of `shape` was recorded on `list`
     /// if `ran`: into the open depth pass with its class and keys.
     pub(crate) fn depth_note(&mut self, list: &HostList, ran: bool, shape: Shape) {
+        // (An indirect draw's arguments are on the card: nothing to draw again.)
+        #[cfg(feature = "diagnostics")]
+        let replay = self.depth_replay.take().filter(|_| !matches!(shape, Shape::Indirect));
         if !ran || !crate::depthreuse::on() {
             return;
         }
@@ -8790,7 +8793,6 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         {
-            let replay = self.depth_replay.take();
             let queried = list.queries().open();
             if let Some(v) = self.depth_verify.as_mut().filter(|v| v.view == key) {
                 let class = if queried { crate::depthreuse::Class::No(crate::depthreuse::Reason::Query) } else { d.class };

@@ -283,6 +283,7 @@ impl Pass {
 
 /// What a kept pass stood on: the start and family it was made with, and
 /// the keys of the draws whose depth it holds.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Kept {
     pub(crate) start: Start,
@@ -291,6 +292,7 @@ pub(crate) struct Kept {
 }
 
 /// Why a pass is drawn whole although something was kept.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Redraw {
     NothingKept,
@@ -305,6 +307,7 @@ pub(crate) enum Redraw {
 
 /// The reuse rule: draw only the draws at the returned indices, after
 /// restoring the kept depth in place of the start, or draw everything.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Decision {
     Reuse { draw: Vec<usize>, skip: Vec<usize> },
@@ -316,6 +319,7 @@ pub(crate) enum Decision {
 /// it starts as the kept one did (the same clear); and every kept key is a
 /// key of a draw of this pass. Draws whose key is kept may be skipped (their
 /// fragments are in the kept depth); the rest are drawn, in their order.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn decide(kept: Option<&Kept>, pass: &Pass) -> Decision {
     let Some(kept) = kept else {
         return Decision::Whole(Redraw::NothingKept);
@@ -352,6 +356,7 @@ pub(crate) fn decide(kept: Option<&Kept>, pass: &Pass) -> Decision {
 /// The draws of `pass` to keep the depth of for the next frame: those whose
 /// key the pass before had too (likely static). Empty if the pass does not
 /// qualify or does not start from a clear.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn statics(before: &HashSet<u64>, pass: &Pass) -> HashSet<u64> {
     if pass.qualifies().is_err() || pass.start == Start::Prior {
         return HashSet::new();
@@ -627,6 +632,7 @@ impl Track {
     }
 
     /// The open pass.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) fn open(&self) -> Option<&Pass> {
         self.pass.as_ref()
     }
