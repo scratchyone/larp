@@ -3168,6 +3168,26 @@ fn split_root_keys(
     Some((graphics, compute))
 }
 
+/// The root signature of a split's batched index program from its
+/// per-dispatch one's (`compute`, [`split_root_keys`]): the same, then the
+/// batch constants (`b0`, two words), the draw table (`t0`) and the user
+/// words (`t1`), all in `larp_shader::emit::SPLIT_BATCH_SPACE`.
+fn batched_root_keys(params: &[RootParamKey], samplers: &[StaticSamplerKey]) -> (Vec<RootParamKey>, Vec<StaticSamplerKey>) {
+    let mut params = params.to_vec();
+    let space = larp_shader::emit::SPLIT_BATCH_SPACE;
+    let all = D3D12_SHADER_VISIBILITY_ALL.0;
+    params.push(RootParamKey::Constants { shader_register: 0, register_space: space, num_32bit_values: 2, visibility: all });
+    for register in 0..2 {
+        params.push(RootParamKey::Descriptor {
+            kind: D3D12_ROOT_PARAMETER_TYPE_SRV.0,
+            shader_register: register,
+            register_space: space,
+            visibility: all,
+        });
+    }
+    (params, samplers.to_vec())
+}
+
 /// The vertex split of a mesh pipeline (`crate::meshsplit`): its mesh
 /// stage `ms`'s split for the pixel stage `pixel` (that stage's code as
 /// the pipeline has it, `ps`), the split's root signatures
@@ -3215,6 +3235,7 @@ fn mesh_split(
         Ok(r) => r,
         Err(e) => return refused("graphics root signature", Some(&e)),
     };
+    let batched_keys = batched_root_keys(&cp, &cs);
     let croot = match cached_root_signature(device, key(true, cp, cs)) {
         Ok(r) => r,
         Err(e) => return refused("compute root signature", Some(&e)),
@@ -3267,6 +3288,37 @@ fn mesh_split(
         Ok(p) => p,
         Err(e) => return refused("graphics pipeline", Some(&e)),
     };
+    // The batched index program, when the split has one; without it (or
+    // refused) every dispatch takes its own.
+    let batched = split.index_cs_batched.as_ref().and_then(|b| {
+        let root = cached_root_signature(device, key(true, batched_keys.0, batched_keys.1)).ok()?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: a borrowed pointer the description never releases.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root.root) },
+            CS: code(&b.dxil),
+            ..Default::default()
+        };
+        let name = super::rolling::content_pso_name("mesh split batched index", &root.blob, &[&b.dxil], "");
+        let made = super::blobs::pipeline_with_library(
+            &name,
+            "compute",
+            super::blobs::LibraryLoad::Compute(device, &desc),
+            // SAFETY: the description points at live data; the cached blob outlives the call.
+            |cached| unsafe { device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c)) },
+        );
+        match made {
+            Ok(cs) => Some(crate::meshsplit::Batched {
+                cs_unk: cs.cast::<windows::core::IUnknown>().ok(),
+                root_unk: root.root.cast::<windows::core::IUnknown>().ok(),
+                cs,
+                root: root.root.clone(),
+            }),
+            Err(e) => {
+                tracing::debug!(error = %e, ?shaders, "mesh as vs: batched index program not made, dispatches take their own");
+                None
+            }
+        }
+    });
     crate::host::name(&gfx, || format!("{shaders:?} split"));
     crate::host::name(&cs, || format!("{shaders:?} split index"));
     crate::meshsplit::MADE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3302,6 +3354,8 @@ fn mesh_split(
         params: params.len() as u32,
         max_prims: split.max_prims,
         class: ms.mesh_class(),
+        batched,
+        user_param: bound.first().and_then(|s| s.user_data).map(|(param, _)| param),
     }))
 }
 
@@ -4890,6 +4944,23 @@ void main(uint3 g : SV_GroupID, uint t : SV_GroupThreadID) {
     uint3 local = t == 0 ? uint3(0, 1, 2) : t == 1 ? uint3(2, 1, 3) : uint3(0, 0, 0);
     idx.Store3(((g.x * P + t) * 3) * 4, g.x * L + local);
 }";
+        const BATCHED: &str = r"
+cbuffer B : register(b0, space8) { uint draws; uint groups_total; };
+ByteAddressBuffer table : register(t0, space8);
+ByteAddressBuffer user : register(t1, space8);
+RWByteAddressBuffer idx : register(u0, space7);
+[numthreads(4, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint t : SV_GroupThreadID) {
+    uint d = 0;
+    for (uint k = 1; k < draws; ++k) { if (table.Load(k * 4) <= gid.x) d = k; }
+    uint gl = gid.x - table.Load(d * 4);
+    uint index_base = table.Load((draws + d) * 4);
+    uint user_base = table.Load((2 * draws + d) * 4);
+    uint L = user.Load(user_base * 4), P = user.Load((user_base + 1) * 4);
+    if (t >= P) return;
+    uint3 local = t == 0 ? uint3(0, 1, 2) : t == 1 ? uint3(2, 1, 3) : uint3(0, 0, 0);
+    idx.Store3((index_base + (gl * P + t) * 3) * 4, gl * L + local);
+}";
         const VS: &str = r"
 cbuffer U : register(b0, space0) { uint L; uint P; uint column; };
 float4 main(uint id : SV_VertexID) : SV_Position {
@@ -4950,9 +5021,21 @@ void main(float4 pos : SV_Position) {
         let ((gp, gs), (cp, csm)) = split_root_keys(&params, &[], (1, 0)).unwrap();
         let key = |compute, params, samplers| RootSignatureKey { device: device.as_raw() as usize, compute, params, samplers };
         let groot = cached_root_signature(&device, key(false, gp, gs)).expect("graphics root signature");
+        let (bp, bs) = batched_root_keys(&cp, &csm);
         let croot = cached_root_signature(&device, key(true, cp, csm)).expect("compute root signature");
+        let broot = cached_root_signature(&device, key(true, bp, bs)).expect("batched root signature");
 
         let (index_code, vs_code, ps_code) = (compile(INDEX, "cs_5_1"), compile(VS, "vs_5_1"), compile(PS, "ps_5_1"));
+        let batched_code = compile(BATCHED, "cs_5_1");
+        // SAFETY: a description of live code and a live root signature.
+        let bcs: ID3D12PipelineState = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&broot.root),
+                CS: bytes(&batched_code),
+                ..Default::default()
+            })
+        }
+        .expect("batched index pipeline");
         // SAFETY: descriptions of live code and root signatures.
         let cs: ID3D12PipelineState = unsafe {
             device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -5016,63 +5099,77 @@ void main(float4 pos : SV_Position) {
             }
         };
         let (lanes, slots) = (4u32, 3u32);
-        let mut segment = crate::meshsplit::Segment::default();
-        let (hits, hits_at) = shared(256);
-        // SAFETY: within the mapped 256 bytes.
-        unsafe { std::ptr::write_bytes(hits_at, 0, 64) };
-        // SAFETY: a live buffer.
-        let hits_gpu = unsafe { hits.GetGPUVirtualAddress() };
-        let ids = [groot.root.as_raw() as usize, gfx.as_raw() as usize, croot.root.as_raw() as usize, cs.as_raw() as usize];
-        let users = [[lanes, slots, 0], [lanes, slots, 2]];
-        for (x, user) in [(2u32, &users[0]), (1, &users[1])] {
-            let (count, bytes) = crate::meshsplit::plan([x, 1, 1], slots).unwrap();
-            let args = [
-                Some(crate::meshsplit::Mirror::Constants(user)),
-                Some(crate::meshsplit::Mirror::Constants(&[1])),
-                Some(crate::meshsplit::Mirror::Uav(hits_gpu)),
-            ];
-            segment.push(1, ids, (1, 1), (x, count, bytes), args.into_iter());
-        }
-        assert_eq!(segment.bytes, 512);
-        let (indices, indices_at) = shared(segment.bytes);
+        for batch in [false, true] {
+            let mut segment = crate::meshsplit::Segment::default();
+            let (hits, hits_at) = shared(256);
+            // SAFETY: within the mapped 256 bytes.
+            unsafe { std::ptr::write_bytes(hits_at, 0, 64) };
+            // SAFETY: a live buffer.
+            let hits_gpu = unsafe { hits.GetGPUVirtualAddress() };
+            let ids = [groot.root.as_raw() as usize, gfx.as_raw() as usize, croot.root.as_raw() as usize, cs.as_raw() as usize];
+            let users = [[lanes, slots, 0], [lanes, slots, 2]];
+            for (x, user) in [(2u32, &users[0]), (1, &users[1])] {
+                let (count, bytes) = crate::meshsplit::plan([x, 1, 1], slots).unwrap();
+                let args = [
+                    Some(crate::meshsplit::Mirror::Constants(user)),
+                    Some(crate::meshsplit::Mirror::Constants(&[1])),
+                    Some(crate::meshsplit::Mirror::Uav(hits_gpu)),
+                ];
+                segment.push(1, ids, (1, 1), (x, count, bytes), args.into_iter());
+                segment.batched([broot.root.as_raw() as usize, bcs.as_raw() as usize], Some(0));
+            }
+            assert_eq!(segment.bytes, 512);
+            let plan = segment.plan_with(batch);
+            let words = crate::meshsplit::table_words(&plan);
+            assert_eq!(words > 0, batch, "a batched dispatch for the run");
+            let (indices, indices_at) = shared(segment.bytes);
+            let (table, table_at) = shared(((words.max(1) * 4) as u64).next_multiple_of(256));
 
-        // SAFETY: plain creation of a direct queue, allocator, list and fence.
-        let (queue, alloc, list, fence): (ID3D12CommandQueue, ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12Fence) = unsafe {
-            let queue = device
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
-                .unwrap();
-            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
-            let list = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
-            (queue, alloc, list, device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap())
-        };
-        // SAFETY: an open list; live pipelines, root signatures and buffers.
-        unsafe {
-            list.RSSetViewports(&[D3D12_VIEWPORT { Width: 64.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() }]);
-            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 64, bottom: 16 }]);
-            let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
-            let objects = |_| crate::meshsplit::Objects { cs_root: &croot.root, cs: &cs, gfx_root: &groot.root, gfx: &gfx };
-            crate::meshsplit::execute(&list, &segment, objects, indices.GetGPUVirtualAddress(), || {
-                crate::barriers::record_wait(&list7, crate::barriers::Wait::SplitAfter)
-            });
-            list.Close().unwrap();
-            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
-            queue.Signal(&fence, 1).unwrap();
-            let event = CreateEventW(None, false, false, None).unwrap();
-            fence.SetEventOnCompletion(1, event).unwrap();
-            WaitForSingleObject(event, INFINITE);
+            // SAFETY: plain creation of a direct queue, allocator, list and fence.
+            let (queue, alloc, list, fence): (ID3D12CommandQueue, ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12Fence) = unsafe {
+                let queue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                    .unwrap();
+                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+                (queue, alloc, list, device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap())
+            };
+            // SAFETY: an open list; live pipelines, root signatures and buffers.
+            unsafe {
+                list.RSSetViewports(&[D3D12_VIEWPORT { Width: 64.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() }]);
+                list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 64, bottom: 16 }]);
+                let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
+                let objects = |_| crate::meshsplit::Objects {
+                    cs_root: &croot.root,
+                    cs: &cs,
+                    gfx_root: &groot.root,
+                    gfx: &gfx,
+                    batched: Some((&broot.root, &bcs)),
+                };
+                let table = batch.then(|| (table.GetGPUVirtualAddress(), table_at));
+                crate::meshsplit::execute(&list, &segment, &plan, objects, indices.GetGPUVirtualAddress(), table, || {
+                    crate::barriers::record_wait(&list7, crate::barriers::Wait::SplitAfter)
+                });
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence, 1).unwrap();
+                let event = CreateEventW(None, false, false, None).unwrap();
+                fence.SetEventOnCompletion(1, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+            }
+            drop(alloc);
+            // SAFETY: the mapped buffers, the GPU done with them.
+            let (first, second, counted) = unsafe {
+                (
+                    std::slice::from_raw_parts(indices_at, 18).to_vec(),
+                    std::slice::from_raw_parts(indices_at.add(64), 9).to_vec(),
+                    std::slice::from_raw_parts(hits_at, 4).to_vec(),
+                )
+            };
+            let quad = |b: u32| [b, b + 1, b + 2, b + 2, b + 1, b + 3, b, b, b];
+            assert_eq!(first, [quad(0), quad(lanes)].concat(), "the first dispatch's indices (batched {batch})");
+            assert_eq!(second, quad(0).to_vec(), "the second dispatch's indices, at its own place (batched {batch})");
+            assert_eq!(counted, vec![256, 256, 256, 0], "pixels drawn a column (batched {batch})");
         }
-        drop(alloc);
-        // SAFETY: the mapped buffers, the GPU done with them.
-        let (first, second, counted) = unsafe {
-            (
-                std::slice::from_raw_parts(indices_at, 18).to_vec(),
-                std::slice::from_raw_parts(indices_at.add(64), 9).to_vec(),
-                std::slice::from_raw_parts(hits_at, 4).to_vec(),
-            )
-        };
-        let quad = |b: u32| [b, b + 1, b + 2, b + 2, b + 1, b + 3, b, b, b];
-        assert_eq!(first, [quad(0), quad(lanes)].concat(), "the first index program's writes");
-        assert_eq!(second, quad(0).to_vec(), "the second index program's writes, at its own place");
-        assert_eq!(counted, vec![256, 256, 256, 0], "pixels drawn a column");
     }
 }

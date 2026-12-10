@@ -7007,6 +7007,9 @@ impl State {
             split.cs.as_raw() as usize,
         ];
         self.sent.split.push(list.id(), ids, (split.mirrored, split.out_param), (x, count, bytes), args);
+        if let Some(b) = &split.batched {
+            self.sent.split.batched([b.root.as_raw() as usize, b.cs.as_raw() as usize], split.user_param);
+        }
         self.sent.split_pipelines.push(crate::meshsplit::Held(p.clone()));
         if rule == crate::meshsplit::Boundary::Alone {
             self.flush_split(list);
@@ -7071,11 +7074,33 @@ impl State {
         }
         let objects = |e: usize| {
             let split = split_of(e);
-            crate::meshsplit::Objects { cs_root: &split.cs_root, cs: &split.cs, gfx_root: &split.gfx.root, gfx: &split.gfx.pso }
+            crate::meshsplit::Objects {
+                cs_root: &split.cs_root,
+                cs: &split.cs,
+                gfx_root: &split.gfx.root,
+                gfx: &split.gfx.pso,
+                batched: split.batched.as_ref().map(|b| (&b.root, &b.cs)),
+            }
         };
-        // SAFETY: as above.
+        // One index dispatch a run where the splits have a batched program
+        // and the table memory is there; else one a dispatch.
+        let mut plan = segment.plan_with(true);
+        let words = crate::meshsplit::table_words(&plan);
+        let table = if words == 0 {
+            None
+        } else {
+            match list.scratch(words as u64 * 4) {
+                Some((gpu, cpu)) => Some((gpu, cpu.cast::<u32>())),
+                None => {
+                    plan = segment.plan_with(false);
+                    None
+                }
+            }
+        };
+        // SAFETY: as above; the table is the list's upload memory of the
+        // plan's words.
         unsafe {
-            crate::meshsplit::execute(l, &segment, objects, base, || {
+            crate::meshsplit::execute(l, &segment, &plan, objects, base, table, || {
                 list.note_gpu_work();
                 crate::barriers::wait(list, crate::barriers::Wait::SplitAfter);
             });
@@ -7085,6 +7110,10 @@ impl State {
             let split = p.0.mesh_split.as_deref().expect("a split pipeline");
             self.keep_unk(list, split.cs.as_raw() as usize, split.cs_unk.as_ref());
             self.keep_unk(list, split.cs_root.as_raw() as usize, split.cs_root_unk.as_ref());
+            if let Some(b) = &split.batched {
+                self.keep_unk(list, b.cs.as_raw() as usize, b.cs_unk.as_ref());
+                self.keep_unk(list, b.root.as_raw() as usize, b.root_unk.as_ref());
+            }
             crate::meshsplit::drawn();
         }
         // The graphics bind point ends as the last dispatch's bind left it

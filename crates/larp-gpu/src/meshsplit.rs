@@ -158,6 +158,21 @@ pub(crate) struct SplitHost {
     pub(crate) max_prims: u32,
     /// The mesh program's class ([`class_of`]).
     pub(crate) class: u64,
+    /// The index program for runs of dispatches (one dispatch a run,
+    /// [`Segment::plan_with`]), when the split has one.
+    pub(crate) batched: Option<Batched>,
+    /// The root parameter of the mesh program's user data.
+    pub(crate) user_param: Option<u32>,
+}
+
+/// A split's batched index program: its pipeline and root signature (the
+/// per-dispatch one's parameters, then the batch constants and the table's
+/// two views).
+pub(crate) struct Batched {
+    pub(crate) cs: ID3D12PipelineState,
+    pub(crate) root: ID3D12RootSignature,
+    pub(crate) cs_unk: Option<windows::core::IUnknown>,
+    pub(crate) root_unk: Option<windows::core::IUnknown>,
 }
 
 // SAFETY: D3D12 pipeline states and root signatures are free-threaded.
@@ -339,7 +354,17 @@ pub(crate) struct Entry {
     pub(crate) at: u64,
     /// Its arguments: the segment's saved `args`.
     pub(crate) args: std::ops::Range<usize>,
+    /// Its split's batched index program (root signature and pipeline
+    /// identities), when there is one ([`Segment::batched`]).
+    pub(crate) batched: Option<[usize; 2]>,
+    /// The root parameter of the mesh program's user data.
+    pub(crate) user_param: Option<u32>,
 }
+
+/// Groups one batched index dispatch takes at most (D3D12's limit).
+pub(crate) const BATCH_GROUPS: u32 = 65_535;
+/// Dispatches one batched index dispatch takes at most.
+pub(crate) const BATCH_DRAWS: usize = 1024;
 
 /// Split mesh dispatches whose index programs are recorded together,
 /// behind one barrier, before their draws.
@@ -363,6 +388,16 @@ pub(crate) enum Cmd {
     /// The entry's index place as its root UAV `param`.
     ComputeOut { e: usize, param: u32, at: u64 },
     Dispatch { x: u32 },
+    /// The batched index program of entry `e` and its root signature.
+    BatchRoot(usize),
+    BatchPipeline(usize),
+    /// Entries `first..first + count` drawn by one batched index dispatch of
+    /// `groups` groups: their draw table and user words (`words` of the
+    /// segment's table memory from `at`), set with the index place, before
+    /// the [`Cmd::Dispatch`] that follows. The batched root signature is the
+    /// per-dispatch one plus, after its index place's UAV `out`, the batch
+    /// constants (`out + 1`) and the table's two views (`out + 2`, `out + 3`).
+    Batch { first: usize, count: usize, groups: u32, at: usize, words: usize },
     /// From the index programs' writes to the index fetch.
     Barrier,
     /// The segment's place as the index buffer, 32-bit indices, triangle list.
@@ -426,8 +461,49 @@ impl Segment {
             count,
             at: self.bytes,
             args: start..self.saved.len(),
+            batched: None,
+            user_param: None,
         });
         self.bytes += bytes;
+    }
+
+    /// Gives the last entry its split's batched index program (`ids`: root
+    /// signature and pipeline) and the root parameter of its user data.
+    pub(crate) fn batched(&mut self, ids: [usize; 2], user_param: Option<u32>) {
+        if let Some(e) = self.entries.last_mut() {
+            e.batched = Some(ids);
+            e.user_param = user_param;
+        }
+    }
+
+    /// The user words of entry `e` (none when it has no user data).
+    fn user_words(&self, e: &Entry) -> &[u32] {
+        match e.user_param.and_then(|p| self.saved[e.args.clone()].get(p as usize).copied()) {
+            Some(arg) => self.words(arg),
+            None => &[],
+        }
+    }
+
+    /// The draw table of entries `first..first + count` for their batched
+    /// index dispatch, into `out`: `group_start[count]`, `index_base[count]`,
+    /// `user_base[count]`, then the user words of each (`user_base` counts
+    /// dwords from the user words' start).
+    pub(crate) fn batch_table(&self, first: usize, count: usize, out: &mut Vec<u32>) {
+        let run = &self.entries[first..first + count];
+        let mut group = 0;
+        for e in run {
+            out.push(group);
+            group += e.x;
+        }
+        out.extend(run.iter().map(|e| (e.at / 4) as u32));
+        let mut user = 0;
+        for e in run {
+            out.push(user);
+            user += self.user_words(e).len() as u32;
+        }
+        for e in run {
+            out.extend_from_slice(self.user_words(e));
+        }
     }
 
     /// The words of a saved argument (empty for others).
@@ -480,9 +556,55 @@ impl Segment {
     /// draw and after a root signature change, else those that differ from
     /// the draw before).
     pub(crate) fn plan(&self) -> Vec<Cmd> {
+        self.plan_with(false)
+    }
+
+    /// [`Self::plan`], with runs of consecutive dispatches through the same
+    /// batched index program whose mirrored arguments differ in user data
+    /// alone ([`Pair::Same`], [`Pair::UserData`]) drawn by one batched index
+    /// dispatch when `batch` ([`Cmd::Batch`]; a run of one stays per
+    /// dispatch). The draws are recorded as by [`Self::plan`].
+    pub(crate) fn plan_with(&self, batch: bool) -> Vec<Cmd> {
         let mut out = Vec::with_capacity(self.entries.len() * 6 + 2);
         let (mut root, mut pso) = (usize::MAX, usize::MAX);
-        for (i, e) in self.entries.iter().enumerate() {
+        let (mut i, mut words) = (0, 0);
+        let n = self.entries.len();
+        while i < n {
+            let e = &self.entries[i];
+            if batch && let Some([b_root, b_cs]) = e.batched {
+                let (mut j, mut groups) = (i + 1, e.x);
+                while j < n
+                    && j - i < BATCH_DRAWS
+                    && self.entries[j].batched == e.batched
+                    && matches!(self.pair(&self.entries[j - 1], &self.entries[j]), Pair::Same | Pair::UserData)
+                    && groups + self.entries[j].x <= BATCH_GROUPS
+                {
+                    groups += self.entries[j].x;
+                    j += 1;
+                }
+                if j - i >= 2 {
+                    if b_root != root {
+                        out.push(Cmd::BatchRoot(i));
+                        root = b_root;
+                    }
+                    if b_cs != pso {
+                        out.push(Cmd::BatchPipeline(i));
+                        pso = b_cs;
+                    }
+                    for (param, &arg) in self.saved[e.args.clone()].iter().enumerate().take(e.mirrored as usize) {
+                        if arg != Saved::Unknown {
+                            out.push(Cmd::ComputeArg { e: i, param: param as u32, arg });
+                        }
+                    }
+                    let count = j - i;
+                    let len = 3 * count + self.entries[i..j].iter().map(|e| self.user_words(e).len()).sum::<usize>();
+                    out.push(Cmd::Batch { first: i, count, groups, at: words, words: len });
+                    words += len;
+                    out.push(Cmd::Dispatch { x: groups });
+                    i = j;
+                    continue;
+                }
+            }
             if e.cs_root != root {
                 out.push(Cmd::ComputeRoot(i));
                 root = e.cs_root;
@@ -498,6 +620,7 @@ impl Segment {
             }
             out.push(Cmd::ComputeOut { e: i, param: e.out_param, at: e.at });
             out.push(Cmd::Dispatch { x: e.x });
+            i += 1;
         }
         if self.entries.is_empty() {
             return out;
@@ -572,30 +695,60 @@ pub(crate) struct Objects<'a> {
     pub(crate) cs: &'a ID3D12PipelineState,
     pub(crate) gfx_root: &'a ID3D12RootSignature,
     pub(crate) gfx: &'a ID3D12PipelineState,
+    /// The batched index program's root signature and pipeline.
+    pub(crate) batched: Option<(&'a ID3D12RootSignature, &'a ID3D12PipelineState)>,
 }
 
-/// Records `segment` into `l` ([`Segment::plan`]): entry `e`'s objects are
-/// `objects(e)`, the segment's index place starts at `base`, and `barrier`
-/// records the barrier from the index programs' writes to the index fetch.
+/// The words of table memory a plan's batched dispatches take.
+pub(crate) fn table_words(plan: &[Cmd]) -> usize {
+    plan.iter().map(|c| if let Cmd::Batch { words, .. } = c { *words } else { 0 }).sum()
+}
+
+/// Records `segment` into `l` by `plan` ([`Segment::plan_with`]): entry
+/// `e`'s objects are `objects(e)`, the segment's index place starts at
+/// `base`, the batched dispatches' tables go to `table` (upload memory of
+/// [`table_words`] words: its GPU address and where the CPU writes it), and
+/// `barrier` records the barrier from the index programs' writes to the
+/// index fetch.
 ///
 /// # Safety
 /// An open direct list; live objects whose root signatures fit the saved
-/// arguments; `base` a place of the segment's bytes the list owns.
+/// arguments; `base` a place of the segment's bytes the list owns; `table`
+/// mapped memory of the plan's words that lives until the list has run.
 pub(crate) unsafe fn execute<'a>(
     l: &ID3D12GraphicsCommandList,
     segment: &Segment,
+    plan: &[Cmd],
     objects: impl Fn(usize) -> Objects<'a>,
     base: u64,
+    table: Option<(u64, *mut u32)>,
     mut barrier: impl FnMut(),
 ) {
-    for cmd in segment.plan() {
+    let mut words = Vec::new();
+    for &cmd in plan {
         // SAFETY: the caller's.
         unsafe {
             match cmd {
                 Cmd::ComputeRoot(e) => l.SetComputeRootSignature(objects(e).cs_root),
                 Cmd::ComputePipeline(e) => l.SetPipelineState(objects(e).cs),
+                Cmd::BatchRoot(e) => l.SetComputeRootSignature(objects(e).batched.expect("a batched program").0),
+                Cmd::BatchPipeline(e) => l.SetPipelineState(objects(e).batched.expect("a batched program").1),
                 Cmd::ComputeArg { param, arg, .. } => set_arg(l, segment, true, param, arg),
                 Cmd::ComputeOut { param, at, .. } => l.SetComputeRootUnorderedAccessView(param, base + at),
+                Cmd::Batch { first, count, groups, at, words: len } => {
+                    let (gpu, cpu) = table.expect("table memory for a batched dispatch");
+                    words.clear();
+                    segment.batch_table(first, count, &mut words);
+                    debug_assert_eq!(words.len(), len);
+                    std::ptr::copy_nonoverlapping(words.as_ptr(), cpu.add(at), words.len());
+                    let t0 = gpu + at as u64 * 4;
+                    let out = segment.entries[first].out_param;
+                    l.SetComputeRootUnorderedAccessView(out, base);
+                    let consts = [count as u32, groups];
+                    l.SetComputeRoot32BitConstants(out + 1, 2, consts.as_ptr().cast(), 0);
+                    l.SetComputeRootShaderResourceView(out + 2, t0);
+                    l.SetComputeRootShaderResourceView(out + 3, t0 + 3 * count as u64 * 4);
+                }
                 Cmd::Dispatch { x } => l.Dispatch(x, 1, 1),
                 Cmd::Barrier => barrier(),
                 Cmd::Indices { bytes } => {
@@ -826,5 +979,69 @@ mod tests {
             t.push(1, IDS, (2, 2), (1, 9, 256), a.into_iter());
         }
         assert_eq!(t.pair(&t.entries[0], &t.entries[1]), Pair::Same);
+    }
+
+    const BATCH_IDS: [usize; 2] = [0x50, 0x60];
+
+    fn two_batched(second: [usize; 4], second_user: &[u32]) -> Segment {
+        let mut s = two(second, second_user);
+        for e in &mut s.entries {
+            e.batched = Some(BATCH_IDS);
+            e.user_param = Some(0);
+        }
+        s
+    }
+
+    #[test]
+    fn mesh_split_batched_plan_takes_one_dispatch_for_a_run_differing_in_user_data() {
+        let s = two_batched(IDS, &[4, 3, 2]);
+        let c = |start, len| Saved::Constants { start, len };
+        let plan = s.plan_with(true);
+        let barrier = plan.iter().position(|c| *c == Cmd::Barrier).unwrap();
+        assert_eq!(
+            &plan[..barrier],
+            &[
+                Cmd::BatchRoot(0),
+                Cmd::BatchPipeline(0),
+                Cmd::ComputeArg { e: 0, param: 0, arg: c(0, 3) },
+                Cmd::Batch { first: 0, count: 2, groups: 3, at: 0, words: 12 },
+                Cmd::Dispatch { x: 3 },
+            ]
+        );
+        // The draws are recorded as without the batch.
+        let unbatched = s.plan_with(false);
+        assert_eq!(&plan[barrier..], &unbatched[unbatched.iter().position(|c| *c == Cmd::Barrier).unwrap()..]);
+        assert_eq!(table_words(&plan), 12);
+        let mut table = Vec::new();
+        s.batch_table(0, 2, &mut table);
+        // group_start, index_base (indices from the place's start), user_base, then the user words.
+        assert_eq!(table, vec![0, 2, 0, 64, 0, 3, 4, 3, 0, 4, 3, 2]);
+    }
+
+    #[test]
+    fn mesh_split_batched_plan_keeps_per_dispatch_where_views_programs_or_limits_differ() {
+        let per_dispatch = |s: &Segment| !s.plan_with(true).iter().any(|c| matches!(c, Cmd::Batch { .. }));
+        // A root view differs.
+        let mut s = Segment::default();
+        for view in [0x100, 0x200] {
+            let a = [Some(Mirror::Constants(&[4, 3, 0])), Some(Mirror::Srv(view))];
+            s.push(1, IDS, (2, 2), (1, 9, 256), a.into_iter());
+            s.batched(BATCH_IDS, Some(0));
+        }
+        assert!(per_dispatch(&s));
+        // Another index program.
+        assert!(per_dispatch(&two_batched([0x10, 0x20, 0x30, 0x41], &[4, 3, 0])));
+        // No batched program.
+        assert!(per_dispatch(&two(IDS, &[4, 3, 2])));
+        // Past the groups one dispatch takes.
+        let mut s = Segment::default();
+        for x in [40_000, 30_000] {
+            let a = [Some(Mirror::Constants(&[4, 3, 0]))];
+            s.push(1, IDS, (1, 1), (x, 9, 256), a.into_iter());
+            s.batched(BATCH_IDS, Some(0));
+        }
+        assert!(per_dispatch(&s));
+        // Without table memory nothing batches.
+        assert!(!two_batched(IDS, &[4, 3, 2]).plan_with(false).iter().any(|c| matches!(c, Cmd::Batch { .. })));
     }
 }
