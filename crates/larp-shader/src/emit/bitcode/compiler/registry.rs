@@ -180,6 +180,10 @@ pub(crate) const PASSES: &[PassInfo] = &[
     opt_in("dxc-o3", opt::DXC_O3, Stage::Output, "LARP_OPT_DXC_O3"),
     // Host waves of a console wave64 group numbered without a group barrier.
     opt_in("wave-number", opt::WAVE_NUMBER, Stage::Lowering, "LARP_OPT_WAVE_NUMBER"),
+    // Title-memory page lookups shared by accesses from one base.
+    opt_in("mem-groups", opt::MEM_GROUPS, Stage::Lowering, "LARP_OPT_MEM_GROUPS"),
+    // Descriptor handles made once where their table load is, not per using block.
+    opt_in("desc-hoist", opt::DESC_HOIST, Stage::Lowering, "LARP_OPT_DESC_HOIST"),
 ];
 
 const fn same(a: &str, b: &str) -> bool {

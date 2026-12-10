@@ -35,6 +35,11 @@ mod halves;
 mod perm;
 #[path = "lower/fp16.rs"]
 mod fp16;
+#[path = "lower/memory.rs"]
+mod memory;
+#[cfg(test)]
+#[path = "lower/memory_tests.rs"]
+mod memory_tests;
 #[cfg(test)]
 #[path = "lower/coarsen_tests.rs"]
 mod coarsen_tests;
@@ -650,6 +655,18 @@ struct Lower<'a> {
     /// [`need`]; checked after lowering all blocks (before `self.s.finish()`) so every split-join
     /// site in the program is collected in a single pass.
     split_join_needed: std::cell::Cell<bool>,
+    /// With `bitcode::opt::MEM_GROUPS`: title-memory accesses that share page lookups
+    /// ([`memory`]), the lookups made so far by group, and the access being lowered (its
+    /// group and offset in it).
+    mem_groups: memory::Groups,
+    mem_lookups: HashMap<usize, MemLookup>,
+    mem_pick: Option<(usize, u32)>,
+    /// The second page of an access that crosses one ([`Self::memory_group`]).
+    mem_second: bool,
+    /// With `bitcode::opt::DESC_HOIST`: the block each scalar load was lowered into (at its
+    /// end, outside any [`Span`]), where the handles of the descriptors it loads are made
+    /// once for every use it dominates ([`Self::desc_block`]).
+    desc_at: HashMap<Site, usize>,
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
     alike: Option<super::alike::Alike>,
@@ -863,6 +880,16 @@ struct Gone {
     /// The branch is an early-out and a gone wave ended there, as on the console: behind
     /// it the wave is never gone, and nothing needs keeping from it.
     ended: bool,
+}
+
+/// A [`memory::Group`]'s page lookup ([`Lower::mem_lookups_at`]): the first page's offset of
+/// the group's lowest address, and for that page and the next: whether it has no copy, its
+/// (clamped) number, its fault place, its heap slot and its start in the copy's view.
+#[derive(Debug, Clone, Copy)]
+struct MemLookup {
+    within: V,
+    pages: [[V; 5]; 2],
+    uniform: bool,
 }
 
 /// A run of memory loads in a region a stripped form's branch would have skipped
@@ -3617,6 +3644,16 @@ impl<'a> Lower<'a> {
             whole_blocks: &fixed.whole_blocks,
             joined_alike_memo: std::cell::RefCell::new(HashMap::new()),
             split_join_needed: std::cell::Cell::new(false),
+            mem_groups: if super::shader_opt() & super::bitcode::opt::MEM_GROUPS != 0 {
+                let scalar: HashMap<Site, Address> = x.res.scalar.iter().copied().collect();
+                memory::group(p, &memory::accesses(p, &scalar))
+            } else {
+                memory::Groups::default()
+            },
+            mem_lookups: HashMap::new(),
+            mem_pick: None,
+            mem_second: false,
+            desc_at: HashMap::new(),
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             lane_batch: HashMap::new(),
@@ -4364,6 +4401,7 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             self.mode16 = self.round16[b];
+            self.mem_lookups_at(b, None);
             while i < p.blocks[b].insts.len() {
                 #[cfg(feature = "decomp")]
                 super::bitcode::bridge::set_origin(b as u32, i as u32);
@@ -4371,6 +4409,13 @@ impl<'a> Lower<'a> {
                 #[cfg(feature = "decomp")]
                 super::bitcode::bridge::set_origin(u32::MAX, u32::MAX);
                 done?;
+                self.mem_lookups_at(b, Some(i));
+                if super::shader_opt() & super::bitcode::opt::DESC_HOIST != 0
+                    && self.span.is_none()
+                    && matches!(p.blocks[b].insts[i].fields, Fields::Smem { .. })
+                {
+                    self.desc_at.insert((b, i), self.cur);
+                }
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
@@ -5116,6 +5161,11 @@ impl<'a> Lower<'a> {
     /// block of its own (`self.cur`), after the note.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        if let Some((g, rel)) = self.mem_pick
+            && let Some(&lookup) = self.mem_lookups.get(&g)
+        {
+            return self.memory_looked_up(lookup, rel, lo, guard);
+        }
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -5184,6 +5234,114 @@ impl<'a> Lower<'a> {
         (h, byte)
     }
 
+    /// Makes the page lookups of the [`memory::Group`]s due in IR block `b` at its start
+    /// (`None`) or after its instruction `after`: the directory entries of the page of the
+    /// group's lowest address and the next one, and what [`Self::memory`] derives from each
+    /// (whether it has a copy, its slot in the heap, its fault place). Nothing is made inside
+    /// a run of skipped loads ([`Span`]): its accesses then look their pages up as before.
+    fn mem_lookups_at(&mut self, b: usize, after: Option<usize>) {
+        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_MEMORY, USER_MEMORY_BASE};
+        let Some(groups) = self.mem_groups.at.get(&(b, after)).cloned() else {
+            return;
+        };
+        if self.span.is_some() {
+            return;
+        }
+        for g in groups {
+            let group = self.mem_groups.groups[g].clone();
+            let (Ok(lo), Ok(hi)) = (self.i32_of(group.lo), self.i32_of(group.hi)) else {
+                continue;
+            };
+            let (lo, hi) = self.address_plus(lo, hi, group.base as i32);
+            let c = self.cur;
+            let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+            let (k16, k8) = (k(self, 16), k(self, 0xFF));
+            let low = self.s.m.bin(c, Bin::LShr, lo, k16);
+            let high = self.s.m.bin(c, Bin::And, hi, k8);
+            let high = self.s.m.bin(c, Bin::Shl, high, k16);
+            let first = self.s.m.bin(c, Bin::Or, low, high);
+            let (one, pages) = (k(self, 1), k(self, 0xFF_FFFF));
+            let next = self.s.m.bin(c, Bin::Add, first, one);
+            let next = self.s.m.bin(c, Bin::And, next, pages);
+            let k64k = k(self, Self::MEMORY_PAGE_BYTES - 1);
+            let within = self.s.m.bin(c, Bin::And, lo, k64k);
+            let directory = self.s.root_srv_handle(SLOT_MEMORY);
+            let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
+            let mut pages_of = [[within; 5]; 2];
+            for (n, raw) in [first, next].into_iter().enumerate() {
+                let last = k(self, MEMORY_PAGES - 1);
+                let page = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw, last]);
+                let k3 = k(self, 3);
+                let at = self.s.m.bin(c, Bin::Shl, page, k3);
+                let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), k(self, 4));
+                let entry = self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    res,
+                    139,
+                    &[directory, at, iu, both, align],
+                );
+                let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
+                let (copy, start) = (self.as_int(copy), self.as_int(start));
+                let zero = k(self, 0);
+                let missing = self.s.m.cmp(c, pred::EQ, copy, zero);
+                let places = k(self, MEMORY_FAULTS - 1);
+                let place = self.s.m.bin(c, Bin::URem, page, places);
+                let place = self.s.m.bin(c, Bin::Add, place, one);
+                let k2 = k(self, 2);
+                let place = self.s.m.bin(c, Bin::Shl, place, k2);
+                let slot = self.s.m.bin(c, Bin::Add, base, copy);
+                pages_of[n] = [missing, page, place, slot, start];
+            }
+            self.mem_lookups.insert(g, MemLookup { within, pages: pages_of, uniform: group.uniform });
+        }
+    }
+
+    /// [`Self::memory`] for an access `rel` bytes past its group's lowest address, from the
+    /// group's lookup: the same page, fault note (under `guard`), handle and byte.
+    fn memory_looked_up(&mut self, lookup: MemLookup, rel: u32, lo: V, guard: Option<V>) -> (V, V) {
+        use super::shader::SLOT_FAULTS;
+        let c = self.cur;
+        let [missing, page, place, slot, start] = if self.mem_second {
+            lookup.pages[1]
+        } else if rel == 0 {
+            lookup.pages[0]
+        } else {
+            // Past the first page where the offset in it plus `rel` reaches 64 KiB.
+            let edge = self.s.m.i32(Self::MEMORY_PAGE_BYTES - 1 - rel);
+            let cross = self.s.m.cmp(c, pred::IUGT, lookup.within, edge);
+            let mut picked = lookup.pages[0];
+            for (p, (&second, first)) in picked.iter_mut().zip(lookup.pages[1].iter().zip(lookup.pages[0])) {
+                *p = self.s.m.select(c, cross, second, first);
+            }
+            picked
+        };
+        let missing = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, missing, g),
+            None => missing,
+        };
+        let (iu, align, mask, void) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4), self.s.m.i8(1), self.s.t.void);
+        let faults = self.s.root_uav_handle(SLOT_FAULTS);
+        let at = self.begin_guarded(Some(missing));
+        self.s.op(
+            self.cur,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[faults, place, iu, page, iu, iu, iu, mask, align],
+        );
+        self.end_guarded(at, &[]);
+        let c = self.cur;
+        let h = self.s.heap_handle(c, slot, false, !lookup.uniform, (11 | 0x1000, 0));
+        let k64k = self.s.m.i32(Self::MEMORY_PAGE_BYTES - 1);
+        let within = self.s.m.bin(c, Bin::And, lo, k64k);
+        let byte = self.s.m.bin(c, Bin::Add, start, within);
+        (h, byte)
+    }
+
     /// Accesses a group of one to four aligned dwords. DXIL needs a
     /// constant component mask, so give each possible split its own pair
     /// of RAW operations. Only the crossing path looks up a second page.
@@ -5221,7 +5379,9 @@ impl<'a> Lower<'a> {
         let (last_lo, next_hi) = self.address_plus(lo, hi, 4 * i32::from(count - 1));
         let page_start = self.s.m.i32(!(Self::MEMORY_PAGE_BYTES - 1));
         let next_lo = self.s.m.bin(self.cur, Bin::And, last_lo, page_start);
+        self.mem_second = true;
         let (next_handle, next_byte) = self.memory(next_lo, next_hi, guard);
+        self.mem_second = false;
 
         for first in (1..count).rev() {
             let next_case = if first > 1 {
@@ -5287,13 +5447,11 @@ impl<'a> Lower<'a> {
     /// pair, each lane its own.
     fn memory_flat(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Flat {
-            dst,
             addr,
-            data,
             saddr,
             offset,
             lds,
-            cache,
+            ..
         } = &inst.fields
         else {
             unreachable!()
@@ -5311,6 +5469,16 @@ impl<'a> Lower<'a> {
         let (lo, hi) = (word(self, 0)?, word(self, 1)?);
         let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
         let guard = self.guard(b, i)?;
+        self.mem_pick = self.mem_groups.of.get(&((b, i), 0)).copied();
+        let r = self.memory_flat_at(inst, lo, hi, guard);
+        self.mem_pick = None;
+        r
+    }
+
+    fn memory_flat_at(&mut self, inst: &Inst, lo: V, hi: V, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Flat { dst, data, cache, .. } = &inst.fields else {
+            unreachable!()
+        };
         let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
         let iu = self.s.m.undef(i32t);
         let align = self.s.m.i32(4);
@@ -5461,7 +5629,7 @@ impl<'a> Lower<'a> {
 
     /// `s_load_dword*` from title memory by address (`resource::MEMORY`):
     /// the SGPR pair plus the instruction's offsets.
-    fn memory_smem(&mut self, inst: &Inst) -> Result<(), Why> {
+    fn memory_smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data: Some(Operand::Scalar { code, .. }),
             base: Operand::Scalar { code: base, .. },
@@ -5487,7 +5655,8 @@ impl<'a> Lower<'a> {
         let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
         let c = self.cur;
         let i32t = self.s.t.i32;
-        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+        let soffset_null = matches!(soffset, Operand::Scalar { code: NULL, .. });
+        if !soffset_null {
             // An offset register counts up from the address.
             let so = self.operand(inst, &soffset)?;
             let sum = self.s.m.bin(c, Bin::Add, lo, so);
@@ -5499,7 +5668,9 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+            self.mem_pick = soffset_null.then(|| self.mem_groups.of.get(&(site, first / 4)).copied()).flatten();
             let words = self.memory_load(lo, hi, None, n);
+            self.mem_pick = None;
             for (k, x) in (0..n).zip(words) {
                 self.write(inst, Reg::S(code + first + k), x, None);
             }
@@ -9384,7 +9555,7 @@ impl<'a> Lower<'a> {
             return self.code_smem(inst, a);
         }
         if self.scalar.get(&site).is_some_and(|a| a.param == MEMORY) {
-            return self.memory_smem(inst);
+            return self.memory_smem(inst, site);
         }
         let Some(rest) = name.strip_prefix("s_buffer_load_dword") else {
             return self.descriptor_data(inst, site);
@@ -10419,6 +10590,15 @@ impl<'a> Lower<'a> {
         Ok(self.s.heap_handle(self.cur, index, false, true, props))
     }
 
+    /// The block where what a descriptor the scalar load at `load` reads is made into a
+    /// handle (and the shift of its view): where the load was lowered, which every use of
+    /// what it loaded comes after (`bitcode::opt::DESC_HOIST`); else the current block.
+    /// Handles and heap indices are pure reads of the host's tables, so making them there
+    /// once instead of in each block that uses them gives each use the same values.
+    fn desc_block(&self, load: Site) -> usize {
+        self.desc_at.get(&load).copied().unwrap_or(self.cur)
+    }
+
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
@@ -10429,18 +10609,23 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
+                let here = self.cur;
+                self.cur = self.desc_block(*load);
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
+                    self.cur = here;
                     return Ok(h);
                 }
-                let index = self.heap_index(*load, *first, sampler)?;
-                let index = self.listed(src, index, sampler, props);
-                // A waterfall loop's load at the first lane's offset reads
-                // each lane's own entry (see `resource::Waterfall`).
-                let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle(self.cur, index, sampler, per_lane, props);
+                let made = (|| -> Result<V, Why> {
+                    let index = self.heap_index(*load, *first, sampler)?;
+                    let index = self.listed(src, index, sampler, props);
+                    // A waterfall loop's load at the first lane's offset reads
+                    // each lane's own entry (see `resource::Waterfall`).
+                    let per_lane = self.x.res.waterfall.loads.contains(load);
+                    Ok(self.s.heap_handle(self.cur, index, sampler, per_lane, props))
+                })();
+                self.cur = here;
+                let h = made?;
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -11092,12 +11277,16 @@ impl<'a> Lower<'a> {
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
+                let here = self.cur;
+                self.cur = self.desc_block(*load);
                 let key = (self.cur, *load, *first);
                 if let Some(&v) = self.shifts.get(&key) {
+                    self.cur = here;
                     return Ok(Some(v));
                 }
-                let index = self.heap_index(*load, *first, false)?;
-                let v = self.listed_shift(src, index);
+                let made = self.heap_index(*load, *first, false).map(|index| self.listed_shift(src, index));
+                self.cur = here;
+                let v = made?;
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }

@@ -297,6 +297,16 @@ pub const DXC_O3: u64 = 1 << 36;
 /// consecutive old values (mod 2^32), which are `n` distinct residues when `n` divides 2^32
 /// (a power of two; other counts keep the barrier form). Opt-in: `LARP_OPT_WAVE_NUMBER=1`.
 pub const WAVE_NUMBER: u64 = 1 << 39;
+/// Not a pass over the module: title-memory accesses that read the same base at offsets
+/// within 64 KiB look their pages up once, where the base is known (`lower::memory`), and
+/// a handle from a base every lane shares is uniform. Opt-in, not in [`ALL`]:
+/// `LARP_OPT_MEM_GROUPS=1`.
+pub const MEM_GROUPS: u64 = 1 << 37;
+/// Not a pass over the module: the handle (and view shift) of a descriptor a scalar load
+/// reads from a table is made once, in the block that load was lowered into, for every use
+/// it dominates, instead of once per block that uses it (`Lower::desc_block`). Opt-in, not
+/// in [`ALL`]: `LARP_OPT_DESC_HOIST=1`.
+pub const DESC_HOIST: u64 = 1 << 38;
 /// The passes over the module.
 pub const MODULE: u64 = DEAD
     | FOLD
@@ -330,7 +340,7 @@ pub const MODULE: u64 = DEAD
 pub const ALL: u64 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT | LANE_REACH;
 /// The opt-in passes: off by default, each on with its `LARP_OPT_*` switch
 /// (`compiler::registry`), `LARP_SHADER_PASSES` or `LARP_SHADER_OPT`.
-pub const OPT_IN: u64 = ROOT_CBV | GUARD_REGIONS | CS_COARSEN | DXC_O3 | WAVE_NUMBER;
+pub const OPT_IN: u64 = ROOT_CBV | GUARD_REGIONS | CS_COARSEN | DXC_O3 | WAVE_NUMBER | MEM_GROUPS | DESC_HOIST;
 /// The opt-in passes over the module ([`Module::optimise`] runs them with [`MODULE`]).
 pub const OPT_IN_MODULE: u64 = GUARD_REGIONS;
 /// Every pass `LARP_SHADER_OPT` can name.
@@ -12379,7 +12389,7 @@ mod tests {
             MINCUT_RETYPE, GUARDED_FUSE, MS_PS_HOT, CS_HOT, MESH_PSO_OPT, MS_PS_REMAT, MS_PS_UNIFORM,
             WIDEN_LOADS, MESH_COUNTS, PAGES, BARRIER_FENCES, FINITE_SRC, SCEV, LANE_REACH, LIVE_RANGE,
         ];
-        let opt_in = [ROOT_CBV, GUARD_REGIONS, CS_COARSEN, DXC_O3];
+        let opt_in = [ROOT_CBV, GUARD_REGIONS, CS_COARSEN, DXC_O3, MEM_GROUPS, DESC_HOIST];
         let mut seen = 0u64;
         for bit in passes.into_iter().chain(opt_in) {
             assert_eq!(bit.count_ones(), 1, "{bit:#x} is not one bit");
