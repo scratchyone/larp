@@ -168,6 +168,21 @@ static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 const HUD_RING_SLOTS: usize = 6;
 
+/// The ring's textures the last presents took ([`presented`]), by address:
+/// not written over until two presents later. Streamline's DLSS-G reads
+/// one tagged as it is (`crate::slfg::hudless_as_is`) at its present, on
+/// the queue the title's later lists go to; a copy recorded into it from
+/// a list sent before that present's call would run before that read.
+static HUD_PRESENTED: Mutex<[usize; 2]> = Mutex::new([0; 2]);
+
+/// Keeps `texture` (taken by a present) out of the ring's picks until two
+/// more presents have taken theirs.
+fn hold_presented(presented: &Mutex<[usize; 2]>, texture: usize) {
+    let mut held = lock(presented);
+    held.rotate_right(1);
+    held[0] = texture;
+}
+
 /// One slot of the HUD-less capture ring: kept busy until its copy submission
 /// has completed on the host queue (`submitted_fence <= host::finished()`).
 struct HudlessSlot {
@@ -594,6 +609,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64, drawn: bool) -> Option<ID3D
     let finished = crate::host::finished();
     // A texture a copy still to be presented names — or whose previous GPU
     // submission has not completed yet — is not written over.
+    let held = *lock(&HUD_PRESENTED);
     let pending = lock(&HUD_PENDING);
     let submitted = lock(&HUD_SUBMITTED);
     let busy = |slot: &HudlessSlot| {
@@ -601,7 +617,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64, drawn: bool) -> Option<ID3D
             return true;
         }
         let at = slot.texture.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+        held.contains(&at) || pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
     };
     for i in 0..HUD_RING_SLOTS {
         let pick = (id as usize + i) % HUD_RING_SLOTS;
@@ -1097,6 +1113,9 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Taken> {
     let mut submitted = lock(&HUD_SUBMITTED);
     let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
     submitted.retain(|c| c.target != shown_addr);
+    if let Some(first) = &first {
+        hold_presented(&HUD_PRESENTED, first.texture.as_raw() as usize);
+    }
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
@@ -1131,6 +1150,24 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Taken> {
         );
     }
     first.map(|c| Taken { under: c.under, texture: c.texture, shown: c.shown })
+}
+
+#[cfg(test)]
+mod presented_hold_tests {
+    use super::hold_presented;
+    use std::sync::Mutex;
+
+    #[test]
+    fn a_presented_texture_is_held_until_two_more_presents_took_theirs() {
+        let held = Mutex::new([0; 2]);
+        hold_presented(&held, 0xa0);
+        assert!(held.lock().unwrap().contains(&0xa0));
+        hold_presented(&held, 0xb0);
+        assert_eq!(*held.lock().unwrap(), [0xb0, 0xa0]);
+        hold_presented(&held, 0xc0);
+        assert_eq!(*held.lock().unwrap(), [0xc0, 0xb0]);
+        assert!(!held.lock().unwrap().contains(&0xa0));
+    }
 }
 
 #[cfg(test)]

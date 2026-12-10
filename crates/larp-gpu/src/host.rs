@@ -19592,6 +19592,24 @@ impl Host {
                 // without the interface (`crate::hudless::Taken::shown`).
                 let separate = hudless.as_ref().filter(|taken| over.is_empty() && !taken.shown)
                     .map(|taken| (&taken.texture, D3D12_RESOURCE_STATE_COPY_DEST));
+                // Where the back buffer is the shown texture as it is, a
+                // copy of the same size and format is tagged itself, in the
+                // state it rests in (`crate::slfg::hudless_as_is`).
+                let as_is = separate.filter(|(bare, _)| {
+                    whole && crate::slfg::hudless_as_is(&bare.GetDesc(), [width, height], back.GetDesc().Format)
+                });
+                if let Some((bare, rest)) = as_is {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::info!(
+                            back_buffer = ?[width, height],
+                            format = format.0,
+                            "Streamline: the colour without the interface is tagged as it was made, with no pass of \
+                             ours over it (first time)"
+                        );
+                    });
+                    Some((bare.clone(), rest.0 as u32))
+                } else {
                 let (bare, source_state) = separate.unwrap_or((texture, D3D12_RESOURCE_STATE_COMMON));
                 let (to_read, from_read) = if separate.is_none() {
                     crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE)
@@ -19613,6 +19631,7 @@ impl Host {
                     list.ResourceBarrier(&[transition(bare, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, source_state)]);
                 }
                 made.map(|texture| (texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32))
+                }
             } else {
                 None
             };
@@ -19631,9 +19650,17 @@ impl Host {
                 (None, false) => None,
             });
             let sl_interface = match (&sl_hudless, under) {
-                (Some((bare, _)), Some(under)) if streamline && whole => {
+                (Some((bare, bare_rest)), Some(under)) if streamline && whole => {
                     let (to_read, from_read) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                     crate::barriers::record_textures(list, &to_read);
+                    // A colour without the interface tagged as it was made
+                    // rests in another state: read by the pass in this one,
+                    // and back in its own before the present.
+                    let bare_rest = D3D12_RESOURCE_STATES(*bare_rest as i32);
+                    let bare_moved = bare_rest != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    if bare_moved {
+                        list.ResourceBarrier(&[transition(bare, bare_rest, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                    }
                     // The layer's panels go into the interface too, their
                     // rectangles copied from the back buffer they were drawn
                     // on (in COPY_DEST after them, as `to_present` takes it):
@@ -19654,6 +19681,9 @@ impl Host {
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )]);
+                    }
+                    if bare_moved {
+                        list.ResourceBarrier(&[transition(bare, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, bare_rest)]);
                     }
                     crate::barriers::record_textures(list, &from_read);
                     made.map(|texture| (texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32))

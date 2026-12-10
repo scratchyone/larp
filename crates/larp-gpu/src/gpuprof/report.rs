@@ -5,8 +5,22 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-/// Rows each "top" table shows.
+/// Rows each "top" table shows unless `LARP_GPU_PROFILE_TOP` asks for more.
 pub(crate) const TOP: usize = 30;
+/// The most rows `LARP_GPU_PROFILE_TOP` may ask of each "top" table.
+const TOP_MOST: usize = 2000;
+
+/// `LARP_GPU_PROFILE_TOP`: a row count from [`TOP`] to [`TOP_MOST`]
+/// (clamped); unset or not a number keeps [`TOP`].
+fn parse_rows(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).map_or(TOP, |n| n.clamp(TOP, TOP_MOST))
+}
+
+/// Rows each "top" table shows in this run, read once.
+fn rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| parse_rows(std::env::var("LARP_GPU_PROFILE_TOP").ok().as_deref()))
+}
 
 /// What a pipeline's work is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -531,6 +545,11 @@ fn cut(text: &str, width: usize) -> String {
 
 /// The capture as the text the log and `gpu-profile-latest.txt` take.
 pub(crate) fn render(c: &Capture) -> String {
+    render_rows(c, rows())
+}
+
+/// [`render`] with `top` rows in each "top" table.
+fn render_rows(c: &Capture, top: usize) -> String {
     let s = sum(c);
     let total = s.measured_ms;
     let mut o = c.retro.as_ref().map(super::retro::render).unwrap_or_default();
@@ -592,14 +611,14 @@ pub(crate) fn render(c: &Capture) -> String {
     let _ = writeln!(o);
     let _ = writeln!(
         o,
-        "-- Top {TOP} shaders by GPU ms (a stretch's time is credited to every stage of its pipeline, so vs and ps of one draw both carry it) --"
+        "-- Top {top} shaders by GPU ms (a stretch's time is credited to every stage of its pipeline, so vs and ps of one draw both carry it) --"
     );
     let _ = writeln!(
         o,
         "{:>3} {:<5} {:<18} {:>5} {:>7} {:>10} {:>10} {:>7}",
         "#", "stage", "hash", "psos", "calls", "total ms", "avg us", "%"
     );
-    for (i, r) in s.shaders.iter().take(TOP).enumerate() {
+    for (i, r) in s.shaders.iter().take(top).enumerate() {
         let avg = if r.calls > 0 {
             r.ms * 1e3 / r.calls as f64
         } else {
@@ -619,13 +638,13 @@ pub(crate) fn render(c: &Capture) -> String {
         );
     }
     let _ = writeln!(o);
-    let _ = writeln!(o, "-- Top {TOP} pipelines (PSOs) by GPU ms --");
+    let _ = writeln!(o, "-- Top {top} pipelines (PSOs) by GPU ms --");
     let _ = writeln!(
         o,
         "{:>3} {:<8} {:>7} {:>6} {:>10} {:>10} {:>7}  programs",
         "#", "kind", "calls", "runs", "total ms", "avg us", "%"
     );
-    for (i, r) in s.pipelines.iter().take(TOP).enumerate() {
+    for (i, r) in s.pipelines.iter().take(top).enumerate() {
         let avg = if r.calls > 0 {
             r.ms * 1e3 / r.calls as f64
         } else {
@@ -648,14 +667,14 @@ pub(crate) fn render(c: &Capture) -> String {
     let _ = writeln!(o);
     let _ = writeln!(
         o,
-        "-- Top {TOP} individual passes / dispatches by GPU ms --"
+        "-- Top {top} individual passes / dispatches by GPU ms --"
     );
     let _ = writeln!(
         o,
         "{:>3} {:<7} {:<10} {:<40} {:>6} {:>5} {:>9} {:>7}  heaviest pipeline",
         "#", "queue", "category", "pass / work", "calls", "psos", "ms", "%"
     );
-    for (i, r) in s.passes.iter().take(TOP).enumerate() {
+    for (i, r) in s.passes.iter().take(top).enumerate() {
         let category = r.category.map_or("-", |c| match c {
             Category::Graphics => "graphics",
             Category::Mesh => "mesh",
@@ -944,6 +963,37 @@ mod tests {
             .take_while(|l| !l.is_empty())
             .count();
         assert_eq!(shader_rows, TOP);
+    }
+
+    /// `LARP_GPU_PROFILE_TOP` widens every "top" table (to see the title's
+    /// one-dispatch passes under the default cut, e.g. its RT denoisers).
+    #[test]
+    fn profile_rows_parse_clamp_and_widen_every_top_table() {
+        assert_eq!(parse_rows(None), TOP);
+        assert_eq!(parse_rows(Some("")), TOP);
+        assert_eq!(parse_rows(Some("lots")), TOP);
+        assert_eq!(parse_rows(Some("5")), TOP);
+        assert_eq!(parse_rows(Some(" 300 ")), 300);
+        assert_eq!(parse_rows(Some("999999")), TOP_MOST);
+        let c = capture(vec![Run {
+            queue: 0,
+            list: "title",
+            stretches: (0..100u64)
+                .map(|i| dispatch(&format!("c{i:03}"), 1, i * 1000, i * 1000 + i + 1))
+                .collect(),
+        }]);
+        let text = render_rows(&c, 80);
+        let rows_under = |head: &str| {
+            text.lines()
+                .skip_while(|l| !l.starts_with(head))
+                .skip(2)
+                .take_while(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+                .count()
+        };
+        assert_eq!(rows_under("-- Top 80 shaders"), 80);
+        assert_eq!(rows_under("-- Top 80 pipelines"), 80);
+        assert_eq!(rows_under("-- Top 80 individual passes"), 80);
+        assert_eq!(render_rows(&c, TOP), render(&c));
     }
 
     #[test]
