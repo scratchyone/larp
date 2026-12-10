@@ -182,6 +182,113 @@ fn stages_text(us: [u64; STAGES.len()], frames: f64) -> Option<String> {
     ))
 }
 
+/// Parts inside the sends of a submission ([`part`]), timed in every
+/// build so the frame line says where "small send" and "texture send" go.
+#[derive(Clone, Copy)]
+pub(crate) enum Part {
+    PiecesTake,
+    OwnedTake,
+    HeapTake,
+    TilesAhead,
+    CopyRuns,
+    CopyList,
+    CopyRecord,
+    CopyExecute,
+    Retire,
+    Readback,
+    SignalCopies,
+    Tiles,
+    Mips,
+    TexUploads,
+    TexMirrors,
+    TexLinger,
+    Objects,
+}
+
+const PARTS: [&str; 17] = [
+    "pieces take",
+    "owned take",
+    "heap take",
+    "tiles ahead",
+    "copy runs",
+    "copy list",
+    "copy record",
+    "copy close+execute",
+    "retire",
+    "readback list",
+    "signal copies",
+    "tiles",
+    "mips",
+    "texture uploads",
+    "texture mirrors",
+    "texture linger",
+    "objects",
+];
+
+/// Microseconds and entries of each of [`PARTS`] since the last [`parts_line`].
+static PART_US: [AtomicU64; PARTS.len()] = [const { AtomicU64::new(0) }; PARTS.len()];
+static PART_N: [AtomicU64; PARTS.len()] = [const { AtomicU64::new(0) }; PARTS.len()];
+
+/// Counts beside the parts.
+#[derive(Clone, Copy)]
+pub(crate) enum Count {
+    Copies,
+    CopyBytes,
+    CopyLists,
+    Sends,
+}
+const COUNTS: [&str; 4] = ["copies", "copy KB", "copy lists", "owned sends"];
+static COUNT_N: [AtomicU64; COUNTS.len()] = [const { AtomicU64::new(0) }; COUNTS.len()];
+
+pub(crate) fn count(c: Count, n: u64) {
+    COUNT_N[c as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Times a part until it goes.
+#[must_use]
+pub(crate) struct PartTimer(usize, Instant);
+
+impl Drop for PartTimer {
+    fn drop(&mut self) {
+        PART_US[self.0].fetch_add(self.1.elapsed().as_micros() as u64, Ordering::Relaxed);
+        PART_N[self.0].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn part(p: Part) -> PartTimer {
+    PartTimer(p as usize, Instant::now())
+}
+
+/// The frame line's continuation on the sends' parts: ms a frame (entries
+/// a frame), the largest first, then the counts a frame. Takes the sums.
+pub(crate) fn parts_line(frames: f64) -> Option<String> {
+    let frames = frames.max(1.0);
+    let us = PART_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let n = PART_N.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let counts = COUNT_N.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if n.iter().sum::<u64>() == 0 && counts.iter().sum::<u64>() == 0 {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..PARTS.len()).collect();
+    order.sort_by(|&a, &b| us[b].cmp(&us[a]).then(a.cmp(&b)));
+    let parts: Vec<String> = order
+        .into_iter()
+        .filter(|&i| n[i] != 0)
+        .map(|i| format!("{} {:.3} ({:.1})", PARTS[i], us[i] as f64 / 1000.0 / frames, n[i] as f64 / frames))
+        .collect();
+    let counts: Vec<String> = (0..COUNTS.len())
+        .map(|i| {
+            let v = if i == Count::CopyBytes as usize { counts[i] as f64 / 1024.0 } else { counts[i] as f64 };
+            format!("{} {:.1}", COUNTS[i], v / frames)
+        })
+        .collect();
+    Some(format!(
+        "  the sends' parts, ms a frame (times a frame): {}; a frame: {}",
+        parts.join(", "),
+        counts.join(", ")
+    ))
+}
+
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
