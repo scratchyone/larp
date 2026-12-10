@@ -1,0 +1,14 @@
+[package]
+name = "larp-rhi-rec"
+description = "Draw, dispatch, mesh and indirect recording onto the larp-rhi boundary: D3D12 root arguments as push data per bind point, ExecuteIndirect records, indirect counts, and render passes opened and closed as the D3D12 list implies them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-rhi = { path = "../larp-rhi" }
+
+[lints]
+workspace = true

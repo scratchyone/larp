@@ -349,6 +349,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-rhi-rec"
+version = "0.1.0"
+dependencies = [
+ "larp-rhi",
+]
+
+[[package]]
 name = "larp-shader"
 version = "0.1.0"
 dependencies = [
