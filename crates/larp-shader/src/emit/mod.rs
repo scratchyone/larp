@@ -230,6 +230,8 @@ pub fn loop_report() -> bool {
 ///   non-speculative anticipable read-only SRV load hoisting, `select` branch
 ///   fact learning, `legacy_mul` constant-factor guard narrowing, and
 ///   dominator-tree late sinking).
+///   33554432 with 2097152: a read within 16 bytes past a dominating read of
+///   the same view, base and shift is a lane of that read, its mask grown.
 ///   67108864 mesh output counts: a mesh program declares the counts its
 ///   allocation request asks for instead of its maxima, where every thread
 ///   computes the request the same (writes past them are skipped).

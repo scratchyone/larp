@@ -224,6 +224,8 @@ pub const MESH_COUNTS: u32 = 67_108_864;
 /// paths, and a page fault noted again under the same condition is noted
 /// once.
 pub const PAGES: u32 = 134_217_728;
+// Bits 28 (`ROOT_CBV`, opt-in) and 29 (`BARRIER_SCOPE`) are taken by shader
+// work landing next; a new pass takes bit 31.
 /// [`FINITE_MUL`] facts beyond arithmetic: a depth comparison's result
 /// (`sampleCmp*`, channel 0) is in `[0.0, 1.0]` and never NaN, and
 /// `max(x, +0.0)` with its signed-zero fixup maps NaN, `-0.0` and `+0.0` in
@@ -12148,6 +12150,25 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn pass_bits_are_single_distinct_bits() {
+        let passes = [
+            DEAD, FOLD, REUSE, FACTS, LOADS, FIRST, FIXED, COALESCE, WRAP, FINITE_MUL, HOIST, CFG,
+            WAVE_BARRIERS, F16_HW_NEAREST, BIT_ALG, NATIVE_BFE, NATIVE_16BIT, BITCAST_CARRIERS,
+            MINCUT_RETYPE, GUARDED_FUSE, MS_PS_HOT, CS_HOT, MESH_PSO_OPT, MS_PS_REMAT, MS_PS_UNIFORM,
+            WIDEN_LOADS, MESH_COUNTS, PAGES, FINITE_SRC,
+        ];
+        let mut seen = 0u32;
+        for bit in passes {
+            assert_eq!(bit.count_ones(), 1, "{bit:#x} is not one bit");
+            assert_eq!(seen & bit, 0, "{bit:#x} is taken twice");
+            seen |= bit;
+        }
+        assert_eq!(seen, ALL);
+        assert_eq!((CS_HOT, MESH_PSO_OPT), (1 << 21, 1 << 22));
+        assert_eq!((WIDEN_LOADS, MESH_COUNTS, PAGES, FINITE_SRC), (1 << 25, 1 << 26, 1 << 27, 1 << 30));
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum RefKey {
