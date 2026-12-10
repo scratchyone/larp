@@ -114,7 +114,22 @@ impl Enc {
             Kind::Call(o, c) => {
                 let args: Vec<(Ty, String)> = (0..n.args.len()).map(|k| (aty(k), a(k))).collect();
                 let name = format!("dx{o}_{c}_{}_{}", t.name(), args.iter().map(|x| x.0.name()).collect::<Vec<_>>().join("_"));
-                self.uf(&name, &args, t)
+                let v = self.uf(&name, &args, t);
+                // what the analysis assumes of these calls (DXIL spec): FAbs
+                // clears the sign of a non-NaN; Saturate is never NaN, in [0, 1]
+                if let Some((e, s)) = fp_sort(t) {
+                    let x = format!("((_ to_fp {e} {s}) {v})");
+                    match o {
+                        6 => {
+                            let _ = writeln!(self.out, "(assert (or (fp.isNaN {x}) (= ((_ extract {} {}) {v}) #b0)))", w - 1, w - 1);
+                        }
+                        7 => {
+                            let _ = writeln!(self.out, "(assert (and (not (fp.isNaN {x})) (fp.leq {x} ((_ to_fp {e} {s}) RNE 1.0)) (fp.geq {x} (_ -zero {e} {s}))))");
+                        }
+                        _ => {}
+                    }
+                }
+                v
             }
             Kind::Op(o) => {
                 let o = o.as_str();
