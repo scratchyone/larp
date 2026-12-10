@@ -102,15 +102,22 @@ impl List {
     /// refuses one: the list of those placed, and the refused sampler with
     /// its error. A refused sampler may have taken a place, so the ones after
     /// it are not made then.
-    fn prime<E>(
+    fn prime<E>(make: impl FnMut(&Words) -> Result<(), E>) -> (Self, Option<(&'static Words, E)>) {
+        Self::prime_first(TITLE.len(), make)
+    }
+
+    /// [`Self::prime`] of the first `count` of [`TITLE`] only.
+    fn prime_first<E>(
+        count: usize,
         mut make: impl FnMut(&Words) -> Result<(), E>,
     ) -> (Self, Option<(&'static Words, E)>) {
-        for (placed, w) in TITLE.iter().enumerate() {
+        let count = count.min(TITLE.len());
+        for (placed, w) in TITLE[..count].iter().enumerate() {
             if let Err(e) = make(w) {
                 return (Self::primed(placed), Some((w, e)));
             }
         }
-        (Self::primed(TITLE.len()), None)
+        (Self::primed(count), None)
     }
 
     /// The list after [`prime`] placed the first `placed` samplers of
@@ -157,7 +164,7 @@ pub(crate) fn prime(device: &ID3D12Device) {
         return;
     }
     let mut roots = Vec::with_capacity(TITLE.len());
-    let (list, refused) = List::prime(|w| root_with(device, w).map(|root| roots.push(root)));
+    let (list, refused) = List::prime_first(title_count(), |w| root_with(device, w).map(|root| roots.push(root)));
     match refused {
         Some((w, e)) => {
             tracing::warn!(error = %e, sampler = ?w, placed = list.placed, "static samplers: one was refused, the order ends before it this run; pipelines with it or a later one are compiled at every start")
@@ -253,6 +260,15 @@ thread_local! {
 /// not pass the pipeline over for it (`super::manifest`).
 pub(crate) fn take_run_own() -> bool {
     RUN_OWN.replace(false)
+}
+
+/// How many of [`TITLE`] [`prime`] places: all 27 with `LARP_STATIC_SAMPLERS_ALL`
+/// (upstream #3431's two last samplers, whose pipelines are otherwise compiled
+/// at every start), else the 25 listed before it (off by default until an
+/// in-world A/B; a run that places 25 has its own manifest identity).
+fn title_count() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| if larp_core::switch::on("LARP_STATIC_SAMPLERS_ALL") { TITLE.len() } else { 25 })
 }
 
 /// What [`places`] puts in this run's names, for the identity of the
@@ -584,6 +600,25 @@ mod tests {
         }
         assert_eq!(made_now.get(), TITLE.len() - refused);
         assert_eq!(list.samplers, TITLE);
+    }
+
+    /// `LARP_STATIC_SAMPLERS_ALL` off: the first 25 are placed as before
+    /// #3431, the two last ones stay this run's own, and the identity says
+    /// how many were placed, so the two settings never share a manifest.
+    #[test]
+    fn priming_the_first_25_keeps_the_last_two_run_own() {
+        let mut asked = 0;
+        let (mut list, refusal) = List::prime_first(25, |_| {
+            asked += 1;
+            Ok::<(), ()>(())
+        });
+        assert!(refusal.is_none());
+        assert_eq!((asked, list.placed), (25, 25));
+        assert_ne!(list.identity(), List::primed(TITLE.len()).identity());
+        let last = places_in(&mut list, &[sampler(&TITLE[26])], || RUN, |_| ());
+        assert_eq!(last, one(25, true));
+        let (whole, _) = List::prime_first(TITLE.len(), |_| Ok::<(), ()>(()));
+        assert_eq!(whole.placed, TITLE.len());
     }
 
     /// [`List::prime`] gives the driver TITLE in order, stops at the first

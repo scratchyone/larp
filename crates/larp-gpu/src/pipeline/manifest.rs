@@ -113,7 +113,7 @@ const PLACES: [&str; 11] = [
 /// `docs/switches.md`). Moving one to `RUNTIME_ONLY` changes the identity of
 /// every manifest made with it set, so it is a decision, not a tidy-up.
 #[cfg_attr(not(test), allow(dead_code))]
-const MANIFEST_AFFECTING: [&str; 173] = [
+const MANIFEST_AFFECTING: [&str; 174] = [
     "LARP_AFTERMATH",
     "LARP_AFTERMATH_PATH",
     "LARP_ALIAS_POOL_DUMP",
@@ -270,6 +270,7 @@ const MANIFEST_AFFECTING: [&str; 173] = [
     "LARP_SL_HUDLESS_COMPOSE",
     "LARP_SL_TAG_BACKBUFFER",
     "LARP_SPIN_PARK",
+    "LARP_STATIC_SAMPLERS_ALL",
     "LARP_STREAMED_FINAL_CHECK",
     "LARP_STREAMLINE_LOG",
     "LARP_STREAMLINE_VERIFY",
