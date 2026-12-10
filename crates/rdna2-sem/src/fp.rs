@@ -277,8 +277,10 @@ pub fn shr_sticky<B: Bv>(x: &B, n: &B) -> B {
 /// `sig == 0` gives ±0 with `sign`. Overflow follows the rounding mode (∞ or the
 /// largest finite). `den_out` 0 flushes a denormal result to ±0 per [`Tiny`].
 pub fn round_pack<B: Bv>(f: Fmt, sign: &B, exp: &B, sig: &B, c: &Ctl<B>) -> B {
+    // Room for the kept bits, guard, round and a spare: widen on the right (the
+    // top bit keeps its exponent).
+    let sig = if sig.width() < f.m + 4 { sig.zext(f.m + 4).shli(f.m + 4 - sig.width()) } else { sig.clone() };
     let w = sig.width();
-    assert!(w >= f.m + 3, "round_pack needs guard bits");
     // Normalize: top bit to W-1.
     let lz = sig.clz();
     let sig = sig.shl(&lz);
