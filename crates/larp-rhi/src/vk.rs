@@ -1115,7 +1115,11 @@ impl VkDevice {
                 // Square tiles only (D3D12 has one tile size); the largest the card takes.
                 tile: if vrs_image { tile.width.min(tile.height) } else { 0 },
                 rates_4x: has_rate(2, 4) && has_rate(4, 2) && has_rate(4, 4),
-                sum_combiner: fsr_props.fragment_shading_rate_non_trivial_combiner_ops == vk::TRUE,
+                // D3D12's SUM adds log2 sizes, which is a true multiply: VK MUL is one
+                // only with fragmentShadingRateStrictMultiplyCombiner (else it may add
+                // sizes, so 1x1 MUL 1x1 = 2x2).
+                sum_combiner: fsr_props.fragment_shading_rate_non_trivial_combiner_ops == vk::TRUE
+                    && fsr_props.fragment_shading_rate_strict_multiply_combiner == vk::TRUE,
                 image: vrs_image,
             })
         } else {
