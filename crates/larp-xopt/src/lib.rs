@@ -12,4 +12,5 @@ pub mod analyze;
 pub mod layout;
 pub mod pe;
 pub mod rewrite;
+pub mod switch;
 pub mod validate;

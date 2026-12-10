@@ -322,7 +322,9 @@ pub fn plan_layout(pe: &Pe, an: &Analysis, plan: &Plan, text_rva: u32) -> Result
             skipped.push((b, p));
             continue;
         }
-        match emit(pe, f, plan) {
+        // A function with switch tables moves whole: its tables' targets stay in one copy.
+        let whole = Plan { order: Vec::new(), split: false, heat: Default::default() };
+        match emit(pe, f, if an.switches.contains_key(&b) { &whole } else { plan }) {
             Ok(e) => emitted.push(e),
             Err(why) => skipped.push((b, why)),
         }
@@ -366,6 +368,7 @@ pub fn plan_layout(pe: &Pe, an: &Analysis, plan: &Plan, text_rva: u32) -> Result
         }
         t
     };
+    let tables = crate::switch::place_tables(&an.switches, emitted.iter().map(|e| e.begin), &mut at);
     let mut text = vec![0xCCu8; (at - text_rva) as usize];
     let mut new_entries = Vec::new();
     let mut unwind_next = unwind_at;
@@ -397,6 +400,7 @@ pub fn plan_layout(pe: &Pe, an: &Analysis, plan: &Plan, text_rva: u32) -> Result
                 text[o + fx.at..o + fx.at + 4].copy_from_slice(&(disp as i32).to_le_bytes());
             }
         }
+        crate::switch::emit(pe, &an.switches, e.begin, &|ip| where_.get(&ip).copied(), &tables, &mut text, text_rva)?;
         let unwind = an.funcs[an.by_begin[&e.begin]].rf.unwind;
         let primary = RuntimeFunction { begin: hot_at[k], end: hot_at[k] + e.hot.bytes.len() as u32, unwind };
         new_entries.push(primary);

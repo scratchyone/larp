@@ -13,6 +13,16 @@
 //!    in place of its old one (whose bytes are now `jmp new`). So for any
 //!    state, both run the same operations on the same data, and differ only
 //!    in RIP values and the return addresses `call` pushes.
+//!    An indirect jump must go through a switch table that `switch` recovers
+//!    afresh from each image (the old function in the old image, the moved
+//!    one in the new image): both have the same number of entries and the
+//!    same kind, entry k's old and new targets are paired like any branch,
+//!    the instructions that prove the index bound, load the table and name
+//!    it are paired instructions, and the only instructions allowed to
+//!    differ are those that name the table, by naming the new copy, which
+//!    lies in a new read-only section. Recovery itself proves that the
+//!    values that differ as a result (the table address, entries, the jump
+//!    target and the flags of its `add`) are read by nothing else.
 //! 2. **Prolog.** Every instruction in the unwind data's prolog lies at the
 //!    same offset from the entry, and the new exception directory names the
 //!    new range with the original unwind data, so stack unwinding (and so
@@ -29,6 +39,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Result, bail};
 use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
 
+use crate::switch;
 use crate::pe::{DIR_EXCEPTION, Pe, RuntimeFunction, UNW_CHAININFO};
 
 pub struct Report {
@@ -160,6 +171,13 @@ pub fn validate_with(old: &Pe, new: &Pe, extra: Option<&[RuntimeFunction]>) -> R
         let mut pair: HashMap<u64, u64> = HashMap::new();
         let mut work = vec![(olo, nlo)];
         let mut fail = None;
+        let mut tables = match switch::Pairing::new(old, new, rf.begin, rf.end, nb, extra.unwrap_or(&[])) {
+            Ok(t) => t,
+            Err(e) => {
+                failures.push(format!("function {ob:#x}: {e}"));
+                continue;
+            }
+        };
         while let Some((o, n)) = work.pop() {
             let (o, n) = (resolve(old, o), resolve(new, n));
             if o < olo || o >= ohi {
@@ -204,15 +222,27 @@ pub fn validate_with(old: &Pe, new: &Pe, extra: Option<&[RuntimeFunction]>) -> R
                 }
                 continue;
             }
-            if io != inn {
+            if io != inn && !tables.same_but_table(&io, &inn) {
                 fail = Some(format!("{o:#x}: {:?} differs from {:?} at {n:#x}", io.code(), inn.code()));
                 break;
             }
             match io.flow_control() {
+                FlowControl::IndirectBranch if !io.is_ip_rel_memory_operand() => match tables.targets(&io, &inn) {
+                    Ok(v) => work.extend(v),
+                    Err(e) => {
+                        fail = Some(e);
+                        break;
+                    }
+                },
                 FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Exception => {}
                 FlowControl::Interrupt if matches!(io.code(), Code::Int3 | Code::Int_imm8) => {}
                 _ => work.push((io.next_ip(), inn.next_ip())),
             }
+        }
+        if fail.is_none()
+            && let Err(e) = tables.finish(&pair, new, old.sections.len())
+        {
+            fail = Some(e);
         }
         if fail.is_none() {
             if let Some(u) = old.unwind(rf.unwind) {

@@ -1,6 +1,6 @@
 //! xopt: an exact, profile-guided layout optimiser for x86-64 PE images.
 //!
-//!   xopt scan <image> [--pin <file>] [--profile <prof.json>]
+//!   xopt scan <image> [--pin <file>] [--profile <prof.json>] [--switches]
 //!   xopt layout <image> --out <new> [--profile <prof.json>] [--pin <file>] [--order hot|reverse|all]
 //!   xopt validate <old> <new>
 //!
@@ -79,6 +79,22 @@ fn main() -> Result<()> {
                 total.2 += w;
             }
             println!("{} functions, {} bytes of code in them, {} relocations", total.0, total.1, an.relocs.len());
+            if args.iter().any(|a| a == "--switches") {
+                let mut v: Vec<_> = an.switches.iter().flat_map(|(b, s)| s.iter().map(move |s| (*b, s))).collect();
+                v.sort_by_key(|(b, s)| (*b, s.jmp));
+                for (b, s) in v {
+                    println!(
+                        "  switch func {b:#x} jmp {:#x} table {:#x} entries {} {} {} guards {:x?} index {:x?}",
+                        s.jmp,
+                        s.table,
+                        s.entries,
+                        if s.signed { "rel" } else { "rva" },
+                        if s.source.is_lea() { "lea" } else { "disp" },
+                        s.guards,
+                        s.index_table
+                    );
+                }
+            }
             for s in &pe.sections {
                 println!("  section {:8} va {:#010x} vsize {:#x} raw {:#x} chars {:#x}", s.name, s.va, s.vsize, s.rsize, s.chars);
             }
