@@ -275,21 +275,28 @@ fn midir_passes_run_on_the_emitted_body() {
 }
 
 /// T2's `facts_native`: a min/max whose fixup its facts discharged is emitted bare (no
-/// reference lowering needed); without the mark it needs the reference's (NoEnv here:
-/// falls back).
+/// reference lowering needed); without the mark it is the reference's own lowering of
+/// `v_max_f32`, with the signed-zero order (more instructions).
 #[test]
 fn discharged_min_max_emit_bare() {
     let mut b = B::new();
-    let x = b.kf(1.5);
-    let y = b.kf(2.5);
+    let lane = b.op(Op::LaneId, Ty::I32, &[]);
+    let x = b.op(Op::IToF { signed: false }, Ty::F32, &[lane]);
+    let k = b.kf(-2.5);
+    let y = b.op(Op::FAdd, Ty::F32, &[x, k]);
     let m = b.op(Op::FMax { ieee: true }, Ty::F32, &[x, y]);
     let mut f = b.finish();
     let c = reference_container();
-    assert!(candidate_alu(&c, f.clone(), At::AfterCleanUp, None).is_err());
+    // Unmarked: the reference's own form (lower.rs `max_min`, DXIL max plus the ±0 order).
+    let full = candidate_alu(&c, f.clone(), At::AfterCleanUp, None).expect("candidate");
+    assert_eq!(full.verified, Ok(()));
+    assert_eq!(full.emit.discharged, 0);
+    assert!(full.emit.rules.contains(&larp_decomp::emit_dxil::Rule::FMinMaxReference));
     f.facts_native.insert(m);
     let cand = candidate_alu(&c, f, At::AfterCleanUp, None).expect("candidate");
     assert_eq!(cand.verified, Ok(()));
     assert_eq!(cand.emit.discharged, 1);
+    assert!(cand.emit.insts < full.emit.insts, "{} vs {}", cand.emit.insts, full.emit.insts);
 }
 
 /// `v_cvt_[iu]32_f32` emits as the reference lowers it: one `fpto[su]i` (D3D's conversion
@@ -308,4 +315,63 @@ fn float_to_int_is_one_conversion() {
         candidate_alu(&reference_container(), b.finish(), At::AfterCleanUp, None).expect("candidate").emit.insts
     };
     assert_eq!(emitted(true), emitted(false) + 2);
+}
+
+/// `ReadFirstWhere` (the wave's value of a scalar after a divergent join): the lowest
+/// active lane with the condition, then its value; verified, wave ops declared.
+#[test]
+fn read_first_where_emits_and_verifies() {
+    let mut b = B::new();
+    let one = b.k32(1);
+    let lane = b.op(Op::LaneId, Ty::I32, &[]);
+    let odd = b.op(Op::And, Ty::I32, &[lane, one]);
+    let zero = b.k32(0);
+    let c = b.op(Op::ICmp(Cc::Ne), Ty::I1, &[odd, zero]);
+    let x = b.op(Op::IAdd, Ty::I32, &[lane, one]);
+    let w = b.op(Op::ReadFirstWhere, Ty::I32, &[c, x]);
+    let f = b.op(Op::Bitcast, Ty::F32, &[x]);
+    let wf = b.op(Op::ReadFirstWhere, Ty::F32, &[c, f]);
+    let wb = b.op(Op::ReadFirstWhere, Ty::I1, &[c, c]);
+    let back = b.op(Op::Bitcast, Ty::I32, &[wf]);
+    let s = b.op(Op::Select, Ty::I32, &[wb, w, back]);
+    let v = b.f.new_var(Ty::I32, VarKind::Flag);
+    b.void(Op::VarSet(v), &[s]);
+    let cand = candidate_alu(&reference_container(), b.finish(), At::AfterCleanUp, None).expect("candidate");
+    assert_eq!(cand.verified, Ok(()));
+    assert!(cand.emit.wave_ops);
+}
+
+/// An environment that gives every loop the reference's iteration limit.
+struct Limited(u32, bool);
+
+impl larp_decomp::emit_dxil::Env for Limited {
+    fn emit(
+        &mut self,
+        _: &mut larp_decomp::emit_dxil::Emitter<'_, '_>,
+        inst: &Inst,
+        _: &[Vec<larp_shader::emit::decomp_bridge::Val>],
+    ) -> larp_decomp::emit_dxil::Result<Vec<larp_shader::emit::decomp_bridge::Val>> {
+        Err(larp_decomp::emit_dxil::EmitError::Env(format!("{:?}", inst.op)))
+    }
+    fn loop_limit(&mut self, _: &std::collections::BTreeSet<u32>) -> larp_decomp::emit_dxil::Result<Option<(u32, bool)>> {
+        Ok(Some((self.0, self.1)))
+    }
+}
+
+/// A loop the reference limits gets the same counter: a phi, an add and an unsigned
+/// compare on the back edge, and one shared block the stopped lanes leave through (a
+/// discard first where the program is a pixel one); verified.
+#[test]
+fn loop_limit_counts_the_back_edge() {
+    let c = reference_container();
+    let plain = larp_decomp::candidate::candidate(&c, alu_program(), At::AfterCleanUp, None, Box::new(larp_decomp::emit_dxil::NoEnv))
+        .expect("candidate");
+    for (discards, more) in [(false, 4), (true, 5)] {
+        let limited = larp_decomp::candidate::candidate(&c, alu_program(), At::AfterCleanUp, None, Box::new(Limited(128, discards)))
+            .expect("candidate");
+        assert_eq!(limited.verified, Ok(()));
+        assert!(limited.emit.rules.contains(&larp_decomp::emit_dxil::Rule::LoopLimit));
+        // phi, add, icmp; the abort block's return (and its discard)
+        assert_eq!(limited.emit.insts, plain.emit.insts + more, "discards {discards}");
+    }
 }

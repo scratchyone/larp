@@ -155,6 +155,13 @@ pub trait Env {
     /// Emit `inst` (whose args are already emitted, `args[i]` the elements of arg i) and
     /// return the elements of its result (empty for void).
     fn emit(&mut self, e: &mut Emitter<'_, '_>, inst: &Inst, args: &[Vec<Val>]) -> Result<Vec<Val>>;
+    /// Forgets what an abandoned emission attempt copied.
+    fn reset(&mut self) {}
+    /// Whether the emitter may make values of scalar `s` (a 16- or 64-bit type the
+    /// reference's code has none of would add a feature flag): yes by default.
+    fn type_ok(&self, _s: Scalar) -> bool {
+        true
+    }
     /// Code the body starts with (the reference's prologue effects); none by default.
     fn prologue(&mut self, _: &mut Emitter<'_, '_>) -> Result<()> {
         Ok(())
@@ -192,6 +199,8 @@ pub struct EmitStats {
     /// Whether the code uses wave or quad ops (the container's feature flags must then
     /// declare them; see [`emit`]).
     pub wave_ops: bool,
+    /// Variables left unresolved (set from values only the reference's effects read).
+    pub unresolved_vars: usize,
 }
 
 struct LoopCtx {
@@ -226,6 +235,10 @@ pub struct Emitter<'b, 'm> {
     abort: Option<usize>,
     /// The program has a kill (its branch conditions are in the invariant slice).
     has_kill: bool,
+    /// Variables set from unresolved values: their reads are unresolved too.
+    poison_vars: BTreeMap<u32, EmitError>,
+    /// A variable this attempt found set from an unresolved value.
+    want_poison: Option<(u32, EmitError)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -685,6 +698,28 @@ impl<'b, 'm> Emitter<'b, 'm> {
     // ---- instructions ----
 
     fn inst(&mut self, i: &Inst, env: &mut dyn Env) -> Result<()> {
+        if let (Op::VarGet(var), Some(d)) = (&i.op, i.dst)
+            && let Some(why) = self.poison_vars.get(&var.0).cloned()
+        {
+            self.poisoned.insert(d.0, why);
+            let t = self.scalar_ty(i.ty.scalar);
+            let u = self.undef_of(t);
+            let slot = d.0 as usize;
+            if self.vals.len() <= slot {
+                self.vals.resize(slot + 1, None);
+            }
+            self.vals[slot] = Some(vec![u; usize::from(i.ty.lanes.max(1))]);
+            return Ok(());
+        }
+        if let Op::VarSet(var) = i.op
+            && let Some(why) = i.args.iter().find_map(|a| self.poisoned.get(&a.0)).cloned()
+        {
+            if self.poison_vars.contains_key(&var.0) {
+                return Ok(());
+            }
+            self.want_poison = Some((var.0, why.clone()));
+            return Err(why.read_by("VarSet"));
+        }
         let to_env = goes_to_env(&i.op);
         let mut args = Vec::with_capacity(i.args.len());
         for &a in &i.args {
@@ -728,7 +763,11 @@ impl<'b, 'm> Emitter<'b, 'm> {
             // A value the environment cannot give stays unresolved until something other
             // than the environment reads it (the environment's splices read the reference's
             // operands, not these): a descriptor dword the reference turned into a handle.
-            Err(why) if (to_env || reference_first(&i.op)) && !i.op.has_effect() && i.dst.is_some() => {
+            Err(why)
+                if !i.op.has_effect()
+                    && i.dst.is_some()
+                    && (to_env || reference_first(&i.op) || matches!(why, EmitError::Unsupported(_))) =>
+            {
                 let d = i.dst.unwrap();
                 self.poisoned.insert(d.0, why);
                 let t = self.scalar_ty(i.ty.scalar);
@@ -796,6 +835,11 @@ impl<'b, 'm> Emitter<'b, 'm> {
             *self.stats.native_isa_ops.entry(crate::splice::op_name(&i.op)).or_default() += 1;
         }
         let s = i.ty.scalar;
+        if i.dst.is_some() && !env.type_ok(s) {
+            // The reference keeps this in 32-bit dwords: left unresolved, so the dword the
+            // lift tied a machine value to comes whole from the reference.
+            return Err(EmitError::Unsupported(format!("a {s:?} value the reference keeps in dwords")));
+        }
         let n = usize::from(i.ty.lanes.max(1));
         let need = |k: usize| -> Result<()> {
             if a.len() < k {
@@ -1837,35 +1881,52 @@ fn ipred(cc: Cc) -> Option<u8> {
 /// Emits `f` as the new body of `main` behind `br`, resolving machine-model ops through
 /// `env`. On error the module is left untouched.
 pub fn emit(f: &Function, br: &mut Bridge<'_>, env: &mut dyn Env) -> Result<EmitStats> {
-    let mut e = Emitter {
-        br,
-        insts: Vec::new(),
-        blocks: vec![BlockDef::default()],
-        cur: Some(0),
-        vals: vec![None; f.values.len()],
-        defs: Defs::new(),
-        loops: Vec::new(),
-        func: f as *const Function,
-        stats: EmitStats::default(),
-        tys: BTreeMap::new(),
-        poisoned: BTreeMap::new(),
-        abort: None,
-        has_kill: has_kill(&f.body),
-    };
-    env.prologue(&mut e)?;
-    e.regions(&f.body, env)?;
-    e.terminate(TermDef::Ret);
-    // Blocks nothing reaches (a loop exit no break takes) end in a return.
-    for b in &mut e.blocks {
-        if b.term.is_none() {
-            b.term = Some(TermDef::Ret);
+    // A variable set from an unresolved value is itself unresolved (its reads too); found
+    // one at a time, each found one restarts the emission with it known.
+    let mut poison_vars: BTreeMap<u32, EmitError> = BTreeMap::new();
+    loop {
+        env.reset();
+        let mut e = Emitter {
+            br: &mut *br,
+            insts: Vec::new(),
+            blocks: vec![BlockDef::default()],
+            cur: Some(0),
+            vals: vec![None; f.values.len()],
+            defs: Defs::new(),
+            loops: Vec::new(),
+            func: f as *const Function,
+            stats: EmitStats::default(),
+            tys: BTreeMap::new(),
+            poisoned: BTreeMap::new(),
+            abort: None,
+            has_kill: has_kill(&f.body),
+            poison_vars: poison_vars.clone(),
+            want_poison: None,
+        };
+        let r = env.prologue(&mut e).and_then(|_| e.regions(&f.body, env));
+        if let Err(err) = r {
+            match e.want_poison.take() {
+                Some((var, why)) if poison_vars.len() < 64 && !poison_vars.contains_key(&var) => {
+                    poison_vars.insert(var, why);
+                    continue;
+                }
+                _ => return Err(err),
+            }
         }
+        e.terminate(TermDef::Ret);
+        // Blocks nothing reaches (a loop exit no break takes) end in a return.
+        for b in &mut e.blocks {
+            if b.term.is_none() {
+                b.term = Some(TermDef::Ret);
+            }
+        }
+        let Emitter { insts, blocks, mut stats, br: b, .. } = e;
+        stats.insts = insts.len() + blocks.len();
+        stats.blocks = blocks.len();
+        stats.unresolved_vars = poison_vars.len();
+        b.replace_code(insts, blocks);
+        return Ok(stats);
     }
-    let Emitter { insts, blocks, mut stats, br, .. } = e;
-    stats.insts = insts.len() + blocks.len();
-    stats.blocks = blocks.len();
-    br.replace_code(insts, blocks);
-    Ok(stats)
 }
 
 fn has_kill(rs: &[Region]) -> bool {
