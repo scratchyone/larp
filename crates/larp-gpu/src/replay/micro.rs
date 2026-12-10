@@ -60,6 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::core::Interface as _;
 
 use super::card::{self, Key, Sink};
 use crate::host::HostList;
