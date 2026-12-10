@@ -42,7 +42,7 @@ fn main() {
     let mut out = std::fs::File::create(&a[3]).unwrap();
     writeln!(
         out,
-        "hash,stage,dxil_bytes,insts,blocks,peak,guards,laned,regions,factors,fast_before,fast_after,fast_before_alu,fast_after_alu,skip_const,skip_unprofitable,unmatched,total_before,total_after,fast_path,error"
+        "hash,stage,dxil_bytes,insts,blocks,peak,guards,laned,regions,factors,fast_before,fast_after,fast_before_alu,fast_after_alu,skip_const,skip_unprofitable,unmatched,total_before,total_after,fast_path,total_before_alu,total_after_alu,fast_path_alu,error"
     )
     .unwrap();
     let mut seen = HashSet::new();
@@ -63,7 +63,7 @@ fn main() {
                 }
                 writeln!(
                     out,
-                    "{h},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
+                    "{h},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
                     hs.stage,
                     hs.dxil.len(),
                     s.insts,
@@ -82,7 +82,10 @@ fn main() {
                     k.unmatched,
                     k.total_before,
                     k.total_after,
-                    k.fast_path
+                    k.fast_path,
+                    k.total_before_alu,
+                    k.total_after_alu,
+                    k.fast_path_alu
                 )
                 .unwrap();
             }

@@ -56,6 +56,10 @@ pub struct LaneCounts {
     pub total_before: u32,
     pub total_after: u32,
     pub fast_path: u32,
+    /// The same three without bitcasts (no instruction on the GPU).
+    pub total_before_alu: u32,
+    pub total_after_alu: u32,
+    pub fast_path_alu: u32,
 }
 
 thread_local! {
@@ -240,8 +244,10 @@ impl Module {
         if changed {
             self.drop_dead_insts();
         }
-        counts.total_after = body_count(self, &HashSet::new());
-        counts.fast_path = body_count(self, &slows);
+        counts.total_after = body_count(self, &HashSet::new(), false);
+        counts.fast_path = body_count(self, &slows, false);
+        counts.total_after_alu = body_count(self, &HashSet::new(), true);
+        counts.fast_path_alu = body_count(self, &slows, true);
         LAST.set(Some(counts));
         changed
     }
@@ -329,7 +335,6 @@ impl Module {
         // Guard conditions read only by guards of this block (laned now or in a later round) or
         // each other die once those guards are laned: the slow side reads clones of them.
         let laned_set: HashSet<u32> = laned.iter().copied().collect();
-        let block_guards: HashSet<u32> = guards.keys().copied().collect();
         let mut cond: HashSet<u32> = cond_nodes
             .iter()
             .copied()
