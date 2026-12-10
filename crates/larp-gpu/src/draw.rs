@@ -11347,14 +11347,13 @@ mod command_bench {
         // material now and then, the per-draw constants every draw.
         let base = rng.below(w.graphics.len() as u64) as usize;
         let mut draw = [0u32; DRAW_WORDS];
-        let mut material = [0u32; MATERIAL_WORDS];
         for d in 0..draws {
             if d % 4 == 0 {
                 let p = w.graphics[(base + rng.below(24) as usize) % w.graphics.len()];
                 with(&mut |s| s.set_pipeline(p));
             }
             if d % 8 == 0 {
-                material = [rng.next() as u32, rng.next() as u32, 0, 1];
+                let material: [u32; MATERIAL_WORDS] = [rng.next() as u32, rng.next() as u32, 0, 1];
                 with(&mut |s| s.set_constants(false, 3, &material, 0));
             }
             draw[0] = d as u32;
@@ -11380,25 +11379,29 @@ mod command_bench {
             let v = (0..n).map(|k| (k, record(w, k, draws, dispatches))).collect();
             return finish(t0.elapsed(), v);
         }
-        let barrier = std::sync::Barrier::new(threads + 1);
+        // Each thread times its own lists from the moment all have started:
+        // the frame runs from the first start to the last end.
+        let barrier = std::sync::Barrier::new(threads);
         let out = std::sync::Mutex::new(Vec::with_capacity(n));
-        let mut took = std::time::Duration::ZERO;
+        let spans = std::sync::Mutex::new(Vec::with_capacity(threads));
         std::thread::scope(|scope| {
             for t in 0..threads {
-                let (barrier, out) = (&barrier, &out);
+                let (barrier, out, spans) = (&barrier, &out, &spans);
                 scope.spawn(move || {
                     barrier.wait();
+                    let t0 = std::time::Instant::now();
                     let mine: Vec<_> =
                         (t..n).step_by(threads).map(|k| (k, record(w, k, draws, dispatches))).collect();
-                    barrier.wait();
+                    let t1 = std::time::Instant::now();
+                    spans.lock().unwrap().push((t0, t1));
                     out.lock().unwrap().extend(mine);
                 });
             }
-            barrier.wait();
-            let t0 = std::time::Instant::now();
-            barrier.wait();
-            took = t0.elapsed();
         });
+        let spans = spans.into_inner().unwrap();
+        let first = spans.iter().map(|s| s.0).min().unwrap();
+        let last = spans.iter().map(|s| s.1).max().unwrap();
+        let took = last - first;
         let v = out.into_inner().unwrap();
         finish(took, v)
     }
@@ -11433,6 +11436,60 @@ mod command_bench {
         (ns[0], ns[ns.len() / 2], fp, calls)
     }
 
+    /// What the title list's state lock (`crate::list::with_state`, taken at
+    /// every list call) costs uncontended, per lock and unlock.
+    #[test]
+    #[ignore = "benchmark"]
+    fn state_lock_per_call() {
+        let m = std::sync::Mutex::new(0u64);
+        let n = 4_000_000u64;
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            for i in 0..n {
+                *m.lock().unwrap_or_else(|e| e.into_inner()) += std::hint::black_box(i);
+            }
+            best = best.min(t0.elapsed().as_nanos() as f64 / n as f64);
+        }
+        println!("BENCH state lock: {best:.2} ns per uncontended lock and unlock ({})", m.into_inner().unwrap());
+    }
+
+    /// What a reference count every recording thread takes and lets go at
+    /// every draw costs (a host pipeline's or the constants ring's copy
+    /// cloned out of a shared slot), against one each thread keeps to
+    /// itself: ns per clone and drop, on `threads` threads at once.
+    #[test]
+    #[ignore = "benchmark"]
+    fn shared_count_per_draw() {
+        let n = 2_000_000u64;
+        for threads in [1usize, 2, 4, 6] {
+            for shared in [false, true] {
+                let one = Arc::new(0u64);
+                let barrier = std::sync::Barrier::new(threads);
+                let took: Vec<f64> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..threads)
+                        .map(|_| {
+                            let (one, barrier) = (&one, &barrier);
+                            scope.spawn(move || {
+                                let own = Arc::new(0u64);
+                                let a = if shared { one } else { &own };
+                                barrier.wait();
+                                let t0 = std::time::Instant::now();
+                                for _ in 0..n {
+                                    drop(std::hint::black_box(Arc::clone(a)));
+                                }
+                                t0.elapsed().as_nanos() as f64 / n as f64
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                let worst = took.iter().copied().fold(0.0, f64::max);
+                println!("BENCH count threads={threads} shared={shared}: {worst:.2} ns per clone and drop");
+            }
+        }
+    }
+
     /// 200 lists a frame: 10,000 draws over 512 graphics pipelines and 3,000
     /// dispatches over 128 compute pipelines (50 and 15 a list), on 1 and 6
     /// recording threads. Prints ns per draw and per dispatch and the
@@ -11442,7 +11499,11 @@ mod command_bench {
     fn command_stream_10k_draws_3k_dispatches() {
         let w = workload(512, 128, 200);
         let reps = std::env::var("LARP_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
-        for threads in [1, 6] {
+        let threads: Vec<usize> = std::env::var("LARP_BENCH_THREADS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|t| t.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![1, 6]);
+        for threads in threads {
             let (best, median, fp, calls) = measure(&w, threads, 50, 15, reps);
             println!(
                 "BENCH mixed threads={threads}: {best:.1} ns/command best, {median:.1} median ({:.3} ms best per frame of 13,000); stream {fp:016x}, {calls} host calls",
