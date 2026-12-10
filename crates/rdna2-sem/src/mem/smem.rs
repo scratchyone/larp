@@ -31,10 +31,14 @@ pub fn names() -> Vec<String> {
 
 /// The byte address of dword `i` of an SMEM load, and whether it is out of range.
 ///
-/// `s_load`: (SGPR pair + offset) & ~3. `s_buffer_load`: (V#.base + offset) & ~3,
-/// range-checked per [`SmemOob`]. `offset` is the instruction's signed 21-bit
-/// offset plus `soffset` (an SGPR or M0, unsigned; pass 0 for none), 32 bits wide,
-/// then extended: the immediate sign-extends, the SGPR zero-extends.
+/// Measured on gfx1030 (Leonida tests/semantic/test_scalar_mem_smem.py,
+/// SmemHardwareRuleTests), refining the guide's "two LSBs ignored": the base,
+/// `soffset` and the immediate each lose their two low bits before they are added:
+/// `off = (soffset & ~3) + (imm & ~3)`, dword `i` at `(base & ~3) + off + 4i` (64-bit;
+/// the immediate is a signed 21-bit value, `soffset` unsigned; pass 0 for none).
+/// `s_buffer_load` dword `i` is out of range (reads 0, nothing read) when
+/// `off + 4i + 4 > limit`, `limit` = num_records × stride, or num_records when the
+/// stride is 0 ([`SmemOob::ZeroPastLimit`]).
 pub fn address<B: Bv>(
     buf: bool,
     base: &[B],
@@ -44,17 +48,15 @@ pub fn address<B: Bv>(
     p: SmemOob,
 ) -> (B, B) {
     let w = 64;
-    let imm = B::lit(w, inst_offset as i64 as u128 & crate::bv::mask(w));
-    let off = imm.add(&soffset.zext(w));
+    let m = !3u128 & crate::bv::mask(w);
+    let imm = B::lit(w, (inst_offset as i64 as u128) & m);
+    let off = imm.add(&soffset.zext(w).andi(m));
     let base64 = if buf {
         base[1].extract(15, 0).concat(&base[0]).zext(w)
     } else {
         base[1].concat(&base[0])
     };
-    let a = base64
-        .add(&off)
-        .andi(!3u128 & crate::bv::mask(w))
-        .addi(4 * i as u128);
+    let a = base64.andi(m).add(&off).addi(4 * i as u128);
     if !buf {
         return (a, B::f());
     }
@@ -64,8 +66,7 @@ pub fn address<B: Bv>(
             let stride = base[1].extract(29, 16).zext(w);
             let nr = base[2].zext(w);
             let limit = B::ite(&stride.is_zero(), &nr, &nr.mul(&stride));
-            let o = off.andi(!3u128 & crate::bv::mask(w)).addi(4 * i as u128);
-            o.uge(&limit)
+            off.addi(4 * i as u128 + 4).ugt(&limit)
         }
     };
     (a, oob)

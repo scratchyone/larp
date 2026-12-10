@@ -6,10 +6,22 @@
 //! (11 bits) lowest and Z (10 bits) highest (Mesa maps DXGI R11G11B10 to it).
 //!
 //! The guide gives the formats but not the rounding of the conversions. The rules
-//! here are the D3D ones, each a [`super::Policy`] knob where hardware could differ:
-//! UNORM/SNORM to float is the correctly rounded quotient (computed exactly from
-//! the repeating binary fraction c/(2^n−1)); float to UNORM/SNORM clamps, sends NaN
-//! to 0 and rounds the exact product to nearest even.
+//! here are the ones measured on RDNA2 (gfx1036, gfx1031) and RDNA3.5 (gfx1150) by
+//! the Leonida project (docs/buffer_formats.md and tests/semantic/test_buffer_*;
+//! facts only, no code taken):
+//! - UNORM/SNORM to float (f32, and f16 for d16): the correctly rounded quotient,
+//!   rounded once (computed here exactly from the repeating binary fraction
+//!   c/(2^n−1)); the most negative SNORM code is −1.
+//! - USCALED/SSCALED loads: the integer as a float. Stores convert them as UNORM/SNORM.
+//! - Float to UNORM/SNORM stores: NaN → 0, clamp, the exact product rounded to
+//!   nearest even, except a 2-bit SNORM field, where a half rounds away from zero.
+//! - UINT/SINT stores and d16 loads saturate.
+//! - Narrowing to f16 (16_FLOAT stores, d16 loads of 32-bit floats) and to the
+//!   unsigned 11/10-bit floats: toward zero, a finite overflow gives the largest
+//!   finite value, infinities stay, a NaN keeps its sign (not for the unsigned
+//!   floats) and its top payload bits, or payload 1 when those are 0; unsigned floats
+//!   store 0 for every negative value, −0 and −∞.
+//! - Widening half and small floats: exact; a NaN keeps sign and payload, not quieted.
 
 use super::{IntNarrow, Policy};
 use crate::bv::{Bv, mask};
@@ -209,7 +221,14 @@ pub fn float_to_unorm<B: Bv>(fin: Fmt, x: &B, n: u32) -> B {
 pub fn float_to_snorm<B: Bv>(fin: Fmt, x: &B, n: u32) -> B {
     let s = fp::sign(fin, x);
     let a = fp::abs(fin, x);
-    let mag = float_to_unorm(fin, &a, n - 1).zext(n);
+    let mag = if n == 2 {
+        // Measured: the 2-bit field rounds a half away from zero (|x| ≥ 0.5 → 1).
+        let half = B::lit(fin.w(), ((fin.bias() - 1) as u128) << fin.m);
+        let a = fp::flush_in(fin, &a, &B::t());
+        a.uge(&half).zext(n)
+    } else {
+        float_to_unorm(fin, &a, n - 1).zext(n)
+    };
     let r = B::ite(&s, &mag.neg(), &mag);
     B::ite(&fp::is_nan(fin, x), &B::zero(n), &r)
 }
@@ -237,6 +256,28 @@ fn narrow_int<B: Bv>(x: &B, n: u32, signed: bool, p: IntNarrow) -> B {
     }
 }
 
+/// Exact widening of a float field (signed format `from`) to `to`; a NaN keeps its
+/// sign and payload (shifted up) and is not quieted.
+fn widen<B: Bv>(from: Fmt, to: Fmt, x: &B) -> B {
+    let mut c: Ctl<B> = ctl();
+    c.ieee = B::f();
+    let r = fp::convert(from, to, x, &c);
+    let pay = fp::man(from, x).zext(to.m).shli(to.m - from.m);
+    let nan = fp::sign(from, x).concat(&B::ones(to.e)).concat(&pay);
+    B::ite(&fp::is_nan(from, x), &nan, &r)
+}
+
+/// Narrowing toward zero with saturation (finite overflow → largest finite); a NaN
+/// keeps sign and top payload bits, or payload 1 when those are all zero.
+fn narrow<B: Bv>(from: Fmt, to: Fmt, x: &B) -> B {
+    let c: Ctl<B> = ctl::<B>().with_round(fp::rm::RTZ);
+    let r = fp::convert(from, to, x, &c);
+    let top = fp::man(from, x).extract(from.m - 1, from.m - to.m);
+    let top = B::ite(&top.is_zero(), &B::lit(to.m, 1), &top);
+    let nan = fp::sign(from, x).concat(&B::ones(to.e)).concat(&top);
+    B::ite(&fp::is_nan(from, x), &nan, &r)
+}
+
 /// One memory field to a VGPR component: 32 bits, or 16 with `d16`.
 fn decode_field<B: Bv>(num: Num, v: &B, d16: bool, p: &Policy) -> B {
     let n = v.width();
@@ -251,10 +292,10 @@ fn decode_field<B: Bv>(num: Num, v: &B, d16: bool, p: &Policy) -> B {
         Num::Sint => narrow_int(v, ow, true, p.int_narrow),
         Num::Float => match n {
             32 if !d16 => v.clone(),
-            32 => fp::convert(F32, F16, v, &ctl()),
+            32 => narrow(F32, F16, v),
             16 if d16 => v.clone(),
-            16 => fp::convert(F16, F32, v, &ctl()),
-            10 | 11 => fp::convert(small_float(n), of, &B::f().concat(v), &ctl()),
+            16 => widen(F16, F32, v),
+            10 | 11 => widen(small_float(n), of, &B::f().concat(v)),
             _ => unreachable!("float field of {n} bits"),
         },
     }
@@ -266,20 +307,22 @@ fn encode_field<B: Bv>(num: Num, v: &B, n: u32, d16: bool, p: &Policy) -> B {
     match num {
         Num::Unorm => float_to_unorm(inf, v, n),
         Num::Snorm => float_to_snorm(inf, v, n),
-        Num::Uscaled => fp::to_int(inf, v, n, false, &ctl()),
-        Num::Sscaled => fp::to_int(inf, v, n, true, &ctl()),
+        // Measured: a SCALED store converts as NORM (it does not undo the load's
+        // "not divided").
+        Num::Uscaled => float_to_unorm(inf, v, n),
+        Num::Sscaled => float_to_snorm(inf, v, n),
         Num::Uint => narrow_int(v, n, false, p.int_narrow),
         Num::Sint => narrow_int(v, n, true, p.int_narrow),
         Num::Float => match n {
             32 if !d16 => v.clone(),
-            32 => fp::convert(F16, F32, v, &ctl()),
+            32 => widen(F16, F32, v),
             16 if d16 => v.clone(),
-            16 => fp::convert(F32, F16, v, &ctl()),
+            16 => narrow(F32, F16, v),
             10 | 11 => {
-                // Unsigned: negative values (not NaN) become +0.
+                // Unsigned: every negative value (not NaN), −0 and −∞ become +0.
                 let sf = small_float(n);
                 let neg = fp::sign(inf, v).band(&fp::is_nan(inf, v).not());
-                let r = fp::convert(inf, sf, v, &ctl());
+                let r = narrow(inf, sf, v);
                 B::ite(&neg, &B::zero(n), &r.trunc(n))
             }
             _ => unreachable!("float field of {n} bits"),
@@ -287,27 +330,28 @@ fn encode_field<B: Bv>(num: Num, v: &B, n: u32, d16: bool, p: &Policy) -> B {
     }
 }
 
-/// The value a missing component reads as: 0, or 1 (float or integer) for `one`.
-fn fill<B: Bv>(num: Num, one: bool, d16: bool) -> B {
-    let w = if d16 { 16 } else { 32 };
-    if !one {
-        B::zero(w)
-    } else if num.is_int() {
-        B::lit(w, 1)
-    } else if d16 {
-        B::lit(16, 0x3c00)
-    } else {
-        B::lit(32, 0x3f80_0000)
-    }
+/// What a channel the format lacks reads as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fill {
+    /// Channel c reads channel c mod n (measured through a V#, before DST_SEL).
+    Repeat,
+    /// 0 (MTBUF: the instruction names X000, XY00, XYZ0 or XYZW).
+    Zero,
 }
 
 /// Decodes a concrete format's element (`raw`, at least `bytes × 8` bits) into
-/// X, Y, Z, W (32 bits each, 16 with `d16`); missing components read (0, 0, 0, 1).
-pub fn decode_known<B: Bv>(fmt: u32, raw: &B, d16: bool, p: &Policy) -> [B; 4] {
+/// X, Y, Z, W (32 bits each, 16 with `d16`).
+pub fn decode_known<B: Bv>(fmt: u32, raw: &B, d16: bool, p: &Policy, fill: Fill) -> [B; 4] {
     let inf = info(fmt).expect("known format");
-    std::array::from_fn(|i| match inf.comps.get(i) {
-        Some(&(lo, w)) => decode_field(inf.num, &raw.extract(lo + w - 1, lo), d16, p),
-        None => fill(inf.num, i == 3, d16),
+    let n = inf.comps.len();
+    let fields: Vec<B> = inf
+        .comps
+        .iter()
+        .map(|&(lo, w)| decode_field(inf.num, &raw.extract(lo + w - 1, lo), d16, p))
+        .collect();
+    std::array::from_fn(|i| match (i < n, fill) {
+        (true, _) | (false, Fill::Repeat) => fields[i % n].clone(),
+        (false, Fill::Zero) => B::zero(if d16 { 16 } else { 32 }),
     })
 }
 
@@ -344,7 +388,7 @@ fn unpack4<B: Bv>(v: &B, w: u32) -> [B; 4] {
 
 /// Decodes the element at the low end of `raw128` (128 bits) for a format given as
 /// an 8-bit value, concrete or symbolic.
-pub fn decode<B: Bv>(fmt: &B, raw128: &B, d16: bool, p: &Policy) -> [B; 4] {
+pub fn decode<B: Bv>(fmt: &B, raw128: &B, d16: bool, p: &Policy, fill: Fill) -> [B; 4] {
     assert_eq!(fmt.width(), 8);
     assert_eq!(raw128.width(), 128);
     let w = if d16 { 16 } else { 32 };
@@ -358,7 +402,7 @@ pub fn decode<B: Bv>(fmt: &B, raw128: &B, d16: bool, p: &Policy) -> [B; 4] {
     };
     if let Some(k) = fmt.konst() {
         return if info(k as u32).is_some() {
-            decode_known(k as u32, raw128, d16, p)
+            decode_known(k as u32, raw128, d16, p, fill)
         } else {
             unknown()
         };
@@ -367,7 +411,7 @@ pub fn decode<B: Bv>(fmt: &B, raw128: &B, d16: bool, p: &Policy) -> [B; 4] {
     for k in known() {
         acc = B::ite(
             &fmt.eqi(k as u128),
-            &pack4(&decode_known(k, raw128, d16, p)),
+            &pack4(&decode_known(k, raw128, d16, p, fill)),
             &acc,
         );
     }

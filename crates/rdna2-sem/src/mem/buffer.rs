@@ -130,23 +130,25 @@ pub fn address<B: Bv>(
     }
 }
 
-/// Whether an access of `payload` bytes is out of range (guide table 35).
+/// Whether an access of `payload` bytes is out of range (guide table 35, with the
+/// rules measured on gfx1036 and gfx1011 by Leonida, docs/buffer_bounds.md, which
+/// differ from the guide's wording): mode 0 is `index >= N || offset + payload >
+/// stride`; mode 3 without swizzling is `offset + soffset + payload > N`, where
+/// `index × stride` moves the address but is not checked. Mode 3 with a swizzled
+/// V# follows the guide (not measured).
 pub fn out_of_range<B: Bv>(v: &Vsharp<B>, a: &Addr<B>, soffset: &B, payload: u32) -> B {
     let w = 64;
     let nr = v.num_records.zext(w);
     let idx_oob = a.index.zext(w).uge(&nr);
     let stride = v.stride.zext(w);
     let off = a.offset.zext(w);
-    let m0 = idx_oob.bor(&off.uge(&stride));
+    let end = off.addi(payload as u128);
+    let m0 = idx_oob.bor(&end.ugt(&stride));
     let m1 = idx_oob.clone();
     let m2 = v.num_records.is_zero();
     let swz = v.swizzle_en.band(&v.stride.any());
-    let m3_swz = idx_oob.bor(&off.addi(payload as u128).ugt(&stride));
-    let m3_lin = a
-        .buffer_offset
-        .add(&soffset.zext(w))
-        .addi(payload as u128)
-        .ugt(&nr);
+    let m3_swz = idx_oob.bor(&end.ugt(&stride));
+    let m3_lin = end.add(&soffset.zext(w)).ugt(&nr);
     let m3 = B::ite(&swz, &m3_swz, &m3_lin);
     let s = &v.oob_select;
     B::ite(
@@ -408,7 +410,7 @@ pub fn buffer<B: Bv>(
             Kind::Load { n, signed, half } => {
                 if n <= 2 {
                     let a = at(0);
-                    let addr = st.align(&a.addr, n);
+                    let addr = st.align_buffer(&a.addr, n);
                     let m = B::ite(&oob(&a, n), &B::zero(8 * n), &st.global.read(&addr, n));
                     let val = match half {
                         None => {
@@ -432,7 +434,7 @@ pub fn buffer<B: Bv>(
                 } else {
                     for j in 0..n / 4 {
                         let a = at(4 * j);
-                        let addr = st.align(&a.addr, 4);
+                        let addr = st.align_buffer(&a.addr, 4);
                         let m = B::ite(&oob(&a, 4), &B::zero(32), &st.global.read(&addr, 4));
                         o[j as usize] = B::ite(&act, &m, &o[j as usize]);
                     }
@@ -448,13 +450,13 @@ pub fn buffer<B: Bv>(
                 };
                 if n <= 2 {
                     let a = at(0);
-                    let addr = st.align(&a.addr, n);
+                    let addr = st.align_buffer(&a.addr, n);
                     let en = act.band(&oob(&a, n).not());
                     st.write_global(name, lane, &en, &addr, &data);
                 } else {
                     for j in 0..n / 4 {
                         let a = at(4 * j);
-                        let addr = st.align(&a.addr, 4);
+                        let addr = st.align_buffer(&a.addr, 4);
                         let en = act.band(&oob(&a, 4).not());
                         st.write_global(name, lane, &en, &addr, &data.extract(32 * j + 31, 32 * j));
                     }
@@ -468,7 +470,12 @@ pub fn buffer<B: Bv>(
                 let a = at(0);
                 let bytes = format::bytes(&fmt);
                 let raw = st.global.read(&a.addr, 16);
-                let c = format::decode(&fmt, &raw, d16, &st.policy);
+                let fill = if f.format.is_some() {
+                    format::Fill::Zero
+                } else {
+                    format::Fill::Repeat
+                };
+                let c = format::decode(&fmt, &raw, d16, &st.policy, fill);
                 let is_int = is_int_format(&fmt);
                 let cw = if d16 { 16 } else { 32 };
                 let one = B::ite(
@@ -476,13 +483,13 @@ pub fn buffer<B: Bv>(
                     &B::lit(cw, 1),
                     &B::lit(cw, if d16 { 0x3c00 } else { 0x3f80_0000 }),
                 );
-                // MTBUF: identity selects, zero for components the format lacks.
-                // MUBUF: the V#'s dst_sel over (X, Y, Z, W) with missing = (0, 0, 0, 1).
-                let present = comps_present(&fmt);
+                // MTBUF: identity selects (zero for components the format lacks).
+                // MUBUF: the V#'s dst_sel over (X, Y, Z, W), a missing channel c
+                // reading channel c mod n (measured).
                 let sel: Vec<B> = (0..4)
                     .map(|i| {
                         if f.format.is_some() {
-                            B::ite(&present[i], &c[i], &B::zero(cw))
+                            c[i].clone()
                         } else {
                             let s = &v.dst_sel[i];
                             let pick = |j: usize| c[j].clone();
@@ -559,6 +566,17 @@ pub fn buffer<B: Bv>(
                         l.vdata[i / 2].extract(16 * (i as u32 % 2) + 15, 16 * (i as u32 % 2))
                     }
                 });
+                // Measured (Leonida docs/buffer_formats.md): through a V#, a
+                // two-component format stores (x, y) when DST_SEL_Y is Y and DST_SEL_Z
+                // a constant (0 or 1), and (x, w) otherwise; MTBUF stores (x, y).
+                let mut c = c;
+                if f.format.is_none() {
+                    let pr = comps_present(&fmt);
+                    let two = pr[1].band(&pr[2].not());
+                    let z = &v.dst_sel[2];
+                    let xy = v.dst_sel[1].eqi(5).band(&z.eqi(0).bor(&z.eqi(1)));
+                    c[1] = B::ite(&two.band(&xy.not()), &c[3], &c[1]);
+                }
                 let (raw, bytes) = format::encode(&fmt, &c, d16, &st.policy);
                 let a = at(0);
                 let bad = oob(&a, 0).bor(&bad_payload(&v, &a, soffset, &bytes, &unbound));
@@ -587,7 +605,7 @@ pub fn buffer<B: Bv>(
                 let n = if x2 { 8 } else { 4 };
                 let dw = n / 4;
                 let a = at(0);
-                let addr = st.align(&a.addr, n);
+                let addr = st.align_buffer(&a.addr, n);
                 let ok = act.band(&oob(&a, n).not());
                 let old = st.global.read(&addr, n);
                 let data = join(&l.vdata[..dw as usize]);

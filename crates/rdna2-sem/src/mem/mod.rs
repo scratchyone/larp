@@ -34,9 +34,12 @@ pub use store::ByteMem;
 pub struct Policy {
     /// Order in which the lanes of one instruction reach memory.
     pub lane_order: LaneOrder,
-    /// Alignment of untyped buffer, global and DS accesses (SH_MEM_CONFIG
-    /// alignment_mode, a driver setting).
+    /// Alignment of global and DS accesses (SH_MEM_CONFIG alignment_mode, a driver
+    /// setting).
     pub align: Align,
+    /// Alignment of untyped buffer accesses. Measured (Leonida docs/buffer_bounds.md,
+    /// gfx1036): a dword access at an address that is not a multiple of 4 is rounded.
+    pub buffer_align: Align,
     /// Integer narrowing in format conversions (32-bit VGPR value to an 8/16-bit
     /// UINT/SINT field, and 32-bit fields read with d16).
     pub int_narrow: IntNarrow,
@@ -91,7 +94,7 @@ pub enum LdsBound {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SmemOob {
-    /// A dword at byte offset `o` is out of range when `o >= limit`, with `limit`
+    /// A dword at byte offset `o` is out of range when `o + 4 > limit` (measured), with `limit`
     /// = num_records when stride is 0, else num_records × stride; it reads 0.
     ZeroPastLimit,
     /// No range check.
@@ -102,6 +105,7 @@ impl Policy {
     pub const RDNA2: Policy = Policy {
         lane_order: LaneOrder::Ascending,
         align: Align::Unaligned,
+        buffer_align: Align::Dword,
         int_narrow: IntNarrow::Clamp,
         d16_odd_hi: D16Odd::Keep,
         lds_bound: LdsBound::Size,
@@ -197,8 +201,16 @@ impl<B: Bv> MemState<B> {
         }
     }
 
+    pub(crate) fn align_buffer(&self, addr: &B, size: u32) -> B {
+        Self::aligned(self.policy.buffer_align, addr, size)
+    }
+
     pub(crate) fn align(&self, addr: &B, size: u32) -> B {
-        match self.policy.align {
+        Self::aligned(self.policy.align, addr, size)
+    }
+
+    fn aligned(a: Align, addr: &B, size: u32) -> B {
+        match a {
             Align::Unaligned => addr.clone(),
             Align::Dword => {
                 let a = size.min(4) as u128;
