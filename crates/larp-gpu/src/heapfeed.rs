@@ -309,7 +309,7 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// writes and their bytes, the nanoseconds its thread was busy, host
 /// submissions and those that found blocks still marked, and the
 /// nanoseconds submissions waited for the blocks ([`feeder`]).
-static COUNTS: [AtomicU64; 2 * EVENTS + 13] = [const { AtomicU64::new(0) }; 2 * EVENTS + 13];
+static COUNTS: [AtomicU64; 2 * EVENTS + 18] = [const { AtomicU64::new(0) }; 2 * EVENTS + 18];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
@@ -1678,11 +1678,12 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 13] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 2 * EVENTS + 18] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
     }
     let n = |v: u64| v as f64 / frames;
+    verify_report(&c, frames);
     if direct().is_some() {
         // What the direct feed costs the threads that announce (the title's
         // job threads), the feeder, and the host submissions that wait for it.
@@ -1916,6 +1917,148 @@ fn direct() -> Option<usize> {
 }
 
 mod feeder;
+
+/// `LARP_FEED_DELTA`: `stats` keeps a mirror of what the direct feed wrote
+/// and counts how much of each write changed; `1`/`on`/`write` also writes
+/// only the 64-byte lines that changed. Off by default.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Delta {
+    Off,
+    Stats,
+    Write,
+}
+
+pub(crate) fn delta_mode() -> Delta {
+    static MODE: OnceLock<Delta> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_FEED_DELTA").ok().as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("stats") => Delta::Stats,
+        Some(v) if direct_switch(Some(v)) || v.eq_ignore_ascii_case("write") => Delta::Write,
+        _ => Delta::Off,
+    })
+}
+
+/// `LARP_FEED_VERIFY` (diagnostic, off by default): the fed heap stays fed
+/// through the copies, and the direct feed writes a second buffer beside it
+/// over a GPU upload heap; ahead of each graphics submission a compute pass
+/// compares the blocks the direct feed wrote since the last pass with the
+/// copies' buffer (`Host::feed_verify`).
+pub(crate) fn verify_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| direct_switch(std::env::var("LARP_FEED_VERIFY").ok().as_deref()))
+}
+
+/// The verifier's buffer: the direct feed's card buffer when it is not the
+/// one shaders bind.
+struct Verify {
+    buffer: ID3D12Resource,
+    at: usize,
+    len: usize,
+}
+// SAFETY: a D3D12 resource (free-threaded) and its mapping's address.
+unsafe impl Send for Verify {}
+// SAFETY: as above.
+unsafe impl Sync for Verify {}
+
+static VERIFY: OnceLock<Verify> = OnceLock::new();
+
+/// `crate::shadow`'s `fed_copy` with the verifier: its second buffer,
+/// mapped at `at` for `len` bytes, kept for the run.
+pub(crate) fn verify_target(buffer: ID3D12Resource, at: *mut u8, len: usize) {
+    if !at.is_null() {
+        let _ = VERIFY.set(Verify { buffer, at: at as usize, len });
+    }
+}
+
+/// For the verifier's pass: the direct feed's buffer and the copies' buffer,
+/// the heap's length, the blocks the direct feed wrote since the last pass
+/// (into `mask`, one bit a 256-byte block) and the card's own ranges now, as
+/// offsets into the heap.
+pub(crate) fn verify_take(mask: &mut [u32], own: &mut Vec<(u32, u32)>) -> Option<(ID3D12Resource, ID3D12Resource, u64)> {
+    let v = VERIFY.get()?;
+    let f = feeder::get()?;
+    let fed = FED.get()?;
+    let (hs, he) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    if !f.take_seen(mask) {
+        return None;
+    }
+    own.clear();
+    for &(a, b) in CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).iter() {
+        let (a, b) = (a.max(hs), b.min(he));
+        if a < b {
+            own.push(((a - hs) as u32, (b - hs) as u32));
+        }
+    }
+    Some((v.buffer.clone(), fed.buffer.clone(), (he - hs) as u64))
+}
+
+/// Words of the verifier's mask (32 blocks each), once its feeder is made.
+pub(crate) fn verify_words() -> Option<usize> {
+    VERIFY.get()?;
+    Some(feeder::get()?.words() * 2)
+}
+
+/// The verifier's counts, `crate::host` adds them: compares sent, graphics
+/// submissions without one.
+pub(crate) static VERIFIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The pass's own counters (16-byte chunks compared, chunks that differed,
+/// then the first 64 differences), a mapped write-back buffer's address.
+pub(crate) static VERIFY_OUT: AtomicUsize = AtomicUsize::new(0);
+
+fn verify_report(c: &[u64], frames: f64) {
+    let n = |v: u64| v as f64 / frames;
+    if c[DELTA] > 0 {
+        tracing::info!(
+            "the fed graphics heap's delta (LARP_FEED_DELTA={:?}), per frame: {:.2} MB the direct feed wrote; of it changed \
+             {:.2} MB at 16 bytes, {:.2} MB at 64 bytes, {:.2} MB at 256 bytes; {:.2} MB written over the bus",
+            delta_mode(),
+            n(c[DELTA]) / 1e6,
+            n(c[DELTA + 1]) / 1e6,
+            n(c[DELTA + 2]) / 1e6,
+            n(c[DELTA + 3]) / 1e6,
+            n(c[DELTA + 4]) / 1e6,
+        );
+    }
+    let out = VERIFY_OUT.load(Ordering::Acquire);
+    if out == 0 {
+        return;
+    }
+    // SAFETY: the pass's counters, a mapped write-back buffer kept for the
+    // run, of 16 + 9 * 64 words; the card writes them, read as they are.
+    let word = |i: usize| unsafe { std::ptr::read_volatile((out as *const u32).add(i)) };
+    let (chunks, differ) = (u64::from(word(0)), u64::from(word(1)));
+    static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let d_chunks = chunks.wrapping_sub(LAST[0].swap(chunks, Ordering::Relaxed)) & 0xffff_ffff;
+    let d_differ = differ.wrapping_sub(LAST[1].swap(differ, Ordering::Relaxed)) & 0xffff_ffff;
+    tracing::info!(
+        "the fed graphics heap's verifier, per frame: {:.1} compares ({:.1} graphics submissions without one), {:.2} MB \
+         compared; 16-byte chunks that differed: {:.1} a frame, {} since the start",
+        n(VERIFIED[0].swap(0, Ordering::Relaxed)),
+        n(VERIFIED[1].swap(0, Ordering::Relaxed)),
+        n(d_chunks * 16) / 1e6,
+        n(d_differ),
+        differ,
+    );
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let samples = differ.min(64);
+    let said = SAID.load(Ordering::Relaxed);
+    for k in said..samples {
+        let at = 16 + 9 * k as usize;
+        tracing::warn!(
+            "the fed graphics heap's verifier: difference {k} at heap offset {:#x}: direct {:08x} {:08x} {:08x} {:08x}, \
+             copies {:08x} {:08x} {:08x} {:08x}",
+            word(at),
+            word(at + 1),
+            word(at + 2),
+            word(at + 3),
+            word(at + 4),
+            word(at + 5),
+            word(at + 6),
+            word(at + 7),
+            word(at + 8),
+        );
+    }
+    SAID.fetch_max(samples, Ordering::Relaxed);
+}
 
 /// [`Feed::cards_own`] for the direct feed ([`cards_own`] sets both). Its
 /// writers hold it for reading from their cut through their writes, so a

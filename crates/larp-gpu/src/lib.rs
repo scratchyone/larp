@@ -28,6 +28,7 @@ mod byteviews;
 mod pix;
 mod made;
 mod gpu_detile;
+mod feedverify;
 mod heaps;
 mod sparse;
 mod tiled_mips;

@@ -2144,7 +2144,8 @@ impl Shadow {
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
         let pool = crate::hostmem::Pool::FedHeap;
-        let direct = if crate::heapfeed::direct_wanted(host.card_mapped_kind()) {
+        let verify = crate::heapfeed::verify_asked() && host.card_mapped_kind() == Some(crate::host::CardMapped::GpuUpload);
+        let direct = if !verify && crate::heapfeed::direct_wanted(host.card_mapped_kind()) {
             host.uav_buffer_in_heap_of(pool, size, LEAD, D3D12_HEAP_TYPE_GPU_UPLOAD).and_then(|(buffer, heap)| {
                 let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
                 // SAFETY: a live buffer of a CPU-mappable heap; an empty
@@ -2177,6 +2178,12 @@ impl Shadow {
             }
         };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
+        if verify && mapped.is_none()
+            && let Some((second, at)) = host.card_mapped_buffer_as(pool, size, true)
+        {
+            crate::host::name(&second, || format!("the title's graphics heap {start:#x}+{len:#x}, the verifier's direct feed"));
+            crate::heapfeed::verify_target(second, at, size as usize);
+        }
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);

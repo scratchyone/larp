@@ -38,7 +38,21 @@ pub(super) struct Feeder {
     pending: std::sync::atomic::AtomicIsize,
     sleeping: AtomicBool,
     thread: OnceLock<std::thread::Thread>,
+    /// Blocks written since the verifier last took them ([`Feeder::take_seen`]),
+    /// with `LARP_FEED_VERIFY` only.
+    seen: Option<Box<[AtomicU64]>>,
+    /// What the feeder last wrote of each byte, with `LARP_FEED_DELTA`
+    /// (`super::Delta`): the bytes of word `w`'s blocks are touched only under
+    /// partition `w % PARTS`'s lock.
+    mirror: usize,
+    delta: super::Delta,
 }
+
+// SAFETY: `mirror` is a leaked allocation of the heap's length, each block of
+// it read and written only under its partition's lock.
+unsafe impl Sync for Feeder {}
+// SAFETY: as above.
+unsafe impl Send for Feeder {}
 
 static FEEDER: OnceLock<Feeder> = OnceLock::new();
 
@@ -51,7 +65,17 @@ pub(super) fn get() -> Option<&'static Feeder> {
 /// so every announcement the direct feed takes marks. Its thread, when it
 /// can be made; without it each submission writes all that is marked.
 pub(super) fn start(hs: usize, he: usize, base: usize) {
-    if FEEDER.set(Feeder::new(hs, he, base, &CARDS_OWN)).is_err() {
+    let mut f = Feeder::new(hs, he, base, &CARDS_OWN);
+    if super::verify_asked() {
+        f.seen = Some((0..f.dirty.len()).map(|_| AtomicU64::new(0)).collect());
+    }
+    f.delta = super::delta_mode();
+    if f.delta != super::Delta::Off {
+        let mut m = vec![0u8; he - hs].into_boxed_slice();
+        take(hs, m.as_mut_ptr(), he - hs);
+        f.mirror = Box::leak(m).as_mut_ptr() as usize;
+    }
+    if FEEDER.set(f).is_err() {
         return;
     }
     let spawned = std::thread::Builder::new().name("larp-heapfeeder".into()).spawn(|| {
@@ -77,6 +101,9 @@ impl Feeder {
             pending: std::sync::atomic::AtomicIsize::new(0),
             sleeping: AtomicBool::new(false),
             thread: OnceLock::new(),
+            seen: None,
+            mirror: 0,
+            delta: super::Delta::Off,
         }
     }
 
@@ -145,11 +172,19 @@ impl Feeder {
                             unsafe { std::ptr::copy_nonoverlapping(read.as_ptr(), dst, y - x) };
                         }
                         #[cfg(not(test))]
-                        take(x, dst, y - x);
+                        if self.mirror != 0 {
+                            self.write_delta(x, y, dst);
+                        } else {
+                            take(x, dst, y - x);
+                        }
                         kept += y - x;
                     }
                     wrote += kept as u64;
                     cut += (b - a - kept) as u64;
+                    if let Some(seen) = &self.seen {
+                        let mask = if run == 64 { !0 } else { ((1u64 << run) - 1) << lo };
+                        seen[w].fetch_or(mask, Ordering::SeqCst);
+                    }
                 }
                 store_fence();
                 drop(own);
@@ -163,6 +198,92 @@ impl Feeder {
             w += PARTS;
         }
         any
+    }
+
+    /// Title bytes `[x, y)` into the card buffer at `dst`, against the
+    /// mirror of what was written there last: 16-byte chunks compared,
+    /// counted as changed at 16, 64 and 256 bytes (`super::DELTA`). With
+    /// [`super::Delta::Write`] only the 64-byte lines that changed are
+    /// written (and the mirror with them); with [`super::Delta::Stats`] all
+    /// of it is, as without the mirror. Called under the block's partition
+    /// lock.
+    #[cfg(not(test))]
+    fn write_delta(&self, x: usize, y: usize, dst: *mut u8) {
+        let len = y - x;
+        let mut fresh = [0u8; 4096];
+        let mut done = 0;
+        let (mut c16, mut c64, mut c256) = (0u64, 0u64, 0u64);
+        // The 256-byte block (of the heap) being looked at, its bytes in this
+        // piece, and whether any changed.
+        let (mut blk, mut blk_len, mut blk_changed) = (usize::MAX, 0u64, false);
+        while done < len {
+            let n = (len - done).min(fresh.len());
+            take(x + done, fresh.as_mut_ptr(), n);
+            // SAFETY: the mirror holds the heap's range; `[x, y)` lies in it,
+            // and its blocks are this partition's (see the field).
+            let old = unsafe { std::slice::from_raw_parts_mut((self.mirror + (x + done - self.hs)) as *mut u8, n) };
+            let mut line = 0;
+            while line < n {
+                let e = (line + 64).min(n);
+                let mut changed_line = false;
+                let mut c = line;
+                while c < e {
+                    let ce = (c + 16).min(e);
+                    let here = (x + done + c - self.hs) >> SHIFT;
+                    if here != blk {
+                        if blk_changed {
+                            c256 += blk_len;
+                        }
+                        (blk, blk_len, blk_changed) = (here, 0, false);
+                    }
+                    blk_len += (ce - c) as u64;
+                    if fresh[c..ce] != old[c..ce] {
+                        c16 += (ce - c) as u64;
+                        changed_line = true;
+                        blk_changed = true;
+                    }
+                    c = ce;
+                }
+                if changed_line {
+                    c64 += (e - line) as u64;
+                }
+                if self.delta == super::Delta::Stats || changed_line {
+                    // SAFETY: the mapped card buffer holds `[x, y)`; this
+                    // partition's writer alone writes these blocks.
+                    unsafe { std::ptr::copy_nonoverlapping(fresh.as_ptr().add(line), dst.add(done + line), e - line) };
+                    old[line..e].copy_from_slice(&fresh[line..e]);
+                    super::count(super::DELTA + 4, (e - line) as u64);
+                }
+                line = e;
+            }
+            done += n;
+        }
+        if blk_changed {
+            c256 += blk_len;
+        }
+        super::count(super::DELTA, len as u64);
+        super::count(super::DELTA + 1, c16);
+        super::count(super::DELTA + 2, c64);
+        super::count(super::DELTA + 3, c256);
+    }
+
+    /// With `LARP_FEED_VERIFY`: the blocks written since the last call, one
+    /// bit each in 32-bit words (word `i` covers blocks `32 i ..`), into
+    /// `out`, cleared here. False without the verifier.
+    pub(super) fn take_seen(&self, out: &mut [u32]) -> bool {
+        let Some(seen) = &self.seen else { return false };
+        for (i, w) in seen.iter().enumerate() {
+            let v = if w.load(Ordering::Relaxed) != 0 { w.swap(0, Ordering::SeqCst) } else { 0 };
+            if 2 * i + 1 < out.len() {
+                out[2 * i] = v as u32;
+                out[2 * i + 1] = (v >> 32) as u32;
+            }
+        }
+        true
+    }
+
+    pub(super) fn words(&self) -> usize {
+        self.dirty.len()
     }
 
     fn sweep(&self) -> bool {

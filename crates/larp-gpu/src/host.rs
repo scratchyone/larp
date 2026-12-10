@@ -9378,6 +9378,85 @@ impl Host {
         keep_small(number, (lease, list), held);
     }
 
+    /// With `LARP_FEED_VERIFY`, ahead of graphics submission `number`'s
+    /// lists, behind the copies sent for it: the verifier's pass
+    /// (`crate::feedverify`) over the blocks the direct feed wrote since the
+    /// last one.
+    fn feed_verify(&self, number: u64) {
+        struct Ring {
+            upload: ID3D12Resource,
+            at: usize,
+            slot: usize,
+            out: ID3D12Resource,
+            next: usize,
+        }
+        // SAFETY: D3D12 resources (free-threaded) and mappings kept for the run.
+        unsafe impl Send for Ring {}
+        const SLOTS: usize = 256;
+        static RING: Mutex<Option<Ring>> = Mutex::new(None);
+        let Some(words) = crate::heapfeed::verify_words() else { return };
+        let Some(pipe) = crate::feedverify::pipeline(&self.device) else { return };
+        let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.is_none() {
+            let slot = (words * 4).next_multiple_of(256);
+            let Some((upload, at)) = self.upload_buffer(Pool::FedHeap, (slot * SLOTS) as u64) else { return };
+            let Some((out, out_at)) = self.shared_buffer(Pool::FedHeap, crate::feedverify::OUT_BYTES) else { return };
+            // SAFETY: the mapped write-back buffer of `OUT_BYTES`.
+            unsafe { std::ptr::write_bytes(out_at, 0, crate::feedverify::OUT_BYTES as usize) };
+            crate::heapfeed::VERIFY_OUT.store(out_at as usize, Ordering::Release);
+            *ring = Some(Ring { upload, at: at as usize, slot, out, next: 0 });
+        }
+        let Some(r) = ring.as_mut() else { return };
+        let k = r.next % SLOTS;
+        r.next += 1;
+        // SAFETY: slot `k` of the mapped upload ring; the submission that read
+        // it last is `SLOTS` compares behind (diagnostic: not waited for).
+        let mask = unsafe { std::slice::from_raw_parts_mut((r.at + k * r.slot) as *mut u32, words) };
+        let mut own = Vec::new();
+        let Some((direct, copies, len)) = crate::heapfeed::verify_take(mask, &mut own) else { return };
+        let (gx, gy) = crate::feedverify::groups(len);
+        let mut constants = [0u32; crate::feedverify::CONSTANTS as usize];
+        constants[0] = len as u32;
+        constants[1] = (own.len() * 2).min(8) as u32;
+        constants[2] = gx;
+        for (i, &(a, b)) in own.iter().take(4).enumerate() {
+            constants[4 + 2 * i] = a;
+            constants[5 + 2 * i] = b;
+        }
+        if own.len() > 4 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(ranges = own.len(), "the fed graphics heap's verifier: more than 4 ranges of the card's own; the rest compared"));
+        }
+        let Some((lease, list)) = self.small_list() else { return };
+        self.behind_copies(crate::queues::GRAPHICS);
+        // SAFETY: an open list; the buffers live for the run.
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                list.SetComputeRootSignature(&pipe.root);
+                list.SetPipelineState(&pipe.pso);
+                list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                list.SetComputeRootUnorderedAccessView(1, r.out.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(2, direct.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(3, copies.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(4, r.upload.GetGPUVirtualAddress() + (k * r.slot) as u64);
+                list.Dispatch(gx, gy, 1);
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
+                list.Close()?;
+                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            })()
+        };
+        if let Err(e) = sent {
+            tracing::warn!(error = %e, "the fed graphics heap's verifier: its pass could not be sent");
+        }
+        self.card_sent(crate::queues::GRAPHICS);
+        keep_small(number, (lease, list), Vec::new());
+        crate::heapfeed::VERIFIED[0].fetch_add(1, Ordering::Relaxed);
+    }
+
     fn small_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
@@ -13062,6 +13141,13 @@ impl Host {
         {
             let _p = crate::submitzones::part(crate::submitzones::Part::Tiles);
             crate::sparse::send(self);
+        }
+        if crate::heapfeed::verify_asked() {
+            if queue == crate::queues::GRAPHICS {
+                self.feed_verify(this_submission);
+            } else {
+                crate::heapfeed::VERIFIED[1].fetch_add(1, Ordering::Relaxed);
+            }
         }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
