@@ -6584,7 +6584,7 @@ impl State {
                 }
             }
             // SAFETY: a live buffer the list holds.
-            Constants::At(buffer, offset) => unsafe { buffer.GetGPUVirtualAddress() } + offset,
+            Constants::At(buffer, offset) => (unsafe { buffer.GetGPUVirtualAddress() }) + offset,
         };
         TABLE_CBVS[TABLE_CBV_PLACED].fetch_add(1, Ordering::Relaxed);
         Some(gpu)
