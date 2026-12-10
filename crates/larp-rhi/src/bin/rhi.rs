@@ -98,8 +98,8 @@ fn tape_play<D: Device>(dev: D, path: &str) -> i32 {
     let t0 = std::time::Instant::now();
     match larp_rhi::tape::play(&dev, &tape) {
         Ok(r) => {
-            println!("tape played on {backend}: {} ops, {} frames, {} submits, {} checks, {} mismatches, {:.1} ms",
-                r.ops, r.frames, r.submits, r.checks, r.mismatches.len(), t0.elapsed().as_secs_f64() * 1e3);
+            println!("tape played on {backend}: {} ops, {} frames, {} submits, {} checks, {} mismatches, {} buffers relocated, {:.1} ms",
+                r.ops, r.frames, r.submits, r.checks, r.mismatches.len(), r.relocated, t0.elapsed().as_secs_f64() * 1e3);
             for m in &r.mismatches {
                 println!("mismatch {m}");
             }
@@ -132,7 +132,7 @@ fn main() {
             Ok(d) => accel(d),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
-        ("tape-record", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, title_slots: (64, 16), ..Default::default() }) {
+        ("tape-record", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, title_slots: (64, 16), capture_replay: true, ..Default::default() }) {
             Ok(d) => tape_record(d, filter.unwrap_or("conform.tape")),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
@@ -141,7 +141,7 @@ fn main() {
             Ok(d) => tape_record(d, filter.unwrap_or("conform.tape")),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
-        ("tape-play", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, title_slots: (64, 16), ..Default::default() }) {
+        ("tape-play", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, title_slots: (64, 16), capture_replay: true, ..Default::default() }) {
             Ok(d) => tape_play(d, filter.unwrap_or("conform.tape")),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },

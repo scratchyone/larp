@@ -36,6 +36,9 @@ pub struct Options {
     pub sampler_slots: u32,
     /// View and sampler slots of the title layout (V1-abi): 0 for none.
     pub title_slots: (u32, u32),
+    /// Make buffers and memory replayable at the same device addresses
+    /// (tapes of programs that keep device addresses in their data).
+    pub capture_replay: bool,
 }
 
 struct QueueSlot {
@@ -105,6 +108,7 @@ pub(crate) struct Inner {
     /// Slots per binding of the set layouts (resource, sampler).
     slots: [u32; 2],
     shader_stages: vk::ShaderStageFlags,
+    capture_replay: bool,
     /// The title layout, when the device was asked for one.
     title: Option<title::Title>,
     /// What an empty slot holds, per set: a null descriptor (a point/clamp sampler for samplers).
@@ -737,11 +741,23 @@ impl Inner {
     }
 
     fn allocate(&self, req: vk::MemoryRequirements, mem: MemKind, address: bool) -> Result<vk::DeviceMemory> {
+        self.allocate_at(req, mem, address, None)
+    }
+
+    fn allocate_at(&self, req: vk::MemoryRequirements, mem: MemKind, address: bool, replay: Option<u64>) -> Result<vk::DeviceMemory> {
         let ty = self.memory_type(req.memory_type_bits, mem)?;
-        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut f = vk::MemoryAllocateFlags::DEVICE_ADDRESS;
+        if self.capture_replay {
+            f |= vk::MemoryAllocateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY;
+        }
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(f);
+        let mut opaque = vk::MemoryOpaqueCaptureAddressAllocateInfo::default().opaque_capture_address(replay.unwrap_or(0));
         let mut info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
         if address {
             info = info.push_next(&mut flags);
+            if replay.is_some_and(|r| r != 0) {
+                info = info.push_next(&mut opaque);
+            }
         }
         Ok(unsafe { self.device.allocate_memory(&info, None) }.context("vkAllocateMemory")?)
     }
@@ -895,6 +911,10 @@ impl VkDevice {
         let mesh = mesh && fms.mesh_shader == vk::TRUE;
         let need = |ok: vk::Bool32, what: &str| if ok == vk::TRUE { Ok(()) } else { Err(anyhow!("{what} missing")) };
         need(f12.buffer_device_address, "bufferDeviceAddress")?;
+        let capture_replay = options.capture_replay && f12.buffer_device_address_capture_replay == vk::TRUE;
+        if options.capture_replay && !capture_replay {
+            bail!("bufferDeviceAddressCaptureReplay missing");
+        }
         need(f12.timeline_semaphore, "timelineSemaphore")?;
         need(f12.runtime_descriptor_array, "runtimeDescriptorArray")?;
         need(f13.dynamic_rendering, "dynamicRendering")?;
@@ -908,6 +928,7 @@ impl VkDevice {
 
         let mut e12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
+            .buffer_device_address_capture_replay(capture_replay)
             .timeline_semaphore(true)
             .draw_indirect_count(f12.draw_indirect_count == vk::TRUE)
             .descriptor_indexing(f12.descriptor_indexing == vk::TRUE)
@@ -1301,6 +1322,7 @@ impl VkDevice {
             calibrated: calibrated_fns,
             null_descriptors: Default::default(),
             title: None,
+            capture_replay,
         });
         let null_descriptors = {
             let i = &inner;
@@ -1327,6 +1349,72 @@ impl VkDevice {
             Arc::get_mut(&mut inner).expect("fresh").title = Some(t);
         }
         Ok(VkDevice { inner, caps })
+    }
+
+    fn create_heap_at(&self, desc: &HeapDesc, replay: Option<u64>) -> Result<Heap> {
+        let bits = match desc.usage {
+            HeapUse::Buffers => self.inner.buffer_type_bits,
+            _ => self.inner.texture_type_bits,
+        };
+        let req = vk::MemoryRequirements { size: desc.size, alignment: 65536, memory_type_bits: bits };
+        let memory = self.inner.allocate_at(req, desc.mem, desc.usage == HeapUse::Buffers, replay)?;
+        let mapped = if desc.mem.mapped() {
+            match unsafe { self.inner.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
+                Ok(p) => p as *mut u8,
+                Err(e) => {
+                    unsafe { self.inner.device.free_memory(memory, None) };
+                    return Err(e).context("vkMapMemory");
+                }
+            }
+        } else {
+            std::ptr::null_mut()
+        };
+        Ok(Heap { inner: self.inner.clone(), memory, mapped, desc: *desc })
+    }
+
+    fn create_buffer_at(&self, desc: &BufferDesc, at: Placement<'_, Heap>, replay: Option<[u64; 2]>) -> Result<Buffer> {
+        let reserved = matches!(at, Placement::Reserved);
+        let d = &self.inner.device;
+        let mut opaque = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(replay.map_or(0, |r| r[0]));
+        let mut info = self.inner.share_buffer(buffer_info(desc, reserved));
+        if self.inner.capture_replay {
+            info.flags |= vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY;
+            if replay.is_some() {
+                info = info.push_next(&mut opaque);
+            }
+        }
+        let raw = unsafe { d.create_buffer(&info, None) }.context("vkCreateBuffer")?;
+        let req = unsafe { d.get_buffer_memory_requirements(raw) };
+        let (own, mem_kind, memory, offset) = match at {
+            Placement::Committed => {
+                let m = self.inner.allocate_at(req, desc.mem, true, replay.map(|r| r[1]))?;
+                (Some(m), desc.mem, Some(m), 0)
+            }
+            Placement::Placed(h, off) => {
+                if off % req.alignment != 0 {
+                    bail!("placed buffer at {off:#x}, alignment {:#x}", req.alignment);
+                }
+                (None, h.desc.mem, Some(h.memory), off)
+            }
+            Placement::Reserved => (None, desc.mem, None, 0),
+        };
+        if let Some(m) = memory {
+            unsafe { d.bind_buffer_memory(raw, m, offset) }.context("vkBindBufferMemory")?;
+        }
+        let mapped = match (&at, memory) {
+            (Placement::Placed(h, off), _) if !h.mapped.is_null() => unsafe { h.mapped.add(*off as usize) },
+            (Placement::Committed, Some(m)) if mem_kind.mapped() => unsafe {
+                d.map_memory(m, offset, desc.size, vk::MemoryMapFlags::empty()).context("vkMapMemory")? as *mut u8
+            },
+            _ => std::ptr::null_mut(),
+        };
+        let address = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw)) };
+        if own.is_some() && desc.mem == MemKind::Device {
+            // D3D12 hands out committed resources zeroed; programs (and
+            // tapes) may rely on it.
+            self.inner.zero_buffer(raw, desc.size)?;
+        }
+        Ok(Buffer { inner: self.inner.clone(), raw, own, mapped, address, desc: *desc })
     }
 
     pub fn native(&self) -> Native {
@@ -1373,24 +1461,38 @@ impl Device for VkDevice {
     }
 
     fn create_heap(&self, desc: &HeapDesc) -> Result<Heap> {
-        let bits = match desc.usage {
-            HeapUse::Buffers => self.inner.buffer_type_bits,
-            _ => self.inner.texture_type_bits,
-        };
-        let req = vk::MemoryRequirements { size: desc.size, alignment: 65536, memory_type_bits: bits };
-        let memory = self.inner.allocate(req, desc.mem, desc.usage == HeapUse::Buffers)?;
-        let mapped = if desc.mem.mapped() {
-            match unsafe { self.inner.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
-                Ok(p) => p as *mut u8,
-                Err(e) => {
-                    unsafe { self.inner.device.free_memory(memory, None) };
-                    return Err(e).context("vkMapMemory");
-                }
-            }
-        } else {
-            std::ptr::null_mut()
-        };
-        Ok(Heap { inner: self.inner.clone(), memory, mapped, desc: *desc })
+        self.create_heap_at(desc, None)
+    }
+
+    fn heap_capture(&self, heap: &Heap) -> Option<u64> {
+        self.inner.capture_replay.then(|| unsafe {
+            self.inner.device.get_device_memory_opaque_capture_address(&vk::DeviceMemoryOpaqueCaptureAddressInfo::default().memory(heap.memory))
+        })
+    }
+
+    fn create_heap_replaying(&self, desc: &HeapDesc, capture: u64) -> Result<Heap> {
+        self.create_heap_at(desc, Some(capture))
+    }
+
+    fn address_capture(&self, buffer: &Buffer) -> Option<[u64; 2]> {
+        if !self.inner.capture_replay {
+            return None;
+        }
+        let d = &self.inner.device;
+        let b = unsafe { d.get_buffer_opaque_capture_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer.raw)) };
+        let m = buffer
+            .own
+            .map(|m| unsafe { d.get_device_memory_opaque_capture_address(&vk::DeviceMemoryOpaqueCaptureAddressInfo::default().memory(m)) })
+            .unwrap_or(0);
+        Some([b, m])
+    }
+
+    fn create_buffer_replaying(&self, desc: &BufferDesc, at: Placement<'_, Heap>, capture: [u64; 2]) -> Result<Buffer> {
+        self.create_buffer_at(desc, at, Some(capture))
+    }
+
+    fn create_buffer(&self, desc: &BufferDesc, at: Placement<'_, Heap>) -> Result<Buffer> {
+        self.create_buffer_at(desc, at, None)
     }
 
     fn buffer_footprint(&self, desc: &BufferDesc) -> (u64, u64) {
@@ -1409,42 +1511,6 @@ impl Device for VkDevice {
         (r.size, r.alignment)
     }
 
-    fn create_buffer(&self, desc: &BufferDesc, at: Placement<'_, Heap>) -> Result<Buffer> {
-        let reserved = matches!(at, Placement::Reserved);
-        let d = &self.inner.device;
-        let raw = unsafe { d.create_buffer(&self.inner.share_buffer(buffer_info(desc, reserved)), None) }.context("vkCreateBuffer")?;
-        let req = unsafe { d.get_buffer_memory_requirements(raw) };
-        let (own, mem_kind, memory, offset) = match at {
-            Placement::Committed => {
-                let m = self.inner.allocate(req, desc.mem, true)?;
-                (Some(m), desc.mem, Some(m), 0)
-            }
-            Placement::Placed(h, off) => {
-                if off % req.alignment != 0 {
-                    bail!("placed buffer at {off:#x}, alignment {:#x}", req.alignment);
-                }
-                (None, h.desc.mem, Some(h.memory), off)
-            }
-            Placement::Reserved => (None, desc.mem, None, 0),
-        };
-        if let Some(m) = memory {
-            unsafe { d.bind_buffer_memory(raw, m, offset) }.context("vkBindBufferMemory")?;
-        }
-        let mapped = match (&at, memory) {
-            (Placement::Placed(h, off), _) if !h.mapped.is_null() => unsafe { h.mapped.add(*off as usize) },
-            (Placement::Committed, Some(m)) if mem_kind.mapped() => unsafe {
-                d.map_memory(m, offset, desc.size, vk::MemoryMapFlags::empty()).context("vkMapMemory")? as *mut u8
-            },
-            _ => std::ptr::null_mut(),
-        };
-        let address = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw)) };
-        if own.is_some() && desc.mem == MemKind::Device {
-            // D3D12 hands out committed resources zeroed; programs (and
-            // tapes) may rely on it.
-            self.inner.zero_buffer(raw, desc.size)?;
-        }
-        Ok(Buffer { inner: self.inner.clone(), raw, own, mapped, address, desc: *desc })
-    }
 
     fn create_texture(&self, desc: &TextureDesc, at: Placement<'_, Heap>) -> Result<Texture> {
         let d = &self.inner.device;

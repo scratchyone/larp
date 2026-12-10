@@ -21,7 +21,7 @@ use anyhow::{Context, anyhow, bail, ensure};
 use crate::*;
 
 /// The tape file's first bytes.
-pub const MAGIC: &[u8; 8] = b"LRHITAP1";
+pub const MAGIC: &[u8; 8] = b"LRHITAP2";
 
 // ---------------------------------------------------------------- wire ----
 
@@ -453,8 +453,8 @@ macro_rules! ops {
 ops! {
     Frame { n: u64 },
     Blob { id: u32, dxil: Vec<u8>, spirv: Vec<u8> },
-    CreateHeap { id: u32, desc: HeapDesc },
-    CreateBuffer { id: u32, desc: BufferDesc, at: PlaceRec },
+    CreateHeap { id: u32, desc: HeapDesc, capture: Option<u64> },
+    CreateBuffer { id: u32, desc: BufferDesc, at: PlaceRec, capture: Option<[u64; 2]>, address: u64 },
     CreateTexture { id: u32, desc: TextureDesc, at: PlaceRec },
     CreateDescriptorHeap { id: u32, kind: DescriptorHeapKind, slots: u32 },
     WriteDescriptor { heap: u32, slot: u32, view: DescRec },
@@ -695,7 +695,7 @@ impl<D: Device> Device for Recorder<D> {
     fn create_heap(&self, desc: &HeapDesc) -> Result<Self::Heap> {
         let h = self.inner.create_heap(desc)?;
         let id = self.sink.id();
-        self.sink.push(Op::CreateHeap { id, desc: *desc });
+        self.sink.push(Op::CreateHeap { id, desc: *desc, capture: self.inner.heap_capture(&h) });
         self.sink.heap_mem.lock().unwrap().insert(id, desc.mem);
         Ok(self.rec(id, h))
     }
@@ -713,7 +713,7 @@ impl<D: Device> Device for Recorder<D> {
         let (pr, at) = place::<D>(&at);
         let b = self.inner.create_buffer(desc, at)?;
         let id = self.sink.id();
-        self.sink.push(Op::CreateBuffer { id, desc: *desc, at: pr });
+        self.sink.push(Op::CreateBuffer { id, desc: *desc, at: pr, capture: self.inner.address_capture(&b), address: self.inner.device_address(&b) });
         if let Some(p) = self.inner.mapped(&b) {
             let cpu_writes = matches!(mem, MemKind::Upload | MemKind::Shared | MemKind::GpuUpload);
             // The bytes a mapped buffer starts with are part of the state:
@@ -1194,6 +1194,9 @@ pub struct Report {
     pub frames: u64,
     pub submits: u64,
     pub checks: u64,
+    /// Buffers made at another device address than the recording's: a
+    /// program that keeps addresses in its data reads wrong there.
+    pub relocated: u64,
     /// The last frame mark seen.
     pub frame: u64,
     pub mismatches: Vec<String>,
@@ -1294,16 +1297,26 @@ fn step<D: Device>(dev: &D, o: &mut Objects<D>, op: Op, report: &mut Report) -> 
         Op::Blob { id, dxil, spirv } => {
             o.0.insert(id, Obj::Blob(dxil, spirv));
         }
-        Op::CreateHeap { id, desc } => {
-            let h = dev.create_heap(&desc)?;
+        Op::CreateHeap { id, desc, capture } => {
+            let h = match capture {
+                Some(c) => dev.create_heap_replaying(&desc, c)?,
+                None => dev.create_heap(&desc)?,
+            };
             o.0.insert(id, Obj::Heap(h));
         }
-        Op::CreateBuffer { id, desc, at } => {
-            let b = match at.0 {
-                0 => dev.create_buffer(&desc, Placement::Committed)?,
-                1 => dev.create_buffer(&desc, Placement::Placed(o.heap(at.1)?, at.2))?,
-                _ => dev.create_buffer(&desc, Placement::Reserved)?,
+        Op::CreateBuffer { id, desc, at, capture, address } => {
+            let place = match at.0 {
+                0 => Placement::Committed,
+                1 => Placement::Placed(o.heap(at.1)?, at.2),
+                _ => Placement::Reserved,
             };
+            let b = match capture {
+                Some(c) => dev.create_buffer_replaying(&desc, place, c)?,
+                None => dev.create_buffer(&desc, place)?,
+            };
+            if dev.device_address(&b) != address {
+                report.relocated += 1;
+            }
             o.0.insert(id, Obj::Buffer(b, desc));
         }
         Op::CreateTexture { id, desc, at } => {
