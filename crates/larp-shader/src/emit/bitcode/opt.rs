@@ -12174,8 +12174,13 @@ mod tests {
             seen |= bit;
         }
         assert_eq!(seen, ALL);
+        assert_eq!(ROOT_CBV.count_ones(), 1);
+        assert_eq!(ALL & ROOT_CBV, 0);
         assert_eq!((CS_HOT, MESH_PSO_OPT), (1 << 21, 1 << 22));
-        assert_eq!((WIDEN_LOADS, MESH_COUNTS, PAGES, FINITE_SRC), (1 << 25, 1 << 26, 1 << 27, 1 << 30));
+        assert_eq!(
+            (WIDEN_LOADS, MESH_COUNTS, PAGES, ROOT_CBV, FINITE_SRC),
+            (1 << 25, 1 << 26, 1 << 27, 1 << 28, 1 << 30)
+        );
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
