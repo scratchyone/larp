@@ -442,13 +442,73 @@ fn invariant_outputs_must_keep_the_reference_instructions() {
         let p = k.m.bin(b, Bin::Add, x, x);
         k.m.bin(b, Bin::Add, p, y)
     });
-    // value-equal (x*2 is x+x) ...
-    proven(&r, &c);
-    // ... but as a position it is other instructions: not allowed
+    // value-equal (x*2 is x+x, `doubling_is_adding_to_itself`), but as a
+    // position it is other instructions: not allowed
     let (rp, cp) = (with_output_kind(r.clone(), 3), with_output_kind(c.clone(), 3));
     assert_ne!(invariant_slice(&rp), invariant_slice(&cp));
     assert_eq!(invariant_slice(&rp), invariant_slice(&with_output_kind(r.clone(), 3)));
     assert!(!invariant_slice(&rp).is_empty());
     // as an arbitrary interpolant it is free to change
     assert_eq!(invariant_slice(&with_output_kind(r, 0)), invariant_slice(&with_output_kind(c, 0)));
+}
+
+/// A compute-like module: `bufferLoad` (reads), `bufferStore` (writes),
+/// `atomicBinOp` (writes, returns the old value), group-shared memory.
+fn memory(body: impl Fn(&mut Module, [V; 4], V) -> ()) -> Module {
+    let mut m = Module::default();
+    let void = m.void();
+    let i32t = m.int(32);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+    let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+    let ld_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let ld = m.function("dx.op.bufferLoad.i32", ld_ty, Some(Attr::ReadOnly), false);
+    let st_ty = m.func_ty(void, vec![i32t, i32t, i32t]);
+    let st = m.function("dx.op.bufferStore.i32", st_ty, Some(Attr::NoUnwind), false);
+    let at_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let at = m.function("dx.op.atomicBinOp.i32", at_ty, Some(Attr::NoUnwind), false);
+    let b = m.new_block();
+    let (k93, k0) = (m.i32(93), m.i32(0));
+    let t = m.call(b, tid, vec![k93, k0]);
+    body(&mut m, [ld, st, at, V::Const(0)], t);
+    m.terminate(b, Term::Ret);
+    m
+}
+
+#[test]
+fn memory_reads_and_writes_are_proven_in_order() {
+    // y = load(t); store(t, y + 1); old = atomic(t, y); store(t + 1, old)
+    let r = memory(|m, [ld, st, at, _], t| {
+        let (k68, k69, k78, one) = (m.i32(68), m.i32(69), m.i32(78), m.i32(1));
+        let y = m.call(0, ld, vec![k68, t]);
+        let y1 = m.bin(0, Bin::Add, y, one);
+        m.call(0, st, vec![k69, t, y1]);
+        let old = m.call(0, at, vec![k78, t, y]);
+        let t1 = m.bin(0, Bin::Add, t, one);
+        m.call(0, st, vec![k69, t1, old]);
+    });
+    // the same with the additions turned round
+    let c = memory(|m, [ld, st, at, _], t| {
+        let (k68, k69, k78, one) = (m.i32(68), m.i32(69), m.i32(78), m.i32(1));
+        let y = m.call(0, ld, vec![k68, t]);
+        let y1 = m.bin(0, Bin::Add, one, y);
+        m.call(0, st, vec![k69, t, y1]);
+        let old = m.call(0, at, vec![k78, t, y]);
+        let t1 = m.bin(0, Bin::Add, one, t);
+        m.call(0, st, vec![k69, t1, old]);
+    });
+    proven(&r, &c);
+    // the load moved after the first store: it may now read that store
+    let moved = memory(|m, [ld, st, at, _], t| {
+        let (k68, k69, k78, one) = (m.i32(68), m.i32(69), m.i32(78), m.i32(1));
+        let y0 = m.call(0, ld, vec![k68, t]);
+        let y1 = m.bin(0, Bin::Add, y0, one);
+        m.call(0, st, vec![k69, t, y1]);
+        let y = m.call(0, ld, vec![k68, t]);
+        let old = m.call(0, at, vec![k78, t, y]);
+        let t1 = m.bin(0, Bin::Add, t, one);
+        m.call(0, st, vec![k69, t1, old]);
+    });
+    refuted(&r, &moved);
 }
