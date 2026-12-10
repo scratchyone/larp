@@ -601,12 +601,15 @@ fn draw_indexed_indirect<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
     quad::<D>(h, 2)
 }
 
-const QUAD_COLOR: [f32; 4] = [1.0, 0.0, 1.0, 1.0];
-const QUAD_UNORM: [u8; 4] = [255, 0, 255, 255];
+const QUAD_COLOR: [f32; 4] = [0.2, 0.4, 0.6, 0.8];
+const QUAD_UNORM: [u8; 4] = [51, 102, 153, 204];
 
 fn quad<D: Device>(h: &Harness<D>, mode: u32) -> Result<Vec<u8>> {
     // A quad as two indexed triangles from four vertices, drawn indirectly.
-    let skew = if std::env::var("QV").unwrap_or_default().contains('k') { 0.04 } else { 0.0 };
+    // One corner sits a third of a pixel low, so no pixel centre moves: lavapipe's
+    // axis-aligned-rectangle fast path (Mesa 25.2.8) writes 0 instead of a push-constant
+    // colour, and this test is about draws, not that path.
+    let skew = 0.04;
     let corners = [[-0.5, -0.5, 0.5, 1.0], [-0.5, 0.5, 0.5, 1.0], [0.5, 0.5, 0.5, 1.0], [0.5, -0.5 - skew, 0.5, 1.0]];
     let mut verts = corners.to_vec();
     verts.extend([0usize, 1, 2, 0, 2, 3].map(|i| corners[i]));
@@ -616,18 +619,12 @@ fn quad<D: Device>(h: &Harness<D>, mode: u32) -> Result<Vec<u8>> {
     let args: Vec<u8> = [6u32, 1, 0, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
     let up = h.upload(&args)?;
     let ab = h.device_buffer(20, BufferUsage::INDIRECT | BufferUsage::COPY_DST)?;
-    let p = color_pipeline(h, if std::env::var("QV").unwrap_or_default().contains('b') { Cull::Back } else { Cull::None }, None)?;
+    let p = color_pipeline(h, Cull::None, None)?;
     let desc = TextureDesc::d2(Format::Rgba8Unorm, W, W, TextureUsage::RENDER_TARGET);
     let rt = h.dev.create_texture(&desc, Placement::Committed)?;
     h.run(QueueKind::Graphics, |l| {
-        let v = std::env::var("QV").unwrap_or_default();
-        if !v.contains('c') { l.copy_buffer(&up, 0, &ab, 0, 20); }
-        if v.contains('s') {
-            l.barriers(&[uav_flush::<D>()], &[], &[]);
-            l.barriers(&[], &[], &[tex_barrier::<D>(&rt, Layout::Undefined, Layout::RenderTarget)]);
-        } else {
-            l.barriers(&[uav_flush::<D>()], &[], &[tex_barrier::<D>(&rt, Layout::Undefined, Layout::RenderTarget)]);
-        }
+        l.copy_buffer(&up, 0, &ab, 0, 20);
+        l.barriers(&[uav_flush::<D>()], &[], &[tex_barrier::<D>(&rt, Layout::Undefined, Layout::RenderTarget)]);
         l.begin_render(&RenderDesc {
             colors: &[RenderTarget { texture: &rt, mip: 0, layer: 0, load: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]), store: true }],
             depth: None,
@@ -638,12 +635,11 @@ fn quad<D: Device>(h: &Harness<D>, mode: u32) -> Result<Vec<u8>> {
         l.set_descriptor_heaps(&h.res, &h.smp);
         l.push(0, &push_words([22, 0, 0, 0], [0; 4], QUAD_COLOR));
         viewport::<D>(l, W);
-        if !v.contains('i') { l.set_index_buffer(&ib, 0, IndexFormat::U16); }
-        if v.contains('p') { l.push(0, &push_words([22, 0, 0, 0], [0; 4], QUAD_COLOR)); }
+        l.set_index_buffer(&ib, 0, IndexFormat::U16);
         match mode {
             0 => {
                 l.push(4, &[4]);
-                l.draw(if v.contains('3') { 3 } else { 6 }, 1, 0, 0);
+                l.draw(6, 1, 0, 0);
             }
             1 => l.draw_indexed(6, 1, 0, 0, 0),
             _ => l.draw_indexed_indirect(&ab, 0, 1),
@@ -651,12 +647,6 @@ fn quad<D: Device>(h: &Harness<D>, mode: u32) -> Result<Vec<u8>> {
         l.end_render();
     })?;
     let px = read_texture(h, &rt, &desc, Layout::RenderTarget)?;
-    if std::env::var_os("QDUMP").is_some() {
-        for y in 0..W {
-            let row: String = (0..W).map(|x| { let o = ((y * W + x) * 4) as usize; match (px[o], px[o + 3]) { (255, 255) => 'M', (0, 255) => '.', (0, 0) => '0', _ => '?' } }).collect();
-            eprintln!("{row}");
-        }
-    }
     let mut bad = Vec::new();
     for y in 0..W {
         for x in 0..W {
