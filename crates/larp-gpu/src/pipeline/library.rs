@@ -1400,6 +1400,7 @@ impl Domain {
             return;
         };
 
+        let _flushing = crate::gpuprof::retro::Flushing::begin();
         let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let recycle = self.recycle_asked.swap(false, Ordering::AcqRel);
         let dirty = self.is_dirty();

@@ -26,6 +26,7 @@
 //! check) and a present reads one flag ([`frame`]).
 
 pub(crate) mod report;
+pub(crate) mod retro;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -76,6 +77,19 @@ pub(crate) fn active() -> bool {
 #[inline(always)]
 pub(crate) fn recording() -> bool {
     RECORDING.load(Relaxed)
+}
+
+/// Whether the key asked for a capture the next present starts: the
+/// present takes the retrospective ring's snapshot first ([`keep_retro`]).
+#[inline(always)]
+pub(crate) fn armed() -> bool {
+    ARMED.load(Relaxed)
+}
+
+/// The retrospective of the frames before the key, for the capture it
+/// starts (written at the top of its report).
+pub(crate) fn keep_retro(snapshot: retro::Snapshot) {
+    lock().retro = Some(snapshot);
 }
 
 /// Asks for the next frame to be captured (the key). Ignored while a
@@ -445,6 +459,8 @@ struct State {
     /// rather than released while the card may still run them.
     unread: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
     toast: Option<(u64, Instant)>,
+    /// The frames before the key ([`keep_retro`]), for the capture.
+    retro: Option<retro::Snapshot>,
 }
 
 // SAFETY: the COM objects are free-threaded.
@@ -458,6 +474,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     brackets: Vec::new(),
     unread: Vec::new(),
     toast: None,
+    retro: None,
 });
 
 fn lock() -> std::sync::MutexGuard<'static, State> {
@@ -565,6 +582,7 @@ fn finish(state: &mut State, open: u64) -> report::Capture {
         marks_dropped: DROPPED.load(Relaxed),
         stamps_used: NEXT.load(Relaxed).min(STAMPS),
         stamps_cap: STAMPS,
+        retro: state.retro.take(),
     }
 }
 
