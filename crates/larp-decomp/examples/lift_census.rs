@@ -93,7 +93,12 @@ fn main() {
                     if i % every != 0 {
                         continue;
                     }
+                    let t = std::time::Instant::now();
                     let r = std::panic::catch_unwind(|| one(c)).unwrap_or_else(|_| Row { result: "panic".into(), ..Row::default() });
+                    let ms = t.elapsed().as_millis();
+                    if ms > 2000 {
+                        eprintln!("slow: {i} {ms} ms");
+                    }
                     rows.lock().expect("rows").push((i, r));
                 }
             });

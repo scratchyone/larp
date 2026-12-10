@@ -477,44 +477,63 @@ impl<'a> L<'a> {
     }
 
     fn boolean(&mut self, b: Bool) -> Result<V, Why> {
-        if b == Bool::TRUE {
-            return Ok(self.k1(true));
+        // post-order over the diagram without recursion (diagrams can be thousands deep)
+        let mut stack = vec![(b, false)];
+        while let Some((x, expanded)) = stack.pop() {
+            if x == Bool::TRUE || x == Bool::FALSE || self.bools.contains_key(&x) {
+                continue;
+            }
+            let (atom, lo, hi) = self.st.bools.node(x).ok_or("a lane boolean")?;
+            if !expanded {
+                stack.push((x, true));
+                stack.push((lo, false));
+                stack.push((hi, false));
+                continue;
+            }
+            let a = self.atom(atom)?;
+            let k = |l: &mut Self, y: Bool| -> V {
+                if y == Bool::TRUE {
+                    l.k1(true)
+                } else if y == Bool::FALSE {
+                    l.k1(false)
+                } else {
+                    l.bools[&y]
+                }
+            };
+            let r = match (lo, hi) {
+                (Bool::FALSE, Bool::TRUE) => a,
+                (Bool::TRUE, Bool::FALSE) => self.emit(Op::Not, Ty::I1, vec![a]),
+                (Bool::FALSE, h) => {
+                    let h = k(self, h);
+                    self.emit(Op::And, Ty::I1, vec![a, h])
+                }
+                (l, Bool::TRUE) => {
+                    let l = k(self, l);
+                    self.emit(Op::Or, Ty::I1, vec![a, l])
+                }
+                (l, Bool::FALSE) => {
+                    let l = k(self, l);
+                    self.emit(Op::AndNot, Ty::I1, vec![l, a])
+                }
+                (Bool::TRUE, h) => {
+                    let h = k(self, h);
+                    self.emit(Op::OrNot, Ty::I1, vec![h, a])
+                }
+                (l, h) => {
+                    let l = k(self, l);
+                    let h = k(self, h);
+                    self.emit(Op::Select, Ty::I1, vec![a, h, l])
+                }
+            };
+            self.bools.insert(x, r);
         }
-        if b == Bool::FALSE {
-            return Ok(self.k1(false));
-        }
-        if let Some(&v) = self.bools.get(&b) {
-            return Ok(v);
-        }
-        let (atom, lo, hi) = self.st.bools.node(b).ok_or("a lane boolean")?;
-        let a = self.atom(atom)?;
-        let r = match (lo, hi) {
-            (Bool::FALSE, Bool::TRUE) => a,
-            (Bool::TRUE, Bool::FALSE) => self.emit(Op::Not, Ty::I1, vec![a]),
-            (Bool::FALSE, h) => {
-                let h = self.boolean(h)?;
-                self.emit(Op::And, Ty::I1, vec![a, h])
-            }
-            (l, Bool::TRUE) => {
-                let l = self.boolean(l)?;
-                self.emit(Op::Or, Ty::I1, vec![a, l])
-            }
-            (l, Bool::FALSE) => {
-                let l = self.boolean(l)?;
-                self.emit(Op::AndNot, Ty::I1, vec![l, a])
-            }
-            (Bool::TRUE, h) => {
-                let h = self.boolean(h)?;
-                self.emit(Op::OrNot, Ty::I1, vec![h, a])
-            }
-            (l, h) => {
-                let l = self.boolean(l)?;
-                let h = self.boolean(h)?;
-                self.emit(Op::Select, Ty::I1, vec![a, h, l])
-            }
-        };
-        self.bools.insert(b, r);
-        Ok(r)
+        Ok(if b == Bool::TRUE {
+            self.k1(true)
+        } else if b == Bool::FALSE {
+            self.k1(false)
+        } else {
+            self.bools[&b]
+        })
     }
 
     /// The lane's bit of the mask an operand names.
@@ -1349,8 +1368,35 @@ impl<'a> L<'a> {
         if writes_exec || writes_mask {
             return self.mask_bookkeeping(inst);
         }
-        if name.starts_with("s_waitcnt") || name == "s_setreg_imm32_b32" && false {
+        if name.starts_with("s_waitcnt") {
             return Ok(());
+        }
+        match name {
+            // the vertex fetch call: its results are the program's inputs (as for today's
+            // path); its return address is no data
+            "s_swappc_b64" => {
+                for &(_, v) in &inst.writes {
+                    self.nodata.insert(v);
+                }
+                return Ok(());
+            }
+            // the code address, as today's path has it: the next instruction's offset
+            "s_getpc_b64" => {
+                let at = self.k32(inst.machine.offset as u32 + 4);
+                let z = self.k32(0);
+                let pair = self.emit(Op::Vector, Ty::v(Scalar::I32, 2), vec![at, z]);
+                return self.write_op(inst, dst, pair, None);
+            }
+            "s_setreg_imm32_b32" | "s_setreg_b32" => {
+                let mut args = Vec::new();
+                for op in src {
+                    args.push(self.src(inst, op, Ty::I32)?);
+                }
+                self.effect(Op::Message { name, imm: imm.unwrap_or(0) }, args);
+                return Ok(());
+            }
+            "s_version" => return Ok(()),
+            _ => {}
         }
         let wide = name.ends_with("_b64") || name.ends_with("_i64") || name.ends_with("_u64");
         let t = if wide { Ty::I64 } else { Ty::I32 };
@@ -1946,7 +1992,7 @@ impl<'a> L<'a> {
         if name.starts_with("v_fma_mix") {
             return self.fma_mix(inst, name, v, guard);
         }
-        if v.opsel != 0 && !name.starts_with("v_pk_") && !is_half(name) {
+        if v.opsel != 0 && !name.starts_with("v_pk_") && !is_half(name) && !(name.starts_with("v_cmp") && name.contains("16")) {
             return Err("op_sel");
         }
         if name.starts_with("v_pk_") {
@@ -2362,9 +2408,26 @@ impl<'a> L<'a> {
                     "f64" => Ty::F64,
                     "i32" | "u32" => i32,
                     "i64" | "u64" => Ty::I64,
-                    _ => return Err("a 16-bit compare"),
+                    "f16" => Ty::F16,
+                    "i16" | "u16" => Ty::I16,
+                    _ => return Err("a compare type"),
                 };
-                let bit = if cond == "class" {
+                let half = t.bits() == 16;
+                let bit = if half {
+                    let sel = |k: usize| v.opsel >> k & 1 != 0;
+                    let a = self.half_src(inst, v, 0, sel(0), v.neg & 1 != 0, t)?;
+                    if cond == "class" {
+                        let m = self.isrc(inst, v, 1, i32)?;
+                        self.emit(Op::FCmp(Cc::Class), Ty::I1, vec![a, m])
+                    } else {
+                        let b = self.half_src(inst, v, 1, sel(1), v.neg >> 1 & 1 != 0, t)?;
+                        if t == Ty::F16 {
+                            self.emit(Op::FCmp(float_cc(cond).ok_or("a compare")?), Ty::I1, vec![a, b])
+                        } else {
+                            self.emit(Op::ICmp(int_cc(cond, ty.starts_with('i')).ok_or("a compare")?), Ty::I1, vec![a, b])
+                        }
+                    }
+                } else if cond == "class" {
                     let a = self.fsrc(inst, v, 0, t)?;
                     let m = self.isrc(inst, v, 1, i32)?;
                     self.emit(Op::FCmp(Cc::Class), Ty::I1, vec![a, m])

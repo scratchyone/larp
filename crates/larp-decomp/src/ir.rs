@@ -518,7 +518,9 @@ pub enum Op {
     Fence(&'static str),
     /// Discard the lane (the lane leaves the program; pixel shaders).
     Kill,
-    /// `s_sendmsg` and friends that have effects (GS emit/cut, done), by ISA name and imm.
+    /// `s_sendmsg` and friends that have effects (GS emit/cut, done), and `s_setreg*`
+    /// (a hardware register such as MODE set: args are the source values), by ISA name and
+    /// imm.
     Message { name: &'static str, imm: u16 },
 
     // ---- escape hatch ----
