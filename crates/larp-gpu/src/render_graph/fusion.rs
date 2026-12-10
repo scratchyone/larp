@@ -354,58 +354,66 @@ const LANES: [&str; 8] = [
 /// Whether the compute program `p` (laid out as `cs` says) is pointwise:
 /// see the module's text.
 pub(crate) fn pointwise(p: &Program, cs: &ComputeIo) -> Result<(), Refusal> {
+    refusal(p, cs).map_err(|(why, _)| why)
+}
+
+/// [`pointwise`], with the name of the first instruction that refuses.
+pub(crate) fn refusal(p: &Program, cs: &ComputeIo) -> Result<(), (Refusal, &'static str)> {
     let mut f = Follow::new(p, cs);
     let masks = masks(p);
     for b in &p.blocks {
         if b.exit == larp_shader::ir::Exit::Indirect {
-            return Err(Refusal::Code);
+            return Err((Refusal::Code, "s_setpc_b64"));
         }
-        for i in &b.insts {
+        for (at, i) in b.insts.iter().enumerate() {
             let name = i.name();
             if name.is_empty() {
-                return Err(Refusal::Code);
+                return Err((Refusal::Code, name));
             }
             match i.machine.encoding {
-                Encoding::Ds => return Err(Refusal::Shared),
+                Encoding::Smem if name.contains("store") || name.contains("atomic") => {
+                    return Err((Refusal::Memory, name));
+                }
+                Encoding::Ds => return Err((Refusal::Shared, name)),
                 Encoding::Mubuf | Encoding::Mtbuf | Encoding::Flat | Encoding::Global => {
-                    return Err(Refusal::Memory);
+                    return Err((Refusal::Memory, name));
                 }
                 Encoding::Mimg => {
                     if name.starts_with("image_sample") || name.starts_with("image_gather") || name == "image_get_lod" {
-                        return Err(Refusal::Sample);
+                        return Err((Refusal::Sample, name));
                     }
                     if name.starts_with("image_load") || name.starts_with("image_store") || name.starts_with("image_atomic") {
                         if !at_own_pixel(&mut f, i) {
-                            return Err(Refusal::Address);
+                            return Err((Refusal::Address, name));
                         }
                     } else if name != "image_get_resinfo" {
-                        return Err(Refusal::Code);
+                        return Err((Refusal::Code, name));
                     }
                 }
-                Encoding::Sopp if name == "s_barrier" => return Err(Refusal::Barrier),
+                Encoding::Sopp if name == "s_barrier" => return Err((Refusal::Barrier, name)),
                 Encoding::Vop1 | Encoding::Vop2 | Encoding::Vop3 | Encoding::Vopc | Encoding::Vop3p => {
                     if let Fields::Valu(v) = &i.fields
                         && v.dpp.is_some()
                     {
-                        return Err(Refusal::Lanes);
+                        return Err((Refusal::Lanes, name));
                     }
                     if name == "v_readfirstlane_b32" {
                         let uniform = i.writes.first().and_then(|&(_, v)| f.value(v)).is_some_and(|a| a.is_uniform());
-                        if !uniform {
-                            return Err(Refusal::Lanes);
+                        if !(uniform || scalar_made(&b.insts[..at], i)) {
+                            return Err((Refusal::Lanes, name));
                         }
                     } else if LANES.contains(&name) {
-                        return Err(Refusal::Lanes);
+                        return Err((Refusal::Lanes, name));
                     }
                 }
                 Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => {
                     if i.reads.iter().any(|r| masks.contains(&r.1)) && !MASK_FLOW.contains(&name) {
-                        return Err(Refusal::Lanes);
+                        return Err((Refusal::Lanes, name));
                     }
                 }
                 Encoding::Sopp => {
                     if LANES.contains(&name) || name.starts_with("s_cbranch_scc") && i.reads.iter().any(|r| masks.contains(&r.1)) {
-                        return Err(Refusal::Lanes);
+                        return Err((Refusal::Lanes, name));
                     }
                 }
                 _ => {}
@@ -415,10 +423,34 @@ pub(crate) fn pointwise(p: &Program, cs: &ComputeIo) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Whether the vector register `first` (a `v_readfirstlane_b32`) reads
+/// holds one value in every lane it can read: written earlier in its block
+/// (`before`), with no change of EXEC since, by a vector instruction that
+/// reads only scalars and constants (no lane masks).
+fn scalar_made(before: &[Inst], first: &Inst) -> bool {
+    use larp_shader::ir::{EXEC, VCC};
+    let Some(&(reg @ Reg::V(_), v)) = first.reads.iter().find(|r| matches!(r.0, Reg::V(_))) else {
+        return false;
+    };
+    let Some(def) = before.iter().rposition(|i| i.write(reg) == Some(v)) else {
+        return false;
+    };
+    let exec = [Reg::S(EXEC), Reg::S(EXEC + 1)];
+    if before[def + 1..].iter().any(|i| i.writes.iter().any(|w| exec.contains(&w.0))) {
+        return false;
+    }
+    let d = &before[def];
+    let Fields::Valu(valu) = &d.fields else { return false };
+    valu.dpp.is_none()
+        && !LANES.contains(&d.name())
+        && valu.src.iter().all(|op| matches!(op, Operand::Scalar { .. } | Operand::Const(_) | Operand::Literal(_)))
+        && !valu.src.iter().any(|op| matches!(op, Operand::Scalar { code, .. } if (VCC..VCC + 2).contains(code) || (EXEC..EXEC + 2).contains(code)))
+}
+
 /// Scalar instructions that may take lane masks: they move EXEC for
 /// branches (`s_and_saveexec_b64`...) and combine masks without making a
 /// value of them.
-const MASK_FLOW: [&str; 22] = [
+const MASK_FLOW: [&str; 24] = [
     "s_mov_b32",
     "s_mov_b64",
     "s_and_b32",
@@ -441,6 +473,9 @@ const MASK_FLOW: [&str; 22] = [
     "s_andn2_saveexec_b64",
     "s_andn2_wrexec_b32",
     "s_andn2_wrexec_b64",
+    // Whole quads on: no value is made of the mask.
+    "s_wqm_b32",
+    "s_wqm_b64",
 ];
 
 /// The values that hold lane masks or come of them: EXEC and VCC as

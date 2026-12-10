@@ -286,6 +286,8 @@ pub(crate) fn with_recording<R>(
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    // Work the render graph does not track (`LARP_OPT_PASS_FUSION`).
+    state.settle_owed(host);
     Some(f(host, &mut state))
 }
 
