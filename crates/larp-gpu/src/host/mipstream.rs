@@ -273,3 +273,70 @@ pub(super) fn copy_queue_behind(host: &Host) {
 pub(crate) fn tape_group() {
     crate::streamtape::group("mipstream", &STREAMED, &["batches", "ops", "us"]);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::takes;
+    use crate::mips::{Op, take_prefix};
+    use crate::texevents::Hosted;
+    use std::collections::HashSet;
+
+    fn copy(from: &std::sync::Arc<Hosted>, into: &std::sync::Arc<Hosted>) -> Op {
+        Op::Copy { from: from.clone(), into: into.clone(), subresources: vec![(0, 0)] }
+    }
+
+    fn shows(handle: u64, hosted: &std::sync::Arc<Hosted>) -> Op {
+        Op::Shows { handle, hosted: hosted.clone() }
+    }
+
+    fn into_of(op: &Op) -> usize {
+        match op {
+            Op::Copy { into, .. } | Op::Upload { into, .. } => std::sync::Arc::as_ptr(into) as usize,
+            Op::Shows { hosted, .. } => std::sync::Arc::as_ptr(hosted) as usize,
+            _ => 0,
+        }
+    }
+
+    /// The stream takes ops in their queued order up to the first copy into
+    /// a texture it has shown itself (lists may read it once the drain takes
+    /// the batch): that op and every one after it stay, first in the queue,
+    /// for the drain.
+    #[test]
+    fn a_copy_into_a_texture_the_stream_showed_stops_the_batch_and_stays_first() {
+        let (old, a, b) = (Hosted::unmade_for_test(), Hosted::unmade_for_test(), Hosted::unmade_for_test());
+        let mut ops = vec![copy(&old, &a), shows(1, &a), copy(&old, &b), copy(&a, &a), shows(2, &b)];
+        let order: Vec<usize> = ops.iter().map(into_of).collect();
+        let mut shown = HashSet::new();
+        let (taken, stopped) = take_prefix(&mut ops, 256, |op| takes(op, &mut shown));
+        assert!(stopped);
+        assert_eq!(taken.iter().map(into_of).collect::<Vec<_>>(), order[..3]);
+        assert_eq!(ops.iter().map(into_of).collect::<Vec<_>>(), order[3..]);
+    }
+
+    /// A copy into a texture a drain has already sent (lists may be reading
+    /// it now) is never the stream's.
+    #[test]
+    fn a_copy_into_a_sent_texture_is_left_for_the_drain() {
+        let (old, sent) = (Hosted::unmade_for_test(), Hosted::unmade_for_test());
+        sent.set_sent(7);
+        let mut ops = vec![copy(&old, &sent), shows(1, &sent)];
+        let mut shown = HashSet::new();
+        let (taken, stopped) = take_prefix(&mut ops, 256, |op| takes(op, &mut shown));
+        assert!(stopped && taken.is_empty() && ops.len() == 2);
+    }
+
+    /// A batch ends at its size without stopping the stream; the rest stays
+    /// queued in order.
+    #[test]
+    fn a_batch_ends_at_its_size_without_stopping() {
+        let old = Hosted::unmade_for_test();
+        let targets: Vec<_> = (0..5).map(|_| Hosted::unmade_for_test()).collect();
+        let mut ops: Vec<Op> = targets.iter().map(|t| copy(&old, t)).collect();
+        let order: Vec<usize> = ops.iter().map(into_of).collect();
+        let mut shown = HashSet::new();
+        let (taken, stopped) = take_prefix(&mut ops, 3, |op| takes(op, &mut shown));
+        assert!(!stopped);
+        assert_eq!(taken.iter().map(into_of).collect::<Vec<_>>(), order[..3]);
+        assert_eq!(ops.iter().map(into_of).collect::<Vec<_>>(), order[3..]);
+    }
+}

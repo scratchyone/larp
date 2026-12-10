@@ -620,8 +620,12 @@ pub(crate) fn peek_textures(most: usize) -> Vec<Arc<Hosted>> {
 
 /// The first ops waiting, in order, up to `most` and up to the first that
 /// `takes` refuses (left first in the queue); whether one was refused.
-pub(crate) fn take_while(most: usize, mut takes: impl FnMut(&Op) -> bool) -> (Vec<Op>, bool) {
-    let mut ops = OPS.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn take_while(most: usize, takes: impl FnMut(&Op) -> bool) -> (Vec<Op>, bool) {
+    take_prefix(&mut OPS.lock().unwrap_or_else(|e| e.into_inner()), most, takes)
+}
+
+/// [`take_while`] of `ops`.
+pub(crate) fn take_prefix(ops: &mut Vec<Op>, most: usize, mut takes: impl FnMut(&Op) -> bool) -> (Vec<Op>, bool) {
     let n = ops.iter().take(most).position(|op| !takes(op));
     let end = n.unwrap_or(ops.len().min(most));
     (ops.drain(..end).collect(), n.is_some())
