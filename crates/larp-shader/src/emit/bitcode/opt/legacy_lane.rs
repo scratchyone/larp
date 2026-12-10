@@ -180,16 +180,18 @@ impl Module {
             ..Default::default()
         };
         counts.unmatched = self.count_unmatched_zero_selects();
-        let body_count = |m: &Module, skip: &HashSet<usize>| {
+        let body_count = |m: &Module, skip: &HashSet<usize>, alu: bool| {
             let reached = m.reached();
             m.blocks
                 .iter()
                 .enumerate()
                 .filter(|(b, _)| reached[*b] && !skip.contains(b))
-                .map(|(_, k)| k.body.len() as u32)
-                .sum::<u32>()
+                .flat_map(|(_, k)| &k.body)
+                .filter(|&&i| !alu || !matches!(m.insts[i as usize].op, Op::Cast(Cast::Bitcast, _)))
+                .count() as u32
         };
-        counts.total_before = body_count(self, &HashSet::new());
+        counts.total_before = body_count(self, &HashSet::new(), false);
+        counts.total_before_alu = body_count(self, &HashSet::new(), true);
         let effects = self.effects();
         let movable_call: Vec<bool> = self
             .funcs
@@ -348,7 +350,7 @@ impl Module {
                     outside.contains(i)
                         || users.get(i).is_some_and(|us| {
                             us.iter()
-                                .any(|u| !block_guards.contains(u) && !cond.contains(u))
+                                .any(|u| !laned_set.contains(u) && !cond.contains(u))
                         })
                 })
                 .collect();
