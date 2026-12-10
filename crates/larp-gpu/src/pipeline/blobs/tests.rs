@@ -599,10 +599,9 @@ fn a_native_sampler_list_keeps_its_so1_folder_and_blobs() {
     await_persistence(&plain, BLOB_B);
     drop(plain);
 
-    let so1 = native_windows_dir(&scratch.0, A);
-    write(&so1, PSO, BLOB_A, false);
     fs::write(scratch.0.join("static-samplers.txt"), "15 3 3 3 0 1 1 0 0 41400000\n").unwrap();
     assert!(name(A).ends_with("-plain-so1"), "{}", name(A));
+    write(&native_windows_dir(&scratch.0, A), PSO, BLOB_A, false);
     assert!(name(WindowsIdentity { pix: true, ..A }).ends_with("-pix-so1"));
 
     let listed = disk(&scratch.0, A);
