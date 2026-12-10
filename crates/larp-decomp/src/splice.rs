@@ -71,7 +71,7 @@ impl SpliceEnv {
             origins,
             reference: values.into_iter().map(|(k, v, b)| (k, (v, b))).collect(),
             holds,
-            pieces: f.map.values.iter().map(|(&ir, p)| ((p.value.0, p.elem), ir)).collect(),
+            pieces: f.map.results.iter().chain(&f.map.values).map(|(&ir, p)| ((p.value.0, p.elem), ir)).collect(),
             piece_of: f.map.values.iter().map(|(&ir, p)| (ir, (p.value, p.elem))).collect(),
             masks: f.map.masks.iter().map(|(&ir, v)| (v.0, ir)).collect(),
             mask_of: f.map.masks.iter().map(|(&ir, v)| (ir, *v)).collect(),
