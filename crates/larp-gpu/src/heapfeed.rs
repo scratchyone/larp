@@ -2049,7 +2049,7 @@ fn verify_report(c: &[u64], frames: f64) {
     if c[BAR] > 0 {
         tracing::info!(
             "the fed graphics heap's writes into card memory through the BAR, per frame: {:.2} MB in {:.0} microseconds \
-             ({:.2} GB/s while writing), 64-byte lines with non-temporal stores, never read",
+             ({:.2} GB/s while writing), rep movsb, never read",
             n(c[BAR]) / 1e6,
             n(c[BAR + 1]) / 1e3,
             c[BAR] as f64 / (c[BAR + 1].max(1) as f64),

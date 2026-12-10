@@ -20,34 +20,28 @@ use super::*;
 
 /// Writes `len` bytes from `src` (cached memory of ours) into the mapped
 /// card buffer at `dst` (write-combined card memory through the BAR) without
-/// ever reading `dst`: its 16-byte-aligned middle with non-temporal stores,
-/// four to a 64-byte line, so whole lines leave the core's write-combining
-/// buffers as single bus writes; an unaligned head or tail with plain stores.
-/// The caller fences ([`store_fence`]) before its partition's lock goes.
-/// Counted with its time (`super::BAR`).
+/// ever reading `dst`: one `rep movsb`, as `take` writes it in place
+/// (`crate::safecopy`), which on windy's Zen 4 streams the BAR faster than
+/// 64-byte non-temporal stores (bar-probe on windy, 2026-12-10: 19.6 against
+/// 14.8 GB/s for a frame's 9,300 pieces of 3.2 KB). The caller fences
+/// ([`store_fence`]) before its partition's lock goes. Counted with its
+/// time (`super::BAR`).
 ///
 /// # Safety
 /// `dst..dst + len` is mapped writable memory, `src..src + len` readable.
 #[cfg(not(test))]
 unsafe fn stream(dst: *mut u8, src: *const u8, len: usize) {
     let started = std::time::Instant::now();
-    let head = (dst as usize).wrapping_neg() & 15;
-    let head = head.min(len);
+    #[cfg(target_arch = "x86_64")]
     // SAFETY: the caller's ranges.
     unsafe {
-        std::ptr::copy_nonoverlapping(src, dst, head);
-        let mut i = head;
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_stream_si128};
-            while i + 16 <= len {
-                let v = _mm_loadu_si128(src.add(i).cast::<__m128i>());
-                _mm_stream_si128(dst.add(i).cast::<__m128i>(), v);
-                i += 16;
-            }
-        }
-        std::ptr::copy_nonoverlapping(src.add(i), dst.add(i), len - i);
+        std::arch::asm!("rep movsb", inout("rdi") dst => _, inout("rsi") src => _, inout("rcx") len => _, options(nostack, preserves_flags));
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: the caller's ranges.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, len)
+    };
     super::count(super::BAR, len as u64);
     super::count(super::BAR + 1, started.elapsed().as_nanos() as u64);
 }
@@ -209,16 +203,10 @@ impl Feeder {
                         if self.mirror != 0 {
                             self.write_delta(x, y, dst);
                         } else {
-                            let mut bounce = [0u8; 4096];
-                            let mut done = 0;
-                            while done < y - x {
-                                let n = (y - x - done).min(bounce.len());
-                                take(x + done, bounce.as_mut_ptr(), n);
-                                // SAFETY: the mapped card buffer holds `[x, y)`;
-                                // this partition's writer alone writes it.
-                                unsafe { stream(dst.add(done), bounce.as_ptr(), n) };
-                                done += n;
-                            }
+                            let started = std::time::Instant::now();
+                            take(x, dst, y - x);
+                            super::count(super::BAR, (y - x) as u64);
+                            super::count(super::BAR + 1, started.elapsed().as_nanos() as u64);
                         }
                         kept += y - x;
                     }

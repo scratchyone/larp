@@ -188,6 +188,7 @@ impl Gpu {
         unsafe {
             let a: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind).unwrap();
             let l: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &a, None).unwrap();
+            l.Close().unwrap();
             (a, l)
         }
     }
