@@ -3420,7 +3420,15 @@ impl State {
             return cmd;
         }
         cmd.access = self.stage_access(&p, roots);
-        if compute || cmd.access.unknown {
+        if cmd.access.unknown {
+            return cmd;
+        }
+        for r in uav_textures(&p, roots) {
+            if let Some((at, len)) = crate::resource::texture_span(r as This) {
+                cmd.textures.push((r, (at, at + len), crate::resource::dims(r as This)));
+            }
+        }
+        if compute {
             return cmd;
         }
         for v in self.vertex.iter().filter(|v| v.address != 0) {
@@ -11222,6 +11230,30 @@ mod foreign_work_tests {
         assert_eq!(after, vec![FULL], "a title barrier behind foreign work is recorded");
         assert!(log.failures.lock().unwrap().is_empty(), "{:?}", log.failures.lock().unwrap());
     }
+}
+
+/// The frame tape: the textures the stages of `p` name through
+/// unordered-access views of their tables (not those read through lists),
+/// as title resources, under root arguments `roots`.
+fn uav_textures(p: &HostPipeline, roots: &[Root]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for stage in &p.stages {
+        for u in &stage.translated().used {
+            if !matches!((u.root, u.kind), (RootType::Table, ResourceType::Uav)) {
+                continue;
+            }
+            let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                continue;
+            };
+            if let Some(View::Unordered(r, _, _)) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                && crate::resource::buffer_bytes(r as This).is_none()
+                && !out.contains(&r)
+            {
+                out.push(r);
+            }
+        }
+    }
+    out
 }
 
 /// The frame tape's hash of root arguments: each slot's kind and values.
