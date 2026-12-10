@@ -321,7 +321,7 @@ fn run(rep: &mut String) -> Result<()> {
         writeln!(rep, "umd version: {}.{}.{}.{}", umd >> 48, (umd >> 32) & 0xFFFF, (umd >> 16) & 0xFFFF, umd & 0xFFFF).unwrap();
 
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
         let device = device.unwrap();
         let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
         let _ = device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &mut sm as *mut _ as *mut c_void, std::mem::size_of_val(&sm) as u32);
