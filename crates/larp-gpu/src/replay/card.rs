@@ -48,9 +48,9 @@
 //! | 7 | [`kind::BUFFER`]: host copies of title buffers (`crate::shadow::Shadow`, table `BUFFERS` by start) | system memory (`pcb`), card memory (`card`, `mapped`), owned (`owned`/`taken`, `crate::ownedslab`), fed graphics heap (`crate::heapfeed`), uploaded buffer objects (`crate::bufobj`), readback objects (`crate::copyback::readbacks`) | mirrored copies: per 64 KiB page the write-watch asking that last copied it (`Shadow::copied`) against the journal's last write (`crate::watch`, stale = never copied or written since); shader writes go back to memory after each submission (so at an idle boundary memory holds them). Owned/taken/readback: the card is the only holder. Fed heap: what shaders write stays in it. Uploaded objects: memory is the truth (re-uploaded at each write lock), but a copy made over memory the title since wrote without a lock differs | buffers: no layouts (common state) | owned/taken/readback/fed: (a). Mirrored: (b) where no page is stale, else (a) with the stale pages' stamps. Uploaded: (b) | snapshot (all); seed (HOME-3145): every copy the player has, wherever it lives (PC memory, mapped card memory, a card copy's CPU side then its card side, or by a copy on the card for card-only ones); a card-only copy the player has not made is made first (`shadow::find`); a mirrored one it has not made is made at its first use from restored memory (the verify calls it `derived-later`). Sends the layer queued before the seed are flushed first, so they cannot land over it |
 //! | 8 | [`kind::WINDOW`]: 4 MiB windows of title memory outside buffers (`shadow::LOOSE`) | system or card memory | as mirrored copies | none | as row 7 | as row 7 |
 //! | 9 | [`kind::PIECES`]: streamed geometry's large buffers (`crate::pieces`, reserved `crate::sparse` buffers) | `Shadow::pieces` copies over the pieces' address range | made from the arena's system copy at the making (an event); `gpu_written` pieces are the card's, never copied back | sparse: only mapped chunks may be read | (a), but neither a full nor a trimmed play has them yet: pieces are made by the front end's `gbuf_create_resource` (`apps/larp` pieces), a title CPU call no record carries, so the player makes none | not played (HOME-3145): needs a side event for `pieces::make` and its fills (HOME-3048's known gap) before seeding means anything |
-//! | 10 | [`kind::READBACK_BUFFER`]: `crate::copyback::buffers` readback buffers the title reads by address or Map | `copyback::buffers::KEPT` | card writes, copied behind each submission | readback heap | not card state: the only reader is the title's CPU, absent in a play, and what it did with the bytes is already in the stream (its later calls and memory). The buffers are asked for by front-end hooks (`texture_buffer`, `item_block`), no record carries them, so the player has none; an item block as a list's copy destination names a run's host address | nothing to seed (HOME-3145). A full or trimmed play needs the item-block copies dropped or sent to a scratch buffer (HOME-3048, address forcing) |
+//! | 10 | [`kind::READBACK_BUFFER`]: `crate::copyback::buffers` readback buffers the title reads by address or Map | `copyback::buffers::KEPT` | card writes, copied behind each submission | readback heap | not card state: the only reader is the title's CPU, absent in a play, and what it did with the bytes is already in the stream (its later calls and memory). The buffers are asked for by front-end hooks (`texture_buffer`, `item_block`), no record carries them, so the player has none; an item block as a list's copy destination names a run's host address | nothing to seed (HOME-3145). Played: the asks (`texture_buffer`, which makes the texture's host copy), item blocks, item copies and frees are side events (kinds 27–30); the player makes its own blocks and maps the run's block address to its own, so the item copy is recorded into the same list at the same place |
 //! | 11 | [`kind::QUERY_ANSWERS`]: occlusion answers per title query heap (`crate::query::Answers`) | CPU memory | written when lists land; resolved into title buffers by `ResolveQueryData` | none | (a) only for a query ended before the window and resolved in it (an occlusion test read a frame late); within a frame (b) | census only. Design (HOME-3145): a registry of live heaps in `crate::query` (made at `create`, gone at release), snapshot of each heap's answer words under key (run object address, sub 0), seed through `replay::object` to the player's heap; the oracle then sees answers through the resolved buffers |
-//! | 12 | [`kind::RT_STRUCTURE`]: ray-tracing structures (`crate::rt`, `crate::bvh`) | layer buffers whose *host card addresses* the title is given as its structure memory | built by the title's (translated) build calls in lists | structure state | title-visible: the title holds their card addresses in its memory. (a) in principle, but opaque bytes: needs serialize/deserialize with relocation, and the card addresses cannot be forced (host GPU VAs). Not in the oracle (exactness tier: ray tracing may differ, Rachel 2026-12-10) | design (HOME-3145), see "Ray-tracing structures" below |
+//! | 12 | [`kind::RT_STRUCTURE`]: ray-tracing structures (`crate::rt`, `crate::bvh`) | layer buffers whose *host card addresses* the title is given as its structure memory | built by the title's (translated) build calls in lists | structure state | title-visible: the title holds their card addresses in its memory. (a) in principle, but opaque bytes: needs serialize/deserialize with relocation, and the card addresses cannot be forced (host GPU VAs). Not in the oracle (exactness tier: ray tracing may differ, Rachel 2026-12-10) | played (HOME-3145), see "Ray-tracing structures" below; trim (step 3) not done |
 //! | 13 | [`kind::PRESENTED`]: the presented picture | the present's copy | card only | n/a | oracle only | HOME-3059's `replay::bench` (a screenshot's pixels, kind 0xffff) |
 //!
 //! # Ray-tracing structures in a play (row 12, HOME-3145's design)
@@ -66,15 +66,23 @@
 //!    its arena's block, each top level's, the cube's, the quad's;
 //!    `crate::rt` `block`) is a host buffer and the title gets its card
 //!    address, then hands out ranges of it itself. Those asks are front-end
-//!    hooks of title CPU code that no record carries today, so a player
-//!    makes no block at all (as with pieces, row 9). Step one is a side
-//!    event per block made and freed (run card address, size); the player
-//!    makes its block on the event and keeps `run base -> our base` in a
-//!    sorted table (a few dozen blocks). A run address inside a block is
-//!    `a - run_base + our_base`: a range lookup and an add. Prebuilt
+//!    hooks of title CPU code. **Done:** a side event per block made and
+//!    freed (run card address, size), per arena answer (the player has no
+//!    title allocator to ask: `bvh::handed_out`/`in_arena` answer from the
+//!    run's), and per build, rehydrate and copy with every byte of title
+//!    memory the layer read inside the call (`side::journal_read`, from
+//!    `host::read_into`), written back before the player plays it. The
+//!    player keeps each block under the run's address (`rt::replay_block`),
+//!    so every name the title's calls and memory use finds it; the card is
+//!    told the player's own address (`rt::host_address`: a range lookup and
+//!    an add; the identity in a live run). Prebuilt
 //!    structures (rehydrates) are named by title addresses of streamed
 //!    memory, the same in both processes: not translated.
-//! 2. **Where it is applied:** every place the layer takes a structure's
+//! 2. **Where it is applied** (done: the build and copy destinations, which
+//!    make every `Structure::gpu`, so the instance pass's (title, host)
+//!    table, copy sources and the heap's structure views follow; and a
+//!    structure view's address a shader takes as numbers, `draw.rs`):
+//!    every place the layer takes a structure's
 //!    address from the title: a build's or copy's destination and source,
 //!    `rt::range_at` (which finds the record by address), the title's
 //!    scratch range (`title_scratch`), the top-level build's instance pass
