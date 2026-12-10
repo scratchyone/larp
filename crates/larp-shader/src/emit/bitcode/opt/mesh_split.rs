@@ -661,6 +661,7 @@ impl Module {
                     }
                 });
                 if !same {
+                    debug_split(|| format!("not alike in waves: {i} {:?}", self.insts[i as usize].op));
                     return false;
                 }
                 continue;
@@ -669,6 +670,7 @@ impl Module {
                 let Some(&b) = block_of.get(&i) else { return false };
                 let top = idom[b];
                 if top == usize::MAX {
+                    debug_split(|| format!("join {i} with no dominator"));
                     return false;
                 }
                 let mut region: HashSet<usize> = HashSet::new();
@@ -676,6 +678,7 @@ impl Module {
                 while let Some(y) = walk.pop() {
                     for &p in &preds[y] {
                         if p == b {
+                            debug_split(|| format!("join {i} in a loop (block {b})"));
                             return false;
                         }
                         if region.insert(p) && p != top {
@@ -695,6 +698,13 @@ impl Module {
                 continue;
             }
             if !self.lane_free_op(i) {
+                debug_split(|| {
+                    let name = match &self.insts[i as usize].op {
+                        Op::Call(f, _) => self.funcs[*f as usize].name.clone(),
+                        _ => String::new(),
+                    };
+                    format!("not alike in waves at {i} {name} {:?}", self.insts[i as usize].op)
+                });
                 return false;
             }
             for_each_operand(&self.insts[i as usize].op, |o| stack.push(o));
@@ -974,5 +984,12 @@ impl Module {
                 blk.term = Some(Term::CondBr(w, t, f));
             }
         }
+    }
+}
+
+/// `LARP_SPLIT_DEBUG`: why a split stops, on stderr.
+fn debug_split(what: impl FnOnce() -> String) {
+    if std::env::var_os("LARP_SPLIT_DEBUG").is_some() {
+        eprintln!("split: {}", what());
     }
 }
