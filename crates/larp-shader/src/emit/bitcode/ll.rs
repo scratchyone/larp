@@ -147,6 +147,9 @@ struct Reader {
     mds: HashMap<String, Md>,
     /// Phis and their incoming (value text, type, block name), filled in at the end.
     phis: Vec<(V, Ty, Vec<(Tok, String)>)>,
+    /// The block of the instruction being read (where a constant
+    /// expression it holds is made).
+    at: usize,
 }
 
 fn int_pred(w: &str) -> Option<u8> {
@@ -318,6 +321,31 @@ impl Reader {
                     c.expect_p(',')?;
                 }
                 Ok(self.m.aggregate(ty, &fields))
+            }
+            // A constant expression (DXC's optimizer folds a fixed place
+            // of a group-shared array to one): made as the instruction.
+            Tok::Word(w) if w == "getelementptr" => {
+                c.eat_w("inbounds");
+                c.expect_p('(')?;
+                let _src = self.ty(c)?;
+                c.expect_p(',')?;
+                let (pt, p) = self.typed(c)?;
+                let mut idx = Vec::new();
+                while c.eat_p(',') {
+                    idx.push(self.typed(c)?.1);
+                }
+                c.expect_p(')')?;
+                let TypeDef::Ptr(arr, space) = self.m.types[pt.0 as usize] else {
+                    return Err("gep base".into());
+                };
+                let TypeDef::Array(_, elem) = self.m.types[arr.0 as usize] else {
+                    return Err("gep of a non-array".into());
+                };
+                if idx.len() != 2 {
+                    return Err("gep shape".into());
+                }
+                let ptr = self.m.ptr_in(elem, space);
+                Ok(self.m.push(self.at, ptr, Op::Gep(arr, p, idx)))
             }
             t => Err(format!("constant {t:?}")),
         }
@@ -702,6 +730,7 @@ pub(crate) fn read(text: &str) -> Result<Module, String> {
         blocks: HashMap::new(),
         mds: HashMap::new(),
         phis: Vec::new(),
+        at: 0,
     };
     let lines: Vec<&str> = text.lines().collect();
     // attribute groups first (declarations name them)
@@ -798,7 +827,13 @@ pub(crate) fn read(text: &str) -> Result<Module, String> {
             cur = None;
         } else if l.starts_with("  ") {
             let b = cur.ok_or("instruction outside a function")?;
+            r.at = b;
             r.inst(b, l)?;
+        } else if let Some(name) = cur.and(l.split_once(':')).map(|(n, _)| n).filter(|n| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._$-".contains(&b))
+        }) {
+            // a block LLVM's passes named (`._crit_edge:`)
+            cur = Some(r.block(name));
         } else if l.starts_with('!') {
             let (lhs, rhs) = l.split_once(" = ").ok_or("metadata")?;
             deferred_md.push((lhs[1..].to_string(), rhs.to_string()));
