@@ -513,6 +513,7 @@ const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
 
 /// One stage of a host pipeline and where its bindings go.
+#[derive(Clone)]
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
@@ -740,6 +741,9 @@ pub(crate) struct HostPipeline {
     /// `USER_GROUP_COARSE` on compute pipelines whose program is coarsened
     /// (`larp_shader::emit::cs_coarsen`).
     pub(crate) group_coarse: Option<(u32, u32, u32)>,
+    /// A mesh pipeline's vertex split (`crate::meshsplit`), made with it
+    /// under `LARP_MESH_AS_VS`.
+    pub(crate) mesh_split: Option<Box<crate::meshsplit::SplitHost>>,
 }
 
 /// [`HostPipeline::group_coarse`] of a compute pipeline of `stages`: the
@@ -1309,6 +1313,7 @@ fn try_serve_old_gen_without_new_translation(
                 card_name: std::sync::OnceLock::new(),
                 group_base,
                 group_coarse,
+                mesh_split: None,
             },
             used_old_gen: true,
         });
@@ -1412,6 +1417,7 @@ fn try_serve_old_gen_without_new_translation(
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
                 group_coarse: None,
+                mesh_split: None,
             },
             used_old_gen: true,
         });
@@ -1561,6 +1567,7 @@ fn try_serve_old_gen_without_new_translation(
             card_name: std::sync::OnceLock::new(),
             group_base: None,
             group_coarse: None,
+            mesh_split: None,
             state: String::new(),
         },
         used_old_gen: true,
@@ -1822,6 +1829,7 @@ impl HostPipeline {
             && super::rolling::enabled()
             && pending_key.is_some()
             && quad_stage.is_none()
+            && !(mesh.is_some() && crate::perf_flags::mesh_null_ps())
             && !stages.iter().all(|&(s, _, sq)| s.is_new_gen_cached(sq))
         {
             match try_serve_old_gen_without_new_translation(
@@ -1852,6 +1860,9 @@ impl HostPipeline {
         let mut bound = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
+        // The root parameters and static samplers of the first stage (the
+        // mesh stage's, for the split's index program).
+        let mut first_stage_keys = (0, 0);
         for &(shader, visibility, quad) in &stages {
             let (translated, pinned) =
                 if quad { (translation(shader, quad)?, None) } else { shader.current_translation()? };
@@ -1948,6 +1959,9 @@ impl HostPipeline {
                     register_space: SAMPLER_SPACE,
                     visibility: visibility.0,
                 });
+            }
+            if bound.is_empty() {
+                first_stage_keys = (param_keys.len(), sampler_keys.len());
             }
             bound.push(stage);
         }
@@ -2148,6 +2162,7 @@ impl HostPipeline {
                             card_name: std::sync::OnceLock::new(),
                             group_base,
                             group_coarse,
+                            mesh_split: None,
                         },
                         used_old_gen: true,
                     });
@@ -2271,6 +2286,7 @@ impl HostPipeline {
                     card_name: std::sync::OnceLock::new(),
                     group_base,
                     group_coarse,
+                    mesh_split: None,
                 },
                 used_old_gen: false,
             });
@@ -2303,7 +2319,10 @@ impl HostPipeline {
         };
         if mesh.is_some() {
             let ms = code(0);
-            let ps = code(1);
+            let title_ps = code(1);
+            // `LARP_MESH_NULL_PS` (diagnostic): no pixel stage, no target written.
+            let null_ps = crate::perf_flags::mesh_null_ps() && title_ps.BytecodeLength > 0;
+            let ps = if null_ps { D3D12_SHADER_BYTECODE::default() } else { title_ps };
             // "triangles": the stream names its topology (`mesh_pipeline`).
             // SAFETY: `ms` and `ps` point into `Shader`'s `OnceLock`-cached DXIL bytes alive for this scope.
             let name = super::rolling::content_pso_name(
@@ -2332,6 +2351,7 @@ impl HostPipeline {
                     .content_hits
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else if rolling_allowed
+                && !null_ps
                 && let Some(cand) = resolve_old_gen_fallback(
                     pending_key,
                     "mesh triangles",
@@ -2420,12 +2440,13 @@ impl HostPipeline {
                             card_name: std::sync::OnceLock::new(),
                             group_base: None,
                             group_coarse: None,
+                            mesh_split: None,
                         },
                         used_old_gen: true,
                     });
                 }
             }
-            let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, sample_mask, depth_bounds, null_ps, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => {
@@ -2458,6 +2479,23 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mesh_split = match mesh {
+                Some(ms) if crate::perf_flags::mesh_as_vs() && quad_stage.is_none() && !quad => mesh_split(
+                    &host.device,
+                    ms,
+                    stages.get(1).and_then(|&(s, _, q)| translation(s, q)).map(|t| t.host.dxil.as_slice()),
+                    title_ps,
+                    &root_params_ref,
+                    &root_samplers_ref,
+                    first_stage_keys,
+                    &bound,
+                    g,
+                    sample_mask,
+                    &state,
+                    shaders,
+                ),
+                _ => None,
+            };
             return Some(BuiltPipeline {
                 host: HostPipeline {
                     compute: false,
@@ -2479,6 +2517,7 @@ impl HostPipeline {
                     card_name: std::sync::OnceLock::new(),
                     group_base: None,
                     group_coarse: None,
+                    mesh_split,
                 },
                 used_old_gen: false,
             });
@@ -2666,6 +2705,7 @@ impl HostPipeline {
                         card_name: std::sync::OnceLock::new(),
                         group_base: None,
                         group_coarse: None,
+                        mesh_split: None,
                         state: String::new(),
                     },
                     used_old_gen: true,
@@ -2784,6 +2824,7 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
                 group_coarse: None,
+                mesh_split: None,
                 state: {
                     let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                     let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -2998,6 +3039,7 @@ fn mesh_pipeline(
     g: &GraphicsState,
     sample_mask: u32,
     depth_bounds: bool,
+    null_ps: bool,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
@@ -3015,12 +3057,14 @@ fn mesh_pipeline(
         samples: Sub<DXGI_SAMPLE_DESC>,
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
+    let blend = host_blend(&g.blend, &g.targets);
+    let blend = if null_ps { crate::meshsplit::null_blend(blend) } else { blend };
     let build = |depth: Sub<_>| {
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth,
@@ -3039,7 +3083,7 @@ fn mesh_pipeline(
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
@@ -3055,6 +3099,186 @@ fn mesh_pipeline(
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
+}
+
+impl RootParamKey {
+    /// The parameter with its visibility mapped by `to`.
+    fn seen_by(self, to: impl Fn(i32) -> i32) -> RootParamKey {
+        match self {
+            RootParamKey::Constants { shader_register, register_space, num_32bit_values, visibility } => {
+                RootParamKey::Constants { shader_register, register_space, num_32bit_values, visibility: to(visibility) }
+            }
+            RootParamKey::Table { uav, base_register, register_space, visibility } => {
+                RootParamKey::Table { uav, base_register, register_space, visibility: to(visibility) }
+            }
+            RootParamKey::Descriptor { kind, shader_register, register_space, visibility } => {
+                RootParamKey::Descriptor { kind, shader_register, register_space, visibility: to(visibility) }
+            }
+        }
+    }
+}
+
+/// The root signatures of a mesh pipeline's vertex split (`crate::meshsplit`)
+/// from the mesh pipeline's root parameters `params` and static samplers
+/// `samplers`, the first `first.0` and `first.1` of them the mesh stage's:
+/// the graphics one (the same parameters in the same order, the mesh
+/// stage's visible to the vertex stage), and the compute one (the mesh
+/// stage's parameters in their places, then the index place's root UAV,
+/// `u0` in `larp_shader::emit::SPLIT_INDEX_SPACE`).
+fn split_root_keys(
+    params: &[RootParamKey],
+    samplers: &[StaticSamplerKey],
+    first: (usize, usize),
+) -> Option<((Vec<RootParamKey>, Vec<StaticSamplerKey>), (Vec<RootParamKey>, Vec<StaticSamplerKey>))> {
+    let (ms_params, ms_samplers) = (params.get(..first.0)?, samplers.get(..first.1)?);
+    let vertex = crate::meshsplit::vertex_visibility;
+    let graphics = (
+        params.iter().map(|p| p.seen_by(vertex)).collect(),
+        samplers.iter().map(|s| StaticSamplerKey { visibility: vertex(s.visibility), ..*s }).collect(),
+    );
+    let all = |_| D3D12_SHADER_VISIBILITY_ALL.0;
+    let mut compute_params: Vec<RootParamKey> = ms_params.iter().map(|p| p.seen_by(all)).collect();
+    compute_params.push(RootParamKey::Descriptor {
+        kind: D3D12_ROOT_PARAMETER_TYPE_UAV.0,
+        shader_register: 0,
+        register_space: larp_shader::emit::SPLIT_INDEX_SPACE,
+        visibility: D3D12_SHADER_VISIBILITY_ALL.0,
+    });
+    let compute = (
+        compute_params,
+        ms_samplers.iter().map(|s| StaticSamplerKey { visibility: all(s.visibility), ..*s }).collect(),
+    );
+    Some((graphics, compute))
+}
+
+/// The vertex split of a mesh pipeline (`crate::meshsplit`): its mesh
+/// stage `ms`'s split for the pixel stage `pixel` (that stage's code as
+/// the pipeline has it, `ps`), the split's root signatures
+/// ([`split_root_keys`]), its index program's compute pipeline and its
+/// graphics pipeline (the vertex program, `ps`, the title's state). None,
+/// counted, when the program does not split or the host refuses a part.
+#[allow(clippy::too_many_arguments)]
+fn mesh_split(
+    device: &ID3D12Device,
+    ms: &Shader,
+    pixel: Option<&[u8]>,
+    ps: D3D12_SHADER_BYTECODE,
+    params: &[RootParamKey],
+    samplers: &[StaticSamplerKey],
+    first: (usize, usize),
+    bound: &[Stage],
+    g: &GraphicsState,
+    sample_mask: u32,
+    state: &str,
+    shaders: &[Arc<Shader>],
+) -> Option<Box<crate::meshsplit::SplitHost>> {
+    use windows::core::Interface;
+    let split = ms.mesh_split_for(pixel)?;
+    let refused = |what: &str, e: Option<&windows::core::Error>| {
+        if crate::meshsplit::MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            tracing::warn!(what, error = ?e, ?shaders, "mesh as vs: split pipelines not made, the mesh pipeline draws (said once)");
+        } else {
+            tracing::debug!(what, error = ?e, ?shaders, "mesh as vs: split pipelines not made");
+        }
+        None
+    };
+    let Some(((gp, gs), (cp, cs))) = split_root_keys(params, samplers, first) else {
+        return refused("root parameters", None);
+    };
+    let mirrored = first.0 as u32;
+    let out_param = cp.len() as u32 - 1;
+    let key = |compute, params, samplers| RootSignatureKey { device: device.as_raw() as usize, compute, params, samplers };
+    let groot = match cached_root_signature(device, key(false, gp, gs)) {
+        Ok(r) => r,
+        Err(e) => return refused("graphics root signature", Some(&e)),
+    };
+    let croot = match cached_root_signature(device, key(true, cp, cs)) {
+        Ok(r) => r,
+        Err(e) => return refused("compute root signature", Some(&e)),
+    };
+    let code = |b: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() };
+    let cs_code = code(&split.index_cs.dxil);
+    let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(&croot.root) },
+        CS: cs_code,
+        ..Default::default()
+    };
+    let cs_name = super::rolling::content_pso_name("mesh split index", &croot.blob, &[&split.index_cs.dxil], "");
+    let cs = super::blobs::pipeline_with_library(
+        &cs_name,
+        "compute",
+        super::blobs::LibraryLoad::Compute(device, &cs_desc),
+        // SAFETY: the description points at live data; the cached blob outlives the call.
+        |cached| unsafe { device.CreateComputePipelineState(&*with_cached(&cs_desc, cached, |d, c| d.CachedPSO = c)) },
+    );
+    let cs = match cs {
+        Ok(cs) => cs,
+        Err(e) => return refused("index program", Some(&e)),
+    };
+    let vs = code(&split.vs.dxil);
+    // SAFETY: `ps` points into a translation's DXIL alive for this scope.
+    let ps_bytes = unsafe { code_slice(&ps) };
+    let null_ps = crate::perf_flags::mesh_null_ps() && !ps_bytes.is_empty();
+    let blend = host_blend(&g.blend, &g.targets);
+    let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(&groot.root) },
+        VS: vs,
+        PS: if null_ps { D3D12_SHADER_BYTECODE::default() } else { ps },
+        BlendState: if null_ps { crate::meshsplit::null_blend(blend) } else { blend },
+        SampleMask: sample_mask,
+        RasterizerState: g.rasterizer,
+        DepthStencilState: g.depth,
+        IBStripCutValue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: g.targets.NumRenderTargets,
+        RTVFormats: g.targets.RTFormats,
+        DSVFormat: g.depth_format,
+        SampleDesc: g.samples,
+        ..Default::default()
+    };
+    let ps_named: &[u8] = if null_ps { &[] } else { ps_bytes };
+    let gfx_name = super::rolling::content_pso_name("mesh split graphics", &groot.blob, &[&split.vs.dxil, ps_named], state);
+    let gfx = match graphics_depth_bounds_pipeline(device, &groot.root, &desc, g.depth1(), &gfx_name) {
+        Ok(p) => p,
+        Err(e) => return refused("graphics pipeline", Some(&e)),
+    };
+    crate::host::name(&gfx, || format!("{shaders:?} split"));
+    crate::host::name(&cs, || format!("{shaders:?} split index"));
+    crate::meshsplit::MADE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(Box::new(crate::meshsplit::SplitHost {
+        gfx: HostPipeline {
+            compute: false,
+            mesh: false,
+            pso_unk: gfx.cast::<windows::core::IUnknown>().ok(),
+            root_unk: groot.root.cast::<windows::core::IUnknown>().ok(),
+            pso: gfx,
+            root: groot.root.clone(),
+            stages: bound.to_vec(),
+            name: std::sync::Arc::from(format!("{shaders:?} split")),
+            slots: 0,
+            inputs: Vec::new(),
+            rects: false,
+            state: String::new(),
+            samples: g.samples.Count.max(1),
+            sample_mask: g.sample_mask,
+            quad_stage: false,
+            split_signature: std::sync::OnceLock::new(),
+            card_name: std::sync::OnceLock::new(),
+            group_base: None,
+            group_coarse: None,
+            mesh_split: None,
+        },
+        cs_unk: cs.cast::<windows::core::IUnknown>().ok(),
+        cs_root_unk: croot.root.cast::<windows::core::IUnknown>().ok(),
+        cs,
+        cs_root: croot.root.clone(),
+        mirrored,
+        out_param,
+        max_prims: split.max_prims,
+    }))
 }
 
 fn stream_pipeline_cached_only<S>(
@@ -4565,5 +4789,290 @@ mod fork_tests {
         assert_eq!(custom.describe(), custom.describe_legacy());
         // Cached pointer stays stable across repeated calls.
         assert_eq!(custom.describe().as_ptr(), custom.describe().as_ptr());
+    }
+}
+
+#[cfg(test)]
+mod mesh_split_tests {
+    use super::*;
+
+    const MESH: i32 = D3D12_SHADER_VISIBILITY_MESH.0;
+    const PIXEL: i32 = D3D12_SHADER_VISIBILITY_PIXEL.0;
+    const VERTEX: i32 = D3D12_SHADER_VISIBILITY_VERTEX.0;
+    const ALL: i32 = D3D12_SHADER_VISIBILITY_ALL.0;
+
+    fn constants(n: u32, visibility: i32) -> RootParamKey {
+        RootParamKey::Constants { shader_register: 0, register_space: USER_DATA_SPACE, num_32bit_values: n, visibility }
+    }
+
+    fn view(kind: D3D12_ROOT_PARAMETER_TYPE, register: u32, visibility: i32) -> RootParamKey {
+        RootParamKey::Descriptor { kind: kind.0, shader_register: register, register_space: ROOT_CBV_SPACE, visibility }
+    }
+
+    fn sampler(visibility: i32) -> StaticSamplerKey {
+        StaticSamplerKey {
+            filter: 0,
+            address: [1; 3],
+            mip_lod_bias_bits: 0,
+            max_anisotropy: 1,
+            comparison: 1,
+            border: 0,
+            min_lod_bits: 0,
+            max_lod_bits: f32::MAX.to_bits(),
+            shader_register: 0,
+            register_space: SAMPLER_SPACE,
+            visibility,
+        }
+    }
+
+    #[test]
+    fn mesh_split_root_keys_show_the_mesh_stage_to_vertex_and_mirror_it_for_compute() {
+        let params = vec![
+            constants(4, MESH),
+            view(D3D12_ROOT_PARAMETER_TYPE_SRV, 3, MESH),
+            RootParamKey::Table { uav: true, base_register: 5, register_space: ROOT_CBV_SPACE, visibility: MESH },
+            constants(2, PIXEL),
+            view(D3D12_ROOT_PARAMETER_TYPE_CBV, 2, PIXEL),
+        ];
+        let samplers = vec![sampler(MESH), sampler(PIXEL)];
+        let ((gp, gs), (cp, cs)) = split_root_keys(&params, &samplers, (3, 1)).expect("keys");
+        assert_eq!(
+            gp,
+            vec![
+                constants(4, VERTEX),
+                view(D3D12_ROOT_PARAMETER_TYPE_SRV, 3, VERTEX),
+                RootParamKey::Table { uav: true, base_register: 5, register_space: ROOT_CBV_SPACE, visibility: VERTEX },
+                constants(2, PIXEL),
+                view(D3D12_ROOT_PARAMETER_TYPE_CBV, 2, PIXEL),
+            ]
+        );
+        assert_eq!(gs, vec![sampler(VERTEX), sampler(PIXEL)]);
+        assert_eq!(
+            cp,
+            vec![
+                constants(4, ALL),
+                view(D3D12_ROOT_PARAMETER_TYPE_SRV, 3, ALL),
+                RootParamKey::Table { uav: true, base_register: 5, register_space: ROOT_CBV_SPACE, visibility: ALL },
+                RootParamKey::Descriptor {
+                    kind: D3D12_ROOT_PARAMETER_TYPE_UAV.0,
+                    shader_register: 0,
+                    register_space: larp_shader::emit::SPLIT_INDEX_SPACE,
+                    visibility: ALL,
+                },
+            ]
+        );
+        assert_eq!(cs, vec![sampler(ALL)]);
+        assert!(split_root_keys(&params, &samplers, (6, 1)).is_none());
+        assert!(split_root_keys(&params, &samplers, (3, 3)).is_none());
+    }
+
+    /// A synthetic split (hand-written index and vertex programs keeping
+    /// the binding contract of `larp_shader::emit::mesh_split`) drawn as
+    /// `crate::draw` draws a split mesh dispatch (`crate::meshsplit::record`),
+    /// on the root signatures [`split_root_keys`] makes: three groups of a
+    /// four-lane quad (two triangles and a degenerate slot each) over a 64x16
+    /// viewport of four 16-pixel columns. The index program reads the lanes
+    /// and slots from the mirrored user data, so the columns are covered only
+    /// if the graphics arguments reached the compute bind point; the pixel
+    /// stage's parameter sits at the same register as the vertex stage's.
+    #[test]
+    #[ignore = "needs a D3D12 GPU with enhanced barriers and FXC (windy)"]
+    fn mesh_split_synthetic_pair_draws_what_the_index_program_wrote() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+        const INDEX: &str = r"
+cbuffer U : register(b0, space0) { uint L; uint P; };
+RWByteAddressBuffer idx : register(u0, space7);
+[numthreads(4, 1, 1)]
+void main(uint3 g : SV_GroupID, uint t : SV_GroupThreadID) {
+    if (t >= P) return;
+    uint3 local = t == 0 ? uint3(0, 1, 2) : t == 1 ? uint3(2, 1, 3) : uint3(0, 0, 0);
+    idx.Store3(((g.x * P + t) * 3) * 4, g.x * L + local);
+}";
+        const VS: &str = r"
+cbuffer U : register(b0, space0) { uint L; uint P; };
+float4 main(uint id : SV_VertexID) : SV_Position {
+    uint g = id / L, lane = id % L;
+    float x0 = -1.0 + 0.5 * g;
+    return float4((lane & 1) ? x0 + 0.5 : x0, (lane & 2) ? 1.0 : -1.0, 0.0, 1.0);
+}";
+        const PS: &str = r"
+cbuffer U : register(b0, space0) { uint scale; };
+RWByteAddressBuffer hits : register(u3, space1);
+void main(float4 pos : SV_Position) {
+    uint dummy;
+    hits.InterlockedAdd((uint(pos.x) / 16) * 4, scale, dummy);
+}";
+        fn compile(src: &str, target: &str) -> ID3DBlob {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            let target_c = CString::new(target).unwrap();
+            // SAFETY: the source and names live through the call.
+            let r = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    windows::core::s!("main"),
+                    PCSTR(target_c.as_ptr().cast()),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            if r.is_err() {
+                // SAFETY: the blob's own bytes.
+                let text = errors.map(|e| unsafe {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()))
+                        .into_owned()
+                });
+                panic!("compile {target}: {r:?} {text:?}");
+            }
+            code.unwrap()
+        }
+        fn bytes(b: &ID3DBlob) -> D3D12_SHADER_BYTECODE {
+            // SAFETY: the blob's own bytes, alive while `b` is.
+            unsafe { D3D12_SHADER_BYTECODE { pShaderBytecode: b.GetBufferPointer(), BytecodeLength: b.GetBufferSize() } }
+        }
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice");
+        let device = device.unwrap();
+
+        // The mesh pipeline's root parameters: the mesh stage's user data,
+        // then the pixel stage's (the same register, another visibility).
+        let params = vec![constants(2, MESH), constants(1, PIXEL), view(D3D12_ROOT_PARAMETER_TYPE_UAV, 3, PIXEL)];
+        let ((gp, gs), (cp, csm)) = split_root_keys(&params, &[], (1, 0)).unwrap();
+        let key = |compute, params, samplers| RootSignatureKey { device: device.as_raw() as usize, compute, params, samplers };
+        let groot = cached_root_signature(&device, key(false, gp, gs)).expect("graphics root signature");
+        let croot = cached_root_signature(&device, key(true, cp, csm)).expect("compute root signature");
+
+        let (index_code, vs_code, ps_code) = (compile(INDEX, "cs_5_1"), compile(VS, "vs_5_1"), compile(PS, "ps_5_1"));
+        // SAFETY: descriptions of live code and root signatures.
+        let cs: ID3D12PipelineState = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&croot.root),
+                CS: bytes(&index_code),
+                ..Default::default()
+            })
+        }
+        .expect("index pipeline");
+        let raster = D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        };
+        // SAFETY: as above.
+        let gfx: ID3D12PipelineState = unsafe {
+            device.CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&groot.root),
+                VS: bytes(&vs_code),
+                PS: bytes(&ps_code),
+                SampleMask: u32::MAX,
+                RasterizerState: raster,
+                IBStripCutValue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            })
+        }
+        .expect("split graphics pipeline");
+
+        let shared = |size: u64| -> (ID3D12Resource, *mut u32) {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut b: Option<ID3D12Resource> = None;
+            let mut at = std::ptr::null_mut();
+            // SAFETY: creation and mapping of a CPU-visible buffer.
+            unsafe {
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut b)
+                    .expect("buffer");
+                let b = b.unwrap();
+                b.Map(0, None, Some(&mut at)).expect("map");
+                std::ptr::write_bytes(at.cast::<u8>(), 0xcd, size as usize);
+                (b, at.cast())
+            }
+        };
+        let (groups, lanes, slots) = (3u32, 4u32, 3u32);
+        let (count, size) = crate::meshsplit::plan([groups, 1, 1], slots).unwrap();
+        let (indices, indices_at) = shared(size);
+        let (hits, hits_at) = shared(256);
+        // SAFETY: within the mapped 256 bytes.
+        unsafe { std::ptr::write_bytes(hits_at, 0, 64) };
+
+        // SAFETY: plain creation of a direct queue, allocator, list and fence.
+        let (queue, alloc, list, fence): (ID3D12CommandQueue, ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12Fence) = unsafe {
+            let queue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            (queue, alloc, list, device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap())
+        };
+        let user = [lanes, slots];
+        // SAFETY: an open list; live pipelines, root signatures and buffers.
+        unsafe {
+            // As `crate::draw` binds the split's graphics pipeline.
+            list.SetGraphicsRootSignature(&groot.root);
+            list.SetPipelineState(&gfx);
+            list.SetGraphicsRoot32BitConstants(0, 2, user.as_ptr().cast(), 0);
+            list.SetGraphicsRoot32BitConstant(1, 1, 0);
+            list.SetGraphicsRootUnorderedAccessView(2, hits.GetGPUVirtualAddress());
+            list.RSSetViewports(&[D3D12_VIEWPORT { Width: 64.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() }]);
+            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 64, bottom: 16 }]);
+            let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
+            crate::meshsplit::record(
+                &list,
+                &croot.root,
+                &cs,
+                &gfx,
+                [crate::meshsplit::Mirror::Constants(&user)].into_iter(),
+                1,
+                (groups, count, indices.GetGPUVirtualAddress()),
+                || crate::barriers::record_wait(&list7, crate::barriers::Wait::SplitAfter),
+            );
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            WaitForSingleObject(event, INFINITE);
+        }
+        drop(alloc);
+        // SAFETY: the mapped buffers, the GPU done with them.
+        let (written, counted) = unsafe {
+            (std::slice::from_raw_parts(indices_at, count as usize).to_vec(), std::slice::from_raw_parts(hits_at, 4).to_vec())
+        };
+        let mut expect = Vec::new();
+        for g in 0..groups {
+            let b = g * lanes;
+            expect.extend([b, b + 1, b + 2, b + 2, b + 1, b + 3, b, b, b]);
+        }
+        assert_eq!(written, expect, "the index program's writes");
+        assert_eq!(counted, vec![256, 256, 256, 0], "pixels drawn a column");
     }
 }

@@ -68,6 +68,9 @@ pub(crate) struct Shader {
     /// A mesh program's code cut to a pixel stage's inputs, by the BLAKE3
     /// of that stage's code ([`Shader::mesh_code_for`]).
     cuts: Mutex<HashMap<[u8; 32], Option<Arc<Vec<u8>>>>>,
+    /// A mesh program's vertex split for a pixel stage, by the BLAKE3 of
+    /// that stage's code ([`Shader::mesh_split_for`]).
+    splits: Mutex<HashMap<[u8; 32], Option<Arc<larp_shader::emit::MeshSplit>>>>,
     /// Cached legacy `95bc573` `VSH1` host shader + cache key (loaded from disk at most once
     /// per unique shader, zero CPU translation).
     legacy_host: OnceLock<Option<(Arc<larp_shader::emit::HostShader>, [u8; 32])>>,
@@ -141,6 +144,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 cuts: Mutex::new(HashMap::new()),
+                splits: Mutex::new(HashMap::new()),
                 legacy_host: OnceLock::new(),
                 legacy_quad_host: OnceLock::new(),
                 legacy_translated: OnceLock::new(),
@@ -509,6 +513,35 @@ impl Shader {
             .clone()
     }
 
+    /// A mesh program's vertex split for a pipeline whose pixel stage's code
+    /// is `pixel` (`larp_shader::emit::translate_mesh_split`), made once per
+    /// pixel stage. None for other stages, for a replacement's code, and for
+    /// a program the split refuses (the reason is counted and logged once).
+    pub(crate) fn mesh_split_for(&self, pixel: Option<&[u8]>) -> Option<Arc<larp_shader::emit::MeshSplit>> {
+        let t = self.translated()?;
+        if self.stage != "mesh" || t.replaced {
+            return None;
+        }
+        let key = *blake3::hash(pixel.unwrap_or_default()).as_bytes();
+        let mut splits = self.splits.lock().unwrap_or_else(|e| e.into_inner());
+        splits
+            .entry(key)
+            .or_insert_with(|| {
+                let _zone = larp_tracy::zone!("shader translation (mesh vertex split)", "{}", self.hash);
+                match larp_shader::emit::translate_mesh_split(&self.container, pixel) {
+                    Ok(split) => {
+                        crate::meshsplit::translated(&self.hash, Ok(()));
+                        Some(Arc::new(split))
+                    }
+                    Err(e) => {
+                        crate::meshsplit::translated(&self.hash, Err(&e));
+                        None
+                    }
+                }
+            })
+            .clone()
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
@@ -642,6 +675,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         quad: OnceLock::new(),
         cuts: Mutex::new(HashMap::new()),
+        splits: Mutex::new(HashMap::new()),
         legacy_host: OnceLock::new(),
         legacy_quad_host: OnceLock::new(),
         legacy_translated: OnceLock::new(),

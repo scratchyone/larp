@@ -124,6 +124,7 @@ pub mod shader_reload;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
+mod meshsplit;
 mod shadow;
 mod safecopy;
 mod staging;

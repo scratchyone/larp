@@ -339,6 +339,10 @@ pub(crate) fn draw(
     if !on() {
         return;
     }
+    if !compute && list.zones.capturing.load(Ordering::Relaxed) && crate::gpuprof::by_pass() {
+        by_pass(list, p, targets_key, targets);
+        return;
+    }
     if list.zones.capturing.load(Ordering::Relaxed) {
         let key = p.pso.as_raw() as u64 ^ if compute { 0 } else { targets_key.rotate_left(29) };
         mark_info(list, key, || pipeline(p), || {
@@ -349,6 +353,23 @@ pub(crate) fn draw(
     } else {
         mark(list, targets_key | 2, targets);
     }
+}
+
+/// A captured draw's mark under `LARP_GPU_PROFILE_BY_PASS`
+/// ([`crate::gpuprof::by_pass`]): by its targets and kind alone.
+#[cold]
+fn by_pass(
+    list: &HostList,
+    p: &crate::pipeline::host::HostPipeline,
+    targets_key: u64,
+    targets: impl FnOnce() -> Cow<'static, str>,
+) {
+    let name = if p.mesh { "mesh draws (by pass)" } else { "draws (by pass)" };
+    mark_info(list, targets_key.rotate_left(29) ^ (u64::from(p.mesh) << 1), || Cow::Borrowed(name), || {
+        let mut info = crate::gpuprof::Info::of(p, Some(targets().into_owned()));
+        info.programs.clear();
+        Some(info)
+    });
 }
 
 /// Before title work of kind `name` that no draw or dispatch is (a copy,
