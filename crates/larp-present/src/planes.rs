@@ -110,7 +110,29 @@ impl<D: Device> Clone for Plane<'_, D> {
 
 impl<D: Device> Copy for Plane<'_, D> {}
 
+/// What the constants need of a plane, with no texture.
+#[derive(Clone, Copy, Debug)]
+pub struct PlaneInfo {
+    pub width: u32,
+    pub height: u32,
+    pub dxgi_format: u32,
+    pub placement: Placement,
+    pub color_space: Option<u32>,
+}
+
 impl<D: Device> Plane<'_, D> {
+    pub fn info(&self) -> PlaneInfo {
+        PlaneInfo {
+            width: self.width,
+            height: self.height,
+            dxgi_format: self.dxgi_format,
+            placement: self.placement,
+            color_space: self.color_space,
+        }
+    }
+}
+
+impl PlaneInfo {
     pub fn color_space(&self, output_space: u32) -> u32 {
         match self.color_space {
             Some(space @ (0 | 1 | 12)) => space,
@@ -123,9 +145,9 @@ impl<D: Device> Plane<'_, D> {
 }
 
 /// The 22 constants of one draw, in `larp-gpu`'s order.
-pub fn constants<D: Device>(
-    base: &Plane<'_, D>,
-    overlay: Option<&Plane<'_, D>>,
+pub fn constants(
+    base: &PlaneInfo,
+    overlay: Option<&PlaneInfo>,
     output_space: u32,
     exposure_mul: f32,
     paper_white: f32,
@@ -286,8 +308,8 @@ impl<D: Device> Composer<D> {
                 None => dev.write_descriptor(heap, 1, View::Null),
             }
             let c = constants(
-                &source,
-                overlay,
+                &source.info(),
+                overlay.map(Plane::info).as_ref(),
                 if final_draw { output_space } else { intermediate_space },
                 if draw == 0 { frame.exposure_mul } else { 1.0 },
                 frame.paper_white,
