@@ -249,6 +249,7 @@ name = "larp-decomp"
 version = "0.1.0"
 dependencies = [
  "larp-shader",
+ "rdna2-sem",
 ]
 
 [[package]]

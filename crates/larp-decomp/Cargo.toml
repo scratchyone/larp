@@ -10,5 +10,8 @@ publish.workspace = true
 [dependencies]
 larp-shader = { workspace = true, features = ["decomp"] }
 
+[dev-dependencies]
+rdna2-sem = { path = "../rdna2-sem" }
+
 [lints]
 workspace = true
