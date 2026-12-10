@@ -863,6 +863,29 @@ impl Hosted {
         })
     }
 
+    /// A mip handle's texture never made, with no host (tests).
+    #[cfg(test)]
+    pub(crate) fn unmade_for_test() -> Arc<Hosted> {
+        Arc::new(Hosted {
+            desc: D3D12_RESOURCE_DESC::default(),
+            title: [0; 14],
+            made: OnceLock::new(),
+            tiled: None,
+            kind: MIP_HANDLE,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            early: Early::new(),
+            early_state: Default::default(),
+            rest: SHADER_READ,
+            transient: true,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+        })
+    }
+
     /// For a mip residency view sharing a persistent Tier 4 reserved texture
     /// (`crate::tiled_mips`): allocates zero host VRAM and reuses `tiled`'s
     /// `ID3D12Resource` across mip changes while giving `texevents` a fresh
