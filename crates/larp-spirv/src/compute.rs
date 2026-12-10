@@ -92,6 +92,7 @@ pub(super) struct Scope {
     before: Id,
     merge: Id,
     mark: usize,
+    casts: usize,
 }
 
 impl Key {
@@ -297,6 +298,12 @@ pub(super) struct Emit<'a> {
     pack_fn: Option<Id>,
     /// The words of helper functions, after the entry point's.
     helpers: Vec<u32>,
+    /// Bitcasts between u32 and f32 made where the emission stands ([`Self::cast`]), and
+    /// the order they were made in, to forget those of a closed `if`.
+    casts: HashMap<(Id, bool), Id>,
+    cast_log: Vec<(Id, bool)>,
+    /// 32-bit constants made: bits, and whether an f32.
+    constant_bits: HashMap<Id, (u32, bool)>,
     /// Module variables beyond the fixed ones, for the entry point's interface.
     interface_extra: Vec<Id>,
     /// Per value a scalar load wrote: the load's first value and the dword's place in it.
@@ -596,6 +603,9 @@ impl<'a> Emit<'a> {
             unpack_fn: None,
             pack_fn: None,
             helpers: Vec::new(),
+            casts: HashMap::new(),
+            cast_log: Vec::new(),
+            constant_bits: HashMap::new(),
             interface_extra: Vec::new(),
             origins,
             addr_needed,
@@ -733,6 +743,8 @@ impl<'a> Emit<'a> {
 
     fn attempt(&mut self, loops: &Loops) -> Result<(), (usize, Why)> {
         self.body = Body::default();
+        self.casts.clear();
+        self.cast_log.clear();
         self.wanted.clear();
         self.vars.clear();
         self.ids.clear();
@@ -769,13 +781,21 @@ impl<'a> Emit<'a> {
     // ---- small helpers -------------------------------------------------
 
     fn c_u32(&mut self, x: u32) -> Id {
-        self.m.constant(self.t.u32_, x)
+        let id = self.m.constant(self.t.u32_, x);
+        self.constant_bits.insert(id, (x, false));
+        id
     }
     fn c_u64(&mut self, x: u64) -> Id {
         self.m.constant64(self.t.u64_, x)
     }
     fn c_f32(&mut self, x: f32) -> Id {
-        self.m.constant(self.t.f32_, x.to_bits())
+        let id = self.m.constant(self.t.f32_, x.to_bits());
+        self.constant_bits.insert(id, (x.to_bits(), true));
+        id
+    }
+    /// The bits of a 32-bit constant this emission made, and whether it is an f32.
+    fn constant_of(&self, x: Id) -> Option<(u32, bool)> {
+        self.constant_bits.get(&x).copied()
     }
     fn c_bool(&mut self, x: bool) -> Id {
         self.m.constant_bool(self.t.bool_, x)
@@ -817,10 +837,33 @@ impl<'a> Emit<'a> {
         self.i(op::LOGICAL_OR, self.t.bool_, &[a, b])
     }
     fn as_f(&mut self, x: Id) -> Id {
-        self.i(op::BITCAST, self.t.f32_, &[x])
+        self.cast(x, true)
     }
     fn as_u(&mut self, x: Id) -> Id {
-        self.i(op::BITCAST, self.t.u32_, &[x])
+        self.cast(x, false)
+    }
+    /// `x` as an f32 (or from one as a u32): one bitcast per value where it dominates, and
+    /// none for a value that is itself the other way's bitcast.
+    fn cast(&mut self, x: Id, to_float: bool) -> Id {
+        if let Some(&y) = self.casts.get(&(x, to_float)) {
+            return y;
+        }
+        if let Some((bits, float)) = self.constant_of(x)
+            && float != to_float
+        {
+            return if to_float {
+                self.c_f32(f32::from_bits(bits))
+            } else {
+                self.c_u32(bits)
+            };
+        }
+        let ty = if to_float { self.t.f32_ } else { self.t.u32_ };
+        let y = self.i(op::BITCAST, ty, &[x]);
+        self.casts.insert((x, to_float), y);
+        self.casts.insert((y, !to_float), x);
+        self.cast_log.push((x, to_float));
+        self.cast_log.push((y, !to_float));
+        y
     }
     fn bit(&mut self, c: Id) -> Id {
         let (one, zero) = (self.c_u32(1), self.c_u32(0));
@@ -849,6 +892,7 @@ impl<'a> Emit<'a> {
             before,
             merge,
             mark: self.ssa_log.len(),
+            casts: self.cast_log.len(),
         }
     }
 
@@ -859,7 +903,11 @@ impl<'a> Emit<'a> {
             before,
             merge,
             mark,
+            casts,
         } = scope;
+        for k in self.cast_log.split_off(casts) {
+            self.casts.remove(&k);
+        }
         let inside = self.current_label;
         self.branch(merge);
         self.label(merge);
@@ -890,6 +938,8 @@ impl<'a> Emit<'a> {
     fn helper(&mut self, ret: Id, params: &[Id], build: impl FnOnce(&mut Self, &[Id]) -> Id) -> Id {
         let saved = std::mem::take(&mut self.body);
         let saved_label = self.current_label;
+        let saved_casts = std::mem::take(&mut self.casts);
+        let saved_log = std::mem::take(&mut self.cast_log);
         let fn_ty = self.m.type_function(ret, params);
         let f = self.m.id();
         self.body.put(op::FUNCTION, &[ret, f, 0, fn_ty]);
@@ -908,6 +958,8 @@ impl<'a> Emit<'a> {
         self.body.put(op::FUNCTION_END, &[]);
         let words = std::mem::replace(&mut self.body, saved).code;
         self.current_label = saved_label;
+        self.casts = saved_casts;
+        self.cast_log = saved_log;
         self.helpers.extend(words);
         f
     }

@@ -1908,9 +1908,21 @@ impl Emit<'_> {
     fn mul_legacy(&mut self, a: Id, b: Id) -> Id {
         let z = self.c_f32(0.0);
         let r = self.f(op::F_MUL, a, b);
-        let za = self.cmp(op::F_ORD_EQUAL, a, z);
-        let zb = self.cmp(op::F_ORD_EQUAL, b, z);
-        let either = self.or(za, zb);
+        // A constant operand that is finite and not zero needs no test of its own.
+        let finite_nonzero = |e: &Self, x: Id| {
+            e.constant_of(x)
+                .is_some_and(|(bits, _)| f32::from_bits(bits).is_finite() && bits << 1 != 0)
+        };
+        let either = match (finite_nonzero(self, a), finite_nonzero(self, b)) {
+            (true, true) => return r,
+            (true, false) => self.cmp(op::F_ORD_EQUAL, b, z),
+            (false, true) => self.cmp(op::F_ORD_EQUAL, a, z),
+            (false, false) => {
+                let za = self.cmp(op::F_ORD_EQUAL, a, z);
+                let zb = self.cmp(op::F_ORD_EQUAL, b, z);
+                self.or(za, zb)
+            }
+        };
         self.sel(self.t.f32_, either, z, r)
     }
 
