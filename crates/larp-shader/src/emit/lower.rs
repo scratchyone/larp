@@ -39,6 +39,13 @@ mod fp16;
 #[path = "lower/mimg_audit_tests.rs"]
 mod mimg_audit_tests;
 
+/// HOME-3114 census: (program hash, tag).
+pub static MIMG_AUDIT: std::sync::Mutex<Vec<(u64, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn mimg_audit(tag: String) {
+    MIMG_AUDIT.lock().unwrap().push((super::by_hash::current_hash(), tag));
+}
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -14248,6 +14255,7 @@ impl<'a> Lower<'a> {
             // float store of them on an integer view is the mismatch
             // [`Self::image_load_read_as_int`] describes for loads.
             let int_store = !*d16 && self.image_store_writes_int(inst);
+            mimg_audit(format!("FIX:int_store={int_store}"));
             let mut vals = Vec::new();
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
@@ -14786,6 +14794,7 @@ impl<'a> Lower<'a> {
                         let lod = self.binary(36, lod, last_level); // minimum
                         let lod = self.binary(35, lod, zero); // maximum (a view without levels)
                         let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                        mimg_audit("FIX:gather4_l_clamp".into());
                         let d = self
                             .s
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
