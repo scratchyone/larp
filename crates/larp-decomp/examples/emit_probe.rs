@@ -110,6 +110,9 @@ fn main() {
                 loop {
                     let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some((i, c)) = picked.get(k) else { break };
+                    if std::env::var_os("EMIT_PROBE_TRACE").is_some() {
+                        eprintln!("start {i}");
+                    }
                     let r = std::panic::catch_unwind(|| row(*i, c)).unwrap_or_else(|_| format!("{i}\t?\t\tpanic"));
                     rows.lock().unwrap().push((*i, r));
                 }
