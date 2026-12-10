@@ -181,3 +181,63 @@ pub unsafe fn optimise_layout(image: &LoadedImage, profile: &str) -> Result<Laid
         region,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    /// `LARP_XOPT_TEST_DLL=<dll>`: a DLL exporting `run(char*, int) -> int` (prints results into the buffer)
+    /// and `seh_test(int) -> int` (faults deep in a recursion, caught by `__except` above it). Its
+    /// functions are moved in reverse order; both must give the same answers after.
+    #[test]
+    fn moved_dll_runs_the_same() {
+        let Ok(path) = std::env::var("LARP_XOPT_TEST_DLL") else {
+            eprintln!("LARP_XOPT_TEST_DLL not set; skipped");
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: loads a test DLL.
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        assert!(!module.is_null());
+        type Run = unsafe extern "C" fn(*mut u8, i32) -> i32;
+        type Seh = unsafe extern "C" fn(i32) -> i32;
+        // SAFETY: the test DLL's exports, with these signatures.
+        let (run, seh): (Run, Seh) = unsafe {
+            (
+                std::mem::transmute(GetProcAddress(module, c"run".as_ptr().cast()).unwrap()),
+                std::mem::transmute(GetProcAddress(module, c"seh_test".as_ptr().cast()).unwrap()),
+            )
+        };
+        let call = || {
+            let mut buf = vec![0u8; 1 << 16];
+            // SAFETY: as declared.
+            let n = unsafe { run(buf.as_mut_ptr(), buf.len() as i32) };
+            buf.truncate(n as usize);
+            // SAFETY: as declared.
+            (buf, unsafe { seh(40) }, unsafe { seh(-1) })
+        };
+        let before = call();
+        assert_eq!(before.1, -12345);
+        // Every movable function, hottest last: the reverse of the file's order.
+        let file = Pe::parse(bytes.clone()).unwrap();
+        let an = analyze::analyze(&file, &HashSet::new()).unwrap();
+        let mut prof = String::new();
+        for (k, f) in an.funcs.iter().enumerate() {
+            prof.push_str(&format!("f {:x} {}\n", f.rf.begin, k + 1));
+        }
+        let pp = std::env::temp_dir().join(format!("xopt-test-{}.txt", std::process::id()));
+        std::fs::write(&pp, prof).unwrap();
+        let image = LoadedImage { module, path: path.clone().into(), info: larp_pe::ImageInfo::parse(&bytes).unwrap() };
+        // SAFETY: nothing else runs the DLL meanwhile.
+        let laid = unsafe { optimise_layout(&image, pp.to_str().unwrap()) }.unwrap();
+        std::mem::forget(image);
+        assert!(laid.moved > 1000, "moved {}", laid.moved);
+        let after = call();
+        assert_eq!(String::from_utf8_lossy(&before.0), String::from_utf8_lossy(&after.0));
+        assert_eq!(before.1, after.1);
+        assert_eq!(before.2, after.2);
+        eprintln!("moved {} functions ({} bytes), {} proven pairs; outputs equal; seh {}", laid.moved, laid.moved_bytes, laid.proven_pairs, after.1);
+    }
+}

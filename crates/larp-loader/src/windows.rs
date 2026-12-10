@@ -23,9 +23,9 @@ use crate::{
 /// (no reference of its own): unload one copy only.
 #[derive(Debug, Clone)]
 pub struct LoadedImage {
-    module: HMODULE,
-    path: PathBuf,
-    info: ImageInfo,
+    pub(crate) module: HMODULE,
+    pub(crate) path: PathBuf,
+    pub(crate) info: ImageInfo,
 }
 
 // SAFETY: HMODULE is a process-wide handle (the base address); using it from
