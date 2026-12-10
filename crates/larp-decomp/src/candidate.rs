@@ -131,8 +131,12 @@ impl EmitHook {
                     br.replace_code(snap.insts, snap.blocks);
                 }
             }
-            // T3c: exact CFG clean-ups the emitter's region-by-region shape needs.
+            // T3c: exact CFG clean-ups the emitter's region-by-region shape needs, and
+            // the booleans the branches above a block already decide.
             crate::shrink::cfg(br);
+            if std::env::var_os("SHRINK_NO_FACTS").is_none() {
+                crate::shrink::branch_facts(br);
+            }
             if diff {
                 for (k, r) in seeds.clone().zip(&ref_runs) {
                     let c = br.record(k, 200_000, u64::MAX);

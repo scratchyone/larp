@@ -354,3 +354,177 @@ pub fn cfg(br: &mut Bridge<'_>) -> bool {
     br.replace_code(insts, blocks);
     true
 }
+
+/// Immediate dominators of the reachable blocks (Cooper, Harvey and Kennedy), `usize::MAX`
+/// for the entry and unreachable blocks; and the reverse post-order.
+fn dominators(blocks: &[BlockDef]) -> (Vec<usize>, Vec<usize>) {
+    let n = blocks.len();
+    let mut post = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    seen[0] = true;
+    while let Some(top) = stack.len().checked_sub(1) {
+        let (b, k) = stack[top];
+        let ts = targets(&blocks[b].term);
+        if k < ts.len() {
+            stack[top].1 += 1;
+            let t = ts[k];
+            if t < n && !seen[t] {
+                seen[t] = true;
+                stack.push((t, 0));
+            }
+        } else {
+            post.push(b);
+            stack.pop();
+        }
+    }
+    let rpo: Vec<usize> = post.iter().rev().copied().collect();
+    let mut order = vec![usize::MAX; n];
+    for (k, &b) in rpo.iter().enumerate() {
+        order[b] = k;
+    }
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &b in &rpo {
+        for t in targets(&blocks[b].term) {
+            if t < n {
+                preds[t].push(b);
+            }
+        }
+    }
+    let mut idom = vec![usize::MAX; n];
+    idom[0] = 0;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo.iter().skip(1) {
+            let mut new = usize::MAX;
+            for &p in &preds[b] {
+                if idom[p] == usize::MAX {
+                    continue;
+                }
+                new = if new == usize::MAX {
+                    p
+                } else {
+                    let (mut x, mut y) = (p, new);
+                    while x != y {
+                        while order[x] > order[y] {
+                            x = idom[x];
+                        }
+                        while order[y] > order[x] {
+                            y = idom[y];
+                        }
+                    }
+                    x
+                };
+            }
+            if new != usize::MAX && idom[b] != new {
+                idom[b] = new;
+                changed = true;
+            }
+        }
+    }
+    idom[0] = usize::MAX;
+    (idom, rpo)
+}
+
+/// What the conditional branches above a block say about i1 values there: a block entered
+/// only by one edge of `br c` knows `c`, and through `or` (false), `and` (true) and
+/// `xor _, true` the operands of `c`; every block it dominates knows the same. Uses of a
+/// known value (a phi's incoming value: at the end of its incoming block) become the
+/// constant; larp-shader's clean-up then folds them. Returns how many uses.
+pub fn branch_facts(br: &mut Bridge<'_>) -> usize {
+    let s = br.snapshot();
+    let mut insts = s.insts;
+    let blocks = s.blocks;
+    let n = blocks.len();
+    if n < 2 {
+        return 0;
+    }
+    let (idom, rpo) = dominators(&blocks);
+    let mut npred = vec![0usize; n];
+    let mut single: Vec<Option<usize>> = vec![None; n];
+    for &b in &rpo {
+        for t in targets(&blocks[b].term) {
+            if t < n {
+                npred[t] += 1;
+                single[t] = Some(b);
+            }
+        }
+    }
+    let is_true = |v: Val| -> Option<bool> {
+        match v {
+            Val::Const(c) => match s.consts.get(c as usize) {
+                Some((_, ConstDef::Int(k))) => Some(k & 1 == 1),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let i1 = br.intern_type(&larp_shader::emit::decomp_bridge::TyDef::Int(1));
+    let kt = Val::Const(br.intern_const(i1, &ConstDef::Int(-1)));
+    let kf = Val::Const(br.intern_const(i1, &ConstDef::Int(0)));
+    let mut facts: Vec<HashMap<u32, bool>> = vec![HashMap::new(); n];
+    for &b in &rpo {
+        let mut f = if idom[b] == usize::MAX { HashMap::new() } else { facts[idom[b]].clone() };
+        if npred[b] == 1
+            && let Some(p) = single[b]
+            && let Some(TermDef::CondBr(Val::Inst(c), t, e)) = blocks[p].term
+            && t != e
+        {
+            let mut work = vec![(c, b == t)];
+            while let Some((x, v)) = work.pop() {
+                if f.insert(x, v).is_some() {
+                    continue;
+                }
+                match insts[x as usize].op {
+                    OpDef::Bin(11, Val::Inst(a), Val::Inst(c2)) if !v => work.extend([(a, false), (c2, false)]),
+                    OpDef::Bin(10, Val::Inst(a), Val::Inst(c2)) if v => work.extend([(a, true), (c2, true)]),
+                    OpDef::Bin(12, Val::Inst(a), k) if insts[x as usize].ty == i1 && is_true(k) == Some(true) => work.push((a, !v)),
+                    _ => {}
+                }
+            }
+        }
+        facts[b] = f;
+    }
+    let mut count = 0;
+    for &b in &rpo {
+        if facts[b].is_empty() && blocks[b].phis.is_empty() {
+            continue;
+        }
+        let fb = &facts[b];
+        for &i in &blocks[b].body {
+            let sub = |v: &mut Val, count: &mut usize| {
+                if let Val::Inst(x) = *v
+                    && let Some(&k) = fb.get(&x)
+                {
+                    *v = if k { kt } else { kf };
+                    *count += 1;
+                }
+            };
+            match &mut insts[i as usize].op {
+                OpDef::Bin(c, a, b2) if *c == 10 || *c == 11 || *c == 12 => {
+                    sub(a, &mut count);
+                    sub(b2, &mut count);
+                }
+                OpDef::Select(c, _, _) => sub(c, &mut count),
+                _ => {}
+            }
+        }
+        for &ph in &blocks[b].phis {
+            if let OpDef::Phi(xs) = &mut insts[ph as usize].op {
+                for (v, from) in xs.iter_mut() {
+                    if let Val::Inst(x) = *v
+                        && let Some(&k) = facts.get(*from).and_then(|f| f.get(&x))
+                    {
+                        *v = if k { kt } else { kf };
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    if count > 0 {
+        br.replace_code(insts, blocks);
+    }
+    count
+}
