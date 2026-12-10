@@ -136,10 +136,11 @@ struct Gpu
 		snprintf(buf, sizeof buf, "%s (vendor 0x%04x device 0x%04x, UMD %u.%u.%u.%u)", name, d.VendorId, d.DeviceId,
 		         HIWORD(umd.HighPart), LOWORD(umd.HighPart), HIWORD(umd.LowPart), LOWORD(umd.LowPart));
 		desc = buf;
-		CHECK(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), (void **)device.put()));
-		D3D12_FEATURE_DATA_SHADER_MODEL sm{ D3D_SHADER_MODEL_6_6 };
+		if (FAILED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), (void **)device.put())))
+			CHECK(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void **)device.put()));
+		D3D12_FEATURE_DATA_SHADER_MODEL sm{ (D3D_SHADER_MODEL)0x66 };
 		if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof sm)) ||
-		    sm.HighestShaderModel < D3D_SHADER_MODEL_6_6)
+		    sm.HighestShaderModel < (D3D_SHADER_MODEL)0x66)
 			fprintf(stderr, "warning: device reports shader model below 6.6\n");
 		D3D12_COMMAND_QUEUE_DESC qd{};
 		qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
