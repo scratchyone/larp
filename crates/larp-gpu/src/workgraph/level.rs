@@ -66,10 +66,12 @@ const RECORD: u32 = larp_shader::emit::node::RECORD_BYTES;
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_FRAMEC_WG").is_ok_and(|v| v == "1");
-        if on {
-            tracing::info!("framec: LARP_FRAMEC_WG=1, levels as work graphs where compiled");
+        if !std::env::var("LARP_FRAMEC_WG").is_ok_and(|v| v == "1") {
+            return false;
         }
+        let tier = crate::host::host().map(|h| exec::tier(&h.device));
+        let on = tier.is_some_and(|t| t != D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED);
+        tracing::info!("framec: LARP_FRAMEC_WG=1, work graphs tier {:?}: levels as work graphs {}", tier.map(|t| t.0), if on { "where compiled" } else { "off" });
         on
     })
 }
