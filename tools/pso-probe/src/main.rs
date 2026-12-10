@@ -471,6 +471,10 @@ fn main() {
         samplertest::run(&device, &rest, slots);
         return;
     }
+    if mode == "par" {
+        par(&device, pack, only.as_deref(), limit, &opts, value("--threads"), value("--shard"));
+        return;
+    }
     let device2: ID3D12Device2 = device.cast().expect("ID3D12Device2");
 
     let _slots = value("--perturb").and_then(|n| n.parse().ok()).and_then(|n| perturb(&device, n));
@@ -619,4 +623,82 @@ fn main() {
         println!("library serialized,{},{:.1} ms,{} MB", hr_of(&r), t.elapsed().as_secs_f64() * 1e3, size / 1_000_000);
         std::fs::write(lib_file.unwrap(), &buf).expect("writing the library");
     }
+}
+
+struct Shared<T>(T);
+// SAFETY: D3D12 devices are free-threaded.
+unsafe impl<T> Send for Shared<T> {}
+unsafe impl<T> Sync for Shared<T> {}
+
+/// Whether the driver makes pipelines side by side in one process: every
+/// record compiled without a blob by `threads` threads pulling from one
+/// queue, `shard` k/n keeping every n-th record from the k-th (for one
+/// process of n). Prints per-pipeline times, then the wall time and the sum.
+fn par(
+    device: &ID3D12Device,
+    pack: &str,
+    only: Option<&str>,
+    limit: usize,
+    opts: &StreamOpts,
+    threads: Option<String>,
+    shard: Option<String>,
+) {
+    let threads: usize = threads.and_then(|t| t.parse().ok()).unwrap_or(1).max(1);
+    let (k, n) = shard
+        .and_then(|s| s.split_once('/').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))))
+        .unwrap_or((0, 1));
+    let records: Vec<Record> = read_pack(pack)
+        .into_iter()
+        .filter(|r| only.is_none_or(|o| KINDS.get(r.kind as usize) == Some(&o)))
+        .take(limit)
+        .enumerate()
+        .filter(|(i, _)| i % n == k)
+        .map(|(_, r)| r)
+        .collect();
+    println!("records,{},threads,{threads},shard,{k}/{n}", records.len());
+    println!("i,kind,thread,hr,ms,name");
+    let device2: Shared<ID3D12Device2> = Shared(device.cast().expect("ID3D12Device2"));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let rows = std::sync::Mutex::new(Vec::<(usize, usize, String, f64)>::new());
+    let began = Instant::now();
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            let (device2, next, rows, records) = (&device2, &next, &rows, &records);
+            s.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(rec) = records.get(i) else { break };
+                    let t0 = Instant::now();
+                    // SAFETY: a serialized root signature from the same host.
+                    let hr = match unsafe { device2.0.CreateRootSignature::<ID3D12RootSignature>(0, &rec.root) } {
+                        Ok(root) => {
+                            let mut stream = build_stream(rec, &root, None, opts);
+                            let desc = stream.desc();
+                            let made: windows::core::Result<ID3D12PipelineState> =
+                                unsafe { device2.0.CreatePipelineState(&desc) };
+                            hr_of(&made)
+                        }
+                        Err(e) => format!("{:#010x} (root)", e.code().0 as u32),
+                    };
+                    let ms = t0.elapsed().as_secs_f64() * 1e3;
+                    rows.lock().unwrap().push((i, t, hr, ms));
+                }
+            });
+        }
+    });
+    let wall = began.elapsed().as_secs_f64() * 1e3;
+    let rows = rows.into_inner().unwrap();
+    let mut sum = 0.0;
+    let mut ok = 0;
+    for (i, t, hr, ms) in &rows {
+        let rec = &records[*i];
+        println!("{i},{},{t},{hr},{ms:.2},{}", KINDS[rec.kind as usize % 4], rec.name);
+        sum += ms;
+        ok += usize::from(hr == "0");
+    }
+    println!(
+        "summary,par,made {ok} of {},threads {threads},wall {wall:.0} ms,sum {sum:.0} ms,parallelism {:.2}",
+        rows.len(),
+        sum / wall.max(1.0)
+    );
 }
