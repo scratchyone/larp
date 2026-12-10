@@ -1043,6 +1043,18 @@ impl VkDevice {
             .pipeline_fragment_shading_rate(true)
             .primitive_fragment_shading_rate(fsr.primitive_fragment_shading_rate == vk::TRUE)
             .attachment_fragment_shading_rate(vrs_image);
+        // Graphics pipeline libraries, for title pipelines made as parts and linked (vk/pipe.rs).
+        let gpl = has(ash::khr::pipeline_library::NAME) && has(ash::ext::graphics_pipeline_library::NAME) && {
+            let mut fg = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut fg);
+            unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
+            fg.graphics_pipeline_library == vk::TRUE
+        };
+        if gpl {
+            want_exts.push(ash::khr::pipeline_library::NAME.to_owned());
+            want_exts.push(ash::ext::graphics_pipeline_library::NAME.to_owned());
+        }
+        let mut egpl = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
         let budget = has(ash::ext::memory_budget::NAME);
         if budget {
             want_exts.push(ash::ext::memory_budget::NAME.to_owned());
@@ -1072,6 +1084,7 @@ impl VkDevice {
             .push_next(&mut er2);
         let dinfo = if mesh { dinfo.push_next(&mut ems) } else { dinfo };
         let dinfo = if ray_query { dinfo.push_next(&mut eas).push_next(&mut erq) } else { dinfo };
+        let dinfo = if gpl { dinfo.push_next(&mut egpl) } else { dinfo };
         let dinfo = if vrs { dinfo.push_next(&mut efsr) } else { dinfo };
         let dinfo = if pageable { dinfo.push_next(&mut emp).push_next(&mut epg) } else { dinfo };
         let device = unsafe { instance.create_device(pdev, &dinfo, None) }.context("vkCreateDevice")?;
