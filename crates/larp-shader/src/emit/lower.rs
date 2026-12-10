@@ -36,6 +36,50 @@ mod perm;
 #[path = "lower/fp16.rs"]
 mod fp16;
 
+/// HOME-3114 census: (program hash, tag) for each MIMG pattern the audit counts.
+pub static MIMG_AUDIT: std::sync::Mutex<Vec<(u64, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn mimg_audit(tag: String) {
+    MIMG_AUDIT.lock().unwrap().push((super::by_hash::current_hash(), tag));
+}
+
+/// The name of the instruction that wrote `v` to `reg`, or "phi/input".
+fn mimg_producer(p: &crate::ir::Program, reg: Reg, v: crate::ir::Value) -> String {
+    for b in &p.blocks {
+        for u in &b.insts {
+            if u.writes.iter().any(|&(r, w)| r == reg && w == v) {
+                return u.name().to_string();
+            }
+        }
+    }
+    "phi/input".to_string()
+}
+
+fn mimg_int_producer(name: &str) -> Option<bool> {
+    if name == "phi/input" || name.starts_with("v_mov") || name.starts_with("v_cndmask") || name.starts_with("v_readfirstlane") {
+        return None;
+    }
+    if name.starts_with("v_cvt_u32") || name.starts_with("v_cvt_i32") || name.starts_with("v_cvt_pk_u16") || name.starts_with("v_cvt_pk_i16")
+        || name.starts_with("v_cvt_pk_u8") || name.starts_with("v_cvt_flr_i32") || name.starts_with("v_cvt_rpi_i32")
+    {
+        return Some(true);
+    }
+    if name.starts_with("v_cvt_f") || name.starts_with("v_cvt_pkrtz") || name.starts_with("v_cvt_pknorm") || name.starts_with("v_cvt_pkaccum") {
+        return Some(false);
+    }
+    const INT: &[&str] = &["_u32", "_i32", "_u16", "_i16", "_u24", "_i24", "_b32", "_b16", "_u64", "_i64"];
+    if name.starts_with("v_") && INT.iter().any(|x| name.ends_with(x)) {
+        return Some(true);
+    }
+    if name.starts_with("v_") && (name.ends_with("_f32") || name.ends_with("_f16") || name.ends_with("_legacy")) {
+        return Some(false);
+    }
+    if name.starts_with("image_") || name.starts_with("buffer_") || name.starts_with("global_") || name.starts_with("ds_") {
+        return None;
+    }
+    None
+}
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -14224,6 +14268,28 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if store {
+            if name == "image_store" && *dmask == 0xF {
+                if let Operand::Vector { reg, .. } = *data {
+                    let n = if *d16 { 2 } else { 4 };
+                    let classes: Vec<Option<bool>> = (0..n)
+                        .map(|k| {
+                            inst.read(Reg::V(reg + k))
+                                .map(|v| mimg_int_producer(&mimg_producer(self.x.p, Reg::V(reg + k), v)))
+                                .unwrap_or(None)
+                        })
+                        .collect();
+                    let class = if classes.iter().all(|c| *c == Some(true)) {
+                        "int"
+                    } else if classes.iter().any(|c| *c == Some(true)) {
+                        "some-int"
+                    } else if classes.iter().all(|c| *c == Some(false)) {
+                        "float"
+                    } else {
+                        "unknown"
+                    };
+                    mimg_audit(format!("B2:store:{class}:d16={}", *d16));
+                }
+            }
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
@@ -14277,6 +14343,41 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let has_cl = name.ends_with("_cl");
+        {
+            let compute_quads = self.s.threads.is_some() && self.s.mesh.is_none();
+            if matches!(name, "image_gather4_l" | "image_gather4_l_o") {
+                mimg_audit(format!("B1B4:gather4_l:kind{kind}"));
+            }
+            if name.starts_with("image_gather4") && (*dim == 0 || *dim == 2) {
+                mimg_audit(format!("H3104:{name}:dim{dim}"));
+            }
+            if has_cl && name.starts_with("image_sample") && !self.s.pixel && !compute_quads {
+                mimg_audit(format!("B5:{name}:nonpixel"));
+            }
+            if *a16 && name.starts_with("image_sample_d") {
+                mimg_audit(format!("S1:{name}:a16"));
+            }
+            if kind == 5 && name != "image_get_resinfo" {
+                let rest = name.strip_prefix("image_sample").or_else(|| name.strip_prefix("image_gather4")).unwrap_or("");
+                let mut idx = 0usize;
+                for t in rest.split('_') {
+                    match t {
+                        "o" | "b" | "c" => idx += 1,
+                        "d" => idx += if *a16 { 2 } else { 4 },
+                        _ => {}
+                    }
+                }
+                idx += if *a16 { 1 } else { 2 };
+                let face = regs.get(idx).copied();
+                let prod = face
+                    .and_then(|r| inst.read(Reg::V(r)).map(|v| mimg_producer(self.x.p, Reg::V(r), v)))
+                    .unwrap_or_else(|| "none".into());
+                mimg_audit(format!("B3:cube:{name}:face={prod}"));
+            }
+            if name == "image_load_mip" && uav {
+                mimg_audit("S3:load_mip_uav".into());
+            }
+        }
         let (op, sample) = match name {
             "image_sample" | "image_sample_o" | "image_sample_cl" => (60, true),
             "image_sample_lz" | "image_sample_l" | "image_sample_lz_o" => (62, true),
