@@ -22,6 +22,7 @@
 pub mod copy_sender;
 pub mod pool;
 pub mod sparse;
+pub mod va_map;
 
 use std::sync::Arc;
 

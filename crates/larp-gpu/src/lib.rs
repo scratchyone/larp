@@ -237,3 +237,9 @@ pub mod hud_layout;
 mod vk_spirv;
 /// Host objects of either backend (D3D12 or, with `vulkan`, larp-rhi).
 pub mod host_handle;
+
+/// Host memory on the Vulkan host (P5): larp-rhi-mem's services in this
+/// crate's terms, and host addresses to Vulkan buffers.
+#[cfg(feature = "vulkan")]
+#[allow(dead_code)]
+mod vkmem;

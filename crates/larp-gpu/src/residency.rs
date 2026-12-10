@@ -329,3 +329,19 @@ mod tests {
         assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");
     }
 }
+
+/// The Vulkan host sets the same tiers in the same order (`crate::vkmem`).
+#[cfg(all(test, feature = "vulkan"))]
+mod vk_twin {
+    use super::*;
+
+    #[test]
+    fn tiers_keep_their_order() {
+        let tiers = [Priority::Low, Priority::Elevated, Priority::Critical];
+        for w in tiers.windows(2) {
+            assert!((w[0].raw().0 as u32) < (w[1].raw().0 as u32));
+            assert!(crate::vkmem::residency(w[0]) < crate::vkmem::residency(w[1]));
+        }
+        assert_eq!(Priority::Elevated.raw().0 as u32, 0x9000_0000);
+    }
+}

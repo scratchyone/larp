@@ -653,3 +653,30 @@ mod span_tests {
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
     }
 }
+
+/// The Vulkan host's reserved buffers (`larp_rhi_mem::sparse`) cut spans and
+/// widths as these do.
+#[cfg(all(test, feature = "vulkan"))]
+mod vk_twin {
+    use super::*;
+    use larp_rhi_mem::sparse as vk;
+
+    #[test]
+    fn constants_and_chunking_match() {
+        assert_eq!((TILE, IDLE_US), (vk::TILE, vk::IDLE_US));
+        let chunks = [1, 4, TILE, 2 * TILE, 16 * TILE];
+        let points = [0, 1, 3, 4, 5, TILE - 1, TILE, TILE + 1, 31 * TILE, u64::MAX / 2, u64::MAX - 1, u64::MAX];
+        for &chunk in &chunks {
+            for &size in &points {
+                assert_eq!(round_up_to_chunk(size, chunk), vk::round_up_to_chunk(size, chunk), "{size} {chunk}");
+            }
+            for &width in &[chunk, 3 * chunk, 32 * TILE] {
+                for &at in &points {
+                    for &len in &points {
+                        assert_eq!(span_chunks(width, chunk, at, len), vk::span_chunks(width, chunk, at, len), "{width} {chunk} {at} {len}");
+                    }
+                }
+            }
+        }
+    }
+}

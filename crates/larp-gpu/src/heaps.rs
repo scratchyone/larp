@@ -589,3 +589,52 @@ mod tests {
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &HEAP)]);
     }
 }
+
+/// The Vulkan host's heaps (`larp_rhi_mem::pool`) decide as these do.
+#[cfg(all(test, feature = "vulkan"))]
+mod vk_twin {
+    use super::*;
+    use larp_rhi_mem::pool;
+
+    #[test]
+    fn sizes_and_piece_lengths_match() {
+        assert_eq!((HEAP, MOST, STEP), (pool::HEAP, pool::MOST, pool::STEP));
+        for size in [0, 1, STEP - 1, STEP, STEP + 1, MOST - 1, MOST, MOST + 1, 3 * MOST] {
+            assert_eq!(piece_len(size), pool::piece_len(size, pool::MOST), "size {size}");
+        }
+    }
+
+    #[test]
+    fn free_lists_take_and_give_back_alike() {
+        let mut seed = 0x2545_f491_u64;
+        let mut rand = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..200 {
+            let first = (1 + rand(8)) * STEP;
+            let (mut ours, mut theirs) = (Free::first_taken(HEAP, first), pool::Free::first_taken(HEAP, first));
+            let mut held = vec![(0, first)];
+            for _ in 0..300 {
+                if rand(3) > 0 || held.is_empty() {
+                    let len = (1 + rand(64)) * STEP;
+                    let (a, b) = (ours.fit(len), theirs.fit(len));
+                    assert_eq!(a, b, "fit {len}");
+                    if let Some((at, n)) = a {
+                        ours.take(at, n, len);
+                        theirs.take(at, n, len);
+                        held.push((at, len));
+                    }
+                } else {
+                    let (at, len) = held.swap_remove(rand(held.len() as u64) as usize);
+                    ours.give_back(at, len);
+                    theirs.give_back(at, len);
+                }
+                assert_eq!(ours.bytes, theirs.bytes());
+                assert_eq!(ours.empty(HEAP), theirs.empty(HEAP));
+            }
+        }
+    }
+}
