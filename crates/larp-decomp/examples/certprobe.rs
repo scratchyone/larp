@@ -27,10 +27,10 @@ fn main() {
         match LiftEmit.make(cs[i]) {
             Ok(m) => {
                 let t = std::time::Instant::now();
-                let r = m.reference_module.replay(&m.candidate_module);
+                let r = m.reference_module.replay(&m.candidate_module, 5000);
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 match r {
-                    Ok(s) => println!("{i},ok,{ms:.2},{} effects {} nodes {} bdd", s.effects, s.nodes, s.bdd_nodes),
+                    Ok(s) => println!("{i},ok,{ms:.2},{} effects {} nodes {} bdd {} guards {} queries", s.effects, s.nodes, s.bdd_nodes, s.guards, s.queries),
                     Err(e) => println!("{i},miss,{ms:.2},{}", e.replace(',', ";")),
                 }
             }

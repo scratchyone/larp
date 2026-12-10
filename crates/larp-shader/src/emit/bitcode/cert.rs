@@ -45,6 +45,10 @@ pub struct Replayed {
     pub effects: usize,
     pub nodes: usize,
     pub bdd_nodes: usize,
+    /// Effect guards written differently, proven equal by the solver.
+    pub guards: usize,
+    /// Solver queries that took.
+    pub queries: usize,
 }
 
 const F: u32 = 0;
@@ -261,6 +265,175 @@ impl Graph {
     }
 }
 
+impl Graph {
+    /// Proves each pair of guards equal as boolean functions of their atoms,
+    /// in both f32 input readings (denormals kept, flushed). Atoms that are
+    /// compares get IEEE (float) or bit-vector (integer) compare semantics
+    /// over their operands; operands that are constants are their bits, any
+    /// other operand node is a free value (one per node: equal nodes are
+    /// equal values); any other atom is a free boolean. Returns the number of
+    /// queries run; `Err` unless every one is `unsat`.
+    fn prove_guards(&self, pairs: &[(u32, u32)], timeout_ms: u64) -> Result<usize, String> {
+        use std::fmt::Write as _;
+        let width = |t: u32| -> Option<u32> {
+            let s = self.tys.iter().find(|(_, &k)| k == t).map(|(s, _)| s.as_str())?;
+            match s {
+                "Float" => Some(32),
+                "Half" => Some(16),
+                "Double" => Some(64),
+                _ => s.strip_prefix("Int(").and_then(|r| r.strip_suffix(')')).and_then(|n| n.parse().ok()),
+            }
+        };
+        let float = |t: u32| matches!(self.tys.iter().find(|(_, &k)| k == t).map(|(s, _)| s.as_str()), Some("Float" | "Half"));
+        let atom_of: HashMap<u32, u32> = self.atoms.iter().map(|(&n, &v)| (v, n)).collect();
+        // BDD nodes under the pairs, children first
+        let mut order = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut st: Vec<(u32, bool)> = pairs.iter().flat_map(|&(a, b)| [(a, false), (b, false)]).collect();
+        while let Some((x, done)) = st.pop() {
+            if x <= T {
+                continue;
+            }
+            if done {
+                order.push(x);
+                continue;
+            }
+            if !seen.insert(x) {
+                continue;
+            }
+            let (_, lo, hi) = self.bdd.nodes[x as usize];
+            st.push((x, true));
+            st.push((lo, false));
+            st.push((hi, false));
+        }
+        let vars: std::collections::BTreeSet<u32> = order.iter().map(|&x| self.bdd.nodes[x as usize].0).collect();
+        let mut any_f32 = false;
+        let mut queries = 0;
+        for flush in [false, true] {
+            if flush && !any_f32 {
+                break;
+            }
+            let mut q = String::from("(set-logic QF_FPBV)\n");
+            let mut leaves = std::collections::BTreeSet::new();
+            let mut leaf = |q: &mut String, n: u32, w: u32| -> String {
+                if let Key::Op(o, _, xs) = &self.defs[n as usize]
+                    && xs.is_empty()
+                {
+                    let bits = if let Some(x) = o.strip_prefix("int") {
+                        x.parse::<i64>().ok().map(|x| x as u64)
+                    } else if let Some(x) = o.strip_prefix("float") {
+                        x.parse::<u32>().ok().map(u64::from)
+                    } else if let Some(x) = o.strip_prefix("half") {
+                        x.parse::<u16>().ok().map(u64::from)
+                    } else {
+                        None
+                    };
+                    if let Some(b) = bits {
+                        let b = if w == 64 { b } else { b & ((1u64 << w) - 1) };
+                        return format!("(_ bv{b} {w})");
+                    }
+                }
+                if leaves.insert(n) {
+                    let _ = writeln!(q, "(declare-const n{n} (_ BitVec {w}))");
+                }
+                format!("n{n}")
+            };
+            for &v in &vars {
+                let n = atom_of.get(&v).copied();
+                let def = match n.map(|n| &self.defs[n as usize]) {
+                    Some(Key::Op(o, _, xs)) if o.starts_with("cmp") && xs.len() == 2 => {
+                        let p: u8 = o[3..].parse().map_err(|_| "compare predicate")?;
+                        let t = match &self.defs[xs[0] as usize] {
+                            Key::Op(_, t, _) => Some(*t),
+                            _ => None,
+                        };
+                        match t.and_then(|t| width(t).map(|w| (t, w))) {
+                            Some((t, w)) if p >= 32 => {
+                                let (a, b) = (leaf(&mut q, xs[0], w), leaf(&mut q, xs[1], w));
+                                let _ = float(t);
+                                let o = match p {
+                                    32 => "=",
+                                    34 => "bvugt",
+                                    35 => "bvuge",
+                                    36 => "bvult",
+                                    37 => "bvule",
+                                    38 => "bvsgt",
+                                    39 => "bvsge",
+                                    40 => "bvslt",
+                                    41 => "bvsle",
+                                    _ => return Err(format!("int predicate {p}")),
+                                };
+                                Some(format!("({o} {a} {b})"))
+                            }
+                            Some((t, w)) if float(t) && p < 16 => {
+                                any_f32 |= w == 32;
+                                let (a, b) = (leaf(&mut q, xs[0], w), leaf(&mut q, xs[1], w));
+                                let (e, sg) = if w == 32 { (8, 24) } else { (5, 11) };
+                                let fp = |x: &str| {
+                                    let x = if w == 32 && flush {
+                                        format!("(ite (= ((_ extract 30 23) {x}) #x00) (concat ((_ extract 31 31) {x}) (_ bv0 31)) {x})")
+                                    } else {
+                                        x.to_string()
+                                    };
+                                    format!("((_ to_fp {e} {sg}) {x})")
+                                };
+                                let (x, y) = (fp(&a), fp(&b));
+                                let uno = format!("(or (fp.isNaN {x}) (fp.isNaN {y}))");
+                                let (lt, gt, eq) = (format!("(fp.lt {x} {y})"), format!("(fp.gt {x} {y})"), format!("(fp.eq {x} {y})"));
+                                let base = match p & 7 {
+                                    0 => "false".to_string(),
+                                    1 => eq,
+                                    2 => gt,
+                                    3 => format!("(or {gt} {eq})"),
+                                    4 => lt,
+                                    5 => format!("(or {lt} {eq})"),
+                                    6 => format!("(or {lt} {gt})"),
+                                    _ => "true".to_string(),
+                                };
+                                Some(match p {
+                                    0 => "false".into(),
+                                    15 => "true".into(),
+                                    7 => format!("(not {uno})"),
+                                    8 => uno,
+                                    1..=6 => format!("(and (not {uno}) {base})"),
+                                    _ => format!("(or {uno} {base})"),
+                                })
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                match def {
+                    Some(d) => {
+                        let _ = writeln!(q, "(define-fun v{v} () Bool {d})");
+                    }
+                    None => {
+                        let _ = writeln!(q, "(declare-const v{v} Bool)");
+                    }
+                }
+            }
+            let name = |x: u32| match x {
+                F => "false".to_string(),
+                T => "true".to_string(),
+                x => format!("b{x}"),
+            };
+            for &x in &order {
+                let (v, lo, hi) = self.bdd.nodes[x as usize];
+                let _ = writeln!(q, "(define-fun b{x} () Bool (ite v{v} {} {}))", name(hi), name(lo));
+            }
+            let eqs: Vec<String> = pairs.iter().map(|&(a, b)| format!("(= {} {})", name(a), name(b))).collect();
+            let _ = writeln!(q, "(assert (not (and true {})))\n(check-sat)", eqs.join(" "));
+            queries += 1;
+            match super::smt::solve(&q, timeout_ms) {
+                super::smt::Smt::Equal => {}
+                other => return Err(format!("guards written differently not proven equal (flush={flush}): {other:?}")),
+            }
+        }
+        Ok(queries)
+    }
+}
+
 fn ty_key(m: &Module, t: super::Ty) -> String {
     match &m.types[t.0 as usize] {
         TypeDef::Ptr(p, s) => format!("ptr{s}({})", ty_key(m, *p)),
@@ -288,6 +461,11 @@ struct Side<'a> {
     count: Option<u32>,
     discards: bool,
     undefs: HashMap<u32, u32>,
+    /// The reference's trace, when this side is the candidate: an event whose
+    /// guard differs from the reference's event at its place takes the
+    /// reference's guard, and the two guards are left to prove equal.
+    expect: Option<&'a [Ev]>,
+    obligations: Vec<(u32, u32)>,
 }
 
 fn is_i1(m: &Module, t: super::Ty) -> bool {
@@ -409,6 +587,15 @@ impl Side<'_> {
         a.push(c);
         let r = g.node(Key::Op(format!("effect {what}"), ty, a))?;
         if guard != F {
+            let mut guard = guard;
+            if let Some(e) = self.expect.and_then(|x| x.get(self.events.len()))
+                && e.what == what
+                && e.guard != guard
+                && e.guard != F
+            {
+                self.obligations.push((e.guard, guard));
+                guard = e.guard;
+            }
             self.events.push(Ev { what, args, guard });
             self.count = None;
         }
@@ -636,7 +823,9 @@ fn topo(m: &Module) -> Result<Vec<usize>, String> {
     Ok(post)
 }
 
-fn run(g: &mut Graph, m: &Module) -> Result<(Vec<Ev>, Vec<(String, Vec<u32>)>), String> {
+type Trace = (Vec<Ev>, Vec<(String, Vec<u32>)>, Vec<(u32, u32)>);
+
+fn run(g: &mut Graph, m: &Module, expect: Option<&[Ev]>) -> Result<Trace, String> {
     let order = topo(m)?;
     let mut s = Side {
         m,
@@ -646,6 +835,8 @@ fn run(g: &mut Graph, m: &Module) -> Result<(Vec<Ev>, Vec<(String, Vec<u32>)>), 
         lanes: Vec::new(),
         count: None,
         undefs: HashMap::new(),
+        expect,
+        obligations: Vec::new(),
         discards: m.funcs.iter().any(|f| f.name.starts_with("dx.op.discard")),
     };
     let mut edge: HashMap<(usize, usize), u32> = HashMap::new();
@@ -705,16 +896,16 @@ fn run(g: &mut Graph, m: &Module) -> Result<(Vec<Ev>, Vec<(String, Vec<u32>)>), 
             _ => {}
         }
     }
-    Ok((s.events, s.lanes))
+    Ok((s.events, s.lanes, s.obligations))
 }
 
 /// Replays `candidate` against `reference` (module notes): `Ok` when both
 /// make the same effect trace for every input, `Err` with the first
 /// difference or what is outside the replay.
-pub(crate) fn replay(reference: &Module, candidate: &Module) -> Result<Replayed, String> {
+pub(crate) fn replay(reference: &Module, candidate: &Module, timeout_ms: u64) -> Result<Replayed, String> {
     let mut g = Graph { keys: HashMap::new(), defs: Vec::new(), bdd: Bdd::new(), atoms: HashMap::new(), tys: HashMap::new(), fresh: 0 };
-    let (re, rl) = run(&mut g, reference).map_err(|e| format!("reference: {e}"))?;
-    let (xe, xl) = run(&mut g, candidate).map_err(|e| format!("candidate: {e}"))?;
+    let (re, rl, _) = run(&mut g, reference, None).map_err(|e| format!("reference: {e}"))?;
+    let (xe, xl, obligations) = run(&mut g, candidate, Some(&re)).map_err(|e| format!("candidate: {e}"))?;
     if rl != xl {
         let k = rl.iter().zip(&xl).take_while(|(a, b)| a == b).count();
         return Err(format!("wave operations differ at {k} ({} against {})", rl.len(), xl.len()));
@@ -734,13 +925,17 @@ pub(crate) fn replay(reference: &Module, candidate: &Module) -> Result<Replayed,
     if re.len() != xe.len() {
         return Err(format!("{} effects against {}", re.len(), xe.len()));
     }
-    Ok(Replayed { effects: re.len(), nodes: g.defs.len(), bdd_nodes: g.bdd.nodes.len() })
+    let mut out = Replayed { effects: re.len(), nodes: g.defs.len(), bdd_nodes: g.bdd.nodes.len(), guards: obligations.len(), queries: 0 };
+    if !obligations.is_empty() {
+        out.queries = g.prove_guards(&obligations, timeout_ms)?;
+    }
+    Ok(out)
 }
 
 #[cfg(feature = "decomp")]
 impl super::check_bridge::Kept {
     /// [`replay`] of `candidate` against this module.
-    pub fn replay(&self, candidate: &super::check_bridge::Kept) -> Result<Replayed, String> {
-        replay(self.module(), candidate.module())
+    pub fn replay(&self, candidate: &super::check_bridge::Kept, timeout_ms: u64) -> Result<Replayed, String> {
+        replay(self.module(), candidate.module(), timeout_ms)
     }
 }
