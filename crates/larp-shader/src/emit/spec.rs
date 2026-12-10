@@ -16,11 +16,15 @@ use std::collections::{BTreeMap, HashMap};
 #[derive(Debug, Clone, Default)]
 pub struct Values {
     pub views: HashMap<(u8, u32), Vec<u8>>,
+    /// The byte every place not in `views` holds (a mechanism check, not real values).
+    pub fill: Option<u8>,
 }
 
 impl Values {
     fn dword(&self, place: (u8, u32), byte: u32) -> Option<u32> {
-        let b = self.views.get(&place)?;
+        let Some(b) = self.views.get(&place) else {
+            return self.fill.map(|f| u32::from_le_bytes([f; 4]));
+        };
         let at = byte as usize;
         let w = b.get(at..at + 4)?;
         Some(u32::from_le_bytes(w.try_into().ok()?))
