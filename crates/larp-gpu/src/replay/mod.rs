@@ -113,11 +113,19 @@ pub fn set_mode(mode: Mode) {
 /// While playing: the address (and length) the next block of memory this
 /// layer gives out must have, as the run had it ([`rec::Ev::Block`]
 /// events of the call's thread, taken in order).
-pub(crate) fn forced_address() -> Option<(usize, usize)> {
+pub(crate) fn forced_address(len: usize) -> Option<(usize, usize)> {
     if !replaying() {
         return None;
     }
-    play::BLOCKS.with(|b| b.borrow_mut().pop_front())
+    play::BLOCKS.with(|b| {
+        let mut b = b.borrow_mut();
+        let at = b.iter().position(|&(_, l)| l == len)?;
+        if at > 0 {
+            play::note("a block of the run that no call of the player's took (skipped)");
+        }
+        b.drain(..at);
+        b.pop_front()
+    })
 }
 
 /// While playing: the player's object for an object of the captured run

@@ -1143,7 +1143,7 @@ impl Memory {
             .filter(|&(size, _)| size > 0)
             .and_then(|(size, align)| Layout::from_size_align(size, align).ok())
             .ok_or(E_INVALIDARG)?;
-        if let Some((at, _)) = crate::replay::forced_address() {
+        if let Some((at, _)) = crate::replay::forced_address(layout.size()) {
             let ptr = NonNull::new(crate::replay::play::commit(at, layout.size())).ok_or(E_OUTOFMEMORY)?;
             return Ok(Memory { ptr, layout, attributes: Some(PLAYER_MEMORY) });
         }

@@ -2452,7 +2452,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
         return std::ptr::null_mut();
     }
     let mut block = Vec::new();
-    let at = if let Some((forced, _)) = crate::replay::forced_address() {
+    let at = if let Some((forced, _)) = crate::replay::forced_address(size as usize) {
         // The player: the run's address (memory the player keeps).
         crate::replay::play::commit(forced, size as usize)
     } else {
