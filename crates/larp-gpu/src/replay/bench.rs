@@ -10,8 +10,11 @@
 //! A replay's output folder:
 //! - `timing.csv`: every frame of every repeat.
 //! - `present/<frame>.png`: the picture the frame presented, from the
-//!   first repeat, as `crate::screenshot` takes it (8-bit sRGB; an HDR
-//!   frame tone-mapped).
+//!   first repeat, as `crate::screenshot` takes it (full size, 8-bit sRGB;
+//!   an HDR frame tone-mapped).
+//! - `present/<frame>.bin` + `.json`: the same frame as read back,
+//!   unconverted, with its format, size, row pitch and colour space
+//!   (HOME-3061's `perc-verify` input).
 //! - `present.tsv`: `frame, repeat, width, height, blake3 of the PNG's
 //!   pixels`, for every repeat (a later repeat that differs is the
 //!   player's own nondeterminism).
@@ -97,6 +100,9 @@ impl Bench {
                     let hash = super::png::pixels_hash(&shot.png).unwrap_or_default();
                     writeln!(self.present, "{frame}\t{repeat}\t{}\t{}\t{hash}", shot.width, shot.height)?;
                     if repeat == 0 {
+                        if let Some(raw) = crate::screenshot::take_raw(ticket) {
+                            write_raw(&self.out.join("present"), frame, &raw, &hash)?;
+                        }
                         let e = super::oracle::Entry {
                             frame,
                             kind: super::oracle::PRESENT_KIND,
@@ -125,6 +131,37 @@ impl Bench {
         self.oracle.flush()?;
         Ok(())
     }
+}
+
+/// The colour space's name as `perc-verify` (HOME-3061) reads it.
+pub fn color_space_name(space: i32) -> &'static str {
+    match space {
+        crate::screenshot::SPACE_SCRGB => "scrgb",
+        crate::screenshot::SPACE_HDR10 => "pq2020",
+        _ => "srgb",
+    }
+}
+
+/// The presented frame as read back, unconverted: `<frame>.bin` (its rows,
+/// `row_pitch` apart) and `<frame>.json` (what they are), for
+/// `perc-verify`. `pixels_blake3` is the PNG's pixel hash (`present.tsv`);
+/// `blake3` is the raw bytes'.
+fn write_raw(dir: &Path, frame: u64, raw: &crate::screenshot::Raw, pixels: &str) -> anyhow::Result<()> {
+    std::fs::write(dir.join(format!("{frame:06}.bin")), &raw.bytes)?;
+    std::fs::write(dir.join(format!("{frame:06}.json")), raw_json(frame, raw, pixels))?;
+    Ok(())
+}
+
+pub(crate) fn raw_json(frame: u64, raw: &crate::screenshot::Raw, pixels: &str) -> String {
+    format!(
+        "{{\"frame\": {frame}, \"resource\": \"present\", \"subresource\": 0, \"format\": {}, \"width\": {}, \"height\": {}, \"row_pitch\": {}, \"color_space\": \"{}\", \"blake3\": \"{}\", \"pixels_blake3\": \"{pixels}\"}}\n",
+        raw.format,
+        raw.width,
+        raw.height,
+        raw.row_pitch,
+        color_space_name(raw.color_space),
+        blake3::hash(&raw.bytes).to_hex()
+    )
 }
 
 /// The oracle's sink: each piece's bookkeeping and bytes, hashed.
@@ -244,6 +281,23 @@ pub(crate) fn pass_scope(open: &[String]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_raw_frame_is_described_as_perc_verify_reads_it() {
+        let raw = crate::screenshot::Raw {
+            format: 24,
+            width: 2,
+            height: 1,
+            row_pitch: 256,
+            color_space: crate::screenshot::SPACE_HDR10,
+            bytes: vec![0; 256],
+        };
+        let json = raw_json(7, &raw, "ab");
+        assert!(json.starts_with("{\"frame\": 7, \"resource\": \"present\", \"subresource\": 0, \"format\": 24, \"width\": 2, \"height\": 1, \"row_pitch\": 256, \"color_space\": \"pq2020\", \"blake3\": \""), "{json}");
+        assert!(json.ends_with("\"pixels_blake3\": \"ab\"}\n"));
+        assert_eq!(color_space_name(crate::screenshot::SPACE_SCRGB), "scrgb");
+        assert_eq!(color_space_name(crate::screenshot::SPACE_SDR), "srgb");
+    }
 
     #[test]
     fn a_pass_is_its_open_events_joined_and_kept_once() {
