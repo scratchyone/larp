@@ -650,8 +650,8 @@ impl<'b, 'm> Emitter<'b, 'm> {
         // T2's discharged forms (`Function::facts_native`: min/max whose zero fixup or
         // med3 whose NaN path its facts proved dead) are emitted bare.
         // DESIGN.md 4.1: a value in the invariant slice is the reference's instructions,
-        // whatever the op; pure plumbing the reference has no value for stays native (the
-        // finished slice is compared instruction for instruction in `candidate`).
+        // whatever the op, where the lift tied a machine value to it (the finished slice is
+        // compared instruction for instruction in `candidate`).
         let frozen = i.dst.is_some_and(|d| self.func().invariant.contains(&d))
             && !goes_to_env(&i.op)
             && !matches!(i.op, Op::Const(_) | Op::Undef | Op::VarGet(_) | Op::VarSet(_));
@@ -661,12 +661,9 @@ impl<'b, 'm> Emitter<'b, 'm> {
                     self.rule(Rule::InvariantVerbatim);
                     return Ok(v);
                 }
-                Err(_) if matches!(i.op, Op::Bitcast | Op::Extract(_) | Op::Insert(_) | Op::Select) => {}
-                Err(e) => {
-                    return Err(EmitError::Unsupported(
-                        format!("invariant slice: {} ({e})", crate::splice::op_name(&i.op)).chars().take(90).collect(),
-                    ));
-                }
+                // No machine value to take (plumbing, a T1 expansion): the emitter's form,
+                // which the finished-slice comparison in `candidate` accepts or refuses.
+                Err(_) => {}
             }
         }
         let discharged = i.dst.is_some_and(|d| self.func().facts_native.contains(&d));
