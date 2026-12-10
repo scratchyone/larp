@@ -1,7 +1,7 @@
 use super::analysis::{
     AnalysisCache, Cfg, DefUse, DomTree, LoopInfo, PostDomTree, Preserved, User,
 };
-use super::differential::{Options, verify_pass, verify_pass_on_shader};
+use super::differential::{Options, verify_pass, verify_pass_on_shader, verify_pass_with};
 use super::manager::{PassManager, STANDARD};
 use super::registry::{self, FREE_BIT, PASSES, REGISTERED};
 use super::verify::verify_module;
@@ -438,7 +438,11 @@ fn verify_pass_wave_barriers() {
     let mut k = kit();
     barriers(&mut k);
     let before = k.m.blocks[0].body.len();
-    let v = verify_pass("wave-barriers,cs-hot", &k.m);
+    let opts = Options {
+        ignore_calls: &["barrier"],
+        ..Options::default()
+    };
+    let v = verify_pass_with("wave-barriers,cs-hot", &k.m, opts);
     assert!(v.ran.contains(&("wave-barriers", true)), "{:?}", v.ran);
     assert!(v.runs > 0 && v.finished == v.runs);
     let mut after = k.m.clone();
@@ -455,7 +459,11 @@ fn verify_pass_dead() {
     k.m.bin(t, Bin::Add, unused, one);
     k.m.call(j, k.writes, vec![one, one]);
     let v = verify_pass("dead", &k.m);
-    assert_eq!(v.ran, [("dead", true)]);
+    assert_eq!(
+        v.ran,
+        [("dead", true)],
+        "the front has no switch on and does not run"
+    );
 }
 
 #[test]
@@ -505,29 +513,29 @@ fn verify_pass_on_a_whole_compute_shader() {
         let h_srv = s.root_srv_handle(0);
         let h_uav = s.root_uav_handle(1);
         let (zero, four) = (s.m.i32(0), s.m.i32(4));
-        let undef = s.m.undef(s.t.i32);
+        let undef = s.m.undef(s.t.f32);
         let mask = s.m.i8(1);
         let (res_ret, voidt, i32t) = (s.t.res_ret, s.t.void, s.t.i32);
+        let undef_i = s.m.undef(i32t);
         let loaded = s.op(
             b,
-            "rawBufferLoad.i32",
+            "rawBufferLoad.f32",
             Attr::ReadOnly,
             res_ret,
             139,
-            &[h_srv, zero, undef, mask, four],
+            &[h_srv, zero, undef_i, mask, four],
         );
         let v = s.m.extract(b, loaded, 0);
-        let unused = s.m.bin(b, Bin::Mul, v, four);
-        let _ = s.m.cast(b, Cast::Trunc, unused, s.t.i1);
-        let sum = s.m.bin(b, Bin::Add, v, four);
-        let _ = i32t;
+        let unused = s.m.bin(b, Bin::Mul, v, v);
+        let _ = s.m.cast(b, Cast::FpToSi, unused, i32t);
+        let sum = s.m.bin(b, Bin::Add, v, v);
         s.op(
             b,
-            "rawBufferStore.i32",
+            "rawBufferStore.f32",
             Attr::NoUnwind,
             voidt,
             140,
-            &[h_uav, zero, undef, sum, undef, undef, undef, mask, four],
+            &[h_uav, zero, undef_i, sum, undef, undef, undef, mask, four],
         );
         s.m.terminate(b, Term::Ret);
         s

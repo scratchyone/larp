@@ -11,7 +11,7 @@
 
 use super::super::Module;
 use super::super::cfg_tests::same_effects;
-use super::super::interp::run_narrow;
+use super::super::interp::{Record, name_hash, run_narrow};
 use super::PassManager;
 use super::registry;
 use super::verify::verify_module;
@@ -24,6 +24,10 @@ pub(crate) struct Options {
     pub seeds: u64,
     /// Blocks a run may enter.
     pub limit: usize,
+    /// Calls (`dx.op.` names without the prefix) left out of the comparison:
+    /// one thread run on the CPU cannot tell what a barrier is for, so a
+    /// pass over barriers compares the rest.
+    pub ignore_calls: &'static [&'static str],
 }
 
 impl Default for Options {
@@ -31,6 +35,7 @@ impl Default for Options {
         Options {
             seeds: 32,
             limit: 3000,
+            ignore_calls: &[],
         }
     }
 }
@@ -86,12 +91,18 @@ pub(crate) fn verify_pass_with(spec: &str, m: &Module, opts: Options) -> Verdict
     }
     let mut after = m.clone();
     let report = PassManager::new(passes).verify_each(true).run(&mut after);
+    let ignored: Vec<u64> = opts.ignore_calls.iter().map(|n| name_hash(n)).collect();
+    let run = |m: &Module, seed, narrow| {
+        let mut r: Record = run_narrow(m, seed, opts.limit, narrow);
+        r.effects.retain(|e| !ignored.contains(&e.0));
+        r
+    };
     let mut runs = 0;
     let mut finished = 0;
     for seed in 0..opts.seeds {
         for narrow in NARROW {
-            let x = run_narrow(m, seed, opts.limit, narrow);
-            let y = run_narrow(&after, seed, opts.limit, narrow);
+            let x = run(m, seed, narrow);
+            let y = run(&after, seed, narrow);
             if let Err(e) = same_effects(&x, &y) {
                 panic!("verify_pass({spec}): seed {seed}, inputs cut to {narrow:#x}: {e}");
             }

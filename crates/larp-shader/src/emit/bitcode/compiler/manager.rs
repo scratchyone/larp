@@ -16,6 +16,10 @@ use super::super::opt::{
     CS_HOT, DEAD, GUARDED_FUSE, HOIST, MESH_PSO_OPT, MODULE, MS_PS_HOT, MS_PS_REMAT, WAVE_BARRIERS,
 };
 use super::analysis::{AnalysisCache, Preserved, Stats};
+
+/// The switches [`front`] reads: every module pass but the ones the later
+/// steps run (with none of these on, `optimise_front` does nothing).
+const FRONT: u32 = MODULE & !(DEAD | WAVE_BARRIERS | MS_PS_REMAT);
 use super::verify::verify_module;
 
 /// What a step did.
@@ -116,8 +120,8 @@ fn remat(m: &mut Module, _: &mut AnalysisCache, _: u32) -> Outcome {
 pub(crate) const STANDARD: &[Step] = &[
     Step {
         name: "front",
-        switches: MODULE & !WAVE_BARRIERS,
-        enabled: |_, _| true,
+        switches: FRONT,
+        enabled: |_, p| p & FRONT != 0,
         run: front,
     },
     Step {
