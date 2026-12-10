@@ -19,7 +19,9 @@ differential execution (diffexec.py): DXIL through dxil-spirv and dxc's
 SPIR-V on the same random inputs, outputs compared bit for bit.
 
 Usage: census.py [--out DIR] [--only SUBSTR] [--json FILE]
-       census.py --emit DIR   the layer's passes' SPIR-V, a manifest and a Rust table, into DIR
+       census.py --emit DIR   the layer's passes' SPIR-V by dxc, a manifest and a Rust table, into DIR
+                              (not what larp-gpu ships: its passes are FXC on D3D12, so spirv/
+                              comes from fxc.py, which runs FXC's own DXBC through vkd3d-shader)
        census.py --check DIR  whether DIR's manifest still matches the sources (no compile)
 Needs dxc (DXC or PATH), spirv-val and spirv-cross on PATH.
 """
