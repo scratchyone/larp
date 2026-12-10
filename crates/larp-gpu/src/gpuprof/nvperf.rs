@@ -93,6 +93,10 @@ pub(crate) const WANTED: &[Want] = &[
     want("crop__throughput.avg.pct_of_peak_sustained_elapsed"),
     want("prop__throughput.avg.pct_of_peak_sustained_elapsed"),
     want("sm__inst_executed_pipe_uniform.sum"),
+    Want {
+        name: "smsp__thread_inst_executed_per_inst_executed.ratio",
+        parts: &["smsp__thread_inst_executed.sum", "smsp__inst_executed.sum"],
+    },
 ];
 
 /// [`WANTED`] packed: the single-pass groups (each led by [`ANCHOR`]),
