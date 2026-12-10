@@ -1566,6 +1566,17 @@ impl ReadyCache {
     }
 }
 
+/// A pipeline already asked for and made as `host`, for the command-stream
+/// benchmark (`crate::draw`'s `command_bench`).
+#[cfg(test)]
+pub(crate) fn made_for_bench(host: Arc<HostPipeline>) -> Arc<Pending> {
+    let p = Arc::new(Pending::new(Vec::new(), None));
+    p.asked.store(0, Ordering::Relaxed);
+    p.noted.store(true, Ordering::Relaxed);
+    p.set_made(Some(host));
+    p
+}
+
 /// Starts making `p` for a draw about to ask for it ([`ready`]), without
 /// waiting: a boosted worker makes it while the asking thread makes or waits
 /// for what it needs first (for example a quad-masked draw's base pipeline).

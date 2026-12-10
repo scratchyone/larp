@@ -10954,3 +10954,504 @@ mod foreign_work_tests {
         assert!(log.failures.lock().unwrap().is_empty(), "{:?}", log.failures.lock().unwrap());
     }
 }
+
+/// The command-stream benchmark: a frame of the title's draws and dispatches
+/// recorded through [`State`] into host lists whose every method is a
+/// stub (no driver behind them), so what is timed is the layer's own work
+/// per call. The stubs fold each recorded call and its arguments into a
+/// fingerprint of the stream, which a change that keeps the output
+/// bit-exact leaves as it was.
+#[cfg(test)]
+mod command_bench {
+    use super::*;
+    use crate::pipeline::host::HostPipeline;
+    use larp_shader::emit::{HostShader, UserData};
+    use larp_shader::{HwStage, RootType};
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::mem::{offset_of, size_of};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU32;
+    use windows::core::GUID;
+
+    const SLOTS: usize = size_of::<ID3D12GraphicsCommandList7_Vtbl>() / size_of::<*const ()>();
+
+    thread_local! {
+        /// The stream recorded on this thread: fingerprint, calls.
+        static STREAM: Cell<(u64, u64)> = const { Cell::new((0xcbf2_9ce4_8422_2325, 0)) };
+    }
+
+    fn fold(words: &[u64]) {
+        STREAM.with(|s| {
+            let (mut h, n) = s.get();
+            for &w in words {
+                h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+            s.set((h, n + 1));
+        });
+    }
+
+    fn take_stream() -> (u64, u64) {
+        STREAM.with(|s| s.replace((0xcbf2_9ce4_8422_2325, 0)))
+    }
+
+    /// A COM object with a name the stream records it by (pipelines, root
+    /// signatures): reference counting does nothing, it lives for the run.
+    #[repr(C)]
+    struct Named {
+        vtbl: &'static [*const (); 3],
+        id: u64,
+    }
+
+    unsafe extern "system" fn named_query(_: *mut c_void, _: *const GUID, out: *mut *mut c_void) -> windows::core::HRESULT {
+        // SAFETY: COM contract: `out` is valid.
+        unsafe { *out = std::ptr::null_mut() };
+        windows::Win32::Foundation::E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn named_count(_: *mut c_void) -> u32 {
+        1
+    }
+
+    struct SyncMethods([*const (); 3]);
+    // SAFETY: function pointers.
+    unsafe impl Sync for SyncMethods {}
+    static NAMED_METHODS: SyncMethods =
+        SyncMethods([named_query as *const (), named_count as *const (), named_count as *const ()]);
+
+    fn named<T: windows::core::Interface>(id: u64) -> T {
+        let object = Box::leak(Box::new(Named { vtbl: &NAMED_METHODS.0, id }));
+        // SAFETY: a COM object whose reference counting does nothing, never freed.
+        unsafe { T::from_raw(std::ptr::from_mut(object).cast()) }
+    }
+
+    fn id_of(object: *mut c_void) -> u64 {
+        if object.is_null() {
+            return 0;
+        }
+        // SAFETY: every object the benchmark hands the stubs is a `Named`.
+        unsafe { (*object.cast::<Named>()).id }
+    }
+
+    #[repr(C)]
+    struct NullList {
+        vtbl: &'static [*const (); SLOTS],
+        refs: AtomicU32,
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        // SAFETY: a `NullList`.
+        unsafe { &*this.cast::<NullList>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        // SAFETY: a `NullList`, leaked for the run.
+        unsafe { &*this.cast::<NullList>() }.refs.fetch_sub(1, Ordering::Relaxed) - 1
+    }
+    unsafe extern "system" fn other(_: *mut c_void) -> usize {
+        fold(&[0xffff]);
+        0
+    }
+    unsafe extern "system" fn set_pso(_: *mut c_void, o: *mut c_void) {
+        fold(&[1, id_of(o)]);
+    }
+    unsafe extern "system" fn graphics_root(_: *mut c_void, o: *mut c_void) {
+        fold(&[2, id_of(o)]);
+    }
+    unsafe extern "system" fn compute_root(_: *mut c_void, o: *mut c_void) {
+        fold(&[3, id_of(o)]);
+    }
+    unsafe extern "system" fn heaps(_: *mut c_void, n: u32, h: *const *mut c_void) {
+        fold(&[4, u64::from(n)]);
+        for i in 0..n as usize {
+            // SAFETY: `n` heaps.
+            fold(&[id_of(unsafe { *h.add(i) })]);
+        }
+    }
+    fn constants(kind: u64, param: u32, n: u32, data: *const c_void, offset: u32) {
+        fold(&[kind, u64::from(param), u64::from(n), u64::from(offset)]);
+        // SAFETY: `n` dwords.
+        let words = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), n as usize) };
+        for w in words {
+            fold(&[u64::from(*w)]);
+        }
+    }
+    unsafe extern "system" fn graphics_constants(_: *mut c_void, p: u32, n: u32, d: *const c_void, o: u32) {
+        constants(5, p, n, d, o);
+    }
+    unsafe extern "system" fn compute_constants(_: *mut c_void, p: u32, n: u32, d: *const c_void, o: u32) {
+        constants(6, p, n, d, o);
+    }
+    unsafe extern "system" fn graphics_constant(_: *mut c_void, p: u32, v: u32, o: u32) {
+        fold(&[7, u64::from(p), u64::from(v), u64::from(o)]);
+    }
+    unsafe extern "system" fn compute_constant(_: *mut c_void, p: u32, v: u32, o: u32) {
+        fold(&[8, u64::from(p), u64::from(v), u64::from(o)]);
+    }
+    macro_rules! root_arg {
+        ($($name:ident = $kind:expr),*) => {$(
+            unsafe extern "system" fn $name(_: *mut c_void, p: u32, v: u64) {
+                fold(&[$kind, u64::from(p), v]);
+            }
+        )*};
+    }
+    root_arg!(g_cbv = 9, g_srv = 10, g_uav = 11, c_cbv = 12, c_srv = 13, c_uav = 14, g_table = 15, c_table = 16);
+    unsafe extern "system" fn draw_instanced(_: *mut c_void, a: u32, b: u32, c: u32, d: u32) {
+        fold(&[17, u64::from(a), u64::from(b), u64::from(c), u64::from(d)]);
+    }
+    unsafe extern "system" fn draw_indexed(_: *mut c_void, a: u32, b: u32, c: u32, d: i32, e: u32) {
+        fold(&[18, u64::from(a), u64::from(b), u64::from(c), d as u64, u64::from(e)]);
+    }
+    unsafe extern "system" fn dispatch(_: *mut c_void, x: u32, y: u32, z: u32) {
+        fold(&[19, u64::from(x), u64::from(y), u64::from(z)]);
+    }
+    unsafe extern "system" fn topology(_: *mut c_void, t: i32) {
+        fold(&[20, t as u64]);
+    }
+    unsafe extern "system" fn vertex_buffers(_: *mut c_void, start: u32, n: u32, v: *const D3D12_VERTEX_BUFFER_VIEW) {
+        fold(&[21, u64::from(start), u64::from(n)]);
+        for i in 0..n as usize {
+            // SAFETY: `n` views (none when null).
+            let v = unsafe { &*v.add(i) };
+            fold(&[v.BufferLocation, u64::from(v.SizeInBytes), u64::from(v.StrideInBytes)]);
+        }
+    }
+    unsafe extern "system" fn index_buffer(_: *mut c_void, v: *const D3D12_INDEX_BUFFER_VIEW) {
+        // SAFETY: a view or null.
+        match unsafe { v.as_ref() } {
+            Some(v) => fold(&[22, v.BufferLocation, u64::from(v.SizeInBytes), v.Format.0 as u64]),
+            None => fold(&[22]),
+        }
+    }
+    unsafe extern "system" fn set_viewports(_: *mut c_void, n: u32, v: *const D3D12_VIEWPORT) {
+        fold(&[23, u64::from(n)]);
+        for i in 0..n as usize {
+            // SAFETY: `n` viewports.
+            let v = unsafe { &*v.add(i) };
+            for f in [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth] {
+                fold(&[u64::from(f.to_bits())]);
+            }
+        }
+    }
+    unsafe extern "system" fn set_scissors(_: *mut c_void, n: u32, r: *const RECT) {
+        fold(&[24, u64::from(n)]);
+        for i in 0..n as usize {
+            // SAFETY: `n` rectangles.
+            let r = unsafe { &*r.add(i) };
+            fold(&[r.left as u64, r.top as u64, r.right as u64, r.bottom as u64]);
+        }
+    }
+    unsafe extern "system" fn blend_factor(_: *mut c_void, f: *const f32) {
+        fold(&[26]);
+        if !f.is_null() {
+            for i in 0..4 {
+                // SAFETY: four floats.
+                fold(&[u64::from(unsafe { *f.add(i) }.to_bits())]);
+            }
+        }
+    }
+    unsafe extern "system" fn stencil_ref(_: *mut c_void, v: u32) {
+        fold(&[27, u64::from(v)]);
+    }
+    unsafe extern "system" fn dispatch_mesh(_: *mut c_void, x: u32, y: u32, z: u32) {
+        fold(&[28, u64::from(x), u64::from(y), u64::from(z)]);
+    }
+
+    const fn slot(offset: usize) -> usize {
+        offset / size_of::<*const ()>()
+    }
+
+    const fn null_vtbl() -> [*const (); SLOTS] {
+        type L = ID3D12GraphicsCommandList_Vtbl;
+        let mut t = [other as *const (); SLOTS];
+        t[1] = add_ref as *const ();
+        t[2] = release as *const ();
+        t[slot(offset_of!(L, SetPipelineState))] = set_pso as *const ();
+        t[slot(offset_of!(L, SetGraphicsRootSignature))] = graphics_root as *const ();
+        t[slot(offset_of!(L, SetComputeRootSignature))] = compute_root as *const ();
+        t[slot(offset_of!(L, SetDescriptorHeaps))] = heaps as *const ();
+        t[slot(offset_of!(L, SetGraphicsRoot32BitConstants))] = graphics_constants as *const ();
+        t[slot(offset_of!(L, SetComputeRoot32BitConstants))] = compute_constants as *const ();
+        t[slot(offset_of!(L, SetGraphicsRoot32BitConstant))] = graphics_constant as *const ();
+        t[slot(offset_of!(L, SetComputeRoot32BitConstant))] = compute_constant as *const ();
+        t[slot(offset_of!(L, SetGraphicsRootConstantBufferView))] = g_cbv as *const ();
+        t[slot(offset_of!(L, SetGraphicsRootShaderResourceView))] = g_srv as *const ();
+        t[slot(offset_of!(L, SetGraphicsRootUnorderedAccessView))] = g_uav as *const ();
+        t[slot(offset_of!(L, SetComputeRootConstantBufferView))] = c_cbv as *const ();
+        t[slot(offset_of!(L, SetComputeRootShaderResourceView))] = c_srv as *const ();
+        t[slot(offset_of!(L, SetComputeRootUnorderedAccessView))] = c_uav as *const ();
+        t[slot(offset_of!(L, SetGraphicsRootDescriptorTable))] = g_table as *const ();
+        t[slot(offset_of!(L, SetComputeRootDescriptorTable))] = c_table as *const ();
+        t[slot(offset_of!(L, DrawInstanced))] = draw_instanced as *const ();
+        t[slot(offset_of!(L, DrawIndexedInstanced))] = draw_indexed as *const ();
+        t[slot(offset_of!(L, Dispatch))] = dispatch as *const ();
+        t[slot(offset_of!(L, IASetPrimitiveTopology))] = topology as *const ();
+        t[slot(offset_of!(L, IASetVertexBuffers))] = vertex_buffers as *const ();
+        t[slot(offset_of!(L, IASetIndexBuffer))] = index_buffer as *const ();
+        t[slot(offset_of!(L, RSSetViewports))] = set_viewports as *const ();
+        t[slot(offset_of!(L, RSSetScissorRects))] = set_scissors as *const ();
+        t[slot(offset_of!(L, OMSetBlendFactor))] = blend_factor as *const ();
+        t[slot(offset_of!(L, OMSetStencilRef))] = stencil_ref as *const ();
+        t[slot(offset_of!(ID3D12GraphicsCommandList6_Vtbl, DispatchMesh))] = dispatch_mesh as *const ();
+        t
+    }
+
+    struct SyncVtbl([*const (); SLOTS]);
+    // SAFETY: function pointers.
+    unsafe impl Sync for SyncVtbl {}
+    static NULL_VTBL: SyncVtbl = SyncVtbl(null_vtbl());
+
+    fn null_list() -> HostList {
+        let raw = Box::leak(Box::new(NullList { vtbl: &NULL_VTBL.0, refs: AtomicU32::new(2) }));
+        crate::host::pix_test_support::host_list_over(std::ptr::from_mut(raw).cast())
+    }
+
+    /// xorshift64*: the same workload every run.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn user(index: u32, slot: u8, root: RootType, dword: u32) -> UserData {
+        UserData { index, slot, root, dword }
+    }
+
+    fn shader(stage: HwStage, user_data: Vec<UserData>) -> HostShader {
+        HostShader {
+            stage,
+            dxil: Vec::new(),
+            user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    fn host_pipeline(id: u64, compute: bool, stages: Vec<crate::pipeline::host::Stage>) -> Arc<HostPipeline> {
+        Arc::new(HostPipeline {
+            compute,
+            mesh: false,
+            pso: named(id),
+            root: named(id | 1 << 40),
+            pso_unk: Some(named(id)),
+            root_unk: Some(named(id | 1 << 40)),
+            split_signature: std::sync::OnceLock::new(),
+            stages,
+            slots: 0,
+            inputs: Vec::new(),
+            rects: false,
+            name: Arc::from(format!("bench {id}")),
+            state: String::new(),
+            samples: 1,
+            sample_mask: u32::MAX,
+            quad_stage: false,
+            card_name: std::sync::OnceLock::new(),
+            group_base: None,
+        })
+    }
+
+    /// Graphics root parameters the title sets: per-draw constants (slot 2,
+    /// 8 dwords), per-material constants (slot 3, 4 dwords), a constant
+    /// buffer view (slot 1). Compute: constants at slot 0 (12 dwords).
+    const DRAW_WORDS: usize = 8;
+    const MATERIAL_WORDS: usize = 4;
+    const COMPUTE_WORDS: usize = 12;
+
+    struct Workload {
+        graphics: Vec<This>,
+        compute: Vec<This>,
+        lists: Vec<(HostList, std::sync::Mutex<State>)>,
+    }
+    // SAFETY: title pipelines and host lists are shared between recording
+    // threads as in the layer; each list is recorded by one thread at a time.
+    unsafe impl Send for Workload {}
+    unsafe impl Sync for Workload {}
+
+    fn workload(graphics: usize, compute: usize, lists: usize) -> Workload {
+        let mut ids = 0u64;
+        let mut next = || {
+            ids += 2;
+            ids
+        };
+        let graphics = (0..graphics)
+            .map(|i| {
+                let vs = (0..DRAW_WORDS as u32)
+                    .map(|d| user(d, 2, RootType::Constants, d))
+                    .chain([user(DRAW_WORDS as u32, 0, RootType::Other(larp_shader::emit::USER_ZERO), 0)])
+                    .collect();
+                let ps = (0..MATERIAL_WORDS as u32).map(|d| user(d, 3, RootType::Constants, d)).collect();
+                let stages = vec![
+                    crate::pipeline::bench_stage("vertex", &format!("vs{i:04}"), 0, shader(HwStage::Vs, vs)),
+                    crate::pipeline::bench_stage("pixel", &format!("ps{i:04}"), 1, shader(HwStage::Ps, ps)),
+                ];
+                crate::pipeline::bench_title_pipeline(host_pipeline(next(), false, stages))
+            })
+            .collect();
+        let compute = (0..compute)
+            .map(|i| {
+                let cs = (0..COMPUTE_WORDS as u32).map(|d| user(d, 0, RootType::Constants, d)).collect();
+                let stages = vec![crate::pipeline::bench_stage("compute", &format!("cs{i:04}"), 0, shader(HwStage::Cs, cs))];
+                crate::pipeline::bench_title_pipeline(host_pipeline(next(), true, stages))
+            })
+            .collect();
+        let lists = (0..lists).map(|_| (null_list(), std::sync::Mutex::new(State::default()))).collect();
+        Workload { graphics, compute, lists }
+    }
+
+    /// Records title list `k` as the title would, each call through the
+    /// list's state lock as `crate::list::with_state` takes it: `dispatches`
+    /// dispatches, then `draws` draws. The fingerprint of what reached the
+    /// host list.
+    fn record(w: &Workload, k: usize, draws: usize, dispatches: usize) -> (u64, u64) {
+        let (list, state) = &w.lists[k];
+        let with = |f: &mut dyn FnMut(&mut State)| f(&mut state.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (k as u64 + 1).wrapping_mul(0xd1b5_4a32_d192_ed03));
+        take_stream();
+        crate::host::pix_test_support::reopen_for_bench(list);
+        with(&mut |s| s.reset(std::ptr::null_mut()));
+        let vp = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 3840.0, Height: 2160.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        let rect = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
+        with(&mut |s| s.set_viewports(list, &[vp]));
+        with(&mut |s| s.set_scissors(list, &[rect]));
+        // Compute first (culling, skinning), in runs of one pipeline.
+        let mut words = [0u32; COMPUTE_WORDS];
+        for d in 0..dispatches {
+            if d % 2 == 0 {
+                let p = w.compute[rng.below(w.compute.len() as u64) as usize];
+                with(&mut |s| s.set_pipeline(p));
+            }
+            words[0] = d as u32;
+            words[1] = rng.below(4096) as u32;
+            words[2 + d % 4] = rng.next() as u32;
+            with(&mut |s| s.set_constants(true, 0, &words, 0));
+            let (x, y) = (1 + rng.below(256) as u32, 1 + rng.below(4) as u32);
+            with(&mut |s| s.dispatch(list, x, y, 1, false));
+        }
+        with(&mut |s| s.set_topology(list, 4));
+        // Draws: a pipeline from the list's working set every few draws, a
+        // material now and then, the per-draw constants every draw.
+        let base = rng.below(w.graphics.len() as u64) as usize;
+        let mut draw = [0u32; DRAW_WORDS];
+        let mut material = [0u32; MATERIAL_WORDS];
+        for d in 0..draws {
+            if d % 4 == 0 {
+                let p = w.graphics[(base + rng.below(24) as usize) % w.graphics.len()];
+                with(&mut |s| s.set_pipeline(p));
+            }
+            if d % 8 == 0 {
+                material = [rng.next() as u32, rng.next() as u32, 0, 1];
+                with(&mut |s| s.set_constants(false, 3, &material, 0));
+            }
+            draw[0] = d as u32;
+            draw[1] = rng.next() as u32;
+            draw[2] = rng.below(16) as u32;
+            with(&mut |s| s.set_constants(false, 2, &draw, 0));
+            let cbv = 0x2_0000_0000 + rng.below(1 << 20) * 256;
+            with(&mut |s| s.set_view(false, 1, cbv, 256));
+            let vertices = 3 * (1 + rng.below(2000) as u32);
+            with(&mut |s| s.draw(list, vertices, 1, 0, 0));
+        }
+        with(&mut |s| s.flush_batch(list));
+        take_stream()
+    }
+
+    /// One frame's lists over `threads` recording threads (lists dealt out
+    /// round robin, as the layer's workers take them): wall time and the
+    /// fingerprint of the frame (each list's, in list order).
+    fn frame(w: &Workload, threads: usize, draws: usize, dispatches: usize) -> (std::time::Duration, u64, u64) {
+        let n = w.lists.len();
+        if threads == 1 {
+            let t0 = std::time::Instant::now();
+            let v = (0..n).map(|k| (k, record(w, k, draws, dispatches))).collect();
+            return finish(t0.elapsed(), v);
+        }
+        let barrier = std::sync::Barrier::new(threads + 1);
+        let out = std::sync::Mutex::new(Vec::with_capacity(n));
+        let mut took = std::time::Duration::ZERO;
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                let (barrier, out) = (&barrier, &out);
+                scope.spawn(move || {
+                    barrier.wait();
+                    let mine: Vec<_> =
+                        (t..n).step_by(threads).map(|k| (k, record(w, k, draws, dispatches))).collect();
+                    barrier.wait();
+                    out.lock().unwrap().extend(mine);
+                });
+            }
+            barrier.wait();
+            let t0 = std::time::Instant::now();
+            barrier.wait();
+            took = t0.elapsed();
+        });
+        let v = out.into_inner().unwrap();
+        finish(took, v)
+    }
+
+    fn finish(took: std::time::Duration, mut v: Vec<(usize, (u64, u64))>) -> (std::time::Duration, u64, u64) {
+        v.sort_unstable_by_key(|e| e.0);
+        let mut h = 0u64;
+        let mut calls = 0u64;
+        for (_, (fp, n)) in v {
+            h = (h.rotate_left(7) ^ fp).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            calls += n;
+        }
+        (took, h, calls)
+    }
+
+    /// Best and median ns per command over `reps` frames (after warm-up),
+    /// and the frame's fingerprint, which must not change from frame to frame.
+    fn measure(w: &Workload, threads: usize, draws: usize, dispatches: usize, reps: usize) -> (f64, f64, u64, u64) {
+        let (_, fp, calls) = frame(w, threads, draws, dispatches);
+        for _ in 0..2 {
+            assert_eq!(frame(w, threads, draws, dispatches).1, fp, "the stream changed between frames");
+        }
+        let commands = (w.lists.len() * (draws + dispatches)) as f64;
+        let mut ns: Vec<f64> = (0..reps)
+            .map(|_| {
+                let (took, f, _) = frame(w, threads, draws, dispatches);
+                assert_eq!(f, fp, "the stream changed between frames");
+                took.as_nanos() as f64 / commands
+            })
+            .collect();
+        ns.sort_by(f64::total_cmp);
+        (ns[0], ns[ns.len() / 2], fp, calls)
+    }
+
+    /// 200 lists a frame: 10,000 draws over 512 graphics pipelines and 3,000
+    /// dispatches over 128 compute pipelines (50 and 15 a list), on 1 and 6
+    /// recording threads. Prints ns per draw and per dispatch and the
+    /// stream's fingerprint.
+    #[test]
+    #[ignore = "benchmark"]
+    fn command_stream_10k_draws_3k_dispatches() {
+        let w = workload(512, 128, 200);
+        let reps = std::env::var("LARP_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        for threads in [1, 6] {
+            let (best, median, fp, calls) = measure(&w, threads, 50, 15, reps);
+            println!(
+                "BENCH mixed threads={threads}: {best:.1} ns/command best, {median:.1} median ({:.3} ms best per frame of 13,000); stream {fp:016x}, {calls} host calls",
+                best * 13_000.0 / 1e6
+            );
+            let (best, median, fp, calls) = measure(&w, threads, 50, 0, reps);
+            println!("BENCH draws threads={threads}: {best:.1} ns/draw best, {median:.1} median; stream {fp:016x}, {calls} host calls");
+            let (best, median, fp, calls) = measure(&w, threads, 0, 15, reps);
+            println!("BENCH dispatches threads={threads}: {best:.1} ns/dispatch best, {median:.1} median; stream {fp:016x}, {calls} host calls");
+        }
+    }
+}

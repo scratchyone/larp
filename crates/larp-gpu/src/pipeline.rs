@@ -871,6 +871,68 @@ pub(crate) fn host_pipeline_cached(this: This, cache: &mut make::ReadyCache) -> 
     cache.take(&pipeline(this).host)
 }
 
+/// A made title pipeline over `host` for the command-stream benchmark
+/// (`crate::draw`'s `command_bench`): its host pipeline answers every
+/// look-up at once. Never released.
+#[cfg(test)]
+pub(crate) fn bench_title_pipeline(host: Arc<host::HostPipeline>) -> This {
+    let pipeline = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        shaders: Vec::new(),
+        bound: std::sync::atomic::AtomicBool::new(true),
+        host: make::made_for_bench(host),
+        quad: OnceLock::new(),
+        builder: false,
+    });
+    Box::into_raw(pipeline).cast()
+}
+
+/// A stage translated as `host` says, for the command-stream benchmark.
+#[cfg(test)]
+pub(crate) fn bench_stage(stage: &'static str, hash: &str, param: u32, host: larp_shader::emit::HostShader) -> host::Stage {
+    let translated = Translated {
+        used: Vec::new(),
+        stores: false,
+        stores_by_address: false,
+        stores_images: false,
+        threads: (stage == "compute").then_some([64, 1, 1]),
+        replaced: false,
+        cache_key: None,
+        plan: OnceLock::new(),
+        host,
+    };
+    let plan = translated.plan();
+    let user_data = translated.host.user_data_dwords();
+    let shader = Arc::new(Shader {
+        stage,
+        hash: hash.to_owned(),
+        container: Vec::new(),
+        builder_spilled: OnceLock::new(),
+        translated: OnceLock::from(Some(translated)),
+        quad: OnceLock::new(),
+        cuts: Mutex::new(HashMap::new()),
+        legacy_host: OnceLock::new(),
+        legacy_quad_host: OnceLock::new(),
+        legacy_translated: OnceLock::new(),
+        legacy_quad_translated: OnceLock::new(),
+        base_tag: std::sync::atomic::AtomicU64::new(0),
+        reloaded: Mutex::new(Vec::new()),
+    });
+    host::Stage {
+        shader,
+        user_data: (user_data > 0).then_some((param, user_data)),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        walks_listed: false,
+        heap_structures: false,
+        quad: false,
+        override_translated: None,
+        plan,
+    }
+}
+
 /// Gives back what [`host_pipeline_cached`] lent.
 #[inline]
 pub(crate) fn give_back_host_pipeline(cache: &mut make::ReadyCache, at: usize, made: Arc<host::HostPipeline>) {
