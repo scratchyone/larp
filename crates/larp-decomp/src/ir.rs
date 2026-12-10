@@ -755,6 +755,56 @@ impl Function {
         self.invariant = seen;
     }
 
+    /// Structural check: every value is defined once, with the type its table says, before
+    /// every use in program order; conditions are I1; results exist exactly for non-void
+    /// types. Uses follow the control-flow graph's dominance, not lexical scope: a value
+    /// made inside an `If` arm may be read after it by lanes that ran the arm (the machine
+    /// SSA the lift comes from guarantees every lane reading it did), and one made in a
+    /// loop body after the loop (the lane's last iteration's).
+    pub fn verify(&self) -> Result<(), String> {
+        fn walk(f: &Function, rs: &[Region], scope: &mut Vec<V>, defined: &mut [bool]) -> Result<(), String> {
+            for r in rs {
+                match r {
+                    Region::Block(is) => {
+                        for i in is {
+                            for a in &i.args {
+                                if !defined.get(a.0 as usize).copied().unwrap_or(false) {
+                                    return Err(format!("{a} used before it is defined ({:?})", i.op));
+                                }
+                            }
+                            if i.dst.is_some() == i.ty.is_void() {
+                                return Err(format!("{:?}: result and type disagree", i.op));
+                            }
+                            if let Some(d) = i.dst {
+                                let k = d.0 as usize;
+                                if k >= defined.len() || defined[k] {
+                                    return Err(format!("{d} defined twice"));
+                                }
+                                if f.values[k].ty != i.ty {
+                                    return Err(format!("{d}: type {} vs {}", i.ty, f.values[k].ty));
+                                }
+                                defined[k] = true;
+                                scope.push(d);
+                            }
+                        }
+                    }
+                    Region::If { cond, then, els } => {
+                        if !defined.get(cond.0 as usize).copied().unwrap_or(false) || f.ty(*cond) != Ty::I1 {
+                            return Err(format!("if on {cond}"));
+                        }
+                        walk(f, then, scope, defined)?;
+                        walk(f, els, scope, defined)?;
+                    }
+                    Region::Loop(b) => walk(f, b, scope, defined)?,
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        let mut defined = vec![false; self.values.len()];
+        walk(self, &self.body, &mut Vec::new(), &mut defined)
+    }
+
     /// Number of [`Op::Machine`] instructions (0 = fully lifted).
     pub fn machine_ops(&self) -> usize {
         self.insts().iter().filter(|i| matches!(i.op, Op::Machine(_))).count()

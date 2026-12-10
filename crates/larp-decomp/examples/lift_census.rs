@@ -56,7 +56,13 @@ fn one(c: &[u8]) -> Row {
             row.ms = t.elapsed().as_secs_f64() * 1e3;
             row.dir = l.function.insts().len();
             row.machine = l.stats.machine_insts;
-            row.result = "ok".into();
+            if let Ok(dir) = std::env::var("LIFT_DUMP") {
+                let _ = std::fs::write(format!("{dir}/{}.dir", row.isa), l.function.to_string());
+            }
+            row.result = match l.function.verify() {
+                Ok(()) => "ok".into(),
+                Err(e) => format!("verify: {e}").replace([',', '\n'], ";"),
+            };
             row.names = l.stats.machine_by_name;
             row.reasons = l.stats.machine_by_reason;
         }
