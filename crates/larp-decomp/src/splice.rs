@@ -246,7 +246,16 @@ impl SpliceEnv {
 }
 
 impl Env for SpliceEnv {
-    fn emit(&mut self, e: &mut Emitter<'_, '_>, inst: &Inst, _: &[Vec<Val>]) -> Result<Vec<Val>> {
+    fn emit(&mut self, e: &mut Emitter<'_, '_>, inst: &Inst, args: &[Vec<Val>]) -> Result<Vec<Val>> {
+        self.splice(e, inst, args).map_err(|err| match err {
+            EmitError::Env(s) => EmitError::Env(format!("{}: {s}", op_name(&inst.op))),
+            other => other,
+        })
+    }
+}
+
+impl SpliceEnv {
+    fn splice(&mut self, e: &mut Emitter<'_, '_>, inst: &Inst, _: &[Vec<Val>]) -> Result<Vec<Val>> {
         self.spliced += 1;
         let Some(d) = inst.dst else {
             if inst.origin.is_none() {

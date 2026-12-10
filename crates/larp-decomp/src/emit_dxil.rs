@@ -1171,7 +1171,65 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 self.rule(Rule::EnvOp);
                 out = env.emit(self, i, a)?;
             }
-            other => return Err(EmitError::Unsupported(format!("{other:?}").chars().take(60).collect())),
+            Op::Fused3(name) if s == Scalar::I32 => {
+                need(3)?;
+                self.rule(Rule::IArith);
+                let name = *name;
+                each!(|me: &mut Self, e| {
+                    let m31 = me.konst(s, 31);
+                    let (x, y, z) = (el(0, e), el(1, e), el(2, e));
+                    match name {
+                        "v_lshl_add_u32" => {
+                            let sh = me.bin(10, y, m31)?;
+                            let t = me.bin(7, x, sh)?;
+                            me.bin(0, t, z)
+                        }
+                        "v_add_lshl_u32" => {
+                            let t = me.bin(0, x, y)?;
+                            let sh = me.bin(10, z, m31)?;
+                            me.bin(7, t, sh)
+                        }
+                        "v_lshl_or_b32" => {
+                            let sh = me.bin(10, y, m31)?;
+                            let t = me.bin(7, x, sh)?;
+                            me.bin(11, t, z)
+                        }
+                        "v_and_or_b32" => {
+                            let t = me.bin(10, x, y)?;
+                            me.bin(11, t, z)
+                        }
+                        "v_or3_b32" => {
+                            let t = me.bin(11, x, y)?;
+                            me.bin(11, t, z)
+                        }
+                        "v_xor3_b32" => {
+                            let t = me.bin(12, x, y)?;
+                            me.bin(12, t, z)
+                        }
+                        "v_add3_u32" => {
+                            let t = me.bin(0, x, y)?;
+                            me.bin(0, t, z)
+                        }
+                        "v_xad_u32" => {
+                            let t = me.bin(12, x, y)?;
+                            me.bin(0, t, z)
+                        }
+                        other => Err(EmitError::Unsupported(other.to_owned())),
+                    }
+                })
+            }
+            // No native lowering here yet: the reference's own lowering of the instruction,
+            // through the environment, or the shader falls back.
+            other => match env.emit(self, i, a) {
+                Ok(v) => {
+                    self.rule(Rule::EnvOp);
+                    out = v;
+                }
+                Err(e) => {
+                    let name = crate::splice::op_name(other);
+                    return Err(EmitError::Unsupported(format!("{name} ({e})").chars().take(90).collect()));
+                }
+            },
         }
         Ok(out)
     }
