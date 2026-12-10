@@ -2597,6 +2597,24 @@ pub fn ieee_mul() -> bool {
     })
 }
 
+/// `LARP_UNIFORM_SCALARS`: how many of the values the console keeps in SGPRs (one number
+/// for the wave) the translation marks wave-uniform with `WaveReadLaneFirst`, for a driver
+/// compiler that would otherwise keep them per lane. 0 (unset): none. 1 (`loads`): the
+/// dwords scalar loads write. 2 (`all`): those and every 32-bit result of a scalar ALU
+/// instruction. A measurement mode for now (compile-only register probes): it is not shown
+/// exact where a scalar written in a per-lane region is read outside it. Read by every
+/// translation, so it is one of [`crate::SWITCHES`].
+pub fn uniform_scalars() -> u8 {
+    static ASKED: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_UNIFORM_SCALARS").map_or(0, |v| match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "loads" => 1,
+            "2" | "all" => 2,
+            _ => 0,
+        })
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
@@ -6935,8 +6953,23 @@ impl<'a> Lower<'a> {
 
     fn set(&mut self, v: Option<Value>, val: Val) {
         if let Some(v) = v {
+            let val = match val {
+                Val::I32(x) if uniform_scalars() >= 2 => Val::I32(self.first_of_wave(x)),
+                val => val,
+            };
             self.vals.insert(v, val);
         }
+    }
+
+    /// `x`, a number the console holds once for the wave, marked as such for the driver
+    /// ([`uniform_scalars`]).
+    fn first_of_wave(&mut self, x: V) -> V {
+        if matches!(x, V::Const(_)) {
+            return x;
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let i32t = self.s.t.i32;
+        self.s.op(self.cur, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x])
     }
 
     /// Writes VGPR `reg` (or the SGPR of a lane read), under `guard`.
@@ -6960,6 +6993,9 @@ impl<'a> Lower<'a> {
             (Some(g), Reg::V(_)) => {
                 let old = self.kept(inst, reg, false);
                 self.s.m.select(self.cur, g, x, old)
+            }
+            (None, Reg::S(code)) if code != EXEC && code != EXEC + 1 && uniform_scalars() >= 1 => {
+                self.first_of_wave(x)
             }
             _ => x,
         };
