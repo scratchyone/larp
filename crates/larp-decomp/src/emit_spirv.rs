@@ -103,6 +103,8 @@ pub struct SpirvStats {
     /// Loads, stores and atomics through a title-memory pointer.
     pub pointer_accesses: usize,
     pub phis: usize,
+    /// Instructions saved by local value numbering.
+    pub reused: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -446,6 +448,10 @@ pub struct SpirvEmitter<'f> {
     pub stats: SpirvStats,
     reflect: Reflect,
     opts: Options,
+    /// Per-block memo of derived values (block, source id, kind).
+    memo: HashMap<(usize, Id, u8), Id>,
+    lvn: HashMap<Vec<u32>, Id>,
+    nc: HashSet<Id>,
 }
 
 impl<'f> SpirvEmitter<'f> {
@@ -525,7 +531,27 @@ impl<'f> SpirvEmitter<'f> {
 
     /// An instruction with a result: `ty`, then the operands.
     fn i(&mut self, opcode: u16, ty: Id, operands: &[u32]) -> Result<Id> {
+        // Local value numbering: a pure instruction already made in this block with the same
+        // operands is reused (exact: same op, same inputs).
+        let pure = !matches!(
+            opcode,
+            o::LOAD | o::STORE | o::CONTROL_BARRIER | o::DEMOTE | o::IS_HELPER | 224..=242 | 333..=366 | 207..=215
+        );
+        let key = pure.then(|| {
+            let mut k = vec![self.cur.unwrap_or(usize::MAX) as u32, u32::from(opcode), ty];
+            k.extend_from_slice(operands);
+            k
+        });
+        if let Some(k) = &key
+            && let Some(&v) = self.lvn.get(k)
+        {
+            self.stats.reused += 1;
+            return Ok(v);
+        }
         let id = self.m.id();
+        if let Some(k) = key {
+            self.lvn.insert(k, id);
+        }
         let mut ops = vec![ty, id];
         ops.extend_from_slice(operands);
         self.put(opcode, &ops)?;
@@ -541,8 +567,10 @@ impl<'f> SpirvEmitter<'f> {
     /// A float arithmetic result, decorated NoContraction.
     fn farith(&mut self, opcode: u16, ty: Id, a: Id, b: Id) -> Result<Id> {
         let id = self.i(opcode, ty, &[a, b])?;
-        self.m.decorate(id, DEC_NO_CONTRACTION, &[]);
-        self.stats.no_contraction += 1;
+        if self.nc.insert(id) {
+            self.m.decorate(id, DEC_NO_CONTRACTION, &[]);
+            self.stats.no_contraction += 1;
+        }
         Ok(id)
     }
 
@@ -959,9 +987,9 @@ impl<'f> SpirvEmitter<'f> {
                 let b = self.t.bool_;
                 each!(|me: &mut Self, e| {
                     let z = me.konst(s, 0);
-                    let (xa, xb) = (me.ftz(el(0, e), s)?, me.ftz(el(1, e), s)?);
-                    let za = me.i(o::F_ORD_EQUAL, b, &[xa, z])?;
-                    let zb = me.i(o::F_ORD_EQUAL, b, &[xb, z])?;
+                    // a == 0 after D3D12's input flush, as |a| < FLT_MIN: exact whether or not
+                    // the driver flushes the compare (G5), 2 ops (HOME-3127's TwoCompares).
+                    let (za, zb) = (me.is_zero_ftz(el(0, e), s)?, me.is_zero_ftz(el(1, e), s)?);
                     let any = me.i(o::LOGICAL_OR, b, &[za, zb])?;
                     let p = me.farith(o::F_MUL, t, el(0, e), el(1, e))?;
                     let r = me.sel(t, any, z, p)?;
@@ -1885,10 +1913,33 @@ impl<'f> SpirvEmitter<'f> {
         Ok((src, ok, masks, bound))
     }
 
+    /// `x == 0` with D3D12's denormal flush: `|x| < FLT_MIN` for f32 (no flush needed).
+    fn is_zero_ftz(&mut self, x: Id, s: Scalar) -> Result<Id> {
+        let b = self.t.bool_;
+        if s != Scalar::F32 || !self.opts.flush_denormal_inputs {
+            let z = self.konst(s, 0);
+            return self.i(o::F_ORD_EQUAL, b, &[x, z]);
+        }
+        let key = (self.cur.unwrap_or(usize::MAX), x, 1u8);
+        if let Some(&v) = self.memo.get(&key) {
+            return Ok(v);
+        }
+        let f = self.t.f32_;
+        let ax = self.ext(f, g::F_ABS, &[x])?;
+        let min = self.m.constant(f, 0x0080_0000);
+        let r = self.i(o::F_ORD_LESS_THAN, b, &[ax, min])?;
+        self.memo.insert(key, r);
+        Ok(r)
+    }
+
     /// A denormal f32 to a zero of its sign (integer code: exponent field 0 → sign only).
     fn ftz(&mut self, x: Id, s: Scalar) -> Result<Id> {
         if s != Scalar::F32 || !self.opts.flush_denormal_inputs || self.opts.fp32_denorm == Fp32Denorm::FlushToZero {
             return Ok(x);
+        }
+        let key = (self.cur.unwrap_or(usize::MAX), x, 0u8);
+        if let Some(&v) = self.memo.get(&key) {
+            return Ok(v);
         }
         self.stats.flushes += 1;
         let (u, b, f) = (self.t.u32_, self.t.bool_, self.t.f32_);
@@ -1900,7 +1951,9 @@ impl<'f> SpirvEmitter<'f> {
         let sm = self.k32(0x8000_0000);
         let sg = self.i(o::BITWISE_AND, u, &[xb, sm])?;
         let r = self.sel(u, den, sg, xb)?;
-        self.i(o::BITCAST, f, &[r])
+        let r = self.i(o::BITCAST, f, &[r])?;
+        self.memo.insert(key, r);
+        Ok(r)
     }
 
     fn const_of(&self, v: V, e: usize) -> Option<u64> {
@@ -2565,6 +2618,9 @@ pub fn emit_compute(f: &Function, setup: ComputeSetup, opts: Options) -> Result<
         interface,
         stats: SpirvStats::default(),
         opts,
+        memo: HashMap::new(),
+        lvn: HashMap::new(),
+        nc: HashSet::new(),
         reflect: Reflect { int64: true, workgroup: setup.threads, push_bytes: 32 + 4 * u32::from(setup.user_sgprs), lds_bytes: setup.lds_bytes, ..Default::default() },
     };
     let entry = e.new_block();
