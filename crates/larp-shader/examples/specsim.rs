@@ -68,7 +68,7 @@ fn par<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> Option<T> + Sync)
     let out = Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..threads.max(1) {
-            s.spawn(|| {
+            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || {
                 setup();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
@@ -79,7 +79,7 @@ fn par<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> Option<T> + Sync)
                         out.lock().unwrap().push((i, r));
                     }
                 }
-            });
+            }).unwrap();
         }
     });
     let mut v = out.into_inner().unwrap();
@@ -177,23 +177,30 @@ fn main() {
                 let h = name.split('.').next()?.to_owned();
                 let c = *by_hash.get(&h)?;
                 let mut v = read_vals(&std::fs::read(p).ok()?);
+                let slice_on = std::env::var("SPEC_SLICE").is_ok();
                 let base = counted_cbvs(c).map(|(b, cbvs)| {
                     v.exclude = spec::unsafe_dwords(&cbvs);
+                    if slice_on {
+                        v.exclude.extend(spec::slice_dwords(&cbvs));
+                    }
                     v.only = Some(spec::decisive_dwords(&cbvs));
+                    v.slice_aware = slice_on;
                     b
                 });
+                let plain_slice = spec::last_slice_hash();
                 let (spec, guard) = spec::with_values(v, || counted(c));
+                let slice_same = u8::from(spec::last_slice_hash() == plain_slice);
                 let spec = if spec::refused() { counted(c) } else { spec };
                 let guard = if spec::refused() { Vec::new() } else { guard };
                 Some(match (base, spec) {
                     (Ok((stage, bl, b, _)), Ok((_, sl, s, _))) => {
-                        format!("{name},{stage},{},{bl},{},{sl},{}", row(&b), row(&s), guard.len())
+                        format!("{name},{stage},{},{bl},{},{sl},{},{slice_same}", row(&b), row(&s), guard.len())
                     }
                     (b, s) => format!("{name},,err {:?} / {:?}", b.err(), s.err()),
                 })
             });
             let mut f = std::fs::File::create(&a[4]).unwrap();
-            writeln!(f, "name,stage,insts,reads,samples,branches,blocks,peak,dxil,s_insts,s_reads,s_samples,s_branches,s_blocks,s_peak,s_dxil,guard_dwords").unwrap();
+            writeln!(f, "name,stage,insts,reads,samples,branches,blocks,peak,dxil,s_insts,s_reads,s_samples,s_branches,s_blocks,s_peak,s_dxil,guard_dwords,slice_same").unwrap();
             for (_, r) in &rows {
                 writeln!(f, "{r}").unwrap();
             }
@@ -209,9 +216,13 @@ fn main() {
                     return None;
                 }
                 let (_, cbvs) = counted_cbvs(c).ok()?;
-                let unsafe_ = spec::unsafe_dwords(&cbvs);
+                let slice_on = std::env::var("SPEC_SLICE").is_ok();
+                let mut unsafe_ = spec::unsafe_dwords(&cbvs);
+                if slice_on {
+                    unsafe_.extend(spec::slice_dwords(&cbvs));
+                }
                 let decisive = spec::decisive_dwords(&cbvs);
-                let v = Values { fill: Some(0), exclude: unsafe_.clone(), ..Values::default() };
+                let v = Values { fill: Some(0), exclude: unsafe_.clone(), slice_aware: slice_on, ..Values::default() };
                 let _ = spec::with_values(v, || counted(c));
                 let refused = spec::refused();
                 let keep: Vec<String> = decisive

@@ -13,7 +13,7 @@ pub mod opt;
 mod pairs;
 #[cfg(test)]
 pub(crate) mod interp;
-mod spec_stats;
+pub(crate) mod spec_stats;
 #[cfg(test)]
 pub(crate) mod ll;
 #[cfg(test)]

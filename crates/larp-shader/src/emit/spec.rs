@@ -24,6 +24,9 @@ pub struct Values {
     /// With a set, only these dwords (slot, entry, byte) are taken: the decisive ones
     /// ([`decisive_dwords`]), so a variant bakes in nothing its guard does not check.
     pub only: Option<std::collections::BTreeSet<(u8, u32, u32)>>,
+    /// The caller excludes the invariant slice's dwords ([`slice_dwords`]), so programs with
+    /// cross-pipeline invariant results are specialised outside it instead of refused.
+    pub slice_aware: bool,
 }
 
 impl Values {
@@ -84,6 +87,9 @@ thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
     static UNSAFE: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
     static DECISIVE: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+    static SLICE: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+    static SLICE_AWARE: Cell<bool> = const { Cell::new(false) };
+    static SLICE_HASH: Cell<u64> = const { Cell::new(0) };
     static STATS: Cell<Option<(Stats, [Ceiling; 3])>> = const { Cell::new(None) };
 }
 
@@ -101,8 +107,10 @@ pub fn with_values<R>(values: Values, f: impl FnOnce() -> R) -> (R, Vec<Guard>) 
     impl Drop for Reset {
         fn drop(&mut self) {
             VALUES.with(|v| *v.borrow_mut() = None);
+            SLICE_AWARE.with(|a| a.set(false));
         }
     }
+    SLICE_AWARE.with(|a| a.set(values.slice_aware));
     VALUES.with(|v| *v.borrow_mut() = Some(values));
     GUARD.with(|g| g.borrow_mut().clear());
     let _reset = Reset;
@@ -153,6 +161,40 @@ pub fn counting<R>(f: impl FnOnce() -> R) -> R {
 
 pub(super) fn counting_on() -> bool {
     COUNTING.with(Cell::get)
+}
+
+pub(super) fn slice_aware() -> bool {
+    SLICE_AWARE.with(Cell::get)
+}
+
+pub(super) fn note_slice_hash(h: u64) {
+    SLICE_HASH.with(|x| x.set(h));
+}
+
+/// The structural hash of the last counted module's invariant slice: every value stored to a
+/// position, depth, clip, cull or coverage output and every discard condition, as the DAG of
+/// operations, operands and constants that makes it (instruction numbering and block
+/// placement aside). Equal for a variant and its plain program: the slice is instruction for
+/// instruction the same computation.
+pub fn last_slice_hash() -> u64 {
+    SLICE_HASH.with(Cell::get)
+}
+
+pub(super) fn note_slice(u: Vec<(u32, u32)>) {
+    SLICE.with(|x| *x.borrow_mut() = u);
+}
+
+/// The table constant dwords of the last plain translation (with root CBVs) that the
+/// invariant slice reads: position, depth, clip and cull outputs, discard conditions, and the
+/// branches above them. A slice-aware specialisation leaves them as loads, so the slice is
+/// the plain program's.
+pub fn slice_dwords(table_cbvs: &[(u8, u32)]) -> std::collections::HashSet<(u8, u32, u32)> {
+    SLICE.with(|x| {
+        x.borrow()
+            .iter()
+            .filter_map(|&(reg, byte)| table_cbvs.get(reg as usize).map(|&(slot, dword)| (slot, dword / 8, byte)))
+            .collect()
+    })
 }
 
 pub(super) fn note_decisive(u: Vec<(u32, u32)>) {

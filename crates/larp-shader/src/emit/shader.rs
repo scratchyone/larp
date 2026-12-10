@@ -978,7 +978,10 @@ impl Shader {
         // validator compares the flags with what the code uses).
         self.set_opt_context();
         if passes != 0 {
-            if super::spec::on() && (self.m.preserve_fp_contraction || self.m.has_call_named("dx.op.discard")) {
+            if super::spec::on()
+                && !super::spec::slice_aware()
+                && (self.m.preserve_fp_contraction || self.m.has_call_named("dx.op.discard"))
+            {
                 super::spec::note_refused();
             }
             self.m.optimise(passes);
@@ -989,9 +992,33 @@ impl Shader {
                     self.m.spec_stats(),
                     [self.m.spec_ceiling(1), self.m.spec_ceiling(7), self.m.spec_ceiling(15)],
                 );
+                {
+                    let invariant = |e: &super::container::SigElement| {
+                        ["SV_Position", "SV_Depth", "SV_ClipDistance", "SV_CullDistance", "SV_CullPrimitive", "SV_Coverage"]
+                            .iter()
+                            .any(|n| e.name.starts_with(n))
+                    };
+                    let ids = |v: &[super::container::SigElement]| -> Vec<u32> {
+                        v.iter().enumerate().filter(|(_, e)| invariant(e)).map(|(k, _)| k as u32).collect()
+                    };
+                    super::spec::note_slice_hash(self.m.slice_hash(&ids(&self.outputs), &ids(&self.prims)));
+                }
                 if !super::spec::on() {
                     super::spec::note_unsafe(self.m.spec_cone(false));
                     super::spec::note_decisive(self.m.spec_cone(true));
+                    let invariant = |e: &&super::container::SigElement| {
+                        e.name.starts_with("SV_Position")
+                            || e.name.starts_with("SV_Depth")
+                            || e.name.starts_with("SV_ClipDistance")
+                            || e.name.starts_with("SV_CullDistance")
+                            || e.name.starts_with("SV_CullPrimitive")
+                            || e.name.starts_with("SV_Coverage")
+                    };
+                    let ids = |v: &[super::container::SigElement]| -> Vec<u32> {
+                        v.iter().enumerate().filter(|(_, e)| invariant(e)).map(|(k, _)| k as u32).collect()
+                    };
+                    let (o, p) = (ids(&self.outputs), ids(&self.prims));
+                    super::spec::note_slice(self.m.spec_cone_of(super::bitcode::spec_stats::Cone::Slice(o, p)));
                 }
             }
             let used = self.m.usage();

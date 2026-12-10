@@ -4,6 +4,17 @@ use super::{Attr, Cast, Const, Module, Op, Term, TypeDef, V, successors};
 use crate::emit::shader::{ROOT_CBV_SPACE, USER_DATA_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, SLOT_TABLE_CBVS};
 use crate::emit::spec::{Ceiling, Stats};
 
+/// What [`Module::spec_cone_of`] follows back to the table constants.
+pub(crate) enum Cone {
+    /// Operands of operations the card does not round exactly.
+    Unsafe,
+    /// Branch and select conditions.
+    Decisive,
+    /// The invariant slice: the given vertex output and primitive output signature ids
+    /// (position, depth, clip, cull), and discard conditions.
+    Slice(Vec<u32>, Vec<u32>),
+}
+
 impl Module {
     fn dx_name(&self, op: &Op) -> Option<&str> {
         let Op::Call(f, _) = op else { return None };
@@ -23,6 +34,12 @@ impl Module {
     ///   as loads, since as a literal the driver may fold it on the CPU to other bits than the
     ///   card gives the unspecialised program.
     pub(crate) fn spec_cone(&self, decisive: bool) -> Vec<(u32, u32)> {
+        self.spec_cone_of(if decisive { Cone::Decisive } else { Cone::Unsafe })
+    }
+
+    /// [`Self::spec_cone`] of any [`Cone`].
+    pub(crate) fn spec_cone_of(&self, cone: Cone) -> Vec<(u32, u32)> {
+        let decisive = matches!(cone, Cone::Decisive);
         let reached = self.reached();
         let n = self.insts.len();
         let mut known = vec![false; n];
@@ -88,6 +105,128 @@ impl Module {
             }
         }
         let mut roots: Vec<u32> = Vec::new();
+        if let Cone::Slice(outs, prims) = &cone {
+            // The invariant slice: values stored to position, depth, clip and cull outputs,
+            // discard conditions, and the condition of every branch any of them lies below
+            // (control dependence, taken wide: every branch above).
+            let mut slice_blocks = vec![false; self.blocks.len()];
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for &i in &blk.body {
+                    let inst = &self.insts[i as usize];
+                    let Op::Call(_, args) = &inst.op else { continue };
+                    let Some(name) = self.dx_name(&inst.op) else { continue };
+                    let id = |k: usize| match args.get(k) {
+                        Some(V::Const(c)) => match self.consts.get(*c as usize) {
+                            Some((_, Const::Int(x))) => Some(*x as u32),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let value = if name.starts_with("dx.op.storeOutput") || name.starts_with("dx.op.storeVertexOutput") {
+                        id(1).filter(|x| outs.contains(x)).and(args.get(4).copied())
+                    } else if name.starts_with("dx.op.storePrimitiveOutput") {
+                        id(1).filter(|x| prims.contains(x)).and(args.get(4).copied())
+                    } else if name.starts_with("dx.op.discard") {
+                        args.get(1).copied()
+                    } else {
+                        None
+                    };
+                    if let Some(v) = value {
+                        slice_blocks[b] = true;
+                        if let V::Inst(j) = v {
+                            roots.push(j);
+                        }
+                    }
+                }
+            }
+            // Every branch from which a slice block is reachable.
+            let mut preds = vec![Vec::new(); self.blocks.len()];
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if reached[b] {
+                    for &t in successors(blk.term).iter() {
+                        preds[t].push(b);
+                    }
+                }
+            }
+            let mut above = slice_blocks.clone();
+            let mut work: Vec<usize> = (0..self.blocks.len()).filter(|&b| slice_blocks[b]).collect();
+            while let Some(b) = work.pop() {
+                for &p in &preds[b] {
+                    if !above[p] {
+                        above[p] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if above[b]
+                    && let Some(Term::CondBr(V::Inst(j), t, f)) = blk.term
+                    && t != f
+                {
+                    roots.push(j);
+                }
+            }
+            // Every value of the slice, back to its seeds (known or not), with the conditions
+            // of the selects and phis in it: a seed it reaches is kept as a load.
+            let mut seen = vec![false; n];
+            let mut out = Vec::new();
+            while let Some(i) = roots.pop() {
+                if std::mem::replace(&mut seen[i as usize], true) {
+                    continue;
+                }
+                let inst = &self.insts[i as usize];
+                if let Op::Extract(V::Inst(c), col) = inst.op
+                    && let Some(reg) = seed(self, c)
+                    && let Op::Call(_, args) = &self.insts[c as usize].op
+                    && let Some(V::Const(r)) = args.get(2)
+                    && let Some((_, Const::Int(row))) = self.consts.get(*r as usize)
+                {
+                    out.push((reg, (*row as u32) * 16 + col * 4));
+                    continue;
+                }
+                if let Some(reg) = seed(self, i) {
+                    if let Op::Call(_, args) = &inst.op
+                        && let Some(V::Const(r)) = args.get(2)
+                        && let Some((_, Const::Int(row))) = self.consts.get(*r as usize)
+                    {
+                        for col in 0..4 {
+                            out.push((reg, (*row as u32) * 16 + col * 4));
+                        }
+                    }
+                    continue;
+                }
+                let mut push = |v: V| {
+                    if let V::Inst(j) = v {
+                        roots.push(j);
+                    }
+                };
+                match &inst.op {
+                    Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+                        push(*a);
+                        push(*b);
+                    }
+                    Op::Cast(_, a) | Op::Extract(a, _) | Op::Load(a) => push(*a),
+                    Op::Select(a, b, d) => {
+                        push(*a);
+                        push(*b);
+                        push(*d);
+                    }
+                    Op::Phi(inc) => inc.iter().for_each(|&(v, _)| push(v)),
+                    Op::Call(_, args) => args.iter().skip(1).for_each(|&a| push(a)),
+                    Op::Gep(_, a, idx) => {
+                        push(*a);
+                        idx.iter().for_each(|&x| push(x));
+                    }
+                    _ => {}
+                }
+            }
+            out.sort_unstable();
+            out.dedup();
+            return out;
+        }
         if decisive {
             // Conditions the values decide: branches and selects (what prunes code).
             for (b, blk) in self.blocks.iter().enumerate() {
@@ -198,6 +337,87 @@ impl Module {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// See `spec::last_slice_hash`.
+    pub(crate) fn slice_hash(&self, outs: &[u32], prims: &[u32]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        fn h<T: Hash>(x: T) -> u64 {
+            let mut s = std::collections::hash_map::DefaultHasher::new();
+            x.hash(&mut s);
+            s.finish()
+        }
+        let reached = self.reached();
+        let mut memo: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+        fn val(m: &Module, v: V, memo: &mut std::collections::HashMap<u32, u64>) -> u64 {
+            match v {
+                V::Const(c) => h(("c", format!("{:?}", m.consts.get(c as usize)))),
+                V::Global(g) => h(("g", g)),
+                V::Func(f) => h(("f", m.funcs.get(f as usize).map(|f| f.name.clone()))),
+                V::Inst(i) => {
+                    if let Some(&x) = memo.get(&i) {
+                        return x;
+                    }
+                    // A loop: what reaches the phi again counts as one mark.
+                    memo.insert(i, h(("cycle", 0u8)));
+                    let inst = &m.insts[i as usize];
+                    let ty = h(format!("{:?}", m.types.get(inst.ty.0 as usize)));
+                    let x = match &inst.op {
+                        Op::Bin(b, a, c) => h(("bin", *b as u8, ty, val(m, *a, memo), val(m, *c, memo))),
+                        Op::Cast(k, a) => h(("cast", *k as u8, ty, val(m, *a, memo))),
+                        Op::Cmp(p, a, c) => h(("cmp", *p, val(m, *a, memo), val(m, *c, memo))),
+                        Op::Select(a, b, c) => h(("sel", val(m, *a, memo), val(m, *b, memo), val(m, *c, memo))),
+                        Op::Extract(a, k) => h(("ext", *k, val(m, *a, memo))),
+                        Op::Call(f, args) => {
+                            let name = m.funcs.get(*f as usize).map(|f| f.name.clone());
+                            let a: Vec<u64> = args.iter().map(|&x| val(m, x, memo)).collect();
+                            h(("call", name, a))
+                        }
+                        Op::Phi(inc) => {
+                            let mut a: Vec<u64> = inc.iter().map(|&(x, _)| val(m, x, memo)).collect();
+                            a.sort_unstable();
+                            h(("phi", ty, a))
+                        }
+                        Op::Gep(t, a, idx) => {
+                            let ix: Vec<u64> = idx.iter().map(|&x| val(m, x, memo)).collect();
+                            h(("gep", t.0, val(m, *a, memo), ix))
+                        }
+                        Op::Load(a) => h(("load", ty, val(m, *a, memo))),
+                        other => h(("other", format!("{other:?}").len())),
+                    };
+                    memo.insert(i, x);
+                    x
+                }
+            }
+        }
+        let mut roots: Vec<u64> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                let Op::Call(_, args) = &inst.op else { continue };
+                let Some(name) = self.dx_name(&inst.op) else { continue };
+                let k = |j: usize| match args.get(j) {
+                    Some(V::Const(c)) => match self.consts.get(*c as usize) {
+                        Some((_, Const::Int(x))) => Some(*x as u32),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let take = ((name.starts_with("dx.op.storeOutput") || name.starts_with("dx.op.storeVertexOutput"))
+                    && k(1).is_some_and(|x| outs.contains(&x)))
+                    || (name.starts_with("dx.op.storePrimitiveOutput") && k(1).is_some_and(|x| prims.contains(&x)))
+                    || name.starts_with("dx.op.discard");
+                if take {
+                    let a: Vec<u64> = args.iter().map(|&x| val(self, x, &mut memo)).collect();
+                    roots.push(h((name.to_owned(), a)));
+                }
+            }
+        }
+        roots.sort_unstable();
+        h(roots)
     }
 
     /// Counts of the reached code.
