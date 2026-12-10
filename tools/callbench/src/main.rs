@@ -781,6 +781,34 @@ fn print_row(r: &Row, draws: f64) {
     );
 }
 
+/// Every list only reset, given its fixed state and closed, each frame: the
+/// per-list cost every mode pays, per command of `shape`.
+fn run_empty(kit: &mut Kit, shape: &Shape, frames: usize, ts: &Lists) -> Row {
+    let ls = lists(kit, shape.lists, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let draws = (shape.lists * (shape.draws + shape.dispatches)) as f64;
+    let (mut rec, mut sub, mut gpu) = (Vec::new(), Vec::new(), Vec::new());
+    for f in 0..frames + 3 {
+        let t0 = Instant::now();
+        // SAFETY: the GPU finished the previous frame (submit waits).
+        unsafe {
+            for (i, l) in ls.lists.iter().enumerate() {
+                ls.allocs[i].Reset().unwrap();
+                l.Reset(&ls.allocs[i], None).unwrap();
+                kit.prologue(l);
+                l.Close().unwrap();
+            }
+        }
+        let t = now_ns(t0);
+        let (s, g) = submit(kit, &ls.lists, ts);
+        if f >= 3 {
+            rec.push(t / draws);
+            sub.push(s / draws);
+            gpu.push(g);
+        }
+    }
+    Row { mode: "empty", record_ns_per_draw: median(rec), submit_ns_per_draw: median(sub), host_calls_per_draw: 0.0, gpu_ms: median(gpu) }
+}
+
 /// Direct: every list re-recorded from its host calls each frame.
 fn run_direct(kit: &mut Kit, shape: &Shape, frames: usize, ts: &Lists) -> Row {
     let ls = lists(kit, shape.lists, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -985,7 +1013,7 @@ fn iso(kit: &mut Kit, name: &str, n: usize, reps: usize, f: &dyn Fn(&Kit, &ID3D1
 }
 
 /// The debug layer's stored messages (`--debug`), printed and counted.
-fn debug_messages(device: &ID3D12Device) {
+fn debug_messages(device: &ID3D12Device, phase: &str) {
     let Ok(q) = device.cast::<ID3D12InfoQueue>() else {
         println!("debug,no info queue");
         return;
@@ -993,17 +1021,25 @@ fn debug_messages(device: &ID3D12Device) {
     // SAFETY: sizes from the queue; buffers of those sizes.
     unsafe {
         let n = q.GetNumStoredMessages();
-        println!("debug,messages={n}");
-        for i in 0..n.min(40) {
+        let mut seen: Vec<(String, u32)> = Vec::new();
+        for i in 0..n {
             let mut len = 0usize;
             let _ = q.GetMessage(i, None, &mut len);
             let mut buf = vec![0u64; len.div_ceil(8)];
             let m = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
             if q.GetMessage(i, Some(m), &mut len).is_ok() {
-                let text = std::ffi::CStr::from_ptr((*m).pDescription.cast()).to_string_lossy();
-                println!("debug,{:?},{text}", (*m).Severity);
+                let text = format!("{:?},{}", (*m).Severity, std::ffi::CStr::from_ptr((*m).pDescription.cast()).to_string_lossy());
+                match seen.iter_mut().find(|e| e.0 == text) {
+                    Some(e) => e.1 += 1,
+                    None => seen.push((text, 1)),
+                }
             }
         }
+        println!("debug,{phase},messages={n}");
+        for (text, k) in seen {
+            println!("debug,{phase},x{k},{text}");
+        }
+        q.ClearStoredMessages();
     }
 }
 
@@ -1083,6 +1119,7 @@ fn main() {
         if shape.mesh {
             iso(&mut kit, "Constants(8)+DispatchMesh pair", n, reps, &|k, l, i| unsafe {
                 if i == 0 {
+                    l.SetGraphicsRootSignature(&k.roots[3 % ROOTS]);
                     l.SetPipelineState(k.mesh_psos[3].as_ref().unwrap());
                 }
                 let mut v = c8;
@@ -1100,8 +1137,14 @@ fn main() {
             l.Dispatch(1, 1, 1)
         });
     }
+    if debug {
+        debug_messages(&kit.device, "iso");
+    }
     let draws = (shape.lists * (shape.draws + shape.dispatches)) as f64;
     let mut rows = Vec::new();
+    if want("empty") {
+        rows.push(run_empty(&mut kit, &shape, frames, &ts));
+    }
     if want("direct") {
         rows.push(run_direct(&mut kit, &shape, frames, &ts));
     }
@@ -1117,7 +1160,7 @@ fn main() {
         rows.push(run_reuse(&mut kit, &shape, frames, &ts));
     }
     if debug {
-        debug_messages(&kit.device);
+        debug_messages(&kit.device, "modes");
     }
     println!("# mode,name,record ns/command,submit ns/command,host calls/command,gpu ms/frame,commands/frame");
     for r in &rows {
