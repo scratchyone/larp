@@ -140,7 +140,7 @@ fn main() {
             });
             let mut f = std::fs::File::create(&a[3]).unwrap();
             let mut head = "i,hash,stage,insts,reads,samples,branches,blocks".to_owned();
-            for p in ["c", "cs", "csb"] {
+            for p in ["c", "csb", "csbu"] {
                 for f in ["seeds", "int_ops", "float_ops", "const_branches", "dead_max", "dead_min"] {
                     head += &format!(",{p}_{f}");
                 }
