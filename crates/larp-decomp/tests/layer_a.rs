@@ -77,7 +77,7 @@ fn query(rule: &Rule, mode_den: Den, dxil_den: Den) -> String {
     let src: Vec<S> =
         op.src.iter().zip(&names).map(|(t, name)| S::var(name, t.width())).collect();
     let out = (op.s)(&LaneIn { mode: S::var("mode", 32), src });
-    let isa = if rule.bit { out.sd.expect("compare bit") } else { out.d.expect("result") };
+    let isa = if op.sd { out.sd.expect("compare bit") } else { out.d.expect("result") };
     let mut params: Vec<(&str, u32)> = vec![("mode", 32)];
     for (k, t) in op.src.iter().enumerate() {
         params.push((names[k].as_str(), t.width()));
@@ -154,6 +154,7 @@ fn lift_rules_against_rdna2_semantics() {
             } else {
                 format!("unknown {r}")
             };
+            eprintln!("{}\tmode={md:?}\tdxil={dd:?}\t{verdict}", rule.id);
             table.push((rule.id, md, dd, verdict));
         }
     }
