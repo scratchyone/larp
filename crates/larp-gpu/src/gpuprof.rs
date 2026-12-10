@@ -506,10 +506,13 @@ impl Slots {
     /// the stretch before it ends, and with `begin` that of the stretch from
     /// it begins (not at the list's close).
     pub(crate) fn stats(&mut self, list: &ID3D12GraphicsCommandList, i: u32, begin: bool) {
-        if !takes_stats(list) || (i > 0 && !self.stats) {
+        // A list that began its queries ends them, whatever the latch says now.
+        let open = i > 0 && self.stats;
+        if !open && (i > 0 || !takes_stats(list)) {
             return;
         }
-        let Some(pool) = stats_pool() else {
+        let pool = if open { STATS_POOL.get().and_then(Option::as_ref) } else { stats_pool() };
+        let Some(pool) = pool else {
             return;
         };
         // SAFETY: an open list and the pool's heap, at slots of this list's own.
@@ -530,7 +533,7 @@ impl Slots {
         if !self.stats {
             return;
         }
-        let Some(pool) = stats_pool() else {
+        let Some(pool) = STATS_POOL.get().and_then(Option::as_ref) else {
             return;
         };
         let size = 8 * pool.words() as u64;
