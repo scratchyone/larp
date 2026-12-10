@@ -55,6 +55,8 @@ pub(crate) struct Inner {
     desc_align: u64,
     /// Slots per binding of the set layouts (resource, sampler).
     slots: [u32; 2],
+    /// What an empty slot holds, per set: a null descriptor (a point/clamp sampler for samplers).
+    null_descriptors: [Vec<u8>; 4],
     /// Where each set's binding 0 starts in the set (sampled, storage image, storage buffer, sampler).
     binding_offsets: [u64; 4],
     buffer_type_bits: u32,
@@ -566,7 +568,12 @@ impl VkDevice {
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut fdb = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
-        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12).push_next(&mut f13).push_next(&mut fdb);
+        let mut fr2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut f12)
+            .push_next(&mut f13)
+            .push_next(&mut fdb)
+            .push_next(&mut fr2);
         unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
         let core = f2.features;
         let need = |ok: vk::Bool32, what: &str| if ok == vk::TRUE { Ok(()) } else { Err(anyhow!("{what} missing")) };
@@ -576,6 +583,11 @@ impl VkDevice {
         need(f13.dynamic_rendering, "dynamicRendering")?;
         need(f13.synchronization2, "synchronization2")?;
         need(fdb.descriptor_buffer, "descriptorBuffer")?;
+        // Empty heap slots hold null descriptors: some drivers read every slot of a bound set.
+        need(fr2.null_descriptor, "nullDescriptor (VK_EXT_robustness2)")?;
+        if !has(ash::ext::robustness2::NAME) {
+            bail!("VK_EXT_robustness2 missing");
+        }
 
         let mut e12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
@@ -600,6 +612,7 @@ impl VkDevice {
             .compute_full_subgroups(f13.compute_full_subgroups == vk::TRUE)
             .shader_demote_to_helper_invocation(f13.shader_demote_to_helper_invocation == vk::TRUE);
         let mut edb = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
+        let mut er2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default().null_descriptor(true);
         let ecore = vk::PhysicalDeviceFeatures::default()
             .shader_int64(core.shader_int64 == vk::TRUE)
             .shader_int16(core.shader_int16 == vk::TRUE)
@@ -657,12 +670,9 @@ impl VkDevice {
             .map(|(f, n)| vk::DeviceQueueCreateInfo::default().queue_family_index(*f).queue_priorities(&priorities[..*n as usize]))
             .collect();
 
-        let mut want_exts: Vec<CString> = vec![ash::ext::descriptor_buffer::NAME.to_owned()];
+        let mut want_exts: Vec<CString> = vec![ash::ext::descriptor_buffer::NAME.to_owned(), ash::ext::robustness2::NAME.to_owned()];
         for e in &options.device_extensions {
             want_exts.push(e.clone());
-        }
-        if has(ash::khr::swapchain::NAME) {
-            want_exts.push(ash::khr::swapchain::NAME.to_owned());
         }
         let dev_ext_ptrs: Vec<*const c_char> = want_exts.iter().map(|e| e.as_ptr()).collect();
         let dinfo = vk::DeviceCreateInfo::default()
@@ -671,7 +681,8 @@ impl VkDevice {
             .enabled_features(&ecore)
             .push_next(&mut e12)
             .push_next(&mut e13)
-            .push_next(&mut edb);
+            .push_next(&mut edb)
+            .push_next(&mut er2);
         let device = unsafe { instance.create_device(pdev, &dinfo, None) }.context("vkCreateDevice")?;
         let db = ash::ext::descriptor_buffer::Device::new(&instance, &device);
         let debug = debug_utils.then(|| ash::ext::debug_utils::Device::new(&instance, &device));
@@ -836,7 +847,26 @@ impl VkDevice {
             buffer_type_bits,
             texture_type_bits,
             samplers: Mutex::new(HashMap::new()),
+            null_descriptors: Default::default(),
         });
+        let null_descriptors = {
+            let i = &inner;
+            let get = |ty: vk::DescriptorType, data: vk::DescriptorDataEXT, set: usize| {
+                let mut out = vec![0u8; i.desc_sizes[set]];
+                let info = vk::DescriptorGetInfoEXT::default().ty(ty).data(data);
+                unsafe { i.db.get_descriptor(&info, &mut out) };
+                out
+            };
+            let s = i.sampler(SamplerDesc { filter: Filter::Point, address: AddressMode::Clamp });
+            [
+                get(vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorDataEXT { p_sampled_image: std::ptr::null() }, 0),
+                get(vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorDataEXT { p_storage_image: std::ptr::null() }, 1),
+                get(vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorDataEXT { p_storage_buffer: std::ptr::null() }, 2),
+                get(vk::DescriptorType::SAMPLER, vk::DescriptorDataEXT { p_sampler: &s }, 3),
+            ]
+        };
+        let mut inner = inner;
+        Arc::get_mut(&mut inner).expect("fresh").null_descriptors = null_descriptors;
         Ok(VkDevice { inner, caps })
     }
 
@@ -996,6 +1026,21 @@ impl Device for VkDevice {
         unsafe { i.device.bind_buffer_memory(raw, m, 0) }?;
         let mapped = unsafe { i.device.map_memory(m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }? as *mut u8;
         unsafe { std::ptr::write_bytes(mapped, 0, size.max(256) as usize) };
+        let fill = |region: u64, set: usize, template: &[u8]| {
+            let n = template.len() as u64;
+            for s in 0..slots as u64 {
+                let off = region + i.binding_offsets[set] + s * n;
+                unsafe { std::ptr::copy_nonoverlapping(template.as_ptr(), mapped.add(off as usize), n as usize) };
+            }
+        };
+        match kind {
+            DescriptorHeapKind::Resource => {
+                for (r, region) in regions.iter().enumerate() {
+                    fill(*region, r, &i.null_descriptors[r]);
+                }
+            }
+            DescriptorHeapKind::Sampler => fill(0, 3, &i.null_descriptors[3]),
+        }
         let address = unsafe { i.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw)) };
         let buffer = Buffer {
             inner: i.clone(),
@@ -1057,10 +1102,10 @@ impl Device for VkDevice {
             View::Null => match heap.kind {
                 DescriptorHeapKind::Resource => {
                     for r in 0..3 {
-                        at(r, r).fill(0);
+                        at(r, r).copy_from_slice(&i.null_descriptors[r]);
                     }
                 }
-                DescriptorHeapKind::Sampler => at(0, 3).fill(0),
+                DescriptorHeapKind::Sampler => at(0, 3).copy_from_slice(&i.null_descriptors[3]),
             },
         }
     }
