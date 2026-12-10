@@ -23,6 +23,8 @@ pub struct Builder<'a> {
     pub logic_op: bool,
 }
 
+/// # Safety
+/// `d` must be a live device.
 unsafe fn module(d: &ash::Device, words: &[u32]) -> Result<vk::ShaderModule, String> {
     unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None).map_err(|e| format!("vkCreateShaderModule: {e}")) }
 }
@@ -39,6 +41,9 @@ pub enum Part {
 
 /// Makes the `part` of title pipeline `p` (`Whole` links `libraries` when given). `spv` gives a
 /// stage's SPIR-V by its key.
+///
+/// # Safety
+/// `b`'s handles must be live objects of `b.device`.
 pub unsafe fn graphics<'s>(b: &Builder<'_>, p: &Title, spv: &dyn Fn(u64) -> Option<&'s [u32]>, part: Part, libraries: &[vk::Pipeline]) -> Result<vk::Pipeline, String> {
     let d = b.device;
     let get = |h: u64| spv(h).ok_or_else(|| "shader did not convert".to_string());
@@ -119,6 +124,9 @@ pub unsafe fn graphics<'s>(b: &Builder<'_>, p: &Title, spv: &dyn Fn(u64) -> Opti
     }
 }
 
+///
+/// # Safety
+/// `b`'s handles must be live objects of `b.device`.
 pub unsafe fn compute(b: &Builder<'_>, words: &[u32]) -> Result<vk::Pipeline, String> {
     unsafe {
         let m = module(b.device, words)?;
@@ -131,6 +139,9 @@ pub unsafe fn compute(b: &Builder<'_>, words: &[u32]) -> Result<vk::Pipeline, St
 
 /// One unlinked `VK_EXT_shader_object` for a stage, from SPIR-V or from a binary
 /// `vkGetShaderBinaryDataEXT` gave on the same driver.
+///
+/// # Safety
+/// `b`'s handles must be live objects of `b.device`.
 pub unsafe fn shader_object(b: &Builder<'_>, stage: vk::ShaderStageFlags, words: &[u32], no_task: bool, binary: Option<&[u8]>) -> Result<vk::ShaderEXT, String> {
     let so = b.shader_object.ok_or("no VK_EXT_shader_object")?;
     let next = match stage {
@@ -168,6 +179,9 @@ pub unsafe fn shader_object(b: &Builder<'_>, stage: vk::ShaderStageFlags, words:
 
 /// A link of graphics pipeline libraries: fast (no link-time optimisation), or optimised
 /// (`LINK_TIME_OPTIMIZATION`, from libraries made with `RETAIN_LINK_TIME_OPTIMIZATION_INFO`).
+///
+/// # Safety
+/// `b`'s handles must be live objects of `b.device`.
 pub unsafe fn link(b: &Builder<'_>, libraries: &[vk::Pipeline], optimise: bool) -> Result<vk::Pipeline, String> {
     let mut li = vk::PipelineLibraryCreateInfoKHR::default().libraries(libraries);
     let flags = b.flags | if optimise { vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT } else { vk::PipelineCreateFlags::empty() };

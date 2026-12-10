@@ -81,10 +81,7 @@ mod tests {
 
     #[test]
     fn header_checks_vendor_device_and_uuid() {
-        let mut p = vk::PhysicalDeviceProperties::default();
-        p.vendor_id = 0x10de;
-        p.device_id = 0x2c05;
-        p.pipeline_cache_uuid = [7; 16];
+        let mut p = vk::PhysicalDeviceProperties { vendor_id: 0x10de, device_id: 0x2c05, pipeline_cache_uuid: [7; 16], ..Default::default() };
         let mut d = Vec::new();
         for w in [32u32, 1, 0x10de, 0x2c05] {
             d.extend_from_slice(&w.to_le_bytes());
