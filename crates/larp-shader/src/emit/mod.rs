@@ -118,6 +118,7 @@ mod rect;
 mod sampler;
 mod shader;
 pub mod spec;
+pub use bitcode::opt::legacy_lane::{LaneCounts, last_counts as legacy_lane_counts};
 mod threading;
 pub mod validator;
 mod wave;

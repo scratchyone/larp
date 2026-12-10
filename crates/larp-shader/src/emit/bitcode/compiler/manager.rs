@@ -13,7 +13,7 @@
 
 use super::super::Module;
 use super::super::opt::{
-    BARRIER_FENCES, CS_HOT, DEAD, GUARD_REGIONS, GUARDED_FUSE, HOIST, LIVE_RANGE, MESH_PSO_OPT,
+    BARRIER_FENCES, CS_HOT, DEAD, GUARD_REGIONS, LEGACY_LANE, GUARDED_FUSE, HOIST, LIVE_RANGE, MESH_PSO_OPT,
     MODULE, MS_PS_HOT, MS_PS_REMAT, WAVE_BARRIERS,
 };
 use super::analysis::{AnalysisCache, Preserved, Stats};
@@ -135,6 +135,15 @@ fn guard_regions(m: &mut Module, _: &mut AnalysisCache, _: u64) -> Outcome {
     }
 }
 
+/// [`LEGACY_LANE`] (opt-in): legacy multiply guards as a fast lane with an
+/// exact fallback. Adds blocks.
+fn legacy_lane(m: &mut Module, _: &mut AnalysisCache, _: u64) -> Outcome {
+    Outcome {
+        changed: m.legacy_lane(),
+        kept: Preserved::Nothing,
+    }
+}
+
 /// [`LIVE_RANGE`]: register pressure of every stage, after every other
 /// step; kept only where the peak is no higher.
 fn live_range(m: &mut Module, _: &mut AnalysisCache, _: u64) -> Outcome {
@@ -191,6 +200,12 @@ pub(crate) const STANDARD: &[Step] = &[
         switches: GUARD_REGIONS,
         enabled: |_, p| p & GUARD_REGIONS != 0,
         run: guard_regions,
+    },
+    Step {
+        name: "legacy-lane",
+        switches: LEGACY_LANE,
+        enabled: |_, p| p & LEGACY_LANE != 0,
+        run: legacy_lane,
     },
     Step {
         name: "live-range",

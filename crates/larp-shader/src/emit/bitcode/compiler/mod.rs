@@ -10,7 +10,7 @@ pub(crate) mod registry;
 pub(crate) mod verify;
 
 #[cfg(test)]
-mod differential;
+pub(crate) mod differential;
 #[cfg(test)]
 mod tests;
 

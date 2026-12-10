@@ -91,6 +91,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 mod guard_regions;
+pub mod legacy_lane;
 mod guarded_facts;
 mod mesh_counts;
 mod live_range;
@@ -289,6 +290,13 @@ pub const CS_COARSEN: u64 = 1 << 35;
 /// (`LARP_OPT_DXC_O3=1`, [`crate::emit::shader_opt`]): not a pass of
 /// [`MODULE`]; it runs over the DXIL the clean-up wrote.
 pub const DXC_O3: u64 = 1 << 36;
+/// The legacy multiply's guarded fast lane (`opt/legacy_lane.rs`): a block's
+/// `select(x == 0 || y == 0, +0.0, x * y)` guards, with the pure work that reads
+/// them, run once as plain products while `umin(bits(x) << 1)` over the tested
+/// factors is kept; a lane where that ends below `0x01000000` (a factor that is
+/// zero or denormal) runs the original instructions instead. Exact: every
+/// lane gets the bits the guards gave. Opt-in: `LARP_OPT_LEGACY_LANE=1`.
+pub const LEGACY_LANE: u64 = 1 << 37;
 /// The passes over the module.
 pub const MODULE: u64 = DEAD
     | FOLD
@@ -322,9 +330,9 @@ pub const MODULE: u64 = DEAD
 pub const ALL: u64 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT | LANE_REACH;
 /// The opt-in passes: off by default, each on with its `LARP_OPT_*` switch
 /// (`compiler::registry`), `LARP_SHADER_PASSES` or `LARP_SHADER_OPT`.
-pub const OPT_IN: u64 = ROOT_CBV | GUARD_REGIONS | CS_COARSEN | DXC_O3;
+pub const OPT_IN: u64 = ROOT_CBV | GUARD_REGIONS | CS_COARSEN | DXC_O3 | LEGACY_LANE;
 /// The opt-in passes over the module ([`Module::optimise`] runs them with [`MODULE`]).
-pub const OPT_IN_MODULE: u64 = GUARD_REGIONS;
+pub const OPT_IN_MODULE: u64 = GUARD_REGIONS | LEGACY_LANE;
 /// Every pass `LARP_SHADER_OPT` can name.
 pub const KNOWN: u64 = ALL | OPT_IN;
 
@@ -12335,7 +12343,7 @@ mod tests {
             MINCUT_RETYPE, GUARDED_FUSE, MS_PS_HOT, CS_HOT, MESH_PSO_OPT, MS_PS_REMAT, MS_PS_UNIFORM,
             WIDEN_LOADS, MESH_COUNTS, PAGES, BARRIER_FENCES, FINITE_SRC, SCEV, LANE_REACH, LIVE_RANGE,
         ];
-        let opt_in = [ROOT_CBV, GUARD_REGIONS, CS_COARSEN, DXC_O3];
+        let opt_in = [ROOT_CBV, GUARD_REGIONS, CS_COARSEN, DXC_O3, LEGACY_LANE];
         let mut seen = 0u64;
         for bit in passes.into_iter().chain(opt_in) {
             assert_eq!(bit.count_ones(), 1, "{bit:#x} is not one bit");

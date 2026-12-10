@@ -164,6 +164,13 @@ pub(crate) const PASSES: &[PassInfo] = &[
         Stage::Module,
         "LARP_OPT_GUARD_REGIONS",
     ),
+    // Legacy multiply guards as a fast lane with an exact fallback.
+    opt_in(
+        "legacy-lane",
+        opt::LEGACY_LANE,
+        Stage::Module,
+        "LARP_OPT_LEGACY_LANE",
+    ),
     // Register pressure: cheap values made again or moved to their uses.
     module("live-range", opt::LIVE_RANGE),
     // Loop induction variables merged; compares the loop count settles.
