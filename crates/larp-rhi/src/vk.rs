@@ -71,6 +71,13 @@ pub(crate) struct Inner {
     /// VK_KHR_acceleration_structure + VK_KHR_ray_query, when both are there.
     accel: Option<ash::khr::acceleration_structure::Device>,
     accel_scratch_align: u64,
+    /// VK_KHR_fragment_shading_rate (pipeline + attachment rates), when the card has it.
+    vrs: Option<ash::khr::fragment_shading_rate::Device>,
+    /// Pixels per side of a shading-rate image texel (0 without the attachment).
+    vrs_tile: u32,
+    /// vkGetCalibratedTimestamps (VK_KHR_ or VK_EXT_calibrated_timestamps) and the CPU
+    /// time domain it pairs with the device's.
+    calibrated: Option<(vk::PFN_vkGetCalibratedTimestampsKHR, vk::TimeDomainKHR)>,
 }
 
 impl Drop for Inner {
@@ -332,6 +339,7 @@ pub fn format(f: Format) -> vk::Format {
         Format::R16Float => vk::Format::R16_SFLOAT,
         Format::Rg16Float => vk::Format::R16G16_SFLOAT,
         Format::R8Unorm => vk::Format::R8_UNORM,
+        Format::R8Uint => vk::Format::R8_UINT,
         Format::D32Float => vk::Format::D32_SFLOAT,
         Format::D24UnormS8Uint => vk::Format::D24_UNORM_S8_UINT,
         Format::D32FloatS8Uint => vk::Format::D32_SFLOAT_S8_UINT,
@@ -379,6 +387,9 @@ fn stages(s: Stage, graphics: bool) -> vk::PipelineStageFlags2 {
     if s.contains(Stage::EXECUTE_INDIRECT) {
         f |= P::DRAW_INDIRECT;
     }
+    if s.contains(Stage::SHADING_RATE) {
+        g(&mut f, P::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR);
+    }
     if s.contains(Stage::ALL_SHADING) {
         f |= P::COMPUTE_SHADER;
         g(&mut f, P::PRE_RASTERIZATION_SHADERS | P::FRAGMENT_SHADER);
@@ -402,6 +413,7 @@ fn access(a: Access) -> vk::AccessFlags2 {
         (Access::INDIRECT_ARGUMENT, A::INDIRECT_COMMAND_READ),
         (Access::COPY_DEST, A::TRANSFER_WRITE),
         (Access::COPY_SOURCE, A::TRANSFER_READ),
+        (Access::SHADING_RATE_SOURCE, A::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR),
     ];
     for (k, v) in map {
         if a.contains(k) {
@@ -420,6 +432,7 @@ fn layout(l: Layout) -> vk::ImageLayout {
         Layout::CopySource => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
         Layout::CopyDest => vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         Layout::Present => vk::ImageLayout::PRESENT_SRC_KHR,
+        Layout::ShadingRate => vk::ImageLayout::FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
     }
 }
 
@@ -609,6 +622,35 @@ impl VkDevice {
             .push_next(&mut frq);
         unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
         let core = f2.features;
+        // Variable rate shading: pipeline rates and the attachment (D3D12 tier 2).
+        let mut fsr = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default();
+        let mut fsr_props = vk::PhysicalDeviceFragmentShadingRatePropertiesKHR::default();
+        if has(ash::khr::fragment_shading_rate::NAME) {
+            let mut f = vk::PhysicalDeviceFeatures2::default().push_next(&mut fsr);
+            unsafe { instance.get_physical_device_features2(pdev, &mut f) };
+            let mut p = vk::PhysicalDeviceProperties2::default().push_next(&mut fsr_props);
+            unsafe { instance.get_physical_device_properties2(pdev, &mut p) };
+        }
+        let vrs = fsr.pipeline_fragment_shading_rate == vk::TRUE;
+        let vrs_image = vrs && fsr.attachment_fragment_shading_rate == vk::TRUE;
+        // Calibrated timestamps: the KHR extension, else the EXT one (lavapipe).
+        let calibrated_ext = if has(ash::khr::calibrated_timestamps::NAME) {
+            Some(ash::khr::calibrated_timestamps::NAME)
+        } else if has(ash::ext::calibrated_timestamps::NAME) {
+            Some(ash::ext::calibrated_timestamps::NAME)
+        } else {
+            None
+        };
+        let calibrated_domain = calibrated_ext.and_then(|name| {
+            let domains = if name == ash::khr::calibrated_timestamps::NAME {
+                unsafe { ash::khr::calibrated_timestamps::Instance::new(&entry, &instance).get_physical_device_calibrateable_time_domains(pdev) }
+            } else {
+                unsafe { ash::ext::calibrated_timestamps::Instance::new(&entry, &instance).get_physical_device_calibrateable_time_domains(pdev) }
+            }
+            .unwrap_or_default();
+            let cpu = if cfg!(windows) { vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER } else { vk::TimeDomainKHR::CLOCK_MONOTONIC };
+            (domains.contains(&vk::TimeDomainKHR::DEVICE) && domains.contains(&cpu)).then_some((name, cpu))
+        });
         let mut fms = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
         if mesh {
             let mut f = vk::PhysicalDeviceFeatures2::default().push_next(&mut fms);
@@ -731,6 +773,16 @@ impl VkDevice {
             want_exts.push(ash::khr::ray_query::NAME.to_owned());
             want_exts.push(ash::khr::deferred_host_operations::NAME.to_owned());
         }
+        if vrs {
+            want_exts.push(ash::khr::fragment_shading_rate::NAME.to_owned());
+        }
+        if let Some((name, _)) = calibrated_domain {
+            want_exts.push(name.to_owned());
+        }
+        let mut efsr = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default()
+            .pipeline_fragment_shading_rate(true)
+            .primitive_fragment_shading_rate(fsr.primitive_fragment_shading_rate == vk::TRUE)
+            .attachment_fragment_shading_rate(vrs_image);
         let mut eas = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
         let mut erq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
         let dev_ext_ptrs: Vec<*const c_char> = want_exts.iter().map(|e| e.as_ptr()).collect();
@@ -744,6 +796,7 @@ impl VkDevice {
             .push_next(&mut er2);
         let dinfo = if mesh { dinfo.push_next(&mut ems) } else { dinfo };
         let dinfo = if ray_query { dinfo.push_next(&mut eas).push_next(&mut erq) } else { dinfo };
+        let dinfo = if vrs { dinfo.push_next(&mut efsr) } else { dinfo };
         let device = unsafe { instance.create_device(pdev, &dinfo, None) }.context("vkCreateDevice")?;
         let accel = ray_query.then(|| ash::khr::acceleration_structure::Device::new(&instance, &device));
         let accel_scratch_align = if ray_query {
@@ -755,6 +808,45 @@ impl VkDevice {
             256
         };
         let mesh_fns = mesh.then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
+        let vrs_fns = vrs.then(|| ash::khr::fragment_shading_rate::Device::new(&instance, &device));
+        let calibrated_fns = calibrated_domain.map(|(name, cpu)| {
+            let f = if name == ash::khr::calibrated_timestamps::NAME {
+                ash::khr::calibrated_timestamps::Device::new(&instance, &device).fp().get_calibrated_timestamps_khr
+            } else {
+                ash::ext::calibrated_timestamps::Device::new(&instance, &device).fp().get_calibrated_timestamps_ext
+            };
+            (f, cpu)
+        });
+        // The rates the card has for one sample: 4x ones only when all three are there,
+        // as D3D12's AdditionalShadingRatesSupported says.
+        let vrs_caps = if vrs {
+            let fi = ash::khr::fragment_shading_rate::Instance::new(&entry, &instance);
+            let rates = unsafe {
+                let mut n = 0u32;
+                let f = fi.fp().get_physical_device_fragment_shading_rates_khr;
+                let _ = f(pdev, &mut n, std::ptr::null_mut());
+                let mut v = vec![vk::PhysicalDeviceFragmentShadingRateKHR::default(); n as usize];
+                if f(pdev, &mut n, v.as_mut_ptr()) == vk::Result::SUCCESS { v.truncate(n as usize) } else { v.clear() }
+                v
+            };
+            let has_rate = |w: u32, h: u32| {
+                rates.iter().any(|r| {
+                    r.fragment_size.width == w
+                        && r.fragment_size.height == h
+                        && r.sample_counts.contains(vk::SampleCountFlags::TYPE_1)
+                })
+            };
+            let tile = fsr_props.max_fragment_shading_rate_attachment_texel_size;
+            Some(VrsCaps {
+                // Square tiles only (D3D12 has one tile size); the largest the card takes.
+                tile: if vrs_image { tile.width.min(tile.height) } else { 0 },
+                rates_4x: has_rate(2, 4) && has_rate(4, 2) && has_rate(4, 4),
+                sum_combiner: fsr_props.fragment_shading_rate_non_trivial_combiner_ops == vk::TRUE,
+                image: vrs_image,
+            })
+        } else {
+            None
+        };
         let db = ash::ext::descriptor_buffer::Device::new(&instance, &device);
         let debug = debug_utils.then(|| ash::ext::debug_utils::Device::new(&instance, &device));
 
@@ -910,6 +1002,8 @@ impl VkDevice {
                 sparse_buffers && core.sparse_residency_image2_d == vk::TRUE,
                 sparse_buffers && core.sparse_residency_image3_d == vk::TRUE,
             ),
+            timestamp_bits: [0, 1, 2].map(|k| families[picks[k].0 as usize].timestamp_valid_bits),
+            vrs: vrs_caps,
         };
         let inner = Arc::new(Inner {
             _entry: entry,
@@ -933,6 +1027,9 @@ impl VkDevice {
             samplers: Mutex::new(HashMap::new()),
             accel,
             accel_scratch_align,
+            vrs: vrs_fns,
+            vrs_tile: vrs_caps.map_or(0, |v| v.tile),
+            calibrated: calibrated_fns,
             null_descriptors: Default::default(),
         });
         let null_descriptors = {
@@ -1304,7 +1401,7 @@ impl Device for VkDevice {
             .collect();
         let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
         // The per-draw state of a D3D12 list, set on the list (`CommandList::set_*`).
-        let dyn_states = [
+        let mut dyn_states = vec![
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
             vk::DynamicState::STENCIL_REFERENCE,
@@ -1312,6 +1409,9 @@ impl Device for VkDevice {
             vk::DynamicState::DEPTH_BOUNDS,
             vk::DynamicState::PRIMITIVE_TOPOLOGY,
         ];
+        if i.vrs.is_some() {
+            dyn_states.push(vk::DynamicState::FRAGMENT_SHADING_RATE_KHR);
+        }
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
         let formats: Vec<vk::Format> = desc.targets.iter().map(|t| format(t.format)).collect();
         let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
@@ -1322,7 +1422,12 @@ impl Device for VkDevice {
             }
         }
         let info = vk::GraphicsPipelineCreateInfo::default()
-            .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
+            .flags(if i.vrs_tile > 0 {
+                vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
+                    | vk::PipelineCreateFlags::RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_KHR
+            } else {
+                vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
+            })
             .stages(&stages)
             .vertex_input_state(&vi)
             .input_assembly_state(&ia)
@@ -1380,6 +1485,25 @@ impl Device for VkDevice {
         let info = vk::QueryPoolCreateInfo::default().query_type(ty).query_count(count);
         let raw = unsafe { self.inner.device.create_query_pool(&info, None) }?;
         Ok(QueryPool { inner: self.inner.clone(), raw, kind })
+    }
+
+    fn reset_queries_host(&self, pool: &QueryPool, first: u32, count: u32) {
+        unsafe { self.inner.device.reset_query_pool(pool.raw, first, count) };
+    }
+
+    fn calibrate(&self, queue: QueueKind) -> Option<(u64, u64)> {
+        let (get, cpu) = self.inner.calibrated?;
+        if self.caps.timestamp_hz[queue as usize] == 0 {
+            return None;
+        }
+        // The device domain is the counter vkCmdWriteTimestamp reads on every queue.
+        let infos = [
+            vk::CalibratedTimestampInfoKHR::default().time_domain(vk::TimeDomainKHR::DEVICE),
+            vk::CalibratedTimestampInfoKHR::default().time_domain(cpu),
+        ];
+        let (mut t, mut deviation) = ([0u64; 2], 0u64);
+        let r = unsafe { get(self.inner.device.handle(), 2, infos.as_ptr(), t.as_mut_ptr(), &mut deviation) };
+        (r == vk::Result::SUCCESS).then_some((t[0], t[1]))
     }
 
     fn create_list(&self, queue: QueueKind) -> Result<List> {
@@ -1620,6 +1744,9 @@ fn image_info(desc: &TextureDesc) -> vk::ImageCreateInfo<'static> {
     if u.contains(TextureUsage::DEPTH_STENCIL) {
         usage |= U::DEPTH_STENCIL_ATTACHMENT;
     }
+    if u.contains(TextureUsage::SHADING_RATE) {
+        usage |= U::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR;
+    }
     // D3D12 lets every texture be copied; so does this backend.
     usage |= U::TRANSFER_SRC | U::TRANSFER_DST;
     let (ty, extent, layers) = match desc.dim {
@@ -1684,6 +1811,14 @@ impl CommandList<VkDevice> for List {
                 d.cmd_set_stencil_reference(self.cmd, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
                 d.cmd_set_blend_constants(self.cmd, &[1.0; 4]);
                 d.cmd_set_depth_bounds(self.cmd, 0.0, 1.0);
+                // A list starts at 1x1 with both combiners passing through, as on D3D12.
+                if let Some(f) = &self.inner.vrs {
+                    (f.fp().cmd_set_fragment_shading_rate_khr)(
+                        self.cmd,
+                        &vk::Extent2D { width: 1, height: 1 },
+                        &[vk::FragmentShadingRateCombinerOpKHR::KEEP; 2],
+                    );
+                }
             }
         }
         self.primitive_set = false;
@@ -1883,6 +2018,16 @@ impl CommandList<VkDevice> for List {
         if let Some(s) = stencil.as_ref() {
             info = info.stencil_attachment(s);
         }
+        let tile = self.inner.vrs_tile;
+        let mut rate = desc.shading_rate_image.map(|t| {
+            vk::RenderingFragmentShadingRateAttachmentInfoKHR::default()
+                .image_view(t.view(ViewKey::Target(0, 0)))
+                .image_layout(vk::ImageLayout::FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR)
+                .shading_rate_attachment_texel_size(vk::Extent2D { width: tile, height: tile })
+        });
+        if let Some(r) = rate.as_mut() {
+            info = info.push_next(r);
+        }
         unsafe { self.inner.device.cmd_begin_rendering(self.cmd, &info) };
     }
 
@@ -2019,6 +2164,21 @@ impl CommandList<VkDevice> for List {
 
     fn reset_queries(&mut self, pool: &QueryPool, first: u32, count: u32) {
         unsafe { self.inner.device.cmd_reset_query_pool(self.cmd, pool.raw, first, count) };
+    }
+
+    fn set_shading_rate(&mut self, rate: ShadingRate, combiners: [ShadingCombiner; 2]) {
+        let Some(f) = &self.inner.vrs else {
+            return;
+        };
+        let (width, height) = rate.size();
+        let op = |c: ShadingCombiner| match c {
+            ShadingCombiner::Passthrough => vk::FragmentShadingRateCombinerOpKHR::KEEP,
+            ShadingCombiner::Override => vk::FragmentShadingRateCombinerOpKHR::REPLACE,
+            ShadingCombiner::Min => vk::FragmentShadingRateCombinerOpKHR::MIN,
+            ShadingCombiner::Max => vk::FragmentShadingRateCombinerOpKHR::MAX,
+            ShadingCombiner::Sum => vk::FragmentShadingRateCombinerOpKHR::MUL,
+        };
+        unsafe { (f.fp().cmd_set_fragment_shading_rate_khr)(self.cmd, &vk::Extent2D { width, height }, &combiners.map(op)) };
     }
 
     fn timestamp(&mut self, pool: &QueryPool, index: u32) {

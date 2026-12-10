@@ -119,6 +119,7 @@ fn tex_barrier<'a, D: Device>(t: &'a D::Texture, from: Layout, to: Layout) -> Te
         Layout::CopySource => Access::COPY_SOURCE,
         Layout::CopyDest => Access::COPY_DEST,
         Layout::Present => Access::NONE,
+        Layout::ShadingRate => Access::SHADING_RATE_SOURCE,
     };
     TextureBarrier {
         sync_before: if from == Layout::Undefined { Stage::NONE } else { Stage::ALL },
@@ -162,6 +163,7 @@ pub fn checks<D: Device>() -> Vec<Check<D>> {
         ("draw_indexed", draw_indexed::<D>),
         ("draw_indexed_indirect", draw_indexed_indirect::<D>),
         ("timestamps", timestamps::<D>),
+        ("timestamps_reuse_calibrate", timestamps_reuse_calibrate::<D>),
     ]
 }
 
@@ -507,6 +509,7 @@ fn draw_cull_winding<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
                 depth: None,
                 width: W,
                 height: W,
+            shading_rate_image: None,
             });
             l.set_pipeline(&p);
             l.set_descriptor_heaps(&h.res, &h.smp);
@@ -560,6 +563,7 @@ fn draw_depth<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
             depth: Some(DepthTarget { texture: &db, mip: 0, layer: 0, load: DepthLoad::Clear(1.0, 0), store: true, read_only: false }),
             width: W,
             height: W,
+            shading_rate_image: None,
         });
         l.set_pipeline(&p);
         l.set_descriptor_heaps(&h.res, &h.smp);
@@ -630,6 +634,7 @@ fn quad<D: Device>(h: &Harness<D>, mode: u32) -> Result<Vec<u8>> {
             depth: None,
             width: W,
             height: W,
+            shading_rate_image: None,
         });
         l.set_pipeline(&p);
         l.set_descriptor_heaps(&h.res, &h.smp);
@@ -684,5 +689,41 @@ fn timestamps<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
     ensure!(t1 >= t0 && t0 != 0, "timestamps {t0} {t1}");
     ensure!(h.dev.caps().timestamp_hz[0] > 0, "no timestamp frequency");
     // Times differ run to run: nothing to compare across backends.
+    Ok(Vec::new())
+}
+
+/// What gpuprof needs of timestamps beyond one list's: a pool reset from the
+/// CPU and written again (a capture reuses its chunks), the valid bits, and
+/// one calibration per queue that brackets the card's stamps.
+fn timestamps_reuse_calibrate<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let caps = h.dev.caps().clone();
+    ensure!(caps.timestamp_bits[0] > 0, "graphics queue takes no timestamps");
+    let mask = if caps.timestamp_bits[0] >= 64 { u64::MAX } else { (1u64 << caps.timestamp_bits[0]) - 1 };
+    let pool = h.dev.create_query_pool(QueryKind::Timestamp, 64)?;
+    let rb = h.readback(64 * 8)?;
+    let mut last = 0u64;
+    for round in 0..2 {
+        h.dev.reset_queries_host(&pool, 32, 32);
+        let before = h.dev.calibrate(QueueKind::Graphics);
+        h.run(QueueKind::Graphics, |l| {
+            if round == 0 {
+                l.reset_queries(&pool, 0, 32);
+            }
+            for i in 0..4 {
+                l.timestamp(&pool, 32 + i);
+            }
+            l.resolve_queries(&pool, 32, 4, &rb, 32 * 8);
+        })?;
+        let after = h.dev.calibrate(QueueKind::Graphics);
+        let out = h.read(&rb, 64 * 8);
+        let t: Vec<u64> = (32..36).map(|i| u64::from_le_bytes(out[i * 8..i * 8 + 8].try_into().unwrap()) & mask).collect();
+        ensure!(t.windows(2).all(|w| w[1] >= w[0]) && t[0] != 0, "round {round}: stamps {t:?}");
+        ensure!(t[0] >= last, "round {round}: stamps went back ({} after {last})", t[0]);
+        last = t[3];
+        if let (Some((g0, c0)), Some((g1, c1))) = (before, after) {
+            ensure!(g0 <= t[0] && t[3] <= g1, "round {round}: stamps {t:?} outside calibrations {g0}..{g1}");
+            ensure!(c1 >= c0, "round {round}: CPU clock went back");
+        }
+    }
     Ok(Vec::new())
 }

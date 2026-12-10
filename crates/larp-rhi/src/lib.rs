@@ -144,6 +144,7 @@ flags!(
     DEPTH_STENCIL = 8,
     COPY_SRC = 16,
     COPY_DST = 32,
+    SHADING_RATE = 64,
 );
 
 flags!(
@@ -160,6 +161,7 @@ flags!(
     COPY = 256,
     EXECUTE_INDIRECT = 512,
     ALL_SHADING = 1024,
+    SHADING_RATE = 2048,
 );
 
 flags!(
@@ -178,6 +180,7 @@ flags!(
     INDIRECT_ARGUMENT = 512,
     COPY_DEST = 1024,
     COPY_SOURCE = 2048,
+    SHADING_RATE_SOURCE = 4096,
 );
 
 /// Texture layouts (D3D12_BARRIER_LAYOUT / VkImageLayout).
@@ -195,6 +198,9 @@ pub enum Layout {
     CopySource,
     CopyDest,
     Present,
+    /// The shading-rate image of a render pass (D3D12 SHADING_RATE_SOURCE,
+    /// VK FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL).
+    ShadingRate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +264,8 @@ pub enum Format {
     R16Float,
     Rg16Float,
     R8Unorm,
+    /// The shading-rate image's format.
+    R8Uint,
     D32Float,
     D24UnormS8Uint,
     D32FloatS8Uint,
@@ -267,7 +275,7 @@ impl Format {
     /// Bytes per texel.
     pub const fn bytes(self) -> u32 {
         match self {
-            Format::R8Unorm => 1,
+            Format::R8Unorm | Format::R8Uint => 1,
             Format::R16Float => 2,
             Format::Rgba8Unorm
             | Format::Bgra8Unorm
@@ -557,6 +565,57 @@ pub struct RenderDesc<'a, D: Device> {
     pub depth: Option<DepthTarget<'a, D>>,
     pub width: u32,
     pub height: u32,
+    /// An R8_UINT image of `Caps::vrs.tile`-pixel tiles, each a
+    /// [`ShadingRate`] (D3D12 RSSetShadingRateImage). Layout [`Layout::ShadingRate`].
+    pub shading_rate_image: Option<&'a D::Texture>,
+}
+
+/// A coarse shading rate: D3D12_SHADING_RATE's bits, which are also
+/// VkFragmentShadingRate's attachment texel encoding: `(log2 w << 2) | log2 h`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShadingRate(pub u8);
+
+impl ShadingRate {
+    pub const R1X1: Self = Self(0x0);
+    pub const R1X2: Self = Self(0x1);
+    pub const R2X1: Self = Self(0x4);
+    pub const R2X2: Self = Self(0x5);
+    pub const R2X4: Self = Self(0x6);
+    pub const R4X2: Self = Self(0x9);
+    pub const R4X4: Self = Self(0xa);
+    /// Fragment size in pixels.
+    pub const fn size(self) -> (u32, u32) {
+        (1 << ((self.0 >> 2) & 3), 1 << (self.0 & 3))
+    }
+}
+
+/// How two shading rates combine (D3D12_SHADING_RATE_COMBINER /
+/// VkFragmentShadingRateCombinerOpKHR). Combiner 0 combines the list's
+/// rate with the primitive's (SV_ShadingRate), combiner 1 that with the
+/// image's, on both APIs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShadingCombiner {
+    /// Keep the left side (VK KEEP).
+    Passthrough,
+    /// Take the right side (VK REPLACE).
+    Override,
+    Min,
+    Max,
+    /// D3D12 SUM of log2 sizes = VK MUL of sizes.
+    Sum,
+}
+
+/// Variable rate shading of a device (D3D12 VRS tier 2 / VK_KHR_fragment_shading_rate).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VrsCaps {
+    /// Pixels per side of a shading-rate image texel (square).
+    pub tile: u32,
+    /// 2x4, 4x2 and 4x4 (D3D12 AdditionalShadingRatesSupported).
+    pub rates_4x: bool,
+    /// [`ShadingCombiner::Sum`] may be used.
+    pub sum_combiner: bool,
+    /// A shading-rate image may be bound.
+    pub image: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -673,6 +732,10 @@ pub struct Caps {
     pub gpu_upload_bytes: u64,
     /// Reserved (sparse-resident) 2D / 3D textures.
     pub sparse_textures: (bool, bool),
+    /// Bits of each queue's timestamps that count (VK timestampValidBits; 64 on D3D12).
+    pub timestamp_bits: [u32; 3],
+    /// Variable rate shading, when the device has tier 2 (image and combiners).
+    pub vrs: Option<VrsCaps>,
 }
 
 /// How a reserved texture is tiled ([`Device::texture_tiles`]).
@@ -748,6 +811,15 @@ pub trait Device: Sized + Send + Sync + 'static {
     fn signal_timeline(&self, timeline: &Self::Timeline, value: u64) -> Result<()>;
 
     fn create_query_pool(&self, kind: QueryKind, count: u32) -> Result<Self::QueryPool>;
+    /// Makes queries `first..first + count` writable again from the CPU, outside
+    /// any list (VK hostQueryReset; D3D12 needs none). Only for queries no list
+    /// in flight writes.
+    fn reset_queries_host(&self, pool: &Self::QueryPool, first: u32, count: u32);
+    /// One reading of `queue`'s timestamp counter and the CPU's performance
+    /// counter (QueryPerformanceCounter ticks on Windows, CLOCK_MONOTONIC ns
+    /// elsewhere) at one moment (D3D12 GetClockCalibration,
+    /// VK_KHR_calibrated_timestamps); None if the device cannot.
+    fn calibrate(&self, queue: QueueKind) -> Option<(u64, u64)>;
 
     fn create_list(&self, queue: QueueKind) -> Result<Self::List>;
     fn submit(
@@ -839,6 +911,10 @@ pub trait CommandList<D: Device>: Send {
     fn set_depth_bounds(&mut self, min: f32, max: f32);
 
     fn reset_queries(&mut self, pool: &D::QueryPool, first: u32, count: u32);
+    /// The list's shading rate and combiners from here on (D3D12
+    /// RSSetShadingRate; VK vkCmdSetFragmentShadingRateKHR). Only with
+    /// `Caps::vrs`, on a graphics list.
+    fn set_shading_rate(&mut self, rate: ShadingRate, combiners: [ShadingCombiner; 2]);
     fn timestamp(&mut self, pool: &D::QueryPool, index: u32);
     /// Writes `count` u64 results to `dst` at `offset`.
     fn resolve_queries(&mut self, pool: &D::QueryPool, first: u32, count: u32, dst: &D::Buffer, offset: u64);
