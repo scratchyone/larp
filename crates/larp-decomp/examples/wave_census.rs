@@ -21,10 +21,10 @@ fn row(i: usize, c: &[u8], dir: Option<&str>) -> String {
     let Some(native) = progs.into_iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)) else {
         return format!("{i},,,,,,,,,,,,no stage");
     };
-    let (group, lds) = match &native.io {
-        StageIo::Cs(cs) => (cs.threads.iter().product::<u32>(), cs.lds_bytes()),
-        StageIo::Ms(ms) => (ms.threads, 0),
-        _ => (0, 0),
+    let (group, lds, threads) = match &native.io {
+        StageIo::Cs(cs) => (cs.threads.iter().product::<u32>(), cs.lds_bytes(), cs.threads),
+        StageIo::Ms(ms) => (ms.threads, 0, [ms.threads, 1, 1]),
+        _ => (0, 0, [1, 1, 1]),
     };
     let stage = format!("{:?}", native.stage);
     if !native.wave64 {
@@ -39,7 +39,7 @@ fn row(i: usize, c: &[u8], dir: Option<&str>) -> String {
     }
     let Ok(p) = larp_shader::spill::build(&native) else { return format!("{i},{stage},1,{group},{lds},,,,,,,,ir") };
     let Ok(st) = larp_shader::structure::structure(&p) else { return format!("{i},{stage},1,{group},{lds},,,,,,,,structure") };
-    let info = Info { group, lds_bytes: lds };
+    let info = Info { group, lds_bytes: lds, threads };
     let prof = wave::profile(&p, &st, info);
     let verdict = wave::plan(&p, &st, info, &prof);
     let (why, sink) = match &verdict {
@@ -62,7 +62,7 @@ fn row(i: usize, c: &[u8], dir: Option<&str>) -> String {
     let kinds: Vec<&str> = wave::classify::src::NAMES.iter().filter(|(k, _)| prof.source_kinds() & k != 0).map(|(_, n)| *n).collect();
     let seen: Vec<&str> = wave::classify::src::NAMES.iter().filter(|(k, _)| prof.observed() & k != 0).map(|(_, n)| *n).collect();
     format!(
-        "{i},{stage},1,{group},{lds},{},{},{},{},{},{},{obl},{why}|{sink}|src={}|obs={}|fl={}",
+        "{i},{stage},1,{group},{lds},{},{},{},{},{},{},{obl},{why}|{sink}|src={}|obs={}|fl={}|lds_private={}",
         prof.class().name(),
         verdict.name(),
         prof.barriers,
@@ -72,6 +72,7 @@ fn row(i: usize, c: &[u8], dir: Option<&str>) -> String {
         kinds.join("+"),
         seen.join("+"),
         prof.firstlane_from.join("+"),
+        prof.lds_private,
     )
 }
 

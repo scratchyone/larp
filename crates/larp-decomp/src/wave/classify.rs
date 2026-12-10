@@ -112,11 +112,15 @@ pub struct Info {
     pub group: u32,
     /// LDS bytes the console allocates.
     pub lds_bytes: u32,
+    /// The group's shape (compute), for [`super::lds::private`].
+    pub threads: [u32; 3],
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Profile {
     pub wave64: bool,
+    /// Every LDS access private to its thread ([`super::lds::private`]).
+    pub lds_private: bool,
     /// Half-local cross-lane instructions (DPP rows, swizzle, permlane, bpermute, quad).
     pub half_local: usize,
     /// Per source kind: instructions that are sources.
@@ -213,11 +217,11 @@ pub fn succs(exit: &Exit) -> Vec<usize> {
 
 /// Classifies `p`. `st` is its lane form.
 pub fn profile(p: &Program, st: &Structured, info: Info) -> Profile {
-    let mut out = Profile { wave64: p.wave64, wide: st.wide.len(), ..Profile::default() };
+    let mut out = Profile { wave64: p.wave64, wide: st.wide.len(), lds_private: info.lds_bytes > 0 && super::lds::private(p, info.threads), ..Profile::default() };
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     // LDS can pass between the halves of one console wave without a barrier when a group has
     // more than one host wave's worth of threads (the two halves are then two host waves).
-    let shared_lds = p.wave64 && info.lds_bytes > 0 && info.group > 32;
+    let shared_lds = p.wave64 && info.lds_bytes > 0 && info.group > 32 && !super::lds::private(p, info.threads);
     // Varying VGPR values (differ between lanes); everything else is the same in every lane.
     let mut varying: HashSet<Value> = HashSet::new();
     for &(r, v) in &p.inputs {

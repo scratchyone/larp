@@ -5,6 +5,7 @@
 //! obligations, and [`retarget`] applies it to a DIR [`crate::Function`].
 
 pub mod classify;
+pub mod lds;
 pub mod plan;
 pub mod retarget;
 #[cfg(test)]

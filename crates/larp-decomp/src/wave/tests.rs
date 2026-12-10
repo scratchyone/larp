@@ -50,7 +50,7 @@ fn run(words: &[u32], info: Info) -> (Class, Verdict) {
     (prof.class(), v)
 }
 
-const ONE: Info = Info { group: 64, lds_bytes: 0 };
+const ONE: Info = Info { group: 64, lds_bytes: 0, threads: [64, 1, 1] };
 
 #[test]
 fn independent() {
@@ -121,7 +121,7 @@ fn permute() {
 /// LDS in a group of two console waves: the halves share LDS without a barrier.
 #[test]
 fn lds() {
-    let (c, v) = run(LDS, Info { group: 128, lds_bytes: 512 });
+    let (c, v) = run(LDS, Info { group: 128, lds_bytes: 512, threads: [128, 1, 1] });
     assert_eq!(c, Class::LdsExchange);
     assert!(matches!(v, Verdict::Refused(..)));
 }
@@ -173,7 +173,7 @@ fn wave_number_without_barrier() {
     };
     let p = ir::build(&native.code, true, 8).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
-    let prof = profile(&p, &st, Info { group: 128, lds_bytes: 0 });
+    let prof = profile(&p, &st, Info { group: 128, lds_bytes: 0, threads: [128, 1, 1] });
     assert_eq!(prof.class(), Class::HalfLocal);
     let res = larp_shader::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = larp_shader::io::raise(&p, &native).expect("io");
@@ -188,4 +188,31 @@ fn wave_number_without_barrier() {
         std::fs::write(format!("{dir}/plain.dxil"), &plain.dxil).unwrap();
         std::fs::write(format!("{dir}/numbered.dxil"), &numbered.dxil).unwrap();
     }
+}
+
+/// Each thread writes and reads LDS at `4 * tid`: no byte is shared, so LDS carries nothing
+/// between the halves even in a group of two console waves.
+#[test]
+fn lds_private() {
+    const LDS_PRIVATE: &[u32] = &[
+        0x34020082, 0xD8340000, 0x00000001, 0xD8D80000, 0x02000001, 0xBF8CC07F, 0xE0701000, 0x80020200, 0xBF810000,
+    ];
+    let info = Info { group: 128, lds_bytes: 512, threads: [128, 1, 1] };
+    let (c, v) = run(LDS_PRIVATE, info);
+    assert_eq!(c, Class::Independent);
+    assert_eq!(v, Verdict::Plain32);
+}
+
+/// Each thread reads its neighbour's dword (`4 * tid + 4`): lanes 31 and 32 share a byte.
+#[test]
+fn lds_neighbour_is_shared() {
+    const LDS_NEIGHBOUR: &[u32] = &[
+        0x34020082, 0xD8340000, 0x00000001, 0xD8D80004, 0x02000001, 0xBF8CC07F, 0xE0701000, 0x80020200, 0xBF810000,
+    ];
+    let (c, v) = run(LDS_NEIGHBOUR, Info { group: 128, lds_bytes: 512, threads: [128, 1, 1] });
+    assert_eq!(c, Class::LdsExchange);
+    assert!(matches!(v, Verdict::Refused(..)));
+    let code: Vec<u8> = LDS_NEIGHBOUR.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, true, 8).expect("ir::build");
+    assert!(!super::lds::private(&p, [128, 1, 1]));
 }
