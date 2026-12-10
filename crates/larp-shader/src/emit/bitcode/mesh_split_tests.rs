@@ -48,6 +48,10 @@ struct Shape {
     join_first: bool,
     /// The vertex data at another binding (register 4).
     view_elsewhere: bool,
+    /// (With `console_order`.) The vertex count is read from the first lane
+    /// among those whose data has its low bit set (a branch on each lane's
+    /// own data: the vertex program asks each thread of its run in turn).
+    data_first: bool,
 }
 
 /// A mesh program shaped as the lowering makes the console's meshlet
@@ -220,8 +224,26 @@ fn template(s: Shape) -> Module {
         let first_v = m.call(vtop, f_wave_i, vec![k118, sent]);
         // (the first thread's part: 0 in the lane case, the half's in the other)
         let first_v = if s.lane_first || s.join_first { first_v } else { m.bin(vtop, Bin::Sub, first_v, part) };
-        let lane_v = m.cmp(vtop, pred::IULT, flat, first_v);
-        m.terminate(vtop, Term::CondBr(lane_v, vert, out));
+        let (from, first_v) = if s.data_first {
+            let (da, dj) = (m.new_block(), m.new_block());
+            let at = m.bin(vtop, Bin::Add, data, flat);
+            let k8 = m.i32(8);
+            let at = m.bin(vtop, Bin::Mul, at, k8);
+            let word = read(&mut m, vtop, at, 2);
+            let low = m.bin(vtop, Bin::And, word, k1);
+            let set = m.cmp(vtop, pred::NE, low, z);
+            m.terminate(vtop, Term::CondBr(set, da, dj));
+            let own = m.bin(da, Bin::Add, nv, flat);
+            let q = m.call(da, f_wave_i, vec![k118, own]);
+            m.terminate(da, Term::Br(dj));
+            let p = m.phi(dj, i32t);
+            m.set_phi(p, vec![(q, da), (first_v, vtop)]);
+            (dj, p)
+        } else {
+            (vtop, first_v)
+        };
+        let lane_v = m.cmp(from, pred::IULT, flat, first_v);
+        m.terminate(from, Term::CondBr(lane_v, vert, out));
     } else {
         let lane_v = m.cmp(top, pred::IULT, flat, nv);
         m.terminate(top, Term::CondBr(lane_v, vert, pcheck));
@@ -596,6 +618,17 @@ fn a_first_lane_read_of_a_vertex_value_is_the_first_threads() {
 #[test]
 fn a_first_lane_read_of_a_join_of_the_lane_is_the_first_threads() {
     let ms = template(Shape { console_order: true, join_first: true, ..Shape::default() });
+    for (a, b) in [(&ms, &ms)] {
+        for passes in [0, super::opt::MODULE] {
+            let (p, v) = check_split_as(a, &[b][..0], passes, 32, 2, !0, true);
+            assert!(p > 500 && v > 100, "too little checked: {p} primitives, {v} vertices");
+        }
+    }
+}
+
+#[test]
+fn a_first_lane_read_under_a_branch_on_each_lanes_data_asks_each_thread() {
+    let ms = template(Shape { console_order: true, data_first: true, ..Shape::default() });
     for (a, b) in [(&ms, &ms)] {
         for passes in [0, super::opt::MODULE] {
             let (p, v) = check_split_as(a, &[b][..0], passes, 32, 2, !0, true);
