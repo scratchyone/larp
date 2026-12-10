@@ -173,6 +173,7 @@ pub fn checks<D: Device>() -> Vec<Check<D>> {
         ("resolve_average", resolve_average::<D>),
         ("resolve_cast", resolve_cast::<D>),
         ("title_layout", title_layout::<D>),
+        ("depth_twin_copy", depth_twin_copy::<D>),
     ]
 }
 
@@ -967,4 +968,71 @@ fn title_layout<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
     let mut all = got;
     all.extend(stored);
     Ok(all)
+}
+
+/// larp-gpu's colour twins of depth textures (`resource::twin_texture`,
+/// `host::record_twin_copy`): a depth plane copied as it is into an R32
+/// typeless colour texture, and a stencil plane into an R8 typeless one, each
+/// through a buffer at its copy footprint (Vulkan copies no depth aspect into
+/// a colour image without VK_KHR_maintenance8; the buffer route is exact on
+/// both APIs). The twins hold the planes' bits.
+fn depth_twin_copy<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let (w, ht) = (16u32, 8u32);
+    let mut out = Vec::new();
+    for (format, depth_twin) in [(Format::D32Float, Format::Dxgi(39)), (Format::D24UnormS8Uint, Format::Dxgi(39))] {
+        let desc = TextureDesc::d2(format, w, ht, TextureUsage::DEPTH_STENCIL | TextureUsage::SAMPLED);
+        let d = h.dev.create_texture(&desc, Placement::Committed)?;
+        let colour_desc = TextureDesc::d2(depth_twin, w, ht, TextureUsage::STORAGE | TextureUsage::SAMPLED);
+        let colour = h.dev.create_texture(&colour_desc, Placement::Committed)?;
+        let stencil_desc = TextureDesc::d2(Format::Dxgi(60), w, ht, TextureUsage::STORAGE | TextureUsage::SAMPLED);
+        let stencil = h.dev.create_texture(&stencil_desc, Placement::Committed)?;
+        let through = h.device_buffer(2 * 256 * ht as u64, BufferUsage::COPY_SRC | BufferUsage::COPY_DST)?;
+        let stencil_at = 256 * ht as u64;
+        let v = TextureView::target(&d, 0, 0);
+        h.run(QueueKind::Graphics, |l| {
+            l.barriers(
+                &[],
+                &[],
+                &[
+                    tex_barrier::<D>(&d, Layout::Undefined, Layout::DepthWrite),
+                    tex_barrier::<D>(&colour, Layout::Undefined, Layout::CopyDest),
+                    tex_barrier::<D>(&stencil, Layout::Undefined, Layout::CopyDest),
+                ],
+            );
+            l.clear_texture(v, Layout::DepthWrite, ClearValue::DepthStencil(Some(0.375), Some(0x21)), &[]);
+            l.clear_texture(v, Layout::DepthWrite, ClearValue::DepthStencil(Some(0.8125), Some(0xc4)), &[Rect { x: 3, y: 2, width: 5, height: 4 }]);
+            l.barriers(&[], &[], &[tex_barrier::<D>(&d, Layout::DepthWrite, Layout::CopySource)]);
+            let r = TexRegion::whole(&desc, 0, 0);
+            l.copy_texture_to_buffer(&d, r, &through, BufferLayout { offset: 0, row_pitch: 256, rows: ht });
+            if format.has_stencil() {
+                l.copy_texture_to_buffer(&d, TexRegion { plane: 1, ..r }, &through, BufferLayout { offset: stencil_at, row_pitch: 256, rows: ht });
+            }
+            l.barriers(&[uav_flush::<D>()], &[], &[]);
+            l.copy_buffer_to_texture(&through, BufferLayout { offset: 0, row_pitch: 256, rows: ht }, &colour, TexRegion::whole(&colour_desc, 0, 0));
+            if format.has_stencil() {
+                l.copy_buffer_to_texture(&through, BufferLayout { offset: stencil_at, row_pitch: 256, rows: ht }, &stencil, TexRegion::whole(&stencil_desc, 0, 0));
+            }
+        })?;
+        let words_out = words(&read_texture(h, &colour, &colour_desc, Layout::CopyDest)?);
+        let inside = |x: u32, y: u32| (3..8).contains(&x) && (2..6).contains(&y);
+        for (i, got) in words_out.iter().enumerate() {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            let z = if inside(x, y) { 0.8125f32 } else { 0.375 };
+            // D32: the float's bits. D24: the UNORM value in the low 24 bits
+            // (the top byte is undefined on both APIs: not compared).
+            let (want, mask) = if format.has_stencil() { (((z as f64) * 16777215.0).round() as u32, 0xff_ffff) } else { (z.to_bits(), u32::MAX) };
+            ensure!(got & mask == want, "{format:?} twin ({x}, {y}): {got:#x} want {want:#x}");
+            out.extend_from_slice(&(got & mask).to_le_bytes());
+        }
+        if format.has_stencil() {
+            let s = read_texture(h, &stencil, &stencil_desc, Layout::CopyDest)?;
+            for (i, got) in s.iter().enumerate() {
+                let (x, y) = (i as u32 % w, i as u32 / w);
+                let want = if inside(x, y) { 0xc4 } else { 0x21 };
+                ensure!(*got == want, "stencil twin ({x}, {y}): {got:#x} want {want:#x}");
+            }
+            out.extend_from_slice(&s);
+        }
+    }
+    Ok(out)
 }
