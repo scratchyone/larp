@@ -105,7 +105,18 @@ fn ask() -> Ask {
         scale_min,
         scale_max,
         dynamic_scale: false,
+        below_console: below_console(),
     }
+}
+
+/// `LARP_AUTO_QUALITY_FLOOR=low`: the settings may go below the console's
+/// values (and the render scale below the player's) to hold the target;
+/// `console` (the default) keeps them at or above.
+fn below_console() -> bool {
+    static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        std::env::var("LARP_AUTO_QUALITY_FLOOR").is_ok_and(|v| v.trim().eq_ignore_ascii_case("low"))
+    })
 }
 
 /// One frame of the title, at the settings manager's ask: the measures
@@ -269,6 +280,7 @@ fn status_of(s: &State) -> String {
     let fps = 1000.0 / s.ctrl.budget_ms();
     let hold = match s.ctrl.hold() {
         Hold::CpuBound => "CPU-bound: settings held",
+        Hold::AtFloor if below_console() => "everything at its least",
         Hold::AtFloor => "at the console's settings",
         Hold::AtCeiling => "everything at its best",
         Hold::Dwell | Hold::Steady => "",
@@ -276,7 +288,7 @@ fn status_of(s: &State) -> String {
     let raised: Vec<String> = KNOBS
         .iter()
         .enumerate()
-        .filter(|&(k, _)| s.ctrl.level(k) > 0)
+        .filter(|&(k, knob)| s.ctrl.level(k) != knob.console)
         .map(|(k, knob)| format!("{} {}", knob.key, fmt(knob.levels[s.ctrl.level(k)])))
         .collect();
     let mut t = format!(
@@ -288,7 +300,7 @@ fn status_of(s: &State) -> String {
         t.push_str(hold);
     }
     if !raised.is_empty() {
-        t.push_str("; above console: ");
+        t.push_str("; not the console's: ");
         t.push_str(&raised.join(", "));
     }
     t
@@ -419,22 +431,26 @@ mod probe {
                 if self.knob >= KNOBS.len() {
                     self.done = true;
                     println!("auto quality   probe: done");
-                    return Vec::new();
+                    let last = &KNOBS[KNOBS.len() - 1];
+                    return vec![Give {
+                        knob: KNOBS.len() - 1,
+                        value: last.levels[last.console],
+                    }];
                 }
             }
             self.switch_to(resets)
         }
 
         /// Even switches put the step's lower level, odd ones its upper; the
-        /// first of a knob's steps follows the last of the one before at
-        /// its lowest.
+        /// first of a knob's steps puts the knob before back at the
+        /// console's value.
         fn switch_to(&mut self, resets: u64) -> Vec<Give> {
             let k = &KNOBS[self.knob];
             let mut gives = Vec::new();
             if self.switch == 0 && self.step == 0 && self.knob > 0 {
                 gives.push(Give {
                     knob: self.knob - 1,
-                    value: KNOBS[self.knob - 1].levels[0],
+                    value: KNOBS[self.knob - 1].levels[KNOBS[self.knob - 1].console],
                 });
             }
             let level = self.step + (self.switch % 2) as usize;

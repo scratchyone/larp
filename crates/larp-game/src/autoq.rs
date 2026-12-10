@@ -65,6 +65,9 @@ pub struct Knob {
     pub place: Place,
     /// The values offered, from the cheapest to the best.
     pub levels: &'static [f64],
+    /// The index of the console's value in `levels`: the floor unless
+    /// [`Ask::below_console`].
+    pub console: usize,
     /// The card's time each step up costs, `levels[i]` to `levels[i + 1]`,
     /// in ms at 4K output: a first guess that measured moves replace
     /// ([`Controller::cost`]).
@@ -82,118 +85,110 @@ impl Knob {
 
 const SWITCH: &[f64] = &[0.0, 1.0];
 
-/// The settings the controller moves by default: each from the console's
-/// value (the lowest offered here, so auto never goes below what the title
-/// ships with) up to the best the title takes. Values and readers per
-/// reports HOME-2978 and HOME-3013; costs are first guesses except
-/// rt_local_shadows (+1.4 ms measured on windy) and the LOD scale (+11.7 ms
-/// at 2, measured; the steps here are its share).
+/// The settings the controller moves. Each knob's levels run from below the
+/// console's value (offered only with [`Ask::below_console`]) to the best the
+/// title takes; `console` is the index of the console's own (the title's
+/// boot value under larp, HOME-2978 `block_rows.csv`). Values and readers per
+/// reports HOME-2978 and HOME-3013. Costs are first guesses except
+/// rt_local_shadows (+1.4 ms, measured on windy) and the LOD scale (+11.7 ms
+/// from 1 to 2, measured; each step here is a share of it); the probe
+/// (`LARP_AUTO_QUALITY_PROBE`) measures them all. A step below the console
+/// is weighted as more visible than one above it: it takes away what the
+/// game was made with.
 pub const KNOBS: &[Knob] = &[
     Knob {
         key: "rt_local_shadows",
-        place: Place::Field {
-            at: 0x58c,
-            kind: Kind::I32,
-        },
+        place: Place::Field { at: 0x58c, kind: Kind::I32 },
         levels: SWITCH,
+        console: 0,
         step_ms: &[1.4],
         visual: &[0.45],
         change: Change::Pop,
     },
     Knob {
         key: "rt_directional_shadows",
-        place: Place::Field {
-            at: 0x588,
-            kind: Kind::I32,
-        },
+        place: Place::Field { at: 0x588, kind: Kind::I32 },
         levels: SWITCH,
+        console: 0,
         step_ms: &[2.5],
         visual: &[0.7],
         change: Change::Pop,
     },
     Knob {
         key: "object_detail_distance",
-        place: Place::Field {
-            at: 0x524,
-            kind: Kind::F32,
-        },
-        levels: &[1.0, 1.125, 1.25, 1.375, 1.5],
-        step_ms: &[1.5, 1.5, 1.5, 1.5],
-        visual: &[0.12, 0.1, 0.08, 0.06],
+        place: Place::Field { at: 0x524, kind: Kind::F32 },
+        levels: &[0.75, 0.875, 1.0, 1.125, 1.25, 1.375, 1.5],
+        console: 2,
+        step_ms: &[1.2, 1.2, 1.5, 1.5, 1.5, 1.5],
+        visual: &[0.3, 0.25, 0.12, 0.1, 0.08, 0.06],
         change: Change::Pop,
     },
     Knob {
         key: "grass_lod",
-        place: Place::Field {
-            at: 0x518,
-            kind: Kind::F32,
-        },
-        levels: &[1.0, 1.25, 1.5, 2.0],
-        step_ms: &[0.4, 0.4, 0.8],
-        visual: &[0.1, 0.08, 0.08],
+        place: Place::Field { at: 0x518, kind: Kind::F32 },
+        levels: &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0],
+        console: 2,
+        step_ms: &[0.4, 0.4, 0.4, 0.4, 0.8],
+        visual: &[0.25, 0.2, 0.1, 0.08, 0.08],
         change: Change::Pop,
     },
     Knob {
         key: "bvh_quality",
-        place: Place::Field {
-            at: 0x4f8,
-            kind: Kind::I32,
-        },
-        levels: &[2.0, 3.0, 4.0],
-        step_ms: &[0.5, 1.5],
-        visual: &[0.1, 0.2],
+        place: Place::Field { at: 0x4f8, kind: Kind::I32 },
+        levels: &[1.0, 2.0, 3.0, 4.0],
+        console: 1,
+        step_ms: &[0.5, 0.5, 1.5],
+        visual: &[0.3, 0.1, 0.2],
         change: Change::Masked,
     },
     Knob {
+        // Cascade size by level: low 1536, medium 1280, high 2048, ultra
+        // 4096 (HOME-3013), so the levels go medium, low, high, ultra.
         key: "directional_shadow_quality",
-        place: Place::Field {
-            at: 0x4a0,
-            kind: Kind::I32,
-        },
-        levels: &[2.0, 3.0],
-        step_ms: &[2.0],
-        visual: &[0.5],
+        place: Place::Field { at: 0x4a0, kind: Kind::I32 },
+        levels: &[1.0, 0.0, 2.0, 3.0],
+        console: 2,
+        step_ms: &[0.3, 0.6, 2.0],
+        visual: &[0.4, 0.5, 0.5],
         change: Change::Masked,
     },
     Knob {
+        // Local shadow size by level: 384, 512, 512, 1024 (HOME-3013).
         key: "local_shadow_quality",
-        place: Place::Field {
-            at: 0x4b8,
-            kind: Kind::I32,
-        },
-        levels: &[2.0, 3.0],
-        step_ms: &[0.8],
-        visual: &[0.25],
+        place: Place::Field { at: 0x4b8, kind: Kind::I32 },
+        levels: &[0.0, 2.0, 3.0],
+        console: 1,
+        step_ms: &[0.3, 0.8],
+        visual: &[0.4, 0.25],
         change: Change::Masked,
     },
     Knob {
         key: "global_illumination_quality",
-        place: Place::Field {
-            at: 0x4a8,
-            kind: Kind::I32,
-        },
-        levels: &[1.0, 2.0, 3.0],
-        step_ms: &[1.0, 2.0],
-        visual: &[0.3, 0.3],
+        place: Place::Field { at: 0x4a8, kind: Kind::I32 },
+        levels: &[0.0, 1.0, 2.0, 3.0],
+        console: 1,
+        step_ms: &[0.8, 1.0, 2.0],
+        visual: &[0.6, 0.3, 0.3],
         change: Change::Masked,
     },
     Knob {
         key: "volumetrics_lighting_quality",
-        place: Place::Field {
-            at: 0x5e0,
-            kind: Kind::I32,
-        },
-        levels: &[2.0, 3.0],
-        step_ms: &[1.0],
-        visual: &[0.2],
+        place: Place::Field { at: 0x5e0, kind: Kind::I32 },
+        levels: &[0.0, 1.0, 2.0, 3.0],
+        console: 1,
+        step_ms: &[0.5, 1.0, 1.0],
+        visual: &[0.4, 0.2, 0.2],
         change: Change::Masked,
     },
     Knob {
+        // The player's own render scale is the floor unless below the
+        // console is allowed (0.5, performance, is what windy plays at).
         key: "upscaler_mode",
         place: Place::UpscalerScale,
-        levels: &[0.5, 0.58, 2.0 / 3.0, 0.77],
-        step_ms: &[4.0, 5.0, 7.0],
-        visual: &[0.6, 0.5, 0.35],
+        levels: &[0.42, 0.5, 0.58, 2.0 / 3.0, 0.77],
+        console: 1,
+        step_ms: &[3.0, 4.0, 5.0, 7.0],
+        visual: &[0.7, 0.6, 0.5, 0.35],
         change: Change::Masked,
     },
 ];
@@ -215,6 +210,9 @@ pub struct Ask {
     /// Whether the render size can change frame by frame (the title's own
     /// dynamic resolution or ours); without it only the settings move.
     pub dynamic_scale: bool,
+    /// Whether the settings may go below the console's values (and the
+    /// render scale below the player's) to hold the target.
+    pub below_console: bool,
 }
 
 /// What a frame's measures say.
@@ -429,7 +427,7 @@ impl Controller {
                     .get(i)
                     .copied()
                     .flatten()
-                    .map_or(0, |v| nearest(k.levels, v))
+                    .map_or(k.console, |v| nearest(k.levels, v))
             })
             .collect();
         Self {
@@ -614,7 +612,8 @@ impl Controller {
     fn movable(&self, k: usize, up: bool, moment: Moment, urgent: bool) -> bool {
         let knob = &self.knobs[k];
         let level = self.level[k];
-        if up && level >= knob.steps() || !up && level == 0 {
+        let floor = if self.ask.below_console { 0 } else { knob.console };
+        if up && level >= knob.steps() || !up && level <= floor {
             return false;
         }
         if knob.place == Place::UpscalerScale && self.ask.dynamic_scale {
@@ -796,6 +795,7 @@ mod tests {
         scale_min: 0.45,
         scale_max: 0.75,
         dynamic_scale: true,
+        below_console: false,
     };
 
     fn console() -> Vec<Option<f64>> {
@@ -815,9 +815,12 @@ mod tests {
         for _ in 0..frames {
             let knobs: f64 = (0..KNOBS.len())
                 .map(|k| {
-                    (0..c.level(k))
-                        .map(|s| f64::from(KNOBS[k].step_ms[s]))
-                        .sum::<f64>()
+                    let to = |level: usize| {
+                        (0..level)
+                            .map(|s| f64::from(KNOBS[k].step_ms[s]))
+                            .sum::<f64>()
+                    };
+                    to(c.level(k)) - to(KNOBS[k].console)
                 })
                 .sum();
             let scale = c.scale();
@@ -897,7 +900,7 @@ mod tests {
         let mut c = Controller::new(ASK, KNOBS, &console(), 0.75, Timing::default());
         run(&mut c, 30 * 120, 4.0, 6.0, true);
         let up: Vec<usize> = (0..KNOBS.len()).map(|k| c.level(k)).collect();
-        assert!(up.iter().any(|&l| l > 0));
+        assert!(up.iter().zip(KNOBS).any(|(&l, k)| l > k.console));
         // Heavy: 26 ms fixed + 30 at full area.
         let steps = run(&mut c, 30 * 30, 26.0, 30.0, false);
         assert!(c.scale() <= ASK.scale_min + 1e-6, "{}", c.scale());
@@ -907,6 +910,26 @@ mod tests {
         );
         // Only live or pop ones move outside a masked moment.
         assert!(steps.iter().all(|s| KNOBS[s.knob].change != Change::Masked));
+    }
+
+    #[test]
+    fn nothing_goes_below_the_console_unless_asked() {
+        let ask = Ask {
+            dynamic_scale: false,
+            ..ASK
+        };
+        let mut c = Controller::new(ask, KNOBS, &console(), 0.5, Timing::default());
+        // Far over budget everywhere, menus included.
+        run(&mut c, 30 * 120, 40.0, 0.0, true);
+        assert!((0..KNOBS.len()).all(|k| c.level(k) == KNOBS[k].console));
+        assert_eq!(c.hold(), Hold::AtFloor);
+        c.ask(Ask {
+            below_console: true,
+            ..ask
+        });
+        let steps = run(&mut c, 30 * 120, 40.0, 0.0, true);
+        assert!(!steps.is_empty() && steps.iter().all(|s| !s.up));
+        assert!((0..KNOBS.len()).any(|k| c.level(k) < KNOBS[k].console));
     }
 
     #[test]
