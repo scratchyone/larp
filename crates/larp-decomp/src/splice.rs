@@ -373,6 +373,13 @@ impl SpliceEnv {
             }
             return Ok(Vec::new());
         };
+        // A value the reference made with effects of its own at the same machine instruction
+        // (a cross-lane exchange through group-shared memory and barriers when a wave of 64
+        // runs as two of 32): its slice reads memory those effects wrote, which a copy of the
+        // slice alone would not.
+        if !inst.origin.is_none() && !self.effects_of((inst.origin.block, inst.origin.inst)).is_empty() {
+            return Err(EmitError::Env("the reference makes it with memory effects".into()));
+        }
         let s = inst.ty.scalar;
         if s == Scalar::I1
             && let Some(&m) = self.masks.get(&d.0)
