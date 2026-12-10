@@ -13,6 +13,7 @@ fn main() {
         let a = h.dev.device_address(&b);
         h.run(QueueKind::Graphics, |l| {
             l.set_pipeline(&p);
+            if std::env::var_os("HEAPS").is_some() { l.set_descriptor_heaps(&h.res, &h.smp); }
             l.push(0, &[a as u32, (a >> 32) as u32, 64, 0, 5, 0, 0, 0]);
             l.dispatch(1, 1, 1);
             l.barriers(&[GlobalBarrier { sync_before: Stage::ALL, sync_after: Stage::ALL, access_before: Access::COMMON, access_after: Access::COMMON }], &[], &[]);
