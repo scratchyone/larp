@@ -562,8 +562,14 @@ fn movrel<B: Reading>(w: &mut Wave<B>, it: &Inst, name: &str) -> Result<(), Unsu
         Some(d) => Some(dpp_lanes::<B>(d, &exec, lanes)?),
         None => None,
     };
+    // Guide §3.6.1: a source VGPR past the wave's allocation reads VGPR0; a
+    // destination past it nullifies the instruction (both of swaprel's, either).
+    let nv = w.vgpr.len();
     if name == "v_swaprel_b32" {
         let (sr, _) = vreg(&v.src.first().cloned())?;
+        if dr + doff >= nv || sr + soff >= nv {
+            return Ok(());
+        }
         for l in 0..lanes {
             let (a, b) = (w.v(dr + doff, l)?, w.v(sr + soff, l)?);
             let e = exec.bit(l);
@@ -572,20 +578,20 @@ fn movrel<B: Reading>(w: &mut Wave<B>, it: &Inst, name: &str) -> Result<(), Unsu
         }
         return Ok(());
     }
+    if dr + doff >= nv {
+        return Ok(());
+    }
     let src = &v.src[0];
     let mut new = Vec::new();
     let mut en = Vec::new();
     for l in 0..lanes {
-        let off = if matches!(src, Operand::Vector { .. }) {
-            soff
-        } else {
-            0
-        };
         let d = dpp.as_ref().map(|d| &d[l as usize]);
         let from = d.map_or(Some(l), |d| d.from);
-        let x = match from {
-            Some(s) => raw(w, it, src, Ty::B32, s, off)?,
-            None => B::zero(32),
+        let x = match (from, src) {
+            (Some(s), Operand::Vector { reg, .. }) if *reg as usize + soff >= nv => w.v(0, s)?,
+            (Some(s), Operand::Vector { .. }) => raw(w, it, src, Ty::B32, s, soff)?,
+            (Some(s), _) => raw(w, it, src, Ty::B32, s, 0)?,
+            (None, _) => B::zero(32),
         };
         let x = match d {
             Some(d) => B::ite(&d.valid, &x, &B::zero(32)),
