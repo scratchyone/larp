@@ -218,6 +218,17 @@ pub(crate) fn opt_split_blocked() -> bool {
     opt_in(&ON, "LARP_OPT_SPLIT_BLOCKED", "send a blocked submission's unblocked lists ahead of its wait")
 }
 
+/// `LARP_OPT_SPLIT_IDLE=1`: a submission sent ahead that finds its host
+/// queue drained (the card has run everything of ours sent to it) sends
+/// its first lists, about a third of its preparing, at once, so the card
+/// runs them while the layer prepares the rest instead of standing idle
+/// through the whole preparing.
+#[inline]
+pub(crate) fn opt_split_idle() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    opt_in(&ON, "LARP_OPT_SPLIT_IDLE", "send a submission's first lists ahead while its queue is drained")
+}
+
 /// `LARP_OPT_MERGE_GROUPS=1`: a submission's lists go to the card in one
 /// `ExecuteCommandLists` and one fence signal, instead of a call and a
 /// signal behind every list that ends at a bottom-of-pipe write, while the
