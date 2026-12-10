@@ -45,6 +45,11 @@ impl Mode {
         };
         round | d | 1 << 8 | (self.ieee as u32) << 9 | (self.ovfl as u32) << 23
     }
+    /// What a raw MODE value means for an op on a `w`-bit format.
+    fn of(raw: u32, w: u32) -> Mode {
+        let (rm, den) = if w == 32 { (raw & 3, raw >> 4 & 3) } else { (raw >> 2 & 3, raw >> 6 & 3) };
+        Mode { rm: rm as usize, den_in: den & 1 != 0, den_out: den & 2 != 0, ieee: raw >> 9 & 1 != 0, ovfl: raw >> 23 & 1 != 0 }
+    }
     fn all() -> Vec<Mode> {
         let mut v = Vec::new();
         for rm in 0..4 {
@@ -412,7 +417,11 @@ fn report(name: &str, (n, bad): (u64, Vec<String>)) {
 }
 
 fn chk(op: &str, w: u32, m: Mode, src: &[u128], want: u128, bad: &mut Vec<String>) -> u64 {
-    let got = run(op, m.reg(w), src);
+    chk_raw(op, m.reg(w), m, src, want, bad)
+}
+
+fn chk_raw(op: &str, raw: u32, m: Mode, src: &[u128], want: u128, bad: &mut Vec<String>) -> u64 {
+    let got = run(op, raw, src);
     if got != want {
         bad.push(format!("{op} {src:x?} {m:?}: {got:#x} want {want:#x}"));
     }
@@ -424,54 +433,73 @@ const F16_BIN: [(&str, &str); 3] = [("v_add_f16", "add"), ("v_sub_f16", "sub"), 
 const F32_CMPS: [&str; 11] = ["eq", "ge", "gt", "lg", "le", "lt", "neq", "nge", "ngt", "nle", "nlt"];
 const F16_CMPS: [&str; 6] = ["eq", "gt", "le", "lt", "neq", "nlt"];
 
-/// One random round over every farith op (except the exhaustive f16 binaries).
-fn random_round(g: &mut Rng, modes: &[Mode], bad: &mut Vec<String>) -> u64 {
-    let m = modes[(g.next() % modes.len() as u64) as usize];
+/// One random round over every farith op (except the exhaustive f16 binaries) under
+/// the raw MODE value `raw`. Opcodes that share a lane function with one checked
+/// here (v_fmac/fmaak_f32 = v_fma_f32, v_mac/madak_f32 = v_mad_f32, v_fmac_f16 =
+/// v_fma_f16) are covered by `aliases_share_lane_functions`.
+fn random_round(g: &mut Rng, raw: u32, bad: &mut Vec<String>) -> u64 {
+    let (m, mh, md) = (Mode::of(raw, 32), Mode::of(raw, 16), Mode::of(raw, 64));
     let (a, b, c) = (g.f(S), g.f(S), g.f(S));
     let (h0, h1, h2) = (g.f(H), g.f(H), g.f(H));
     let (d0, d1) = (g.f(D), g.f(D));
     let mut n = 0;
     for (op, kind) in F32_BIN {
-        n += chk(op, 32, m, &[a, b], ref_bin(S, kind, a, b, m), bad);
+        n += chk_raw(op, raw, m, &[a, b], ref_bin(S, kind, a, b, m), bad);
     }
     for (op, kind) in F16_BIN {
-        n += chk(op, 16, m, &[h0, h1], ref_bin(H, kind, h0, h1, m), bad);
+        n += chk_raw(op, raw, mh, &[h0, h1], ref_bin(H, kind, h0, h1, mh), bad);
     }
-    n += chk("v_add_f64", 64, m, &[d0, d1], ref_bin(D, "add", d0, d1, m), bad);
-    let fma = ref_fma(S, a, b, c, m);
-    for op in ["v_fma_f32", "v_fmac_f32", "v_fmaak_f32"] {
-        n += chk(op, 32, m, &[a, b, c], fma, bad);
-    }
-    let mad = ref_mad(a, b, c, m, false);
-    for op in ["v_mad_f32", "v_mac_f32", "v_madak_f32"] {
-        n += chk(op, 32, m, &[a, b, c], mad, bad);
-    }
-    n += chk("v_mad_legacy_f32", 32, m, &[a, b, c], ref_mad(a, b, c, m, true), bad);
+    n += chk_raw("v_add_f64", raw, md, &[d0, d1], ref_bin(D, "add", d0, d1, md), bad);
+    n += chk_raw("v_fma_f32", raw, m, &[a, b, c], ref_fma(S, a, b, c, m), bad);
+    n += chk_raw("v_mad_f32", raw, m, &[a, b, c], ref_mad(a, b, c, m, false), bad);
+    n += chk_raw("v_mad_legacy_f32", raw, m, &[a, b, c], ref_mad(a, b, c, m, true), bad);
     let (fa, fb) = (S.flush(a, m.den_in), S.flush(b, m.den_in));
     let legacy = if S.zero(fa) || S.zero(fb) { 0 } else { ref_bin(S, "mul", a, b, m) };
-    n += chk("v_mul_legacy_f32", 32, m, &[a, b], legacy, bad);
-    n += chk("v_min_f32", 32, m, &[a, b], ref_minmax(S, false, a, b, m), bad);
-    n += chk("v_max_f32", 32, m, &[a, b], ref_minmax(S, true, a, b, m), bad);
+    n += chk_raw("v_mul_legacy_f32", raw, m, &[a, b], legacy, bad);
+    n += chk_raw("v_min_f32", raw, m, &[a, b], ref_minmax(S, false, a, b, m), bad);
+    n += chk_raw("v_max_f32", raw, m, &[a, b], ref_minmax(S, true, a, b, m), bad);
     let mn3 = ref_minmax(S, false, ref_minmax(S, false, a, b, m), c, m);
     let mx3 = ref_minmax(S, true, ref_minmax(S, true, a, b, m), c, m);
-    n += chk("v_min3_f32", 32, m, &[a, b, c], mn3, bad);
-    n += chk("v_max3_f32", 32, m, &[a, b, c], mx3, bad);
-    n += chk("v_med3_f32", 32, m, &[a, b, c], ref_med3(S, a, b, c, m), bad);
-    n += chk("v_min_f16", 16, m, &[h0, h1], ref_minmax(H, false, h0, h1, m), bad);
-    n += chk("v_max_f16", 16, m, &[h0, h1], ref_minmax(H, true, h0, h1, m), bad);
-    let f16fma = ref_fma(H, h0, h1, h2, m);
-    n += chk("v_fma_f16", 16, m, &[h0, h1, h2], f16fma, bad);
-    n += chk("v_fmac_f16", 16, m, &[h0, h1, h2], f16fma, bad);
-    n += chk("v_med3_f16", 16, m, &[h0, h1, h2], ref_med3(H, h0, h1, h2, m), bad);
+    n += chk_raw("v_min3_f32", raw, m, &[a, b, c], mn3, bad);
+    n += chk_raw("v_max3_f32", raw, m, &[a, b, c], mx3, bad);
+    n += chk_raw("v_med3_f32", raw, m, &[a, b, c], ref_med3(S, a, b, c, m), bad);
+    n += chk_raw("v_min_f16", raw, mh, &[h0, h1], ref_minmax(H, false, h0, h1, mh), bad);
+    n += chk_raw("v_max_f16", raw, mh, &[h0, h1], ref_minmax(H, true, h0, h1, mh), bad);
+    n += chk_raw("v_fma_f16", raw, mh, &[h0, h1, h2], ref_fma(H, h0, h1, h2, mh), bad);
+    n += chk_raw("v_med3_f16", raw, mh, &[h0, h1, h2], ref_med3(H, h0, h1, h2, mh), bad);
     for p in F32_CMPS {
-        n += chk(&format!("v_cmp_{p}_f32"), 32, m, &[a, b], ref_cmp(S, p, a, b, m.den_in) as u128, bad);
+        n += chk_raw(&format!("v_cmp_{p}_f32"), raw, m, &[a, b], ref_cmp(S, p, a, b, m.den_in) as u128, bad);
     }
     for p in F16_CMPS {
-        n += chk(&format!("v_cmp_{p}_f16"), 16, m, &[h0, h1], ref_cmp(H, p, h0, h1, m.den_in) as u128, bad);
+        n += chk_raw(&format!("v_cmp_{p}_f16"), raw, mh, &[h0, h1], ref_cmp(H, p, h0, h1, mh.den_in) as u128, bad);
     }
     let mask = (g.next() & 0x3ff) as u128;
-    n += chk("v_cmp_class_f32", 32, m, &[a, mask], (class_ref(a as u32) as u128 & mask != 0) as u128, bad);
+    n += chk_raw("v_cmp_class_f32", raw, m, &[a, mask], (class_ref(a as u32) as u128 & mask != 0) as u128, bad);
     n
+}
+
+/// The 64 MODE settings (per format; see [`Mode::reg`]) as raw values.
+fn all_raw() -> Vec<u32> {
+    Mode::all().into_iter().map(|m| m.reg(32)).collect()
+}
+
+/// The console's MODE values: FLOAT_MODE 0xC0 (f32 denormals flushed, f16/f64 kept,
+/// nearest even) and 0xC0 with f16/f64 round toward zero (s_setreg of MODE[3:2]),
+/// each with IEEE off and on and DX10_CLAMP set.
+const CONSOLE_RAW: [u32; 4] = [0x1c0, 0x3c0, 0x1cc, 0x3cc];
+
+#[test]
+fn aliases_share_lane_functions() {
+    let f = |n: &str| ops::find(n).unwrap().c as usize;
+    for (a, b) in [
+        ("v_fmac_f32", "v_fma_f32"),
+        ("v_fmaak_f32", "v_fma_f32"),
+        ("v_mac_f32", "v_mad_f32"),
+        ("v_madak_f32", "v_mad_f32"),
+        ("v_fmac_f16", "v_fma_f16"),
+    ] {
+        assert_eq!(f(a), f(b), "{a} and {b}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -479,11 +507,12 @@ fn random_round(g: &mut Rng, modes: &[Mode], bad: &mut Vec<String>) -> u64 {
 
 #[test]
 fn every_op_random() {
-    let modes = Mode::all();
+    let raws = all_raw();
     let mut g = Rng(0x1234_5678_9abc_def1);
     let mut bad = Vec::new();
-    for _ in 0..30_000 {
-        random_round(&mut g, &modes, &mut bad);
+    for i in 0..30_000 {
+        random_round(&mut g, raws[i % raws.len()], &mut bad);
+        random_round(&mut g, CONSOLE_RAW[i % 4], &mut bad);
     }
     assert!(bad.is_empty(), "{} failures:\n{}", bad.len(), bad[..bad.len().min(10)].join("\n"));
 }
@@ -549,17 +578,20 @@ fn f16_cmp_minmax_exhaustive() {
     );
 }
 
+/// 10^5 random rounds per MODE setting (6.4 × 10^6), then 10^7 rounds at the
+/// console's MODE values: every op sees ≥ 1.64 × 10^7 inputs. Rounds are split
+/// over `FARITH_SHARD` by chunk of 10^4.
 #[test]
 #[ignore]
-fn every_op_random_1e7() {
-    // 10^7 rounds per shard, every op in each round, MODE drawn from all 64 settings.
-    let (si, _) = shard();
-    let modes = Mode::all();
+fn every_op_random_stratified() {
+    let raws = all_raw();
+    let chunks = (64 * 10 + 1000) as u64;
     report(
-        "every farith op, 1e7 random rounds",
-        par(1000, |chunk, bad| {
-            let mut g = Rng((0x9e37_79b9_7f4a_7c15u64 ^ si << 40 ^ chunk.wrapping_mul(0x2545_f491_4f6c_dd1d)) | 1);
-            (0..10_000).map(|_| random_round(&mut g, &modes, bad)).sum()
+        "every farith op: 1e5 rounds x 64 MODEs + 1e7 rounds at console MODEs",
+        par(chunks, |chunk, bad| {
+            let mut g = Rng((0x9e37_79b9_7f4a_7c15u64 ^ chunk.wrapping_mul(0x2545_f491_4f6c_dd1d)) | 1);
+            let pick = |i: u64| if chunk < 640 { raws[(chunk / 10) as usize] } else { CONSOLE_RAW[(i % 4) as usize] };
+            (0..10_000u64).map(|i| random_round(&mut g, pick(i), bad)).sum()
         }),
     );
 }
