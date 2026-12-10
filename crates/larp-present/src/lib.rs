@@ -17,6 +17,7 @@
 pub mod conform;
 pub mod conform_mvfg;
 pub mod conform_overlay;
+pub mod conform_rr;
 pub mod conform_sharpen;
 pub mod conform_ui;
 #[cfg(windows)]
@@ -25,6 +26,7 @@ pub mod model;
 pub mod mvfg;
 pub mod overlay;
 pub mod planes;
+pub mod rr_convert;
 pub mod shaders;
 pub mod sharpen;
 pub mod uicolour;

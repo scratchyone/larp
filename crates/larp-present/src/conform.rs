@@ -147,7 +147,7 @@ pub fn texels(p: &PlaneSpec) -> Vec<u8> {
                     const SPECIAL: [u16; 10] =
                         [0x8000, 0x0001, 0x03ff, 0x7c00, 0xfc00, 0x7e00, 0xfe01, 0x7bff, 0xbc00, 0xc500];
                     for c in 0..4u32 {
-                        let r = hash(i * 4 + c + seed * 7919);
+                        let r = hash((i * 4 + c).wrapping_add(seed.wrapping_mul(7919)));
                         let h16 = if c == 3 {
                             f32_to_f16(1.0)
                         } else if r.is_multiple_of(7) {
@@ -160,7 +160,7 @@ pub fn texels(p: &PlaneSpec) -> Vec<u8> {
                         out.extend(h16.to_le_bytes());
                     }
                 }
-                Fill::Bytes { seed } => out.extend(hash(i + seed * 104_729).to_le_bytes()),
+                Fill::Bytes { seed } => out.extend(hash(i.wrapping_add(seed.wrapping_mul(104_729))).to_le_bytes()),
                 Fill::Depth { seed } => {
                     let r = hash(i.wrapping_add(seed.wrapping_mul(49_979_687)));
                     let block = (x / 16 + y / 12) % 3 == 0;
@@ -177,7 +177,7 @@ pub fn texels(p: &PlaneSpec) -> Vec<u8> {
                     }
                 }
                 Fill::UnderHalf { seed } => {
-                    let r = hash(i + seed * 32_452_843);
+                    let r = hash(i.wrapping_add(seed.wrapping_mul(32_452_843)));
                     let v = match r % 11 {
                         0 => 0.0,
                         1 => 1.0,
@@ -190,7 +190,7 @@ pub fn texels(p: &PlaneSpec) -> Vec<u8> {
                     out.extend(f32_to_f16(v).to_le_bytes());
                 }
                 Fill::UiPremul { seed } => {
-                    let r = hash(i + seed * 15_485_863);
+                    let r = hash(i.wrapping_add(seed.wrapping_mul(15_485_863)));
                     let a = match y % 5 {
                         0 => 0,
                         1 => 255,
@@ -427,6 +427,7 @@ pub fn run_all<D: Device>(dev: D, ps: ShaderCode<'static>, filter: Option<&str>)
     out.extend(crate::conform_overlay::run_all(&h, filter));
     out.extend(crate::conform_sharpen::run_all(&h, filter));
     out.extend(crate::conform_mvfg::run_all(&h, filter));
+    out.extend(crate::conform_rr::run_all(&h, filter));
     Ok(out)
 }
 
@@ -447,6 +448,7 @@ pub fn outputs() -> Vec<(&'static str, PlaneFormat)> {
         .chain(crate::conform_overlay::cases().into_iter().map(|c| (c.name, c.back.format)))
         .chain(crate::conform_sharpen::cases().into_iter().map(|c| (c.name, c.picture.format)))
         .chain(crate::conform_mvfg::cases().into_iter().map(|c| (c.name, c.format)))
+        .chain(crate::conform_rr::cases().into_iter().map(|c| (c.name, PlaneFormat::Rgba16Float)))
         .collect()
 }
 

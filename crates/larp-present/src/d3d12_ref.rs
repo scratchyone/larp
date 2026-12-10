@@ -1240,6 +1240,79 @@ fn capture_mvfg(gpu: &mut Gpu, root: &ID3D12RootSignature, psos: &[ID3D12Pipelin
     Ok(bytes)
 }
 
+/// `larp-gpu` `rr::convert::record` for one case: root signature from the
+/// program's `[RootSignature]`, 5 SRVs then 4 UAVs, 16 root constants.
+fn capture_rr(gpu: &mut Gpu, c: &crate::conform_rr::RrCase) -> Result<Vec<u8>> {
+    let code = compile(&crate::rr_convert::source(c.kinds), s!("main"), s!("cs_5_1"))?;
+    let root: ID3D12RootSignature = unsafe { gpu.device.CreateRootSignature(0, &code)? };
+    let pso: ID3D12PipelineState = unsafe {
+        gpu.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        })?
+    };
+    let (g, hit) = crate::conform_rr::inputs(c);
+    let ins = g.iter().map(|p| gpu.upload_plane(p)).collect::<Result<Vec<_>>>()?;
+    let hit_tex = hit.as_ref().map(|p| gpu.upload_plane(p)).transpose()?;
+    let [w, h] = c.render;
+    let formats = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16_FLOAT];
+    let outs = formats
+        .iter()
+        .map(|f| gpu.committed(D3D12_HEAP_TYPE_DEFAULT, &tex_desc(*f, w, h, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None))
+        .collect::<Result<Vec<_>>>()?;
+    let views: ID3D12DescriptorHeap = unsafe {
+        gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 9,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })?
+    };
+    let step = gpu.srv_step as usize;
+    let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: unsafe { views.GetCPUDescriptorHandleForHeapStart() }.ptr + i * step };
+    let srv = |f: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: f,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+    };
+    unsafe {
+        for (i, (t, p)) in ins.iter().zip(&g).enumerate() {
+            gpu.device.CreateShaderResourceView(t, Some(&srv(dxgi(p.format))), at(i));
+        }
+        let hit_format = hit.as_ref().map_or(DXGI_FORMAT_R32_FLOAT, |p| dxgi(p.format));
+        gpu.device.CreateShaderResourceView(hit_tex.as_ref(), Some(&srv(hit_format)), at(4));
+        for (i, o) in outs.iter().enumerate() {
+            let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: formats[i],
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+            };
+            gpu.device.CreateUnorderedAccessView(o, None::<&ID3D12Resource>, Some(&d), at(5 + i));
+        }
+    }
+    let words = crate::rr_convert::constants(c.render, c.camera, c.hit.map_or(crate::rr_convert::HIT_NONE, |(_, k)| k));
+    gpu.submit(|l| unsafe {
+        let ins_rest: Vec<_> = ins.iter().chain(hit_tex.iter()).map(|t| transition(t, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)).collect();
+        l.ResourceBarrier(&ins_rest);
+        let to_uav: Vec<_> = outs.iter().map(|o| transition(o, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)).collect();
+        l.ResourceBarrier(&to_uav);
+        l.SetDescriptorHeaps(&[Some(views.clone())]);
+        l.SetComputeRootSignature(&root);
+        l.SetPipelineState(&pso);
+        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, views.GetGPUDescriptorHandleForHeapStart());
+        l.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+        Ok(())
+    })?;
+    let mut bytes = Vec::new();
+    for (i, o) in outs.iter().enumerate() {
+        bytes.extend(gpu.read_texture(o, &tex_desc(formats[i], w, h, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, if i == 3 { 2 } else { 8 })?);
+    }
+    Ok(bytes)
+}
+
 /// Runs every case on the first adapter (`PRESENT_REF_WARP=1`: WARP).
 pub fn run_all(filter: Option<&str>) -> Result<(String, Vec<(&'static str, Result<Vec<u8>>)>)> {
     let (mut gpu, name) = Gpu::new()?;
@@ -1317,6 +1390,9 @@ pub fn run_all(filter: Option<&str>) -> Result<(String, Vec<(&'static str, Resul
         for c in mv {
             out.push((c.name, capture_mvfg(&mut gpu, &root, &psos, &c)));
         }
+    }
+    for c in crate::conform_rr::cases().into_iter().filter(|c| filter.is_none_or(|f| c.name.contains(f))) {
+        out.push((c.name, capture_rr(&mut gpu, &c)));
     }
     Ok((name, out))
 }

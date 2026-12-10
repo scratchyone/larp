@@ -34,6 +34,30 @@ mvfg_4_cs         mvfg.rs      pass:4         main    cs_5_1 6    10   1        
 mvfg_5_cs         mvfg.rs      pass:5         main    cs_5_1 6    10   1        64
 mvfg_6_cs         mvfg.rs      pass:6         main    cs_5_1 6    10   1        64
 mvfg_7_cs         mvfg.rs      pass:7         main    cs_5_1 6    10   1        64
+rr_convert_0000_cs rr/convert.rs kinds:0,0,0,0 main cs_5_1 5 4 0 64
+rr_convert_0001_cs rr/convert.rs kinds:0,0,0,1 main cs_5_1 5 4 0 64
+rr_convert_0002_cs rr/convert.rs kinds:0,0,0,2 main cs_5_1 5 4 0 64
+rr_convert_0010_cs rr/convert.rs kinds:0,0,1,0 main cs_5_1 5 4 0 64
+rr_convert_0011_cs rr/convert.rs kinds:0,0,1,1 main cs_5_1 5 4 0 64
+rr_convert_0012_cs rr/convert.rs kinds:0,0,1,2 main cs_5_1 5 4 0 64
+rr_convert_0300_cs rr/convert.rs kinds:0,3,0,0 main cs_5_1 5 4 0 64
+rr_convert_0301_cs rr/convert.rs kinds:0,3,0,1 main cs_5_1 5 4 0 64
+rr_convert_0302_cs rr/convert.rs kinds:0,3,0,2 main cs_5_1 5 4 0 64
+rr_convert_0310_cs rr/convert.rs kinds:0,3,1,0 main cs_5_1 5 4 0 64
+rr_convert_0311_cs rr/convert.rs kinds:0,3,1,1 main cs_5_1 5 4 0 64
+rr_convert_0312_cs rr/convert.rs kinds:0,3,1,2 main cs_5_1 5 4 0 64
+rr_convert_1000_cs rr/convert.rs kinds:1,0,0,0 main cs_5_1 5 4 0 64
+rr_convert_1001_cs rr/convert.rs kinds:1,0,0,1 main cs_5_1 5 4 0 64
+rr_convert_1002_cs rr/convert.rs kinds:1,0,0,2 main cs_5_1 5 4 0 64
+rr_convert_1010_cs rr/convert.rs kinds:1,0,1,0 main cs_5_1 5 4 0 64
+rr_convert_1011_cs rr/convert.rs kinds:1,0,1,1 main cs_5_1 5 4 0 64
+rr_convert_1012_cs rr/convert.rs kinds:1,0,1,2 main cs_5_1 5 4 0 64
+rr_convert_1300_cs rr/convert.rs kinds:1,3,0,0 main cs_5_1 5 4 0 64
+rr_convert_1301_cs rr/convert.rs kinds:1,3,0,1 main cs_5_1 5 4 0 64
+rr_convert_1302_cs rr/convert.rs kinds:1,3,0,2 main cs_5_1 5 4 0 64
+rr_convert_1310_cs rr/convert.rs kinds:1,3,1,0 main cs_5_1 5 4 0 64
+rr_convert_1311_cs rr/convert.rs kinds:1,3,1,1 main cs_5_1 5 4 0 64
+rr_convert_1312_cs rr/convert.rs kinds:1,3,1,2 main cs_5_1 5 4 0 64
 "
 : > sources.blake3
 echo "$PASSES" | while read -r name file const entry target srvs uavs samplers push; do
@@ -52,6 +76,13 @@ if sys.argv[2].startswith("nis:"):
     main = open(os.path.join(nis, "NIS_Main.hlsl"), newline="").read()
     scaler = open(os.path.join(nis, "NIS_Scaler.h"), newline="").read()
     text = options + main.replace('#include "NIS_Scaler.h"', scaler, 1)
+elif sys.argv[2].startswith("kinds:"):
+    # larp-gpu rr::convert Kinds::defines() + SOURCE (larp-present's test checks the Rust).
+    o, r, g, sp = sys.argv[2][6:].split(",")
+    hit_abs = re.search(r"pub\(super\) const HIT_ABS: u32 = (\d+);", s).group(1)
+    unwritten = re.search(r"pub\(super\) const UNWRITTEN: f32 = ([0-9.]+);", s).group(1)
+    defines = f"#define OCT24 {o}\n#define ROUGH_CHANNEL {r}\n#define GLOSS {g}\n#define SPECULAR {sp}\n#define UNWRITTEN {unwritten}\n#define HIT_ABS {hit_abs}\n"
+    text = defines + re.search(r'const SOURCE: &str = r(#*)"(.*?)"\1;', s, re.S).group(2)
 elif sys.argv[2].startswith("pass:"):
     # larp-gpu mvfg::compile(pass): format!("#define PASS {pass}\n{SOURCE}"), SOURCE = mvfg.hlsl.
     hlsl = open(os.path.join(os.path.dirname(sys.argv[1]), "mvfg.hlsl"), newline="").read()

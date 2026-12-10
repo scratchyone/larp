@@ -7,6 +7,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("planes.rs", include_str!("../../larp-gpu/src/planes.rs")),
     ("uicolour.rs", include_str!("../../larp-gpu/src/uicolour.rs")),
     ("overlay.rs", include_str!("../../larp-gpu/src/overlay.rs")),
+    ("rr/convert.rs", include_str!("../../larp-gpu/src/rr/convert.rs")),
 ];
 
 /// `file const blake3` per HLSL text the committed binaries were made from.
@@ -39,6 +40,12 @@ pub fn stale() -> Vec<String> {
             let text = match (file, name) {
                 ("sharpen.rs", "nis:0") => Some(crate::sharpen::source(false)),
                 ("sharpen.rs", "nis:1") => Some(crate::sharpen::source(true)),
+                ("rr/convert.rs", k) if k.starts_with("kinds:") => {
+                    let v: Vec<u32> = k[6..].split(',').filter_map(|x| x.parse().ok()).collect();
+                    (v.len() == 4).then(|| {
+                        crate::rr_convert::source(crate::rr_convert::Kinds { oct24: v[0] != 0, rough_channel: v[1], gloss: v[2] != 0, specular: v[3] })
+                    })
+                }
                 ("mvfg.rs", pass) if pass.starts_with("pass:") => pass[5..].parse().ok().map(crate::mvfg::source),
                 _ => hlsl(file, name).map(str::to_owned),
             };
@@ -109,6 +116,35 @@ pub const UICOLOUR_MERGE_CS: ShaderCode<'static> = ShaderCode {
     dxil: include_bytes!("../shaders/uicolour_merge_cs.dxbc"),
     spirv: include_bytes!("../shaders/uicolour_merge_cs.spv"),
 };
+
+/// RR guide conversion by `Kinds::index` (oct24, rough channel 0/3, gloss,
+/// specular 0-2): t0-t4, u0-u3, 64 push bytes.
+pub const RR_CONVERT_CS: [ShaderCode<'static>; 24] = [
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_0000_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_0000_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_0001_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_0001_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_0002_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_0002_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_0010_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_0010_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_0011_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_0011_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_0012_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_0012_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_0300_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_0300_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_0301_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_0301_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_0302_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_0302_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_0310_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_0310_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_0311_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_0311_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_0312_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_0312_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_1000_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_1000_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_1001_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_1001_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_1002_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_1002_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_1010_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_1010_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_1011_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_1011_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_1012_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_1012_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_1300_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_1300_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_1301_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_1301_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_1302_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_1302_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_1310_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_1310_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_1311_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_1311_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/rr_convert_1312_cs.dxbc"), spirv: include_bytes!("../shaders/rr_convert_1312_cs.spv") },
+];
 
 #[cfg(test)]
 mod tests {
