@@ -5,16 +5,19 @@
 //! In a window of frames (from `LARP_TUNE_FRAME=<n>`, or the next look
 //! after a file named `arm` appears in the pack's folder, for
 //! `LARP_TUNE_SPAN` frames, default 8), each of the title's dispatches
-//! whose program the pack lists is run again on its own list, right where
-//! the title recorded it: with the title's root arguments, tables and
-//! shape as the bind left them, once per pipeline (the live one as the
-//! reference, then each variant, made from the live pipeline's root
-//! signature with only the bytecode changed), in rounds (`LARP_TUNE_WARM`
+//! whose program the pack lists, and each vertex and pixel draw whose pixel
+//! program it lists, is run again on its own list, right where the title
+//! recorded it: with the title's root arguments, tables, targets and shape
+//! as the bind left them, once per pipeline (the live one as the
+//! reference, then each variant: a dispatch's made from the live root
+//! signature with only the bytecode changed, a draw's from the title's
+//! pipeline state with only the pixel program changed; vertex and mesh
+//! programs are never swapped, and mesh pipelines are not timed yet), in rounds (`LARP_TUNE_WARM`
 //! warm-up rounds, default 1, then `LARP_TUNE_REPS`, default 5), each run
 //! bracketed by two timestamps. Before the runs every byte the command may
 //! write (the frame tape's write set, `crate::draw::State::tape_cmd`: its
 //! buffer views' bytes on their host copies, the subresources its texture
-//! views write) is copied aside; before each run and after the last it is
+//! views, render target views and writing depth view write) is copied aside; before each run and after the last it is
 //! copied back, and after each run what it wrote is copied to a read-back
 //! buffer and hashed once the list has run, so each variant's output is
 //! compared with the reference's of the same round on the frame's own
