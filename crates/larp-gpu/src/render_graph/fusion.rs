@@ -415,7 +415,7 @@ pub(crate) fn refusal_with(p: &Program, cs: &ComputeIo, buffer_loads: bool) -> R
                     }
                 }
                 Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => {
-                    if i.reads.iter().any(|r| masks.contains(&r.1)) && !MASK_FLOW.contains(&name) {
+                    if i.reads.iter().any(|r| masks.contains(&r.1)) && !flows(i, &masks) {
                         return Err((Refusal::Lanes, name));
                     }
                 }
@@ -486,6 +486,16 @@ const MASK_FLOW: [&str; 24] = [
     "s_wqm_b64",
 ];
 
+/// Whether scalar instruction `i` only moves or combines lane masks
+/// ([`MASK_FLOW`]), or picks one by a condition no mask made
+/// (`s_cselect_b32 s5, exec_lo, 0` after a compare of scalars: the
+/// compiler's lane mask of a uniform condition).
+fn flows(i: &Inst, masks: &std::collections::HashSet<Value>) -> bool {
+    let name = i.name();
+    MASK_FLOW.contains(&name)
+        || name.starts_with("s_cselect_b") && i.read(Reg::Scc).is_some_and(|scc| !masks.contains(&scc))
+}
+
 /// The values that hold lane masks or come of them: EXEC and VCC as
 /// anything writes them, a compare's lanes, and what masks make through
 /// [`MASK_FLOW`] (SCC among them, which a branch then reads).
@@ -499,7 +509,7 @@ fn masks(p: &Program) -> std::collections::HashSet<Value> {
         for i in p.blocks.iter().flat_map(|b| &b.insts) {
             let name = i.name();
             let compare = name.starts_with("v_cmp");
-            let flows = MASK_FLOW.contains(&name) && i.reads.iter().any(|r| out.contains(&r.1));
+            let flows = flows(i, &out) && i.reads.iter().any(|r| out.contains(&r.1));
             for &(reg, v) in &i.writes {
                 if lane_regs.contains(&reg) || (compare && !matches!(reg, Reg::V(_))) || flows {
                     out.insert(v);

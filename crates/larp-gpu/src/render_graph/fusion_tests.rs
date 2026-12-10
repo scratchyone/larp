@@ -237,3 +237,24 @@ fn buffer_loads_pass_only_when_asked() {
     assert_eq!(pointwise(&p, &io(EIGHT)), Err(Refusal::Memory));
     assert_eq!(refusal_with(&p, &io(EIGHT), true), Ok(()));
 }
+
+#[test]
+fn a_mask_of_a_uniform_condition_is_no_vote() {
+    let s_cmp_eq_s0_0 = 0xBF00_0000 | 6 << 16 | 128 << 8;
+    let s_cselect_exec = 0x8000_0000 | 0xa << 23 | 5 << 16 | 128 << 8 | 126;
+    let s_and_vcc = 0x8000_0000 | 0xe << 23 | 106 << 16 | 5 << 8 | 126;
+    assert_eq!(
+        text(&[s_cmp_eq_s0_0, s_cselect_exec, s_and_vcc]),
+        ["s_cmp_eq_u32 s0, 0", "s_cselect_b32 s5, exec_lo, 0", "s_and_b32 vcc_lo, exec_lo, s5"]
+    );
+    let mut w = copy(3);
+    w.extend([s_cmp_eq_s0_0, s_cselect_exec, s_and_vcc]);
+    assert_eq!(pointwise(&program(&w), &io(EIGHT)), Ok(()));
+    // Whether any lane has VCC, made a value: a vote.
+    let s_and_any = 0x8000_0000 | 0xe << 23 | 6 << 16 | 106 << 8 | 126;
+    let s_cselect_all = 0x8000_0000 | 0xa << 23 | 5 << 16 | 128 << 8 | 193;
+    assert_eq!(text(&[s_and_any, s_cselect_all]), ["s_and_b32 s6, exec_lo, vcc_lo", "s_cselect_b32 s5, -1, 0"]);
+    let mut w = copy(3);
+    w.extend([s_and_any, s_cselect_all]);
+    assert_eq!(pointwise(&program(&w), &io(EIGHT)), Err(Refusal::Lanes));
+}
