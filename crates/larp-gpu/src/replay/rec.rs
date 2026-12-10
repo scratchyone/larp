@@ -1,0 +1,297 @@
+//! The capture's record stream: one file of records, in the order calls
+//! returned across all threads, each a call of the title's on one of our
+//! objects (table and slot, its arguments with what they point at, its
+//! results) or an event (title memory written, a frame presented, the
+//! window opened).
+//!
+//! A record: `len: u32` (of what follows), `seq: u64`, `thread: u32`,
+//! `table: u8`, `slot: u16`, then the payload. Tables are [`T_DEVICE`] ..;
+//! [`T_EVENT`] marks an event, whose slot says which ([`Ev`]).
+
+use std::io::Write;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The file's first bytes.
+pub const MAGIC: &[u8; 8] = b"LARPRP01";
+
+/// The record header's size after `len`.
+pub const HEADER: usize = 8 + 4 + 1 + 2;
+
+pub const T_DEVICE: u8 = 0;
+pub const T_LIST: u8 = 1;
+pub const T_NEWER_LIST: u8 = 2;
+pub const T_ALLOCATOR: u8 = 3;
+pub const T_QUEUE: u8 = 4;
+pub const T_NEWER_QUEUE: u8 = 5;
+pub const T_FENCE: u8 = 6;
+pub const T_DESCRIPTOR_HEAP: u8 = 7;
+pub const T_HEAP: u8 = 8;
+pub const T_RESOURCE: u8 = 9;
+pub const T_PIPELINE: u8 = 10;
+pub const T_ROOT: u8 = 11;
+pub const T_QUERY: u8 = 12;
+pub const T_SIGNATURE: u8 = 13;
+pub const TABLES: usize = 14;
+/// The table byte of events.
+pub const T_EVENT: u8 = 255;
+
+/// Events: the slot of a [`T_EVENT`] record.
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ev {
+    /// The capture's facts: payload is UTF-8 `key=value` lines.
+    Meta = 1,
+    /// Title memory as the title left it: `address: u64`, `len: u32`, bytes.
+    Memory = 2,
+    /// A frame was presented: `frame: u64`.
+    Frame = 3,
+    /// The window of fully played frames starts here: `frame: u64`.
+    Window = 4,
+    /// A block of memory this layer gave out: `address: u64`, `len: u64`,
+    /// `why: u8` (the next creation record's memory).
+    Block = 5,
+    /// The runtime reserved title memory (`crate::regions::reserved`):
+    /// `base: u64, len: u64, kind: u32, flags: u64, protect: u32, placed: u8`.
+    Reserved = 6,
+    /// The runtime remapped title memory (`crate::title_memory_remapped`):
+    /// `at: u64, len: u64`.
+    Remapped = 7,
+    /// The capture ends.
+    End = 8,
+    /// A frame's oracle: `frame: u64`, then `(kind u16, address u64, sub
+    /// u32, blake3 [u8; 32])` items to the end.
+    Oracle = 9,
+    /// The device was made: `address: u64`, `version: u32`, `newer: u8`.
+    Device = 10,
+}
+
+struct Out {
+    file: std::io::BufWriter<std::fs::File>,
+    seq: u64,
+    bytes: u64,
+}
+
+static OUT: Mutex<Option<Out>> = Mutex::new(None);
+static THREADS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static THREAD: u32 = THREADS.fetch_add(1, Ordering::Relaxed) as u32;
+}
+
+/// Opens the stream at `path`.
+pub fn open(path: &std::path::Path) -> std::io::Result<()> {
+    let mut file = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(path)?);
+    file.write_all(MAGIC)?;
+    *OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Out { file, seq: 0, bytes: 8 });
+    Ok(())
+}
+
+/// Flushes and closes the stream; the bytes written.
+pub fn close() -> u64 {
+    let mut out = OUT.lock().unwrap_or_else(|e| e.into_inner());
+    match out.take() {
+        Some(mut o) => {
+            let _ = o.file.flush();
+            o.bytes
+        }
+        None => 0,
+    }
+}
+
+/// Bytes written so far.
+pub fn written() -> u64 {
+    OUT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |o| o.bytes)
+}
+
+/// A record being built.
+pub struct Rec {
+    buf: Vec<u8>,
+}
+
+impl Rec {
+    pub fn new(table: u8, slot: u16) -> Rec {
+        let mut buf = Vec::with_capacity(96);
+        buf.extend_from_slice(&[0; 4 + 8]);
+        buf.extend_from_slice(&THREAD.with(|t| *t).to_le_bytes());
+        buf.push(table);
+        buf.extend_from_slice(&slot.to_le_bytes());
+        Rec { buf }
+    }
+
+    pub fn event(ev: Ev) -> Rec {
+        Rec::new(T_EVENT, ev as u16)
+    }
+
+    /// A value's bytes as they are.
+    #[inline]
+    pub fn v<T: Copy>(&mut self, x: T) -> &mut Self {
+        // SAFETY: plain data read as bytes.
+        let bytes = unsafe { std::slice::from_raw_parts((&raw const x).cast::<u8>(), size_of::<T>()) };
+        self.buf.extend_from_slice(bytes);
+        self
+    }
+
+    /// A pointer's value (an object, an address).
+    #[inline]
+    pub fn p<T>(&mut self, p: *const T) -> &mut Self {
+        self.v(p as u64)
+    }
+
+    /// `n` bytes at `p`, or a null: `present: u8`, then `len: u32` and the
+    /// bytes.
+    pub fn bytes(&mut self, p: *const u8, n: usize) -> &mut Self {
+        if p.is_null() {
+            self.buf.push(0);
+            return self;
+        }
+        self.buf.push(1);
+        self.buf.extend_from_slice(&(n as u32).to_le_bytes());
+        // SAFETY: the caller's pointer holds `n` bytes.
+        self.buf.extend_from_slice(unsafe { std::slice::from_raw_parts(p, n) });
+        self
+    }
+
+    /// Raw bytes appended (no length).
+    pub fn raw(&mut self, b: &[u8]) -> &mut Self {
+        self.buf.extend_from_slice(b);
+        self
+    }
+
+    /// Writes the record into the stream (dropped if none is open).
+    pub fn finish(mut self) {
+        let len = (self.buf.len() - 4) as u32;
+        self.buf[..4].copy_from_slice(&len.to_le_bytes());
+        let mut out = OUT.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(o) = out.as_mut() else { return };
+        self.buf[4..12].copy_from_slice(&o.seq.to_le_bytes());
+        o.seq += 1;
+        o.bytes += self.buf.len() as u64;
+        if let Err(e) = o.file.write_all(&self.buf) {
+            tracing::error!(%e, "replay capture: the stream could not be written; the capture ends");
+            *out = None;
+            super::stop_capturing();
+        }
+    }
+}
+
+/// One record read back.
+pub struct Record<'a> {
+    pub seq: u64,
+    pub thread: u32,
+    pub table: u8,
+    pub slot: u16,
+    pub payload: &'a [u8],
+}
+
+/// The records of a stream in memory, in order.
+pub fn records(stream: &[u8]) -> anyhow::Result<Vec<Record<'_>>> {
+    anyhow::ensure!(stream.len() >= 8 && &stream[..8] == MAGIC, "not a replay capture stream");
+    let mut at = 8;
+    let mut out = Vec::new();
+    while at + 4 <= stream.len() {
+        let len = u32::from_le_bytes(stream[at..at + 4].try_into()?) as usize;
+        let body = stream.get(at + 4..at + 4 + len).ok_or_else(|| anyhow::anyhow!("a record runs past the end at {at}"))?;
+        anyhow::ensure!(body.len() >= HEADER, "a record shorter than its header at {at}");
+        out.push(Record {
+            seq: u64::from_le_bytes(body[..8].try_into()?),
+            thread: u32::from_le_bytes(body[8..12].try_into()?),
+            table: body[12],
+            slot: u16::from_le_bytes(body[13..15].try_into()?),
+            payload: &body[HEADER..],
+        });
+        at += 4 + len;
+    }
+    Ok(out)
+}
+
+/// Reads a record's payload back, keeping what pointers point at alive
+/// for the call.
+pub struct Rd<'a> {
+    b: &'a [u8],
+    at: usize,
+    /// Copies the call's pointers point into (16-byte aligned).
+    pub keep: Vec<Vec<u128>>,
+}
+
+impl<'a> Rd<'a> {
+    pub fn new(b: &'a [u8]) -> Rd<'a> {
+        Rd { b, at: 0, keep: Vec::new() }
+    }
+
+    pub fn left(&self) -> &'a [u8] {
+        &self.b[self.at..]
+    }
+
+    #[inline]
+    pub fn v<T: Copy>(&mut self) -> T {
+        let n = size_of::<T>();
+        let s = &self.b[self.at..self.at + n];
+        self.at += n;
+        // SAFETY: `n` bytes of a plain value.
+        unsafe { s.as_ptr().cast::<T>().read_unaligned() }
+    }
+
+    /// A pointer's value as recorded.
+    pub fn p(&mut self) -> u64 {
+        self.v::<u64>()
+    }
+
+    /// An object of the run, as the player's.
+    pub fn obj(&mut self) -> crate::object::This {
+        let run = self.p();
+        super::object(run).unwrap_or_else(|| {
+            super::play::missing_object(run);
+            std::ptr::null()
+        })
+    }
+
+    /// Bytes recorded with [`Rec::bytes`]: a pointer to a copy (null for a
+    /// null), and the length.
+    pub fn bytes(&mut self) -> (*mut u8, usize) {
+        let present: u8 = self.v();
+        if present == 0 {
+            return (std::ptr::null_mut(), 0);
+        }
+        let n = self.v::<u32>() as usize;
+        let s = &self.b[self.at..self.at + n];
+        self.at += n;
+        let mut copy = vec![0u128; n.div_ceil(16).max(1)];
+        let p = copy.as_mut_ptr().cast::<u8>();
+        // SAFETY: the copy holds at least `n` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), p, n) };
+        self.keep.push(copy);
+        (p, n)
+    }
+
+    /// Bytes as [`Rd::bytes`] whose 8-byte words at `offsets` (within each
+    /// `stride` bytes) are objects of the run, put as the player's.
+    pub fn bytes_objs(&mut self, stride: usize, offsets: &[usize]) -> *mut u8 {
+        let (p, n) = self.bytes();
+        if !p.is_null() && stride > 0 {
+            for item in 0..n / stride {
+                for &o in offsets {
+                    // SAFETY: inside the copy.
+                    let w = unsafe { p.add(item * stride + o).cast::<u64>() };
+                    // SAFETY: as above.
+                    let run = unsafe { w.read_unaligned() };
+                    let ours = super::object(run).unwrap_or_else(|| {
+                        super::play::missing_object(run);
+                        std::ptr::null()
+                    });
+                    // SAFETY: as above.
+                    unsafe { w.write_unaligned(ours as u64) };
+                }
+            }
+        }
+        p
+    }
+
+    /// Room for an out value the call writes.
+    pub fn room(&mut self, n: usize) -> *mut u8 {
+        let mut copy = vec![0u128; n.div_ceil(16).max(1)];
+        let p = copy.as_mut_ptr().cast::<u8>();
+        self.keep.push(copy);
+        p
+    }
+}

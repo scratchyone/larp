@@ -131,6 +131,7 @@ pub extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    crate::replay::init();
     if parameters.is_null() || iid.is_null() {
         return E_INVALIDARG;
     }
@@ -153,6 +154,7 @@ pub extern "system" fn create(
     if *iid == LEVEL_IIDS[8] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    crate::replay::device_made(device(), version, newer());
     object::answer(object::DEVICE, iid, Some(device()), out)
 }
 
@@ -163,6 +165,12 @@ pub extern "system" fn create(
 /// we have (the title, April 2026, versus Minecraft, March 2022);
 /// look for a better one if a title breaks the rule.
 static NEWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The interface id the device is made as: the first, or the newest level
+/// (the replay player makes the device as the run did).
+pub(crate) fn creation_iid(newer: bool) -> Iid {
+    if newer { LEVEL_IIDS[8] } else { IID }
+}
 
 pub(crate) fn newer() -> bool {
     NEWER.load(std::sync::atomic::Ordering::Relaxed)
@@ -363,7 +371,7 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
 /// 1, 2, 9 (0x298-0x3a0, the console's own among them), then those of
 /// `ID3D12Device9` to `ID3D12Device11`, whose console layout is unknown.
 /// Every slot exists so that a call to one we have not written logs it.
-static FUNCTIONS: Table<160> = {
+pub(crate) static FUNCTIONS: Table<160> = {
     let mut f = object::d3d12_object(object::missing_table::<{ object::DEVICE }, 160>());
     f[0] = query_interface as *const (); // 0x00
     f[7] = node_count as *const (); // 0x38
@@ -416,5 +424,5 @@ static FUNCTIONS: Table<160> = {
     f[108] = resource::allocation_info2 as *const (); // 0x360
     f[127] = resource::create_committed3 as *const (); // 0x3f8
     f[133] = resource::create_at_address as *const (); // 0x428
-    Table(f)
+    Table::new(f)
 };

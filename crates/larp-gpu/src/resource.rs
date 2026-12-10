@@ -1070,6 +1070,10 @@ pub(crate) struct Memory {
     attributes: Option<u64>,
 }
 
+/// `Memory::attributes` of a block the replay player placed at the run's
+/// address (`crate::replay::forced_address`): not freed.
+const PLAYER_MEMORY: u64 = u64::MAX;
+
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 pub type FreeRoutine = extern "system" fn(*mut c_void, u64);
 static ALLOCATOR: std::sync::OnceLock<(AllocRoutine, FreeRoutine)> = std::sync::OnceLock::new();
@@ -1105,6 +1109,9 @@ impl Memory {
         let Some(&(alloc, _)) = ALLOCATOR.get() else {
             return Memory::new(info);
         };
+        if crate::replay::replaying() {
+            return Memory::new(info);
+        }
         let layout = Layout::from_size_align(info.size as usize, info.alignment as usize)
             .map_err(|_| E_INVALIDARG)?;
         let attributes = resource_attributes(info, heap_kind);
@@ -1112,6 +1119,7 @@ impl Memory {
             NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
         // SAFETY: the allocator handed out `size` bytes.
         unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
+        crate::replay::mem::block_given(ptr.as_ptr() as usize, layout.size(), 0);
         Ok(Memory {
             ptr,
             layout,
@@ -1135,8 +1143,13 @@ impl Memory {
             .filter(|&(size, _)| size > 0)
             .and_then(|(size, align)| Layout::from_size_align(size, align).ok())
             .ok_or(E_INVALIDARG)?;
+        if let Some((at, _)) = crate::replay::forced_address() {
+            let ptr = NonNull::new(crate::replay::play::commit(at, layout.size())).ok_or(E_OUTOFMEMORY)?;
+            return Ok(Memory { ptr, layout, attributes: Some(PLAYER_MEMORY) });
+        }
         // SAFETY: the size is non-zero.
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
+        crate::replay::mem::block_given(ptr.as_ptr() as usize, layout.size(), 0);
         // The big ones are named in the log: the memory line counts our own
         // allocations by size, and these are the title's memory given out
         // of ours (a heap it made through the device, a descriptor heap).
@@ -1153,6 +1166,12 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        crate::replay::mem::block_freed(self.ptr.as_ptr() as usize);
+        if self.attributes == Some(PLAYER_MEMORY) {
+            // The player's memory at the run's address: it stays committed
+            // for the run's next block there.
+            return;
+        }
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
             // SAFETY: allocated in `new` with this layout.
@@ -2311,7 +2330,7 @@ pub(crate) fn held_texture(address: usize) -> Option<Held> {
 /// Whether `this` is one of our resources (a pointer the title hands back).
 pub(crate) fn is_resource(this: This) -> bool {
     // SAFETY: the caller's pointer is an object of ours or null.
-    !this.is_null() && unsafe { (*this).table() } == RESOURCE_FUNCTIONS.0.as_ptr()
+    !this.is_null() && unsafe { (*this).table() } == RESOURCE_FUNCTIONS.ptr()
 }
 
 /// The host's description of the texture the title describes with `desc`:
@@ -3683,18 +3702,18 @@ extern "system" fn heap_properties(
 }
 
 /// IUnknown 3, object 4, device child 1, heap 1.
-static HEAP_FUNCTIONS: Table<24> = {
+pub(crate) static HEAP_FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<HEAP, 24>());
     f[0] = heap_query as *const ();
     f[2] = heap_release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
     f[8] = heap_desc as *const (); // 0x40
-    Table(f)
+    Table::new(f)
 };
 
 /// IUnknown 3, object 4, device child 1, resource 10 (7 as on PC, then 3
 /// console ones).
-static RESOURCE_FUNCTIONS: Table<32> = {
+pub(crate) static RESOURCE_FUNCTIONS: Table<32> = {
     let mut f = object::d3d12_object(object::missing_table::<RESOURCE, 32>());
     f[0] = resource_query as *const ();
     f[2] = resource_release as *const ();
@@ -3704,7 +3723,7 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[10] = resource_desc as *const (); // 0x50
     f[11] = gpu_address as *const (); // 0x58
     f[14] = heap_properties as *const (); // 0x70
-    Table(f)
+    Table::new(f)
 };
 
 #[cfg(test)]

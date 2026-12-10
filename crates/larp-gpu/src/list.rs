@@ -449,7 +449,7 @@ pub(crate) fn with_recording<R>(
     // SAFETY: the title passes a command list, ours or not: an object whose first field is
     // its function table.
     let table = unsafe { this.cast::<*const ()>().read() };
-    if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
+    if table != LIST_FUNCTIONS.ptr().cast() && table != NEWER_LIST_FUNCTIONS.ptr().cast() {
         return None;
     }
     // Work of the layer's own in the middle of the list: never in a span.
@@ -2375,14 +2375,14 @@ extern "system" fn resolve_queries(
 }
 
 /// IUnknown 3, object 4, device child 1, allocator 2.
-static ALLOCATOR_FUNCTIONS: Table<24> = {
+pub(crate) static ALLOCATOR_FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<ALLOCATOR, 24>());
     f[0] = allocator_query as *const ();
     f[2] = allocator_release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
     f[8] = allocator_reset as *const (); // 0x40
     f[9] = object::ignore as *const (); // 0x48 allocation callback
-    Table(f)
+    Table::new(f)
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
@@ -2451,10 +2451,16 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     if this.is_null() || !align.is_power_of_two() {
         return std::ptr::null_mut();
     }
-    let mut block = vec![0u8; len];
-    let start = block.as_mut_ptr();
-    // SAFETY: the offset is below `align`, so `size` bytes fit after it.
-    let at = unsafe { start.add(start.align_offset(align)) };
+    let mut block = Vec::new();
+    let at = if let Some((forced, _)) = crate::replay::forced_address() {
+        // The player: the run's address (memory the player keeps).
+        crate::replay::play::commit(forced, size as usize)
+    } else {
+        block = vec![0u8; len];
+        let start = block.as_mut_ptr();
+        // SAFETY: the offset is below `align`, so `size` bytes fit after it.
+        unsafe { start.add(start.align_offset(align)) }
+    };
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     // Moving the vector keeps its heap block where it is.
@@ -3410,8 +3416,8 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 
 /// Every slot up to the limit exists and logs, for the methods newer
 /// titles add.
-static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
-static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+pub(crate) static LIST_FUNCTIONS: Table<160> = Table::new(list_table(false));
+pub(crate) static NEWER_LIST_FUNCTIONS: Table<160> = Table::new(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;

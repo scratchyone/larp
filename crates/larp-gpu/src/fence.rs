@@ -288,7 +288,7 @@ extern "system" fn gpu_address(this: This) -> u64 {
 
 /// IUnknown 3, object 4, device child 1, fence 3, fence 1 (2, a console
 /// one among them).
-static FUNCTIONS: Table<24> = {
+pub(crate) static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<FENCE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
@@ -298,7 +298,7 @@ static FUNCTIONS: Table<24> = {
     f[10] = signal as *const (); // 0x50
     f[11] = creation_flags as *const (); // 0x58
     f[12] = gpu_address as *const (); // 0x60
-    Table(f)
+    Table::new(f)
 };
 
 #[cfg(test)]
