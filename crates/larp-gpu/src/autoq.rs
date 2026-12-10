@@ -31,6 +31,11 @@ pub struct Sample {
     pub busy_ms: f64,
     /// The world was upscaled in the interval (it was drawn).
     pub world: bool,
+    /// Pipelines were queued and not made at the present (the frame line's
+    /// "being made"): the frame may
+    /// have waited for one or dropped draws, so it says little of the
+    /// scene's card cost (SCR-1707's in-play compiles).
+    pub pipelines: bool,
 }
 
 struct Last {
@@ -78,6 +83,7 @@ pub(crate) fn presented() {
             interval_ms: interval_us as f64 / 1000.0,
             busy_ms: (interval_us - idle) as f64 / 1000.0,
             world: upscaled != l.upscaled,
+            pipelines: crate::pipeline::making() > 0,
         };
         let mut samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
         if samples.len() == KEEP {

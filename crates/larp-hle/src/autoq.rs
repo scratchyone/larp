@@ -186,6 +186,11 @@ pub fn tick(player: impl Fn(&str) -> Option<f64>, menu_open: bool) -> Vec<Give> 
             gives.extend(p.frame(&f, moment, larp_gpu::dlss::frame_resets()));
             continue;
         }
+        // A frame with pipelines in the making is no measure of the scene
+        // (a wait, dropped draws, the workers' CPU): not counted.
+        if f.pipelines {
+            continue;
+        }
         let frame = Frame {
             interval_ms: f.interval_ms,
             busy_ms: f.busy_ms,
@@ -367,6 +372,7 @@ mod probe {
         busy: Vec<f64>,
         worst: f64,
         resets_at_switch: u64,
+        piped: u32,
         done: bool,
     }
 
@@ -380,7 +386,7 @@ mod probe {
                 SETTLE
             );
             println!(
-                "autoq probe,key,from,to,switch,side,mean_busy_ms,p95_busy_ms,worst_interval_after_ms,frame_resets"
+                "autoq probe,key,from,to,switch,side,mean_busy_ms,p95_busy_ms,worst_interval_after_ms,frame_resets,frames_with_pipelines_queued"
             );
             Self {
                 frames: 0,
@@ -391,6 +397,7 @@ mod probe {
                 busy: Vec::new(),
                 worst: 0.0,
                 resets_at_switch: 0,
+                piped: 0,
                 done: false,
             }
         }
@@ -412,6 +419,7 @@ mod probe {
                 return self.switch_to(resets);
             }
             self.since += 1;
+            self.piped += u32::from(f.pipelines);
             if self.since <= HITCH_WINDOW {
                 self.worst = self.worst.max(f.interval_ms);
             }
@@ -462,6 +470,7 @@ mod probe {
             self.busy.clear();
             self.worst = 0.0;
             self.resets_at_switch = resets;
+            self.piped = 0;
             gives
         }
 
@@ -476,13 +485,14 @@ mod probe {
                 .unwrap_or(0.0);
             let side = if self.switch % 2 == 0 { "low" } else { "high" };
             println!(
-                "autoq probe,{},{},{},{},{side},{mean:.2},{p95:.2},{:.1},{}",
+                "autoq probe,{},{},{},{},{side},{mean:.2},{p95:.2},{:.1},{},{}",
                 k.key,
                 k.levels[self.step],
                 k.levels[self.step + 1],
                 self.switch,
                 self.worst,
-                resets - self.resets_at_switch
+                resets - self.resets_at_switch,
+                self.piped
             );
         }
     }
