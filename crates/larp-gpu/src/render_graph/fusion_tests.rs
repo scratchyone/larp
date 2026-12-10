@@ -225,3 +225,15 @@ fn scalar_stores_and_first_lanes() {
     w.push(v_readfirstlane(9, 0));
     assert_eq!(pointwise(&program(&w), &io(EIGHT)), Err(Refusal::Lanes));
 }
+
+#[test]
+fn buffer_loads_pass_only_when_asked() {
+    // buffer_load_dword v5, v2, s[8:11], 0 offen
+    let load = [0x38 << 26 | 0x0C << 18 | 1 << 12, 0x80 << 24 | 2 << 16 | 5 << 8 | 2];
+    assert_eq!(text(&load), ["buffer_load_dword v5, v2, s[8:11], 0 offen"]);
+    let mut w = copy(3);
+    w.extend(load);
+    let p = program(&w);
+    assert_eq!(pointwise(&p, &io(EIGHT)), Err(Refusal::Memory));
+    assert_eq!(refusal_with(&p, &io(EIGHT), true), Ok(()));
+}

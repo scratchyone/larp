@@ -359,6 +359,13 @@ pub(crate) fn pointwise(p: &Program, cs: &ComputeIo) -> Result<(), Refusal> {
 
 /// [`pointwise`], with the name of the first instruction that refuses.
 pub(crate) fn refusal(p: &Program, cs: &ComputeIo) -> Result<(), (Refusal, &'static str)> {
+    refusal_with(p, cs, false)
+}
+
+/// [`refusal`]; with `buffer_loads`, loads of buffer memory pass: the
+/// caller is to show at run time that they read nothing the other program
+/// of the pair writes (the census's measure of that further class).
+pub(crate) fn refusal_with(p: &Program, cs: &ComputeIo, buffer_loads: bool) -> Result<(), (Refusal, &'static str)> {
     let mut f = Follow::new(p, cs);
     let masks = masks(p);
     for b in &p.blocks {
@@ -375,6 +382,7 @@ pub(crate) fn refusal(p: &Program, cs: &ComputeIo) -> Result<(), (Refusal, &'sta
                     return Err((Refusal::Memory, name));
                 }
                 Encoding::Ds => return Err((Refusal::Shared, name)),
+                Encoding::Mubuf | Encoding::Mtbuf if buffer_loads && name.starts_with("buffer_load") && !name.contains("lds") => {}
                 Encoding::Mubuf | Encoding::Mtbuf | Encoding::Flat | Encoding::Global => {
                     return Err((Refusal::Memory, name));
                 }
