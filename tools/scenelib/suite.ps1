@@ -7,7 +7,7 @@
 .DESCRIPTION
   Windows PowerShell 5.1, on windy, from the batch runner only (HOME-1557):
     powershell -NoProfile -ExecutionPolicy Bypass -File tools\scenelib\suite.ps1 -Mode integration -Boot boot.json [-Batch 1]
-    powershell -NoProfile -ExecutionPolicy Bypass -File tools\scenelib\suite.ps1 -Mode capture -Boot boot.json [-Scenes city_day,marina_water]
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools\scenelib\suite.ps1 -Mode capture -Boot boot.json [-Scenes city_day,marina_water] [-OneBoot]
 
   boot.json says how this machine boots the game (the runner's normal batch
   boot; the DLL under test is the larp_engine.dll beside the exe):
@@ -37,9 +37,12 @@
     LARP_REPLAY_AFTER=<capture_frames>, LARP_REPLAY_ORACLE=<oracle>; stops
     the boot at `replay capture: done`, then (unless -NoReplay) plays it
     trimmed with LARP_REPLAY_VERIFY=1 from <root>\bin (a copy of the exe and
-    the DLL) and scenelib.py judges it. A PASS becomes the scene's current
-    capture and the captures it supersedes are deleted; a FAIL keeps its
-    logs and summaries only.
+    the DLL) and scenelib.py judges it. With -OneBoot every scene is a
+    window of one capture boot (LARP_REPLAY_WINDOWS=<n>, each armed by the
+    next scene's route start; card-<n>.pack) and each window is played on
+    its own (LARP_REPLAY_WINDOW_INDEX). A PASS becomes the scene's current
+    capture; a capture folder's payload is deleted once no current scene
+    is in it (logs and summaries stay).
 
   Early stops (exact PID only): a log line matching log_checks.stop, a scene
   over its time (limits), the capture over limits.capture_bytes or its
@@ -60,6 +63,7 @@ param(
     [string]$Baseline,
     [switch]$Accept,
     [switch]$NoReplay,
+    [switch]$OneBoot,
     [switch]$DryRun,
     [string]$Python
 )
@@ -381,54 +385,96 @@ function Remove-Payload([string]$dir) {
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
-function Invoke-Prune([int64]$need) {
-    # Superseded captures go first (oldest first), until the library and
-    # the drive have room for one more capture.
-    $ix = Read-Index
-    $old = @($ix.captures | Where-Object { -not $_.current -and -not $_.pruned } | Sort-Object stamp)
-    foreach ($c in $old) {
-        $lib = Get-DirBytes (Join-Path $Root 'captures')
-        if ($lib + $need -le $libraryBytes -and (Get-FreeBytes $Root) - $need -ge $freeFloor) { break }
-        Remove-Payload $c.dir
-        $c | Add-Member -NotePropertyName pruned -NotePropertyValue $true -Force
-        Say "pruned $($c.dir)"
+function Remove-Unused($ix) {
+    # A capture folder's payload goes once no scene's current capture is in it.
+    foreach ($c in @($ix.captures | Where-Object { -not $_.current -and -not (Get-Field $_ 'pruned' $false) })) {
+        $inUse = @($ix.captures | Where-Object { $_.current -and $_.dir -eq $c.dir }).Count
+        if ($inUse -eq 0) {
+            Remove-Payload $c.dir
+            Say "pruned $($c.dir)"
+        }
+        $c | Add-Member -NotePropertyName pruned -NotePropertyValue ($inUse -eq 0) -Force
     }
-    Write-Index $ix
+}
+
+function Test-Room([int64]$need) {
     $lib = Get-DirBytes (Join-Path $Root 'captures')
     if ($lib + $need -gt $libraryBytes) { return "library over budget ($lib + $need > $libraryBytes bytes)" }
-    if ((Get-FreeBytes $Root) - $need -lt $freeFloor) { return "drive free under the floor with one more capture" }
+    if ((Get-FreeBytes $Root) - $need -lt $freeFloor) { return 'drive free under the floor with one more capture' }
     return $null
 }
 
-# The replay's bin: a copy of the exe and this DLL (as RUN.md's scratch bin).
+function Invoke-Replay([string]$capDir, [string]$repDir, $index) {
+    # The trimmed, verified play of one window, from <root>\bin.
+    New-Item -ItemType Directory -Force -Path $replayBin, $repDir | Out-Null
+    $binDll = Join-Path $replayBin 'larp_engine.dll'
+    if (-not (Test-Path -LiteralPath $binDll) -or (Get-Sha256 $binDll) -ne $dllSha) {
+        Copy-Item -LiteralPath $exe -Destination (Join-Path $replayBin 'larp.exe') -Force
+        Copy-Item -LiteralPath $dll -Destination $binDll -Force
+    }
+    $renv = [ordered]@{}
+    foreach ($k in $bootEnv.Keys) { $renv[$k] = $bootEnv[$k] }
+    $renv['LARP_REPLAY_TRIM'] = '1'
+    $renv['LARP_REPLAY_VERIFY'] = '1'
+    if ($null -ne $index) { $renv['LARP_REPLAY_WINDOW_INDEX'] = [string]$index }
+    $renv['LARP_CAPTURE'] = Join-Path $repDir 'png'
+    if (-not $renv.Contains('LARP_SHADER_REPLACE') -and (Test-Path -LiteralPath (Join-Path $exeDir 'shader-replace'))) { $renv['LARP_SHADER_REPLACE'] = Join-Path $exeDir 'shader-replace' }
+    Set-RunEnv $renv
+    $t0 = Get-Date
+    $rsp = @{ FilePath = (Join-Path $replayBin 'larp.exe'); ArgumentList = @('replay', ('"{0}"' -f $capDir), '--out', ('"{0}"' -f $repDir))
+              WorkingDirectory = $replayBin; PassThru = $true
+              RedirectStandardOutput = (Join-Path $repDir 'replay.log'); RedirectStandardError = (Join-Path $repDir 'replay.err.log') }
+    if ($PSVersionTable.PSEdition -ne 'Core' -or $IsWindows) { $rsp.WindowStyle = 'Hidden' }  # (Linux: its own tests)
+    $rp = Start-Process @rsp
+    $null = $rp.Handle
+    $how = 'exit'
+    while (-not $rp.WaitForExit(1000)) {
+        $why = Test-Stop
+        $rp.Refresh()
+        if (-not $why -and $rp.MainWindowHandle -ne [IntPtr]::Zero) { $why = 'the replay showed a window' }
+        if (-not $why -and ((Get-Date) - $t0).TotalSeconds -gt $replayLimit) { $why = 'timeout' }
+        if ($why) { Stop-Process -Id $rp.Id -Force -ErrorAction SilentlyContinue; $rp.WaitForExit(10000) | Out-Null; $how = $why; break }
+    }
+    $ended = if ($how -eq 'exit') { "exit $($rp.ExitCode)" } else { $how }
+    $wall = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
+    Say ("replay {0}{1}: {2} after {3} s" -f (Split-Path -Leaf $capDir), $(if ($null -ne $index) { " window $index" } else { '' }), $ended, $wall)
+    return @{ ended = $ended; wall_s = $wall }
+}
+
+# One capture boot: every scene of the run when -OneBoot (a window per
+# scene, LARP_REPLAY_WINDOWS), else one scene a boot.
 $replayBin = Join-Path $Root 'bin'
+$groups = New-Object System.Collections.Generic.List[object]
+if ($OneBoot) { $groups.Add([string[]]$names) } else { foreach ($n in $names) { $groups.Add([string[]]@($n)) } }
+$need = $captureBytes
 $results = @()
-foreach ($scene in $names) {
+foreach ($group in $groups) {
     $why = Test-Stop
     if ($why) { Fail $why }
-    $capDir = Join-Path $Root ('captures\{0}\{1}' -f $scene, (Get-Stamp))
-    Write-Output ("capture {0}: {1}" -f $scene, $capDir)
+    $label = if ($OneBoot) { 'batch' } else { $group[0] }
+    $capDir = Join-Path $Root ('captures\{0}\{1}' -f $label, (Get-Stamp))
+    Write-Output ("capture {0}: {1}" -f ($group -join ','), $capDir)
     if (-not $DryRun) {
-        $why = Invoke-Prune $captureBytes
-        if ($why) { Fail "capture $scene refused: $why" }
+        $why = Test-Room $need
+        if ($why) { Fail "capture refused: $why" }
         New-Item -ItemType Directory -Force -Path $capDir | Out-Null
         Copy-Item -LiteralPath $sceneFile -Destination (Join-Path $capDir 'library.ini')
     }
     $extra = [ordered]@{}
     foreach ($k in $common.Keys) { $extra[$k] = $common[$k] }
     $extra['LARP_BENCH_SCENE_FILE'] = Join-Path $capDir 'library.ini'
-    $extra['LARP_BENCHMARK'] = $scene
+    $extra['LARP_BENCHMARK'] = ($group -join ',')
     $extra['LARP_REPLAY_CAPTURE'] = $capDir
     $extra['LARP_REPLAY_LEAN'] = '1'
     $extra['LARP_REPLAY_WINDOW'] = 'route:{0}' -f $captureAt
     $extra['LARP_REPLAY_AFTER'] = [string]$captureFrames
+    if ($OneBoot) { $extra['LARP_REPLAY_WINDOWS'] = [string]$group.Count }
     if ($oracle) { $extra['LARP_REPLAY_ORACLE'] = $oracle }
     $envMap = Get-RunEnv $extra
     if ($DryRun) {
         $envMap.Keys | ForEach-Object { if ($_ -notmatch $SecretPattern) { Write-Output ("  {0}={1}" -f $_, $envMap[$_]) } }
         continue
     }
-    $script:capDone = $false
     $onLine = {
         param($line)
         if ($line -match 'bench route: [\w-]+: start \(') { $script:deadline = (Get-Date).AddSeconds($sceneLimit) }
@@ -440,73 +486,49 @@ foreach ($scene in $names) {
         if (((Get-Date) - $script:lastDiskCheck).TotalSeconds -lt 3) { return $null }
         $script:lastDiskCheck = Get-Date
         $size = Get-DirBytes $capDir
-        if ($size -gt $captureBytes) { return "disk: capture $size bytes over $captureBytes" }
+        if ($size -gt $captureBytes * $group.Count) { return "disk: capture $size bytes over $($captureBytes * $group.Count)" }
         if ((Get-FreeBytes $capDir) -lt $freeFloor) { return 'disk: drive free under the floor' }
         return $null
     }
     $r = Invoke-Boot $capDir $envMap $onLine $onTick ($bootToWorld + $sceneLimit)
-    $meta = [ordered]@{
-        mode = 'capture'; scenes = @($scene); seed = $seed; capture_at_s = $captureAt; capture_frames = $captureFrames
-        oracle = $oracle; ended = $r.ended; wall_s = $r.wall_s; pid = $r.pid; dll = $dll; dll_sha256 = $dllSha
-        env = $envMap; log_checks = $checks; replay = $false; started_by = 'tools/scenelib/suite.ps1'
-    }
-    $meta['capture_bytes'] = Get-DirBytes $capDir
-    if ($r.ended -eq 'done' -and -not $NoReplay) {
-        New-Item -ItemType Directory -Force -Path $replayBin | Out-Null
-        $binDll = Join-Path $replayBin 'larp_engine.dll'
-        if (-not (Test-Path -LiteralPath $binDll) -or (Get-Sha256 $binDll) -ne $dllSha) {
-            Copy-Item -LiteralPath $exe -Destination (Join-Path $replayBin 'larp.exe') -Force
-            Copy-Item -LiteralPath $dll -Destination $binDll -Force
-        }
-        $repDir = Join-Path $capDir 'replay'
-        New-Item -ItemType Directory -Force -Path $repDir | Out-Null
-        $renv = [ordered]@{}
-        foreach ($k in $bootEnv.Keys) { $renv[$k] = $bootEnv[$k] }
-        $renv['LARP_REPLAY_TRIM'] = '1'
-        $renv['LARP_REPLAY_VERIFY'] = '1'
-        $renv['LARP_CAPTURE'] = Join-Path $repDir 'png'
-        if (-not $renv.Contains('LARP_SHADER_REPLACE') -and (Test-Path -LiteralPath (Join-Path $exeDir 'shader-replace'))) { $renv['LARP_SHADER_REPLACE'] = Join-Path $exeDir 'shader-replace' }
-        Set-RunEnv $renv
-        $t0 = Get-Date
-        $rsp = @{ FilePath = (Join-Path $replayBin 'larp.exe'); ArgumentList = @('replay', ('"{0}"' -f $capDir), '--out', ('"{0}"' -f $repDir))
-                  WorkingDirectory = $replayBin; PassThru = $true
-                  RedirectStandardOutput = (Join-Path $repDir 'replay.log'); RedirectStandardError = (Join-Path $repDir 'replay.err.log') }
-        if ($PSVersionTable.PSEdition -ne 'Core' -or $IsWindows) { $rsp.WindowStyle = 'Hidden' }  # (Linux: its own tests)
-        $rp = Start-Process @rsp
-        $null = $rp.Handle
-        $how = 'exit'
-        while (-not $rp.WaitForExit(1000)) {
-            $why = Test-Stop
-            $rp.Refresh()
-            if (-not $why -and $rp.MainWindowHandle -ne [IntPtr]::Zero) { $why = 'the replay showed a window' }
-            if (-not $why -and ((Get-Date) - $t0).TotalSeconds -gt $replayLimit) { $why = 'timeout' }
-            if ($why) { Stop-Process -Id $rp.Id -Force -ErrorAction SilentlyContinue; $rp.WaitForExit(10000) | Out-Null; $how = $why; break }
-        }
-        $meta['replay'] = $true
-        $meta['replay_ended'] = if ($how -eq 'exit') { "exit $($rp.ExitCode)" } else { $how }
-        $meta['replay_wall_s'] = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
-        Write-Output ("replay {0}: {1} after {2} s" -f $scene, $meta['replay_ended'], $meta['replay_wall_s'])
-    }
-    $meta | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $capDir 'run.json') -Encoding UTF8
-    $v = Invoke-Scenelib @('capture', $capDir)
-    $pass = $r.ended -eq 'done' -and $v.code -eq 0 -and ($NoReplay -or $meta['replay_ended'] -eq 'exit 0')
+    $capBytes = Get-DirBytes $capDir
     $ix = Read-Index
-    if ($pass) {
-        # Superseded: the scene's earlier capture goes (its logs stay).
-        foreach ($c in @($ix.captures | Where-Object { $_.scene -eq $scene -and $_.current })) {
-            $c.current = $false
-            Remove-Payload $c.dir
-            $c | Add-Member -NotePropertyName pruned -NotePropertyValue $true -Force
-            Say "superseded and pruned $($c.dir)"
+    for ($i = 0; $i -lt $group.Count; $i++) {
+        $scene = $group[$i]
+        $index = if ($OneBoot) { $i } else { $null }
+        $meta = [ordered]@{
+            mode = 'capture'; scenes = @($scene); window = $index; capture = $capDir; seed = $seed; capture_at_s = $captureAt
+            capture_frames = $captureFrames; oracle = $oracle; ended = $r.ended; wall_s = $r.wall_s; pid = $r.pid
+            dll = $dll; dll_sha256 = $dllSha; env = $envMap; log_checks = $checks; replay = $false
+            capture_bytes = $capBytes; started_by = 'tools/scenelib/suite.ps1'
         }
-    } else {
-        Remove-Payload $capDir
+        $repName = if ($OneBoot) { "replay-$i" } else { 'replay' }
+        if ($r.ended -eq 'done' -and -not $NoReplay) {
+            $rr = Invoke-Replay $capDir (Join-Path $capDir $repName) $index
+            $meta['replay'] = $true
+            $meta['replay_ended'] = $rr.ended
+            $meta['replay_wall_s'] = $rr.wall_s
+        }
+        $runJson = if ($OneBoot) { "run-$scene.json" } else { 'run.json' }
+        $meta | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $capDir $runJson) -Encoding UTF8
+        $scArgs = @('capture', $capDir, '--run-json', $runJson, '--replay-dir', $repName)
+        if ($null -ne $index) { $scArgs += @('--window', [string]$index) }
+        $v = Invoke-Scenelib $scArgs
+        $pass = $r.ended -eq 'done' -and $v.code -eq 0 -and ($NoReplay -or $meta['replay_ended'] -eq 'exit 0')
+        if ($pass) {
+            # Superseded: the scene's earlier capture is no longer current.
+            foreach ($c in @($ix.captures | Where-Object { $_.scene -eq $scene -and $_.current })) {
+                $c.current = $false
+                Say "superseded $($c.dir) ($scene)"
+            }
+        }
+        $ix.captures = @($ix.captures) + @([pscustomobject]@{ scene = $scene; dir = $capDir; window = $index; stamp = (Split-Path -Leaf $capDir)
+                dll_sha256 = $dllSha; bytes = $capBytes; verdict = $(if ($pass) { 'PASS' } else { 'FAIL' }); current = $pass; pruned = $false })
+        $results += , ([ordered]@{ scene = $scene; pass = $pass; ended = $r.ended; verdict = $v.last })
+        Write-Output ("capture {0}: {1} ({2}; {3})" -f $scene, $(if ($pass) { 'PASS' } else { 'FAIL' }), $r.ended, $v.last)
     }
-    $ix.captures = @($ix.captures) + @([pscustomobject]@{ scene = $scene; dir = $capDir; stamp = (Split-Path -Leaf $capDir); dll_sha256 = $dllSha
-            bytes = $meta.capture_bytes; verdict = $(if ($pass) { 'PASS' } else { 'FAIL' }); current = $pass; pruned = (-not $pass) })
+    Remove-Unused $ix
     Write-Index $ix
-    $results += , ([ordered]@{ scene = $scene; pass = $pass; ended = $r.ended; verdict = $v.last })
-    Write-Output ("capture {0}: {1} ({2}; {3})" -f $scene, $(if ($pass) { 'PASS' } else { 'FAIL' }), $r.ended, $v.last)
 }
 if ($DryRun) { Write-Output "DONE $Root dry-run"; exit 0 }
 $failed = @($results | Where-Object { -not $_.pass })

@@ -28,6 +28,9 @@ def png(path):
     open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 here = os.path.dirname(os.path.abspath(__file__))
 if len(sys.argv) > 1 and sys.argv[1] == "replay":
+    w = os.environ.get("LARP_REPLAY_WINDOW_INDEX", "0")
+    assert os.path.exists(os.path.join(sys.argv[2], "card.pack" if w == "0" else f"card-{w}.pack")), "no such window"
+    assert os.environ.get("LARP_REPLAY_TRIM") == "1" and "LARP_BENCHMARK" not in os.environ
     print("replay: the window opens (trimmed play)", flush=True)
     print("replay verify: seed holds (10 keys)", file=sys.stderr, flush=True)
     print("replay verify: frame 0: holds", file=sys.stderr, flush=True)
@@ -45,11 +48,14 @@ for i, n in enumerate(names):
         say(f"bench route: stopped: a step panicked")
         time.sleep(60)
     if cap:
-        say(f"replay capture: the window opens frame={frame}")
-        open(os.path.join(cap, "calls.bin"), "wb").write(b"x" * int(os.environ.get("STANDIN_CAPTURE_BYTES", "1000")))
-        time.sleep(float(os.environ.get("STANDIN_DONE_AFTER", "0")))
-        say("replay capture: done bytes=1000 frames=90")
-        time.sleep(60)
+        windows = int(os.environ.get("LARP_REPLAY_WINDOWS", "1"))
+        say(f"replay capture: the window opens frame={frame} index={i}")
+        open(os.path.join(cap, "calls.bin"), "ab").write(b"x" * int(os.environ.get("STANDIN_CAPTURE_BYTES", "1000")))
+        open(os.path.join(cap, "card.pack" if i == 0 else f"card-{i}.pack"), "wb").write(b"p")
+        if i + 1 >= windows:
+            time.sleep(float(os.environ.get("STANDIN_DONE_AFTER", "0")))
+            say("replay capture: done bytes=1000 frames=90")
+            time.sleep(60)
     say(f"benchmark: {n}: shot 1 at 12.00 s of the flight (asked for 12 s) presented_frame={frame}")
     if shots:
         png(os.path.join(shots, f"frame-{frame + 3}.png"))
@@ -149,6 +155,33 @@ class Suite(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("marina_water", lines[-1])
         self.assertIn("stopped: disk: capture", out)
+
+    def test_one_boot_captures_every_scene_as_a_window_and_plays_each(self):
+        code, lines, out = self.suite("-Mode", "capture", "-Scenes", "city_day,marina_water,beach_storm", "-OneBoot")
+        self.assertEqual(code, 0, out)
+        self.assertIn("captures=3 all PASS", lines[-1])
+        self.assertEqual(out.count("boot PID"), 2, out)  # one boot: started and stopped
+        ix = json.load(open(os.path.join(self.root, "index.json"), encoding="utf-8-sig"))
+        caps = ix["captures"]
+        self.assertEqual([(c["scene"], c["window"], c["current"]) for c in caps],
+                         [("city_day", 0, True), ("marina_water", 1, True), ("beach_storm", 2, True)])
+        d = caps[0]["dir"]
+        meta = json.load(open(os.path.join(d, "run-marina_water.json"), encoding="utf-8-sig"))
+        self.assertEqual(meta["env"]["LARP_REPLAY_WINDOWS"], "3")
+        self.assertEqual(meta["replay_ended"], "exit 0")
+        for i, n in enumerate(["city_day", "marina_water", "beach_storm"]):
+            self.assertEqual(json.load(open(os.path.join(d, f"summary-{n}.json")))["seed"], "holds")
+        # A new capture of one scene supersedes it; the batch folder stays while others are current in it.
+        import time
+        time.sleep(1.1)
+        code, lines, out = self.suite("-Mode", "capture", "-Scenes", "city_day")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(os.path.exists(os.path.join(d, "calls.bin")))
+        time.sleep(1.1)
+        code, lines, out = self.suite("-Mode", "capture", "-Scenes", "marina_water,beach_storm", "-OneBoot")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(os.path.join(d, "calls.bin")), "a folder no scene uses was kept")
+        self.assertTrue(os.path.exists(os.path.join(d, "summary-city_day.json")))
 
     def test_dry_run_boots_nothing(self):
         code, lines, out = self.suite("-Mode", "capture", "-DryRun")

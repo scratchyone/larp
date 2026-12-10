@@ -2,7 +2,7 @@
 """Scene library verdicts (HOME-3153, SCR-1746). Plain python3, no dependencies.
 
     scenelib.py integration <run_dir> [--baseline <run_dir>]
-    scenelib.py capture <run_dir>
+    scenelib.py capture <run_dir> [--run-json run-<scene>.json --replay-dir replay-<i> --window <i>]
 
 <run_dir> is what tools/scenelib/suite.ps1 wrote: run.json, play.log, bench/
 (the benchmark's JSON/CSV), shots/ (LARP_CAPTURE pictures) and, for a capture,
@@ -430,22 +430,23 @@ def markdown_integration(s):
     return "\n".join(out) + "\n"
 
 
-def capture(run_dir):
-    meta = load_json(os.path.join(run_dir, "run.json"))
+def capture(run_dir, run_json="run.json", replay_dir="replay", window=None):
+    meta = load_json(os.path.join(run_dir, run_json))
     lines = read_lines(os.path.join(run_dir, "play.log"))
     checks = log_checks(lines, meta.get("log_checks", {}))
     done = [ln for ln in lines if CAPTURE_DONE.search(ln)]
     fields = {m["k"]: int(m["v"]) for ln in done[-1:] for m in FIELD.finditer(ln)}
-    rlines = read_lines(os.path.join(run_dir, "replay", "replay.log")) + \
-        read_lines(os.path.join(run_dir, "replay", "replay.err.log"))
+    rlines = read_lines(os.path.join(run_dir, replay_dir, "replay.log")) + \
+        read_lines(os.path.join(run_dir, replay_dir, "replay.err.log"))
     verify = [m.groupdict() for ln in rlines for m in [VERIFY.search(ln)] if m]
     seed = next((v["seed_how"] for v in verify if v["what"] == "seed"), None)
     frames = [v for v in verify if v["n"] is not None]
     problems = []
     if not done:
         problems.append("capture not done")
-    if not any(WINDOW_OPENS.search(ln) for ln in lines):
-        problems.append("window never opened")
+    opened = sum(1 for ln in lines if WINDOW_OPENS.search(ln))
+    if opened <= (window or 0):
+        problems.append("window never opened" if window is None else f"window {window} never opened ({opened} opened)")
     if sum(c["count"] for c in checks.get("fail", [])):
         problems.append("log lines match a fail check")
     if meta.get("replay") and seed != "holds":
@@ -454,23 +455,25 @@ def capture(run_dir):
     if differs:
         problems.append(f"{len(differs)} window frames differ from the oracle")
     verdict = "FAIL" if problems else "PASS"
-    summary = {"schema": "scenelib-capture-1", "mode": "capture", "scene": meta.get("scenes", [None])[0],
+    scene = (meta.get("scenes") or [None])[0]
+    summary = {"schema": "scenelib-capture-1", "mode": "capture", "scene": scene, "window": window,
                "verdict": verdict, "problems": problems, "capture_bytes": meta.get("capture_bytes"),
                "logged": fields, "seed": seed, "oracle_frames": len(frames), "oracle_differs": differs,
                "wall_s": meta.get("wall_s"), "replay_wall_s": meta.get("replay_wall_s"),
                "dll_sha256": meta.get("dll_sha256"), "log_checks": checks}
-    md = [f"# Scene capture {summary['scene']}: {verdict}", ""] + [f"- {p}" for p in problems] + [
+    md = [f"# Scene capture {scene}{'' if window is None else f' (window {window})'}: {verdict}", ""] + \
+        [f"- {p}" for p in problems] + [
         f"- capture bytes: {summary['capture_bytes']}, logged {fields}",
         f"- seed: {seed}; oracle frames checked: {len(frames)}, differing: {differs}"]
-    write(run_dir, summary, "\n".join(md) + "\n")
-    print(f"scenelib: {verdict} capture {summary['scene']}" + (f"; {'; '.join(problems)}" if problems else ""))
+    write(run_dir, summary, "\n".join(md) + "\n", "" if run_json == "run.json" else f"-{scene}")
+    print(f"scenelib: {verdict} capture {scene}" + (f"; {'; '.join(problems)}" if problems else ""))
     return 1 if verdict == "FAIL" else 0
 
 
-def write(run_dir, summary, md):
-    with open(os.path.join(run_dir, "summary.json"), "w", encoding="utf-8") as f:
+def write(run_dir, summary, md, suffix=""):
+    with open(os.path.join(run_dir, f"summary{suffix}.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=1)
-    with open(os.path.join(run_dir, "summary.md"), "w", encoding="utf-8") as f:
+    with open(os.path.join(run_dir, f"summary{suffix}.md"), "w", encoding="utf-8") as f:
         f.write(md)
 
 
@@ -479,13 +482,16 @@ def main(argv=None):
     ap.add_argument("mode", choices=["integration", "capture"])
     ap.add_argument("run_dir")
     ap.add_argument("--baseline")
+    ap.add_argument("--run-json", default="run.json", help="capture: the run's metadata file (one per window)")
+    ap.add_argument("--replay-dir", default="replay", help="capture: the window's replay folder")
+    ap.add_argument("--window", type=int, help="capture: the window's index in a several-window capture")
     a = ap.parse_args(argv)
-    if not os.path.exists(os.path.join(a.run_dir, "run.json")):
-        print(f"scenelib: FAIL no run.json in {a.run_dir}")
+    if not os.path.exists(os.path.join(a.run_dir, a.run_json)):
+        print(f"scenelib: FAIL no {a.run_json} in {a.run_dir}")
         return 2
     if a.mode == "integration":
         return integration(a.run_dir, a.baseline)
-    return capture(a.run_dir)
+    return capture(a.run_dir, a.run_json, a.replay_dir, a.window)
 
 
 if __name__ == "__main__":
