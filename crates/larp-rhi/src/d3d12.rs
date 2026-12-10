@@ -1125,6 +1125,7 @@ impl Device for D3d12Device {
         let ok = match desc.dim {
             TextureDim::D2 => self.caps.sparse_textures.0,
             TextureDim::D3 => self.caps.sparse_textures.1,
+            TextureDim::D1 => false,
         };
         if !ok {
             return None;
