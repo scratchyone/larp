@@ -22,12 +22,13 @@
 //! - `T`: thread index u16, tid u32, start address u64, title u8, name length u16, name
 //! - `K`: QPC u64, presents u64, title frames u64, stacks on u8, count u16,
 //!   then count × (thread index u16, cycles since the last tick u64)
-//! - `S`: thread index u16, cycles since the last tick u64, frame count u8, frames u64 each
+//! - `S`: thread index u16, cycles since the last tick u64, waiting u8 (1: just past a
+//!   `syscall`), frame count u8, frames u64 each
 //! - `X`: thread index u16 (the thread ended)
 
 use std::ffi::c_void;
 use std::io::{BufWriter, Write};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadBasicInformation};
@@ -42,10 +43,12 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess,
-    GetCurrentProcessId, GetCurrentThreadId, INFINITE, OpenThread, QueryThreadCycleTime,
+    GetCurrentProcessId, GetCurrentThreadId, INFINITE, OpenThread,
     ResumeThread, SetWaitableTimer, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
     THREAD_SUSPEND_RESUME, TIMER_ALL_ACCESS, WaitForSingleObject,
 };
+
+use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
 use crate::crash::{MAX_FRAMES, unwind_copy};
 use crate::stacks::{Aligned, BasicInfo, name_of, read_stack_bounds, start_of};
@@ -67,6 +70,15 @@ pub fn mark_title_thread() {
     }
 }
 
+/// A thread whose cycle count has not moved for this many ticks, and that
+/// was last found waiting, is not suspended for samples until it moves.
+/// (Windows may update a running thread's cycle count only at clock
+/// interrupts and switches, so an unmoved count does not mean idle.)
+const IDLE_TICKS: u32 = 100;
+
+/// Ends the sampler (tests).
+static STOP: AtomicBool = AtomicBool::new(false);
+
 fn is_title(tid: u32) -> bool {
     TITLE.iter().any(|s| s.load(Relaxed) == tid)
 }
@@ -78,6 +90,8 @@ struct Thread {
     cycles: u64,
     title: bool,
     seen: bool,
+    /// Ticks since it last ran (cycles moved, or a sample found it outside a system call).
+    idle: u32,
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -207,7 +221,7 @@ fn refresh(threads: &mut Vec<Option<Thread>>, me: u32, pid: u32, all: bool, out:
                     let mut cycles = 0u64;
                     // SAFETY: writes one u64.
                     unsafe { QueryThreadCycleTime(handle, &mut cycles) };
-                    let t = Thread { tid, handle, teb: info.teb, cycles, title: all || is_title(tid), seen: true };
+                    let t = Thread { tid, handle, teb: info.teb, cycles, title: all || is_title(tid), seen: true, idle: 0 };
                     let at = match threads.iter().position(Option::is_none) {
                         Some(i) => {
                             threads[i] = Some(t);
@@ -253,6 +267,18 @@ fn write_thread(i: usize, threads: &[Option<Thread>], out: &mut Vec<u8>) {
 }
 
 /// One stack sample of a suspended-then-resumed thread into `frames`.
+/// Whether `rip` is just past a `syscall` (the thread is blocked in, or
+/// entering, a system call: waiting, not running its own code).
+fn after_syscall(rip: u64) -> bool {
+    let mut b = [0u8; 2];
+    let mut read = 0usize;
+    // SAFETY: reads our own process through the kernel; fails cleanly.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), (rip.wrapping_sub(2)) as *const c_void, b.as_mut_ptr().cast(), 2, &mut read)
+    } != 0;
+    ok && read == 2 && b == [0x0F, 0x05]
+}
+
 fn sample(t: &Thread, copy: &mut [u8], frames: &mut Vec<u64>) -> bool {
     frames.clear();
     // SAFETY: zeroed is a valid CONTEXT.
@@ -323,7 +349,7 @@ fn run(mut file: BufWriter<std::fs::File>, pid: u32, unix: u64, hz: u32, stack_b
     let mut last_refresh = Instant::now() - Duration::from_secs(10);
     let mut last_modules = Instant::now() - Duration::from_secs(10);
     let mut last_flush = Instant::now();
-    loop {
+    while !STOP.load(Relaxed) {
         if last_modules.elapsed() >= Duration::from_secs(5) {
             modules(&mut known, &mut out);
             last_modules = Instant::now();
@@ -332,7 +358,7 @@ fn run(mut file: BufWriter<std::fs::File>, pid: u32, unix: u64, hz: u32, stack_b
             refresh(&mut threads, me, pid, all, &mut out);
             last_refresh = Instant::now();
         }
-        let stacks_on = ab == 0 || (start.elapsed().as_secs() / ab) % 2 == 0;
+        let stacks_on = ab == 0 || (start.elapsed().as_secs() / ab).is_multiple_of(2);
         let now = qpc();
         let presents = larp_tracy::PRESENTS.load(Relaxed);
         let title_frames = larp_tracy::TITLE_FRAMES.load(Relaxed);
@@ -342,11 +368,13 @@ fn run(mut file: BufWriter<std::fs::File>, pid: u32, unix: u64, hz: u32, stack_b
             let mut c = 0u64;
             // SAFETY: writes one u64.
             if unsafe { QueryThreadCycleTime(t.handle, &mut c) } == 0 {
-                continue;
+                // (Not every host keeps cycle counts: the thread is still sampled.)
+                c = t.cycles;
             }
             let d = c.wrapping_sub(t.cycles);
             t.cycles = c;
-            if d != 0 {
+            t.idle = if d != 0 { 0 } else { t.idle.saturating_add(1) };
+            if d != 0 || t.idle < IDLE_TICKS {
                 ticked.push((i as u16, d));
             }
         }
@@ -355,20 +383,25 @@ fn run(mut file: BufWriter<std::fs::File>, pid: u32, unix: u64, hz: u32, stack_b
         out.extend_from_slice(&presents.to_le_bytes());
         out.extend_from_slice(&title_frames.to_le_bytes());
         out.push(stacks_on as u8);
-        out.extend_from_slice(&(ticked.len() as u16).to_le_bytes());
-        for &(i, d) in &ticked {
+        out.extend_from_slice(&(ticked.iter().filter(|t| t.1 != 0).count() as u16).to_le_bytes());
+        for &(i, d) in ticked.iter().filter(|t| t.1 != 0) {
             out.extend_from_slice(&i.to_le_bytes());
             out.extend_from_slice(&d.to_le_bytes());
         }
         if stacks_on {
             for &(i, d) in &ticked {
-                let Some(t) = &threads[i as usize] else { continue };
+                let Some(t) = &mut threads[i as usize] else { continue };
                 if !t.title || !sample(t, &mut copy, &mut frames) {
                     continue;
+                }
+                let waiting = frames.first().is_some_and(|&rip| after_syscall(rip));
+                if !waiting {
+                    t.idle = 0;
                 }
                 out.push(b'S');
                 out.extend_from_slice(&i.to_le_bytes());
                 out.extend_from_slice(&d.to_le_bytes());
+                out.push(waiting as u8);
                 out.push(frames.len() as u8);
                 for f in &frames {
                     out.extend_from_slice(&f.to_le_bytes());
@@ -397,5 +430,57 @@ fn run(mut file: BufWriter<std::fs::File>, pid: u32, unix: u64, hz: u32, stack_b
                 std::thread::sleep(period);
             }
         }
+    }
+    let _ = file.write_all(&out);
+    let _ = file.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_busy_title_threads() {
+        let dir = std::env::temp_dir().join(format!("larp-cpusample-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.bin");
+        let file = BufWriter::new(std::fs::File::create(&path).unwrap());
+        let spin = std::sync::Arc::new(AtomicBool::new(true));
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let spin = spin.clone();
+                std::thread::spawn(move || {
+                    mark_title_thread();
+                    let mut x = 1u64;
+                    while spin.load(Relaxed) {
+                        x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+                    }
+                    x
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+        // SAFETY: a plain query.
+        let pid = unsafe { GetCurrentProcessId() };
+        let sampler = std::thread::spawn(move || run(file, pid, 0, 500, 16 << 10, 0, false));
+        std::thread::sleep(Duration::from_millis(1500));
+        STOP.store(true, Relaxed);
+        sampler.join().unwrap();
+        spin.store(false, Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(&b[0..6], b"HLCPU1");
+        let ticks = b.windows(1).filter(|w| w[0] == b'K').count();
+        let samples = b.windows(1).filter(|w| w[0] == b'S').count();
+        let _ = samples;
+        let threads = b.windows(1).filter(|w| w[0] == b'T').count();
+        assert!(ticks > 100 && samples > 100 && threads >= 3, "ticks {ticks} samples {samples} threads {threads}");
+        if let Ok(keep) = std::env::var("LARP_CPU_SAMPLE_TEST_KEEP") {
+            std::fs::copy(&path, keep).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -77,10 +77,10 @@ fn parse_times(list: &str) -> Vec<std::time::Duration> {
 pub(crate) struct BasicInfo {
     pub(crate) exit_status: i32,
     pub(crate) teb: *const usize,
-    client_id: [usize; 2],
-    affinity: usize,
-    priority: i32,
-    base_priority: i32,
+    pub(crate) client_id: [usize; 2],
+    pub(crate) affinity: usize,
+    pub(crate) priority: i32,
+    pub(crate) base_priority: i32,
 }
 
 /// `GetThreadContext` wants a 16-byte aligned context.
