@@ -3681,7 +3681,7 @@ impl State {
             return;
         }
         if let Some(owed) = self.graph.settle() {
-            self.flush_batch(list);
+            self.flush_batch(list, Why::Barrier);
             crate::barriers::record_owed(list, &owed);
         }
         self.graph.unseen();
@@ -3864,7 +3864,7 @@ impl State {
         p: &std::sync::Arc<HostPipeline>,
         groups: [u32; 3],
     ) -> bool {
-        self.flush_batch(list);
+        self.flush_batch(list, Why::Unbatched);
         if list.pass_state_left() {
             return false;
         }
