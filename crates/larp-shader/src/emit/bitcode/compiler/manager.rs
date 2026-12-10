@@ -4,12 +4,20 @@
 //! reads, until a step reports that it changed what the analysis depends
 //! on ([`Preserved`]).
 //!
-//! The steps the clean-up had before this pipeline existed run as they
-//! did, one legacy step each ([`front`], [`mesh_pso_tail`], [`remat`]),
-//! keeping no analysis. The ported steps ([`wave_barriers`], [`dead`],
-//! [`cs_sink`]) take the control-flow graph, the dominator tree and the
-//! def-use chains from the cache and keep the graph, so the graph and the
-//! tree are computed once for all three.
+//! The module passes before the barrier clean-up are one step each
+//! ([`super::front`]); the rounds of folding, reuse, facts, hoisting and
+//! control-flow simplification are a [`Run::Fixpoint`] over their steps.
+//! Those steps keep the cache as they go, so the control-flow graph, the
+//! dominator tree and the reached blocks outlive every transform that
+//! leaves the edges as they were. Two steps still run as legacy steps
+//! keeping no analysis ([`mesh_pso_tail`], [`remat`]); the ported ones
+//! ([`wave_barriers`], [`dead`], [`cs_sink`]) take the graph, the dominator
+//! tree and the def-use chains from the cache and keep the graph.
+//!
+//! After the standard pipeline, the opt-in steps ([`OPT_IN`]) answer to
+//! environment switches instead of `LARP_SHADER_OPT` bits:
+//! `LARP_OPT_MIDIR_PRESSURE=1` runs the mid-level IR's Pressure mode
+//! (`larp-midir`, when the program links it) on compute programs.
 
 use super::super::Module;
 use super::super::opt::{
@@ -17,8 +25,8 @@ use super::super::opt::{
 };
 use super::analysis::{AnalysisCache, Preserved, Stats};
 
-/// The switches [`front`] reads: every module pass but the ones the later
-/// steps run (with none of these on, `optimise_front` does nothing).
+/// The switches the front steps read: every module pass but the ones the
+/// later steps run (with none of these on, no front step runs).
 const FRONT: u32 = MODULE & !(DEAD | WAVE_BARRIERS | MS_PS_REMAT);
 use super::verify::verify_module;
 
@@ -36,6 +44,14 @@ impl Outcome {
         changed: true,
         kept: Preserved::Nothing,
     };
+
+    /// A step that kept the cache up to date itself as it went.
+    pub(super) fn tracked(changed: bool) -> Outcome {
+        Outcome {
+            changed,
+            kept: Preserved::All,
+        }
+    }
 
     fn kept_cfg(changed: bool) -> Outcome {
         Outcome {
@@ -56,16 +72,22 @@ pub(crate) struct Step {
     pub switches: u32,
     /// Whether the step runs for this module under these switches.
     pub enabled: fn(&Module, u32) -> bool,
-    pub run: fn(&mut Module, &mut AnalysisCache, u32) -> Outcome,
+    pub run: Run,
 }
 
-/// Every module pass before the barrier clean-up, as the clean-up ran
-/// them (`Module::optimise_front`): the rounds of folding, reuse, facts,
-/// hoisting and control-flow simplification, then the passes that follow
-/// them.
-fn front(m: &mut Module, _: &mut AnalysisCache, passes: u32) -> Outcome {
-    m.optimise_front(passes);
-    Outcome::LEGACY
+/// What a step does.
+#[derive(Clone, Copy)]
+pub(crate) enum Run {
+    /// One pass.
+    Pass(fn(&mut Module, &mut AnalysisCache, u32) -> Outcome),
+    /// The steps in order, once.
+    Steps(&'static [Step]),
+    /// The steps in order, again while any of them changed the module, at
+    /// most `rounds(switches)` times.
+    Fixpoint {
+        rounds: fn(u32) -> usize,
+        body: &'static [Step],
+    },
 }
 
 /// [`WAVE_BARRIERS`]: with [`CS_HOT`], TGSM barriers no LDS access between
@@ -122,39 +144,67 @@ pub(crate) const STANDARD: &[Step] = &[
         name: "front",
         switches: FRONT,
         enabled: |_, p| p & FRONT != 0,
-        run: front,
+        run: Run::Steps(super::front::FRONT),
     },
     Step {
         name: "wave-barriers",
         switches: WAVE_BARRIERS | CS_HOT,
         enabled: |_, p| p & WAVE_BARRIERS != 0,
-        run: wave_barriers,
+        run: Run::Pass(wave_barriers),
     },
     Step {
         name: "dead",
         switches: DEAD,
         enabled: |_, p| p & DEAD != 0,
-        run: dead,
+        run: Run::Pass(dead),
     },
     Step {
         name: "mesh-pso-tail",
         switches: MESH_PSO_OPT | GUARDED_FUSE | MS_PS_HOT | HOIST,
         enabled: |_, p| p & MESH_PSO_OPT != 0,
-        run: mesh_pso_tail,
+        run: Run::Pass(mesh_pso_tail),
     },
     Step {
         name: "cs-sink",
         switches: CS_HOT,
         enabled: |_, p| p & MESH_PSO_OPT == 0 && p & CS_HOT != 0,
-        run: cs_sink,
+        run: Run::Pass(cs_sink),
     },
     Step {
         name: "ms-ps-remat",
         switches: MS_PS_REMAT,
         enabled: |m, p| m.is_mesh_or_pixel && p & MS_PS_REMAT != 0,
-        run: remat,
+        run: Run::Pass(remat),
     },
 ];
+
+/// `LARP_OPT_MIDIR_PRESSURE=1`: the mid-level IR's Pressure mode on compute
+/// programs, when a pass is registered for it (`larp_midir::install`).
+fn midir_pressure_enabled(m: &Module, _: u32) -> bool {
+    cfg!(feature = "midir") && m.is_compute && super::super::super::midir_pressure()
+}
+
+#[cfg(feature = "midir")]
+fn midir_pressure(m: &mut Module, _: &mut AnalysisCache, _: u32) -> Outcome {
+    Outcome {
+        changed: super::super::bridge::run_pressure(m),
+        kept: Preserved::Nothing,
+    }
+}
+
+#[cfg(not(feature = "midir"))]
+fn midir_pressure(_: &mut Module, _: &mut AnalysisCache, _: u32) -> Outcome {
+    Outcome::tracked(false)
+}
+
+/// The steps after [`STANDARD`] that no `LARP_SHADER_OPT` bit turns on,
+/// each answering to an environment switch (`larp_shader::SWITCHES`).
+pub(crate) const OPT_IN: &[Step] = &[Step {
+    name: "midir-pressure",
+    switches: 0,
+    enabled: midir_pressure_enabled,
+    run: Run::Pass(midir_pressure),
+}];
 
 /// What one run did.
 #[derive(Debug, Clone, Default)]
@@ -206,19 +256,49 @@ impl PassManager {
         if self.verify {
             check(m, "lowering", 0);
         }
-        for step in self.pipeline {
-            if !(step.enabled)(m, self.passes) {
-                continue;
-            }
-            let out = (step.run)(m, &mut cache, self.passes);
-            cache.invalidate(out.kept);
-            report.ran.push((step.name, out.changed));
-            if self.verify {
-                check(m, step.name, step.switches & self.passes);
-            }
+        self.run_steps(self.pipeline, m, &mut cache, &mut report);
+        if self.passes != 0 {
+            self.run_steps(OPT_IN, m, &mut cache, &mut report);
         }
         report.stats = cache.stats;
         report
+    }
+
+    /// Runs the enabled steps in order; whether any changed the module.
+    fn run_steps(
+        &self,
+        steps: &'static [Step],
+        m: &mut Module,
+        cache: &mut AnalysisCache,
+        report: &mut Report,
+    ) -> bool {
+        let mut changed = false;
+        for step in steps {
+            if !(step.enabled)(m, self.passes) {
+                continue;
+            }
+            match step.run {
+                Run::Pass(run) => {
+                    let out = run(m, cache, self.passes);
+                    cache.invalidate(out.kept);
+                    report.ran.push((step.name, out.changed));
+                    changed |= out.changed;
+                    if self.verify {
+                        check(m, step.name, step.switches & self.passes);
+                    }
+                }
+                Run::Steps(body) => changed |= self.run_steps(body, m, cache, report),
+                Run::Fixpoint { rounds, body } => {
+                    for _ in 0..rounds(self.passes) {
+                        if !self.run_steps(body, m, cache, report) {
+                            break;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 }
 

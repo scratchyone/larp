@@ -139,7 +139,7 @@ impl Module {
     }
 
     /// Narrows 64-bit packed-pair `icmp eq`/`ne` into two 32-bit `icmp`s + `and`/`or`.
-    pub(super) fn narrow_packed_i64_eq(&mut self) -> bool {
+    pub(crate) fn narrow_packed_i64_eq(&mut self) -> bool {
         let mut changed = false;
         for b in 0..self.blocks.len() {
             let mut pos = 0;
@@ -187,7 +187,7 @@ impl Module {
     /// Eliminates single-block zombie `waveReadLaneFirst` waterfall loops whose
     /// memory/sample operations are already 100% loop-invariant and whose
     /// loop-carried phis only capture loop-invariant results upon lane match.
-    pub(super) fn eliminate_zombie_waterfall_loops(&mut self) -> bool {
+    pub(crate) fn eliminate_zombie_waterfall_loops(&mut self) -> bool {
         let n = self.blocks.len();
         if n <= 1 {
             return false;
@@ -677,7 +677,7 @@ impl Module {
     /// `allow_reads` is set, non-aliasing read-only) instructions out of
     /// natural loop headers into their dedicated single-successor preheader
     /// (zero speculation).
-    pub(super) fn licm(
+    pub(crate) fn licm(
         &mut self,
         pure_lane_id: bool,
         pure_helper_lane: bool,
@@ -959,7 +959,7 @@ impl Module {
     /// unconditionally executes the exact same read-only SRV `rawBufferLoad`
     /// (with operands dominating `b`), hoists one copy into `b` so dominator
     /// GVN replaces all copies below.
-    pub(super) fn hoist_anticipable_srv_loads(&mut self, cs_hot: bool) -> bool {
+    pub(crate) fn hoist_anticipable_srv_loads(&mut self, cs_hot: bool) -> bool {
         let n = self.blocks.len();
         if n <= 2 {
             return false;

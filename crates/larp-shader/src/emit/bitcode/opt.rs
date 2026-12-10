@@ -688,257 +688,6 @@ impl Module {
         super::compiler::PassManager::new(passes).run(self);
     }
 
-    /// The pipeline's first step: every pass before the barrier clean-up.
-    pub(super) fn optimise_front(&mut self, passes: u32) {
-        let guarded_fuse = passes & GUARDED_FUSE != 0;
-        let ms_ps_hot = passes & MS_PS_HOT != 0;
-        let cs_hot = passes & CS_HOT != 0;
-        let mesh_pso_opt = passes & MESH_PSO_OPT != 0;
-        if mesh_pso_opt {
-            self.narrow_packed_i64_eq();
-            if self.eliminate_zombie_waterfall_loops() && passes & DEAD != 0 {
-                self.drop_dead_insts();
-            }
-            if passes & HOIST != 0 {
-                self.licm(guarded_fuse, ms_ps_hot, false, cs_hot);
-            }
-        }
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | HOIST) != 0 {
-            // Values merged in one round can make two joins the same in
-            // the next (a loop's registers that only go round), and a
-            // branch that goes one way leaves blocks with one way in.
-            let cfg = passes & CFG != 0 && passes & FOLD != 0;
-            for _ in 0..if cfg { 6 } else { 4 } {
-                let mut changed = self.merge(passes & !WRAP);
-                if mesh_pso_opt {
-                    changed |= self.narrow_packed_i64_eq();
-                    changed |= self.eliminate_zombie_waterfall_loops();
-                }
-                if passes & HOIST != 0 {
-                    changed |= self.hoist(guarded_fuse, ms_ps_hot, cs_hot);
-                    if mesh_pso_opt {
-                        changed |= self.licm(guarded_fuse, ms_ps_hot, false, cs_hot);
-                    }
-                }
-                if cfg {
-                    if passes & MINCUT_RETYPE != 0 {
-                        changed |= self.fold_float_bit_patterns(false);
-                        changed |= self.retype_bitcast_carriers_mincut_all(ms_ps_hot);
-                    } else if passes & BITCAST_CARRIERS != 0 {
-                        changed |= self.retype_bitcast_carriers_all();
-                    } else {
-                        changed |= self.retype_float_phis();
-                    }
-                    changed |= self.simplify_guarded_uses(guarded_fuse);
-                    if guarded_fuse {
-                        changed |= self.merge_nested_selects();
-                    }
-                }
-                if passes & FOLD != 0 {
-                    changed |= self.prune();
-                }
-                if cfg {
-                    // Drop dead ALU and unread phis first so dead diamonds
-                    // become empty trampolines for `simplify_cfg`.
-                    let reached = (passes & DEAD != 0).then(|| self.drop_dead_insts());
-                    changed |= self.simplify_cfg(reached, passes & BIT_ALG != 0, mesh_pso_opt);
-                }
-                if !changed {
-                    break;
-                }
-            }
-        }
-        if passes & COALESCE != 0 && self.coalesce_raw_loads(ms_ps_hot, cs_hot) {
-            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                self.merge(passes & !WRAP);
-            }
-        }
-        // The bounds come from FOLD's analysis, and the carries it folds
-        // only once FOLD runs.
-        if passes & WRAP != 0 && passes & FOLD != 0 {
-            self.unwrap_shifted();
-            for _ in 0..4 {
-                let mut changed = self.merge(passes);
-                changed |= self.prune();
-                if !changed {
-                    break;
-                }
-            }
-        }
-        if cs_hot && passes & (FIXED | LOADS) != 0 && self.forward_overlapping_raw_loads(passes) {
-            if passes & DEAD != 0 {
-                self.drop_dead_insts();
-            }
-            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                self.merge(passes);
-            }
-        }
-        if ((self.is_compute && cs_hot)
-            || (self.is_mesh_or_pixel && passes & MS_PS_UNIFORM != 0))
-            && self.eliminate_uniform_wave_reads(
-                self.is_mesh_or_pixel && !self.is_compute,
-                self.is_mesh_or_pixel && passes & MS_PS_UNIFORM != 0,
-            )
-        {
-            if passes & DEAD != 0 {
-                self.drop_dead_insts();
-            }
-            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                self.merge(passes);
-            }
-        }
-        if passes & FINITE_MUL != 0 {
-            let bit_alg = passes & BIT_ALG != 0;
-            let deep_nz = passes & MINCUT_RETYPE != 0;
-            let mut mul_changed = false;
-            let max_iters = if deep_nz { 4 } else if bit_alg { 2 } else { 1 };
-            for _ in 0..max_iters {
-                if !self.simplify_legacy_mul(
-                    bit_alg,
-                    deep_nz,
-                    guarded_fuse,
-                    ms_ps_hot,
-                    cs_hot,
-                    mesh_pso_opt,
-                ) {
-                    break;
-                }
-                mul_changed = true;
-                if bit_alg && passes & DEAD != 0 {
-                    self.drop_dead_insts();
-                }
-            }
-            if mul_changed && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                self.merge(passes);
-            }
-        }
-        if passes & (BITCAST_CARRIERS | MINCUT_RETYPE) != 0 {
-            let mincut = passes & MINCUT_RETYPE != 0;
-            let mut tail_changed = self.retype_raw_buffer_loads(mincut);
-            if mincut {
-                tail_changed |= self.fold_float_bit_patterns(true);
-                tail_changed |= self.retype_bitcast_carriers_mincut_all(ms_ps_hot);
-            } else {
-                tail_changed |= self.retype_bitcast_carriers_all();
-            }
-            if tail_changed && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                self.merge(passes);
-            }
-            if mincut && tail_changed {
-                let mut again = self.fold_float_bit_patterns(true);
-                again |= self.retype_bitcast_carriers_mincut_all(ms_ps_hot);
-                if again && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                    self.merge(passes);
-                }
-            }
-            if ms_ps_hot
-                && passes & FINITE_MUL != 0
-                && tail_changed
-                && self.simplify_legacy_mul(
-                    passes & BIT_ALG != 0,
-                    mincut,
-                    guarded_fuse,
-                    true,
-                    cs_hot,
-                    mesh_pso_opt,
-                )
-            {
-                if passes & DEAD != 0 {
-                    self.drop_dead_insts();
-                }
-                if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                    self.merge(passes);
-                }
-            }
-            if (passes & NATIVE_BFE != 0 || guarded_fuse)
-                && self.fold_lshr_and_to_ubfe(cs_hot)
-                && passes & DEAD != 0
-            {
-                self.drop_dead_insts();
-            }
-        }
-        if guarded_fuse {
-            if self.fuse_dxil_ops() {
-                if passes & DEAD != 0 {
-                    self.drop_dead_insts();
-                }
-                if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                    self.merge(passes);
-                }
-            }
-        }
-        if ms_ps_hot && passes & HOIST != 0 {
-            if self.hoist(guarded_fuse, true, cs_hot)
-                && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0
-            {
-                self.merge(passes);
-            }
-        }
-        if cs_hot && passes & (FIXED | LOADS) != 0 && self.forward_overlapping_raw_loads(passes) {
-            if passes & DEAD != 0 {
-                self.drop_dead_insts();
-            }
-            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                self.merge(passes);
-            }
-        }
-        if ((self.is_compute && cs_hot)
-            || (self.is_mesh_or_pixel && passes & MS_PS_UNIFORM != 0))
-            && self.eliminate_uniform_wave_reads(
-                self.is_mesh_or_pixel && !self.is_compute,
-                self.is_mesh_or_pixel && passes & MS_PS_UNIFORM != 0,
-            )
-        {
-            if passes & DEAD != 0 {
-                self.drop_dead_insts();
-            }
-            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                self.merge(passes);
-            }
-        }
-        if mesh_pso_opt {
-            let mut post_changed = false;
-            if self.eliminate_zombie_waterfall_loops() {
-                post_changed = true;
-            }
-            if passes & HOIST != 0 {
-                if self.hoist_anticipable_srv_loads(cs_hot) {
-                    post_changed = true;
-                    if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                        self.merge(passes);
-                    }
-                }
-                post_changed |= self.licm(guarded_fuse, ms_ps_hot, true, cs_hot);
-            }
-            if post_changed && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                self.merge(passes);
-            }
-            if passes & DEAD != 0 {
-                self.drop_dead_insts();
-            }
-            if passes & CFG != 0 && passes & FOLD != 0
-                && self.simplify_cfg(None, passes & BIT_ALG != 0, true)
-                && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0
-            {
-                self.merge(passes);
-            }
-            if passes & COALESCE != 0
-                && self.coalesce_raw_loads(ms_ps_hot, cs_hot)
-                && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0
-            {
-                self.merge(passes);
-            }
-        }
-        if cs_hot && passes & BIT_ALG != 0 && self.fold_countbits_zero_cmps() {
-            if passes & DEAD != 0 {
-                self.drop_dead_insts();
-            }
-            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                self.merge(passes);
-            }
-        }
-    }
-
     /// [`MS_PS_REMAT`] and the clean-up after it (`compiler::manager`).
     pub(super) fn remat_and_drop_dead(&mut self) {
         if self.remat_cheap_values() {
@@ -2456,7 +2205,7 @@ impl Module {
     /// Three instructions for four, and `k - shift` is one value for every
     /// access through the view ([`REUSE`]). Returns whether anything
     /// changed.
-    fn unwrap_shifted(&mut self) -> bool {
+    pub(crate) fn unwrap_shifted(&mut self) -> bool {
         let mut changed = false;
         for b in 0..self.blocks.len() {
             let mut pos = 0;
@@ -3161,7 +2910,7 @@ impl Module {
 
     /// [`HOIST`]: one walk over the blocks, each after those above it.
     /// Returns whether anything changed.
-    fn hoist(&mut self, pure_lane_id: bool, ms_ps_hot: bool, cs_hot: bool) -> bool {
+    pub(crate) fn hoist(&mut self, pure_lane_id: bool, ms_ps_hot: bool, cs_hot: bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -3269,7 +3018,7 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    pub(crate) fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -3524,7 +3273,7 @@ impl Module {
     /// loses the branching block's values at its joins, and so do the joins
     /// of blocks that nothing reaches any more. Returns whether a branch
     /// changed.
-    fn prune(&mut self) -> bool {
+    pub(crate) fn prune(&mut self) -> bool {
         let mut changed = false;
         for b in 0..self.blocks.len() {
             let Some(Term::CondBr(c, t, f)) = self.blocks[b].term else {
@@ -3565,7 +3314,7 @@ impl Module {
     /// Retypes `i32` PHI nodes whose only incoming edges and non-PHI uses are
     /// `bitcast f32 <-> i32` (or constant float bit patterns / peer candidates)
     /// directly to `f32`, eliminating loop-edge bitcasts.
-    fn retype_float_phis(&mut self) -> bool {
+    pub(crate) fn retype_float_phis(&mut self) -> bool {
         let Some(i32t) = self
             .types
             .iter()
@@ -3789,7 +3538,7 @@ impl Module {
     /// Runs exact min-cut bitcast-carrier retyping across `i32 <-> f32` and
     /// `i16 <-> half`, including `Phi`, `Select`, `waveReadLaneAt`,
     /// `waveReadLaneFirst`, and (under `MS_PS_HOT`) `quadReadLaneAt`/`quadOp`.
-    fn retype_bitcast_carriers_mincut_all(&mut self, ms_ps_hot: bool) -> bool {
+    pub(crate) fn retype_bitcast_carriers_mincut_all(&mut self, ms_ps_hot: bool) -> bool {
         let mut changed = false;
         let find_ty = |m: &Self, needle: &TypeDef| -> Option<Ty> {
             m.types
@@ -4503,7 +4252,7 @@ impl Module {
     /// - when `fold_zero` is true (after `simplify_legacy_mul`):
     ///   `icmp eq (abs_bits, 0)` -> `fcmp oeq float x, 0.0`,
     ///   `icmp ne (abs_bits, 0)` -> `fcmp une float x, 0.0`.
-    fn fold_float_bit_patterns(&mut self, fold_zero: bool) -> bool {
+    pub(crate) fn fold_float_bit_patterns(&mut self, fold_zero: bool) -> bool {
         let Some(f32t) = self
             .types
             .iter()
@@ -4635,7 +4384,7 @@ impl Module {
     /// Retypes connected components of `Phi` and `Select` carriers between
     /// bit-compatible scalar types (`i32 <-> f32`, `i16 <-> half`) so bitcasts
     /// on incoming and outgoing edges cancel across arbitrary chains.
-    fn retype_bitcast_carriers_all(&mut self) -> bool {
+    pub(crate) fn retype_bitcast_carriers_all(&mut self) -> bool {
         let mut changed = false;
         let find_ty = |m: &Self, needle: &TypeDef| -> Option<Ty> {
             m.types
@@ -4896,7 +4645,7 @@ impl Module {
     /// lanes when `cost_based == false`, or whenever eliminated `float->i32`
     /// bitcasts strictly exceed inserted `i32->float` bitcasts on float lanes
     /// when `cost_based == true`.
-    fn retype_raw_buffer_loads(&mut self, cost_based: bool) -> bool {
+    pub(crate) fn retype_raw_buffer_loads(&mut self, cost_based: bool) -> bool {
         let Some(i32t) = self
             .types
             .iter()
@@ -5095,7 +4844,7 @@ impl Module {
     /// Fuses single-use `(x >> off) & ((1 << w) - 1)` (`1 <= off < 32`,
     /// `1 <= w < 32`, `off + w < 32`) into a single native DXIL `Ubfe`
     /// (`dx.op.tertiary.i32(52, w, off, x)`).
-    fn fold_lshr_and_to_ubfe(&mut self, cs_hot: bool) -> bool {
+    pub(crate) fn fold_lshr_and_to_ubfe(&mut self, cs_hot: bool) -> bool {
         let Some(i32t) = self
             .types
             .iter()
@@ -5172,7 +4921,7 @@ impl Module {
     /// Merges single-use nested selects sharing the same `(outer_cond, inner_cond)`
     /// pair into a single select on `and(c1, c2)` / `or(c1, c2)` whenever the
     /// combined boolean already dominates or is shared by >= 2 selects in the block.
-    fn merge_nested_selects(&mut self) -> bool {
+    pub(crate) fn merge_nested_selects(&mut self) -> bool {
         if self.blocks.is_empty() || self.insts.is_empty() {
             return false;
         }
@@ -5334,7 +5083,7 @@ impl Module {
     /// - `select(icmp pred a, b, a/b, b/a)` -> `IMax`/`IMin`/`UMax`/`UMin`
     /// - `fmul + fadd` / `fmul ± const` -> `FMad` (`f32` and `half`)
     /// - `mul + add` (`i32`) -> `IMad`
-    fn fuse_dxil_ops(&mut self) -> bool {
+    pub(crate) fn fuse_dxil_ops(&mut self) -> bool {
         if self.blocks.is_empty() || self.insts.is_empty() {
             return false;
         }
@@ -5785,7 +5534,7 @@ impl Module {
     /// unconditional chains (`a: Br(b)` into `a`), and (with `BIT_ALG`)
     /// merging consecutive one-sided diamonds guarded by the same condition
     /// (`MESH_PSO_OPT`: more, see steps 3a, 3E, 4b and 5).
-    fn simplify_cfg(&mut self, reached: Option<Vec<bool>>, bit_alg: bool, mesh_pso_opt: bool) -> bool {
+    pub(crate) fn simplify_cfg(&mut self, reached: Option<Vec<bool>>, bit_alg: bool, mesh_pso_opt: bool) -> bool {
         let n = self.blocks.len();
         if n <= 1 {
             return false;
@@ -6960,7 +6709,7 @@ impl Module {
 
     /// [`Self::drop_dead_insts`] with the blocks reached from the entry
     /// given.
-    fn drop_dead_insts_in(&mut self, reached: &[bool]) {
+    pub(crate) fn drop_dead_insts_in(&mut self, reached: &[bool]) {
         let effects = self.effects();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -7205,7 +6954,7 @@ impl Module {
     /// [`COALESCE`]: merges contiguous intra-block scalar `rawBufferLoad.f32`
     /// calls (`mask = 1`, `align = 4`) on the same `(handle, base, shift)` into
     /// wide `mask = 3/7/15` loads (`Load2`/`Load3`/`Load4`).
-    fn coalesce_raw_loads(&mut self, ms_ps_hot: bool, cs_hot: bool) -> bool {
+    pub(crate) fn coalesce_raw_loads(&mut self, ms_ps_hot: bool, cs_hot: bool) -> bool {
         #[derive(Clone, Copy)]
         struct RawLoadInfo {
             inst: u32,
@@ -7664,7 +7413,7 @@ impl Module {
     /// same `(handle, base, shift, clamped)` with no intervening aliasing write.
     /// Eliminates redundant narrower loads (e.g. a `mask=3` load at `+20` after a
     /// dominating `mask=15` load at `+16`) and restores downstream GVN.
-    fn forward_overlapping_raw_loads(&mut self, passes: u32) -> bool {
+    pub(crate) fn forward_overlapping_raw_loads(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -8113,7 +7862,7 @@ impl Module {
     /// `group` ([`MS_PS_UNIFORM`]): `groupId` reads (by their overloaded
     /// name) are uniform as well (a mesh program's wave runs lanes of one
     /// group).
-    fn eliminate_uniform_wave_reads(&mut self, graphics: bool, group: bool) -> bool {
+    pub(crate) fn eliminate_uniform_wave_reads(&mut self, graphics: bool, group: bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -8428,7 +8177,7 @@ impl Module {
     /// (`select(a == 0 || b == 0, +0.0, a * b)`) whenever sound float interval
     /// analysis proves `0 * Inf` / `0 * NaN` cannot occur and `-0.0` is either
     /// impossible or unobservable at every use.
-    fn simplify_legacy_mul(
+    pub(crate) fn simplify_legacy_mul(
         &mut self,
         bit_alg: bool,
         deep_nz: bool,
@@ -10206,7 +9955,7 @@ impl Module {
     /// - `Countbits(x) == 0` / `!= 0` -> `x == 0` / `!= 0`
     /// - `(Countbits(a) + Countbits(b)) == 0` / `!= 0` -> `(a | b) == 0` / `!= 0`
     /// (Since `0 <= Countbits <= 32`, `Countbits(a) + Countbits(b) <= 64` never wraps.)
-    fn fold_countbits_zero_cmps(&mut self) -> bool {
+    pub(crate) fn fold_countbits_zero_cmps(&mut self) -> bool {
         let has_cb = self
             .funcs
             .iter()

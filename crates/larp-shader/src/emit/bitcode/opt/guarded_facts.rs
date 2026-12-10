@@ -394,7 +394,7 @@ fn can_propagate(m: &Module, funcs: &[Func], effects: &[Effect], i: u32) -> bool
 
 impl Module {
     /// Monotone guarded-demand simplification over `select` chains and `and` guards.
-    pub(super) fn simplify_guarded_uses(&mut self, deep: bool) -> bool {
+    pub(crate) fn simplify_guarded_uses(&mut self, deep: bool) -> bool {
         if self.blocks.is_empty() || self.insts.is_empty() {
             return false;
         }

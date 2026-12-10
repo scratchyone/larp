@@ -447,3 +447,30 @@ pub(crate) fn after(m: &mut Module) {
     });
 }
 
+/// A pass over the cleaned-up module behind a bridge: whether it changed
+/// the module. It leaves the module whole either way.
+pub type Pass = fn(&mut Bridge<'_>) -> bool;
+
+static PRESSURE: std::sync::OnceLock<Pass> = std::sync::OnceLock::new();
+
+/// Registers the pass the `midir-pressure` step runs
+/// (`LARP_OPT_MIDIR_PRESSURE=1`); `larp_midir::install` registers the
+/// mid-level IR's Pressure mode. The first registration stays.
+pub fn register_pressure(pass: Pass) {
+    let _ = PRESSURE.set(pass);
+}
+
+/// The `midir-pressure` step: the registered pass, or nothing (with one
+/// warning) when no program registered one.
+pub(crate) fn run_pressure(m: &mut Module) -> bool {
+    match PRESSURE.get() {
+        Some(pass) => pass(&mut Bridge { m }),
+        None => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                eprintln!("larp-shader: LARP_OPT_MIDIR_PRESSURE=1, but no mid-level IR pass is registered (larp_midir::install)");
+            });
+            false
+        }
+    }
+}

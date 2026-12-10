@@ -2,7 +2,7 @@ use super::analysis::{
     AnalysisCache, Cfg, DefUse, DomTree, LoopInfo, PostDomTree, Preserved, User,
 };
 use super::differential::{Options, verify_pass, verify_pass_on_shader, verify_pass_with};
-use super::manager::{PassManager, STANDARD};
+use super::manager::{OPT_IN, PassManager, Run, STANDARD, Step};
 use super::registry::{self, FREE_BIT, PASSES, REGISTERED};
 use super::verify::verify_module;
 use crate::emit::bitcode::opt::{self, ALL, CS_HOT, DEAD, MODULE, WAVE_BARRIERS};
@@ -112,9 +112,32 @@ fn larp_shader_passes_edits_the_set_by_name() {
 
 #[test]
 fn the_pipeline_steps_answer_to_registered_switches() {
-    for step in STANDARD {
-        assert_eq!(step.switches & !MODULE, 0, "{}", step.name);
-        assert_ne!(step.switches, 0, "{}", step.name);
+    fn check(steps: &[Step]) {
+        for step in steps {
+            assert_eq!(step.switches & !MODULE, 0, "{}", step.name);
+            assert_ne!(step.switches, 0, "{}", step.name);
+            match step.run {
+                Run::Pass(_) => {}
+                Run::Steps(body) | Run::Fixpoint { body, .. } => check(body),
+            }
+        }
+    }
+    check(STANDARD);
+}
+
+#[test]
+fn the_opt_in_steps_answer_to_no_bit_and_are_off_by_default() {
+    for step in OPT_IN {
+        assert_eq!(step.switches, 0, "{}", step.name);
+    }
+    assert!(crate::SWITCHES.contains(&"LARP_OPT_MIDIR_PRESSURE"));
+    if std::env::var_os("LARP_OPT_MIDIR_PRESSURE").is_none() {
+        let mut k = kit();
+        barriers(&mut k);
+        let mut m = k.m.clone();
+        m.is_compute = true;
+        let report = PassManager::new(ALL & MODULE).run(&mut m);
+        assert!(report.ran.iter().all(|r| r.0 != "midir-pressure"), "{:?}", report.ran);
     }
 }
 
@@ -560,5 +583,32 @@ fn the_standard_pipeline_verifies_on_the_bundled_modules() {
     let mut m = k.m.clone();
     let report = PassManager::new(ALL & MODULE).verify_each(true).run(&mut m);
     let names: Vec<_> = report.ran.iter().map(|r| r.0).collect();
-    assert_eq!(names, ["front", "wave-barriers", "dead", "mesh-pso-tail"]);
+    assert_eq!(
+        names,
+        [
+            // the front, one round of each fix-point (nothing to change)
+            "mesh-pso-head",
+            "merge",
+            "mesh-pso-narrow",
+            "hoist",
+            "retype",
+            "prune",
+            "simplify-cfg",
+            "coalesce",
+            "wrap",
+            "merge",
+            "prune",
+            "forward-loads",
+            "finite-mul",
+            "retype-tail",
+            "fuse-dxil-ops",
+            "ms-ps-hoist",
+            "forward-loads",
+            "mesh-pso-post",
+            "countbits",
+            "wave-barriers",
+            "dead",
+            "mesh-pso-tail"
+        ]
+    );
 }

@@ -57,6 +57,25 @@ pub enum Mode {
     Auto,
 }
 
+/// Registers [`pressure_pass`] as larp-shader's `midir-pressure` step, which
+/// runs on compute programs when `LARP_OPT_MIDIR_PRESSURE=1`.
+pub fn install() {
+    bridge::register_pressure(pressure_pass);
+}
+
+/// [`Mode::Pressure`] over a cleaned-up module. A program the pipeline
+/// refuses, or that panics in it, keeps the code it came with.
+pub fn pressure_pass(b: &mut Bridge<'_>) -> bool {
+    let orig = code(b);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(b, Mode::Pressure))) {
+        Ok(Ok(_)) => true,
+        _ => {
+            b.replace_code(orig.0, orig.1);
+            false
+        }
+    }
+}
+
 /// The code of the module behind `bridge`, to put back.
 fn code(b: &Bridge<'_>) -> (Vec<bridge::InstDef>, Vec<bridge::BlockDef>) {
     let s = b.snapshot();

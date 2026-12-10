@@ -3471,6 +3471,12 @@ fn create() -> windows::core::Result<Host> {
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
         larp_shader::emit::set_host_nvidia(nvidia);
+        // `LARP_OPT_MIDIR_PRESSURE=1`'s pass: registered always, run only
+        // when the switch is on.
+        larp_midir::install();
+        if larp_shader::emit::midir_pressure() {
+            tracing::info!("MidIR Pressure mode on compute shaders (LARP_OPT_MIDIR_PRESSURE)");
+        }
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),

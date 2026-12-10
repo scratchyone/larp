@@ -5,6 +5,7 @@
 //! design and where it goes next.
 
 pub(crate) mod analysis;
+mod front;
 pub(crate) mod manager;
 pub(crate) mod registry;
 pub(crate) mod verify;

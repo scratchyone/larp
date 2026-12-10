@@ -249,6 +249,18 @@ pub fn shader_opt() -> u32 {
     })
 }
 
+/// `LARP_OPT_MIDIR_PRESSURE=1`: after the clean-up, compute programs go
+/// through the mid-level IR in Pressure mode (cheap values made again next
+/// to their uses, so fewer are live at once), when the program links
+/// `larp-midir` and calls `larp_midir::install`. Off by default.
+///
+/// Part of the translation: the shader cache keys on it
+/// ([`crate::SWITCHES`]).
+pub fn midir_pressure() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_OPT_MIDIR_PRESSURE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// `bits` edited by `LARP_SHADER_PASSES`'s value.
 fn apply_shader_passes(bits: u32, spec: Option<&str>) -> u32 {
     spec.map_or(bits, |spec| bitcode::compiler::registry::apply(bits, spec).0)
