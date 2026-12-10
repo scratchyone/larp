@@ -11711,16 +11711,6 @@ impl Host {
         }
     }
 
-    /// Host queue `queue`'s timestamp counter and the CPU's performance
-    /// counter read at one moment (`GetClockCalibration`): the two queues'
-    /// timestamps on one clock.
-    pub(crate) fn queue_calibration(&self, queue: usize) -> Option<(u64, u64)> {
-        let (mut card, mut cpu) = (0, 0);
-        // SAFETY: a plain query of our queue.
-        unsafe { self.queues[queue].GetClockCalibration(&mut card, &mut cpu).ok()? };
-        Some((card, cpu))
-    }
-
     /// Records a PIX `SetMarker` onto the host command queue for `kind`.
     pub(crate) fn queue_pix_set_marker(&self, kind: u32, name: &str) {
         let queue = crate::queues::for_kind(kind);
