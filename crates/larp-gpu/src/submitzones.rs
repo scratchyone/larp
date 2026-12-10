@@ -260,8 +260,21 @@ const COUNTS: [&str; 12] = [
     "pieces KB",
 ];
 
+/// [`count_class`] for each (class, bytes).
+pub(crate) fn count_classes(copies: impl Iterator<Item = (usize, u64)>) {
+    if !parts_on() {
+        return;
+    }
+    for (class, len) in copies {
+        count_class(class, len);
+    }
+}
+
 /// [`Count`]'s copies and KB of a copy class (`crate::host::CopyClass` order).
 pub(crate) fn count_class(class: usize, len: u64) {
+    if !parts_on() {
+        return;
+    }
     let i = Count::HeapCopies as usize + 2 * class.min(3);
     COUNT_N[i].fetch_add(1, Ordering::Relaxed);
     COUNT_N[i + 1].fetch_add(len, Ordering::Relaxed);
@@ -269,27 +282,42 @@ pub(crate) fn count_class(class: usize, len: u64) {
 static COUNT_N: [AtomicU64; COUNTS.len()] = [const { AtomicU64::new(0) }; COUNTS.len()];
 
 pub(crate) fn count(c: Count, n: u64) {
+    if !parts_on() {
+        return;
+    }
     COUNT_N[c as usize].fetch_add(n, Ordering::Relaxed);
 }
 
-/// Times a part until it goes.
+/// Whether the sends' parts are timed and said (`LARP_SUBMIT_PARTS` set and
+/// not 0; off by default).
+fn parts_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SUBMIT_PARTS").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"))
+}
+
+/// Times a part until it goes (nothing with the parts off).
 #[must_use]
-pub(crate) struct PartTimer(usize, Instant);
+pub(crate) struct PartTimer(Option<(usize, Instant)>);
 
 impl Drop for PartTimer {
     fn drop(&mut self) {
-        PART_US[self.0].fetch_add(self.1.elapsed().as_micros() as u64, Ordering::Relaxed);
-        PART_N[self.0].fetch_add(1, Ordering::Relaxed);
+        if let Some((i, since)) = self.0 {
+            PART_US[i].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            PART_N[i].fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
 pub(crate) fn part(p: Part) -> PartTimer {
-    PartTimer(p as usize, Instant::now())
+    PartTimer(parts_on().then(|| (p as usize, Instant::now())))
 }
 
 /// The frame line's continuation on the sends' parts: ms a frame (entries
 /// a frame), the largest first, then the counts a frame. Takes the sums.
 pub(crate) fn parts_line(frames: f64) -> Option<String> {
+    if !parts_on() {
+        return None;
+    }
     let frames = frames.max(1.0);
     let us = PART_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let n = PART_N.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
