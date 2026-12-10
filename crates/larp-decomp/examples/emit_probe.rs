@@ -58,6 +58,9 @@ fn row(i: usize, c: &[u8]) -> String {
         Ok(l) => l,
         Err(e) => return format!("{i}\t{stage}\t\tlift-fail\t\t\t\t\t{ms_ref:.1}/{ms_lift:.1}\t{}", short(&e)),
     };
+    if std::env::var_os("EMIT_PROBE_DIR").is_some() {
+        eprintln!("{}", l.function);
+    }
     let machine = l.function.machine_ops();
     let first_machine = l.stats.machine_by_name.first().map(|(n, k)| format!("{n}x{k}")).unwrap_or_default();
     let t2 = Instant::now();
