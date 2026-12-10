@@ -193,7 +193,9 @@ fn template(s: Shape) -> Module {
             let low = m.bin(jsplit, Bin::And, flat, k31);
             let c = m.cmp(jsplit, pred::IULT, low, k16);
             m.terminate(jsplit, Term::CondBr(c, ja, jb));
+            // (a first-lane read on one of the ways)
             let va = m.bin(ja, Bin::Mul, flat, k3j);
+            let va = m.call(ja, f_wave_i, vec![k118, va]);
             m.terminate(ja, Term::Br(vtop));
             let vb = m.bin(jb, Bin::Xor, flat, k5j);
             m.terminate(jb, Term::Br(vtop));
