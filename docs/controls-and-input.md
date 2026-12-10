@@ -37,7 +37,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Pause** | `Esc` or `P` | Menu |
 | **Larp Settings Menu** | **`F10`** | — |
 | **Larp Performance Overlay** (cycles off → compact → detailed) | **`F9`** | — |
-| **One-frame GPU profile** (times every pass and shader of the next frame; table in the log and `logs/gpu-profile-latest.txt`) | **`F11`** (`LARP_GPU_PROFILE_KEY`) | — |
+| **One-frame GPU profile** (times every pass and shader of the next frame; table in the log and `logs/gpu-profile-latest.txt`, headed by the slowest frames of the 6 s before the press) | **`F11`** (`LARP_GPU_PROFILE_KEY`) | — |
 | **Reload shader replacements** (puts added, changed and removed `shader-replace\<hash>.<stage>.dxil` files in use without a restart; also `F10` → Display → Shader replacements) | **`Ctrl + F9`** (`LARP_SHADER_RELOAD_KEY`) | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
