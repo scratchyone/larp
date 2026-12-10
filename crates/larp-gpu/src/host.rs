@@ -3137,6 +3137,12 @@ pub(crate) struct HostList {
     repeat: std::sync::atomic::AtomicU8,
     /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
     hudless: std::sync::atomic::AtomicU64,
+    /// With HDR10 output (`crate::hudless`): the title's linear scene texture
+    /// (its host texture's address) this list copied in front of the
+    /// interface composite, and the one its display output read; taken at
+    /// its submission.
+    hdr_scene: std::sync::atomic::AtomicUsize,
+    hdr_read: std::sync::atomic::AtomicUsize,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -7838,6 +7844,8 @@ impl Host {
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                hdr_scene: std::sync::atomic::AtomicUsize::new(0),
+                hdr_read: std::sync::atomic::AtomicUsize::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
@@ -11556,7 +11564,9 @@ impl Host {
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
+                crate::hudless::submitted_hdr_scene(list.hdr_scene.swap(0, Ordering::Relaxed));
                 crate::hudless::submitted(list.take_hudless(), this_submission);
+                crate::hudless::submitted_hdr_read(list.hdr_read.swap(0, Ordering::Relaxed));
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -12510,6 +12520,8 @@ impl HostList {
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
+        self.hdr_scene.store(0, Ordering::Relaxed);
+        self.hdr_read.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
@@ -12721,6 +12733,23 @@ impl HostList {
     /// ([`crate::resource::HostTexture::layouts`]) with this list's own
     /// barrier entries of it applied in order. Only a texture of one
     /// subresource (a presented frame's): `None` for any other.
+    /// The layout subresource 0 (mip 0, slice 0, plane 0) of `copy` is in
+    /// at this point of the list's recording: its layout at the list's
+    /// start, then the last barrier recorded here whose range holds it.
+    pub(crate) fn layout_now_first(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> u32 {
+        let mut layout = copy
+            .layouts()
+            .iter()
+            .find(|(sub, _)| crate::barriers::holds_first(*sub))
+            .map_or(crate::barriers::LAYOUT_UNDEFINED, |&(_, l)| l);
+        for (held, sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if std::sync::Arc::ptr_eq(held, copy) && crate::barriers::holds_first(*sub) {
+                layout = *stated;
+            }
+        }
+        layout
+    }
+
     pub(crate) fn layout_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
         if copy.shape() != [1, 1, 1] {
             return None;
@@ -13079,6 +13108,29 @@ impl HostList {
     /// As [`HostList::hudless`], taken.
     pub(crate) fn take_hudless(&self) -> u64 {
         self.hudless.swap(0, Ordering::Relaxed)
+    }
+
+    /// The list copied the linear HDR scene texture at `source` (its host
+    /// texture's address) in front of the interface composite
+    /// (`crate::hudless`).
+    pub(crate) fn mark_hdr_scene(&self, source: usize) {
+        self.hdr_scene.store(source, Ordering::Relaxed);
+    }
+
+    /// The linear HDR scene texture the list copied, if any (0: none).
+    pub(crate) fn hdr_scene(&self) -> usize {
+        self.hdr_scene.load(Ordering::Relaxed)
+    }
+
+    /// The list's HDR display output read the linear scene texture at
+    /// `source` (`crate::hudless`).
+    pub(crate) fn mark_hdr_read(&self, source: usize) {
+        self.hdr_read.store(source, Ordering::Relaxed);
+    }
+
+    /// The linear HDR scene texture the list's display output read, if any.
+    pub(crate) fn hdr_read(&self) -> usize {
+        self.hdr_read.load(Ordering::Relaxed)
     }
 
     /// Whether nothing recorded since the list was opened does any work:

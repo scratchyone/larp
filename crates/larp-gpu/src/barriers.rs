@@ -408,6 +408,17 @@ pub(crate) struct Texture {
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
+/// Whether the barrier range `sub` holds subresource 0 (mip 0, slice 0,
+/// plane 0): every subresource, subresource index 0, or a range of mips,
+/// slices and planes that starts at each one's first.
+pub(crate) const fn holds_first(sub: [u32; 6]) -> bool {
+    if sub[1] == 0 {
+        sub[0] == ALL_SUBRESOURCES || sub[0] == 0
+    } else {
+        sub[0] == 0 && sub[2] == 0 && sub[4] == 0
+    }
+}
+
 /// A Direct-only texture barrier deferred from a compute command list to run
 /// on `GRAPHICS` with cross-queue fence synchronization, owning the `Arc` to
 /// keep the underlying `ID3D12Resource` live until executed.
@@ -2717,5 +2728,21 @@ mod tests {
         assert!(!FULL.subsumes(split));
         assert!(!split.subsumes(narrow));
         assert!(split.try_merge_same_sync(split).is_none());
+    }
+}
+
+#[cfg(test)]
+mod holds_first_tests {
+    use super::{WHOLE, holds_first};
+
+    #[test]
+    fn ranges_that_hold_subresource_zero() {
+        assert!(holds_first(WHOLE));
+        assert!(holds_first([0; 6]));
+        assert!(!holds_first([1, 0, 0, 0, 0, 0]));
+        assert!(holds_first([0, 3, 0, 1, 0, 1]));
+        assert!(!holds_first([1, 2, 0, 1, 0, 1]));
+        assert!(!holds_first([0, 1, 1, 1, 0, 1]));
+        assert!(!holds_first([0, 1, 0, 1, 1, 1]));
     }
 }
