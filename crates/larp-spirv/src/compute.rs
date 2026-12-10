@@ -386,10 +386,11 @@ impl<'a> Emit<'a> {
         let n = m.constant(u32_, u32::from(user_sgprs.max(1)));
         let user = m.type_array(u32_, n);
         m.decorate(user, decoration::ARRAY_STRIDE, &[4]);
-        // va_base, the view heap's and the sampler heap's title addresses, the user SGPRs.
-        let block = m.type_struct(&[u64_, u64_, u64_, user]);
+        // va_base, the view heap's and the sampler heap's title addresses, the program's code
+        // address (`s_getpc_b64`), the user SGPRs.
+        let block = m.type_struct(&[u64_, u64_, u64_, u64_, user]);
         m.decorate(block, decoration::BLOCK, &[]);
-        for (k, off) in [0, 8, 16, 24].into_iter().enumerate() {
+        for (k, off) in [0, 8, 16, 24, 32].into_iter().enumerate() {
             m.member_decorate(block, k as u32, decoration::OFFSET, &[off]);
         }
         m.name(block, "Title");
@@ -1089,7 +1090,7 @@ impl<'a> Emit<'a> {
         for (reg, v) in inputs {
             let id = match reg {
                 Reg::S(s) if s < self.user_sgprs => {
-                    let one = self.c_u32(3);
+                    let one = self.c_u32(4);
                     let k = self.c_u32(u32::from(s));
                     let at = self.i(op::ACCESS_CHAIN, self.t.push_u32, &[self.push, one, k]);
                     self.i(op::LOAD, self.t.u32_, &[at])
@@ -1297,11 +1298,12 @@ impl<'a> Emit<'a> {
     }
 }
 
-/// The program's reads of the constant table its compiler appended to the code: an
+/// The program's scalar reads of the constant table its compiler appended to the code: an
 /// `s_getpc_b64` address (the next instruction's, as a byte offset in `code`), offset by
 /// `s_add_u32`/`s_addc_u32` constants, as the base of `s_load_dword*`. Returns those loads
-/// with their dwords (also entered in `constants`), or nothing when a code address is put to
-/// any other use (the program is then refused at `s_getpc_b64`).
+/// with their dwords (also entered in `constants`): the code does not change, so they are
+/// constants. Other uses of the address (a per-lane index into the table, say) read title
+/// memory at the code's own address, from the push constants.
 fn code_constants(
     p: &Program,
     code: &[u8],
@@ -1432,16 +1434,16 @@ fn code_constants(
                 ..
             } = &inst.fields
             else {
-                return HashMap::new();
+                continue;
             };
             if !inst.name().starts_with("s_load_dword") {
-                return HashMap::new();
+                continue;
             }
             let (Some(Some(&x)), Some(true)) = (
                 inst.read(Reg::S(*s)).map(|v| lo.get(&v)),
                 inst.read(Reg::S(s + 1)).map(|v| hi.contains(&v)),
             ) else {
-                return HashMap::new();
+                continue;
             };
             let so = match soffset {
                 Operand::Scalar {
@@ -1451,22 +1453,20 @@ fn code_constants(
                 o => konst(o, inst, constants),
             };
             let Some(so) = so else {
-                return HashMap::new();
+                continue;
             };
             let at = (x + i64::from(*offset) + i64::from(so)) & !3;
-            let mut words = Vec::new();
-            for k in 0..i64::from(*dwords) {
-                let o = at + 4 * k;
-                let Some(w) = usize::try_from(o)
-                    .ok()
-                    .and_then(|o| code.get(o..o + 4))
-                    .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
-                else {
-                    return HashMap::new();
-                };
-                words.push(w);
+            let words: Option<Vec<u32>> = (0..i64::from(*dwords))
+                .map(|k| {
+                    usize::try_from(at + 4 * k)
+                        .ok()
+                        .and_then(|o| code.get(o..o + 4))
+                        .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+                })
+                .collect();
+            if let Some(words) = words {
+                found.push((inst, *d, words));
             }
-            found.push((inst, *d, words));
         }
     }
     for (inst, d, words) in found {

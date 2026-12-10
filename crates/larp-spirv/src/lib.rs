@@ -23,7 +23,9 @@
 //! `requiredSubgroupSize` 32 and `REQUIRE_FULL_SUBGROUPS`. Its push
 //! constants are `va_base` (u64, offset 0: device address minus title
 //! address), the title addresses of the view heap (offset 8) and the sampler
-//! heap (16), then the program's user SGPRs, one u32 each from offset 24.
+//! heap (16), the title address of the program's code (24, what
+//! `s_getpc_b64` reads), then the program's user SGPRs, one u32 each from
+//! offset 32.
 //! Image instructions read descriptor set 0 (`compute/image.rs`), runtime
 //! arrays indexed by heap slot.
 //!

@@ -484,15 +484,22 @@ impl Emit<'_> {
         };
         let name = inst.name();
         if name == "s_getpc_b64" {
-            // Only the constant table's loads read it (`compute::code_constants`), and those
-            // are constants: the value itself is never used.
-            if self.code_loads.is_empty() {
+            // The next instruction's title address: the program's code address (push
+            // constant) plus its offset. Scalar loads of the code's constant table do not read
+            // it (`compute::code_constants`).
+            let Some(Operand::Scalar { code: d, .. }) = dst else {
                 return Err(name);
-            }
-            for &(r, v) in &inst.writes {
-                if matches!(r, Reg::S(_)) {
-                    let z = self.c_u32(0);
-                    self.define(Key::Data(v), z);
+            };
+            let m = self.c_u32(3);
+            let at = self.i(op::ACCESS_CHAIN, self.t.push_u64, &[self.push, m]);
+            let base = self.i(op::LOAD, self.t.u64_, &[at]);
+            let off = self.c_u64(inst.machine.offset as u64 + 4);
+            let pc = self.add64(base, off);
+            let pc = self.i(op::BITCAST, self.t.v2u32, &[pc]);
+            for k in 0..2u8 {
+                if let Some(v) = inst.write(Reg::S(d + k)) {
+                    let w = self.i(op::COMPOSITE_EXTRACT, self.t.u32_, &[pc, u32::from(k)]);
+                    self.define(Key::Data(v), w);
                 }
             }
             return Ok(());
