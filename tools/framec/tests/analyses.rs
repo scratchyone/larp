@@ -350,3 +350,70 @@ fn generator_round_trip() {
     assert!(ir.nodes.iter().all(|n| n.class() != Class::Other));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v01_wait_signal_lines_untaped_and_list_queue() {
+    let f = r#"
+{"t":"frame","f":3,"cpu_ms":33.0,"present_ns":1}
+{"t":"submit","f":3,"seq":1,"q":"compute","lists":[1]}
+{"t":"list","f":3,"l":1,"seq":1,"at":0,"q":"compute","n":1}
+{"t":"cmd","f":3,"l":1,"i":0,"q":"compute","seq":1,"k":"dispatch","p":["cs:a"],"r":[],"w":[[0,10]]}
+{"t":"signal","f":3,"seq":2,"q":"compute","fence":140000,"v":5}
+{"t":"wait","f":3,"seq":3,"q":"direct","fence":140000,"v":5}
+{"t":"submit","f":3,"seq":4,"q":"direct","lists":[2,9],"untaped":[9]}
+{"t":"cmd","f":3,"l":2,"i":0,"q":"direct","seq":4,"k":"dispatch","p":["cs:b"],"r":[[0,10]],"w":[[20,30]]}
+{"t":"jitter","f":3,"x":0.25,"y":-0.25,"i":1,"n":8}
+"#;
+    let ir = ir(&[f]);
+    let id = |p: &str| ir.nodes.iter().position(|n| n.progs.first().map(|s| s.as_str()) == Some(p)).unwrap();
+    assert!(ir.happens_before(id("cs:a"), id("cs:b")));
+    assert!(ir.races.is_empty());
+    let untaped = ir.nodes.iter().find(|n| n.kind == "untaped").unwrap();
+    assert!(untaped.u && untaped.list == 9);
+    assert!(edge(&ir, id("cs:b"), untaped.id, Dep::Unknown).is_some());
+}
+
+#[test]
+fn wf_present_means_only_wf_is_must_write() {
+    // With wf on the tape, a copy without wf (a sub-region copy whose w is the
+    // whole texture) must not kill: the earlier draw stays live.
+    let f = r#"
+{"t":"cmd","l":1,"i":0,"q":"direct","k":"draw","p":["v"],"r":[],"w":[[0,100]]}
+{"t":"cmd","l":1,"i":1,"q":"direct","k":"copy_texture","p":[],"r":[[500,510]],"w":[[0,100]]}
+{"t":"cmd","l":1,"i":2,"q":"direct","k":"clear_rtv","p":[],"r":[],"w":[[200,300]],"wf":[[200,300]]}
+{"t":"cmd","l":1,"i":3,"q":"direct","k":"dispatch","p":["c"],"r":[[0,100]],"w":[[900,901]]}
+"#;
+    let ir = ir(&[f, ""]);
+    let n = |i| node(&ir, 0, i);
+    assert!(ir.nodes[n(1)].mw.is_empty());
+    assert_eq!(ir.nodes[n(2)].mw, vec![(200, 300)]);
+    let d = dead::analyze(&ir);
+    assert!(!d.dead[n(0)]);
+}
+
+#[test]
+fn loads_late_lines_and_newest_capture_folder() {
+    let root = std::env::temp_dir().join(format!("framec-load-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let old = root.join("tape-100-1700000000");
+    let new = root.join("tape-200-1700000500");
+    for d in [&old, &new] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(old.join("tape-100.jsonl"), "{\"t\":\"frame\",\"f\":100}\n").unwrap();
+    std::fs::write(new.join("tape-200.jsonl"), "{\"t\":\"frame\",\"f\":200}\n{\"t\":\"cmd\",\"f\":200,\"l\":4,\"i\":0,\"q\":\"direct\",\"k\":\"dispatch\",\"p\":[\"x\"],\"r\":[],\"w\":[[0,8]]}\n").unwrap();
+    std::fs::write(new.join("tape-201.jsonl"), "{\"t\":\"frame\",\"f\":201}\n").unwrap();
+    std::fs::write(
+        new.join("late.jsonl"),
+        "{\"t\":\"submit\",\"f\":200,\"seq\":9,\"q\":\"direct\",\"lists\":[4]}\n{\"t\":\"oh\",\"f\":200,\"l\":4,\"i\":0,\"oh\":[[0,\"ab\"]]}\n{\"t\":\"submit\",\"f\":999,\"seq\":1,\"q\":\"direct\",\"lists\":[]}\n",
+    )
+    .unwrap();
+    let t = framec::tape::load_dir(&root).unwrap();
+    assert_eq!(t.frames.iter().map(|f| f.f).collect::<Vec<_>>(), vec![200, 201]);
+    assert_eq!(t.frames[0].submits.len(), 1);
+    assert_eq!(t.frames[0].cmds[0].oh[0].h, "ab");
+    assert!(t.notes.iter().any(|n| n.contains("newest")) && t.notes.iter().any(|n| n.contains("not on tape")));
+    let ir = Ir::build(&t);
+    assert!(!ir.warnings.iter().any(|w| w.contains("not submitted")));
+    let _ = std::fs::remove_dir_all(&root);
+}

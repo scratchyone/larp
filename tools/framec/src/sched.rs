@@ -39,7 +39,7 @@ pub struct Params {
 impl Default for Params {
     fn default() -> Self {
         Params {
-            drain_us: vec![0.5, 1.0, 2.0, 4.0],
+            drain_us: vec![0.15, 0.5, 1.0, 2.0],
             widths: vec![1, 4, 16],
             fence_us: 10.0,
             graph_launch_us: 5.0,
@@ -90,12 +90,15 @@ struct Local {
     class: Vec<Class>,
     /// Title barriers before each node on its queue since the previous node there.
     barrier_before: Vec<bool>,
+    /// Queue position and fence vector clock of each node (the title's own sync).
+    pos: Vec<u64>,
+    vc: Vec<[u64; 3]>,
 }
 
 fn local(ir: &Ir, t: &Timing, fi: usize) -> Local {
     let range = ir.frame_nodes(fi);
     let mut idx = vec![usize::MAX; range.len()];
-    let mut l = Local { ids: Vec::new(), dur: Vec::new(), preds: Vec::new(), succs: Vec::new(), raster: Vec::new(), q: Vec::new(), class: Vec::new(), barrier_before: Vec::new() };
+    let mut l = Local { ids: Vec::new(), dur: Vec::new(), preds: Vec::new(), succs: Vec::new(), raster: Vec::new(), q: Vec::new(), class: Vec::new(), barrier_before: Vec::new(), pos: Vec::new(), vc: Vec::new() };
     let mut pending = [false; 3];
     for id in range.clone() {
         let n = &ir.nodes[id];
@@ -113,6 +116,8 @@ fn local(ir: &Ir, t: &Timing, fi: usize) -> Local {
         l.class.push(n.class());
         let s = n.queue().slot().min(2);
         l.barrier_before.push(pending[s]);
+        l.pos.push(n.pos);
+        l.vc.push(n.vc);
         pending[s] = false;
     }
     l.preds = vec![Vec::new(); l.ids.len()];
@@ -169,10 +174,14 @@ fn bottom_levels(l: &Local) -> Vec<f64> {
 }
 
 /// Title order: each queue runs its commands one at a time in order, a
-/// drain at each title barrier; dependences across queues wait.
+/// drain at each title barrier, and waits only where the title's fences
+/// make it wait (not on dependences the title left to luck or ordered
+/// another way), plus `fence` per cross-queue wait.
 fn sim_title(l: &Local, drain: f64, fence: f64) -> f64 {
-    let mut fin = vec![0f64; l.ids.len()];
+    use std::collections::HashMap;
+    let mut fin_at: [HashMap<u64, f64>; 3] = Default::default();
     let mut qfree = [0f64; 3];
+    let mut seen = [[0u64; 3]; 3];
     let mut end = 0f64;
     for k in 0..l.ids.len() {
         let s = l.q[k].slot().min(2);
@@ -180,12 +189,19 @@ fn sim_title(l: &Local, drain: f64, fence: f64) -> f64 {
         if l.barrier_before[k] {
             st += drain;
         }
-        for &p in &l.preds[k] {
-            st = st.max(fin[p] + if l.q[p].slot().min(2) != s { fence } else { 0.0 });
+        for o in 0..3 {
+            if o != s && l.vc[k][o] > seen[s][o] {
+                seen[s][o] = l.vc[k][o];
+                // The latest node of queue `o` this one waits for, in this frame.
+                if let Some(f) = (1..=l.vc[k][o]).rev().take(64).find_map(|p| fin_at[o].get(&p)) {
+                    st = st.max(f + fence);
+                }
+            }
         }
-        fin[k] = st + l.dur[k];
-        qfree[s] = fin[k];
-        end = end.max(fin[k]);
+        let f = st + l.dur[k];
+        fin_at[s].insert(l.pos[k], f);
+        qfree[s] = f;
+        end = end.max(f);
     }
     end
 }

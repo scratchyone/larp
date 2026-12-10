@@ -95,6 +95,14 @@ pub fn render(a: &Analysis, o: &Options, out: Option<&Path>) -> Result<String, S
         ir.races.len(),
         ir.unknown_races
     );
+    let mut unk_by: BTreeMap<String, usize> = BTreeMap::new();
+    for n in ir.nodes.iter().filter(|n| n.u) {
+        let k = if n.kind == "untaped" { "untaped list".to_string() } else { n.src.clone() };
+        *unk_by.entry(k).or_default() += 1;
+    }
+    if !unk_by.is_empty() {
+        let _ = writeln!(s, "unknown-access commands by source: {unk_by:?} (each orders against everything and keeps all memory live)");
+    }
     let _ = writeln!(
         s,
         "timing: {:.0}% of commands timestamped{}",
@@ -268,6 +276,66 @@ pub fn render(a: &Analysis, o: &Options, out: Option<&Path>) -> Result<String, S
             fs.f, fs.exact, fs.structure, fs.programs, fs.lists, fs.lists_recurring, fs.list_ms, fs.list_ms_recurring, csv_field(&ch.join("; "))
         );
     }
+
+    // Headline: ms each analysis would remove, mean per frame.
+    let mut h = String::new();
+    let mean = |v: &[f64]| if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 };
+    let busy = mean(&t.frame_busy_ms);
+    let _ = writeln!(h, "HEADLINE (mean per frame over {nf} frames; GPU busy {busy:.3} ms)");
+    let _ = writeln!(h, "  T1 memoization: {}", if a.t1.frames.is_empty() { "pending (hook)".to_string() } else { "see T1 section".to_string() });
+    let t2: Vec<f64> = (0..nf.saturating_sub(1))
+        .map(|fi| ir.frame_nodes(fi).filter(|&id| a.dead.dead[id] && ir.nodes[id].class().is_work()).map(|id| t.share_ms[id]).sum())
+        .collect();
+    let _ = writeln!(h, "  T2 dead work: {:.3} ms (frames but the last; exact given the tape's spans)", mean(&t2));
+    let mut t3w1 = (f64::MAX, f64::MIN);
+    let mut t3wmax = (f64::MAX, f64::MIN);
+    let mut graph = (f64::MAX, f64::MIN);
+    let wmax = o.sched.widths.iter().copied().max().unwrap_or(1);
+    let drains: Vec<String> = title.keys().cloned().collect();
+    for d in &drains {
+        let base = title[d];
+        let best = |w: usize| {
+            model_avg
+                .iter()
+                .filter(|(k, _)| (k.0 == "levels" || k.0 == "async") && &k.1 == d && k.2 == w)
+                .map(|(_, v)| v.0 / v.1 as f64)
+                .fold(f64::MAX, f64::min)
+        };
+        let g1 = base - best(1);
+        let g2 = base - best(wmax);
+        t3w1 = (t3w1.0.min(g1), t3w1.1.max(g1));
+        t3wmax = (t3wmax.0.min(g2), t3wmax.1.max(g2));
+        for ((m, _, w, _), (sum, n)) in &model_avg {
+            if m == "graph" && *w == wmax {
+                let g = base - sum / *n as f64;
+                graph = (graph.0.min(g), graph.1.max(g));
+            }
+        }
+    }
+    if !drains.is_empty() {
+        let _ = writeln!(
+            h,
+            "  T3 scheduling vs title order (model; drain {} us): {:.3}..{:.3} ms serial per queue, {:.3}..{:.3} ms at width {wmax}; work-graph backend {:.3}..{:.3} ms; bound: critical path {crit_avg:.3} ms",
+            drains.join("/"),
+            t3w1.0,
+            t3w1.1,
+            t3wmax.0,
+            t3wmax.1,
+            graph.0,
+            graph.1
+        );
+    }
+    let t4: Vec<f64> = a.loc.iter().map(|f| f.est_saved_ms).collect();
+    let _ = writeln!(h, "  T4 L2 locality: {:.4} ms DRAM read time (estimate, bandwidth-bound upper bound)", mean(&t4));
+    let _ = writeln!(
+        h,
+        "  structure guard: exact/modulo-args/programs misses {:?} of {} consecutive pairs ({:?} keeping the last {})",
+        st.misses,
+        nf.saturating_sub(1),
+        st.misses_keep,
+        structure::KEEP
+    );
+    s = format!("{h}\n{s}");
 
     if !ir.warnings.is_empty() {
         let _ = writeln!(s, "\nwarnings ({}):", ir.warnings.len());

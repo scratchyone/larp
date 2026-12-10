@@ -130,6 +130,11 @@ impl<T: Clone> SpanMap<T> {
         }
     }
 
+    /// Keeps the pieces for which `f` (which may change them) returns true.
+    pub fn retain(&mut self, mut f: impl FnMut(&mut T) -> bool) {
+        self.m.retain(|_, (_, v)| f(v));
+    }
+
     /// Changes, in place, every piece inside `[s, e)` (after splitting at the
     /// bounds); gaps stay gaps.
     pub fn modify(&mut self, s: u64, e: u64, mut f: impl FnMut(&mut T)) {

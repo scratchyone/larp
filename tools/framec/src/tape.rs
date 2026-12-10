@@ -95,10 +95,33 @@ pub struct OutHash {
 pub struct Submit {
     pub q: Option<Queue>,
     pub lists: Vec<u64>,
+    /// Lists submitted but not on tape (v0.1 `untaped`): their accesses are unknown.
+    pub untaped: Vec<u64>,
     pub waits: Vec<(u64, u64)>,
     pub signals: Vec<(u64, u64)>,
     pub seq: Option<u64>,
     pub line: usize,
+}
+
+/// A `wait` or `signal` line (v0.1): a queue waits for / signals a fence value.
+#[derive(Clone, Debug, Default)]
+pub struct Sync {
+    pub seq: Option<u64>,
+    pub q: Option<Queue>,
+    pub wait: bool,
+    pub fence: u64,
+    pub v: u64,
+    pub line: usize,
+}
+
+/// A `list` line (v0.1).
+#[derive(Clone, Debug, Default)]
+pub struct ListInfo {
+    pub l: u64,
+    pub seq: Option<u64>,
+    pub q: Option<Queue>,
+    pub n: Option<u64>,
+    pub ts: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -106,7 +129,11 @@ pub struct FrameTape {
     pub f: u64,
     pub cpu_ms: Option<f64>,
     pub dirty: Vec<Span>,
+    pub present_ns: Option<u64>,
     pub submits: Vec<Submit>,
+    pub syncs: Vec<Sync>,
+    pub lists: Vec<ListInfo>,
+    pub jitter: Vec<Value>,
     pub cmds: Vec<Cmd>,
     pub presents: Vec<Span>,
     /// Memory the CPU can read during this frame, beyond meta's.
@@ -114,6 +141,10 @@ pub struct FrameTape {
     pub unknown_lines: usize,
     /// `oh` lines naming no command of the frame.
     pub unmatched_oh: usize,
+    /// `oh` lines not yet joined (joined by [`FrameTape::finish`]).
+    pub pending_oh: Vec<Value>,
+    /// Lines from `late.jsonl.gz` merged into this frame.
+    pub late_lines: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -125,6 +156,8 @@ pub struct Tape {
     /// Presented image spans from meta (`present`), added to every frame's.
     pub present: Vec<Span>,
     pub source: PathBuf,
+    /// Loader notes (which capture was picked, skipped late lines).
+    pub notes: Vec<String>,
 }
 
 fn span(v: &Value) -> Option<Span> {
@@ -189,7 +222,7 @@ fn shape(v: Option<&Value>) -> (String, Option<[u64; 3]>) {
 /// byte of their write spans. Draws and dispatches only may write (pixels a
 /// draw covers, elements a shader chooses to store).
 pub fn kind_must_writes(kind: &str) -> bool {
-    kind.starts_with("clear") || kind.starts_with("copy") || kind == "resolve"
+    kind.starts_with("clear") || kind.starts_with("copy") || kind == "resolve" || kind == "write_value"
 }
 
 /// `oh`: `[[w_idx,"hex"],...]`, `[[w_idx,"hex",[mip,slice]],...]`, or one hash.
@@ -271,31 +304,47 @@ fn join_oh(cmd: &mut Cmd, o: &Value) {
     }
 }
 
-/// Parses one frame's lines.
-pub fn parse_frame(reader: impl BufRead) -> Result<FrameTape, String> {
-    let mut ft = FrameTape::default();
-    let mut oh_lines: Vec<Value> = Vec::new();
-    for (n, line) in reader.lines().enumerate() {
-        let line = line.map_err(|e| format!("line {}: {e}", n + 1))?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let o: Value = serde_json::from_str(&line).map_err(|e| format!("line {}: {e}", n + 1))?;
+fn u64_of(v: Option<&Value>) -> Option<u64> {
+    v.and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+}
+
+impl FrameTape {
+    /// Takes one parsed line.
+    pub fn apply(&mut self, o: Value, line: usize) {
+        let ft = self;
         match o.get("t").and_then(|v| v.as_str()).unwrap_or("") {
             "frame" => {
                 ft.f = o.get("f").and_then(|v| v.as_u64()).unwrap_or(0);
                 ft.cpu_ms = o.get("cpu_ms").and_then(|v| v.as_f64());
+                ft.present_ns = o.get("present_ns").and_then(|v| v.as_u64());
             }
             "dirty" => ft.dirty.extend(spans(o.get("spans"))),
             "submit" => ft.submits.push(Submit {
                 q: o.get("q").and_then(|v| v.as_str()).map(Queue::parse),
                 lists: o.get("lists").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default(),
+                untaped: o.get("untaped").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default(),
                 waits: pairs(o.get("waits")),
                 signals: pairs(o.get("signals")),
                 seq: o.get("seq").and_then(|v| v.as_u64()),
-                line: n + 1,
+                line,
             }),
-            "cmd" => ft.cmds.push(parse_cmd(&o, n + 1)),
+            t @ ("wait" | "signal") => ft.syncs.push(Sync {
+                seq: o.get("seq").and_then(|v| v.as_u64()),
+                q: o.get("q").and_then(|v| v.as_str()).map(Queue::parse),
+                wait: t == "wait",
+                fence: u64_of(o.get("fence")).unwrap_or(0),
+                v: u64_of(o.get("v")).unwrap_or(0),
+                line,
+            }),
+            "list" => ft.lists.push(ListInfo {
+                l: o.get("l").and_then(|v| v.as_u64()).unwrap_or(0),
+                seq: o.get("seq").and_then(|v| v.as_u64()),
+                q: o.get("q").and_then(|v| v.as_str()).map(Queue::parse),
+                n: o.get("n").and_then(|v| v.as_u64()),
+                ts: o.get("ts").and_then(span),
+            }),
+            "jitter" => ft.jitter.push(o),
+            "cmd" => ft.cmds.push(parse_cmd(&o, line)),
             "present" => {
                 ft.presents.extend(spans(o.get("spans")));
                 if let Some(s) = o.get("span").and_then(span) {
@@ -303,24 +352,51 @@ pub fn parse_frame(reader: impl BufRead) -> Result<FrameTape, String> {
                 }
             }
             "cpu_readable" => ft.cpu_readable.extend(spans(o.get("spans"))),
-            "oh" => oh_lines.push(o),
+            "oh" => ft.pending_oh.push(o),
             _ => ft.unknown_lines += 1,
         }
     }
-    if !oh_lines.is_empty() {
+
+    /// Joins pending `oh` lines onto their commands.
+    pub fn finish(&mut self) {
+        let pending = std::mem::take(&mut self.pending_oh);
+        if pending.is_empty() {
+            return;
+        }
         let mut at: std::collections::HashMap<(u64, u64), usize> = std::collections::HashMap::new();
-        for (n, c) in ft.cmds.iter().enumerate() {
+        for (n, c) in self.cmds.iter().enumerate() {
             at.insert((c.list, c.i), n);
         }
-        for o in oh_lines {
+        for o in pending {
             let key = (o.get("l").and_then(|v| v.as_u64()).unwrap_or(0), o.get("i").and_then(|v| v.as_u64()).unwrap_or(0));
             match at.get(&key) {
-                Some(&n) => join_oh(&mut ft.cmds[n], &o),
-                None => ft.unmatched_oh += 1,
+                Some(&n) => join_oh(&mut self.cmds[n], &o),
+                None => self.unmatched_oh += 1,
             }
         }
     }
+}
+
+/// Parses one frame's lines.
+pub fn parse_frame(reader: impl BufRead) -> Result<FrameTape, String> {
+    let mut ft = FrameTape::default();
+    for (n, line) in reader.lines().enumerate() {
+        let line = line.map_err(|e| format!("line {}: {e}", n + 1))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let o: Value = serde_json::from_str(&line).map_err(|e| format!("line {}: {e}", n + 1))?;
+        ft.apply(o, n + 1);
+    }
+    ft.finish();
     Ok(ft)
+}
+
+fn open_lines(p: &Path) -> Result<Box<dyn BufRead>, String> {
+    let file = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let reader: Box<dyn Read> =
+        if p.to_string_lossy().ends_with(".gz") { Box::new(flate2::read::MultiGzDecoder::new(file)) } else { Box::new(file) };
+    Ok(Box::new(BufReader::with_capacity(1 << 20, reader)))
 }
 
 fn frame_number(p: &Path) -> Option<u64> {
@@ -330,22 +406,52 @@ fn frame_number(p: &Path) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// Loads a tape directory: every `tape-<n>.jsonl[.gz]`, in frame order.
-pub fn load_dir(dir: &Path) -> Result<Tape, String> {
+fn tape_files(dir: &Path) -> Vec<(u64, PathBuf)> {
     let mut files: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            let n = p.to_string_lossy();
-            n.ends_with(".jsonl.gz") || n.ends_with(".jsonl")
+        .map(|rd| {
+            rd.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    let n = p.to_string_lossy();
+                    p.is_file() && (n.ends_with(".jsonl.gz") || n.ends_with(".jsonl"))
+                })
+                .filter_map(|p| frame_number(&p).map(|f| (f, p)))
+                .collect()
         })
-        .filter_map(|p| frame_number(&p).map(|f| (f, p)))
-        .collect();
+        .unwrap_or_default();
     files.sort();
+    files
+}
+
+/// Loads a tape directory: every `tape-<n>.jsonl[.gz]` in frame order,
+/// `late.jsonl[.gz]` merged by each line's `f`, and `meta.json`. Given a
+/// folder of captures (`tape-<first>-<unixtime>/` subfolders), loads the
+/// newest and says so in `Tape::notes`.
+pub fn load_dir(dir: &Path) -> Result<Tape, String> {
+    let mut dir = dir.to_path_buf();
+    let mut notes = Vec::new();
+    let mut files = tape_files(&dir);
+    if files.is_empty() {
+        let mut subs: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("tape-")) && !tape_files(p).is_empty())
+            .collect();
+        subs.sort_by_key(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().to_string();
+            (n.rsplit('-').next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0), n)
+        });
+        if let Some(last) = subs.pop() {
+            if !subs.is_empty() {
+                notes.push(format!("{} captures in {}; using the newest, {}", subs.len() + 1, dir.display(), last.display()));
+            }
+            dir = last;
+            files = tape_files(&dir);
+        }
+    }
     if files.is_empty() {
         return Err(format!("{}: no tape-<frame>.jsonl[.gz] files", dir.display()));
     }
-    let mut tape = Tape { source: dir.to_path_buf(), ..Tape::default() };
+    let mut tape = Tape { source: dir.clone(), notes, ..Tape::default() };
     let meta_path = dir.join("meta.json");
     if meta_path.exists() {
         let text = std::fs::read_to_string(&meta_path).map_err(|e| format!("{}: {e}", meta_path.display()))?;
@@ -355,15 +461,48 @@ pub fn load_dir(dir: &Path) -> Result<Tape, String> {
         tape.meta = Some(meta);
     }
     for (f, p) in files {
-        let file = std::fs::File::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        let reader: Box<dyn Read> =
-            if p.to_string_lossy().ends_with(".gz") { Box::new(flate2::read::MultiGzDecoder::new(file)) } else { Box::new(file) };
-        let mut ft = parse_frame(BufReader::with_capacity(1 << 20, reader)).map_err(|e| format!("{}: {e}", p.display()))?;
+        let mut ft = FrameTape::default();
+        for (n, line) in open_lines(&p)?.lines().enumerate() {
+            let line = line.map_err(|e| format!("{}: line {}: {e}", p.display(), n + 1))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let o: Value = serde_json::from_str(&line).map_err(|e| format!("{}: line {}: {e}", p.display(), n + 1))?;
+            ft.apply(o, n + 1);
+        }
         if ft.f == 0 {
             ft.f = f;
         }
         tape.frames.push(ft);
     }
     tape.frames.sort_by_key(|f| f.f);
+    for name in ["late.jsonl.gz", "late.jsonl"] {
+        let p = dir.join(name);
+        if !p.exists() {
+            continue;
+        }
+        let mut stray = 0usize;
+        for (n, line) in open_lines(&p)?.lines().enumerate() {
+            let line = line.map_err(|e| format!("{}: line {}: {e}", p.display(), n + 1))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let o: Value = serde_json::from_str(&line).map_err(|e| format!("{}: line {}: {e}", p.display(), n + 1))?;
+            let f = o.get("f").and_then(|v| v.as_u64());
+            match f.and_then(|f| tape.frames.iter_mut().find(|ft| ft.f == f)) {
+                Some(ft) => {
+                    ft.late_lines += 1;
+                    ft.apply(o, 1_000_000 + n);
+                }
+                None => stray += 1,
+            }
+        }
+        if stray > 0 {
+            tape.notes.push(format!("{name}: {stray} lines for frames not on tape, skipped"));
+        }
+    }
+    for ft in &mut tape.frames {
+        ft.finish();
+    }
     Ok(tape)
 }

@@ -8,7 +8,7 @@ usage:
   framec [analyze] <tape-dir> [--out DIR] [--costs key_us.csv | --cost-from <timed-tape-dir>] [--launch-us X]
          [--drain-us a,b,..] [--width a,b,..] [--fence-us X] [--graph-launch-us X] [--overhead-us a,b,..]
          [--l2-mb N] [--dram-gbs X] [--top N]
-  framec gen <out-dir> [--frames N] [--draws N] [--dispatches N] [--unknown N] [--static-camera]
+  framec gen <out-dir> [--frames N] [--draws N] [--dispatches N] [--unknown N] [--layers N] [--static-camera]
          [--dyn-obj-frac X] [--no-ts] [--no-oh] [--seed N] [--small]
   framec t1 <tape-dir> [--jitter-off <tape-dir>] [--lags 1-64|a,b,..] [--period N] [--out DIR] [--nodes]
          [--max-d N] [--dram-gbs X]
@@ -111,6 +111,7 @@ fn run() -> Result<(), String> {
                 "--draws" => p.draws = val()?.parse().map_err(|_| "bad --draws")?,
                 "--dispatches" => p.dispatches = val()?.parse().map_err(|_| "bad --dispatches")?,
                 "--unknown" => p.unknown = val()?.parse().map_err(|_| "bad --unknown")?,
+                "--layers" => p.layers = val()?.parse().map_err(|_| "bad --layers")?,
                 "--dyn-obj-frac" => p.dyn_obj_frac = val()?.parse().map_err(|_| "bad --dyn-obj-frac")?,
                 "--seed" => p.seed = val()?.parse().map_err(|_| "bad --seed")?,
                 "--static-camera" => p.camera_moving = false,
@@ -150,6 +151,7 @@ fn run() -> Result<(), String> {
     let tape = tape::load_dir(&dir)?;
     let t_load = t0.elapsed();
     let ir = Ir::build(&tape);
+    drop(tape);
     let t_ir = t0.elapsed();
     let out = o.out.clone().unwrap_or_else(|| dir.join("framec-out"));
     let a = report::analyze(ir, &o)?;
