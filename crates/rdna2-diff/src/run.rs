@@ -476,11 +476,16 @@ fn pk_nan_only(g: u64, w: u64) -> bool {
 /// The cases for `op`: every combination of edge values when that is at most
 /// `limit_edges`, else random edge combinations, then `random` random cases.
 pub fn cases(op: &Op, random: u64, seed: u64) -> Vec<Vec<u64>> {
+    cases_capped(op, random, seed, 50_000)
+}
+
+/// [`cases`] with at most `cap` edge combinations.
+pub fn cases_capped(op: &Op, random: u64, seed: u64, cap: u64) -> Vec<Vec<u64>> {
     let mut r = Rng::new(seed);
     let edges: Vec<Vec<u64>> = op.src.iter().map(|&t| inputs::edges(t)).collect();
     let total: u64 = edges.iter().map(|e| e.len() as u64).product();
     let mut v = Vec::new();
-    if total <= 50_000 {
+    if total <= cap {
         for mut k in 0..total {
             let mut c = Vec::new();
             for e in &edges {
@@ -490,7 +495,7 @@ pub fn cases(op: &Op, random: u64, seed: u64) -> Vec<Vec<u64>> {
             v.push(c);
         }
     } else {
-        for _ in 0..50_000 {
+        for _ in 0..cap {
             v.push(edges.iter().map(|e| e[(r.next() % e.len() as u64) as usize]).collect());
         }
     }
