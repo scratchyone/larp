@@ -1533,6 +1533,13 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
+    /// `visual_settings_get(hash, default) -> f32` (`ecx`, `xmm1`; `xmm0`):
+    /// the one getter of the title's visual settings table, a key's value
+    /// or `default` when the table has none (`crate::visualsettings`). It
+    /// looks the key up first as its platform variant (the hash continued
+    /// with a suffix), then as it is. Init functions store most results
+    /// once; keys made from format strings are asked for at run time.
+    pub visual_settings_get: Option<Function>,
     pub first_person: Option<FirstPerson>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -2298,6 +2305,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         force_stereo_rva: 0x9AE_A534,
     }),
+    visual_settings_get: Some(Function {
+        // push rsi; sub rsp, 30h; mov esi, ecx; vmovss [rsp+2Ch], xmm1.
+        rva: 0x501_ACA0,
+        entry: &[0x56, 0x48, 0x83, 0xEC, 0x30, 0x8B, 0xF1, 0xC5, 0xFA, 0x11, 0x4C, 0x24, 0x2C],
+        rip_relative: &[],
+    }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
@@ -2505,5 +2518,20 @@ mod tests {
             &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
         );
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
+    }
+
+    #[test]
+    fn visual_settings_get_entry_is_whole_instructions_for_the_detour() {
+        let f = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.visual_settings_get)
+            .expect("1.0.2.1 visual settings getter");
+        assert_eq!(f.rva, 0x501_ACA0);
+        assert_eq!(f.entry.len(), 13);
+        assert!(f.rip_relative.is_empty());
+        // push rsi | sub rsp, 30h | mov esi, ecx | vmovss [rsp+2Ch], xmm1.
+        assert_eq!(&f.entry[..1], [0x56]);
+        assert_eq!(&f.entry[1..5], [0x48, 0x83, 0xEC, 0x30]);
+        assert_eq!(&f.entry[5..7], [0x8B, 0xF1]);
+        assert_eq!(&f.entry[7..], [0xC5, 0xFA, 0x11, 0x4C, 0x24, 0x2C]);
     }
 }

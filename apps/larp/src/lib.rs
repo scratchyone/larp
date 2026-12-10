@@ -23,6 +23,7 @@ mod shader;
 mod startup_report;
 mod subrender;
 mod translate;
+mod visualsettings;
 mod ziplogs;
 
 use std::path::{Path, PathBuf};
