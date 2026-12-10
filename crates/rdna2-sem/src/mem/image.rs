@@ -635,7 +635,7 @@ pub fn image<B: Bv>(
                 let (key, ok) = texel_key(&t, f.dim, &body, mip);
                 let raw = st.images.read(&key);
                 let fmt = fmt8(&t.format);
-                let c = format::decode(&fmt, &raw, f.d16, &st.policy);
+                let c = format::decode(&fmt, &raw, f.d16, &st.policy, format::Fill::Repeat);
                 let is_int = {
                     let mut r = B::f();
                     for kf in format::known() {

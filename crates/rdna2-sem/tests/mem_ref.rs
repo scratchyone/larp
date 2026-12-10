@@ -134,19 +134,42 @@ fn ref_to_snorm(x: f64, n: u32) -> u128 {
         return 0;
     }
     let x = x.clamp(-1.0, 1.0);
+    if n == 2 {
+        // measured: a 2-bit SNORM field rounds a half away from zero
+        let v = x.round() as i64;
+        return (v as u128) & 3;
+    }
     let v = (x * ((1u64 << (n - 1)) - 1) as f64).round_ties_even() as i64;
     (v as u128) & ((1u128 << n) - 1)
 }
 
+/// The measured f32 → f16 narrowing of the texture unit (16_FLOAT stores, d16
+/// loads of 32-bit floats): toward zero, finite overflow → ±65504, NaN keeps sign
+/// and the top payload bits (or 1).
 fn ref_f32_to_f16(x: u32) -> u16 {
+    let f = f32::from_bits(x);
+    let sign = ((x >> 16) & 0x8000) as u16;
+    if f.is_nan() {
+        let top = ((x >> 13) & 0x3ff) as u16;
+        return sign | 0x7c00 | if top == 0 { 1 } else { top };
+    }
     let mut li = false;
     let t: Half = Single::from_bits(x as u128)
-        .convert_r(Round::NearestTiesToEven, &mut li)
+        .convert_r(Round::TowardZero, &mut li)
         .value;
-    t.to_bits() as u16
+    let t = t.to_bits() as u16;
+    if t & 0x7fff == 0x7c00 && !f.is_infinite() {
+        sign | 0x7bff
+    } else {
+        t
+    }
 }
 
+/// The measured f16 → f32 widening: exact; a NaN keeps sign and payload, unquieted.
 fn ref_f16_to_f32(h: u16) -> u32 {
+    if h & 0x7c00 == 0x7c00 && h & 0x3ff != 0 {
+        return ((h as u32 & 0x8000) << 16) | 0x7f80_0000 | ((h as u32 & 0x3ff) << 13);
+    }
     let mut li = false;
     let t: Single = Half::from_bits(h as u128)
         .convert_r(Round::NearestTiesToEven, &mut li)
@@ -172,40 +195,39 @@ fn small_float_val(v: u32, bits: u32) -> f64 {
     }
 }
 
-/// Nearest-even encoding of a value into an unsigned small float; negatives → 0.
-fn ref_to_small_float(x: f64, bits: u32) -> u32 {
+/// The measured encoding into an unsigned small float: toward zero, finite overflow
+/// → largest finite, +∞ → ∞, negatives (−0, −∞) → 0, NaN keeps the top payload bits
+/// (or 1). `x` is an f32 (or f16 with `d16`) bit pattern.
+fn ref_to_small_float(x: u32, d16: bool, bits: u32) -> u32 {
     let mb = bits - 5;
-    if x.is_nan() {
-        return u32::MAX; // checked as "is NaN"
+    let v = in_val(x, d16);
+    if v.is_nan() {
+        let (m, mw) = if d16 {
+            (x & 0x3ff, 10)
+        } else {
+            (x & 0x7f_ffff, 23)
+        };
+        let top = m >> (mw - mb);
+        return 31 << mb | if top == 0 { 1 } else { top };
     }
-    if x <= 0.0 {
+    if v <= 0.0 || (v == 0.0) {
         return 0;
     }
-    let max_code = (30u32 << mb) | ((1 << mb) - 1);
-    let max = small_float_val(max_code, bits);
-    let ulp = 2f64.powi(15 - mb as i32);
-    if x >= max + ulp / 2.0 {
+    if v.is_infinite() {
         return 31 << mb;
     }
-    // binary search over finite codes (monotonic)
+    let max_code = (30u32 << mb) | ((1 << mb) - 1);
+    // largest finite code whose value is <= v (monotonic)
     let (mut lo, mut hi) = (0u32, max_code);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        if small_float_val(mid, bits) <= x {
+        if small_float_val(mid, bits) <= v {
             lo = mid
         } else {
             hi = mid - 1
         }
     }
-    if lo == max_code {
-        return lo;
-    }
-    let (a, b) = (small_float_val(lo, bits), small_float_val(lo + 1, bits));
-    if x - a < b - x || (x - a == b - x && lo & 1 == 0) {
-        lo
-    } else {
-        lo + 1
-    }
+    lo
 }
 
 // ---------------------------------------------------------------------------
@@ -308,27 +330,21 @@ fn check_f32_f16(x: u32) {
     // 16_FLOAT store of an f32 component: one field.
     let r =
         format::encode_known(13, &[C::u32(x), C::u32(0), C::u32(0), C::u32(0)], false, &p).v as u16;
-    let t = ref_f32_to_f16(x);
-    if f32::from_bits(x).is_nan() {
-        assert!(r & 0x7c00 == 0x7c00 && r & 0x3ff != 0, "{x:#x}");
-    } else {
-        assert_eq!(r, t, "f32->f16 {x:#x}");
-    }
+    assert_eq!(r, ref_f32_to_f16(x), "f32->f16 {x:#x}");
+    // d16 load of 32_FLOAT narrows the same way
+    let d = format::decode_known(22, &C::u32(x), true, &p, format::Fill::Repeat);
+    assert_eq!(d[0].v as u16, ref_f32_to_f16(x), "d16 32_FLOAT {x:#x}");
 }
 
 #[test]
 fn float16_formats() {
     let p = Policy::RDNA2;
     for h in 0..=0xffffu32 {
-        let d = format::decode_known(13, &C::new(16, h as u128), false, &p);
-        if f16_to_f64(h as u16).is_nan() {
-            assert!(f32::from_bits(d[0].v as u32).is_nan());
-        } else {
-            assert_eq!(d[0].v as u32, ref_f16_to_f32(h as u16), "{h:#x}");
-        }
-        assert_eq!((d[1].v, d[2].v, d[3].v), (0, 0, 0x3f80_0000));
+        let d = format::decode_known(13, &C::new(16, h as u128), false, &p, format::Fill::Repeat);
+        assert_eq!(d[0].v as u32, ref_f16_to_f32(h as u16), "{h:#x}");
+        assert_eq!((d[1].v, d[2].v, d[3].v), (d[0].v, d[0].v, d[0].v));
         // d16 load of 16_FLOAT is the bits
-        let d = format::decode_known(13, &C::new(16, h as u128), true, &p);
+        let d = format::decode_known(13, &C::new(16, h as u128), true, &p, format::Fill::Zero);
         assert_eq!(d[0].v as u32, h);
     }
     let mut r = Rng(11);
@@ -360,20 +376,33 @@ fn small_floats() {
                 continue;
             }
             let raw = C::new(32, (v as u128) << lo);
-            let d = format::decode_known(fmt, &raw, false, &p);
+            let d = format::decode_known(fmt, &raw, false, &p, format::Fill::Zero);
             let want = small_float_val(v, bits);
-            let got = f32::from_bits(d[comp].v as u32) as f64;
+            let mb = bits - 5;
             if want.is_nan() {
-                assert!(got.is_nan());
+                assert_eq!(
+                    d[comp].v as u32,
+                    0x7f80_0000 | (v & ((1 << mb) - 1)) << (23 - mb)
+                );
             } else {
-                assert_eq!(got, want, "fmt {fmt} comp {comp} code {v:#x}");
+                assert_eq!(
+                    f32::from_bits(d[comp].v as u32) as f64,
+                    want,
+                    "fmt {fmt} comp {comp} code {v:#x}"
+                );
             }
-            let d = format::decode_known(fmt, &raw, true, &p);
-            let got = f16_to_f64(d[comp].v as u16);
+            let d = format::decode_known(fmt, &raw, true, &p, format::Fill::Zero);
             if want.is_nan() {
-                assert!(got.is_nan())
+                assert_eq!(
+                    d[comp].v as u32,
+                    0x7c00 | (v & ((1 << mb) - 1)) << (10 - mb)
+                );
             } else {
-                assert_eq!(got, want, "d16 fmt {fmt} code {v:#x}")
+                assert_eq!(
+                    f16_to_f64(d[comp].v as u16),
+                    want,
+                    "d16 fmt {fmt} code {v:#x}"
+                )
             }
         }
     }
@@ -389,15 +418,8 @@ fn small_floats() {
             as u32;
         for (bits, lo) in [(11u32, 0u32), (11, 11), (10, 22)] {
             let got = e >> lo & ((1 << bits) - 1);
-            let want = ref_to_small_float(xv, bits);
-            if want == u32::MAX {
-                assert!(
-                    got >> (bits - 5) == 31 && got & ((1 << (bits - 5)) - 1) != 0,
-                    "{x:#x}"
-                );
-            } else {
-                assert_eq!(got, want, "{bits}-bit float of {x:#x} ({xv})");
-            }
+            let want = ref_to_small_float(x, false, bits);
+            assert_eq!(got, want, "{bits}-bit float of {x:#x} ({xv})");
         }
     }
 }
@@ -457,7 +479,7 @@ fn format_layouts() {
         for _ in 0..2000 {
             let raw = r.next() as u128 | (r.next() as u128) << 64;
             for d16 in [false, true] {
-                let d = format::decode_known(*f, &C::new(128, raw), d16, &p);
+                let d = format::decode_known(*f, &C::new(128, raw), d16, &p, format::Fill::Repeat);
                 let mut lo = 0;
                 for (i, &w) in widths.iter().enumerate() {
                     let c = (raw >> lo) & ((1u128 << w) - 1);
@@ -499,14 +521,7 @@ fn format_layouts() {
                     assert_eq!(d[i].v, want, "fmt {f} comp {i} raw {raw:#x} d16={d16}");
                 }
                 for i in widths.len()..4 {
-                    let one = if name_num.is_int() {
-                        1
-                    } else if d16 {
-                        0x3c00
-                    } else {
-                        0x3f80_0000
-                    };
-                    assert_eq!(d[i].v, if i == 3 { one } else { 0 }, "fmt {f} fill {i}");
+                    assert_eq!(d[i].v, d[i % widths.len()].v, "fmt {f} fill {i} repeats");
                 }
             }
         }
@@ -549,14 +564,14 @@ fn ref_addr(
     };
     let addr = v.base.wrapping_add(soff as u64).wrapping_add(bo);
     let oob = match v.oob {
-        0 => index >= v.nr || offset >= v.stride,
+        0 => index >= v.nr || offset + payload > v.stride,
         1 => index >= v.nr,
         2 => v.nr == 0,
         _ => {
             if v.swz && v.stride != 0 {
                 index >= v.nr || offset + payload > v.stride
             } else {
-                bo + soff as u64 + payload > v.nr
+                offset + soff as u64 + payload > v.nr
             }
         }
     };
@@ -1143,7 +1158,10 @@ fn smem_loads() {
         let base = r.next() & !0u64 >> 8;
         let imm = (r.below(1 << 21) as i32) - (1 << 20);
         let soff = r.below(1 << 10) as u32;
-        let a = ((base as i64 + imm as i64 + soff as i64) as u64) & !3;
+        // measured rule (Leonida SmemHardwareRuleTests, gfx1030): each part loses its
+        // two low bits before the sum
+        let off = ((imm as i64 as u64) & !3).wrapping_add(soff as u64 & !3);
+        let a = (base & !3).wrapping_add(off);
         let (n, sfx) = [
             (1u64, "dword"),
             (2, "dwordx2"),
@@ -1183,16 +1201,13 @@ fn smem_loads() {
         } else {
             nr as u64 * stride as u64
         };
+        let off = (imm as u64 & !3) + (soff as u64 & !3);
         for i in 0..n {
-            let o = ((imm as u64 + soff as u64) & !3) + 4 * i;
-            let want = if o >= limit {
+            let o = off + 4 * i;
+            let want = if o + 4 > limit {
                 0
             } else {
-                rd(
-                    &HashMap::new(),
-                    ((b48 + imm as u64 + soff as u64) & !3) + 4 * i,
-                    4,
-                )
+                rd(&HashMap::new(), (b48 & !3) + o, 4)
             };
             assert_eq!(got[i as usize].v as u64, want);
         }
@@ -1368,13 +1383,7 @@ fn image_store_load() {
                                 if !ok {
                                     return 0;
                                 }
-                                let v = if i < ncomp {
-                                    stored[i]
-                                } else if i == 3 {
-                                    if int_fmt { 1 } else { 0x3f80_0000 }
-                                } else {
-                                    0
-                                };
+                                let v = stored[i % ncomp];
                                 if d16 { ref_f32_to_f16(v) as u32 } else { v }
                             })
                             .collect();
@@ -1445,8 +1454,6 @@ fn exports_record() {
 // Format loads and stores through buffers, field by field against the reference
 // conversions above. u32::MAX marks "a NaN" (payload rules are fp's, tested there).
 
-const NAN_MARK: u32 = u32::MAX;
-
 fn ref_fields(fmt: u32) -> Vec<u32> {
     match fmt {
         1..=6 => vec![8],
@@ -1468,10 +1475,19 @@ fn ref_fields(fmt: u32) -> Vec<u32> {
 
 fn f64_to_out(v: f64, d16: bool) -> u32 {
     if v.is_nan() {
-        return NAN_MARK;
+        return u32::MAX;
     }
     let b = (v as f32).to_bits();
-    if d16 { ref_f32_to_f16(b) as u32 } else { b }
+    if d16 {
+        // integer → f16 (SCALED d16 loads): nearest even, not measured
+        let mut li = false;
+        let t: Half = Single::from_bits(b as u128)
+            .convert_r(Round::NearestTiesToEven, &mut li)
+            .value;
+        t.to_bits() as u32
+    } else {
+        b
+    }
 }
 
 fn ref_decode_field(num: format::Num, w: u32, c: u128, d16: bool) -> u32 {
@@ -1496,24 +1512,32 @@ fn ref_decode_field(num: format::Num, w: u32, c: u128, d16: bool) -> u32 {
         Sscaled => f64_to_out(sx as f64, d16),
         Float => match w {
             32 => {
-                if f32::from_bits(c as u32).is_nan() {
-                    NAN_MARK
-                } else if d16 {
+                if d16 {
                     ref_f32_to_f16(c as u32) as u32
                 } else {
                     c as u32
                 }
             }
             16 => {
-                if f16_to_f64(c as u16).is_nan() {
-                    NAN_MARK
-                } else if d16 {
+                if d16 {
                     c as u32
                 } else {
                     ref_f16_to_f32(c as u16)
                 }
             }
-            _ => f64_to_out(small_float_val(c as u32, w), d16),
+            _ => {
+                let mb = w - 5;
+                let m = c as u32 & ((1 << mb) - 1);
+                if c as u32 >> mb == 31 && m != 0 {
+                    if d16 {
+                        0x7c00 | m << (10 - mb)
+                    } else {
+                        0x7f80_0000 | m << (23 - mb)
+                    }
+                } else {
+                    f64_to_out(small_float_val(c as u32, w), d16)
+                }
+            }
         },
     }
 }
@@ -1533,23 +1557,9 @@ fn ref_encode_field(num: format::Num, w: u32, x: u32, d16: bool) -> u128 {
         Snorm => ref_to_snorm(v, w),
         Uint => (ux as u128).min(m),
         Sint => (ix.clamp(-(1 << (w - 1)), (1 << (w - 1)) - 1) as u128) & m,
-        Uscaled => {
-            if v.is_nan() || v <= 0.0 {
-                0
-            } else {
-                (v.trunc().min(m as f64)) as u128
-            }
-        }
-        Sscaled => {
-            if v.is_nan() {
-                0
-            } else {
-                (v.trunc()
-                    .clamp(-((1i64 << (w - 1)) as f64), ((1i64 << (w - 1)) - 1) as f64)
-                    as i64 as u128)
-                    & m
-            }
-        }
+        // measured: SCALED stores convert as NORM
+        Uscaled => ref_to_unorm(v, w),
+        Sscaled => ref_to_snorm(v, w),
         Float => match w {
             32 => {
                 if d16 {
@@ -1565,7 +1575,7 @@ fn ref_encode_field(num: format::Num, w: u32, x: u32, d16: bool) -> u128 {
                     ref_f32_to_f16(x) as u128
                 }
             }
-            _ => ref_to_small_float(v, w) as u128,
+            _ => ref_to_small_float(x, d16, w) as u128,
         },
     }
 }
@@ -1665,7 +1675,11 @@ fn buffer_format_loads_stores() {
                 if oob || overwritten {
                     continue;
                 }
+                // measured two-component routing through a V#: (x, y) when
+                // DST_SEL_Y = Y and DST_SEL_Z is 0 or 1, else (x, w); MTBUF (x, y)
+                let route_w = !typed && widths.len() == 2 && !(dst_sel[1] == 5 && dst_sel[2] <= 1);
                 let comp = |i: usize| -> u32 {
+                    let i = if route_w && i == 1 { 3 } else { i };
                     if i >= comps {
                         0
                     } else if !d16 {
@@ -1684,24 +1698,6 @@ fn buffer_format_loads_stores() {
                     });
                     let g = raw >> lo & ((1u128 << wb) - 1);
                     lo += wb;
-                    if info.num == format::Num::Float && wb < 16 && want == u32::MAX as u128 {
-                        assert!(g >> (wb - 5) == 31 && g & ((1 << (wb - 5)) - 1) != 0);
-                        continue;
-                    }
-                    if info.num == format::Num::Float
-                        && wb == 16
-                        && !d16
-                        && f32::from_bits(comp(i)).is_nan()
-                    {
-                        continue;
-                    }
-                    if info.num == format::Num::Float
-                        && wb == 32
-                        && d16
-                        && f16_to_f64(comp(i) as u16).is_nan()
-                    {
-                        continue;
-                    }
                     assert_eq!(g, want, "{name} fmt {fmt} comp {i} in {:#x}", comp(i));
                 }
             } else {
@@ -1724,8 +1720,8 @@ fn buffer_format_loads_stores() {
                 } else {
                     0x3f80_0000
                 };
-                if widths.len() < 4 {
-                    dec[3] = one;
+                for i in widths.len()..4 {
+                    dec[i] = dec[i % widths.len()];
                 }
                 let val: Vec<u32> = (0..4)
                     .map(|i| {
@@ -1749,9 +1745,6 @@ fn buffer_format_loads_stores() {
                         }
                     })
                     .collect();
-                if val[..comps].contains(&NAN_MARK) {
-                    continue;
-                }
                 let mut want: Vec<u32> = l.vdata.iter().map(|c| c.v as u32).collect();
                 if !d16 {
                     want[..comps].copy_from_slice(&val[..comps]);
