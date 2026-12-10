@@ -1345,7 +1345,7 @@ fn region_formula(r: &Module, x: &Module, regions: &[Region], sets: &[(Vec<u32>,
     let mut undefs = Vec::new();
     let mut memo = HashMap::new();
     let mut ok = Vec::new();
-    for (g, (sr, sx)) in regions.iter().zip(sets) {
+    for (gi, (g, (sr, sx))) in regions.iter().zip(sets).enumerate() {
         let mut leaves = Vec::new();
         for &(p, q) in &g.leaves {
             let (tp, tq) = (r.insts[p as usize].ty, x.insts[q as usize].ty);
@@ -1376,7 +1376,7 @@ fn region_formula(r: &Module, x: &Module, regions: &[Region], sets: &[(Vec<u32>,
                 let mut n = 0;
                 let v = e.shape(t, &mut |_, w| {
                     n += 1;
-                    format!("leaf{k}x{n}w{w}")
+                    format!("leaf{gi}r{k}x{n}w{w}")
                 })?;
                 e.vals.insert(if side == 0 { p } else { q }, v);
             }
@@ -1386,7 +1386,7 @@ fn region_formula(r: &Module, x: &Module, regions: &[Region], sets: &[(Vec<u32>,
                     let mut n = 0;
                     e.shape(t, &mut |e, w| {
                         n += 1;
-                        let _ = writeln!(e.out, "(declare-const leaf{k}x{n}w{w} (_ BitVec {w}))");
+                        let _ = writeln!(e.out, "(declare-const leaf{gi}r{k}x{n}w{w} (_ BitVec {w}))");
                         String::new()
                     })?;
                 }

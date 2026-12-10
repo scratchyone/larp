@@ -208,9 +208,12 @@ impl Graph {
                     }
                     return;
                 }
-                (Key::Mux(xs), Key::Mux(ys)) if xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| x.1 == y.1) => {
+                (Key::Mux(xs), Key::Mux(ys)) if xs.len() == ys.len() => {
                     for (x, y) in xs.iter().zip(ys) {
                         self.sites(x.0, y.0, out, seen, depth - 1);
+                        if x.1 != y.1 {
+                            self.atom_sites(x.1, y.1, out, seen, depth - 1);
+                        }
                     }
                     return;
                 }
@@ -1143,34 +1146,52 @@ pub(crate) fn replay(reference: &Module, candidate: &Module, timeout_ms: u64) ->
                 }
                 eprintln!("roots {roots:?} regions {:?}", regions(reference, &rt, candidate, &xt, &roots).map(|r| r.len()));
             }
-            if !roots.is_empty()
-                && let Ok(regions) = regions(reference, &rt, candidate, &xt, &roots)
-            {
-                let mut ok = true;
+            // each site alone must make a region (pure code down to equal
+            // values); those that do are proven together, else one by one
+            let roots: Vec<(V, V)> =
+                roots.into_iter().filter(|r| {
+                    let q = regions(reference, &rt, candidate, &xt, std::slice::from_ref(r))
+                        .and_then(|g| super::smt::region_query_aligned(reference, candidate, &g, super::smt::Denorm::Preserve));
+                    if debug && let Err(e) = &q {
+                        eprintln!("round {round} site {r:?}: {}", e.chars().take(120).collect::<String>());
+                    }
+                    q.is_ok()
+                }).collect();
+            let prove = |roots: &[(V, V)], queries: &mut usize| -> bool {
+                let Ok(regions) = regions(reference, &rt, candidate, &xt, roots) else { return false };
                 for den in super::smt::DENORMS {
-                    let Ok(q) = super::smt::region_query_aligned(reference, candidate, &regions, den) else {
-                        ok = false;
-                        break;
-                    };
-                    queries += 1;
+                    let Ok(q) = super::smt::region_query_aligned(reference, candidate, &regions, den) else { return false };
+                    *queries += 1;
                     let ans = super::smt::solve(&q, timeout_ms);
                     if debug {
-                        eprintln!("round {round} {den:?}: {ans:?}");
+                        eprintln!("round {round} {} sites {den:?}: {ans:?}", roots.len());
                     }
                     if ans != super::smt::Smt::Equal {
-                        ok = false;
-                        break;
+                        return false;
                     }
                 }
-                if ok {
-                    for (p, q) in roots {
-                        if let (V::Inst(p), V::Inst(q)) = (p, q) {
-                            subst.insert(q, p);
-                            sites_proven += 1;
+                true
+            };
+            let mut proven: Vec<(V, V)> = Vec::new();
+            if !roots.is_empty() {
+                if prove(&roots, &mut queries) {
+                    proven = roots;
+                } else if roots.len() > 1 {
+                    for r in roots.into_iter().take(MAX_SITES) {
+                        if prove(std::slice::from_ref(&r), &mut queries) {
+                            proven.push(r);
                         }
                     }
-                    continue;
                 }
+            }
+            if !proven.is_empty() {
+                for (p, q) in proven {
+                    if let (V::Inst(p), V::Inst(q)) = (p, q) {
+                        subst.insert(q, p);
+                        sites_proven += 1;
+                    }
+                }
+                continue;
             }
         }
         // no (provable) sites: what differs is proven as it stands
@@ -1195,6 +1216,8 @@ pub(crate) fn replay(reference: &Module, candidate: &Module, timeout_ms: u64) ->
 
 /// Rounds of rewrite sites a replay proves before it gives up on them.
 const MAX_ROUNDS: usize = 6;
+/// Sites proven one by one in a round when they cannot all be proven together.
+const MAX_SITES: usize = 8;
 
 #[cfg(feature = "decomp")]
 impl super::check_bridge::Kept {
