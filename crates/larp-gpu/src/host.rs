@@ -17706,11 +17706,22 @@ impl Host {
                     };
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height], sl_hudless, sl_ui, p.hwnd);
                 }
-                crate::gpuprof::around(&self.device, &self.queues[crate::queues::GRAPHICS], "present: swap chain Present (Streamline DLSS-G inside when on)", || {
+                let mark = if streamline { crate::slfg::present_mark() } else { crate::slfg::PRESENT_MARK };
+                let profiled = crate::gpuprof::recording();
+                crate::gpuprof::around(&self.device, &self.queues[crate::queues::GRAPHICS], mark, || {
                     presented(p.swap_chain.Present(0, present_flags()));
                 });
                 if streamline {
                     crate::slfg::after_present();
+                    if profiled {
+                        tracing::info!(
+                            frame,
+                            bracket = mark,
+                            shown = crate::slfg::shown_per_frame(),
+                            status = format_args!("{:#x}", crate::slfg::last_status()),
+                            "gpu_profile: frames DLSS-G showed at the profiled present (its generation runs inside this Present's bracket)"
+                        );
+                    }
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
