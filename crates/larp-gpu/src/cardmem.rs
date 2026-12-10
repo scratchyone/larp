@@ -404,17 +404,42 @@ static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure and the refusal count at its last step.
 static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
 
-/// Whether the streaming pressure steps at all (`LARP_STREAM_PRESSURE=1`,
-/// opt-in): off, its level stays 0 and streamed textures keep the title's
-/// own choice (or the player's texture detail).
+/// Whether the streaming pressure steps at all: on a card whose budget is
+/// under [`PRESSURE_UNDER`] (the small cards it was made for), off on one
+/// with room, so there the streamed textures keep the title's own choice
+/// (or the player's texture detail). `LARP_STREAM_PRESSURE=1` or `0` (also
+/// `true`/`on`/`yes` or `false`/`off`/`no`) says it for the run, whatever
+/// the card. Decided by the first figures there are, then kept for the run.
 fn pressure_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_STREAM_PRESSURE");
-        tracing::info!(on, "streaming pressure (LARP_STREAM_PRESSURE, opt-in)");
-        on
+    static ASKED: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
+        parse_stream_pressure_override(std::env::var_os("LARP_STREAM_PRESSURE").as_deref())
+    });
+    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
+        Some(&on) => on,
+        None => figures().is_some_and(|f| {
+            *BY_BUDGET.get_or_init(|| {
+                let on = f.budget < PRESSURE_UNDER;
+                tracing::info!(on, budget_mb = f.budget >> 20, "streaming pressure by the card's budget (LARP_STREAM_PRESSURE unset)");
+                on
+            })
+        }),
     })
 }
+
+/// Parses `LARP_STREAM_PRESSURE` with the shared switch words; blank or
+/// unrecognised values return `None`, so the budget rule applies.
+fn parse_stream_pressure_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    match larp_core::switch::word_in("LARP_STREAM_PRESSURE", value, &["1", "true", "on", "yes", "0", "false", "off", "no"]) {
+        Some("1" | "true" | "on" | "yes") => Some(true),
+        Some("0" | "false" | "off" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// The budget under which the streaming pressure steps ([`pressure_on`]),
+/// as for the alias pool's sharing and the thinner margin.
+const PRESSURE_UNDER: u64 = 10 << 30;
 
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
@@ -717,6 +742,19 @@ mod tests {
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
         assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+    }
+
+    #[test]
+    fn stream_pressure_switch_words() {
+        use std::ffi::OsStr;
+        for on in ["1", "on", "TRUE", " yes "] {
+            assert_eq!(parse_stream_pressure_override(Some(OsStr::new(on))), Some(true), "{on}");
+        }
+        for off in ["0", "off", "False", " no "] {
+            assert_eq!(parse_stream_pressure_override(Some(OsStr::new(off))), Some(false), "{off}");
+        }
+        assert_eq!(parse_stream_pressure_override(None), None);
+        assert_eq!(parse_stream_pressure_override(Some(OsStr::new(""))), None);
     }
 
     #[test]
