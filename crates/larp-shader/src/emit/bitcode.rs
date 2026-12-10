@@ -296,6 +296,8 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    #[cfg(feature = "attrib")]
+    pub(crate) tags: Vec<u32>,
 }
 
 impl Module {
@@ -563,6 +565,8 @@ impl Module {
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
+        #[cfg(feature = "attrib")]
+        self.tags.push(super::attrib::tag());
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -607,6 +611,8 @@ impl Module {
             ty,
             op: Op::Phi(Vec::new()),
         });
+        #[cfg(feature = "attrib")]
+        self.tags.push(super::attrib::tag());
         self.blocks[block].phis.push(i);
         V::Inst(i)
     }
@@ -890,6 +896,54 @@ impl Module {
         (rpo, preds, idom)
     }
 
+    #[cfg(feature = "attrib")]
+    fn record_attribution(&self, layout: &[usize], live: &[bool]) {
+        let mut counts: FxHashMap<(u32, String), u32> = FxHashMap::default();
+        for &b in layout {
+            let blk = &self.blocks[b];
+            for &i in blk.phis.iter().filter(|&&i| live[i as usize]).chain(&blk.body) {
+                let inst = &self.insts[i as usize];
+                let kind = match &inst.op {
+                    Op::Bin(o, ..) => format!("bin.{o:?}"),
+                    Op::Cast(c, v) => {
+                        let from = &self.types[self.type_of(*v).0 as usize];
+                        let to = &self.types[inst.ty.0 as usize];
+                        format!("cast.{c:?}.{from:?}>{to:?}")
+                    }
+                    Op::Cmp(..) => "cmp".into(),
+                    Op::Select(..) => "select".into(),
+                    Op::Extract(..) => "extractvalue".into(),
+                    Op::Call(f, _) => self.funcs[*f as usize].name.clone(),
+                    Op::Phi(_) => "phi".into(),
+                    Op::Gep(..) => "gep".into(),
+                    Op::Load(_) => "load".into(),
+                    Op::Store(..) => "store".into(),
+                    Op::AtomicRmw(..) => "atomicrmw".into(),
+                    Op::CmpXchg(..) => "cmpxchg".into(),
+                };
+                let mut tag = self.tags.get(i as usize).copied().unwrap_or(u32::MAX);
+                if tag != u32::MAX && tag & 0xFF == 0 {
+                    let role = match &inst.op {
+                        Op::Cast(Cast::Bitcast, _) => Some(super::attrib::Role::Bitcast),
+                        Op::Phi(_) => Some(super::attrib::Role::Join),
+                        _ => None,
+                    };
+                    if let Some(r) = role {
+                        tag = (tag & !0xFF) | r as u32;
+                    }
+                }
+                *counts.entry((tag, kind)).or_default() += 1;
+            }
+            let t = match blk.term {
+                Some(Term::Ret) => "ret",
+                Some(Term::CondBr(..)) => "br.cond",
+                _ => "br",
+            };
+            *counts.entry((u32::MAX, t.into())).or_default() += 1;
+        }
+        super::attrib::record(counts.into_iter().map(|((t, k), n)| (t, k, n)).collect());
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let est_words = self
             .insts
@@ -1096,6 +1150,8 @@ impl Module {
         for (n, &b) in layout.iter().enumerate() {
             pos[b] = n as u64;
         }
+        #[cfg(feature = "attrib")]
+        self.record_attribution(&layout, &live);
         // Branch targets and phi blocks through folded latches.
         let target = |t: usize| fold[t].map_or(pos[t], |(_, h)| pos[h]);
         let from = |b: usize| fold[b].map_or(pos[b], |(p, _)| pos[p]);

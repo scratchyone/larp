@@ -460,6 +460,8 @@ impl Module {
     fn make(&mut self, out: &mut Vec<u32>, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
+        #[cfg(feature = "attrib")]
+        self.tags.push(super::super::attrib::tag());
         out.push(i);
         V::Inst(i)
     }
