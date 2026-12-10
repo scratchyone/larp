@@ -6181,6 +6181,7 @@ mod ready_cache_tests {
             quad_stage: false,
             card_name: OnceLock::new(),
             pointwise: OnceLock::new(),
+            incr: crate::incr::PipelineFacts::new(),
             group_base: None,
         })
     }

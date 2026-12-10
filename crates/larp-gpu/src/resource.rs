@@ -1726,6 +1726,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             );
         }
         let mut host = HostTexture::new(texture, layout);
+        // `LARP_INCR`: a new host texture does not hold what the card
+        // wrote of its title memory before.
+        if crate::incr::on()
+            && let Some(span) = crate::incr::resource_span(this)
+        {
+            crate::incr::untracked(Some(&[span]));
+        }
         host.filled = fills(&r.desc);
         if !casts.is_empty() {
             use crate::formatviews::{N, add};

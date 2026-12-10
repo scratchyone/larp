@@ -243,6 +243,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     // (The copies are work on the list: `HostList::filter_redundant_globals`.)
+    // The placed view's texture now shows the bytes its memory holds: no
+    // byte of title memory changed (`crate::incr`).
+    crate::incr::wrote(list, Some(Vec::new()));
     list.note_gpu_work();
     list.keep(&through.buffer);
     true

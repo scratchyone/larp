@@ -654,7 +654,6 @@ pub(crate) fn rr_guide_around(texture: &ID3D12Resource, first_use: bool) -> [Tex
 /// writes the stencil plane alone, which has the depth plane in a read
 /// layout; a depth view that writes no plane and is not sampled, whose
 /// layout, DEPTH_STENCIL_READ, does not hold the copy's read.)
-#[cfg(feature = "diagnostics")]
 pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Option<[Texture; 2]> {
     let layout = match last {
         0x4 => LAYOUT_RENDER_TARGET,
@@ -1735,6 +1734,9 @@ pub(crate) fn title_groups(
                 twin_out_ran = true;
             }
             if twin_out_ran {
+                // A depth texture and its twin agree again: no byte of title
+                // memory changed (`crate::incr`).
+                crate::incr::wrote(list, Some(Vec::new()));
                 list.note_gpu_work();
             }
             if opt {
@@ -1764,6 +1766,7 @@ pub(crate) fn title_groups(
                 twin_in_ran = true;
             }
             if twin_in_ran {
+                crate::incr::wrote(list, Some(Vec::new()));
                 list.note_gpu_work();
             }
         }

@@ -370,6 +370,7 @@ pub(crate) fn before_target_draw(
     // ours is a copy's destination; same size, one level, formats of one
     // family.
     unsafe { list.list.CopyResource(&copy, texture) };
+    crate::incr::wrote(list, Some(Vec::new()));
     list.note_gpu_work();
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
     list.keep(&copy);
@@ -862,6 +863,7 @@ fn capture_hdr_scene(list: &HostList, target: This, texture: &ID3D12Resource) {
         )]);
     }
     drop((std::mem::ManuallyDrop::into_inner(into.pResource), std::mem::ManuallyDrop::into_inner(from.pResource)));
+    crate::incr::wrote(list, Some(Vec::new()));
     list.note_gpu_work();
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
     list.keep(&copy);
