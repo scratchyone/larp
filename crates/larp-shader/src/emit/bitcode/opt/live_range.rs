@@ -49,19 +49,87 @@ impl Module {
     /// where the program's peak is no higher than before (each move keeps
     /// it so on its own; several in one round could, in principle, meet).
     pub(super) fn shorten_live_ranges(&mut self) {
-        let peak = self.live_peak();
+        let peak = self.register_peak();
         let saved = (self.insts.clone(), self.blocks.clone());
         if self.remat_cheap_values(true) {
             self.drop_dead_insts();
         }
         self.sink_within_blocks();
-        if self.live_peak() > peak {
+        if self.register_peak() > peak {
             (self.insts, self.blocks) = saved;
         }
     }
 
     /// The most values (by [`Module::value_weight`]) live at once.
-    fn live_peak(&self) -> u32 {
+    /// The most 32-bit registers live at once, with each component of a
+    /// call's result (a load's `ResRet`) held from the call to the last read
+    /// of it: [`Module::live_peak`] counts the aggregate as no register and
+    /// each `extractvalue` from where it is read, so a component read only
+    /// late would count as live nowhere before that.
+    pub(super) fn register_peak(&mut self) -> u32 {
+        let saved = (self.insts.clone(), self.blocks.clone());
+        self.read_components_at_calls();
+        let peak = self.live_peak();
+        (self.insts, self.blocks) = saved;
+        peak
+    }
+
+    /// Every component of a call's result read once, just after the call,
+    /// in the place of each read of it (for measuring only).
+    fn read_components_at_calls(&mut self) {
+        let n = self.blocks.len();
+        let mut first: std::collections::HashMap<(u32, u32), u32> = Default::default();
+        let mut repl: Vec<Option<u32>> = vec![None; self.insts.len()];
+        let mut after: std::collections::HashMap<u32, Vec<u32>> = Default::default();
+        for b in 0..n {
+            for &id in &self.blocks[b].body {
+                if let Op::Extract(V::Inst(a), i) = self.insts[id as usize].op
+                    && matches!(self.insts[a as usize].op, Op::Call(..))
+                {
+                    match first.get(&(a, i)) {
+                        Some(&c) => repl[id as usize] = Some(c),
+                        None => {
+                            first.insert((a, i), id);
+                            after.entry(a).or_default().push(id);
+                        }
+                    }
+                }
+            }
+        }
+        if first.is_empty() {
+            return;
+        }
+        let moved: std::collections::HashSet<u32> = first.values().copied().collect();
+        for b in 0..n {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut out = Vec::with_capacity(body.len());
+            for id in body {
+                if moved.contains(&id) || repl[id as usize].is_some() {
+                    continue;
+                }
+                out.push(id);
+                if let Some(xs) = after.get(&id) {
+                    out.extend(xs);
+                }
+            }
+            self.blocks[b].body = out;
+        }
+        for b in 0..n {
+            for k in 0..self.blocks[b].phis.len() + self.blocks[b].body.len() {
+                let id = if k < self.blocks[b].phis.len() {
+                    self.blocks[b].phis[k]
+                } else {
+                    self.blocks[b].body[k - self.blocks[b].phis.len()]
+                };
+                super::map_operands(&mut self.insts[id as usize].op, |v| match v {
+                    V::Inst(u) => V::Inst(repl[u as usize].unwrap_or(u)),
+                    v => v,
+                });
+            }
+        }
+    }
+
+    pub(super) fn live_peak(&self) -> u32 {
         let (_, _, _, order, _) = self.natural_loops();
         let mut placed = vec![usize::MAX; self.insts.len()];
         for &b in &order {

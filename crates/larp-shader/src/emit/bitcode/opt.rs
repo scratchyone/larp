@@ -1023,9 +1023,37 @@ impl Module {
         }
         if mesh_pso_opt {
             self.narrow_raw_load_masks();
-            self.sink_dominator_tree(guarded_fuse, ms_ps_hot);
+        }
+        if mesh_pso_opt && passes & LIVE_RANGE != 0 {
+            // Sinking as far as the uses go, or only where it keeps no more
+            // values live: whichever leaves the lower peak once the passes
+            // after it have run (today's order on a tie).
+            let saved = (self.insts.clone(), self.blocks.clone());
+            self.register_tail(passes, guarded_fuse, ms_ps_hot, Some(false));
+            let far = self.register_peak();
+            let far_module = (
+                std::mem::replace(&mut self.insts, saved.0),
+                std::mem::replace(&mut self.blocks, saved.1),
+            );
+            self.register_tail(passes, guarded_fuse, ms_ps_hot, Some(true));
+            if self.register_peak() >= far {
+                (self.insts, self.blocks) = far_module;
+            }
+            return;
+        }
+        if mesh_pso_opt {
+            self.sink_dominator_tree(guarded_fuse, ms_ps_hot, false);
         } else if cs_hot {
             self.sink_single_branch();
+        }
+        self.register_tail(passes, guarded_fuse, ms_ps_hot, None);
+    }
+
+    /// The passes that run last, on register pressure: `MS_PS_REMAT`, then
+    /// [`LIVE_RANGE`] (after `sink_dominator_tree` with `sink`).
+    fn register_tail(&mut self, passes: u32, guarded_fuse: bool, ms_ps_hot: bool, sink: Option<bool>) {
+        if let Some(pressure) = sink {
+            self.sink_dominator_tree(guarded_fuse, ms_ps_hot, pressure);
         }
         if self.is_mesh_or_pixel && passes & MS_PS_REMAT != 0 && self.remat_cheap_values(false) {
             self.drop_dead_insts();
