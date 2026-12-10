@@ -30,6 +30,14 @@
 //! between the two draws orders the copy and the replay; the submissions
 //! say whether a replay read a copy of its own frame ([`submitted_hdr_scene`]).
 //!
+//! For DLSS-G's `UIColorAndAlpha` (`crate::uicolour`), either composite,
+//! after the copy in front of it, is drawn once more by `crate::draw` with
+//! its under variant (`crate::pipeline::under_pipeline`) into a texture of
+//! ours cleared to one ([`under_replay`], [`under_replayed`]): what the
+//! composite leaves of what lies under the interface, `1 - alpha`, which
+//! the present takes with the frame's colour without the interface
+//! ([`Taken::under`]).
+//!
 //! The hero composite's scissor ([`HERO_COMPOSITE`]) leaves a cinematic's
 //! bars unwritten on the texture the title presents; the scissor is kept
 //! for the present ([`take_bars`]), which repaints the bars on the frames
@@ -117,23 +125,24 @@ struct Copied {
     /// For an HDR replay ([`hdr_replay`]): the title's linear scene texture
     /// (its address) whose copy the replay read; 0 for a plain copy.
     scene: usize,
-    /// The interface composite of the replay's frame was replayed over
-    /// black and white too ([`interface_replay`]): the interface's alpha
-    /// can be read for it ([`Taken::interface`]); set at submission.
-    interface: bool,
+    /// What the interface composite of its frame left of what lies under
+    /// the interface ([`under_replay`], [`Taken::under`]): set when the
+    /// composite is replayed after a plain copy in its list, and at
+    /// submission for an HDR replay.
+    under: Option<ID3D12Resource>,
 }
 
 /// A frame's colour without the interface, as a present takes it
 /// ([`presented`]).
 pub(crate) struct Taken {
     pub(crate) texture: ID3D12Resource,
-    /// With HDR10 output, where its frame's interface composite was replayed
-    /// over black and white ([`interface_replay`]): those two pictures, in
-    /// the linear scene's format and of its size (resting in
-    /// [`INTERFACE_REST`]). Where the composite blends the interface as
-    /// `out = colour + (1 - alpha) * under`, the second less the first is
-    /// `1 - alpha` (`crate::uicolour`).
-    pub(crate) interface: Option<[ID3D12Resource; 2]>,
+    /// Where its frame's interface composite was replayed for it
+    /// ([`under_replay`]): what the composite left of what lies under the
+    /// interface, `1 - alpha` where it blends the interface as
+    /// `out = colour + (1 - alpha) * under` (`crate::uicolour`), in the red
+    /// channel of a texture of [`crate::uicolour::UNDER_FORMAT`] of the
+    /// composite's target's size, resting in [`INTERFACE_REST`].
+    pub(crate) under: Option<ID3D12Resource>,
 }
 
 /// The state our replays of the interface composite rest in.
@@ -199,7 +208,10 @@ fn draws_with(pipeline: &HostPipeline, a: &str, b: &str) -> bool {
     pipeline.stages.iter().any(|s| s.shader.hash == a) && pipeline.stages.iter().any(|s| s.shader.hash == b)
 }
 
-fn is_interface_composite(pipeline: &HostPipeline) -> bool {
+/// Whether `pipeline` is the title's interface composite into the texture
+/// it presents ([`INTERFACE_COMPOSITE`], or the pair of
+/// `LARP_FG_HUDLESS_HASHES`).
+pub(crate) fn is_interface_composite(pipeline: &HostPipeline) -> bool {
     draws_with(pipeline, INTERFACE_COMPOSITE[0], INTERFACE_COMPOSITE[1])
         || extra_composite_hashes().is_some_and(|pair| draws_with(pipeline, &pair[0], &pair[1]))
 }
@@ -228,7 +240,7 @@ static BARS: Mutex<Vec<(usize, RECT)>> = Mutex::new(Vec::new());
 // pipelines into a presented texture, copies with no free texture; the
 // hero composite's draws whose scissor was kept, and the presents that
 // repaint bars on generated frames.
-static HUD_COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static HUD_COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 const HUD_COPIES: usize = 0;
 const HUD_TAGGED: usize = 1;
 const HUD_MISSING: usize = 2;
@@ -241,6 +253,8 @@ const HUD_BAR_FRAMES: usize = 8;
 const HUD_HDR_SCENES: usize = 9;
 const HUD_HDR_REPLAYS: usize = 10;
 const HUD_HDR_UNPAIRED: usize = 11;
+/// Interface composites replayed for what they leave under the interface.
+const HUD_UNDERS: usize = 12;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -347,7 +361,7 @@ pub(crate) fn before_target_draw(
     list.hold(Box::new(host_texture));
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy, scene: 0, interface: false });
+    pending.push(Copied { id, target: shown, texture: copy, scene: 0, under: None });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -608,14 +622,14 @@ pub(crate) fn submitted(id: u64, submission_fence: u64) {
         }
         let mut copied = copied;
         if copied.scene != 0 {
-            let Some(interface) = take_fresh(copied.scene) else {
+            let Some(replayed) = take_fresh(copied.scene) else {
                 // The replay read a copy no list submitted before it made for
                 // this frame (its interface composite was not drawn, or not
                 // copied): it is no frame without the interface of this one.
                 HUD_COUNTS[HUD_HDR_UNPAIRED].fetch_add(1, Ordering::Relaxed);
                 return;
             };
-            copied.interface = interface;
+            copied.under = replayed.then(|| under_of(copied.scene)).flatten();
         }
         let mut submitted = lock(&HUD_SUBMITTED);
         if submitted.len() >= 8 {
@@ -633,9 +647,6 @@ struct HdrScene {
     size: [u32; 2],
     format: i32,
     texture: ID3D12Resource,
-    /// The interface composite's replays over black and white
-    /// ([`interface_replay`]), made at the first.
-    interface: Option<[ID3D12Resource; 2]>,
 }
 
 static HDR_SCENES: Mutex<Vec<HdrScene>> = Mutex::new(Vec::new());
@@ -652,7 +663,7 @@ struct Fresh(Vec<(usize, bool)>);
 
 impl Fresh {
     /// A list that copied `scene` is submitted; `interface`: it replayed
-    /// the interface composite over black and white too.
+    /// the interface composite for what it leaves under the interface too.
     fn made(&mut self, scene: usize, interface: bool) {
         if scene == 0 {
             return;
@@ -718,7 +729,7 @@ fn hdr_scene(source: &ID3D12Resource, make: bool) -> Option<ID3D12Resource> {
     if scenes.len() >= HDR_SCENES_KEPT {
         scenes.remove(0);
     }
-    scenes.push(HdrScene { source: at, size, format, texture: texture.clone(), interface: None });
+    scenes.push(HdrScene { source: at, size, format, texture: texture.clone() });
     Some(texture)
 }
 
@@ -846,7 +857,7 @@ pub(crate) fn hdr_replayed(list: &HostList, replay: HdrReplay) {
         target: replay.shown,
         texture: replay.output,
         scene: replay.source,
-        interface: false,
+        under: None,
     });
     drop(pending);
     list.mark_hudless(replay.id);
@@ -881,50 +892,118 @@ fn take_fresh(scene: usize) -> Option<bool> {
     lock(&HDR_FRESH).take(scene)
 }
 
-/// After the title's HDR interface composite into its linear scene texture
-/// `target` in `list`, in front of which the list copied the scene
-/// ([`capture_hdr_scene`]): our two textures for the composite's replays
-/// over black and white, made at the first (the scene's size and format,
-/// as render targets, resting in [`INTERFACE_REST`]). None where the list
-/// copied no scene, or another, or already replayed the composite.
-pub(crate) fn interface_replay(list: &HostList, target: This) -> Option<[ID3D12Resource; 2]> {
+/// Our textures for what the interface composite leaves of what lies
+/// under the interface ([`under_replay`]): one for each texture the
+/// composite draws into (by its host texture's address), of its size.
+struct Under {
+    target: usize,
+    size: [u32; 2],
+    texture: ID3D12Resource,
+}
+
+static UNDERS: Mutex<Vec<Under>> = Mutex::new(Vec::new());
+
+/// Textures the composite draws into kept one of ours for at once: the
+/// linear HDR scene, or the two the title presents in turn; a resize
+/// makes them anew.
+const UNDERS_KEPT: usize = 4;
+
+/// Ours for `target` (a texture the composite draws into), made at the
+/// first (of [`crate::uicolour::UNDER_FORMAT`] and its size, as a render
+/// target, resting in [`INTERFACE_REST`]).
+fn under_texture(target: &ID3D12Resource) -> Option<ID3D12Resource> {
+    // SAFETY: a live texture.
+    let desc = unsafe { target.GetDesc() };
+    let (at, size) = (target.as_raw() as usize, [desc.Width as u32, desc.Height]);
+    let mut unders = lock(&UNDERS);
+    if let Some(kept) = unders.iter().find(|k| k.target == at && k.size == size) {
+        return Some(kept.texture.clone());
+    }
+    let ours = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: desc.Width,
+        Height: desc.Height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: crate::uicolour::UNDER_FORMAT,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let texture = crate::dlssfg::texture(&ours, INTERFACE_REST)?;
+    unders.retain(|k| k.target != at);
+    if unders.len() >= UNDERS_KEPT {
+        unders.remove(0);
+    }
+    unders.push(Under { target: at, size, texture: texture.clone() });
+    Some(texture)
+}
+
+/// Ours kept for the texture at `target` (its address).
+fn under_of(target: usize) -> Option<ID3D12Resource> {
+    lock(&UNDERS).iter().find(|k| k.target == target).map(|k| k.texture.clone())
+}
+
+/// A replay of the interface composite being recorded ([`under_replay`]):
+/// the texture it draws into, and whether it is the HDR composite's.
+pub(crate) struct UnderReplay {
+    pub(crate) texture: ID3D12Resource,
+    hdr: bool,
+}
+
+/// After a draw of `pipeline` into `target` alone in `list` (`triangle`:
+/// one triangle, one instance): if it is the title's interface composite
+/// in front of which the list copied the frame without the interface
+/// (the HDR composite after the copy of the linear scene,
+/// [`capture_hdr_scene`]; or the composite into a texture the title
+/// presents after the copy of that texture, [`before_target_draw`]), what
+/// the composite's replay with its under variant (`crate::pipeline::
+/// under_pipeline`) draws into, a texture of ours for `target`
+/// ([`under_texture`]). None for any other draw, or where the list
+/// already replayed it.
+pub(crate) fn under_replay(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) -> Option<UnderReplay> {
     let texture = crate::resource::host_resource(target)?;
     let at = texture.as_raw() as usize;
-    if list.hdr_scene() != at || list.hdr_interface() {
+    let hdr = if is_hdr_interface_composite(pipeline) {
+        if list.hdr_scene() != at || list.hdr_interface() {
+            return None;
+        }
+        true
+    } else if triangle && is_interface_composite(pipeline) {
+        let id = list.hudless();
+        if id == 0 || !lock(&HUD_PENDING).iter().any(|c| c.id == id && c.target == at && c.scene == 0 && c.under.is_none()) {
+            return None;
+        }
+        false
+    } else {
         return None;
-    }
-    // SAFETY: a live texture.
-    let desc = unsafe { texture.GetDesc() };
-    let size = [desc.Width as u32, desc.Height];
-    let mut scenes = lock(&HDR_SCENES);
-    let scene = scenes.iter_mut().find(|k| k.source == at && k.size == size && k.format == desc.Format.0)?;
-    if scene.interface.is_none() {
-        let mut ours = desc;
-        ours.MipLevels = 1;
-        ours.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-        ours.Alignment = 0;
-        let made = [crate::dlssfg::texture(&ours, INTERFACE_REST)?, crate::dlssfg::texture(&ours, INTERFACE_REST)?];
-        scene.interface = Some(made);
-    }
-    scene.interface.clone()
+    };
+    Some(UnderReplay { texture: under_texture(texture)?, hdr })
 }
 
-/// The replays of [`interface_replay`] are recorded into `list`.
-pub(crate) fn interface_replayed(list: &HostList, replays: &[ID3D12Resource; 2]) {
-    replays.iter().for_each(|r| list.keep(r));
-    list.mark_hdr_interface();
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    if !ONCE.swap(true, Ordering::Relaxed) {
+/// The replay of [`under_replay`] is recorded into `list`: the frame's
+/// colour without the interface carries it to the present
+/// ([`Taken::under`]): a plain copy at once, an HDR replay at its
+/// submission ([`submitted`]).
+pub(crate) fn under_replayed(list: &HostList, replay: UnderReplay) {
+    list.keep(&replay.texture);
+    HUD_COUNTS[HUD_UNDERS].fetch_add(1, Ordering::Relaxed);
+    if replay.hdr {
+        list.mark_hdr_interface();
+    } else {
+        let id = list.hudless();
+        if let Some(copied) = lock(&HUD_PENDING).iter_mut().find(|c| c.id == id) {
+            copied.under = Some(replay.texture);
+        }
+    }
+    static ONCE: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    if !ONCE[usize::from(replay.hdr)].swap(true, Ordering::Relaxed) {
         tracing::info!(
-            "frame generation: the title's HDR interface composite is replayed over black and white for the \
-             interface's colour and alpha (first time)"
+            hdr = replay.hdr,
+            "frame generation: the title's interface composite is replayed once more for what it leaves under the \
+             interface, its alpha (first time)"
         );
     }
-}
-
-/// The interface composite's replays kept for scene texture `scene`.
-fn interface_of(scene: usize) -> Option<[ID3D12Resource; 2]> {
-    lock(&HDR_SCENES).iter().find(|k| k.source == scene).and_then(|k| k.interface.clone())
 }
 
 /// At a present of host texture `shown`: it is one the title presents
@@ -966,13 +1045,11 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Taken> {
             hdr_scenes = take(HUD_HDR_SCENES),
             hdr_replays = take(HUD_HDR_REPLAYS),
             hdr_unpaired = take(HUD_HDR_UNPAIRED),
+            unders = take(HUD_UNDERS),
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| Taken {
-        interface: c.interface.then(|| interface_of(c.scene)).flatten(),
-        texture: c.texture,
-    })
+    first.map(|c| Taken { under: c.under, texture: c.texture })
 }
 
 #[cfg(test)]

@@ -924,6 +924,67 @@ pub(crate) fn quad_pipeline_ahead(this: This, mask: u64) {
     make::ask_ahead(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))));
 }
 
+/// The "under" variant of a title pipeline's host pipeline: its shaders and
+/// state but for its blend, which leaves only the factor it gives what lies
+/// under (`host::under_blend`), and its one target, of `format`
+/// (`host::GraphicsState::under_variant`). Drawn over a target cleared to
+/// one, it is what the pipeline leaves of what lies under its draw, in one
+/// draw. Made on a thread of its own at the first ask; `None` while it is
+/// being made, or where it cannot be (said once with the reason).
+pub(crate) fn under_pipeline(
+    this: This,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> Option<Arc<host::HostPipeline>> {
+    /// The variant once made (`None`: it cannot be).
+    #[derive(Default)]
+    struct Made(OnceLock<Option<Arc<host::HostPipeline>>>);
+    // SAFETY: D3D12 objects are free-threaded; the host pipeline is only
+    // read once set.
+    unsafe impl Send for Made {}
+    // SAFETY: as above.
+    unsafe impl Sync for Made {}
+    /// By title pipeline (what it is made from, kept so its address is
+    /// not another's), with the target format.
+    static UNDER: Mutex<Vec<(Arc<make::Pending>, i32, Arc<Made>)>> = Mutex::new(Vec::new());
+    const KEPT: usize = 8;
+    if this.is_null() {
+        return None;
+    }
+    let base = &pipeline(this).host;
+    let made = {
+        let mut kept = UNDER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, made)) = kept.iter().find(|(p, f, _)| Arc::ptr_eq(p, base) && *f == format.0) {
+            return made.0.get().cloned().flatten();
+        }
+        if kept.len() >= KEPT {
+            kept.remove(0);
+        }
+        let made: Arc<Made> = Arc::default();
+        kept.push((base.clone(), format.0, made.clone()));
+        made
+    };
+    let base = base.clone();
+    let spawned = std::thread::Builder::new().name("larp under pipeline".into()).spawn(move || {
+        let variant = base.graphics().and_then(|g| g.under_variant(format));
+        let built = variant.as_ref().and_then(|g| host::HostPipeline::new(base.shaders(), Some(g), false));
+        match (&variant, &built) {
+            (None, _) => tracing::warn!(
+                shaders = ?base.shaders(),
+                state = base.graphics().map_or("", |g| g.describe()),
+                "pipeline: no under variant (its blend gives what lies under no factor of the source alone, or it \
+                 draws into several targets or samples)"
+            ),
+            (Some(_), None) => tracing::warn!(shaders = ?base.shaders(), "pipeline: its under variant was refused"),
+            (Some(_), Some(_)) => tracing::info!(shaders = ?base.shaders(), "pipeline: under variant made"),
+        }
+        let _ = made.0.set(built.map(Arc::new));
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "pipeline: the under variant's thread could not start");
+    }
+    None
+}
+
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
