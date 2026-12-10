@@ -98,11 +98,31 @@ impl EmitHook {
         let f = std::mem::replace(&mut self.func, Function::new(false));
         // A pixel program whose lanes the reference discards (EXEC kills it lowers as
         // `discard`) but whose DIR has no kill would keep those pixels: fall back.
-        // A console wave of 64 run as two host waves of 32: the reference pairs and
-        // exchanges lanes through group-shared memory around every cross-lane step, which
-        // the DIR (one wave of 64) does not model; until T5's wave64→32 pass, the reference.
-        if f.wave64 && larp_shader::emit::host_uses_wave32() {
-            *self.out.borrow_mut() = Some(Err(EmitError::Unsupported("a wave64 program on 32-lane host waves (T5)".into())));
+        // A console wave of 64 run as two host waves of 32: the reference exchanges lanes
+        // through group-shared memory around every cross-lane step, which the DIR (one wave
+        // of 64) does not model; until T5's wave64→32 pass, such programs keep the reference
+        // (lane-independent ones run as two independent halves either way).
+        let cross_lane = |i: &&crate::ir::Inst| {
+            use crate::ir::Op;
+            matches!(
+                i.op,
+                Op::ReadFirstLane
+                    | Op::ReadLane
+                    | Op::WriteLane
+                    | Op::Ballot
+                    | Op::WaveMax
+                    | Op::ReadFirstWhere
+                    | Op::WaveAny
+                    | Op::WaveAll
+                    | Op::ActiveCount
+                    | Op::FirstActiveLane
+                    | Op::LaneId
+                    | Op::Lanes(_)
+                    | Op::DppWrites(_)
+            )
+        };
+        if f.wave64 && larp_shader::emit::host_uses_wave32() && f.insts().iter().any(cross_lane) {
+            *self.out.borrow_mut() = Some(Err(EmitError::Unsupported("a cross-lane op in a wave64 program on 32-lane host waves (T5)".into())));
             return;
         }
         let origins = br.reference_origins();
