@@ -1,6 +1,6 @@
 //! Command order and state, checked call by call on the mock device.
 
-use larp_rhi::{DepthLoad, IndirectCount, LoadOp, Viewport};
+use larp_rhi::{DepthLoad, IndirectCount, LoadOp, TextureView, Viewport};
 
 use crate::mock::{Mock, MockList, Obj, Op};
 use crate::*;
@@ -87,8 +87,8 @@ fn targets_open_a_pass_at_the_first_draw_and_close_before_a_dispatch() {
     unsafe {
         r.set_targets(
             &mut l,
-            &[Target { texture: &rt0, mip: 0, layer: 0 }, Target { texture: &rt1, mip: 0, layer: 0 }],
-            Some(Depth { texture: &ds, mip: 0, layer: 0, read_only: true }),
+            &[Target { view: TextureView::target(&rt0, 0, 0) }, Target { view: TextureView::target(&rt1, 0, 0) }],
+            Some(Depth { view: TextureView::target(&ds, 0, 0), read_only: true }),
             64,
             32,
         );
@@ -98,8 +98,8 @@ fn targets_open_a_pass_at_the_first_draw_and_close_before_a_dispatch() {
     unsafe {
         r.set_targets(
             &mut l,
-            &[Target { texture: &rt0, mip: 0, layer: 0 }, Target { texture: &rt1, mip: 0, layer: 0 }],
-            Some(Depth { texture: &ds, mip: 0, layer: 0, read_only: true }),
+            &[Target { view: TextureView::target(&rt0, 0, 0) }, Target { view: TextureView::target(&rt1, 0, 0) }],
+            Some(Depth { view: TextureView::target(&ds, 0, 0), read_only: true }),
             64,
             32,
         );
@@ -108,7 +108,7 @@ fn targets_open_a_pass_at_the_first_draw_and_close_before_a_dispatch() {
     r.action(&mut l, Action::Dispatch, &[1, 1, 1, 0, 0]);
     r.action(&mut l, Action::DispatchMesh, &[4, 1, 1, 0, 0]);
     // Other targets: the pass ends; the next draw opens one on them.
-    unsafe { r.set_targets(&mut l, &[Target { texture: &rt1, mip: 1, layer: 2 }], None, 32, 16) };
+    unsafe { r.set_targets(&mut l, &[Target { view: TextureView::target(&rt1, 1, 2) }], None, 32, 16) };
     r.outside_render(&mut l);
     r.action(&mut l, Action::Draw, &[3, 1, 0, 0, 0]);
     r.finish(&mut l);
@@ -137,20 +137,17 @@ fn targets_open_a_pass_at_the_first_draw_and_close_before_a_dispatch() {
 }
 
 #[test]
-fn clears_run_outside_the_pass_and_the_pass_reopens_with_load() {
+fn clears_and_resolves_run_outside_the_pass_and_the_pass_reopens_with_load() {
+    use larp_rhi::{ClearValue, Layout, Rect, ResolveMode};
     let (mut r, mut l) = rec();
-    let (rt, ds) = (Obj(1), Obj(2));
-    unsafe {
-        r.set_targets(&mut l, &[Target { texture: &rt, mip: 0, layer: 0 }], None, 8, 8);
-        r.action(&mut l, Action::Draw, &[3, 1, 0, 0, 0]);
-        r.clear_color(&mut l, Target { texture: &rt, mip: 0, layer: 0 }, 8, 8, [0.5; 4]);
-        r.clear_depth(&mut l, Depth { texture: &ds, mip: 0, layer: 0, read_only: false }, 8, 8, false, Some(1.0), None).unwrap();
-        assert_eq!(
-            r.clear_depth(&mut l, Depth { texture: &ds, mip: 0, layer: 0, read_only: false }, 8, 8, true, Some(1.0), None),
-            Err(Unsupported::PartialDepthStencilClear)
-        );
-        r.action(&mut l, Action::Draw, &[3, 1, 0, 0, 0]);
-    }
+    let (rt, ds, ms) = (Obj(1), Obj(2), Obj(4));
+    unsafe { r.set_targets(&mut l, &[Target { view: TextureView::target(&rt, 0, 0) }], None, 8, 8) };
+    r.action(&mut l, Action::Draw, &[3, 1, 0, 0, 0]);
+    let rect = Rect { x: 0, y: 0, width: 4, height: 4 };
+    r.clear(&mut l, TextureView::target(&rt, 0, 0), Layout::RenderTarget, ClearValue::Float([0.5; 4]), &[rect]);
+    r.clear(&mut l, TextureView::target(&ds, 0, 0), Layout::DepthWrite, ClearValue::DepthStencil(Some(1.0), None), &[]);
+    r.action(&mut l, Action::Draw, &[3, 1, 0, 0, 0]);
+    r.resolve(&mut l, TextureView::target(&ms, 0, 0), TextureView::target(&rt, 0, 0), ResolveMode::Average, None);
     let open = Op::BeginRender { colors: vec![(1, LoadOp::Load)], depth: None, size: (8, 8) };
     assert_eq!(
         l.ops,
@@ -158,12 +155,12 @@ fn clears_run_outside_the_pass_and_the_pass_reopens_with_load() {
             open.clone(),
             Op::Draw(3, 1, 0, 0),
             Op::EndRender,
-            Op::BeginRender { colors: vec![(1, LoadOp::Clear([0.5; 4]))], depth: None, size: (8, 8) },
-            Op::EndRender,
-            Op::BeginRender { colors: vec![], depth: Some((2, DepthLoad::Clear(1.0, 0), false)), size: (8, 8) },
-            Op::EndRender,
+            Op::Clear(1, ClearValue::Float([0.5; 4]), 1),
+            Op::Clear(2, ClearValue::DepthStencil(Some(1.0), None), 0),
             open,
             Op::Draw(3, 1, 0, 0),
+            Op::EndRender,
+            Op::Resolve(4, 1),
         ]
     );
 }
@@ -301,7 +298,7 @@ fn another_shading_rate_image_closes_the_pass() {
     let (mut r, mut l) = rec();
     let (rt, vrs) = (Obj(1), Obj(3));
     unsafe {
-        r.set_targets(&mut l, &[Target { texture: &rt, mip: 0, layer: 0 }], None, 8, 8);
+        r.set_targets(&mut l, &[Target { view: TextureView::target(&rt, 0, 0) }], None, 8, 8);
         r.action(&mut l, Action::Draw, &[3, 1, 0, 0, 0]);
         r.set_shading_rate_image(&mut l, None);
         r.action(&mut l, Action::Draw, &[3, 1, 0, 0, 0]);

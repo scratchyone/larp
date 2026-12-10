@@ -22,6 +22,8 @@ pub enum Op {
     StencilRef(u32),
     BlendFactor([f32; 4]),
     DepthBounds(f32, f32),
+    Clear(u32, ClearValue, usize),
+    Resolve(u32, u32),
     Other(&'static str),
 }
 
@@ -159,10 +161,16 @@ impl CommandList<Mock> for MockList {
     fn dispatch_indirect(&mut self, args: &Obj, offset: u64) {
         self.ops.push(Op::DispatchIndirect(args.0, offset));
     }
+    fn clear_texture(&mut self, v: TextureView<'_, Mock>, _: Layout, value: ClearValue, rects: &[Rect]) {
+        self.ops.push(Op::Clear(v.texture.0, value, rects.len()));
+    }
+    fn resolve_texture(&mut self, s: TextureView<'_, Mock>, d: TextureView<'_, Mock>, _: ResolveMode, _: Option<Rect>) {
+        self.ops.push(Op::Resolve(s.texture.0, d.texture.0));
+    }
     fn begin_render(&mut self, d: &RenderDesc<'_, Mock>) {
         self.ops.push(Op::BeginRender {
-            colors: d.colors.iter().map(|c| (c.texture.0, c.load)).collect(),
-            depth: d.depth.as_ref().map(|z| (z.texture.0, z.load, z.read_only)),
+            colors: d.colors.iter().map(|c| (c.view.texture.0, c.load)).collect(),
+            depth: d.depth.as_ref().map(|z| (z.view.texture.0, z.load, z.read_only)),
             size: (d.width, d.height),
         });
     }

@@ -17,8 +17,8 @@
 //!   or the caller's [`Recorder::outside_render`] before a barrier or copy.
 
 use larp_rhi::{
-    CommandList, DepthLoad, DepthTarget, Device, IndirectCount, LoadOp, Primitive, RenderDesc, RenderTarget, VertexBuffer,
-    Viewport,
+    CommandList, DepthLoad, DepthTarget, Device, IndirectCount, LoadOp, Primitive, RenderDesc, RenderTarget, TextureView,
+    VertexBuffer, Viewport,
 };
 
 use crate::layout::{ParamKind, PushLayout};
@@ -101,9 +101,6 @@ pub enum Unsupported {
     /// `vkCmdDispatchIndirectCount`. Needs VK_EXT_device_generated_commands
     /// or a clamp that zeroes records past the count.
     DispatchCount,
-    /// Clearing only depth, or only stencil, of a depth-stencil format
-    /// (`larp_rhi::DepthLoad::Clear` clears both).
-    PartialDepthStencilClear,
     /// A root argument at a parameter the bound layout does not have, or
     /// of another kind.
     Param(u32),
@@ -138,15 +135,24 @@ impl Block {
     }
 }
 
-struct Attach<D: Device> {
-    texture: *const D::Texture,
-    mip: u32,
-    layer: u32,
+/// A bound view, its texture kept alive by `set_targets`' caller.
+struct Attach<D: Device>(TextureView<'static, D>);
+
+impl<D: Device> Attach<D> {
+    /// # Safety
+    /// The texture outlives every use of the result.
+    unsafe fn of(v: TextureView<'_, D>) -> Self {
+        // SAFETY: only the lifetime changes; the caller's contract keeps it valid.
+        Attach(unsafe { std::mem::transmute::<TextureView<'_, D>, TextureView<'static, D>>(v) })
+    }
 }
 
 impl<D: Device> PartialEq for Attach<D> {
     fn eq(&self, o: &Self) -> bool {
-        std::ptr::eq(self.texture, o.texture) && self.mip == o.mip && self.layer == o.layer
+        let (a, b) = (&self.0, &o.0);
+        std::ptr::eq(a.texture, b.texture)
+            && (a.format, a.plane, a.mip, a.mips, a.layer, a.layers, a.shape)
+                == (b.format, b.plane, b.mip, b.mips, b.layer, b.layers, b.shape)
     }
 }
 
@@ -165,18 +171,14 @@ impl<D: Device> PartialEq for Targets<D> {
     }
 }
 
-/// A color target (`OMSetRenderTargets`' views resolved to textures).
+/// A color target (`OMSetRenderTargets`' RTV resolved to a view).
 pub struct Target<'a, D: Device> {
-    pub texture: &'a D::Texture,
-    pub mip: u32,
-    pub layer: u32,
+    pub view: TextureView<'a, D>,
 }
 
 /// The depth-stencil target; `read_only` for a read-only DSV.
 pub struct Depth<'a, D: Device> {
-    pub texture: &'a D::Texture,
-    pub mip: u32,
-    pub layer: u32,
+    pub view: TextureView<'a, D>,
     pub read_only: bool,
 }
 
@@ -338,8 +340,9 @@ impl<D: Device> Recorder<D> {
         height: u32,
     ) {
         let t = Targets {
-            colors: colors.iter().map(|c| Attach { texture: c.texture, mip: c.mip, layer: c.layer }).collect(),
-            depth: depth.map(|d| (Attach { texture: d.texture, mip: d.mip, layer: d.layer }, d.read_only)),
+            // SAFETY: this function's contract.
+            colors: colors.iter().map(|c| unsafe { Attach::of(c.view) }).collect(),
+            depth: depth.map(|d| (unsafe { Attach::of(d.view) }, d.read_only)),
             width,
             height,
         };
@@ -370,12 +373,10 @@ impl<D: Device> Recorder<D> {
         let colors: Vec<RenderTarget<'_, D>> = t
             .colors
             .iter()
-            .map(|c| RenderTarget { texture: unsafe { &*c.texture }, mip: c.mip, layer: c.layer, load: LoadOp::Load, store: true })
+            .map(|c| RenderTarget { view: c.0, load: LoadOp::Load, store: true })
             .collect();
         let depth = t.depth.as_ref().map(|(d, read_only)| DepthTarget {
-            texture: unsafe { &*d.texture },
-            mip: d.mip,
-            layer: d.layer,
+            view: d.0,
             load: DepthLoad::Load,
             store: !read_only,
             read_only: *read_only,
@@ -387,53 +388,18 @@ impl<D: Device> Recorder<D> {
         self.stats.passes += 1;
     }
 
-    /// `ClearRenderTargetView` of a whole view.
-    ///
-    /// # Safety
-    /// As [`Recorder::set_targets`].
-    pub unsafe fn clear_color(&mut self, list: &mut D::List, target: Target<'_, D>, width: u32, height: u32, color: [f32; 4]) {
+    /// `ClearRenderTargetView` / `ClearDepthStencilView` /
+    /// `ClearUnorderedAccessView*`: outside any pass, the pass reopening
+    /// (with LOAD) at the next draw.
+    pub fn clear(&mut self, list: &mut D::List, view: TextureView<'_, D>, layout: larp_rhi::Layout, value: larp_rhi::ClearValue, rects: &[larp_rhi::Rect]) {
         self.outside_render(list);
-        let colors = [RenderTarget { texture: target.texture, mip: target.mip, layer: target.layer, load: LoadOp::Clear(color), store: true }];
-        list.begin_render(&RenderDesc { colors: &colors, depth: None, width, height, shading_rate_image: None });
-        list.end_render();
-        self.stats.passes += 1;
+        list.clear_texture(view, layout, value, rects);
     }
 
-    /// `ClearDepthStencilView` of a whole view: `depth` and `stencil` are
-    /// what the flags clear.
-    ///
-    /// # Safety
-    /// As [`Recorder::set_targets`].
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn clear_depth(
-        &mut self,
-        list: &mut D::List,
-        target: Depth<'_, D>,
-        width: u32,
-        height: u32,
-        has_stencil: bool,
-        depth: Option<f32>,
-        stencil: Option<u8>,
-    ) -> Result<(), Unsupported> {
-        let (z, s) = match (has_stencil, depth, stencil) {
-            (_, None, None) | (false, None, Some(_)) => return Ok(()),
-            (true, Some(z), Some(s)) => (z, s),
-            (false, Some(z), _) => (z, 0),
-            (true, _, _) => return Err(Unsupported::PartialDepthStencilClear),
-        };
+    /// `ResolveSubresource(Region)`.
+    pub fn resolve(&mut self, list: &mut D::List, src: TextureView<'_, D>, dst: TextureView<'_, D>, mode: larp_rhi::ResolveMode, rect: Option<larp_rhi::Rect>) {
         self.outside_render(list);
-        let depth = DepthTarget {
-            texture: target.texture,
-            mip: target.mip,
-            layer: target.layer,
-            load: DepthLoad::Clear(z, s),
-            store: true,
-            read_only: false,
-        };
-        list.begin_render(&RenderDesc { colors: &[], depth: Some(depth), width, height, shading_rate_image: None });
-        list.end_render();
-        self.stats.passes += 1;
-        Ok(())
+        list.resolve_texture(src, dst, mode, rect);
     }
 
     /// `RSSetViewports` (the first viewport).

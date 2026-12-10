@@ -103,13 +103,13 @@ impl Kit {
             .run(QueueKind::Graphics, |l| {
                 let mut r: Recorder<VkDevice> = Recorder::new();
                 l.barriers(&[], &[], &[rt_barrier(&self.rt, Layout::Undefined, Layout::RenderTarget)]);
-                unsafe { r.clear_color(l, Target { texture: &self.rt, mip: 0, layer: 0 }, W, W, [0.0; 4]) };
+                r.clear(l, TextureView::target(&self.rt, 0, 0), Layout::RenderTarget, ClearValue::Float([0.0; 4]), &[]);
                 r.set_layout(Point::Compute, &self.c);
                 r.set_layout(Point::Graphics, &self.g);
                 r.root_view(Point::Compute, 0, addr, &Identity).unwrap();
                 r.set_viewport(l, Viewport { x: 0.0, y: 0.0, width: W as f32, height: W as f32, min_depth: 0.0, max_depth: 1.0 });
                 r.set_scissor(l, Rect { x: 0, y: 0, width: W, height: W });
-                unsafe { r.set_targets(l, &[Target { texture: &self.rt, mip: 0, layer: 0 }], None, W, W) };
+                unsafe { r.set_targets(l, &[Target { view: TextureView::target(&self.rt, 0, 0) }], None, W, W) };
                 body(&mut r, l);
                 r.outside_render(l);
                 l.barriers(&[FLUSH], &[], &[rt_barrier(&self.rt, Layout::RenderTarget, Layout::CopySource)]);
