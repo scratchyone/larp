@@ -11051,11 +11051,16 @@ impl<'a> Lower<'a> {
     /// user data when it binds ([`super::shader::USER_TABLE_WORD`]), in
     /// place of a load from the list. Only for an entry at a place the
     /// code fixes (no computed term, no immediate offset register, no
-    /// waterfall loop), in a pixel or compute program (descriptors that
-    /// may reach a written position keep the list load), and while the
+    /// waterfall loop), in a pixel program that writes no depth, stencil or
+    /// sample mask, or a compute program (descriptors that may reach a
+    /// written position or depth keep the list load), and while the
     /// stage's user data stays within [`TABLE_WORDS_USER_MOST`] dwords.
     fn table_word(&mut self, load: Site, first: u8, a: &crate::resource::Address) -> Option<V> {
         if !table_words() || !matches!(self.x.native.stage, HwStage::Ps | HwStage::Cs) {
+            return None;
+        }
+        // (Nor a pixel program that writes depth, stencil or the sample mask.)
+        if self.x.io.exports.iter().any(|e| e.target == Target::Depth) {
             return None;
         }
         if a.dynamic.is_some() || self.x.res.waterfall.loads.contains(&load) {

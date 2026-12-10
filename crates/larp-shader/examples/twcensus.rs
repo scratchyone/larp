@@ -70,16 +70,20 @@ fn main() {
                                 .filter(|u| u.root == larp_shader::RootType::Other(larp_shader::emit::USER_TABLE_WORD))
                                 .count();
                             let tables = t.root_srvs.contains(&larp_shader::emit::SLOT_TABLES);
+                            // Root signature dwords of the stage: user data, 2 a root view, 1 the
+                            // lists' table (`t<SLOT_TABLES>` is bound through a descriptor table).
+                            let views = t.root_cbvs.len() + t.root_srvs.len() + t.root_uavs.len();
+                            let cost = t.user_data_dwords() as usize + 2 * views - usize::from(tables);
                             format!(
-                                "{i},{h},{:?},{},{words},{},{},",
+                                "{i},{h},{:?},{},{words},{},{},{cost},",
                                 t.stage,
                                 t.user_data_dwords(),
                                 u8::from(tables),
                                 t.dxil.len()
                             )
                         }
-                        Ok(Err(e)) => format!("{i},{h},,0,0,0,0,{}", e.to_string().replace([',', '\n'], ";")),
-                        Err(_) => format!("{i},{h},,0,0,0,0,panic"),
+                        Ok(Err(e)) => format!("{i},{h},,0,0,0,0,0,{}", e.to_string().replace([',', '\n'], ";")),
+                        Err(_) => format!("{i},{h},,0,0,0,0,0,panic"),
                     };
                     rows.lock().unwrap().push((i, row));
                 }
@@ -89,7 +93,7 @@ fn main() {
     let mut rows = rows.into_inner().unwrap();
     rows.sort();
     let mut f = std::fs::File::create(&a[2]).unwrap();
-    writeln!(f, "i,hash,stage,user_dwords,table_words,tables_bound,dxil,error").unwrap();
+    writeln!(f, "i,hash,stage,user_dwords,table_words,tables_bound,dxil,root_cost,error").unwrap();
     for (_, r) in rows {
         writeln!(f, "{r}").unwrap();
     }
