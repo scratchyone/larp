@@ -37,21 +37,56 @@ fn f32_of(c: &C) -> f64 {
     f32::from_bits(c.v as u32) as f64
 }
 
+/// The value of an f16 (exact in f64).
+pub fn f16_of(c: &C) -> f64 {
+    let b = c.v as u32 & 0xffff;
+    let s = if b & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let e = (b >> 10) & 0x1f;
+    let m = (b & 0x3ff) as f64;
+    s * match e {
+        0 => m * 2f64.powi(-24),
+        31 => {
+            if m == 0.0 {
+                f64::INFINITY
+            } else {
+                f64::NAN
+            }
+        }
+        _ => (1024.0 + m) * 2f64.powi(e as i32 - 25),
+    }
+}
+
 /// The default concrete model: correctly rounded results of the finite, in-domain
 /// cases (the caller has handled the special cases), and a fixed hash for anything
 /// unknown (memory and the like), so equal arguments give equal results.
+///
+/// The transcendentals are computed in f64 and rounded once to the result format
+/// (f64 → f32 or f64 → f16, to nearest even); `ops::trans` says what each one's
+/// argument is. The angle of sin/cos is in turns and is reduced exactly (the f64
+/// difference `x − round(x)` of a narrower float is exact) before the f64 call.
 pub fn reference(name: &str, args: &[C], w: u32) -> C {
     use name::*;
     let f32r = |x: f64| C::new(32, (x as f32).to_bits() as u128);
+    let f16r = |x: f64| {
+        let c = crate::fp::Ctl::<C>::ieee();
+        crate::fp::convert(crate::fp::F64, crate::fp::F16, &C::u64(x.to_bits()), &c)
+    };
+    let turns = |x: f64| std::f64::consts::TAU * (x - x.round());
     match name {
         n if n == RCP_F32 => f32r(1.0 / f32_of(&args[0])),
         n if n == RSQ_F32 => f32r(1.0 / f32_of(&args[0]).sqrt()),
         n if n == SQRT_F32 => f32r(f32_of(&args[0]).sqrt()),
         n if n == EXP_F32 => f32r(f32_of(&args[0]).exp2()),
         n if n == LOG_F32 => f32r(f32_of(&args[0]).log2()),
-        // v_sin/v_cos take the angle in turns (x × 2π radians).
-        n if n == SIN_F32 => f32r((f32_of(&args[0]) * std::f64::consts::TAU).sin()),
-        n if n == COS_F32 => f32r((f32_of(&args[0]) * std::f64::consts::TAU).cos()),
+        n if n == SIN_F32 => f32r(turns(f32_of(&args[0])).sin()),
+        n if n == COS_F32 => f32r(turns(f32_of(&args[0])).cos()),
+        n if n == RCP_F16 => f16r(1.0 / f16_of(&args[0])),
+        n if n == RSQ_F16 => f16r(1.0 / f16_of(&args[0]).sqrt()),
+        n if n == SQRT_F16 => f16r(f16_of(&args[0]).sqrt()),
+        n if n == EXP_F16 => f16r(f16_of(&args[0]).exp2()),
+        n if n == LOG_F16 => f16r(f16_of(&args[0]).log2()),
+        n if n == SIN_F16 => f16r(turns(f16_of(&args[0])).sin()),
+        n if n == COS_F16 => f16r(turns(f16_of(&args[0])).cos()),
         _ => {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             for b in name.bytes() {

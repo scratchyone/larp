@@ -176,8 +176,8 @@ pub fn v_alignbit_b32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
 ///
 /// The RDNA2 guide's pseudocode reads `8 * S2.u[4:0]`; the GCN3 and RDNA3 guides,
 /// LLVM's lowering of `llvm.amdgcn.alignbyte` and Mesa's ACO all use `S2.u[1:0]`.
-/// With `[4:0]` a selector of 4..31 would shift whole words out. Unmeasured on
-/// RDNA2 hardware: this is the one place to change if a measurement disagrees.
+/// With `[4:0]` a selector of 4..31 would shift whole words out. Measured on RDNA2
+/// (gfx1035, AnyPS5's hw-oracle rows): `[1:0]`, e.g. S2 = 8 selects S1 unshifted.
 pub const ALIGNBYTE_SEL_BITS: u32 = 2;
 
 /// D = ({S0, S1} >> (8 * S2[ALIGNBYTE_SEL_BITS-1:0]))[31:0].
@@ -199,8 +199,9 @@ pub fn v_bfe_u32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
 /// The field `(S0 >> S1[4:0]) & ((1 << S2[4:0]) - 1)`, sign-extended from its top
 /// bit (bit `S2[4:0] - 1`); 0 for a zero width. The guide's pseudocode omits the
 /// sign extension, but the opcode's name, its "signed bitfield extract" use, LLVM's
-/// `AMDGPUISD::BFE_I32` constant folding and Mesa all extend: with the arithmetic
-/// shift the field's sign comes from S0 whenever offset + width reaches bit 31.
+/// `AMDGPUISD::BFE_I32` constant folding and Mesa all extend, and so does the
+/// hardware (gfx1035, AnyPS5's hw-oracle rows): with the arithmetic shift the
+/// field's sign comes from S0 whenever offset + width reaches bit 31.
 pub fn v_bfe_i32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let t = i.src[0].ashr(&field(&i.src[1], 5, 32));
     let w = field(&i.src[2], 5, 32);
