@@ -5337,11 +5337,28 @@ impl Shadow {
         true
     }
 
-    /// The copy's bytes in the PC's memory, which the CPU may read and
-    /// write: a title buffer's or a window's copy there (not mapped card
-    /// memory, not a card side's staging).
-    pub(crate) fn replay_cpu(&self) -> Option<*mut u8> {
-        (!self.data.is_null() && !self.mapped && self.card.is_none() && !self.replay_card_only()).then_some(self.data)
+    /// The replay lab's seed (HOME-3145): `bytes` (the run's copy) put into
+    /// the copy where the CPU writes it: the PC's memory, mapped card
+    /// memory (written, never read), or a card copy's CPU side, whose bytes
+    /// go to its card side ahead of the next submission. False where the
+    /// card alone holds the copy (`data` is null): the caller copies on the
+    /// card ([`Shadow::replay_seeded_on_card`]).
+    pub(crate) fn replay_seed_cpu(&self, bytes: &[u8]) -> bool {
+        if self.data.is_null() {
+            return false;
+        }
+        let n = bytes.len().min(self.replay_bytes() as usize);
+        // SAFETY: the copy's CPU bytes, at least `replay_bytes` of them;
+        // every queue is idle (the seed's caller).
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data, n) };
+        self.card_changed(0, n);
+        true
+    }
+
+    /// The seed wrote the copy on the card: a buffer object's mirror of what
+    /// was last sent is no longer that, so the next write sends it whole.
+    pub(crate) fn replay_seeded_on_card(&self) {
+        clear_bufobj_mirror(self);
     }
 }
 

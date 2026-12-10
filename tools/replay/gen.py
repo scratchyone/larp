@@ -148,7 +148,7 @@ newer_list_only = [
 
 Q = 'QUEUE'
 queue = [
-    (Q, 10, 'execute', [O, ('count', 'u32', 'v'), ('lists', 'p', 'bo:count*8:8:0')], '', 'pre:execute'),
+    (Q, 10, 'execute', [O, ('count', 'u32', 'v'), ('lists', 'p', 'bo:count*8:8:0')], '', 'pre:execute', 'post:execute'),
     (Q, 11, 'q_set_marker', [O, ('metadata', 'u32', 'v'), ('data', 'p', 'b:size'), ('size', 'u32', 'v')], ''),
     (Q, 12, 'q_begin_event', [O, ('metadata', 'u32', 'v'), ('data', 'p', 'b:size'), ('size', 'u32', 'v')], ''),
     (Q, 13, 'q_end_event', [O], ''),
@@ -158,7 +158,7 @@ queue = [
     (Q, 22, 'resume', [O], 'i32'),
     (Q, 30, 'present', [O, ('planes', 'u32', 'v'), ('plane_parameters', 'p', 'c:planes'), ('parameters', 'p', 'null')], 'i32', 'pre:present', 'post:present'),
     (Q, 32, 'signal2_x', [O, ('fence', 'This', 'o'), ('value', 'u64', 'v'), ('bottom', 'p', 'null'), ('top', 'p', 'null')], 'i32'),
-    (Q, 33, 'execute_x', [O, ('count', 'u32', 'v'), ('lists', 'p', 'bo:count*8:8:0'), ('token', 'u64', 'v'), ('flags', 'u32', 'v')], '', 'pre:execute_x'),
+    (Q, 33, 'execute_x', [O, ('count', 'u32', 'v'), ('lists', 'p', 'bo:count*8:8:0'), ('token', 'u64', 'v'), ('flags', 'u32', 'v')], '', 'pre:execute_x', 'post:execute_x'),
 ]
 newer_queue_only = [
     ('NEWER_QUEUE', 14, 'q_insert_gpu_marker', [O, ('opcode', 'u8', 'v'), ('data', 'p', 'b:size'), ('size', 'u32', 'v')], ''),

@@ -306,12 +306,27 @@ pub(super) fn dec_room8(rd: &mut Rd<'_>) -> *mut u8 {
 /// Before a submission: what the title wrote since the last, and the lists'
 /// upload blocks.
 pub(super) fn pre_execute(_: This, count: u32, lists: *const u8) {
+    super::gate::submission_begins();
     super::mem::before_submission(items(lists, count as usize, 8));
 }
 
 pub(super) fn pre_execute_x(q: This, count: u32, lists: *const u8, _: u64, _: u32) {
     pre_execute(q, count, lists);
 }
+
+/// The submission has returned: a read of the card's state may go on
+/// ([`super::gate`]).
+pub(super) fn post_execute(_: &mut Rec, _: (), _: This, _: u32, _: *const u8) {
+    super::gate::submission_ends();
+}
+
+pub(super) fn post_execute_x(_: &mut Rec, _: (), _: This, _: u32, _: *const u8, _: u64, _: u32) {
+    super::gate::submission_ends();
+}
+
+pub(super) fn play_post_execute(_: &mut Rd<'_>, _: (), _: This, _: u32, _: *const u8) {}
+
+pub(super) fn play_post_execute_x(_: &mut Rd<'_>, _: (), _: This, _: u32, _: *const u8, _: u64, _: u32) {}
 
 /// Before the CPU signals a fence the card may wait on.
 pub(super) fn pre_fence_signal(_: This, _: u64) {

@@ -277,7 +277,10 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                     super::bench::at_frame(frame);
                     let pack = super::card::Pack::open(&dir.join("card.pack"))?;
                     let tally = super::card::seed_counted(&pack)?;
-                    tracing::info!(frame, ?tally, "replay: the window opens (trimmed play)");
+                    tracing::info!(frame, tally = %tally.line(), "replay: the window opens (trimmed play)");
+                    if super::verify::on() {
+                        super::verify::after_seed(&pack);
+                    }
                 }
                 s if s == Ev::End as u16 => break,
                 _ => {}
