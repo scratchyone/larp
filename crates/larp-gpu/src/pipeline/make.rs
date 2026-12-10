@@ -6173,6 +6173,7 @@ mod ready_cache_tests {
             sample_mask: u32::MAX,
             quad_stage: false,
             card_name: OnceLock::new(),
+            pointwise: OnceLock::new(),
             group_base: None,
         })
     }
