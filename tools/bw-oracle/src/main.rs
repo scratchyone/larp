@@ -313,7 +313,8 @@ fn run(rep: &mut String) -> Result<()> {
         }
         let adapter = adapter.expect("no hardware adapter");
         let d = adapter.GetDesc1()?;
-        let name = String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string();
+        let len = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+        let name = String::from_utf16_lossy(&d.Description[..len]);
         let umd = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) as u64;
         writeln!(rep, "bw-oracle report").unwrap();
         writeln!(rep, "adapter: {name} (vendor {:04x} device {:04x})", d.VendorId, d.DeviceId).unwrap();
