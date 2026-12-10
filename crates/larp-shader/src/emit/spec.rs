@@ -90,6 +90,7 @@ thread_local! {
     static SLICE: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
     static SLICE_AWARE: Cell<bool> = const { Cell::new(false) };
     static SLICE_HASH: Cell<u64> = const { Cell::new(0) };
+    static SLICE_DUMP: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static STATS: Cell<Option<(Stats, [Ceiling; 3])>> = const { Cell::new(None) };
 }
 
@@ -165,6 +166,15 @@ pub(super) fn counting_on() -> bool {
 
 pub(super) fn slice_aware() -> bool {
     SLICE_AWARE.with(Cell::get)
+}
+
+pub(super) fn note_slice_dump(d: Vec<String>) {
+    SLICE_DUMP.with(|x| *x.borrow_mut() = d);
+}
+
+/// With `SPEC_SLICE_DUMP` set: the last counted module's slice roots as text.
+pub fn last_slice_dump() -> Vec<String> {
+    SLICE_DUMP.with(|x| x.borrow().clone())
 }
 
 pub(super) fn note_slice_hash(h: u64) {

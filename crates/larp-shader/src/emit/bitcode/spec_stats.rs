@@ -496,6 +496,65 @@ impl Module {
         h(roots)
     }
 
+    /// The invariant slice's roots as text, each expression to `depth` levels (debugging a
+    /// slice hash mismatch).
+    pub(crate) fn slice_dump(&self, outs: &[u32], prims: &[u32], depth: u32) -> Vec<String> {
+        fn ex(m: &Module, v: V, d: u32) -> String {
+            match v {
+                V::Const(c) => format!("{:?}", m.consts.get(c as usize).map(|x| &x.1)),
+                V::Inst(i) if d > 0 => {
+                    let inst = &m.insts[i as usize];
+                    match &inst.op {
+                        Op::Call(f, args) => format!(
+                            "{}({})",
+                            m.funcs.get(*f as usize).map_or("?", |f| f.name.as_str()).trim_start_matches("dx.op."),
+                            args.iter().map(|&a| ex(m, a, d - 1)).collect::<Vec<_>>().join(", ")
+                        ),
+                        Op::Phi(inc) => format!("phi[{}]", inc.iter().map(|&(a, _)| ex(m, a, d - 1)).collect::<Vec<_>>().join(" | ")),
+                        Op::Bin(b, a, c) => format!("{b:?}({}, {})", ex(m, *a, d - 1), ex(m, *c, d - 1)),
+                        Op::Cmp(p, a, c) => format!("cmp{p}({}, {})", ex(m, *a, d - 1), ex(m, *c, d - 1)),
+                        Op::Select(a, b, c) => format!("sel({}, {}, {})", ex(m, *a, d - 1), ex(m, *b, d - 1), ex(m, *c, d - 1)),
+                        Op::Cast(k, a) => format!("{k:?}({})", ex(m, *a, d - 1)),
+                        Op::Extract(a, k) => format!("ext{k}({})", ex(m, *a, d - 1)),
+                        other => format!("{other:?}").chars().take(60).collect(),
+                    }
+                }
+                V::Inst(i) => format!("%{i}"),
+                other => format!("{other:?}"),
+            }
+        }
+        let reached = self.reached();
+        let mut out = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                let Op::Call(_, args) = &inst.op else { continue };
+                let Some(name) = self.dx_name(&inst.op) else { continue };
+                let k = |j: usize| match args.get(j) {
+                    Some(V::Const(c)) => match self.consts.get(*c as usize) {
+                        Some((_, Const::Int(x))) => Some(*x as u32),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let take = ((name.starts_with("dx.op.storeOutput") || name.starts_with("dx.op.storeVertexOutput"))
+                    && k(1).is_some_and(|x| outs.contains(&x)))
+                    || (name.starts_with("dx.op.storePrimitiveOutput") && k(1).is_some_and(|x| prims.contains(&x)))
+                    || name.starts_with("dx.op.discard")
+                    || name.starts_with("dx.op.setMeshOutputCounts")
+                    || name.starts_with("dx.op.emitIndices");
+                if take {
+                    out.push(ex(self, V::Inst(i), depth));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     /// Counts of the reached code.
     pub(crate) fn spec_stats(&self) -> Stats {
         let reached = self.reached();

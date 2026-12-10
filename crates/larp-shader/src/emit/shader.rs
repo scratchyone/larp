@@ -1002,6 +1002,10 @@ impl Shader {
                         v.iter().enumerate().filter(|(_, e)| invariant(e)).map(|(k, _)| k as u32).collect()
                     };
                     super::spec::note_slice_hash(self.m.slice_hash(&ids(&self.outputs), &ids(&self.prims)));
+                    if std::env::var_os("SPEC_SLICE_DUMP").is_some() {
+                        let d = std::env::var("SPEC_SLICE_DUMP").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+                        super::spec::note_slice_dump(self.m.slice_dump(&ids(&self.outputs), &ids(&self.prims), d));
+                    }
                 }
                 if !super::spec::on() {
                     super::spec::note_unsafe(self.m.spec_cone(false));

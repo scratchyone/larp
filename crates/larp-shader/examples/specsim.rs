@@ -189,8 +189,20 @@ fn main() {
                     b
                 });
                 let plain_slice = spec::last_slice_hash();
+                let plain_dump = spec::last_slice_dump();
                 let (spec, guard) = spec::with_values(v, || counted(c));
                 let slice_same = u8::from(spec::last_slice_hash() == plain_slice);
+                if slice_same == 0 && std::env::var_os("SPEC_SLICE_DUMP").is_some() {
+                    let d = spec::last_slice_dump();
+                    let mut text = String::new();
+                    for x in plain_dump.iter().filter(|x| !d.contains(x)) {
+                        text += &format!("- {x}\n");
+                    }
+                    for x in d.iter().filter(|x| !plain_dump.contains(x)) {
+                        text += &format!("+ {x}\n");
+                    }
+                    let _ = std::fs::write(format!("{name}.slice-diff.txt"), text);
+                }
                 let spec = if spec::refused() { counted(c) } else { spec };
                 let guard = if spec::refused() { Vec::new() } else { guard };
                 Some(match (base, spec) {
