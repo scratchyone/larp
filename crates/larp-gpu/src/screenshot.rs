@@ -679,7 +679,7 @@ pub fn encode_jxr(width: u32, height: u32, rgba_half: &[u16]) -> Result<Vec<u8>,
     // that the calls below use only on this thread); the pixels outlive them.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let e = |what: &str| move |err: windows::core::Error| format!("{what}: {err}");
+        let e = |what: &'static str| move |err: windows::core::Error| format!("{what}: {err}");
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(e("imaging factory"))?;
         let stream = CreateStreamOnHGlobal(Default::default(), true).map_err(e("stream"))?;
