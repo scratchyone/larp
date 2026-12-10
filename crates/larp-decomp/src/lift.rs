@@ -130,6 +130,7 @@ pub fn lift(input: &LiftInput<'_>) -> Result<Lifted, LiftError> {
     full.push(Region::Block(entry));
     full.extend(body);
     l.f.body = full;
+    l.f.mark_invariant();
     let mut stats = l.stats;
     stats.structure = report;
     let mut by: Vec<_> = l.machine_names.into_iter().collect();

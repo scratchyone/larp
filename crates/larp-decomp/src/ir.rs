@@ -630,11 +630,23 @@ pub struct Function {
     pub values: Vec<ValueInfo>,
     pub vars: Vec<VarInfo>,
     pub map: Correspondence,
+    /// The INVARIANT slice (DESIGN.md 4.1): every value position, depth and clip/cull
+    /// exports depend on (data, variables, and the conditions of the regions around
+    /// them). It must be bit-identical across pipelines, so no pass may rewrite it: it is
+    /// emitted as the reference emits it.
+    pub invariant: std::collections::HashSet<V>,
 }
 
 impl Function {
     pub fn new(wave64: bool) -> Function {
-        Function { wave64, body: Vec::new(), values: Vec::new(), vars: Vec::new(), map: Correspondence::default() }
+        Function {
+            wave64,
+            body: Vec::new(),
+            values: Vec::new(),
+            vars: Vec::new(),
+            map: Correspondence::default(),
+            invariant: std::collections::HashSet::new(),
+        }
     }
 
     pub fn new_value(&mut self, ty: Ty, uniformity: Uniformity) -> V {
@@ -669,6 +681,72 @@ impl Function {
         let mut out = Vec::new();
         walk(&self.body, &mut out);
         out
+    }
+
+    /// Marks [`Self::invariant`]: the backward slice of the position (`exp pos0-3`: position
+    /// and clip/cull distances) and depth (`exp mrtz`) exports.
+    pub fn mark_invariant(&mut self) {
+        let mut def: std::collections::HashMap<V, &Inst> = std::collections::HashMap::new();
+        let mut sets: std::collections::HashMap<Var, Vec<&Inst>> = std::collections::HashMap::new();
+        let mut work: Vec<V> = Vec::new();
+        fn walk<'a>(
+            rs: &'a [Region],
+            conds: &mut Vec<V>,
+            def: &mut std::collections::HashMap<V, &'a Inst>,
+            sets: &mut std::collections::HashMap<Var, Vec<&'a Inst>>,
+            work: &mut Vec<V>,
+            set_conds: &mut std::collections::HashMap<*const Inst, Vec<V>>,
+        ) {
+            for r in rs {
+                match r {
+                    Region::Block(is) => {
+                        for i in is {
+                            if let Some(d) = i.dst {
+                                def.insert(d, i);
+                            }
+                            if let Op::VarSet(v) = i.op {
+                                sets.entry(v).or_default().push(i);
+                                set_conds.insert(i as *const Inst, conds.clone());
+                            }
+                            if let Op::Export { target: ExpTarget(t), .. } = i.op
+                                && (t == 8 || (12..=15).contains(&t))
+                            {
+                                work.extend(i.args.iter().copied());
+                                work.extend(conds.iter().copied());
+                            }
+                        }
+                    }
+                    Region::If { cond, then, els } => {
+                        conds.push(*cond);
+                        walk(then, conds, def, sets, work, set_conds);
+                        walk(els, conds, def, sets, work, set_conds);
+                        conds.pop();
+                    }
+                    Region::Loop(b) => walk(b, conds, def, sets, work, set_conds),
+                    _ => {}
+                }
+            }
+        }
+        let mut set_conds = std::collections::HashMap::new();
+        walk(&self.body, &mut Vec::new(), &mut def, &mut sets, &mut work, &mut set_conds);
+        let mut seen = std::collections::HashSet::new();
+        let mut vars_seen = std::collections::HashSet::new();
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            let Some(i) = def.get(&v) else { continue };
+            work.extend(i.args.iter().copied());
+            if let Op::VarGet(var) = i.op
+                && vars_seen.insert(var)
+            {
+                for s in sets.get(&var).into_iter().flatten() {
+                    work.extend(s.args.iter().copied());
+                    work.extend(set_conds.get(&(*s as *const Inst)).into_iter().flatten().copied());
+                }
+            }
+        }
+        self.invariant = seen;
     }
 
     /// Number of [`Op::Machine`] instructions (0 = fully lifted).
