@@ -307,7 +307,7 @@ impl Port {
         port
     }
 
-    fn submit(&self, task: ScheduledTask) -> Result<(), ScheduledTask> {
+    fn submit(&self, task: ScheduledTask, terminated: &AtomicBool) -> Result<(), ScheduledTask> {
         match self.mode {
             Mode::Immediate => {
                 if task.is_canceled() {
@@ -316,7 +316,13 @@ impl Port {
                 task.run(false);
                 Ok(())
             }
-            Mode::ThreadPool => POOL.submit(task),
+            Mode::ThreadPool => {
+                if terminated.load(Ordering::Acquire) {
+                    return false;
+                }
+                POOL.submit(task);
+                true
+            }
             Mode::Manual | Mode::Serialized => {
                 let mut tasks = lock(&self.tasks);
                 if task.is_canceled() {

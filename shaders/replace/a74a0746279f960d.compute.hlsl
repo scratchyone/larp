@@ -148,9 +148,9 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _66[512];
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1010;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1611;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _3611;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1010;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1611;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _3611;
 
 uint spvTextureSize(Texture1D<float4> Tex, uint Level, out uint Param)
 {
@@ -616,7 +616,7 @@ void comp_main()
                     {
                         RayDesc _6ident = {float3(_413, _411, _415), 0.0f, float3(_686, _692, _655), _1007};
                         // Site 1 (console entry 0x8c0): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                        _1010.TraceRayInline(_48, 2u, 88u, _6ident);
+                        _1010.TraceRayInline(_48, (2u) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _6ident);
                     }
                     uint _1047;
                     uint _1049;
@@ -1540,7 +1540,7 @@ void comp_main()
                             {
                                 RayDesc _7ident = {float3(_1432, _1434, _1436), 0.0f, float3(_686, _692, _655), _1610};
                                 // Site 2 (console entry 0x1918): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                _1611.TraceRayInline(_48, 2u, 88u, _7ident);
+                                _1611.TraceRayInline(_48, (2u) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _7ident);
                             }
                             uint _1647;
                             uint _1648;
@@ -3115,7 +3115,7 @@ void comp_main()
                     {
                         RayDesc _8ident = {float3(_3605, _3606, _3607), 0.0f, float3(_3608, _3609, _3610), 10000.0f};
                         // Site 3 (console entry 0x38d0): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop.
-                        _3611.TraceRayInline(_53, 2u, 255u, _8ident);
+                        _3611.TraceRayInline(_53, (2u) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _8ident);
                     }
                     uint _3645;
                     _3645 = 1176256512u;

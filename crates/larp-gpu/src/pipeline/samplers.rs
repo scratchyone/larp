@@ -22,11 +22,16 @@
 //! their pipelines are compiled again, once, in the same order and places.
 //! Only larp's own blob names change: the serialized root signatures stay
 //! byte for byte the same, so the driver's own shader cache still serves
-//! what it holds, and pipelines without static samplers, AMD, Intel and Wine
-//! are as before.
+//! what it holds, and pipelines without static samplers, AMD and Intel are
+//! as before (Wine has an order of its own, below).
 //!
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
-//! GPL-3.0-or-later) and its Wine version in larpcity/larp #1008.
+//! GPL-3.0-or-later) and its Wine version in larpcity/larp #1008, which this
+//! fork keeps under Wine ([`wine`]: a list beside the blobs, each sampler made
+//! in a pipeline of its own; `LARP_SAMPLER_ORDER=0` turns it off).
+
+mod wine;
+pub(crate) use wine::{know, know_desc};
 
 use std::sync::{Mutex, OnceLock};
 
@@ -92,7 +97,11 @@ static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
-    if crate::host::on_wine() || !nvidia(device) {
+    if crate::host::on_wine() {
+        wine::prime(device);
+        return;
+    }
+    if !nvidia(device) {
         return;
     }
     let mut roots = Vec::with_capacity(TITLE.len());
@@ -196,6 +205,9 @@ pub(crate) fn take_run_own() -> bool {
 /// not matter, the places of [`TITLE`] when [`prime`] made it whole, or this
 /// run's own places when it refused one.
 pub(crate) fn identity() -> &'static [u8] {
+    if wine::on() {
+        return wine::identity();
+    }
     let Some(made) = MADE.get() else {
         return b"unordered";
     };
@@ -381,7 +393,8 @@ mod tests {
     fn places_are_the_lists() {
         let device = &crate::host::host().expect("a device").device;
         if crate::host::on_wine() || !nvidia(device) {
-            assert_eq!(identity(), b"unordered");
+            let unordered: &[u8] = if wine::on() { b"sampler list order" } else { b"unordered" };
+            assert_eq!(identity(), unordered);
             eprintln!("not NVIDIA on native Windows, static samplers are not primed; skipped");
             return;
         }

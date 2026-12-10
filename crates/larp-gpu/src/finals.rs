@@ -442,6 +442,42 @@ fn has_overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) ->
     map.range(..to).next_back().is_some_and(|(_, f)| f.end > from)
 }
 
+/// Overlapping finals stored inline for the common 1–2 range case without heap allocation.
+enum OverlappingFinals {
+    One([Arc<Final>; 1]),
+    Two([Arc<Final>; 2]),
+    Many(Vec<Arc<Final>>),
+}
+
+impl OverlappingFinals {
+    #[inline]
+    fn as_slice(&self) -> &[Arc<Final>] {
+        match self {
+            Self::One(a) => a,
+            Self::Two(a) => a,
+            Self::Many(v) => v,
+        }
+    }
+}
+
+/// The final ranges sharing a byte with `[from, to)`, in address order,
+/// avoiding heap allocation when 1 or 2 ranges overlap.
+fn overlapping_small(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Option<OverlappingFinals> {
+    // Ranges do not overlap, so their ends rise with their starts.
+    let mut it = map.range(..to).rev().take_while(|(_, f)| f.end > from).map(|(_, f)| f.clone());
+    let last = it.next()?;
+    let Some(prev) = it.next() else {
+        return Some(OverlappingFinals::One([last]));
+    };
+    let Some(third) = it.next() else {
+        return Some(OverlappingFinals::Two([prev, last]));
+    };
+    let mut v = vec![last, prev, third];
+    v.extend(it);
+    v.reverse();
+    Some(OverlappingFinals::Many(v))
+}
+
 /// The final ranges sharing a byte with `[from, to)`, in address order.
 fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec<Arc<Final>> {
     // Ranges do not overlap, so their ends rise with their starts.
@@ -621,16 +657,20 @@ impl Held {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `[a, b)` of `f` is in the copy now, at `f`'s generation.
-    fn mark(&self, f: &Final, a: usize, b: usize) {
-        let mut held = self.lock();
-        let entry = held.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
-        if entry.0 != f.generation {
-            // Another generation took the entry meanwhile: what was copied
-            // here is not its bytes.
+    /// Marks every uploaded `(a, b, f)` range as held at `f`'s generation under
+    /// one lock acquisition, merging intervals in place.
+    fn mark_batch(&self, uploaded: &[(usize, usize, &Arc<Final>)]) {
+        if uploaded.is_empty() {
             return;
         }
-        merge_interval(&mut entry.1, a, b);
+        let mut held = self.lock();
+        for &(a, b, f) in uploaded {
+            let entry = held.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
+            if entry.0 != f.generation {
+                continue;
+            }
+            merge_interval(&mut entry.1, a, b);
+        }
     }
 
     /// Diagnostics: how many bytes of `[a, b)` of `f` the copy holds at
@@ -640,7 +680,9 @@ impl Held {
         let held = self.lock();
         match held.get(&f.start) {
             Some((generation, parts)) if *generation == f.generation => {
-                (b - a) - missing(parts, a, b).iter().map(|r| r.1 - r.0).sum::<usize>()
+                let mut absent = 0usize;
+                for_each_missing(parts, a, b, |x, y| absent += y - x);
+                (b - a) - absent
             }
             _ => 0,
         }
@@ -680,9 +722,10 @@ fn merge_interval(parts: &mut Vec<(usize, usize)>, a: usize, b: usize) {
     parts.truncate(write + 1);
 }
 
-/// `[a, b)` without `parts` (in order, apart).
-fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+/// Visits every sub-interval of `[a, b)` not covered by `parts` (in order, apart)
+/// without allocating a temporary `Vec`.
+#[inline]
+fn for_each_missing(parts: &[(usize, usize)], a: usize, b: usize, mut emit: impl FnMut(usize, usize)) {
     let mut at = a;
     for &(x, y) in parts {
         if y <= at {
@@ -692,18 +735,19 @@ fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> 
             break;
         }
         if x > at {
-            out.push((at, x));
+            emit(at, x);
         }
         at = at.max(y);
         if at >= b {
-            break;
+            return;
         }
     }
     if at < b {
-        out.push((at, b));
+        emit(at, b);
     }
-    out
 }
+
+
 
 /// Which reader brings a host copy up to date ([`refresh`]).
 #[derive(Clone, Copy)]
@@ -734,10 +778,8 @@ pub(crate) fn refresh(
     if !touches(from, to) {
         return None;
     }
-    let finals = overlapping(&finals().map, from, to);
-    if finals.is_empty() {
-        return None;
-    }
+    let found = overlapping_small(&finals().map, from, to)?;
+    let finals = found.as_slice();
     let mut plain = Vec::new();
     let mut upload: Vec<(usize, usize, &Arc<Final>)> = Vec::new();
     #[cfg(feature = "diagnostics")]
@@ -747,30 +789,53 @@ pub(crate) fn refresh(
     {
         let mut h = held.lock();
         // Entries of ranges no longer final, inside what is asked: gone.
-        h.retain(|&start, (generation, _)| {
-            !(from <= start && start < to)
-                || finals.iter().any(|f| f.start == start && f.generation == *generation)
-        });
+        // Scoped to `from..to` with binary search against sorted `finals`
+        // instead of scanning the entire `Held` map.
+        let mut stale_first: Option<usize> = None;
+        let mut stale_rest: Vec<usize> = Vec::new();
+        for (&start, &(generation, _)) in h.range(from..to) {
+            let live = finals
+                .binary_search_by_key(&start, |f| f.start)
+                .is_ok_and(|idx| finals[idx].generation == generation);
+            if !live {
+                if stale_first.is_none() {
+                    stale_first = Some(start);
+                } else {
+                    stale_rest.push(start);
+                }
+            }
+        }
+        if let Some(first) = stale_first {
+            h.remove(&first);
+            for start in stale_rest {
+                h.remove(&start);
+            }
+        }
         let mut at = from;
-        for f in &finals {
+        for f in finals {
             let (a, b) = (f.start.max(from), f.end.min(to));
             if at < a {
                 plain.push((at, a));
             }
             let entry = h.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
             if entry.0 != f.generation {
-                *entry = (f.generation, Vec::new());
+                entry.0 = f.generation;
+                entry.1.clear();
             }
-            let wanted = missing(&entry.1, a, b);
             #[cfg(feature = "diagnostics")]
-            {
-                let taking: usize = wanted.iter().map(|r| r.1 - r.0).sum();
-                if taking < b - a {
-                    skipped[f.class as usize] += b - a - taking;
-                    passed.push(f);
+            let mut taking = 0usize;
+            for_each_missing(&entry.1, a, b, |x, y| {
+                #[cfg(feature = "diagnostics")]
+                {
+                    taking += y - x;
                 }
+                upload.push((x, y, f));
+            });
+            #[cfg(feature = "diagnostics")]
+            if taking < b - a {
+                skipped[f.class as usize] += b - a - taking;
+                passed.push(f);
             }
-            upload.extend(wanted.into_iter().map(|(x, y)| (x, y, f)));
             at = b;
         }
         if at < to {
@@ -780,18 +845,20 @@ pub(crate) fn refresh(
     let mut copied = 0;
     for &(a, b, f) in &upload {
         copied += copy(a, b);
-        held.mark(f, a, b);
         #[cfg(feature = "diagnostics")]
         {
             counts::uploaded(f.class, path, b - a);
             check::taken(f);
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = f;
     }
+    held.mark_batch(&upload);
     #[cfg(feature = "diagnostics")]
     {
         let nothing_else = upload.is_empty() && plain.is_empty();
         let mut met = [false; CLASSES];
-        for f in &finals {
+        for f in finals {
             met[f.class as usize] = true;
         }
         for class in [Class::Streamed, Class::WcHeap] {
@@ -1626,5 +1693,56 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn overlapping_small_and_for_each_missing_match_reference() {
+        let mut map = BTreeMap::new();
+        for i in 0..4usize {
+            let start = 0x1000 + i * 0x100;
+            map.insert(
+                start,
+                Arc::new(Final {
+                    class: Class::Streamed,
+                    start,
+                    end: start + 0x80,
+                    origin: 1,
+                    generation: i as u64 + 1,
+                    #[cfg(feature = "diagnostics")]
+                    how: "test",
+                    #[cfg(feature = "diagnostics")]
+                    chain: Default::default(),
+                    #[cfg(feature = "diagnostics")]
+                    check: Default::default(),
+                }),
+            );
+        }
+        assert!(overlapping_small(&map, 0x0800, 0x0900).is_none());
+        for (range, expected_len) in [
+            ((0x1000, 0x1080), 1),
+            ((0x1000, 0x1180), 2),
+            ((0x1000, 0x1280), 3),
+            ((0x1000, 0x1400), 4),
+        ] {
+            let got = overlapping_small(&map, range.0, range.1).unwrap();
+            let reference = overlapping(&map, range.0, range.1);
+            assert_eq!(got.as_slice().len(), expected_len);
+            assert_eq!(
+                got.as_slice().iter().map(|f| (f.start, f.end)).collect::<Vec<_>>(),
+                reference.iter().map(|f| (f.start, f.end)).collect::<Vec<_>>()
+            );
+        }
+
+        let mut gaps = Vec::new();
+        for_each_missing(&[(10, 20), (30, 40)], 0, 50, |x, y| gaps.push((x, y)));
+        assert_eq!(gaps, vec![(0, 10), (20, 30), (40, 50)]);
+
+        let held = Held::default();
+        let f1 = map.get(&0x1000).unwrap();
+        let f2 = map.get(&0x1100).unwrap();
+        held.mark_batch(&[(0x1000, 0x1040, f1), (0x1040, 0x1080, f1), (0x1100, 0x1120, f2)]);
+        let guard = held.lock();
+        assert_eq!(guard.get(&0x1000).unwrap().1, vec![(0x1000, 0x1080)]);
+        assert_eq!(guard.get(&0x1100).unwrap().1, vec![(0x1100, 0x1120)]);
     }
 }

@@ -102,6 +102,12 @@ pub fn ask(budget: Option<u64>) {
     }
 }
 
+/// The launch's `--card-budget` override, if any.
+pub(crate) fn asked() -> Option<u64> {
+    let b = ASKED.load(Relaxed);
+    (b != 0).then_some(b)
+}
+
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
@@ -126,6 +132,20 @@ impl Figures {
     /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+    }
+
+    /// The use under which a copy is placed on the card ([`may_place`]):
+    /// four fifths of the budget. Past it copies go to the PC's memory.
+    pub(crate) fn place_limit(&self) -> u64 {
+        self.budget / 10 * 8
+    }
+
+    /// What the caches are trimmed toward (`crate::mips` `Store::trim`):
+    /// the target; while copies go to the PC's memory for want of room
+    /// ([`spilling`]), the place limit, so that a cache is dropped before
+    /// a placeable pool leaves the card (the module comment's order).
+    pub(crate) fn cache_bound(&self, spilling: bool) -> u64 {
+        if spilling { self.place_limit().min(self.target()) } else { self.target() }
     }
 }
 
@@ -253,11 +273,44 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.place_limit();
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
+    } else {
+        REFUSED_AT.store(crate::frame::current().saturating_add(1), Relaxed);
+        add(SPILLED, 1);
+        add(SPILLED_BYTES, bytes);
     }
     may
+}
+
+/// The frame of the last copy [`may_place`] sent to the PC's memory, plus
+/// one; 0: none yet.
+static REFUSED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// How many frames after a copy is sent to the PC's memory the layer is
+/// [`spilling`]: about ten seconds.
+const SPILL_FRAMES: u64 = 600;
+
+/// Whether `refused_at` ([`REFUSED_AT`]'s form) is within [`SPILL_FRAMES`]
+/// of `frame`.
+fn spilling_at(refused_at: u64, frame: u64) -> bool {
+    refused_at != 0 && frame.saturating_sub(refused_at - 1) < SPILL_FRAMES
+}
+
+/// Whether the layer is putting copies of title memory in the PC's memory
+/// for want of room on the card: one was refused the card in the last
+/// [`SPILL_FRAMES`]. The caches are then trimmed toward the place limit
+/// ([`Figures::cache_bound`]) and the PSOs the layer let go are let go by
+/// the pipeline libraries as well (`crate::pipeline` `library::recycle_soon`).
+pub(crate) fn spilling() -> bool {
+    spilling_at(REFUSED_AT.load(Relaxed), crate::frame::current())
+}
+
+/// Whether the card's memory is short: the layer is [`spilling`], or the
+/// use is past the target.
+pub(crate) fn pressure() -> bool {
+    spilling() || figures().is_some_and(|f| f.used > f.target())
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -306,7 +359,10 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Copies [`may_place`] sent to the PC's memory, and their bytes.
+const SPILLED: usize = 9;
+const SPILLED_BYTES: usize = 10;
+const COUNTS: usize = 11;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -339,7 +395,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::base_block()),
             mb(all.saturating_sub(pooled))
         )
     });
@@ -347,7 +403,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB; {} copies ({} MB) put in the PC's memory for want of room",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -362,5 +418,46 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        c[SPILLED],
+        mb(c[SPILLED_BYTES]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Figures, SPILL_FRAMES, spilling_at};
+
+    fn figures(budget_gb: f64, used_gb: f64) -> Figures {
+        let gb = |g: f64| (g * (1u64 << 30) as f64) as u64;
+        Figures { budget: gb(budget_gb), system: gb(budget_gb), used: gb(used_gb) }
+    }
+
+    #[test]
+    fn a_cache_is_trimmed_toward_the_place_limit_while_copies_spill() {
+        // The live HUD of 2026-12-09: 11.0 of a budget of 13.1 GB.
+        let f = figures(13.1, 11.0);
+        assert!(f.used < f.target(), "under the target: no trim without spilling");
+        assert!(f.used > f.place_limit(), "past four fifths: copies go to the PC's memory");
+        assert_eq!(f.cache_bound(false), f.target());
+        assert_eq!(f.cache_bound(true), f.place_limit());
+        // What the kept textures are asked to free (`mips` `Store::trim`).
+        let asked = |spill| f.used.saturating_add(f.reserve()).saturating_sub(f.cache_bound(spill));
+        assert_eq!(asked(false), 0);
+        assert!(asked(true) > 1 << 30);
+        // The bound never rises past the target.
+        let tiny = figures(2.0, 1.0);
+        assert!(tiny.cache_bound(true) <= tiny.target());
+    }
+
+    #[test]
+    fn spilling_lasts_a_window_of_frames_after_the_last_refusal() {
+        assert!(!spilling_at(0, 0));
+        assert!(!spilling_at(0, 10_000));
+        // Refused at frame 100 (stored as 101).
+        assert!(spilling_at(101, 100));
+        assert!(spilling_at(101, 100 + SPILL_FRAMES - 1));
+        assert!(!spilling_at(101, 100 + SPILL_FRAMES));
+        // A frame counter behind the refusal (a new run's) is spilling, never a wrap.
+        assert!(spilling_at(101, 5));
+    }
 }

@@ -190,14 +190,14 @@ mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, |_| {})
+        build_cs_full(body, heap, [1, 1, 1], false, false, None, 0, |_| {})
     }
 
     /// [`build_cs`] for `threads`, a wave64 program with `wave64`; `emitted`: through
     /// [`super::super::emit`] (its retries included, such as taking per-lane branches
     /// wave-wide), else lowered once.
     fn build_cs_with(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool, emitted: bool) -> HostShader {
-        build_cs_full(body, heap, threads, wave64, emitted, None, |_| {})
+        build_cs_full(body, heap, threads, wave64, emitted, None, 0, |_| {})
     }
 
     fn build_cs_with_table_entry(
@@ -206,18 +206,20 @@ mod gpu {
         extra_uav: Option<u32>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, check)
+        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, 0, check)
     }
 
-    fn build_cs_full(
+    /// The console program [`build_cs_full`] translates: user data in `s0..s4`, `body`, then
+    /// every lane stores `v0`. `lds_bytes` of group memory.
+    fn cs_native(
         body: &[u32],
         heap: bool,
         threads: [u32; 3],
         wave64: bool,
-        emitted: bool,
         extra_uav: Option<u32>,
-        check: impl FnOnce(&lower::Lowered),
-    ) -> HostShader {
+        lds_bytes: u32,
+    ) -> NativeProgram {
+        let lds = lds_bytes.div_ceil(512) << 15;
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         for i in 0..4u8 {
@@ -259,7 +261,7 @@ mod gpu {
                 slot: 1,
             }],
             io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
+                rsrc2: 5 << 1 | lds, // 5 user SGPRs: s0..s4
                 threads,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -277,18 +279,46 @@ mod gpu {
                 slot: 2,
             });
             native.io = StageIo::Cs(ComputeIo {
-                rsrc2: 8 << 1, // 8 user SGPRs: s0..s7
+                rsrc2: 8 << 1 | lds, // 8 user SGPRs: s0..s7
                 threads,
             });
         }
+        native
+    }
+
+    /// A container with no parts, for translating a program built here.
+    fn no_container() -> crate::dxbc::Container<'static> {
+        crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_cs_full(
+        body: &[u32],
+        heap: bool,
+        threads: [u32; 3],
+        wave64: bool,
+        emitted: bool,
+        extra_uav: Option<u32>,
+        lds_bytes: u32,
+        check: impl FnOnce(&lower::Lowered),
+    ) -> HostShader {
+        let native = cs_native(body, heap, threads, wave64, extra_uav, lds_bytes);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
         let io = io::raise(&p, &native).expect("io::raise");
         if emitted {
-            let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
-            let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
-            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let shader =
+                super::super::emit(&no_container(), &native, &p, &st, &io, &res).expect("emit");
+            if let Ok(mut v) =
+                validator::Validator::load(validator::Validator::default_path().as_deref())
+            {
                 let mut copy = shader.dxil.clone();
                 v.validate(&mut copy).expect("DXIL validation failed");
             }
@@ -448,13 +478,16 @@ mod gpu {
     /// `stride` there. An unordered view of the buffer from byte 64 (for
     /// stores; the translation reads a view the program picks from the heap
     /// and does not write as a shader resource), or with `read` a shader
-    /// resource view of other memory whose first two dwords are those.
+    /// resource view of other memory whose first two dwords are those. With
+    /// `texture` (a width) instead, a shader resource view of a one-row
+    /// `R32_FLOAT` texture of that width whose texel x holds x.
     #[derive(Clone, Copy)]
     struct Typed {
         slot: u32,
         format: DXGI_FORMAT,
         stride: u32,
         read: Option<[u32; 2]>,
+        texture: Option<u32>,
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -514,11 +547,66 @@ mod gpu {
             let mut p = std::ptr::null_mut();
             strides.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
-            let mut _source = None;
+            let mut _source = Vec::new();
             if let Some(t) = typed {
                 p.cast::<u32>().add(t.slot as usize).write(t.stride);
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + t.slot as usize * step };
                 match t.read {
+                    _ if t.texture.is_some() => {
+                        let width = t.texture.unwrap_or(1);
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(width),
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_R32_FLOAT,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            ..Default::default()
+                        };
+                        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                        let mut tex: Option<ID3D12Resource> = None;
+                        device
+                            .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
+                            .map_err(|e| e.to_string())?;
+                        let tex = tex.ok_or("a texture")?;
+                        let up = buffer(device, 4096, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        let mut q = std::ptr::null_mut();
+                        up.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                        for x in 0..width {
+                            q.cast::<f32>().add(x as usize).write(x as f32);
+                        }
+                        up.Unmap(0, None);
+                        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32_FLOAT,
+                                Width: width,
+                                Height: 1,
+                                Depth: 1,
+                                RowPitch: (4 * width).next_multiple_of(256),
+                            },
+                        };
+                        let src = D3D12_TEXTURE_COPY_LOCATION {
+                            // SAFETY: borrowed pointers the copy never releases.
+                            pResource: std::mem::transmute_copy(&up),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                        };
+                        let dst = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&tex),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        };
+                        list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                        list.ResourceBarrier(&[transition(
+                            &tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        device.CreateShaderResourceView(&tex, None, at);
+                        _source.extend([tex, up]);
+                    }
                     None => {
                         let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: t.format,
@@ -545,7 +633,7 @@ mod gpu {
                             },
                         };
                         device.CreateShaderResourceView(&b, Some(&view), at);
-                        _source = Some(b);
+                        _source.push(b);
                     }
                 }
             }
@@ -787,7 +875,7 @@ mod gpu {
                     ("stored", 1u32, store, stores[k], None),
                     ("loaded", 2, load, loads[k], Some(data)),
                 ] {
-                    let typed = Typed { slot, format, stride, read };
+                    let typed = Typed { slot, format, stride, read, texture: None };
                     let case = [data[0], data[1], 0, 32 * slot];
                     run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
                         let want = data[k];
@@ -800,6 +888,39 @@ mod gpu {
                 }
             }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A point sample at a named level, of an immediate sampler whose truncation bit is
+    /// clear, at u = n * (1 / w) (a texel's left edge but for the float error) reads texel n,
+    /// as the console's rounding sampler does: the host's truncating one read n - 1 for most
+    /// n on NVIDIA with w = 20 (the shadow min/max mips read their 2x2 blocks so).
+    #[test]
+    fn point_samples_on_a_texel_edge_read_the_texel_after_it() {
+        // SOP1 `s_mov_b32 sdst, literal`.
+        let s_mov_lit = |sdst: u8, lit: u32| [0xBE80_0000 | u32::from(sdst) << 16 | 0x03 << 8 | 0xFF, lit];
+        // s7 = 0; s[12:19] the image descriptor at byte s3 of the view heap; s[20:23] a
+        // sampler: clamp on x, y and z, point filters and mip filter, levels 0 to 12;
+        // `image_sample_l v0, v[1:3], s[12:19], s[20:23] dmask:0x1 dim:2D`: u, v, level.
+        let mut body = vec![s_mov_b32(7, 0x80)];
+        body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+        body.extend(s_mov_lit(20, 0x92));
+        body.extend(s_mov_lit(21, 0x00C0_0000));
+        body.extend(s_mov_lit(22, 0x1400_0000));
+        body.push(s_mov_b32(23, 0x80));
+        body.extend([0xF090_0108, 1 | 3 << 16 | 5 << 21]);
+        let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, 0, |_| {});
+        let w = 20u32;
+        let typed = Typed { slot: 1, format: DXGI_FORMAT_R32_FLOAT, stride: 0, read: None, texture: Some(w) };
+        let cases: Vec<[u32; 4]> =
+            (0..w).map(|n| [(n as f32 * (1.0 / w as f32)).to_bits(), 0.5f32.to_bits(), 0, 32]).collect();
+        let mut wrong = Vec::new();
+        run_cases_with(&shader, &cases, Some(typed), |backend, [u, ..], got| {
+            let n = (f32::from_bits(u) * w as f32).round();
+            if got != n.to_bits() {
+                wrong.push(format!("{backend}: u = {} read texel {}, want {n}", f32::from_bits(u), f32::from_bits(got)));
+            }
+        });
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
@@ -1018,6 +1139,50 @@ mod gpu {
             }
         }
 
+        struct ResetIeeeMul(Option<bool>);
+        impl Drop for ResetIeeeMul {
+            fn drop(&mut self) {
+                crate::emit::lower::set_test_ieee_mul(self.0);
+            }
+        }
+
+        /// `LARP_IEEE_MUL`: the legacy multiply is the plain product (bit for bit,
+        /// NaN for NaN) for every pair of edge values, and it changes the lowering of
+        /// a dynamic `v_mul_legacy_f32` only when asked.
+        #[test]
+        fn ieee_mul_is_the_plain_product() {
+            let mut pair_cases = Vec::new();
+            for &a in &EDGE_F32 {
+                for &b in &EDGE_F32 {
+                    pair_cases.push([a, b, 0, 0]);
+                }
+            }
+            let legacy_body = [vop2(0x07, 0, 2, vgpr(1))];
+            let plain_body = [vop2(0x08, 0, 2, vgpr(1))]; // v_mul_f32
+            let legacy_dxil = build_valu_cs(&legacy_body).dxil;
+            let ieee = {
+                let prev = crate::emit::lower::set_test_ieee_mul(Some(true));
+                let _guard = ResetIeeeMul(prev);
+                assert_ne!(
+                    build_valu_cs(&legacy_body).dxil,
+                    legacy_dxil,
+                    "LARP_IEEE_MUL must change v_mul_legacy_f32"
+                );
+                eval_shader(0, &legacy_body, &pair_cases)
+            };
+            let plain = eval_shader(0, &plain_body, &pair_cases);
+            for ((label_i, i_res), (_, p_res)) in ieee.iter().zip(plain.iter()) {
+                for (&[a, b, ..], (&gi, &gp)) in
+                    pair_cases.iter().zip(i_res.iter().zip(p_res.iter()))
+                {
+                    assert!(
+                        bits_match_nan_aware(gi, gp),
+                        "{label_i} ieee legacy_mul ({a:#010x}, {b:#010x}): {gi:#010x}, plain {gp:#010x}"
+                    );
+                }
+            }
+        }
+
         #[test]
         fn med3_bit2_matches_baseline_for_all_permutations_and_edge_cases() {
             let single_cases: Vec<[u32; 4]> = EDGE_F32.iter().map(|&a| [a, 0, 0, 0]).collect();
@@ -1131,6 +1296,28 @@ mod gpu {
 
             assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA must match baseline DXIL");
             assert_ne!(base_w32, nv_w32, "wave32 NVIDIA with LARP_HOST_FLOAT must emit optimized DXIL");
+        }
+
+        #[test]
+        fn ieee_mul_lowers_legacy_mul_identically_to_plain_mul() {
+            let legacy_mul = [vop2(0x07, 0, 2, vgpr(1))]; // v_mul_legacy_f32 v0, v1, v2
+            let plain_mul = [vop2(0x08, 0, 2, vgpr(1))]; // v_mul_f32 v0, v1, v2
+            let base_dxil = build_valu_cs(&legacy_mul).dxil;
+            let plain_dxil = build_valu_cs(&plain_mul).dxil;
+            assert_ne!(base_dxil, plain_dxil, "baseline v_mul_legacy_f32 must carry the zero guard");
+            let ieee_dxil = {
+                let prev = crate::emit::lower::set_test_ieee_mul(Some(true));
+                let _guard = ResetIeeeMul(prev);
+                build_valu_cs(&legacy_mul).dxil
+            };
+            assert_eq!(
+                ieee_dxil, plain_dxil,
+                "LARP_IEEE_MUL=1 must lower v_mul_legacy_f32 identically to plain v_mul_f32"
+            );
+            assert!(
+                ieee_dxil.len() < base_dxil.len(),
+                "LARP_IEEE_MUL=1 must shrink DXIL by dropping the zero guard"
+            );
         }
     }
 
@@ -1303,6 +1490,103 @@ mod gpu {
             assert_eq!(widened, 0, "{handles:?}");
             assert!(all_non_uniform(&handles), "{handles:?}");
         });
+    }
+
+    /// A loop each lane leaves on its own. It reads a dword of group memory and adds to another
+    /// one, like the slot ring of CS_Emit_Dynamic_Model_Skinned (ae0deeafe219c15c) at
+    /// 0x1c00-0x1c5c. The first round skips the loop's head, and a lane leaves when the dword it
+    /// read is below the one its add found.
+    fn slot_ring_loop() -> Vec<u32> {
+        let mut body = vec![
+            vop1(0x001, 5, 128), // v_mov_b32 v5, 0
+            0xBE8E_047E,         // s_mov_b64 s[14:15], exec
+            0xBE8C_047E,         // s_mov_b64 s[12:13], exec
+            0xBF82_0001,         // s_branch past the head
+            0x87FE_0C00,         // head: s_and_b64 exec, s[0:1], s[12:13]
+        ];
+        body.extend([0xD8D8_0014, 0x0600_0005]); // ds_read_b32 v6, v5 offset:20
+        body.extend([0xD880_0040, 0x0700_0005]); // ds_add_rtn_u32 v7, v5, v0 offset:64
+        let below = 0x7C00_0000 | 0xC1 << 17 | 7 << 9 | vgpr(6) as u32;
+        body.extend([
+            0xBF8C_C07F,             // s_waitcnt lgkmcnt(0)
+            below,                   // v_cmp_lt_u32 vcc, v6, v7
+            s_and_saveexec_vcc64(0), // s_and_saveexec_b64 s[0:1], vcc
+            0x8A8C_7E0C,             // s_andn2_b64 s[12:13], s[12:13], exec
+            0xBF85_FFF6,             // s_cbranch_scc1 head
+            0xBEFE_040E,             // s_mov_b64 exec, s[14:15]
+        ]);
+        body
+    }
+
+    /// [`slot_ring_loop`] in a group of 64 lanes with 68 bytes of group memory. With `emitted`,
+    /// `emit` builds it and tries its forms. Without, it is lowered once.
+    fn slot_ring(emitted: bool) -> HostShader {
+        let body = slot_ring_loop();
+        build_cs_full(&body, false, [64, 1, 1], true, emitted, None, 68, |_| {})
+    }
+
+    /// [`slot_ring_loop`] in a group of one console wave on a host of 32-lane waves. Lowered once
+    /// as two host waves, the loop keeps a barrier for each access inside it. `emit` takes the
+    /// program as lane pairs instead, so the group is one host wave and makes no LDS meeting.
+    #[test]
+    fn group_memory_in_a_loop_each_lane_leaves_on_its_own_takes_lane_pairs() {
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        lower::take_loop_barriers();
+        let split = slot_ring(false);
+        let kept = lower::take_loop_barriers();
+        let paired = slot_ring(true);
+        lower::TEST_HOST_WAVE32.set(was);
+        let meetings = split.lds_meetings;
+        assert!(kept, "split meetings {meetings:?}");
+        assert!(meetings[0] > 0, "split meetings {meetings:?}");
+        assert_eq!(paired.lds_meetings, [0, 0]);
+    }
+
+    /// A loop each lane leaves on its own whose test counts the lanes still going around below
+    /// each lane (`v_mbcnt` of `exec`). The lowest of them leaves each round, so console lanes
+    /// 0..31 are gone after 32 rounds and lanes 32..63 go around 32 more.
+    fn rank_loop() -> Vec<u32> {
+        let mut body = vec![
+            0xBE8E_047E, // s_mov_b64 s[14:15], exec
+            0xBE8C_047E, // s_mov_b64 s[12:13], exec
+            0xBF82_0001, // s_branch past the head
+            0x87FE_0C00, // head: s_and_b64 exec, s[0:1], s[12:13]
+        ];
+        body.extend([0xD765_0008, 126 | 128 << 9]); // v_mbcnt_lo_u32_b32 v8, exec_lo, 0
+        body.extend([0xD766_0008, 127 | 264 << 9]); // v_mbcnt_hi_u32_b32 v8, exec_hi, v8
+        let first = 0x7C00_0000 | 0xC2 << 17 | 8 << 9 | 128;
+        body.extend([
+            first,                   // v_cmp_eq_u32 vcc, 0, v8
+            s_and_saveexec_vcc64(0), // s_and_saveexec_b64 s[0:1], vcc
+            0x8A8C_7E0C,             // s_andn2_b64 s[12:13], s[12:13], exec
+            0xBF85_FFF7,             // s_cbranch_scc1 head
+            0xBEFE_040E,             // s_mov_b64 exec, s[14:15]
+        ]);
+        body
+    }
+
+    /// [`rank_loop`] in a group of one console wave on a host of 32-lane waves. Lowered once as
+    /// two host waves, the halves exchange their lane masks in the loop's test behind a group
+    /// barrier. `emit` takes the program as lane pairs instead.
+    #[test]
+    fn a_lane_count_in_a_loop_each_lane_leaves_on_its_own_takes_lane_pairs() {
+        let body = rank_loop();
+        let threads = [64, 1, 1];
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        lower::take_loop_barriers();
+        build_cs_full(&body, false, threads, true, false, None, 0, |l| {
+            assert_eq!(l.wave_size, Some(32))
+        });
+        let kept = lower::take_loop_barriers();
+        let emitted = build_cs_full(&body, false, threads, true, true, None, 0, |_| {});
+        lower::TEST_HOST_WAVE32.set(was);
+        let native = cs_native(&body, false, threads, true, None, 0);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let (paired, wave) =
+            super::super::lane_pairs(&no_container(), &native, &p).expect("lane pairs");
+        assert!(kept);
+        assert_eq!(wave, Some(32));
+        assert_eq!(emitted.dxil, paired.dxil);
     }
 
     /// A console mesh program of one wave of 32 lanes with a raw buffer view in its table (user
@@ -1824,6 +2108,57 @@ mod gpu {
             assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
+    }
+
+    /// `v_cvt_pkrtz_f16_f32` lowered via hardware `dx.op.legacyF32ToF16`
+    /// matches the software `f16_bits(f, true)` path bit for bit across zero,
+    /// signed zero, rounding boundaries, overflow, infinities, subnormals, and
+    /// quiet/signaling NaNs with multiple payloads on both the host GPU and WARP.
+    #[test]
+    fn hw_rtz_f16_matches_software_bit_for_bit() {
+        // VOP2: v_cvt_pkrtz_f16_f32 v0, v1, v2 (opcode 0x2f, vdst=0, vsrc1=2, src0=v1).
+        let body = [(0x2Fu32 << 25) | (2u32 << 9) | u32::from(vgpr(1))];
+        let sw_shader =
+            super::super::lower::with_host_hw_f16_rtz(false, || build_valu_cs(&body));
+        let hw_shader =
+            super::super::lower::with_host_hw_f16_rtz(true, || build_valu_cs(&body));
+        assert!(
+            hw_shader.dxil.len() < sw_shader.dxil.len(),
+            "hardware legacyF32ToF16 DXIL ({}) should be smaller than software ({})",
+            hw_shader.dxil.len(),
+            sw_shader.dxil.len()
+        );
+        // Pairs of `(v1, v2)` packed into `(lo_f16, hi_f16)` of `v0`.
+        let cases: &[[u32; 4]] = &[
+            [0x0000_0000, 0x8000_0000, 0, 0], // (+0.0, -0.0)
+            [0x3F80_0000, 0xBF80_0000, 0, 0], // (+1.0, -1.0)
+            [0x3F7F_FFFF, 0xBF7F_FFFF, 0, 0], // just below ±1.0 -> 0x3bff, 0xbbff (RTZ)
+            [0x477F_E000, 0xC77F_E000, 0, 0], // ±65504.0 -> 0x7bff, 0xfbff
+            [0x4780_0000, 0xC780_0000, 0, 0], // ±65536.0 overflow -> 0x7bff, 0xfbff (RTZ)
+            [0x7F80_0000, 0xFF80_0000, 0, 0], // (+Inf, -Inf) -> 0x7c00, 0xfc00
+            [0x3800_0000, 0x3380_0000, 0, 0], // f16 subnormals 2^-15 (0x0200), 2^-24 (0x0001)
+            [0x0000_0001, 0x8000_0001, 0, 0], // ±f32 denormals -> +0.0, -0.0
+            [0x7FC0_0000, 0xFFC0_0000, 0, 0], // canonical ±qNaN -> 0x7e00, 0xfe00
+            [0x7FD5_4000, 0xFFEA_A000, 0, 0], // ±qNaN with non-zero top payload bits
+            [0x7F80_2000, 0xFFBF_E000, 0, 0], // ±sNaN with top payload bits (must quiet + keep payload)
+            [0x7F80_0001, 0xFF80_0001, 0, 0], // ±sNaN with only low payload bits -> 0x7e00, 0xfe00
+        ];
+        let mut sw_results: Vec<(String, [u32; 4], u32)> = Vec::new();
+        run_cases(&sw_shader, cases, |backend, case, got| {
+            sw_results.push((backend.to_string(), case, got));
+        });
+        let mut idx = 0usize;
+        run_cases(&hw_shader, cases, |backend, case, got| {
+            let (ref sw_backend, sw_case, want) = sw_results[idx];
+            idx += 1;
+            assert_eq!(backend, sw_backend);
+            assert_eq!(case, sw_case);
+            assert_eq!(
+                got, want,
+                "{backend}: hw legacyF32ToF16 mismatch for ({:#010x}, {:#010x}): got {got:#010x}, want {want:#010x}",
+                case[0], case[1]
+            );
+        });
     }
 
     #[test]

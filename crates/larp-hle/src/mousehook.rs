@@ -77,10 +77,19 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
     }
 }
 
-/// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
+fn direct_camera_wanted(mnk_enabled: bool, mixed_forced: bool, env_val: Option<&str>) -> bool {
+    (mnk_enabled || mixed_forced) && parse_direct_camera(env_val)
+}
+
+/// Direct 1:1 mouse camera is on by default when mouse and keyboard or forced
+/// mixed-input (`LARP_MIXED_INPUT=1` / `LARP_STEAM_HAPTICS=1`) are active,
 /// unless opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`.
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled() && parse_direct_camera(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref())
+    direct_camera_wanted(
+        mouse::mnk_enabled(),
+        mouse::mixed_input_forced(),
+        std::env::var("LARP_MOUSE_CAMERA").ok().as_deref(),
+    )
 });
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
@@ -205,7 +214,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if !mouse::mouse_captured() {
+    if !mouse::camera_motion_active() {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
@@ -374,7 +383,7 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{direct_camera_wanted, parse_direct_camera};
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
@@ -389,5 +398,13 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn direct_camera_wanted_honors_forced_mixed_input_in_pad_mode() {
+        assert!(direct_camera_wanted(true, false, None));
+        assert!(!direct_camera_wanted(false, false, None));
+        assert!(direct_camera_wanted(false, true, None));
+        assert!(!direct_camera_wanted(false, true, Some("stick")));
     }
 }

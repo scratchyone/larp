@@ -36,7 +36,9 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Map** | `M` or `V` | View |
 | **Pause** | `Esc` or `P` | Menu |
 | **Larp Settings Menu** | **`F10`** | — |
-| **Larp Performance Overlay** | **`F9`** | — |
+| **Larp Performance Overlay** (cycles off → compact → detailed) | **`F9`** | — |
+| **One-frame GPU profile** (times every pass and shader of the next frame; table in the log and `logs/gpu-profile-latest.txt`) | **`F11`** (`LARP_GPU_PROFILE_KEY`) | — |
+| **Reload shader replacements** (puts added, changed and removed `shader-replace\<hash>.<stage>.dxil` files in use without a restart; also `F10` → Display → Shader replacements) | **`Ctrl + F9`** (`LARP_SHADER_RELOAD_KEY`) | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Controls profiles
@@ -86,15 +88,32 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
    - **Adaptive Triggers** (`LARP_DS_TRIGGERS=1`, default auto): byte-accurate PS5 trigger effects (`Weapon`, `Feedback`, `MultiFeedback`, `Slope`, `Vibration`, `MultiVibration`) on L2 & R2 over USB and Bluetooth. Active triggers are automatically released (`0x05`) and rumble motors stopped when the game exits so triggers do not stay stiff.
    - **R2 Vehicle Throttle Notch** & **PS5 Rumble Curve**: authentic PS5 70% R2 car throttle bump and PS5 dual-motor rumble split.
    - **Dynamic Light Bar**: follows the title's live PS5 light bar effects (e.g. flashing red/blue police lights) unless overridden via `LARP_DS_LIGHTBAR`.
-   - **USB Audio Haptics (`PadHaptics`)** (`LARP_DS_HAPTICS=1`, default auto): streams the title's `PadHaptics` submix to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint when connected over USB. Channels 1–2 are zeroed, so the **DualSense built-in speaker stays silent**.
+   - **USB Audio Haptics (`PadHaptics` + Fused Rumble)** (`LARP_DS_HAPTICS=1`, default auto): streams the title's native `PadHaptics` 48 kHz submix fused with synthesized `SetRumbleState` VCM waveforms (sidechain-ducked and soft-limited) to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint when connected over USB, while keeping HID rumble flags cleared so the controller hardware never mutes channels 3–4. Channels 1–2 are zeroed, so the **DualSense built-in speaker stays silent**. Make sure Windows Sound Settings has `"Speakers (DualSense Wireless Controller)"` enabled and unmuted.
    - **Capacitive Touchpad** (`LARP_DS_TOUCHPAD`, default `auto`/`on`, USB and Bluetooth): on the world map (build `1.0.2.1`), **1-finger drag** pans the map and **2-finger pinch** zooms smoothly around the center reticle; during gameplay, deliberate **4-direction 1-finger swipes** emit D-pad taps (up/down/left/right) with deadzone and duration filtering to ignore accidental thumb brushes. Set `LARP_DS_TOUCHPAD=map` for map pan/pinch only, `split` to also split right-half clicks to `Menu` (left half stays `View`), or `0`/`off` to disable capacitive gestures (physical click stays `View`).
    - **Not with `SDL3.dll`:** the trigger effects and the light bar are sent by larp's own HID reader, which only runs while pads are read through XInput. If `SDL3.dll` is in `Larp\bin\` (or in the folder `LARP_SDL_PATH` names) and starts, SDL becomes the pad source and reads the gamepads it recognizes, a DualSense included, and larp's HID reader is not started, so the triggers and light bar get nothing from the game. `play.log` tells which path is active: `host pads: from SDL <version> (<path>)` means SDL, while `PlayStation pad connected` and `PlayStation pad active: ...` mean the HID reader. To get them, remove or rename `SDL3.dll`, or point `$env:LARP_SDL_PATH` in `launch.ps1` at an empty folder. See #1083 for reading PlayStation pads over HID even with SDL present.
 5. **Optional Customization** (live in **`F10 → Controls → Pad`**, or via `Larp\bin\launch.ps1`):
    - **DualSense trigger intensity** (`LARP_DS_TRIGGER_STRENGTH`): scale adaptive trigger strength live between `Strong` (default), `Medium`, `Weak`, or `Off`
    - **DualSense light bar** (`LARP_DS_LIGHTBAR`): switch live between `Dynamic (game)`, `Off`, `Blue`, `Red`, `Amber`, `Magenta`, `White` (or set any `#RRGGBB` hex color in env)
    - **DualSense USB haptics & gain** (`LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`): toggle USB actuator haptics and adjust gain (`0` to `+14 dB`, default `+8 dB`) live in `F10 → Controls`
+   - `$env:LARP_HAPTICS_RUMBLE_MIX = '0.65'` (scale synthesized `SetRumbleState` waveform fusion into USB haptics; `'0'` for pure `PadHaptics` only)
+   - `$env:LARP_DS_RUMBLE_V1 = '1'` (legacy pre-2.24 DualSense firmware rumble emulation; default uses firmware >= 2.24 improved rumble)
+   - `$env:LARP_DS_HAPTICS_BT = '1'` (experimental Bluetooth HID report `0x32` 3 kHz haptics streaming when no USB endpoint is open)
    - `$env:LARP_DS_TRIGGER_RUMBLE = 'wall'` (use rigid wall instead of 28–80 Hz vibration for scalar trigger rumble fallback)
    - `$env:LARP_PROMPTS = 'xbox'` (if you prefer Xbox ABXY icons on a PlayStation pad)
+
+---
+
+## 2b. New Steam Controller (2026 / Triton) & Steam Deck — HD LRA Haptics + Mixed-Input Gyro/Trackpad
+
+Launch `larp.exe` through Steam with Steam Input enabled (presenting a standard Xbox controller + **Mouse** output on Gyro & Right Trackpad) and set:
+
+```powershell
+$env:LARP_STEAM_HAPTICS = '1'
+$env:LARP_PROMPTS = 'xbox'
+```
+
+- **Native HD LRA Haptics (`LARP_STEAM_HAPTICS=1`):** Opens Valve's vendor HID collection (`UsagePage 0xFF00`) in shared mode (`FILE_SHARE_READ | FILE_SHARE_WRITE`), coexisting with Steam Input while suppressing duplicate XInput rumble so Steam Input never fights the stream. Routes GTA VI's isolated 48 kHz `PadHaptics` submix fused with all 4 Xbox rumble motors (`low`, `high`, `left_trigger`, `right_trigger`) as native 8 kHz stereo PCM (`0x86`/`0x88` s16 over USB `28DE:1302`, G.711 mu-law over Proteus/Nereid 2.4 GHz Puck `28DE:1304`/`1305`), falling back automatically to 4-actuator `0x83` LFO-tone synthesis on Bluetooth LE (`28DE:1303`) or `0xEA` Feature Reports on Steam Deck (`28DE:1205`). Override any hardware PID with `LARP_STEAM_HID_PID`.
+- **Clean Mixed-Input Gyro & Trackpad (`LARP_MIXED_INPUT=auto|1|0`):** Auto-enabled alongside `LARP_STEAM_HAPTICS=1` (and active automatically in `auto` mode whenever pad + mouse deltas overlap). Routes Steam Input gyro/trackpad mouse deltas directly into GTA VI's 1:1 `LookInputBlock` camera hook (`LARP_MOUSE_CAMERA=direct`, additive with the right stick, zero deadzone), keeps the Windows cursor hidden across gyro/trackpad sweeps, and locks Xbox prompts cleanly (`LARP_PROMPTS=xbox`). Optional tuning: `LARP_GYRO_SENS`, `LARP_GYRO_SMOOTH_MS`, `LARP_GYRO_DEADZONE`.
 
 ---
 

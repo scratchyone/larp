@@ -47,6 +47,8 @@ pub fn run(
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    // Reloaded while the title runs: the key, the menu, or watching the folder.
+    larp_hle::modules::d3d12x::shader_reload::start();
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     // Keep an owner in this scope until the watchdog guard has joined its worker.
@@ -219,8 +221,11 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
-            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
+        let console_output = if series_s { (1920, 1080) } else { (3840, 2160) };
+        if res != console_output {
+            let legacy = if matches!(res, (3440, 1440) | (5120, 1440))
+                && larp_hle::modules::d3d12x::virtual_hud()
+            {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
@@ -230,11 +235,10 @@ pub fn run(
                 (3840, 2160)
             };
             // SAFETY: the mapped image is live and no title thread has started.
-            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
-            let _ = larp_core::NATIVE_OUTPUT.set(res);
-            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
-        } else {
-            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+            if unsafe { crate::hooks::native_output(&hash, image.base(), series_s, res, legacy)? } {
+                let _ = larp_core::NATIVE_OUTPUT.set(res);
+                println!("resolution     native output {}x{}", res.0, res.1);
+            }
         }
     } else if matches!(console, Console::SeriesS) {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
@@ -253,6 +257,7 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
+    crate::hooks::tint_lookup_exit(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
@@ -269,6 +274,7 @@ pub fn run(
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
     if larp_hle::modules::d3d12x::virtual_hud()
+        && crate::hud_virtual::stage_address().is_some()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
         && crate::hooks::frame_reset_for_hud(image.base(), &mode)
@@ -297,6 +303,9 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // A child entity gone from memory: skipped, not called (build 1.0.2.1).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::crashguard::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -311,6 +320,12 @@ pub fn run(
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
+    // As on the console, the host's screen stays on for the whole session
+    // (loading screens, pause menus, cutscenes); `LARP_KEEP_DISPLAY=0`
+    // leaves the host's screen timeout in control.
+    let _display_awake =
+        keep_display_on(std::env::var_os("LARP_KEEP_DISPLAY").as_deref())
+            .then(larp_gpu::power::acquire);
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
@@ -519,6 +534,9 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
     if crate::hooks::upscaler_mode(image.base(), &mode) {
+        // Apply title spatial denoiser patches only when DLSS is active, RR is ready, and enabled.
+        let rr_active = dlss::rr_available() && dlss::dlss_selected() && larp_hle::rr::asked();
+        apply_denoiser_patches(hash, image.base(), rr_active);
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it
@@ -779,6 +797,72 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
     }
 }
 
+/// Whether the host's screen is kept on for the title session: on unless
+/// `LARP_KEEP_DISPLAY` is set to `0` (read trimmed, as the other `LARP_`
+/// switches). Any value but `0` keeps the display on; an unrecognized one
+/// is said once.
+fn keep_display_on(env: Option<&std::ffi::OsStr>) -> bool {
+    let Some(value) = env else {
+        return true;
+    };
+    match value.to_str().map(str::trim) {
+        Some("0") => false,
+        _ => {
+            if !matches!(value.to_str().map(str::trim), Some("1")) {
+                tracing::warn!(
+                    value = ?value,
+                    "LARP_KEEP_DISPLAY: not 0 or 1, the display is kept on"
+                );
+            }
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod keep_display_tests {
+    use super::keep_display_on;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_display_is_kept_on_except_an_explicit_zero() {
+        assert!(keep_display_on(None));
+        assert!(keep_display_on(Some(OsStr::new("1"))));
+        assert!(!keep_display_on(Some(OsStr::new("0"))));
+        assert!(!keep_display_on(Some(OsStr::new("0 "))), "trimmed, as the others");
+        assert!(keep_display_on(Some(OsStr::new("on"))));
+    }
+}
+
+fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
+    let Some(build) = larp_game::identify(hash) else {
+        return;
+    };
+    let setting = std::env::var("LARP_DLSS_RR_DENOISERS")
+        .or_else(|_| std::env::var("LARP_TITLE_DENOISERS"))
+        .unwrap_or_default();
+    if setting.trim() == "1" && rr_active {
+        println!("dlss           Ray Reconstruction: title denoisers kept intact (LARP_DLSS_RR_DENOISERS/LARP_TITLE_DENOISERS=1)");
+    }
+    if !rr_active && !matches!(setting.trim(), "" | "1") {
+        println!("dlss           title denoisers kept intact: Ray Reconstruction is off, so LARP_DLSS_RR_DENOISERS/LARP_TITLE_DENOISERS={} is not applied", setting.trim());
+    }
+    let (why, lists) = build.select_denoiser_patches(&setting, rr_active);
+    let mut patched = 0usize;
+    for list in lists {
+        for p in list {
+            // SAFETY: checked `expect` bytes inside the mapped title image before title threads start.
+            match unsafe { larp_loader::patch(base + p.rva, p.expect, p.write) } {
+                Ok(()) => patched += 1,
+                Err(e) => tracing::warn!(patch = p.name, rva = format_args!("{:#x}", p.rva), "{why}: denoiser patch skipped: {e}"),
+            }
+        }
+    }
+    if patched > 0 {
+        println!("dlss           {why}: patched {patched} title denoiser filter(s)");
+    }
+}
+
 /// The prompt style `LARP_PROMPTS=auto` picks, once at start: key caps when
 /// mouse & keyboard is asked for (`LARP_CONTROLS=mnk`) or no controller is
 /// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
@@ -786,10 +870,12 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
 fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     use larp_hle::modules::gameinput::{self, mouse::ControlsMode};
     let mode = gameinput::mouse::controls_mode();
+    let steam_or_mixed =
+        gameinput::steam_haptics::enabled() || gameinput::mouse::mixed_input_forced();
     let style = pick_prompt_style(
         mode,
         gameinput::playstation_pad_present,
-        gameinput::xinput_pad_present,
+        || steam_or_mixed || gameinput::xinput_pad_present(),
     );
     tracing::info!(
         controls = match mode {
@@ -932,6 +1018,14 @@ mod prompt_style_tests {
         );
         assert_eq!(style, Some(Style::KeyCaps));
     }
+
+    #[test]
+    fn steam_controller_mixed_input_keeps_xbox_prompts_locked() {
+        // Steam Controller / mixed-input forces XInput-equivalent Xbox prompts even
+        // if the pad wakes up after launch; explicit LARP_PROMPTS=xbox always returns None.
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), None);
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || true), None);
+    }
 }
 
 /// The start options chosen in the settings menu (its own file beside the
@@ -946,7 +1040,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -958,6 +1052,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "keys" => Some("keys"),
             _ => None,
         }),
+        ("hdr", "LARP_HDR", |v| (v == "1").then_some("1")),
         ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),

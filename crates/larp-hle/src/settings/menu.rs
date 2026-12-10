@@ -12,7 +12,7 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
 
-use super::{Pick, QUEUED, State, file, save, share, state};
+use super::{Pick, QUEUED, State, file, share, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -202,9 +202,7 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     };
     let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     s.menu.values = Some(v);
-    if let Err(e) = save(&super::menu_path(&s.path), &text) {
-        println!("settings       menu: menu file not written ({e})");
-    }
+    super::saves::later(&super::menu_path(&s.path), text);
 }
 
 /// Whether the classic panel is shown: it is unless the menu file asks for the new look.
@@ -365,7 +363,15 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    input_on(s, held, pad_buttons, raw_vks)
+}
+
+/// [`input_with_state`] on `s`.
+fn input_on(s: &mut State, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let now = Instant::now();
+    if s.menu.values.is_none() {
+        s.menu.values = Some(super::menu_values(&s.path));
+    }
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
@@ -419,6 +425,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             })
             .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79));
         if let Some(vk) = key_vk {
+            super::extra::forget_controls();
             s.menu.rebind = None;
             mouse::set_capturing_rebind(false);
             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
@@ -497,6 +504,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
+            super::extra::forget_controls();
             show(s);
         }
         return true;
@@ -698,6 +706,7 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
 }
 
 fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
+    super::extra::forget_controls();
     let res = match row {
         ControlRow::Profile => {
             let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
@@ -879,10 +888,8 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
-    };
+    super::saves::later(&s.path, s.file.text());
+    let saved = format!("kept in {}", s.path.display());
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
@@ -1540,5 +1547,78 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod lag_tests {
+    use super::*;
+    use larp_game::settings::SETTINGS;
+
+    fn state_in(dir: &std::path::Path) -> State {
+        State {
+            path: dir.join("settings.ini"),
+            file: file::File::parse(&file::default_text()),
+            opts: SETTINGS
+                .iter()
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    fn press(s: &mut State, act: u32) {
+        input_on(s, act, 0, &[]);
+        input_on(s, 0, 0, &[]);
+    }
+
+    /// Moving through the menu (rows, tabs) reads no file and writes none:
+    /// the menu's own file is read once, and nothing is changed.
+    #[test]
+    fn keying_through_the_menu_reads_and_writes_no_file() {
+        let dir = std::env::temp_dir().join(format!("larp_menu_keys_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let menu_file = super::super::menu_path(&dir.join("settings.ini"));
+        std::fs::write(&menu_file, "style = new\nsee = 40\n").unwrap();
+        let mut s = state_in(&dir);
+
+        press(&mut s, TOGGLE);
+        assert!(s.menu.open);
+        // Gone from the disk: what the menu shows from it is what it read.
+        std::fs::remove_file(&menu_file).unwrap();
+        for act in [DOWN, DOWN, DOWN, NEXT_PAGE, DOWN, UP, NEXT_PAGE, NEXT_PAGE, DOWN, PREV_PAGE, UP, UP] {
+            press(&mut s, act);
+        }
+        assert!(!classic(&s));
+        assert_eq!(see(&s), 40);
+        press(&mut s, TOGGLE);
+        assert!(!s.menu.open);
+        assert!(super::super::saves::flush(Duration::from_secs(5)));
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(left.is_empty(), "written while moving through the menu: {left:?}");
+    }
+
+    /// A value changed is kept in the menu at once and in its file soon,
+    /// written by the saving thread rather than the one polling the input.
+    #[test]
+    fn a_changed_value_is_written_behind_the_input() {
+        let dir = std::env::temp_dir().join(format!("larp_menu_save_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = state_in(&dir);
+        s.menu.values = Some(Default::default());
+        for to in [30, 50, 60] {
+            set_see(&mut s, to);
+        }
+        assert_eq!(see(&s), 60);
+        assert!(super::super::saves::flush(Duration::from_secs(5)));
+        let text = std::fs::read_to_string(super::super::menu_path(&s.path)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(text, "see = 60\n");
     }
 }

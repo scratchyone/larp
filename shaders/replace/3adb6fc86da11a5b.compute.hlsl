@@ -86,9 +86,9 @@ RaytracingAccelerationStructure scene0 : register(t248, space1);
 // The host top level of structure view 1 (table at root parameter 1, dword 48; sites 2, 3).
 RaytracingAccelerationStructure scene1 : register(t249, space1);
 // The queries of sites 1, 2 and 3.
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _q1;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _q2;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _q3;
+static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q1;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q2;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q3;
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -743,7 +743,7 @@ void comp_main()
                                     {
                                         RayDesc _q1_ray = {float3(_1197, _1196, _1194), 0.0f, float3(_463, _474, _479), _q1_tmax};
                                         // site 1
-                                        _q1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, _q1_ray);
+                                        _q1.TraceRayInline(scene0, (RAY_FLAG_CULL_BACK_FACING_TRIANGLES) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _q1_ray);
                                     }
                                     // The body's accumulators, their values at E (0x7b0-0x878): v15 nearest bit-9 t, v24 its
                                     // instance, v26 least 0x1000 t, v31 0x800 instance + 1, v32 nearest 0x800 t, v35 nearest
@@ -1297,7 +1297,7 @@ void comp_main()
                                 {
                                     RayDesc _q2_ray = {float3(_660, _663, _666), 0.0f, float3(_463, _474, _479), 10000.0f};
                                     // site 2
-                                    _q2.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, _q2_ray);
+                                    _q2.TraceRayInline(scene1, (RAY_FLAG_FORCE_NON_OPAQUE) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _q2_ray);
                                 }
                                 // The body's accumulator v27, the nearest front face's t: 10000.0 at E.
                                 uint _6529 = 1176256512u;
@@ -1489,7 +1489,7 @@ void comp_main()
                                     {
                                         RayDesc _q3_ray = {float3(_660, _663, _666), 0.0f, float3(_463, _474, _479), 10000.0f};
                                         // site 3
-                                        _q3.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, _q3_ray);
+                                        _q3.TraceRayInline(scene1, (RAY_FLAG_FORCE_NON_OPAQUE) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _q3_ray);
                                     }
                                     // The body's accumulator v29, the nearest front face's t: 10000.0 at E.
                                     uint _9390 = 1176256512u;

@@ -39,6 +39,8 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// DLSS Ray Reconstruction (`larp_gpu::rr`): 0 off, 1 on.
+    RayReconstruction,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     HudPlacement,
@@ -46,6 +48,13 @@ pub enum Target {
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
+    /// How DLSS frame generation picks that count (`larp_gpu::dlssfg`
+    /// `ask_dynamic`): 0 fixed, 1 dynamic (DLSS 4.5 Dynamic Multi Frame
+    /// Generation, through Streamline).
+    FrameGenerationMode,
+    /// The frame rate dynamic frame generation aims for
+    /// (`larp_gpu::dlssfg` `ask_target_fps`): 0 the display's refresh rate.
+    FrameGenerationTarget,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
     /// The levels below the title's choice every streamed texture is asked
@@ -76,11 +85,14 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
+            Target::FrameGenerationMode => Some("dynamic where DLSS-G offers it, else fixed"),
+            Target::FrameGenerationTarget => Some("display refresh rate"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
@@ -98,10 +110,13 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
             | Target::FrameGeneration
+            | Target::FrameGenerationMode
+            | Target::FrameGenerationTarget
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
@@ -321,7 +336,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels. DLSS takes NVIDIA's newest model for each: preset M at performance, L at ultra performance, K at the others (LARP_DLSS_PRESET forces one). Changes apply live at the title's next frame reset.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -377,6 +392,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_HUD_SCALE"),
     },
     Setting {
+        key: "ray_reconstruction",
+        page: Page::Picture,
+        label: "Ray Reconstruction",
+        about: "DLSS Ray Reconstruction denoises ray-traced reflections and shadows in place of the title's own spatial filters using G-buffer guides. NVIDIA cards (requires nvngx_dlssd.dll).",
+        target: Target::RayReconstruction,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("title denoiser patches are applied once at startup"),
+        env: Some("LARP_DLSS_RR"),
+    },
+    Setting {
         key: "exposure",
         page: Page::Picture,
         label: "Exposure (EV)",
@@ -404,11 +429,46 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; 5x and 6x need an RTX 50 card and DLSS 310.6+; FSR and DittoSR make one). With dynamic DLSS frame generation this only switches it on, and is the count used where dynamic is not offered. Needs DLSS, FSR or DittoSR upscaling.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
+    },
+    Setting {
+        key: "frame_generation_mode",
+        page: Page::Picture,
+        label: "Frame generation mode",
+        about: "DLSS frame generation through Streamline (LARP_FG_BACKEND=streamline): dynamic lets DLSS 4.5 Dynamic Multi Frame Generation pick 2x to 6x frame by frame to reach the target frame rate (RTX 50, driver 595.41+); fixed always generates the count above. Where dynamic is not offered, fixed generates.",
+        target: Target::FrameGenerationMode,
+        choices: &[c("fixed", 0.0), c("dynamic", 1.0)],
+        when: When::Now,
+        env: Some("LARP_FG_MODE"),
+    },
+    Setting {
+        key: "frame_generation_target",
+        page: Page::Picture,
+        label: "Frame generation target",
+        about: "The frame rate dynamic frame generation aims for, 30 to 240 (LARP_FG_TARGET_FPS takes any whole number in that range). Display: the monitor's refresh rate; a target above it is lowered to it. Ignored while V-Sync is forced on in the driver (DLSS-G then aims at the refresh rate).",
+        target: Target::FrameGenerationTarget,
+        choices: &[
+            c("display", 0.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("45", 45.0),
+            c("50", 50.0),
+            c("60", 60.0),
+            c("72", 72.0),
+            c("90", 90.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("180", 180.0),
+            c("240", 240.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FG_TARGET_FPS"),
     },
     Setting {
         key: "frame_generator",

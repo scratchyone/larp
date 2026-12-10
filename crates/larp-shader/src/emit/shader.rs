@@ -224,6 +224,7 @@ pub const USER_ZERO: u32 = 0x10a;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    pub const MIN_PRECISION: u64 = 1 << 5;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
@@ -231,6 +232,7 @@ pub(crate) mod flags {
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    pub const NATIVE_16BIT: u64 = 1 << 23;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -433,12 +435,19 @@ impl Shader {
     /// then requires waves of 32 and declares half the console's threads, in one row (a
     /// width that is a multiple of the wave size, so the host fills its waves). A group of
     /// several console waves gets one dword of group memory, from which its host waves take
-    /// their console wave's number behind a group barrier of `mode` in the entry block.
+    /// their console wave's number behind a group barrier of `mode` in the entry block, and
+    /// can have no other group memory. A group of one console wave may have it: that group is
+    /// one host wave, which holds all of the wave's lanes.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let no_memory = self.lds_dwords == 0 && self.lds.is_none();
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 && (no_memory || g == 64) => g,
+            _ => {
+                return Err(
+                    "lane pairs: not a compute program of whole 64-lane waves, with group memory only in one wave",
+                );
+            }
         };
         let counter = if group > 64 {
             self.lds_dwords = 1;
@@ -802,12 +811,106 @@ impl Shader {
     }
 
     /// The finished container.
+    /// Leaves the pixel inputs the program never reads out of its signature so
+    /// an unread element no longer shares a row with a read one of another
+    /// interpolation mode (and so a cut mesh shader can drop it). Declared
+    /// channel counts (`cols`) of read elements are preserved: D3D12 mesh-to-
+    /// pixel signature linkage matches by semantic name/index and rejects
+    /// `CreatePipelineState` (`E_INVALIDARG`) when a pixel input's mask is
+    /// narrower than the mesh shader's output element.
+    fn drop_unread_inputs(&mut self) {
+        let keep: Vec<bool> = self
+            .inputs
+            .iter()
+            .map(|e| e.kind != 0 || e.usage != 0)
+            .collect();
+        if keep.contains(&false) {
+            let mut next = 0;
+            let ids: Vec<Option<u32>> = keep
+                .iter()
+                .map(|&k| {
+                    k.then(|| {
+                        next += 1;
+                        next - 1
+                    })
+                })
+                .collect();
+            self.m.move_signature_accesses(
+                &["dx.op.loadInput.", "dx.op.attributeAtVertex."],
+                |id, col| Some((ids[id as usize].expect("a read element"), col)),
+            );
+            let mut k = keep.iter();
+            self.inputs.retain(|_| *k.next().expect("one per element"));
+        }
+    }
+
+    /// A mesh program's vertex outputs cut to the pixel stage's inputs
+    /// (`super::translate_mesh_for`): an arbitrary output that stage does not
+    /// declare is left out, its stores with it, and one it declares at the
+    /// same row within the output's channels is cut to those channels. What
+    /// the pixel stage reads is written as before.
+    fn cut_outputs(&mut self, inputs: &[SigElement]) {
+        let cuts: Vec<Option<(u8, u8)>> = self
+            .outputs
+            .iter()
+            .map(|o| {
+                if o.kind != 0 {
+                    return Some((o.col, o.cols));
+                }
+                let i = inputs.iter().find(|i| {
+                    i.kind == 0 && i.index == o.index && i.name.eq_ignore_ascii_case(&o.name)
+                })?;
+                let within = i.row == o.row && i.col >= o.col && i.col + i.cols <= o.col + o.cols;
+                Some(if within { (i.col, i.cols) } else { (o.col, o.cols) })
+            })
+            .collect();
+        let mut next = 0;
+        let ids: Vec<Option<u32>> = cuts
+            .iter()
+            .map(|c| {
+                c.map(|_| {
+                    next += 1;
+                    next - 1
+                })
+            })
+            .collect();
+        let starts: Vec<u8> = self.outputs.iter().map(|o| o.col).collect();
+        self.m.move_signature_accesses(&["dx.op.storeVertexOutput."], |id, col| {
+            let (start, cols) = cuts[id as usize]?;
+            let at = starts[id as usize] + col;
+            (at >= start && at < start + cols).then(|| (ids[id as usize].expect("kept"), at - start))
+        });
+        let mut k = cuts.iter();
+        self.outputs.retain_mut(|o| {
+            let Some((start, cols)) = *k.next().expect("one per element") else {
+                return false;
+            };
+            o.usage = (o.usage << o.col >> start) & ((1 << cols) - 1);
+            o.col = start;
+            o.cols = cols;
+            true
+        });
+    }
+
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        if self.mesh.is_some()
+            && let Some(inputs) = super::pixel_inputs()
+        {
+            self.cut_outputs(&inputs);
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
+        self.m.preserve_fp_contraction = self.mesh.is_some()
+            || self.geometry.is_some()
+            || (!self.pixel && self.threads.is_none())
+            || self
+                .outputs
+                .iter()
+                .any(|o| o.name == "SV_Position" || o.name.starts_with("SV_Depth"));
+        self.m.is_compute = self.threads.is_some();
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
@@ -815,6 +918,7 @@ impl Shader {
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::MIN_PRECISION | flags::NATIVE_16BIT, used.native_16bit),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -824,6 +928,16 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+            if used.native_16bit {
+                self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+            }
+        } else if self.m.usage().native_16bit {
+            self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+        } else {
+            self.flags &= !(flags::MIN_PRECISION | flags::NATIVE_16BIT);
+        }
+        if self.pixel {
+            self.drop_unread_inputs();
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1170,6 +1284,9 @@ impl Shader {
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
         }
+        if self.flags & flags::NATIVE_16BIT != 0 {
+            features |= 0x4_0000;
+        }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
         }
@@ -1337,6 +1454,86 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn drop_unread_inputs_preserves_declared_width_for_mesh_linkage() {
+        let mut s = Shader::new(true);
+        s.inputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1011,
+            half: false,
+        });
+        s.inputs.push(SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(1),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        });
+        s.inputs.push(SigElement {
+            name: "COLOR".into(),
+            index: 1,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(2),
+            col: 0,
+            cols: 4,
+            usage: 0b0111,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        });
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let voidt = s.t.void;
+        let k0 = s.m.i32(0);
+        let k2 = s.m.i32(2);
+        let undef_i32 = s.m.undef(s.t.i32);
+        let c0 = s.m.i8(0);
+        let v = s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &[k2, k0, c0, undef_i32]);
+        for col in 0u8..4 {
+            let cc = s.m.i8(col);
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, voidt, 5, &[k0, k0, cc, v]);
+        }
+        s.m.terminate(b, Term::Ret);
+        let dxil = s.finish();
+        let c = crate::Container::parse(&dxil).expect("valid DXBC");
+        let isg1 = c.part(crate::FourCC::ISG1).expect("ISG1");
+        let count = u32::from_le_bytes(isg1.data[0..4].try_into().unwrap());
+        let base = u32::from_le_bytes(isg1.data[4..8].try_into().unwrap()) as usize;
+        // Unread TEXCOORD0 dropped; SV_Position + COLOR1 kept.
+        assert_eq!(count, 2);
+        // COLOR1 is row 1 in ISG1 (after SV_Position at row 0): Mask must stay 0b1111 (xyzw),
+        // Used mask stays 0b0111 (xyz).
+        let at = base + 32;
+        let mask = isg1.data[at + 24];
+        let used = isg1.data[at + 25];
+        assert_eq!(mask, 0b1111, "COLOR1 declared mask must stay xyzw for MS->PS linkage");
+        assert_eq!(used, 0b0111, "COLOR1 read mask must remain xyz");
     }
 }
 

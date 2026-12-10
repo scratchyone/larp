@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +74,54 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// The native type of host queue [`COMPUTE`] when true async compute is
+/// enabled (`LARP_ASYNC_COMPUTE`, default ON). Compute queues run compute
+/// command lists (`crate::allocators::COMPUTE`) whose barriers and commands
+/// are sanitized for compute-queue legality, with Direct-only operations
+/// routed cleanly to [`GRAPHICS`]. Setting `LARP_ASYNC_COMPUTE=0` (or
+/// `LARP_ONE_QUEUE=1`) falls back to `D3D12_COMMAND_LIST_TYPE_DIRECT`.
+pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+
+/// Whether host queue [`COMPUTE`] runs as a true `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// async compute queue. Disabled by `LARP_ASYNC_COMPUTE=0`, `LARP_ONE_QUEUE=1`,
+/// or synchronous `LARP_LATE=0` mode.
+pub(crate) fn async_compute() -> bool {
+    crate::perf_flags::async_compute() && !one() && crate::host::late()
+}
+
+/// The effective `D3D12_COMMAND_LIST_TYPE` used to create host queue [`COMPUTE`].
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute() {
+        COMPUTE_TYPE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
+
+/// The `crate::allocators` kind for command lists submitted to host queue `queue`.
+pub(crate) fn allocator_kind(queue: usize) -> usize {
+    if queue == COMPUTE && async_compute() {
+        crate::allocators::COMPUTE
+    } else {
+        crate::allocators::DIRECT
+    }
+}
+
+/// The `crate::allocators` kind for a title command list of D3D12 type `title_kind`
+/// (`2` = `D3D12_COMMAND_LIST_TYPE_COMPUTE`).
+pub(crate) fn allocator_kind_for_title(title_kind: u32) -> usize {
+    allocator_kind(for_kind(title_kind))
+}
+
+/// Pure helper for testing queue-type and allocator-kind selection given explicit flags.
+#[cfg(test)]
+pub(crate) fn select_compute_type(async_flag: bool, one_queue: bool, late_mode: bool) -> D3D12_COMMAND_LIST_TYPE {
+    if async_flag && !one_queue && late_mode {
+        COMPUTE_TYPE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -457,7 +499,29 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_one_queue;
+    use super::*;
+
+    #[test]
+    fn compute_queue_type_respects_kill_switches() {
+        assert_eq!(COMPUTE_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        assert_eq!(select_compute_type(true, false, true), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        assert_eq!(select_compute_type(false, false, true), D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert_eq!(select_compute_type(true, true, true), D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert_eq!(select_compute_type(true, false, false), D3D12_COMMAND_LIST_TYPE_DIRECT);
+    }
+
+    #[test]
+    fn allocator_kind_matches_queue_and_title_kind() {
+        assert_eq!(allocator_kind(GRAPHICS), crate::allocators::DIRECT);
+        assert_eq!(allocator_kind_for_title(0), crate::allocators::DIRECT);
+        if async_compute() {
+            assert_eq!(allocator_kind(COMPUTE), crate::allocators::COMPUTE);
+            assert_eq!(allocator_kind_for_title(2), crate::allocators::COMPUTE);
+        } else {
+            assert_eq!(allocator_kind(COMPUTE), crate::allocators::DIRECT);
+            assert_eq!(allocator_kind_for_title(2), crate::allocators::DIRECT);
+        }
+    }
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {

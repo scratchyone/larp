@@ -347,6 +347,15 @@ pub(super) struct Lowering {
     pub uint_buffer: Option<(u8, u32)>,
 }
 
+fn parse_classifier_uint(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn classifier_uint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_classifier_uint(std::env::var("LARP_CLASSIFIER_UINT").ok().as_deref()))
+}
+
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
@@ -363,7 +372,10 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+        // Disabled by default (#1860): breaks tiled shadows on NVIDIA RTX 50-series (Blackwell);
+        // opt-in via LARP_CLASSIFIER_UINT=1/true/yes/on (0/off/false/unset stays disabled).
+        uint_buffer: (classifier_uint()
+            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
     }
 }
@@ -782,6 +794,19 @@ mod tests {
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
     }
+    #[test]
+    fn classifier_uint_defaults_off_and_respects_zero() {
+        assert!(!parse_classifier_uint(None));
+        assert!(!parse_classifier_uint(Some("")));
+        assert!(!parse_classifier_uint(Some("0")));
+        assert!(!parse_classifier_uint(Some("false")));
+        assert!(!parse_classifier_uint(Some("off")));
+        assert!(parse_classifier_uint(Some("1")));
+        assert!(parse_classifier_uint(Some("true")));
+        assert!(parse_classifier_uint(Some("on")));
+        assert!(parse_classifier_uint(Some("YES")));
+        assert!(crate::SWITCHES.contains(&"LARP_CLASSIFIER_UINT"));
+    }
 
     #[test]
     fn scoped_and_core_sources_are_disjoint_and_unparsed_rules_stay_empty() {
@@ -790,7 +815,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 5);
+        assert_eq!(aux.len(), 13);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");

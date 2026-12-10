@@ -252,14 +252,32 @@ pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
-/// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
-/// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
-/// remain unused in this pool (Issues #7 & #14).
-pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
-    ui_pool_bytes_for_layout((3840, 2160), (w, h))
+/// Detours the title's spatial audio endpoint initializer
+/// (`larp_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
+/// default endpoint and fall back to a working spatial render endpoint.
+/// Call before the title runs.
+pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
+    let Some(spec) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init.as_ref()) else {
+        tracing::debug!("hook: none for this build (spatial audio fallback)");
+        return;
+    };
+    // SAFETY: `spec` is looked up by this image's BLAKE3 hash and no title
+    // thread runs yet.
+    match unsafe { larp_hle::spatial_fallback::install(base, spec) } {
+        Ok(()) => tracing::debug!(
+            "hook: spatial audio initializer at title+{:#x} hooked for COM diagnostics and endpoint fallback",
+            spec.init.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: spatial audio initializer at title+{:#x} not hooked: {e}",
+            spec.init.rva
+        ),
+    }
 }
 
+/// The 2 MiB-aligned pool for two legacy UI surfaces and two output targets
+/// in RGBA8 `SW_64KB_D_X` (128x128 pixels per 64 KiB tile). The title checks
+/// at `+0x247AF2D` that at most `0x1FFFFF` bytes remain unused.
 pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -> u32 {
     let surface_64k = |(width, height): (u32, u32)| -> u64 {
         u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(128)) * 65_536
@@ -334,10 +352,20 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
     code
 }
 
-/// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
-/// and pool together before changing the mapped image or starting title threads.
-pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
-    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
+/// Darner's native output profile (GPL-3.0-or-later): keep the output and
+/// legacy UI dimensions together on every settings copy. The title already
+/// lists its five console sizes; only other sizes replace its last mode.
+/// Verify the mode, scale and pool before starting title threads.
+/// Returns whether the profile was installed. On unknown builds, preserve
+/// the upstream fallback except for the two native ultrawide modes.
+pub unsafe fn native_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<bool> {
+    if hash != RETAIL_BUILD {
+        anyhow::ensure!(!matches!(output, (3440, 1440) | (5120, 1440)),
+            "unsupported build for native output");
+        tracing::warn!(hash, width = output.0, height = output.1,
+            "native output profile unavailable for this build; using the title's existing display modes");
+        return Ok(false);
+    }
     let mode = base + 0x0615_c100;
     let scale = base + 0x028f_1e7e;
     let (pool, stock_pool) = if series_s {
@@ -361,8 +389,10 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
         let jump = settings_copy_bytes()?;
         anyhow::ensure!((cave as *const [u8; SETTINGS_CAVE_LEN]).read_unaligned() == [0xcc; SETTINGS_CAVE_LEN], "unexpected settings padding");
         let mut new_mode = stock_mode;
-        new_mode[..4].copy_from_slice(&output.0.to_le_bytes());
-        new_mode[4..8].copy_from_slice(&output.1.to_le_bytes());
+        if !matches!(output, (1280, 720) | (1664, 936) | (1920, 1080) | (2560, 1440) | (3840, 2160)) {
+            new_mode[..4].copy_from_slice(&output.0.to_le_bytes());
+            new_mode[4..8].copy_from_slice(&output.1.to_le_bytes());
+        }
         let mut new_pool = stock_pool;
         new_pool[1..].copy_from_slice(&ui_pool_bytes_for_layout(legacy, output).to_le_bytes());
         larp_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
@@ -387,60 +417,81 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
             larp_loader::patch(pool, &stock_pool, &new_pool)?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
-/// pool sizes in the retail build when a custom output resolution is requested,
-/// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
-pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
-    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
-    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
+/// Lets the retail build's per-object tint lookup (`+0x50EB750`) give up
+/// when the object is not in the table. The title probes the table's
+/// 16-slot groups until it finds the key and never stops at an empty slot,
+/// so a missing key spins its render worker forever and no frame begins
+/// again. That happens when an object is still in a view's draw list after
+/// its entry was removed, as when the house repairs task completes. The
+/// probe's step to the next group (`+0x50EB9D1`) jumps to int3 padding
+/// (`+0x55E824D`), which returns through the function's own exit
+/// (`+0x50EB910`) if the group has an empty slot and steps on otherwise.
+/// The object then draws without its tint. Call before the title runs.
+pub fn tint_lookup_exit(blake3_hex: &str, base: usize) {
+    const STEP: usize = 0x050E_B9D1;
+    const CAVE: usize = 0x055E_824D;
+    const EXIT: usize = 0x050E_B910;
+    const LOOP: usize = 0x050E_B80F;
     if blake3_hex != RETAIL_BUILD {
         return;
     }
-    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
-    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
-        return;
-    }
-    let pool = ui_pool_bytes_for(w, h);
-    let bytes = pool.to_le_bytes();
-    let (rva, expected, replacement) = if series_s {
-        (
-            UI_POOL_S,
-            [0xB8, 0x00, 0x00, 0x20, 0x05],
-            [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
-    } else {
-        (
-            UI_POOL_X,
-            [0xB9, 0x00, 0x00, 0x00, 0x04],
-            [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
+    let rel = |from_end: usize, to: usize| ((to as i64 - from_end as i64) as i32).to_le_bytes();
+    let mut cave = vec![
+        0x4C, 0x8D, 0x1C, 0xC0, // lea r11, [rax + rax*8]
+        0x49, 0xC1, 0xE3, 0x04, // shl r11, 4
+        0xC4, 0xA1, 0x7A, 0x6F, 0x0C, 0x1A, // vmovdqu xmm1, [rdx + r11]
+        0xC5, 0x79, 0xD7, 0xD9, // vpmovmskb r11d, xmm1: one bit per empty (0x80) slot
+        0x45, 0x85, 0xDB, // test r11d, r11d
+        0x0F, 0x85, // jne EXIT
+    ];
+    cave.extend(rel(CAVE + cave.len() + 4, EXIT));
+    cave.extend([0xFF, 0xC0, 0xE9]); // inc eax; jmp LOOP
+    cave.extend(rel(CAVE + cave.len() + 4, LOOP));
+    let padding = vec![0xCC; cave.len()];
+    let mut step = vec![0xE9];
+    step.extend(rel(STEP + 5, CAVE));
+    step.extend([0x90, 0x90]);
+    let stock_step = [0xFF, 0xC0, 0xE9, 0x37, 0xFE, 0xFF, 0xFF]; // inc eax; jmp LOOP
+    // SAFETY: verified retail build hash, and no title code runs yet; both
+    // writes check the exact stock bytes first, and the padding is written
+    // before the jump into it.
+    let placed = unsafe {
+        larp_loader::patch(base + CAVE, &padding, &cave)
+            .and_then(|()| larp_loader::patch(base + STEP, &stock_step, &step))
     };
-    // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
-    match unsafe { larp_loader::patch(base + rva, &expected, &replacement) } {
-        Ok(()) => {
-            tracing::info!(
-                width = w,
-                height = h,
-                pool_mb = pool >> 20,
-                "hook: UI memory pool patched for custom resolution"
-            );
-            println!(
-                "resolution     UI memory pool adjusted to {} MiB for {w}x{h}",
-                pool >> 20
-            );
-        }
-        Err(e) => {
-            tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
-        }
+    match placed {
+        Ok(()) => tracing::info!("hook: tint lookup returns on a missing key"),
+        Err(e) => tracing::warn!("hook: tint lookup not patched: {e}"),
     }
 }
 
 #[cfg(test)]
 mod ui_pool_tests {
-    use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
+    use super::{SETTINGS_CAVE, native_output, settings_cave_bytes, ui_pool_bytes_for_layout};
+
+    #[test]
+    fn unknown_builds_skip_native_output_for_non_native_ultrawide_modes() {
+        for series_s in [false, true] {
+            for output in [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160), (1600, 900)] {
+                // SAFETY: the fallback returns before reading the image;
+                // a null base verifies that boundary.
+                let installed = unsafe { native_output("unknown", 0, series_s, output, (3840, 2160)) };
+                assert!(!installed.unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_builds_still_require_support_for_ultrawide_modes() {
+        for output in [(3440, 1440), (5120, 1440)] {
+            // SAFETY: an unsupported build is rejected before any image access.
+            let installed = unsafe { native_output("unknown", 0, false, output, (3840, 2160)) };
+            assert!(installed.is_err());
+        }
+    }
 
     #[test]
     fn settings_copy_reads_the_shared_hud_size() {
@@ -455,6 +506,7 @@ mod ui_pool_tests {
 
     #[test]
     fn ui_pool_matches_known_console_and_1440p_sizes() {
+        let ui_pool_bytes_for = |w, h| ui_pool_bytes_for_layout((3840, 2160), (w, h));
         assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
         assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact Darner 1440p)
         assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
@@ -2519,6 +2571,59 @@ pub fn settings(blake3_hex: &str, base: usize) {
         }
     }
     larp_hle::settings::hooked(m, live);
+}
+
+/// Holds the title's world LOD scale at the value the layer's `object_detail_distance`
+/// option asked for, in the image at `base`, if it is a build we have them
+/// for (`larp_game::hooks::LodScale`). The title's LOD start-up stores 1.0
+/// into it (+0x1df504d) and a subsystem init stores 0.0 (+0x5c7c855), and
+/// its per-frame consumer divides by it, so either would leave the setting
+/// ignored (or the distances infinite) for the rest of the session. The
+/// check runs inside the settings manager update's condition, which the
+/// title asks every frame in the world; when that is not hooked, a thread
+/// every half second instead. The metres global beside it (+0x6b520b0) is
+/// only written by the title's own settings apply and never clobbered, so
+/// the hold never writes it. Call before the title runs, after
+/// `settings`.
+pub fn lod_scale(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "the title's LOD start-up wins after it runs";
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
+        tracing::warn!("hook: none for this build (lod scale hold): {WITHOUT}");
+        return;
+    };
+    larp_hle::settings::lod_scale_at(base + r.scale);
+    if larp_hle::settings::live() {
+        return;
+    }
+    tracing::info!(
+        "settings: the update's condition is not watched: object detail distance held by a thread"
+    );
+    let started = std::thread::Builder::new().name("larp-lod".to_owned()).spawn(|| loop {
+        larp_hle::settings::lod_scale_once();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        tracing::warn!(
+            "settings: object detail distance is not held, its thread did not start: {error}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod lod_scale_tests {
+    use super::RETAIL_BUILD;
+
+    /// The two globals are where T0's sweep found every write and read of
+    /// them: the scale the LOD start-up resets and the metres the apply
+    /// makes of it.
+    #[test]
+    fn the_globals_are_where_the_title_keeps_them() {
+        let r = larp_game::hooks::hooks(RETAIL_BUILD)
+            .and_then(|h| h.lod_scale)
+            .expect("the build's entry");
+        assert_eq!(r.scale, 0x0a15_e200);
+        assert_eq!(r.metres, 0x06b5_20b0);
+    }
 }
 
 /// Holds the title's world LOD scale at the value the layer's `lod_scale`

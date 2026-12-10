@@ -170,6 +170,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
         first: Some("LARP_DISPLAY_MODE"),
     },
+    Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LARP_HDR") },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
     Start {
         key: "stream_budget",
@@ -225,12 +226,36 @@ fn controls_path() -> PathBuf {
     places.into_iter().find(|p| p.is_file()).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
 }
 
+/// `controls.ini`'s values as the menu last read them (where from, and
+/// each key's), so that a press in the menu reads no file: read when the
+/// menu opens ([`forget_controls`]) and kept as the menu writes it.
+type Controls = (PathBuf, std::collections::HashMap<String, String>);
+static CONTROLS: Mutex<Option<Controls>> = Mutex::new(None);
+
 fn controls_value(key: &str) -> Option<String> {
-    controls_value_at(&controls_path(), key)
+    let mut kept = CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+    controls_kept(&mut kept, controls_path).1.get(&key.to_ascii_lowercase()).cloned()
+}
+
+/// `kept`, read from the `controls.ini` at `path()` first if it is not.
+fn controls_kept(kept: &mut Option<Controls>, path: impl FnOnce() -> PathBuf) -> &Controls {
+    kept.get_or_insert_with(|| {
+        let path = path();
+        let text = std::fs::read(&path).map(|b| crate::modules::gameinput::mouse::decode_controls(&b)).unwrap_or_default();
+        let values = crate::modules::gameinput::mouse::parse_ini_text(&text);
+        (path, values)
+    })
+}
+
+/// Forgets what [`controls_value`] read: `controls.ini` is read again at
+/// the next look (the menu opened, or the mouse's own lines written).
+pub(super) fn forget_controls() {
+    *CONTROLS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// `key`'s value in the `controls.ini` at `path`, decoded as the game reads
 /// it (UTF-16 or a code page too).
+#[cfg(test)]
 fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
     controls_value_in(&crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path).ok()?), key)
 }
@@ -238,13 +263,28 @@ fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
 /// `key`'s value in a `controls.ini` text as the game reads it
 /// (`crate::modules::gameinput::mouse`): its last line, empty values and a
 /// byte order mark skipped.
+#[cfg(test)]
 fn controls_value_in(text: &str, key: &str) -> Option<String> {
     crate::modules::gameinput::mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
 }
 
 /// `key = to` in `controls.ini`, its other lines kept.
 fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
-    set_controls_value_at(&controls_path(), key, to)
+    let mut kept = CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+    let path = controls_kept(&mut kept, controls_path).0.clone();
+    let written = set_controls_value_at(&path, key, to);
+    match &written {
+        Ok(()) => {
+            if let Some((_, values)) = kept.as_mut() {
+                match to.trim() {
+                    "" => values.remove(&key.to_ascii_lowercase()),
+                    to => values.insert(key.to_ascii_lowercase(), to.to_owned()),
+                };
+            }
+        }
+        Err(_) => *kept = None,
+    }
+    written
 }
 
 /// `key = to` in the `controls.ini` at `path`, decoded as the game reads it
@@ -504,6 +544,8 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 /// run reads that file again. False if the new run could not be started.
 pub(super) fn restart() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
+    // The next start reads what the menu changed.
+    super::flush_saves();
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -667,6 +709,33 @@ mod tests {
         assert_eq!(from_bom.as_deref(), Some("1.5"));
     }
 
+    /// The menu reads controls.ini once, not at each press: what it kept
+    /// stands until it is told to forget it (the menu opened again).
+    #[test]
+    fn controls_ini_is_read_once_until_forgotten() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, "Sensitivity = 2\r\n").expect("the file written");
+        let mut kept = None;
+        let first = controls_kept(&mut kept, || path.clone()).1.get("sensitivity").cloned();
+        std::fs::write(&path, "sensitivity = 3\r\n").expect("the file written");
+        let mut reads = 0;
+        let again = controls_kept(&mut kept, || {
+            reads += 1;
+            path.clone()
+        })
+        .1
+        .get("sensitivity")
+        .cloned();
+        kept = None;
+        let after_forgetting = controls_kept(&mut kept, || path.clone()).1.get("sensitivity").cloned();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(first.as_deref(), Some("2"));
+        assert_eq!((again.as_deref(), reads), (Some("2"), 0));
+        assert_eq!(after_forgetting.as_deref(), Some("3"));
+    }
+
     /// A key on the first line of a controls.ini saved as UTF-8 with a byte
     /// order mark is changed in place, not written a second time at the end.
     #[test]
@@ -712,6 +781,17 @@ mod tests {
             );
             assert!(super::super::parse(setting, value).is_some(), "{key} must offer {value}");
         }
+    }
+
+    #[test]
+    fn hdr_is_a_persistent_start_option() {
+        let hdr = STARTS
+            .iter()
+            .find(|o| o.key == "hdr")
+            .expect("HDR start option");
+        assert_eq!(hdr.store, Store::Menu);
+        assert_eq!(hdr.values, OFF_ON);
+        assert_eq!(hdr.first, Some("LARP_HDR"));
     }
 
     /// Alt+Enter keeps the mode it switched to in the menu's file, the way

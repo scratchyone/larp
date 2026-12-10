@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -39,6 +39,49 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The title's frame-rate cap as its settings last had it, in frames a
+/// second (0: none seen, or no cap), and the interval the title last asked
+/// for. Both are read and written only with the clock locked, so that a
+/// change of one is never overwritten by what was computed before it.
+static CAP: AtomicU32 = AtomicU32::new(0);
+static ASKED_NS: AtomicU64 = AtomicU64::new(SIXTIETH.as_nanos() as u64);
+
+/// The interval to pace by: the cap's where there is one, else `asked`.
+/// After a change of the cap in a run, the title goes on asking for the
+/// interval it had (#3556).
+fn paced(asked: Duration, cap: u32) -> Duration {
+    match cap {
+        0 => asked,
+        fps => Duration::from_nanos(1_000_000_000 / u64::from(fps)),
+    }
+}
+
+/// [`paced`] with what is kept; the caller holds the clock's lock.
+fn current_interval() -> Duration {
+    let asked = Duration::from_nanos(ASKED_NS.load(Ordering::Relaxed));
+    paced(asked, CAP.load(Ordering::Relaxed))
+}
+
+/// The title's settings are about to be applied with this cap.
+pub fn set_cap(fps: u32) {
+    let mut clock = clock();
+    if CAP.swap(fps, Ordering::Relaxed) == fps {
+        return;
+    }
+    if let Some(c) = clock.as_mut() {
+        let interval = current_interval();
+        tracing::info!(?interval, "frame interval: the title's new cap");
+        restart(c, interval);
+    }
+}
+
+/// A new interval starts from now, after the last tick handed out.
+fn restart(c: &mut Clock, interval: Duration) {
+    c.first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+    c.start = Instant::now();
+    c.interval = interval;
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -54,17 +97,15 @@ pub(crate) extern "system" fn set_interval(
         us => Duration::from_micros(u64::from(us)),
     };
     tracing::info!(?interval, "frame interval: asked by the title");
-    // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
+    let mut clock = clock();
+    ASKED_NS.store(interval.as_nanos() as u64, Ordering::Relaxed);
+    let interval = current_interval();
+    let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
         interval,
-        first,
+        first: 0,
     });
+    restart(c, interval);
     S_OK
 }
 
@@ -99,7 +140,7 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: current_interval(),
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
@@ -148,10 +189,10 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_precise(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_precise(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -189,6 +230,90 @@ pub(crate) extern "system" fn wait(
     hr
 }
 
+/// Sleeps for `dur` with sub-millisecond accuracy on Windows using a cached
+/// thread-local `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` timer plus a short
+/// spin tail, avoiding 1–2 ms OS scheduler wake overshoot on frame-cap waits.
+fn sleep_precise(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + dur;
+    // Leave a tiny spin window so timer wake jitter does not overshoot the tick.
+    const SPIN_TAIL: Duration = Duration::from_micros(350);
+    if let Some(bulk) = dur.checked_sub(SPIN_TAIL) {
+        #[cfg(windows)]
+        {
+            if !sleep_high_res_timer(bulk) {
+                std::thread::sleep(bulk);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            std::thread::sleep(bulk);
+        }
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
+#[cfg(windows)]
+fn sleep_high_res_timer(dur: Duration) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+        SetWaitableTimer, WaitForSingleObject,
+    };
+
+    struct HighResTimer(HANDLE);
+    impl Drop for HighResTimer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: handle created by `CreateWaitableTimerExW` and owned by this TLS slot.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static TIMER: HighResTimer = {
+            // TIMER_ALL_ACCESS = 0x001F0003
+            const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+            // SAFETY: null security attributes and name; manual-reset=0, high-res flag.
+            let h = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            HighResTimer(h)
+        };
+    }
+
+    // Relative time in negative 100-nanosecond intervals.
+    let ticks_100ns = (dur.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+    let due_time = -ticks_100ns;
+    TIMER.with(|t| {
+        if t.0.is_null() {
+            return false;
+        }
+        // SAFETY: live thread-local waitable timer handle and valid `due_time` pointer.
+        let ok = unsafe {
+            SetWaitableTimer(t.0, &due_time, 0, None, std::ptr::null(), 0) != 0
+        };
+        if !ok {
+            return false;
+        }
+        // SAFETY: valid waitable timer handle.
+        unsafe { WaitForSingleObject(t.0, INFINITE) };
+        true
+    })
+}
+
 /// Device method: no statistics are kept, so none are returned.
 pub(crate) extern "system" fn statistics(
     _: This,
@@ -202,4 +327,46 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cap_paces_in_place_of_a_stale_interval() {
+        let sixtieth = SIXTIETH;
+        assert_eq!(paced(sixtieth, 30), Duration::from_nanos(33_333_333));
+        assert_eq!(paced(sixtieth, 40), Duration::from_millis(25));
+        // No cap seen: the title's own.
+        assert_eq!(paced(sixtieth, 0), sixtieth);
+    }
+
+    #[test]
+    fn the_clock_keeps_to_the_cap_and_to_the_title_without_one() {
+        let interval = || clock().as_ref().map(|c| c.interval);
+        // A cap seen before the clock is made by a wait.
+        set_cap(40);
+        next_tick(ORIGIN);
+        assert_eq!(interval(), Some(Duration::from_millis(25)));
+        // The title asking for another interval does not undo it.
+        set_interval(std::ptr::null_mut(), std::ptr::null_mut(), 33_333, 0, 0);
+        assert_eq!(interval(), Some(Duration::from_millis(25)));
+        // The cap taken away: the title's last interval again.
+        set_cap(0);
+        assert_eq!(interval(), Some(Duration::from_micros(33_333)));
+        *clock() = None;
+    }
+
+    #[test]
+    fn sleep_precise_handles_zero_and_short_durations() {
+        let t0 = Instant::now();
+        sleep_precise(Duration::ZERO);
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        let target = Duration::from_millis(2);
+        let t1 = Instant::now();
+        sleep_precise(target);
+        assert!(t1.elapsed() >= target);
+    }
 }

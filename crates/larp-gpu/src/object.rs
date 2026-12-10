@@ -76,6 +76,15 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Increments the reference count only if at least one reference remains.
+pub(crate) fn add_ref_alive(this: This) -> bool {
+    // SAFETY: `this` is a boxed object protected by a lookup table lock across release.
+    unsafe { &*this }
+        .refs
+        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| (n > 0).then_some(n + 1))
+        .is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
@@ -380,6 +389,10 @@ extern "system" fn missing<const KIND: usize, const SLOT: usize>() -> HRESULT {
     E_NOTIMPL
 }
 
+macro_rules! missing {
+    ($kind:ident; $($slot:literal)*) => { [$(missing::<$kind, $slot> as *const ()),*] };
+}
+
 /// The return address of whoever called our caller, as `+offset` into its
 /// module.
 #[inline(never)]
@@ -413,10 +426,6 @@ fn caller() -> String {
 /// Accepts and ignores (debug-only settings).
 pub(crate) extern "system" fn ignore() -> HRESULT {
     S_OK
-}
-
-macro_rules! missing {
-    ($kind:ident; $($slot:literal)*) => { [$(missing::<$kind, $slot> as *const ()),*] };
 }
 
 /// A table of `N` slots that log and fail; callers fill in what they have.

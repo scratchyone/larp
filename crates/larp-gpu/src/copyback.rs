@@ -231,8 +231,23 @@ pub(crate) fn behind(
     moved: &mut Vec<usize>,
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
+    let is_compute = last.is_compute();
     // The textures read through a buffer that the runs' lists wrote.
-    let kept = buffers::written(runs);
+    let mut kept = buffers::written(runs, is_compute);
+    if is_compute && !kept.is_empty() {
+        let mut deferred = Vec::new();
+        kept.retain(|item| {
+            if crate::barriers::is_compute_legal_texture(&item.1) {
+                true
+            } else {
+                deferred.push(item.clone());
+                false
+            }
+        });
+        if !deferred.is_empty() {
+            buffers::not_recorded(&deferred);
+        }
+    }
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
     if kept.is_empty() && buffer_copies.is_empty() {

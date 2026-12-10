@@ -10,6 +10,13 @@
 //! A crash leaves the old version or the new one, never a mix; leftovers
 //! are removed on sight. Deleting a container renames it away first.
 //!
+//! On Windows another program (a virus scanner, the search indexer, a sync
+//! tool) may hold a file of a save open for a moment, and while it does, its
+//! folder can't be renamed or removed. Those renames and removals are tried
+//! again for about a second in all; a leftover that still can't be removed
+//! is stepped past to a fresh name (`v<N>.<k>.new`, `<container>.<k>.gone`)
+//! and removed on sight later.
+//!
 //! Names are exact: a version's `manifest` holds the container's name, its
 //! display name and the blob names (blob `i` is the file `i`), so case,
 //! characters the host forbids, reserved device names and length never
@@ -186,6 +193,17 @@ fn version_number(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Whether `file` names a version being written: `v<N>.new`, or
+/// `v<N>.<k>.new` when an earlier one could not be removed.
+fn staging_name(file: &str) -> bool {
+    let Some(stem) = file.strip_suffix(".new") else { return false };
+    let stem = match stem.rsplit_once('.') {
+        Some((v, k)) if !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()) => v,
+        _ => stem,
+    };
+    version_number(stem).is_some()
+}
+
 /// VIctory's recovery rule: establish a readable version before pruning
 /// any older one. A broken newer directory keeps its number, not its priority.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
@@ -198,7 +216,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         if let Some(n) = version_number(&file) {
             highest = highest.max(n);
             if entry.file_type()?.is_dir() { committed.push(n); }
-        } else if file.strip_suffix(".new").and_then(version_number).is_some() {
+        } else if staging_name(&file) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -251,6 +269,108 @@ enum Source<'a> {
     Kept(PathBuf),
 }
 
+/// Link unchanged blobs first. Only the ones that could not be linked need
+/// room for another copy while the previous version is still committed.
+fn stage_kept(
+    staged: &Path,
+    blobs: &[(&str, Source<'_>)],
+    manifest_len: usize,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    free: impl FnOnce(&Path) -> u64,
+) -> std::io::Result<()> {
+    let mut needed = manifest_len as u64;
+    let mut copies = Vec::new();
+    for (i, (_, source)) in blobs.iter().enumerate() {
+        match source {
+            Source::Data(data) => needed = needed.saturating_add(data.len() as u64),
+            Source::Kept(from) => {
+                let to = staged.join(i.to_string());
+                if link(from, &to).is_err() {
+                    needed = needed.saturating_add(std::fs::metadata(from)?.len());
+                    copies.push((from, to));
+                }
+            }
+        }
+    }
+    if !copies.is_empty() && needed > free(staged) {
+        return Err(std::io::ErrorKind::StorageFull.into());
+    }
+    for (from, to) in copies {
+        std::fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
+/// Milliseconds to wait between tries of a rename or removal that another
+/// program is in the way of ([`held`]): about 1 s in all, shared by every
+/// try of one save or delete.
+const WAITS: [u64; 7] = [10, 20, 40, 80, 150, 300, 400];
+/// Names tried for a version being written, or a container being deleted,
+/// past leftovers that can't be removed.
+const SPARE_NAMES: u32 = 8;
+
+/// Whether `e` is what Windows gives while another program has a file in
+/// the way open: access denied (5), sharing violation (32) or lock
+/// violation (33). Virus scanners, the search indexer and sync tools open
+/// what was just written.
+fn held(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// The waits one save or delete has left for [`held`] files.
+struct Patience(std::slice::Iter<'static, u64>);
+
+impl Patience {
+    fn new() -> Self {
+        Patience(WAITS.iter())
+    }
+
+    /// `what`, tried again after the next wait while it fails [`held`] and
+    /// waits are left. Any other result is returned as it is.
+    fn retry<T>(&mut self, mut what: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+        loop {
+            match what() {
+                Err(e) if held(&e) => match self.0.next() {
+                    Some(&ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                    None => return Err(e),
+                },
+                done => return done,
+            }
+        }
+    }
+}
+
+/// An empty folder to write version `number` in: `v<N>.new`, or, when a
+/// leftover of that name stays [`held`], `v<N>.1.new` and so on, so that
+/// one stuck leftover does not fail every later save. [`current`] removes
+/// the leftovers later.
+fn staging(dir: &Path, number: u64, patience: &mut Patience) -> std::io::Result<PathBuf> {
+    let mut stuck = None;
+    for k in 0..SPARE_NAMES {
+        let staged = match k {
+            0 => dir.join(format!("v{number}.new")),
+            k => dir.join(format!("v{number}.{k}.new")),
+        };
+        if staged.exists() {
+            match patience.retry(|| std::fs::remove_dir_all(&staged)) {
+                Ok(()) => {}
+                Err(e) if held(&e) => {
+                    stuck = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        match std::fs::create_dir_all(&staged) {
+            Ok(()) => return Ok(staged),
+            // (Removed, but gone only once the last handle in it closes.)
+            Err(e) if held(&e) => stuck = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(stuck.unwrap_or_else(|| std::io::ErrorKind::AlreadyExists.into()))
+}
+
 /// Writes version `number` of the container in `dir` and commits it.
 fn commit(
     dir: &Path,
@@ -259,29 +379,71 @@ fn commit(
     display: &str,
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
-    let staged = dir.join(format!("v{number}.new"));
-    if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
-    }
-    std::fs::create_dir_all(&staged)?;
+    let mut patience = Patience::new();
+    let staged = staging(dir, number, &mut patience)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
         let mut file = std::fs::File::create(path)?;
         file.write_all(data)?;
         file.sync_all()
     };
+    let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
+    let manifest = manifest(name, display, &names);
+    stage_kept(
+        &staged, blobs, manifest.len(),
+        |from, to| std::fs::hard_link(from, to), storage::disk_free,
+    )?;
     for (i, (_, source)) in blobs.iter().enumerate() {
-        let path = staged.join(i.to_string());
-        match source {
-            Source::Data(data) => write(path, data)?,
-            // Files are never changed in place, so sharing one is safe.
-            Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| std::fs::copy(from, &path).map(drop))?,
+        if let Source::Data(data) = source {
+            write(staged.join(i.to_string()), data)?;
         }
     }
-    let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
-    write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    write(staged.join(MANIFEST), &manifest)?;
+    // Windows refuses the rename while any file in the folder is open.
+    let committed = dir.join(format!("v{number}"));
+    patience.retry(|| std::fs::rename(&staged, &committed))?;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn save_copy_fallback_checks_all_unlinked_blobs_before_writing() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-save-copy-{}-{unique}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let old = root.join("old");
+    std::fs::write(&old, b"keep").unwrap();
+    let blobs = [
+        ("new", Source::Data(b"123")),
+        ("first copy", Source::Kept(old.clone())),
+        ("linked", Source::Kept(old.clone())),
+        ("second copy", Source::Kept(old.clone())),
+    ];
+    let manifest_len = manifest("slot", "", &["new", "first copy", "linked", "second copy"]).len();
+    let link = |from: &Path, to: &Path| {
+        if to.ends_with("2") {
+            // Model a successful link even on filesystems without hard links.
+            std::fs::copy(from, to).map(drop)
+        } else {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    };
+    // The manifest, three new bytes and two four-byte copies need room.
+    // The successful link costs no additional blob data.
+    let needed = manifest_len as u64 + 3 + 4 + 4;
+    let staged = root.join("too-small");
+    std::fs::create_dir(&staged).unwrap();
+    let error = stage_kept(&staged, &blobs, manifest_len, link, |_| needed - 1).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    assert!(!staged.join("1").exists() && !staged.join("3").exists());
+    assert_eq!(std::fs::read(&old).unwrap(), b"keep");
+
+    let staged = root.join("fits");
+    std::fs::create_dir(&staged).unwrap();
+    stage_kept(&staged, &blobs, manifest_len, link, |_| needed).unwrap();
+    for i in 1..=3 {
+        assert_eq!(std::fs::read(staged.join(i.to_string())).unwrap(), b"keep");
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The containers under a provider's root, by exact name; containers in
@@ -614,13 +776,153 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         Ok(None) => return S_OK,
         Err(e) => return io_error(&dir, &e),
     }
-    let gone = dir.with_extension("gone");
-    let _ = std::fs::remove_dir_all(&gone);
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    // A leftover that stays held is stepped past; `containers` removes it
+    // later, as it does any `.gone` folder.
+    let mut patience = Patience::new();
+    let gone = (0..SPARE_NAMES)
+        .map(|k| match k {
+            0 => dir.with_extension("gone"),
+            k => dir.with_extension(format!("{k}.gone")),
+        })
+        .find(|gone| !patience.retry(|| std::fs::remove_dir_all(gone)).is_err_and(|e| held(&e)))
+        .unwrap_or_else(|| dir.with_extension("gone"));
+    if let Err(e) = patience.retry(|| std::fs::rename(&dir, &gone)) {
         return io_error(&dir, &e);
     }
     let _ = std::fs::remove_dir_all(&gone);
     S_OK
+}
+
+/// Only what another program holding a file gives is tried again, and only
+/// as long as the waits last; any other error is returned at once.
+#[cfg(test)]
+#[test]
+fn only_a_held_file_is_waited_for() {
+    let tries = |error: fn() -> std::io::Error| {
+        let mut calls = 0;
+        let result: std::io::Result<()> = Patience::new().retry(|| {
+            calls += 1;
+            Err(error())
+        });
+        assert!(result.is_err());
+        calls
+    };
+    assert_eq!(tries(|| std::io::ErrorKind::NotFound.into()), 1);
+    let sharing_violation = tries(|| std::io::Error::from_raw_os_error(32));
+    assert_eq!(sharing_violation, if cfg!(windows) { WAITS.len() + 1 } else { 1 });
+}
+
+/// The rename that commits a version waits out a file in it that another
+/// program (a virus scanner, the indexer) holds open for a moment. Before,
+/// the first refusal failed the save.
+#[cfg(all(test, windows))]
+#[test]
+fn the_rename_that_commits_a_save_waits_for_a_file_held_for_a_moment() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-held-rename-{}-{unique}", std::process::id()));
+    let (staged, committed) = (root.join("v1.new"), root.join("v1"));
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::write(staged.join("0"), b"data").unwrap();
+    // Open with no sharing, as a scanner or a backup tool may hold it.
+    let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(staged.join("0")).unwrap();
+    let refused = std::fs::rename(&staged, &committed);
+    let scanner = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(file);
+    });
+    let renamed = Patience::new().retry(|| std::fs::rename(&staged, &committed));
+    scanner.join().unwrap();
+    let data = std::fs::read(committed.join("0"));
+    let _ = std::fs::remove_dir_all(&root);
+    let refused = refused.expect_err("Windows refuses the rename while the file is open");
+    assert!(held(&refused), "{refused:?}");
+    renamed.unwrap();
+    assert_eq!(data.unwrap(), b"data");
+}
+
+/// A leftover version folder that can't be removed (a file in it stays
+/// held) does not fail the saves after it: the save is written beside it,
+/// and the leftover is removed once it is let go. Before, every save to the
+/// container failed while it was held.
+#[cfg(all(test, windows))]
+#[test]
+fn a_leftover_that_stays_held_does_not_fail_the_saves_after_it() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-held-leftover-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "slot");
+    commit(&dir, 1, "slot", "", &[("a", Source::Data(b"first"))]).unwrap();
+    let leftover = dir.join("v2.new");
+    std::fs::create_dir(&leftover).unwrap();
+    std::fs::write(leftover.join("0"), b"half").unwrap();
+    let c = Container { dir: dir.clone(), name: "slot".into() };
+    let save = |data: &[u8]| {
+        let changes = vec![("a".into(), Some(data.to_vec()))];
+        Update { dir: dir.clone(), name: "slot".into(), display: None, changes }.submit()
+    };
+    let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(leftover.join("0")).unwrap();
+    let held_save = (save(b"second"), read(&c, None), leftover.exists());
+    drop(file);
+    let next_save = (save(b"third"), read(&c, None), leftover.exists());
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(held_save, (S_OK, Ok(vec![("a".into(), b"second".to_vec())]), true));
+    assert_eq!(next_save, (S_OK, Ok(vec![("a".into(), b"third".to_vec())]), false));
+}
+
+/// A deleted container's folder that can't be removed does not fail the
+/// next delete of that container; it is removed once it is let go.
+#[cfg(all(test, windows))]
+#[test]
+fn a_deleted_container_that_stays_held_does_not_fail_the_next_delete() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-held-gone-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "slot");
+    commit(&dir, 1, "slot", "", &[("a", Source::Data(b"data"))]).unwrap();
+    let gone = dir.with_extension("gone");
+    std::fs::create_dir(&gone).unwrap();
+    std::fs::write(gone.join("0"), b"old").unwrap();
+    let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(gone.join("0")).unwrap();
+    let deleted = delete(&root, "slot");
+    let after = (current_named(&dir, "slot").ok().map(|v| v.is_none()), gone.exists());
+    drop(file);
+    let listed = containers(&root);
+    let gone_after = gone.exists();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(deleted, S_OK);
+    assert_eq!(after, (Some(true), true));
+    assert!(listed.is_empty(), "{listed:?}");
+    assert!(!gone_after);
+}
+
+/// Leftovers under the stepped names are recognised and removed on sight,
+/// like `v<N>.new` and `.gone`; other names are left alone.
+#[cfg(test)]
+#[test]
+fn leftovers_under_stepped_names_are_removed_later() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-stepped-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "slot");
+    commit(&dir, 1, "slot", "", &[("a", Source::Data(b"kept"))]).unwrap();
+    for name in ["v2.new", "v2.1.new", "v3.7.new", "v2.x.new", "v2.1.old", "notes.new"] {
+        std::fs::create_dir(dir.join(name)).unwrap();
+        std::fs::write(dir.join(name).join("0"), b"half").unwrap();
+    }
+    let gone = dir.with_extension("3.gone");
+    std::fs::create_dir(&gone).unwrap();
+    std::fs::write(gone.join("0"), b"old").unwrap();
+    let listed = containers(&root);
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    let gone_after = gone.exists();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(listed, [("slot".to_owned(), dir)]);
+    assert_eq!(left, ["notes.new", "v1", "v2.1.old", "v2.x.new"]);
+    assert!(!gone_after);
 }
 
 /// Reads the named blobs (all of them for `None`) of a container.

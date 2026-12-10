@@ -17,10 +17,12 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
+
+mod legacy;
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -74,6 +76,10 @@ fn build() -> &'static [u8; 32] {
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        // And whether RTZ f32-to-f16 conversions use hardware `legacyF32ToF16`.
+        hash.update(&[u8::from(larp_shader::emit::host_uses_hw_f16_rtz())]);
+        // And whether the host supports SM 6.2+ native 16-bit shader ops.
+        hash.update(&[u8::from(larp_shader::emit::host_native16())]);
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
@@ -96,7 +102,14 @@ fn build() -> &'static [u8; 32] {
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
+#[allow(dead_code)]
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_with_key(container).map(|(shader, _)| shader)
+}
+
+/// Like [`host_shader`], also returning the shader cache's 32-byte entry key
+/// so rolling PSO fallback indexes can recover the exact `VSH1` bytes in O(1).
+pub(crate) fn host_shader_with_key(container: &[u8]) -> Result<(HostShader, Option<[u8; 32]>), String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
     translation(container, "shader.dxil", translate)
 }
@@ -104,16 +117,173 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
+#[allow(dead_code)]
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_quad_masked_with_key(container).map(|(shader, _)| shader)
+}
+
+/// Like [`host_shader_quad_masked`], also returning its 32-byte shader cache key.
+pub(crate) fn host_shader_quad_masked_with_key(
+    container: &[u8],
+) -> Result<(HostShader, Option<[u8; 32]>), String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// Returns `true` if the current-gen `VSH1` shader entry is already present on
+/// disk in `shaders/` (O(1) `is_file()` check, zero CPU translation).
+pub(crate) fn has_current_cached(container: &[u8], quad: bool) -> bool {
+    let Some(cache) = CACHE.get() else {
+        return false;
+    };
+    let id = if quad { "shader-quad-mask.dxil" } else { "shader.dxil" };
+    has_current_cached_in(
+        cache,
+        id,
+        build(),
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::differs_by_diagnostics(container),
+        &larp_shader::emit::rules_for(container),
+        container,
+    )
+}
+
+pub(crate) fn has_current_cached_in(
+    cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+) -> bool {
+    let key = cache_key_for(id, build, wave32, diagnostics, rules, container);
+    cache.path_for_bytes(key).is_file()
+}
+
+/// Loads a previously cached `VSH1` [`HostShader`] directly by its 32-byte
+/// `larp_pipeline::CacheKey` without invoking the translator.
+pub(crate) fn load_by_key(key: &[u8; 32]) -> Option<HostShader> {
+    let cache = CACHE.get()?;
+    load_by_key_in(cache, key)
+}
+
+pub(crate) fn load_by_key_in(cache: &Cache, key: &[u8; 32]) -> Option<HostShader> {
+    let path = cache.path_for_bytes(*key);
+    std::fs::read(&path).ok().and_then(|b| decode(&b))
+}
+
+/// Computes the `larp_pipeline::CacheKey` for a given `shader_cache` lookup
+/// without running the converter.
+pub(crate) fn cache_key_for(
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(id.as_bytes());
+    h.update(&[0]);
+    h.update(&2u32.to_le_bytes());
+    h.update(build);
+    h.update(&[u8::from(wave32), u8::from(diagnostics)]);
+    h.update(rules);
+    h.update(container);
+    *h.finalize().as_bytes()
+}
+
+pub(crate) fn lookup_with_build_in(
+    cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+) -> Option<(HostShader, [u8; 32])> {
+    let key = cache_key_for(id, build, wave32, diagnostics, rules, container);
+    let shader = load_by_key_in(cache, &key)?;
+    Some((shader, key))
+}
+
+/// O(1) probe for an existing legacy `95bc573` / `bb09b20` translated shader
+/// entry in the on-disk `shaders/` cache (zero directory scanning, zero
+/// re-translation). Used on the first jump from `95bc573` to Stage 2 so
+/// existing `.plib` PSOs can serve immediately as rolling fallbacks.
+pub(crate) fn legacy_95bc573_host_shader(
+    container: &[u8],
+    quad: bool,
+) -> Option<(HostShader, [u8; 32])> {
+    let cache = CACHE.get()?;
+    static BUILDS: OnceLock<Vec<[u8; 32]>> = OnceLock::new();
+    let builds = BUILDS.get_or_init(legacy::legacy_95bc573_builds);
+    let id = if quad { "shader-quad-mask.dxil" } else { "shader.dxil" };
+    let wave32 = larp_shader::emit::host_uses_wave32();
+    let rules = larp_shader::emit::rules_for(container);
+    probe_legacy_host_shader_in(cache, builds, id, wave32, &rules, container)
+}
+
+pub(crate) fn probe_legacy_host_shader_in(
+    cache: &Cache,
+    builds: &[[u8; 32]],
+    id: &'static str,
+    wave32: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+) -> Option<(HostShader, [u8; 32])> {
+    let zero_rules = [0u8; 32];
+    for build in builds {
+        // Check non-diagnostics entry first (covers plain release bin-95bc573 / bin-d356c7d
+        // and every shader where diagnostics does not alter emitted DXIL).
+        if let Some(hit) = lookup_with_build_in(cache, id, build, wave32, false, rules, container) {
+            return Some(hit);
+        }
+        // Also check diagnostics=true unconditionally on miss (covers jumping from a
+        // `--features diagnostics` cache like bin-129bd95/bin-bb09b20 even from a plain build).
+        if let Some(hit) = lookup_with_build_in(cache, id, build, wave32, true, rules, container) {
+            return Some(hit);
+        }
+        // If a `by_hash.rs` lowering rule was added after 95bc573 (e.g. `uint_buffer`),
+        // its 95bc573 cache entry used `[0u8; 32]` rules — probe that fallback too.
+        if *rules != zero_rules {
+            if let Some(hit) = lookup_with_build_in(cache, id, build, wave32, false, &zero_rules, container) {
+                return Some(hit);
+            }
+            if let Some(hit) = lookup_with_build_in(cache, id, build, wave32, true, &zero_rules, container) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub(crate) fn store_for_test(cache: &Cache, key: [u8; 32], shader: &HostShader) {
+    let path = cache.path_for_bytes(key);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&path, encode(shader)).unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn legacy_95bc573_build_for_test(
+    loop_limit: u32,
+    view_heap_limit: u32,
+    view_title_limit: u32,
+    wave32: bool,
+    shader_opt: u32,
+) -> [u8; 32] {
+    legacy::compute_95bc573_build(loop_limit, view_heap_limit, view_title_limit, wave32, |_| None, shader_opt)
 }
 
 fn translation(
     container: &[u8],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+) -> Result<(HostShader, Option<[u8; 32]>), String> {
     match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -124,8 +294,9 @@ fn translation(
             &larp_shader::emit::rules_for(container),
             container,
             translate,
-        ),
-        None => translate(container),
+        )
+        .map(|(shader, key)| (shader, Some(key))),
+        None => translate(container).map(|shader| (shader, None)),
     }
 }
 
@@ -174,7 +345,7 @@ fn cached(
     rules: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+) -> Result<(HostShader, [u8; 32]), String> {
     let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
@@ -182,9 +353,10 @@ fn cached(
         translate,
         ran: AtomicBool::new(false),
     };
+    let expected_key = CacheKey::new(&converter, &input);
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
+        let (path, key) = cache
+            .get_or_convert_with_key(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
         let read = {
             let _zone = larp_tracy::zone!("shader cache: read");
@@ -198,13 +370,13 @@ fn cached(
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
+            return Ok((shader, *key.as_bytes()));
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    (converter.translate)(container).map(|shader| (shader, *expected_key.as_bytes()))
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -451,6 +623,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
             translate,
         )
         .expect("load shader translation")
+        .0
     };
 
     let before = counts();
@@ -516,7 +689,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
                 Ok(stub(tag))
             })
             .expect("cached lookup");
-            assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
+            assert_eq!(got.0.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
         }
         misses.load(Ordering::Relaxed)
     };

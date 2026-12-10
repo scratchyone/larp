@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod crashguard;
 pub mod firstperson;
 mod host;
 pub mod mousehook;
@@ -49,6 +50,7 @@ pub use larp_gpu::cardzones;
 pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::mfg;
+pub use larp_gpu::rr;
 pub use larp_gpu::ffx;
 pub use larp_gpu::fsr;
 pub use larp_gpu::sharpen;
@@ -75,6 +77,7 @@ pub use larp_gpu::streamed;
 pub use larp_gpu::tablefill;
 pub use larp_gpu::texevents;
 pub use larp_gpu::wcheap;
+pub use larp_gpu::pipeline::run_blob_compiler;
 
 use larp_loader::{ImportResolver, Provenance, Resolution};
 use larp_pe::ImportSymbol;

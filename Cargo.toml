@@ -83,3 +83,13 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# Permanent thin larp.exe host stub: minimal no_std PE32+ (~15 KiB code +
+# embedded HiDPI icon) so it never needs to be rebuilt across engine updates.
+[profile.stub]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -16,19 +16,26 @@
 //! that group's two channels into a ring; a thread of ours plays the ring on
 //! channels 3 and 4 (the actuators) of the controller's 4-channel USB audio
 //! endpoint, "Speakers (DualSense Wireless Controller)", through WASAPI in
-//! shared mode. Channels 1 and 2 (the pad's speaker) stay silent. When the
-//! group has nothing to play the title skips it, and the endpoint plays
-//! silence.
+//! shared mode. Channels 1 and 2 (the pad's speaker) stay silent. While USB
+//! audio haptics is streaming, `playstation.rs` keeps HID rumble emulation
+//! bits cleared (otherwise the controller hardware mutes USB channels 3–4),
+//! and `SetRumbleState(low, high)` is fused directly into the 48 kHz stereo
+//! actuator stream via [`RumbleSynth`] with sidechain ducking and a smooth
+//! soft-knee limiter (`LARP_HAPTICS_RUMBLE_MIX`, default `0.65`; `0` for pure
+//! `PadHaptics` only).
 //!
 //! Gain: the title's audio settings give haptics +14 dB on PC with a PS5
 //! controller (`Haptics_PC_With_PS5_Controller_Gain`, our case: Windows
 //! audio to the controller) and +20 dB on the PS5 (`Haptics_PS5_Gain`); the
 //! Xbox build applies neither. The default is +8 dB: in play the group peaks
-//! around -5 dBFS, so +14 clips the loudest events, and +8 felt right on a
-//! wired pad. `LARP_HAPTICS_GAIN_DB` overrides it. `LARP_HAPTICS_LOG=1`
-//! logs the group's state once and the levels and frame counts every few
-//! seconds.
+//! around -5 dBFS, and the soft-knee limiter keeps loud transients clean
+//! without hard clipping. `LARP_HAPTICS_GAIN_DB` overrides it.
+//! `LARP_HAPTICS_LOG=1` logs the group's state once and the levels and frame
+//! counts every few seconds. `LARP_DS_HAPTICS_BT=1` enables experimental
+//! 3 kHz Bluetooth HID report `0x32` haptics streaming when no USB endpoint is
+//! open.
 
+use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
@@ -66,18 +73,30 @@ const RING: usize = 4096;
 /// Most frames kept waiting for the player (~43 ms).
 const BACKLOG: usize = 2048;
 const DEFAULT_GAIN_DB: f32 = 8.0;
+const DEFAULT_RUMBLE_MIX: f32 = 0.65;
+const LIMITER_KNEE: f32 = 0.75;
+const LIMITER_HEADROOM: f32 = 1.0 - LIMITER_KNEE;
+/// Stereo frames per Bluetooth 0x32 packet (32 frames @ 3 kHz = 512 frames @ 48 kHz = 10.67 ms).
+pub(super) const BT_PACKET_FRAMES: usize = 32;
+const BT_DECIMATE_FACTOR: usize = 16;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
+static DS_WANTED: AtomicBool = AtomicBool::new(false);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
+static STREAMING: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
+/// Synthesized rumble mix level (`0.0..=1.5`), as f32 bits.
+static RUMBLE_MIX: AtomicU32 = AtomicU32::new(0);
+/// Latest `SetRumbleState` main motor levels packed as `(low_u16 << 16) | high_u16`.
+static RUMBLE_LEVELS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HapticsSetting {
@@ -108,6 +127,336 @@ fn parse_haptics_setting(raw: Option<&str>) -> HapticsSetting {
         return HapticsSetting::ForceOn;
     }
     HapticsSetting::Auto
+}
+
+fn parse_rumble_mix(raw: Option<&str>) -> f32 {
+    let Some(val) = raw.map(str::trim) else {
+        return DEFAULT_RUMBLE_MIX;
+    };
+    if val.is_empty() {
+        return DEFAULT_RUMBLE_MIX;
+    }
+    if val == "0"
+        || val.eq_ignore_ascii_case("off")
+        || val.eq_ignore_ascii_case("false")
+        || val.eq_ignore_ascii_case("no")
+    {
+        return 0.0;
+    }
+    val.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map_or(DEFAULT_RUMBLE_MIX, |v| v.clamp(0.0, 1.5))
+}
+
+fn rumble_mix_from_env() -> f32 {
+    parse_rumble_mix(std::env::var("LARP_HAPTICS_RUMBLE_MIX").ok().as_deref())
+}
+
+/// Shared `LARP_HAPTICS_RUMBLE_MIX` scalar (used by both DualSense and Steam Controller haptics).
+pub(super) fn rumble_mix() -> f32 {
+    rumble_mix_from_env()
+}
+
+/// Experimental Bluetooth report `0x32` haptics streaming (`LARP_DS_HAPTICS_BT=1`, default off).
+pub(super) fn bt_enabled() -> bool {
+    super::playstation::env_flag("LARP_DS_HAPTICS_BT")
+}
+
+/// Whether the USB 4-channel WASAPI DualSense haptics stream is currently active.
+/// When true, `playstation.rs` keeps HID rumble emulation flags off so DualSense
+/// hardware does not mute channels 3 and 4.
+pub(super) fn is_streaming() -> bool {
+    STREAMING.load(Ordering::Acquire)
+}
+
+/// Records the title's latest `SetRumbleState(low, high)` main-motor levels for
+/// lock-free waveform fusion into the DualSense audio haptics stream.
+pub(super) fn set_rumble(low: f32, high: f32) {
+    let pack = |v: f32| {
+        if v.is_finite() {
+            (v.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16
+        } else {
+            0
+        }
+    };
+    let packed = (u32::from(pack(low)) << 16) | u32::from(pack(high));
+    RUMBLE_LEVELS.store(packed, Ordering::Relaxed);
+}
+
+fn current_rumble() -> (f32, f32) {
+    let packed = RUMBLE_LEVELS.load(Ordering::Relaxed);
+    let low = f32::from((packed >> 16) as u16) / f32::from(u16::MAX);
+    let high = f32::from((packed & 0xFFFF) as u16) / f32::from(u16::MAX);
+    (low, high)
+}
+
+/// C1-continuous soft-knee limiter: transparent for `|x| <= 0.75`, smoothly
+/// saturating asymptotically into `(-1.0, 1.0)` above the knee to prevent
+/// flat-top clipping buzz on DualSense VCM actuators.
+pub(super) fn soft_limit(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let a = x.abs();
+    if a <= LIMITER_KNEE {
+        x
+    } else {
+        let y = LIMITER_KNEE + LIMITER_HEADROOM * ((a - LIMITER_KNEE) / LIMITER_HEADROOM).tanh();
+        y.copysign(x)
+    }
+}
+
+/// Synthesizes band-limited stereo DualSense VCM waveforms from scalar Xbox
+/// `SetRumbleState(low, high)` levels so standard rumble and native `PadHaptics`
+/// play simultaneously without toggling the DualSense's mutually-exclusive HID
+/// rumble mux.
+pub(super) struct RumbleSynth {
+    phase_low: f32,
+    phase_high: f32,
+    phase_high2: f32,
+    env_low: f32,
+    env_high: f32,
+    pad_env: f32,
+}
+
+impl RumbleSynth {
+    pub(super) fn new() -> Self {
+        Self {
+            phase_low: 0.0,
+            phase_high: 0.0,
+            phase_high2: 0.0,
+            env_low: 0.0,
+            env_high: 0.0,
+            pad_env: 0.0,
+        }
+    }
+
+    pub(super) fn is_active(&self, target_low: f32, target_high: f32, mix: f32) -> bool {
+        mix > 0.0
+            && (target_low > 0.0
+                || target_high > 0.0
+                || self.env_low >= 1e-4
+                || self.env_high >= 1e-4)
+    }
+
+    /// Mixes one stereo 48 kHz `PadHaptics` frame (before `pad_gain`) with
+    /// synthesized rumble and applies [`soft_limit`].
+    pub(super) fn process_frame(
+        &mut self,
+        pad: [f32; 2],
+        pad_gain: f32,
+        target_low: f32,
+        target_high: f32,
+        mix: f32,
+    ) -> [f32; 2] {
+        // 1-pole smoothing coefficients at 48 kHz: ~4 ms attack, ~18 ms release.
+        const ATTACK: f32 = 0.005_195;
+        const RELEASE: f32 = 0.001_157;
+        const PAD_ATTACK: f32 = 0.010_363;
+        const PAD_RELEASE: f32 = 0.000_417;
+
+        let c_low = if target_low > self.env_low {
+            ATTACK
+        } else {
+            RELEASE
+        };
+        let c_high = if target_high > self.env_high {
+            ATTACK
+        } else {
+            RELEASE
+        };
+        self.env_low += (target_low - self.env_low) * c_low;
+        self.env_high += (target_high - self.env_high) * c_high;
+        if self.env_low < 1e-5 && target_low == 0.0 {
+            self.env_low = 0.0;
+        }
+        if self.env_high < 1e-5 && target_high == 0.0 {
+            self.env_high = 0.0;
+        }
+
+        let pad_l = pad[0] * pad_gain;
+        let pad_r = pad[1] * pad_gain;
+        let pad_mag = pad_l.abs().max(pad_r.abs());
+        let c_pad = if pad_mag > self.pad_env {
+            PAD_ATTACK
+        } else {
+            PAD_RELEASE
+        };
+        self.pad_env += (pad_mag - self.pad_env) * c_pad;
+
+        if mix <= 0.0 || (self.env_low < 1e-4 && self.env_high < 1e-4) {
+            return [soft_limit(pad_l), soft_limit(pad_r)];
+        }
+
+        // Duck synthesized rumble down to 35% when native PadHaptics is already strong
+        // so authored PS5 haptic transients remain crisp and un-muddied.
+        let duck = 1.0 - 0.65 * (self.pad_env / 0.35).clamp(0.0, 1.0);
+        let inv_rate = 1.0 / RATE as f32;
+
+        // Low-frequency actuator carrier (52..68 Hz warm body + 2nd harmonic).
+        let f_low = 52.0 + 16.0 * self.env_low;
+        self.phase_low = (self.phase_low + f_low * inv_rate).fract();
+        let w_low =
+            ((TAU * self.phase_low).sin() + 0.30 * (2.0 * TAU * self.phase_low).sin()) * 0.78;
+
+        // High-frequency actuator carrier (145..185 Hz crisp texture + 1.62x overtone).
+        let f_high = 145.0 + 40.0 * self.env_high;
+        self.phase_high = (self.phase_high + f_high * inv_rate).fract();
+        self.phase_high2 = (self.phase_high2 + (f_high * 1.62) * inv_rate).fract();
+        let w_high =
+            ((TAU * self.phase_high).sin() + 0.28 * (TAU * self.phase_high2).sin()) * 0.78;
+
+        let s_low = self.env_low * w_low;
+        let s_high = self.env_high * w_high;
+        let scale = mix * duck;
+        // Left-weighted low motor, right-weighted high motor (matching DualSense/Xbox feel).
+        let synth_l = (s_low * 1.0 + s_high * 0.80) * scale;
+        let synth_r = (s_low * 0.85 + s_high * 1.0) * scale;
+
+        [soft_limit(pad_l + synth_l), soft_limit(pad_r + synth_r)]
+    }
+}
+
+/// Stateful linear resampler for endpoints whose Windows shared-mode mix rate
+/// differs from 48 kHz (zero-overhead bypassed when `rate == 48_000`).
+pub(super) struct Resampler {
+    step: f64,
+    pos: f64,
+    prev: [f32; 2],
+    has_prev: bool,
+}
+
+impl Resampler {
+    pub(super) fn new(out_rate: u32) -> Self {
+        let step = if out_rate == 0 {
+            1.0
+        } else {
+            f64::from(RATE) / f64::from(out_rate)
+        };
+        Self {
+            step,
+            pos: 0.0,
+            prev: [0.0; 2],
+            has_prev: false,
+        }
+    }
+
+    /// Resamples `input` (at 48 kHz) into `out` (at `out_rate`), returning the
+    /// number of output frames written.
+    pub(super) fn process(&mut self, input: &[[f32; 2]], out: &mut [[f32; 2]]) -> usize {
+        if input.is_empty() || out.is_empty() {
+            return 0;
+        }
+        let mut written = 0;
+        while written < out.len() {
+            let idx = self.pos.floor() as isize;
+            if idx >= input.len() as isize {
+                break;
+            }
+            let frac = (self.pos - idx as f64) as f32;
+            let a = if idx < 0 {
+                if self.has_prev { self.prev } else { input[0] }
+            } else {
+                input[idx as usize]
+            };
+            let next_idx = idx + 1;
+            let b = if next_idx < 0 {
+                a
+            } else if (next_idx as usize) < input.len() {
+                input[next_idx as usize]
+            } else {
+                break;
+            };
+            out[written] = [
+                a[0] + (b[0] - a[0]) * frac,
+                a[1] + (b[1] - a[1]) * frac,
+            ];
+            written += 1;
+            self.pos += self.step;
+        }
+        self.prev = input[input.len() - 1];
+        self.has_prev = true;
+        self.pos -= input.len() as f64;
+        written
+    }
+}
+
+/// Anti-aliased 16:1 decimator (48 kHz stereo float -> 3 kHz stereo signed 8-bit PCM)
+/// for experimental Bluetooth DualSense report `0x32` haptics streaming.
+pub(super) struct Decimator16 {
+    lpf: [f32; 2],
+}
+
+impl Decimator16 {
+    pub(super) fn new() -> Self {
+        Self { lpf: [0.0; 2] }
+    }
+
+    /// Decimates 512 stereo 48 kHz frames into 32 stereo 3 kHz signed 8-bit frames.
+    /// Returns `true` if any output sample is non-zero.
+    pub(super) fn decimate_block(
+        &mut self,
+        input: &[[f32; 2]; BT_PACKET_FRAMES * BT_DECIMATE_FACTOR],
+        out: &mut [[i8; 2]; BT_PACKET_FRAMES],
+    ) -> bool {
+        // 1-pole LPF cutoff ~1.1 kHz at 48 kHz to suppress aliasing above 1.5 kHz Nyquist.
+        const ALPHA: f32 = 0.135;
+        let mut non_silent = false;
+        for (o, chunk) in out
+            .iter_mut()
+            .zip(input.chunks_exact(BT_DECIMATE_FACTOR))
+        {
+            let mut sum_l = 0.0f32;
+            let mut sum_r = 0.0f32;
+            for &[l, r] in chunk {
+                self.lpf[0] += (l - self.lpf[0]) * ALPHA;
+                self.lpf[1] += (r - self.lpf[1]) * ALPHA;
+                sum_l += self.lpf[0];
+                sum_r += self.lpf[1];
+            }
+            let avg_l = (sum_l / BT_DECIMATE_FACTOR as f32).clamp(-1.0, 1.0);
+            let avg_r = (sum_r / BT_DECIMATE_FACTOR as f32).clamp(-1.0, 1.0);
+            let ql = (avg_l * 127.0).round().clamp(-128.0, 127.0) as i8;
+            let qr = (avg_r * 127.0).round().clamp(-128.0, 127.0) as i8;
+            *o = [ql, qr];
+            if ql != 0 || qr != 0 {
+                non_silent = true;
+            }
+        }
+        non_silent
+    }
+}
+
+/// Pops one 10.67 ms (32-frame @ 3 kHz) Bluetooth `0x32` haptics packet from
+/// `PadHaptics` + [`RumbleSynth`], or `None` when silent or not active.
+#[cfg(windows)]
+pub(super) fn pop_bt_packet(
+    synth: &mut RumbleSynth,
+    decimator: &mut Decimator16,
+) -> Option<[[i8; 2]; BT_PACKET_FRAMES]> {
+    if !ACTIVE.load(Ordering::Acquire) || STOPPING.load(Ordering::Acquire) || is_streaming() {
+        return None;
+    }
+    const IN_FRAMES: usize = BT_PACKET_FRAMES * BT_DECIMATE_FACTOR;
+    let mut raw = [[0.0f32; 2]; IN_FRAMES];
+    let got = {
+        let mut guard = lock();
+        let ring = guard.as_mut()?;
+        ring.trim(BACKLOG);
+        ring.pop_into(&mut raw)
+    };
+    let (target_low, target_high) = current_rumble();
+    let mix = f32::from_bits(RUMBLE_MIX.load(Ordering::Relaxed));
+    if got == 0 && !synth.is_active(target_low, target_high, mix) {
+        return None;
+    }
+    let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+    for frame in &mut raw {
+        *frame = synth.process_frame(*frame, gain, target_low, target_high, mix);
+    }
+    let mut pcm = [[0i8; 2]; BT_PACKET_FRAMES];
+    decimator.decimate_block(&raw, &mut pcm).then_some(pcm)
 }
 
 /// Stereo frames from the mixer to the player.
@@ -184,15 +533,30 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
 }
 
 /// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
-/// `channels` channels, on channels 3 and 4; every other channel is zero.
+/// `channels` channels, on channels 3 and 4 with soft-knee limiting; every
+/// other channel is zero.
+#[cfg(test)]
 fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
     out.fill(0.0);
     if channels < 4 {
         return;
     }
     for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
-        o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
-        o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
+        o[2] = soft_limit(frame[0] * gain);
+        o[3] = soft_limit(frame[1] * gain);
+    }
+}
+
+/// Writes already-limited stereo `frames` onto channels 3 and 4 of `out`;
+/// every other channel is zero.
+fn interleave_limited(frames: &[[f32; 2]], channels: usize, out: &mut [f32]) {
+    out.fill(0.0);
+    if channels < 4 {
+        return;
+    }
+    for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
+        o[2] = frame[0];
+        o[3] = frame[1];
     }
 }
 
@@ -243,7 +607,7 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
 
 /// In front of the mixer's per-group output step.
 unsafe extern "system" fn output_step(group: usize) -> usize {
-    if ACTIVE.load(Ordering::Relaxed) {
+    if ACTIVE.load(Ordering::Relaxed) || super::steam_haptics::is_capturing() {
         let base = IMAGE.load(Ordering::Relaxed);
         // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
         unsafe {
@@ -288,8 +652,13 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
-            ring.push(left, right);
+        if ACTIVE.load(Ordering::Relaxed) {
+            if let Some(ring) = lock().as_mut() {
+                ring.push(left, right);
+            }
+        }
+        if super::steam_haptics::is_capturing() {
+            super::steam_haptics::push_pad_haptics(left, right);
         }
     }
 }
@@ -361,6 +730,7 @@ fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
 #[cfg(windows)]
 pub(super) fn on_playstation_connected() {
     if HOOKED.load(Ordering::Acquire)
+        && DS_WANTED.load(Ordering::Acquire)
         && !STOPPING.load(Ordering::Acquire)
         && !LIVE_DISABLED.load(Ordering::Acquire)
     {
@@ -400,6 +770,7 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
         }
         HapticsSetting::ForceOn => {
             LIVE_DISABLED.store(false, Ordering::Release);
+            DS_WANTED.store(true, Ordering::Release);
             if PLAYER_STARTED.load(Ordering::Acquire) {
                 ACTIVE.store(true, Ordering::Release);
             } else {
@@ -408,6 +779,7 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
         }
         HapticsSetting::Auto => {
             LIVE_DISABLED.store(false, Ordering::Release);
+            DS_WANTED.store(true, Ordering::Release);
             if super::playstation::present() {
                 if PLAYER_STARTED.load(Ordering::Acquire) {
                     ACTIVE.store(true, Ordering::Release);
@@ -431,6 +803,8 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
 pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
+    STREAMING.store(false, Ordering::Release);
+    RUMBLE_LEVELS.store(0, Ordering::Relaxed);
     if let Some(ring) = lock().as_mut() {
         ring.clear();
     }
@@ -447,6 +821,8 @@ pub(super) fn reset_for_test() {
     STOPPING.store(false, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
     LIVE_DISABLED.store(false, Ordering::Release);
+    STREAMING.store(false, Ordering::Release);
+    RUMBLE_LEVELS.store(0, Ordering::Relaxed);
 }
 
 /// Puts the hook in front of the mixer's output step and starts the player
@@ -457,20 +833,23 @@ pub(super) fn reset_for_test() {
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
 #[cfg(windows)]
 pub(super) unsafe fn apply_asked(base: usize, size: usize) {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
-    match setting {
-        HapticsSetting::Off => {
-            tracing::debug!("haptics: disabled by LARP_DS_HAPTICS=0");
-            return;
-        }
-        HapticsSetting::Auto if super::playstation::mode() == super::playstation::Mode::Off => {
-            tracing::debug!("haptics: skipped because LARP_DUALSENSE=0");
-            return;
-        }
-        HapticsSetting::Auto | HapticsSetting::ForceOn => {}
+    let ds_wanted = match setting {
+        HapticsSetting::Off => false,
+        HapticsSetting::Auto => super::playstation::mode() != super::playstation::Mode::Off,
+        HapticsSetting::ForceOn => true,
+    };
+    let steam_wanted = super::steam_haptics::enabled();
+    DS_WANTED.store(ds_wanted, Ordering::Release);
+    if !ds_wanted && !steam_wanted {
+        tracing::debug!("haptics: disabled (LARP_DS_HAPTICS=0 / LARP_DUALSENSE=0 and LARP_STEAM_HAPTICS off)");
+        return;
     }
     LOG.store(super::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
     if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
@@ -490,20 +869,21 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         j[6..].copy_from_slice(&(to as u64).to_le_bytes());
         j
     };
-    // SAFETY: a fresh page of our own for the trampoline.
+    // SAFETY: allocate RW first, populate the trampoline, then lock down to RX (W^X).
     let trampoline = unsafe {
         VirtualAlloc(
             std::ptr::null(),
             64,
             MEM_COMMIT | MEM_RESERVE,
-            PAGE_EXECUTE_READWRITE,
+            PAGE_READWRITE,
         )
     }
     .cast::<u8>();
     if trampoline.is_null() {
         return;
     }
-    // SAFETY: our page: the displaced prologue, then a jump back after it.
+    // SAFETY: our RW page: write the displaced prologue, then a jump back after it,
+    // then transition to RX and flush the instruction cache.
     unsafe {
         std::ptr::copy_nonoverlapping(OUTPUT_PROLOGUE.as_ptr(), trampoline, OUTPUT_PROLOGUE.len());
         let back = jump(at + OUTPUT_PROLOGUE.len());
@@ -512,8 +892,16 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             trampoline.add(OUTPUT_PROLOGUE.len()),
             back.len(),
         );
+        let mut old = 0;
+        if VirtualProtect(trampoline.cast(), 64, PAGE_EXECUTE_READ, &mut old) == 0 {
+            let _ = VirtualFree(trampoline.cast(), 0, MEM_RELEASE);
+            tracing::warn!("haptics: not hooked, trampoline page would not become RX");
+            return;
+        }
+        let _ = FlushInstructionCache(GetCurrentProcess(), trampoline.cast(), 64);
     }
     GAIN.store(gain_from_env().to_bits(), Ordering::Relaxed);
+    RUMBLE_MIX.store(rumble_mix_from_env().to_bits(), Ordering::Relaxed);
     TRAMPOLINE.store(trampoline as usize, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
     let mut patch = [0x90u8; OUTPUT_PROLOGUE.len()];
@@ -535,10 +923,15 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         }
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
+        let _ = FlushInstructionCache(GetCurrentProcess(), at as *const _, patch.len());
     }
     HOOKED.store(true, Ordering::Release);
-    if setting == HapticsSetting::ForceOn || super::playstation::present() {
+    if ds_wanted && (setting == HapticsSetting::ForceOn || super::playstation::present()) {
         start_player();
+    } else if steam_wanted {
+        tracing::info!(
+            "haptics: mixer hook active for Steam Controller LRA haptics (LARP_STEAM_HAPTICS)"
+        );
     } else {
         tracing::info!(
             "haptics: mixer hook ready in standby (will start automatically when a PlayStation pad connects; LARP_DS_HAPTICS=0 disables)"
@@ -549,7 +942,10 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
+    use super::{
+        BACKLOG, FRAME, GAIN, LOG, RATE, RUMBLE_MIX, Resampler, RumbleSynth, STOPPING, STREAMING,
+        current_rumble, interleave_limited, lock,
+    };
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -566,14 +962,27 @@ mod player {
     use windows::Win32::System::Variant::VT_LPWSTR;
     use windows::core::GUID;
 
+    /// RAII guard so `STREAMING` always clears when playback exits or errors.
+    struct StreamingGuard;
+    impl StreamingGuard {
+        fn enter() -> Self {
+            STREAMING.store(true, Ordering::Release);
+            Self
+        }
+    }
+    impl Drop for StreamingGuard {
+        fn drop(&mut self) {
+            STREAMING.store(false, Ordering::Release);
+        }
+    }
+
     /// `PKEY_Device_FriendlyName`.
     const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
         fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
         pid: 14,
     };
-    /// Buffer asked of WASAPI and how full we keep it (100 ns units / frames).
+    /// Buffer asked of WASAPI (100 ns units).
     const BUFFER_HNS: i64 = 400_000;
-    const TARGET_FRAMES: u32 = RATE / 1000 * 25;
     /// `WAVE_FORMAT_IEEE_FLOAT` and `WAVE_FORMAT_EXTENSIBLE`.
     const FLOAT_TAG: u16 = 3;
     const EXTENSIBLE_TAG: u16 = 0xfffe;
@@ -728,25 +1137,36 @@ mod player {
                 return Ok(());
             }
             if rate != RATE {
-                tracing::warn!(
+                tracing::info!(
                     rate,
-                    "haptics: the controller's rate is not 48 kHz; haptics will play off pitch"
+                    "haptics: controller mix rate differs from 48 kHz; enabling linear resampler"
                 );
             }
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            let _streaming = StreamingGuard::enter();
             tracing::info!(
                 name,
                 channels,
                 rate,
                 bits,
                 buffer = size,
-                "haptics: playing on the controller's channels 3 and 4"
+                rumble_mix = format_args!(
+                    "{:.2}",
+                    f32::from_bits(RUMBLE_MIX.load(Ordering::Relaxed))
+                ),
+                "haptics: playing PadHaptics + fused rumble on DualSense channels 3 and 4 (ensure Windows volume for this endpoint is unmuted)"
             );
-            let target = TARGET_FRAMES.min(size);
-            let mut frames = vec![[0f32; 2]; size as usize];
+            let target = ((u64::from(rate) * 25 / 1000) as u32).max(FRAME as u32).min(size);
+            let in_cap = ((size as f64 * f64::from(RATE) / f64::from(rate.max(1))).ceil() as usize
+                + 4)
+            .max(size as usize);
+            let mut frames = vec![[0f32; 2]; in_cap];
+            let mut resampled = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
+            let mut synth = RumbleSynth::new();
+            let mut resampler = Resampler::new(rate);
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
             while !STOPPING.load(Ordering::Acquire) {
@@ -759,13 +1179,19 @@ mod player {
                     continue;
                 }
                 let want = (target - padding) as usize;
-                let (got, stats) = {
+                let in_want = if rate == RATE {
+                    want.min(frames.len())
+                } else {
+                    ((want as f64 * f64::from(RATE) / f64::from(rate.max(1))).ceil() as usize + 2)
+                        .min(frames.len())
+                };
+                let (mut got, stats) = {
                     let mut guard = lock();
                     let Some(ring) = guard.as_mut() else {
                         return Ok(());
                     };
                     ring.trim(BACKLOG);
-                    let got = ring.pop_into(&mut frames[..want]);
+                    let got = ring.pop_into(&mut frames[..in_want]);
                     let stats = (ring.frames, ring.dropped, ring.peak);
                     if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
                         ring.frames = 0;
@@ -774,23 +1200,47 @@ mod player {
                     }
                     (got, stats)
                 };
+                let (target_low, target_high) = current_rumble();
+                let mix = f32::from_bits(RUMBLE_MIX.load(Ordering::Relaxed));
+                // When PadHaptics is quiet but SetRumbleState is active (or decaying),
+                // synthesize a short chunk so rumble stays crisp without adding latency.
+                if got == 0 && synth.is_active(target_low, target_high, mix) {
+                    got = in_want.min(FRAME);
+                    frames[..got].fill([0.0; 2]);
+                }
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next haptic sound.
                 if got > 0 {
-                    let data = render.GetBuffer(got as u32)?;
                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
-                    let out = &mut mixed[..got * channels];
-                    interleave(&frames[..got], gain, channels, out);
-                    if float {
-                        std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
-                    } else {
-                        let data = std::slice::from_raw_parts_mut(data.cast::<i16>(), out.len());
-                        for (d, &s) in data.iter_mut().zip(out.iter()) {
-                            *d = (s * 32767.0) as i16;
-                        }
+                    for frame in &mut frames[..got] {
+                        *frame = synth.process_frame(*frame, gain, target_low, target_high, mix);
                     }
-                    render.ReleaseBuffer(got as u32, 0)?;
-                    played += got as u64;
+                    let ready: &[[f32; 2]] = if rate == RATE {
+                        &frames[..got]
+                    } else {
+                        let out_n = resampler.process(&frames[..got], &mut resampled[..want]);
+                        &resampled[..out_n]
+                    };
+                    if !ready.is_empty() {
+                        let out_frames = ready.len();
+                        let data = render.GetBuffer(out_frames as u32)?;
+                        let out = &mut mixed[..out_frames * channels];
+                        interleave_limited(ready, channels, out);
+                        if float {
+                            std::ptr::copy_nonoverlapping(
+                                out.as_ptr(),
+                                data.cast::<f32>(),
+                                out.len(),
+                            );
+                        } else {
+                            let data = std::slice::from_raw_parts_mut(data.cast::<i16>(), out.len());
+                            for (d, &s) in data.iter_mut().zip(out.iter()) {
+                                *d = (s * 32767.0) as i16;
+                            }
+                        }
+                        render.ReleaseBuffer(out_frames as u32, 0)?;
+                        played += out_frames as u64;
+                    }
                 } else if padding == 0 {
                     starved += 1;
                 }
@@ -859,11 +1309,112 @@ mod tests {
     fn interleaves_on_channels_3_and_4() {
         let mut out = [9.0f32; 8];
         interleave(&[[0.1, -0.2], [0.5, 0.9]], 2.0, 4, &mut out);
-        assert_eq!(out, [0.0, 0.0, 0.2, -0.4, 0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[1], 0.0);
+        assert!((out[2] - 0.2).abs() < 1e-6);
+        assert!((out[3] + 0.4).abs() < 1e-6);
+        assert_eq!(out[4], 0.0);
+        assert_eq!(out[5], 0.0);
+        // Above the 0.75 soft-knee, peaks compress smoothly inside (-1.0, 1.0)
+        // while preserving monotonic ordering (0.5*2=1.0 < 0.9*2=1.8).
+        assert!(out[6] > 0.90 && out[6] < 1.0);
+        assert!(out[7] > out[6] && out[7] <= 1.0);
         // Fewer than 4 channels: nothing is played.
         let mut out = [9.0f32; 4];
         interleave(&[[0.1, 0.2], [0.3, 0.4]], 1.0, 2, &mut out);
         assert_eq!(out, [0.0; 4]);
+    }
+
+    #[test]
+    fn soft_limiter_preserves_headroom_and_bounds_peaks() {
+        for &v in &[-0.75, -0.5, -0.1, 0.0, 0.1, 0.5, 0.75] {
+            assert_eq!(soft_limit(v), v);
+        }
+        assert_eq!(soft_limit(f32::NAN), 0.0);
+        assert_eq!(soft_limit(f32::INFINITY), 0.0);
+        // Odd symmetry and strict (-1, 1) bounding even at +20 dB overdrive.
+        let a = soft_limit(1.2);
+        let b = soft_limit(2.5);
+        let c = soft_limit(10.0);
+        assert!((soft_limit(-1.2) + a).abs() < 1e-6);
+        assert!(a > 0.75 && a < b && b <= c && c <= 1.0);
+    }
+
+    #[test]
+    fn rumble_synth_fuses_smoothly_ducks_for_pad_haptics_and_decays_to_idle() {
+        let mut synth = RumbleSynth::new();
+        assert!(!synth.is_active(0.0, 0.0, 0.65));
+        assert!(synth.is_active(0.5, 0.0, 0.65));
+        assert!(!synth.is_active(0.5, 0.0, 0.0));
+
+        // Standalone low rumble: left actuator weighted stronger than right.
+        let (mut peak_l, mut peak_r) = (0.0f32, 0.0f32);
+        for _ in 0..2400 {
+            let [l, r] = synth.process_frame([0.0, 0.0], 1.0, 1.0, 0.0, 0.65);
+            peak_l = peak_l.max(l.abs());
+            peak_r = peak_r.max(r.abs());
+        }
+        assert!(peak_l > 0.35 && peak_l < 1.0);
+        assert!(peak_l > peak_r);
+
+        // When strong PadHaptics is present, synth ducks cleanly and output stays bounded.
+        let mut loud_synth = RumbleSynth::new();
+        let mut quiet_synth = RumbleSynth::new();
+        let mut diff_energy = 0.0f32;
+        for i in 0..2400 {
+            let pad_sig = 0.5 * (TAU * 90.0 * i as f32 / RATE as f32).sin();
+            let a = loud_synth.process_frame([pad_sig, pad_sig], 1.0, 1.0, 1.0, 0.65);
+            let b = quiet_synth.process_frame([0.0, 0.0], 1.0, 1.0, 1.0, 0.65);
+            assert!(a[0].abs() <= 1.0 && a[1].abs() <= 1.0);
+            // Subtracting pad_sig approximates the ducked synth contribution.
+            diff_energy += (a[0] - pad_sig).abs() - b[0].abs();
+        }
+        assert!(diff_energy < 0.0, "PadHaptics sidechain should duck rumble synth");
+
+        // Releasing rumble to 0 decays smoothly back to idle.
+        for _ in 0..12_000 {
+            let _ = synth.process_frame([0.0, 0.0], 1.0, 0.0, 0.0, 0.65);
+        }
+        assert!(!synth.is_active(0.0, 0.0, 0.65));
+    }
+
+    #[test]
+    fn resampler_matches_target_sample_rate_ratio() {
+        let input: Vec<[f32; 2]> = (0..480)
+            .map(|i| {
+                let s = (TAU * 100.0 * i as f32 / 48_000.0).sin();
+                [s, -s]
+            })
+            .collect();
+        let mut down = Resampler::new(44_100);
+        let mut out_44 = vec![[0.0; 2]; 512];
+        let n44 = down.process(&input, &mut out_44);
+        // 480 frames @ 48 kHz ~= 441 frames @ 44.1 kHz.
+        assert!((439..=442).contains(&n44), "got {n44} frames for 44.1 kHz");
+
+        let mut up = Resampler::new(96_000);
+        let mut out_96 = vec![[0.0; 2]; 1024];
+        let n96 = up.process(&input, &mut out_96);
+        assert!((956..=960).contains(&n96), "got {n96} frames for 96 kHz");
+    }
+
+    #[test]
+    fn decimator_16_converts_48khz_block_to_3khz_pcm_i8() {
+        let mut dec = Decimator16::new();
+        let silent = [[0.0f32; 2]; BT_PACKET_FRAMES * BT_DECIMATE_FACTOR];
+        let mut out = [[0i8; 2]; BT_PACKET_FRAMES];
+        assert!(!dec.decimate_block(&silent, &mut out));
+        assert!(out.iter().all(|&f| f == [0, 0]));
+
+        let mut tone = [[0.0f32; 2]; BT_PACKET_FRAMES * BT_DECIMATE_FACTOR];
+        for (i, frame) in tone.iter_mut().enumerate() {
+            let s = 0.8 * (TAU * 120.0 * i as f32 / RATE as f32).sin();
+            *frame = [s, -s];
+        }
+        assert!(dec.decimate_block(&tone, &mut out));
+        let max_l = out.iter().map(|f| f[0].unsigned_abs()).max().unwrap_or(0);
+        let max_r = out.iter().map(|f| f[1].unsigned_abs()).max().unwrap_or(0);
+        assert!(max_l > 60 && max_r > 60, "expected strong 120 Hz carrier, got ({max_l}, {max_r})");
     }
 
     #[cfg(windows)]
@@ -871,6 +1422,9 @@ mod tests {
     fn endpoint_names() {
         assert!(player::is_dualsense(
             "Speakers (DualSense Wireless Controller)"
+        ));
+        assert!(player::is_dualsense(
+            "Speakers (DualSense Edge Wireless Controller)"
         ));
         assert!(player::is_dualsense("Speakers (Wireless Controller)"));
         assert!(!player::is_dualsense("Speakers (Realtek(R) Audio)"));
@@ -939,6 +1493,13 @@ mod tests {
         assert_eq!(parse_haptics_setting(Some("1")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some("1 ")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some(" true ")), HapticsSetting::ForceOn);
+
+        assert_eq!(parse_rumble_mix(None), DEFAULT_RUMBLE_MIX);
+        assert_eq!(parse_rumble_mix(Some("0")), 0.0);
+        assert_eq!(parse_rumble_mix(Some("off ")), 0.0);
+        assert_eq!(parse_rumble_mix(Some("1.0")), 1.0);
+        assert_eq!(parse_rumble_mix(Some("5.0")), 1.5);
+        assert_eq!(parse_rumble_mix(Some("nan")), DEFAULT_RUMBLE_MIX);
     }
 
     #[test]

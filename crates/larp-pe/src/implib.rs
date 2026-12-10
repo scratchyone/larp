@@ -38,7 +38,13 @@ impl ImportLibrary {
         let archive = ArchiveFile::parse(data)?;
         let mut lib = ImportLibrary::default();
         for member in archive.members() {
-            let member = member?;
+            // A member header that runs past the archive data is malformed,
+            // but it must not discard the imports collected so far; count it
+            // like any other unreadable member.
+            let Ok(member) = member else {
+                lib.other_members += 1;
+                continue;
+            };
             match member.data(data) {
                 Ok(bytes) => match ImportFile::parse(bytes) {
                     Ok(import) => lib.imports.push(LibImport {
@@ -111,5 +117,18 @@ mod tests {
         let lib = ImportLibrary::parse(&junk_archive()).expect("junk member is parseable");
         assert!(lib.imports.is_empty());
         assert_eq!(lib.other_members, 1);
+    }
+
+    /// A member header truncated by the end of the archive must be counted,
+    /// not abort the parse and discard the members read before it.
+    #[test]
+    fn truncated_member_header_is_counted_not_fatal() {
+        let mut data = junk_archive();
+        // A 60-byte header of which only 30 bytes exist.
+        data.extend_from_slice(&[0u8; 30]);
+        let lib = ImportLibrary::parse(&data)
+            .expect("a truncated member header must not fail the whole parse");
+        assert!(lib.imports.is_empty());
+        assert_eq!(lib.other_members, 2);
     }
 }

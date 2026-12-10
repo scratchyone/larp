@@ -23,7 +23,7 @@
 
 mod console_insn;
 mod crash;
-mod detour;
+pub mod detour;
 mod hooks;
 pub mod prepare;
 pub mod ps5_rumble;

@@ -73,6 +73,117 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn async_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_ASYNC_COMPUTE",
+        "native D3D12_COMMAND_LIST_TYPE_COMPUTE async compute queue",
+    )
+}
+
+#[inline]
+pub(crate) fn copy_queue_mips() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_COPY_QUEUE_MIPS",
+        "copy-queue streamed mip texture uploads",
+    )
+}
+
+#[inline]
+pub(crate) fn vrs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_VRS",
+        "hardware Tier 2 Variable Rate Shading (VRS)",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_spin_park() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_SPIN_PARK",
+        "park sustained Sleep(0) fence-poll loops after 32 yields",
+    )
+}
+
+pub(crate) const DEFAULT_LATE_MOST: usize = 640;
+
+pub(crate) fn parse_late_most(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_LATE_MOST, |n| n.clamp(32, 4096))
+}
+
+#[inline]
+pub(crate) fn late_most() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_late_most(std::env::var("LARP_LATE_MOST").ok().as_deref());
+        tracing::info!(cap, "perf: in-flight host list cap (LARP_LATE_MOST)");
+        cap
+    })
+}
+
+#[inline]
+pub(crate) fn opt_coalesce_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_COALESCE_SUBMIT",
+        "coalesce consecutive ready held queue submissions",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_coalesce_exec() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_COALESCE_EXEC",
+        "coalesce pre-submission graphics lists into ExecuteCommandLists",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_BARRIERS",
+        "barrier subsumption, back-to-back elision, and targeted UAV barriers",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_state_elision() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_STATE_ELISION",
+        "redundant state elision (RTV/IA/VRS) and minimal-delta root constants",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_draw_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::host::parse_opt_in_flag(std::env::var_os("LARP_OPT_DRAW_BATCH").as_deref());
+        tracing::info!(
+            on,
+            "perf: coalesce consecutive same-PSO DispatchMesh/Dispatch via ExecuteIndirect (LARP_OPT_DRAW_BATCH, opt-in: device removal with it on)"
+        );
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
