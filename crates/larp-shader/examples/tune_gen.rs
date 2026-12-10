@@ -71,7 +71,19 @@ fn run(k: Knobs, c: &[u8]) -> Option<Variant> {
         Ok((Ok(shader), features, module)) => {
             Some(Variant { knobs: k, shader, features: features.unwrap_or_default(), module, ms })
         }
-        _ => None,
+        Ok((Err(e), ..)) => {
+            eprintln!("FAIL {} {}: error: {e}", hash16(c), knobs_json(&k));
+            None
+        }
+        Err(panic) => {
+            let msg = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            eprintln!("FAIL {} {}: panic: {msg}", hash16(c), knobs_json(&k));
+            None
+        }
     }
 }
 
