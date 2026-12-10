@@ -442,9 +442,14 @@ fn run(a: &Args) -> Result<(), String> {
     writeln!(r, "## Pipelines").ok();
     writeln!(
         r,
-        "corpus: {} ({} containers; {wave32} wave32 compute programs, {wave64} wave64 not translated)",
+        "corpus: {} ({} containers; {wave32} wave32 compute programs, {wave64} wave64 not translated{})",
         a.corpus.display(),
-        containers.len()
+        containers.len(),
+        if rows.len() >= a.limit {
+            format!("; stopped at --limit {}", a.limit)
+        } else {
+            String::new()
+        }
     )
     .ok();
     let ok = rows.iter().filter(|x| x.result.is_ok()).count();
@@ -461,10 +466,10 @@ fn run(a: &Args) -> Result<(), String> {
         probe.float_controls, probe.subgroup32, probe.stats
     )
     .ok();
-    writeln!(r, "total compile time: {:.1} s", sum.ms / 1e3).ok();
+    writeln!(r, "total compile time (SPIR-V path): {:.1} s", sum.ms / 1e3).ok();
     writeln!(
         r,
-        "NVIDIA registers per lane: median {}, p90 {}, max {}",
+        "registers per lane (driver statistic): median {}, p90 {}, max {}",
         q(&mut sum.regs, 0.5),
         q(&mut sum.regs, 0.9),
         q(&mut sum.regs, 1.0)
