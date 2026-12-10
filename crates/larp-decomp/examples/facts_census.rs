@@ -70,6 +70,9 @@ fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>, Vec<String>), String> {
     let t = std::time::Instant::now();
     let table = facts::solve(&dag);
     let solve_us = t.elapsed().as_micros() as u64;
+    if std::env::var_os("CENSUS_TRACE").is_some() {
+        eprintln!("nodes {} solve {:.1} ms", dag.nodes.len(), solve_us as f64 / 1e3);
+    }
     let cert_ok = u64::from(facts::check(&dag, &table).is_ok());
     let rws = idiom::find(&dag, &table);
     // S2: HOME-2944's unsound ceiling, every opaque float read finite within ±1e6.
@@ -250,7 +253,11 @@ fn main() {
             s.spawn(|| loop {
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&i) = idx.get(k) else { break };
+                let t = std::time::Instant::now();
                 let r = std::panic::catch_unwind(|| row(cs[i]));
+                if t.elapsed().as_secs_f64() > 2.0 {
+                    eprintln!("slow: {i} {:.1} s", t.elapsed().as_secs_f64());
+                }
                 let line = match r {
                     Ok(Ok((st, v, srcs))) => {
                         let mut cl = classes.lock().unwrap();
