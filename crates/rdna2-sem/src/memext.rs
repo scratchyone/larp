@@ -49,7 +49,15 @@ fn write_back<B: Reading>(w: &mut Wave<B>, r: usize, new: &[Vec<B>]) -> Result<(
 fn sregs<B: Reading, const N: usize>(w: &Wave<B>, o: &Operand) -> Result<[B; N], Unsupported> {
     match o {
         Operand::Scalar { code: c, .. } => {
-            let v: Vec<B> = (0..N).map(|k| if (*c as usize + k) < 128 { w.s(c + k as u8) } else { B::zero(32) }).collect();
+            let v: Vec<B> = (0..N)
+                .map(|k| {
+                    if (*c as usize + k) < 128 {
+                        w.s(c + k as u8)
+                    } else {
+                        B::zero(32)
+                    }
+                })
+                .collect();
             Ok(v.try_into().unwrap_or_else(|_| unreachable!()))
         }
         _ => Err(Unsupported(format!("scalar resource {o:?}"))),
@@ -57,15 +65,32 @@ fn sregs<B: Reading, const N: usize>(w: &Wave<B>, o: &Operand) -> Result<[B; N],
 }
 
 impl<B: Reading> Ext<B> for MemExt<B> {
-    fn exec(&mut self, w: &mut Wave<B>, inst: &Instruction, f: &Fields) -> Option<Result<(), Unsupported>> {
+    fn exec(
+        &mut self,
+        w: &mut Wave<B>,
+        inst: &Instruction,
+        f: &Fields,
+    ) -> Option<Result<(), Unsupported>> {
         let name = inst.name()?;
-        let wi = WaveIn { lanes: w.lanes, exec: w.exec(), m0: w.m0() };
+        let wi = WaveIn {
+            lanes: w.lanes,
+            exec: w.exec(),
+            m0: w.m0(),
+        };
         let r = match f {
-            Fields::Smem { data, base, offset, soffset, .. } => (|| {
+            Fields::Smem {
+                data,
+                base,
+                offset,
+                soffset,
+                ..
+            } => (|| {
                 let Some(Operand::Scalar { code: d, .. }) = data else {
                     return Err(Unsupported(format!("{name}: no SDATA")));
                 };
-                let Operand::Scalar { code: b, dwords } = base else { return Err(Unsupported("SBASE".into())) };
+                let Operand::Scalar { code: b, dwords } = base else {
+                    return Err(Unsupported("SBASE".into()));
+                };
                 let base: Vec<B> = (0..*dwords).map(|k| w.s(b + k)).collect();
                 let so = match soffset {
                     Operand::Scalar { code: c, .. } if *c == code::NULL => B::zero(32),
@@ -77,7 +102,19 @@ impl<B: Reading> Ext<B> for MemExt<B> {
                 }
                 Ok(())
             })(),
-            Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, format, lds, tfe, cache } => (|| {
+            Fields::Buffer {
+                data,
+                addr,
+                rsrc,
+                soffset,
+                offset,
+                offen,
+                idxen,
+                format,
+                lds,
+                tfe,
+                cache,
+            } => (|| {
                 let bf = mem::buffer::BufFields {
                     offset: *offset,
                     offen: *offen,
@@ -89,7 +126,8 @@ impl<B: Reading> Ext<B> for MemExt<B> {
                     tfe: *tfe,
                     format: *format,
                 };
-                let n = mem::buffer::vdata_dwords(name, &bf).ok_or_else(|| Unsupported(name.into()))?;
+                let n =
+                    mem::buffer::vdata_dwords(name, &bf).ok_or_else(|| Unsupported(name.into()))?;
                 let m = mem::buffer::vaddr_dwords(&bf);
                 let (dr, _) = match data {
                     Some(d) => vreg(d)?,
@@ -99,14 +137,36 @@ impl<B: Reading> Ext<B> for MemExt<B> {
                 let rs: [B; 4] = sregs(w, rsrc)?;
                 let so = scalar_src(w, soffset, 32, LitKind::Unsigned)?;
                 let lanes = (0..w.lanes)
-                    .map(|l| Ok(mem::buffer::BufLane { vaddr: vdw(w, ar, m, l)?, vdata: vdw(w, dr, n, l)? }))
+                    .map(|l| {
+                        Ok(mem::buffer::BufLane {
+                            vaddr: vdw(w, ar, m, l)?,
+                            vdata: vdw(w, dr, n, l)?,
+                        })
+                    })
                     .collect::<Result<Vec<_>, Unsupported>>()?;
-                let out = mem::buffer::buffer(&mut self.st, &wi, name, &bf, &rs, &so, &lanes).map_err(err)?;
+                let out = mem::buffer::buffer(&mut self.st, &wi, name, &bf, &rs, &so, &lanes)
+                    .map_err(err)?;
                 write_back(w, dr, &out)
             })(),
-            Fields::Flat { dst, addr, data, saddr, offset, lds, cache } if inst.encoding == Encoding::Global => (|| {
+            Fields::Flat {
+                dst,
+                addr,
+                data,
+                saddr,
+                offset,
+                lds,
+                cache,
+            } if inst.encoding == Encoding::Global => (|| {
                 let sa = match saddr {
-                    Some(Operand::Scalar { code: c, .. }) if *c != code::NULL && *c != 0x7f => Some(sregs::<B, 2>(w, &Operand::Scalar { code: *c, dwords: 2 })?),
+                    Some(Operand::Scalar { code: c, .. }) if *c != code::NULL && *c != 0x7f => {
+                        Some(sregs::<B, 2>(
+                            w,
+                            &Operand::Scalar {
+                                code: *c,
+                                dwords: 2,
+                            },
+                        )?)
+                    }
                     _ => None,
                 };
                 let ff = mem::flat::FlatFields {
@@ -117,19 +177,45 @@ impl<B: Reading> Ext<B> for MemExt<B> {
                     dlc: cache.dlc,
                     lds: *lds,
                 };
-                let (na, nd, nv) = mem::flat::shape(name, &ff).ok_or_else(|| Unsupported(name.into()))?;
-                let reg = |o: &Option<Operand>| o.as_ref().map(vreg).transpose().map(|x| x.map_or(0, |(r, _)| r));
+                let (na, nd, nv) =
+                    mem::flat::shape(name, &ff).ok_or_else(|| Unsupported(name.into()))?;
+                let reg = |o: &Option<Operand>| {
+                    o.as_ref()
+                        .map(vreg)
+                        .transpose()
+                        .map(|x| x.map_or(0, |(r, _)| r))
+                };
                 let (ar, dr, vr) = (reg(addr)?, reg(data)?, reg(dst)?);
                 let lanes = (0..w.lanes)
                     .map(|l| {
-                        Ok(mem::flat::FlatLane { vaddr: vdw(w, ar, na, l)?, vdata: vdw(w, dr, nd, l)?, vdst: vdw(w, vr, nv, l)? })
+                        Ok(mem::flat::FlatLane {
+                            vaddr: vdw(w, ar, na, l)?,
+                            vdata: vdw(w, dr, nd, l)?,
+                            vdst: vdw(w, vr, nv, l)?,
+                        })
                     })
                     .collect::<Result<Vec<_>, Unsupported>>()?;
-                let out = mem::flat::global(&mut self.st, &wi, name, &ff, sa.as_ref(), &lanes).map_err(err)?;
-                if nv > 0 { write_back(w, vr, &out) } else { Ok(()) }
+                let out = mem::flat::global(&mut self.st, &wi, name, &ff, sa.as_ref(), &lanes)
+                    .map_err(err)?;
+                if nv > 0 {
+                    write_back(w, vr, &out)
+                } else {
+                    Ok(())
+                }
             })(),
-            Fields::Ds { dst, addr, data, offset0, offset1, gds } => (|| {
-                let df = mem::ds::DsFields { offset0: *offset0, offset1: *offset1, gds: *gds };
+            Fields::Ds {
+                dst,
+                addr,
+                data,
+                offset0,
+                offset1,
+                gds,
+            } => (|| {
+                let df = mem::ds::DsFields {
+                    offset0: *offset0,
+                    offset1: *offset1,
+                    gds: *gds,
+                };
                 let (n0, n1, nv) = mem::ds::shape(name).ok_or_else(|| Unsupported(name.into()))?;
                 let ar = match addr {
                     Some(a) => vreg(a)?.0,
@@ -141,7 +227,11 @@ impl<B: Reading> Ext<B> for MemExt<B> {
                 let lanes = (0..w.lanes)
                     .map(|l| {
                         Ok(mem::ds::DsLane {
-                            addr: if addr.is_some() { w.v(ar, l)? } else { B::zero(32) },
+                            addr: if addr.is_some() {
+                                w.v(ar, l)?
+                            } else {
+                                B::zero(32)
+                            },
                             data0: vdw(w, d0, n0, l)?,
                             data1: vdw(w, d1, n1, l)?,
                             vdst: vdw(w, vr, nv, l)?,
@@ -149,9 +239,27 @@ impl<B: Reading> Ext<B> for MemExt<B> {
                     })
                     .collect::<Result<Vec<_>, Unsupported>>()?;
                 let out = mem::ds::ds(&mut self.st, &wi, name, &df, &lanes).map_err(err)?;
-                if nv > 0 { write_back(w, vr, &out) } else { Ok(()) }
+                if nv > 0 {
+                    write_back(w, vr, &out)
+                } else {
+                    Ok(())
+                }
             })(),
-            Fields::Image { data, addr, rsrc, sampler, dmask, dim, unorm, r128, a16, d16, tfe, lwe, cache } => (|| {
+            Fields::Image {
+                data,
+                addr,
+                rsrc,
+                sampler,
+                dmask,
+                dim,
+                unorm,
+                r128,
+                a16,
+                d16,
+                tfe,
+                lwe,
+                cache,
+            } => (|| {
                 let imf = mem::image::ImgFields {
                     dmask: *dmask,
                     dim: *dim,
@@ -165,11 +273,21 @@ impl<B: Reading> Ext<B> for MemExt<B> {
                     slc: cache.slc,
                     dlc: cache.dlc,
                 };
-                let n = mem::image::vdata_dwords(name, &imf).ok_or_else(|| Unsupported(name.into()))?;
+                let n =
+                    mem::image::vdata_dwords(name, &imf).ok_or_else(|| Unsupported(name.into()))?;
                 let (dr, _) = vreg(data)?;
                 let rs: [B; 8] = if *r128 {
                     let r4: [B; 4] = sregs(w, rsrc)?;
-                    [r4[0].clone(), r4[1].clone(), r4[2].clone(), r4[3].clone(), B::zero(32), B::zero(32), B::zero(32), B::zero(32)]
+                    [
+                        r4[0].clone(),
+                        r4[1].clone(),
+                        r4[2].clone(),
+                        r4[3].clone(),
+                        B::zero(32),
+                        B::zero(32),
+                        B::zero(32),
+                        B::zero(32),
+                    ]
                 } else {
                     sregs(w, rsrc)?
                 };
@@ -181,20 +299,41 @@ impl<B: Reading> Ext<B> for MemExt<B> {
                             let (r, n) = vreg(o)?;
                             a.extend(vdw(w, r, n as usize, l)?);
                         }
-                        Ok(mem::image::ImgLane { addr: a, vdata: vdw(w, dr, n, l)? })
+                        Ok(mem::image::ImgLane {
+                            addr: a,
+                            vdata: vdw(w, dr, n, l)?,
+                        })
                     })
                     .collect::<Result<Vec<_>, Unsupported>>()?;
-                let out = mem::image::image(&mut self.st, &wi, name, &imf, &rs, sp.as_ref(), &lanes).map_err(err)?;
+                let out =
+                    mem::image::image(&mut self.st, &wi, name, &imf, &rs, sp.as_ref(), &lanes)
+                        .map_err(err)?;
                 write_back(w, dr, &out)
             })(),
-            Fields::Exp { target, src, compr, done, vm } => (|| {
+            Fields::Exp {
+                target,
+                src,
+                compr,
+                done,
+                vm,
+            } => (|| {
                 let en = (0..4).fold(0u8, |m, i| m | (src[i].is_some() as u8) << i);
-                let ef = mem::export::ExpFields { target: *target, en, compr: *compr, done: *done, vm: *vm };
+                let ef = mem::export::ExpFields {
+                    target: *target,
+                    en,
+                    compr: *compr,
+                    done: *done,
+                    vm: *vm,
+                };
                 let field = |i: usize| -> Result<Option<Vec<B>>, Unsupported> {
                     match &src[i] {
                         Some(o) => {
                             let (r, _) = vreg(o)?;
-                            Ok(Some((0..w.lanes).map(|l| w.v(r, l)).collect::<Result<Vec<_>, _>>()?))
+                            Ok(Some(
+                                (0..w.lanes)
+                                    .map(|l| w.v(r, l))
+                                    .collect::<Result<Vec<_>, _>>()?,
+                            ))
                         }
                         None => Ok(None),
                     }

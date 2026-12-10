@@ -23,7 +23,9 @@ struct Mem {
 
 impl Mem {
     fn rd(&self, a: u64) -> u32 {
-        (0..4).map(|i| (*self.bytes.get(&(a + i)).unwrap_or(&0) as u32) << (8 * i)).sum()
+        (0..4)
+            .map(|i| (*self.bytes.get(&(a + i)).unwrap_or(&0) as u32) << (8 * i))
+            .sum()
     }
     fn wr(&mut self, a: u64, x: u32) {
         for i in 0..4 {
@@ -34,18 +36,41 @@ impl Mem {
 
 /// buffer_load/store_dword{,x2,x3,x4}: base + soffset + offset + index × stride + voffset.
 impl Ext<C> for Mem {
-    fn exec(&mut self, w: &mut Wave<C>, inst: &Instruction, f: &Fields) -> Option<Result<(), Unsupported>> {
+    fn exec(
+        &mut self,
+        w: &mut Wave<C>,
+        inst: &Instruction,
+        f: &Fields,
+    ) -> Option<Result<(), Unsupported>> {
         let name = inst.name()?;
-        let Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, .. } = f else { return None };
-        let n = match name.trim_start_matches("buffer_load_").trim_start_matches("buffer_store_") {
+        let Fields::Buffer {
+            data,
+            addr,
+            rsrc,
+            soffset,
+            offset,
+            offen,
+            idxen,
+            ..
+        } = f
+        else {
+            return None;
+        };
+        let n = match name
+            .trim_start_matches("buffer_load_")
+            .trim_start_matches("buffer_store_")
+        {
             "dword" => 1,
             "dwordx2" => 2,
             "dwordx3" => 3,
             "dwordx4" => 4,
             _ => return Some(Err(Unsupported(name.into()))),
         };
-        let (Operand::Scalar { code: rc, .. }, Some(Operand::Vector { reg: dr, .. }), Operand::Vector { reg: ar, .. }) =
-            (rsrc, data, addr)
+        let (
+            Operand::Scalar { code: rc, .. },
+            Some(Operand::Vector { reg: dr, .. }),
+            Operand::Vector { reg: ar, .. },
+        ) = (rsrc, data, addr)
         else {
             return Some(Err(Unsupported(format!("{name} operands"))));
         };
@@ -72,7 +97,8 @@ impl Ext<C> for Mem {
             }
             for i in 0..n {
                 if name.starts_with("buffer_load") {
-                    w.set_v(*dr as usize + i, l, C::u32(self.rd(a + 4 * i as u64))).unwrap();
+                    w.set_v(*dr as usize + i, l, C::u32(self.rd(a + 4 * i as u64)))
+                        .unwrap();
                 } else {
                     self.wr(a + 4 * i as u64, w.vu(*dr as usize + i, l));
                 }
@@ -83,7 +109,9 @@ impl Ext<C> for Mem {
 }
 
 fn hex(s: &str) -> Vec<u32> {
-    s.split_whitespace().map(|x| u32::from_str_radix(x, 16).unwrap()).collect()
+    s.split_whitespace()
+        .map(|x| u32::from_str_radix(x, 16).unwrap())
+        .collect()
 }
 
 #[test]
@@ -99,7 +127,8 @@ fn anyps5_wave_vectors() {
         let mut lines = block.lines();
         let head: Vec<&str> = lines.next().unwrap().split_whitespace().collect();
         let (label, lanes, mode) = (head[1], head[2].parse::<u32>().unwrap(), head[3]);
-        let (mut code, mut input, mut expect, mut mask) = (vec![], (0, 0, vec![]), (0, 0, vec![]), vec![]);
+        let (mut code, mut input, mut expect, mut mask) =
+            (vec![], (0, 0, vec![]), (0, 0, vec![]), vec![]);
         for l in lines {
             let (k, rest) = l.split_once(' ').unwrap();
             match k {
@@ -110,13 +139,19 @@ fn anyps5_wave_vectors() {
                     let a: usize = it.next().unwrap().parse().unwrap();
                     let b: usize = it.next().unwrap().parse().unwrap();
                     let v = hex(it.next().unwrap_or(""));
-                    if k == "INPUT" { input = (a, b, v) } else { expect = (a, b, v) }
+                    if k == "INPUT" {
+                        input = (a, b, v)
+                    } else {
+                        expect = (a, b, v)
+                    }
                 }
                 _ => {}
             }
         }
         let (ib, ob) = (0x10_0000u64, 0x20_0000u64);
-        let mut mem = Mem { bytes: HashMap::new() };
+        let mut mem = Mem {
+            bytes: HashMap::new(),
+        };
         for t in 0..lanes as usize {
             for i in 0..input.1 {
                 mem.wr(ib + 4 * (t * input.0 + i) as u64, input.2[t * input.1 + i]);
@@ -140,7 +175,10 @@ fn anyps5_wave_vectors() {
         match wave::run_ext(&mut w, &bytes, 0x4000, 100_000, &mut mem) {
             Ok(_) => {}
             // an opcode of a family not merged into this tree yet
-            Err(wave::RunError::Unsupported { why, .. }) if wave::find_op(&why.0).is_none() && (why.0.starts_with("v_") || why.0.starts_with("s_")) => {
+            Err(wave::RunError::Unsupported { why, .. })
+                if wave::find_op(&why.0).is_none()
+                    && (why.0.starts_with("v_") || why.0.starts_with("s_")) =>
+            {
                 println!("{label}: skipped, {} not registered", why.0);
                 skipped += 1;
                 continue;
@@ -160,7 +198,9 @@ fn anyps5_wave_vectors() {
                 } else {
                     bad += 1;
                     if bad <= 6 {
-                        println!("{label}: lane {t} column {i}: {got:#010x}, measured {want:#010x}");
+                        println!(
+                            "{label}: lane {t} column {i}: {got:#010x}, measured {want:#010x}"
+                        );
                     }
                 }
             }
@@ -169,6 +209,9 @@ fn anyps5_wave_vectors() {
         total.0 += ok;
         total.1 += bad;
     }
-    println!("TOTAL {} match, {} differ, {skipped} runs skipped", total.0, total.1);
+    println!(
+        "TOTAL {} match, {} differ, {skipped} runs skipped",
+        total.0, total.1
+    );
     assert_eq!(total.1, 0);
 }

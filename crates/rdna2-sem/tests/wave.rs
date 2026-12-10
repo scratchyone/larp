@@ -65,10 +65,26 @@ fn dpp16(ctrl: u32, src0: u32, row: u32, bank: u32, bc: bool, fi: bool) -> u32 {
     src0 | ctrl << 8 | (fi as u32) << 18 | (bc as u32) << 19 | bank << 24 | row << 28
 }
 fn ds(op: u32, vdst: u32, addr: u32, data0: u32, offset: u16) -> [u32; 2] {
-    [0xD800_0000 | op << 18 | offset as u32, vdst << 24 | data0 << 8 | addr]
+    [
+        0xD800_0000 | op << 18 | offset as u32,
+        vdst << 24 | data0 << 8 | addr,
+    ]
 }
-fn sdwa(src0: u32, dst_sel: u32, dst_u: u32, sel0: u32, sext0: bool, sel1: u32, sext1: bool) -> u32 {
-    src0 | dst_sel << 8 | dst_u << 11 | sel0 << 16 | (sext0 as u32) << 19 | sel1 << 24 | (sext1 as u32) << 27
+fn sdwa(
+    src0: u32,
+    dst_sel: u32,
+    dst_u: u32,
+    sel0: u32,
+    sext0: bool,
+    sel1: u32,
+    sext1: bool,
+) -> u32 {
+    src0 | dst_sel << 8
+        | dst_u << 11
+        | sel0 << 16
+        | (sext0 as u32) << 19
+        | sel1 << 24
+        | (sext1 as u32) << 27
 }
 
 // opcodes (larp_shader::gfx10 tables)
@@ -188,7 +204,11 @@ fn vop3_neg_abs() {
     let mut w = wave(32);
     fill(&mut w, 2, F2 | 0x8000_0000);
     fill(&mut w, 3, F3);
-    let m = |abs, neg| M { abs, neg, ..M::default() };
+    let m = |abs, neg| M {
+        abs,
+        neg,
+        ..M::default()
+    };
     let p: Vec<u32> = [
         vop3(VOP3_ADD_F32, 10, [v(2), v(3), 0], m(0, 0)),
         vop3(VOP3_ADD_F32, 11, [v(2), v(3), 0], m(1, 0)),
@@ -230,13 +250,40 @@ fn output_modifier_and_clamp() {
         w.mode = C::u32(mode(ieee, dx10, 0));
         fill(&mut w, 2, a);
         fill(&mut w, 3, b);
-        run(&mut w, &vop3(VOP3_ADD_F32, 10, [v(2), v(3), 0], M { clamp, omod, ..M::default() }));
-        assert_eq!(w.vu(10, 5), want, "{a:#x}+{b:#x} clamp {clamp} omod {omod} ieee {ieee} dx10 {dx10}");
+        run(
+            &mut w,
+            &vop3(
+                VOP3_ADD_F32,
+                10,
+                [v(2), v(3), 0],
+                M {
+                    clamp,
+                    omod,
+                    ..M::default()
+                },
+            ),
+        );
+        assert_eq!(
+            w.vu(10, 5),
+            want,
+            "{a:#x}+{b:#x} clamp {clamp} omod {omod} ieee {ieee} dx10 {dx10}"
+        );
     }
     let mut w = wave(32);
     w.mode = C::u32(mode(false, true, 3));
     fill(&mut w, 2, F1);
-    run(&mut w, &vop3(VOP3_ADD_F32, 10, [v(2), v(2), 0], M { omod: 1, ..M::default() }));
+    run(
+        &mut w,
+        &vop3(
+            VOP3_ADD_F32,
+            10,
+            [v(2), v(2), 0],
+            M {
+                omod: 1,
+                ..M::default()
+            },
+        ),
+    );
     assert_eq!(w.vu(10, 0), F2, "output denormals kept: omod ignored");
 }
 
@@ -263,7 +310,8 @@ fn vopc_writes_vcc_and_sgpr_masks() {
     for lanes in [32u32, 64] {
         let mut w = wave(lanes);
         for l in 0..lanes {
-            w.set_v(2, l, C::u32(if l % 3 == 0 { F1 } else { F3 })).unwrap();
+            w.set_v(2, l, C::u32(if l % 3 == 0 { F1 } else { F3 }))
+                .unwrap();
         }
         fill(&mut w, 3, F2);
         let ex: u64 = 0xffff_0000_ffff_0fff & rdna2_sem::bv::mask(lanes) as u64;
@@ -273,7 +321,10 @@ fn vopc_writes_vcc_and_sgpr_masks() {
         let mut p = vec![vopc(V_CMP_LT_F32, v(2), 3)];
         p.extend(vop3(V_CMP_LT_F32, 20, [v(2), v(3), 0], M::default()));
         run(&mut w, &p);
-        let want: u64 = (0..lanes).filter(|l| l % 3 == 0 && ex >> l & 1 == 1).map(|l| 1u64 << l).sum();
+        let want: u64 = (0..lanes)
+            .filter(|l| l % 3 == 0 && ex >> l & 1 == 1)
+            .map(|l| 1u64 << l)
+            .sum();
         assert_eq!(w.vcc().v as u64, want, "wave{lanes}");
         assert_eq!(w.mask(20).v as u64, want);
         if lanes == 32 {
@@ -365,7 +416,14 @@ fn branches() {
     for (scc, op, taken) in [(0, 4, true), (1, 4, false), (1, 5, true), (0, 5, false)] {
         let mut w = wave(32);
         w.scc = C::new(1, scc);
-        run(&mut w, &[sopp(op, 1), vop2(V_ADD_NC_U32, 2, int(1), v(0)), vop2(V_ADD_NC_U32, 3, int(2), v(0))]);
+        run(
+            &mut w,
+            &[
+                sopp(op, 1),
+                vop2(V_ADD_NC_U32, 2, int(1), v(0)),
+                vop2(V_ADD_NC_U32, 3, int(2), v(0)),
+            ],
+        );
         assert_eq!(w.vu(2, 4), if taken { 0 } else { 5 });
         assert_eq!(w.vu(3, 4), 6);
     }
@@ -387,8 +445,8 @@ fn branches() {
         vop2(V_ADD_NC_U32, 2, int(1), v(2)),
         vop1(V_READFIRSTLANE, 30, v(0)), // s30 = lowest live lane id
         vop2(V_ADD_NC_U32, 3, 30, v(31)),
-        sop1(0x46, 20, 12),             // exec = ~s12 & exec (s12 is set below)
-        sopp(9, (-5i16) as u16),        // s_cbranch_execnz to the top
+        sop1(0x46, 20, 12),      // exec = ~s12 & exec (s12 is set below)
+        sopp(9, (-5i16) as u16), // s_cbranch_execnz to the top
     ];
     // s12 must be the bit of the lowest live lane: build it with writelane/readlane
     // is overkill here; instead pass it in three steps by hand.
@@ -421,7 +479,10 @@ fn branches() {
         w.set_v(6, l, C::u32(nx)).unwrap();
     }
     run(&mut w, &loop_);
-    assert_eq!([w.vu(2, 0), w.vu(2, 1), w.vu(2, 2), w.vu(2, 3)], [1, 2, 3, 0]);
+    assert_eq!(
+        [w.vu(2, 0), w.vu(2, 1), w.vu(2, 2), w.vu(2, 3)],
+        [1, 2, 3, 0]
+    );
     assert_eq!([w.vu(5, 0), w.vu(5, 1), w.vu(5, 2)], [0, 1, 2]);
     assert_eq!(w.exec_u(), 0);
 }
@@ -459,13 +520,24 @@ fn setreg_writes_mode_fields() {
     w.mode = C::u32(0xc0);
     fill(&mut w, 2, F1);
     fill(&mut w, 3, 0x3380_0001);
-    run(&mut w, &[vop2(V_ADD_F32, 4, v(2), 3), sopk(0x15, 0, 1 << 11 | 1), 3, vop2(V_ADD_F32, 5, v(2), 3)]);
+    run(
+        &mut w,
+        &[
+            vop2(V_ADD_F32, 4, v(2), 3),
+            sopk(0x15, 0, 1 << 11 | 1),
+            3,
+            vop2(V_ADD_F32, 5, v(2), 3),
+        ],
+    );
     assert_eq!(w.vu(4, 0), F1 + 1, "nearest even rounds up");
     assert_eq!(w.vu(5, 0), F1, "toward zero");
     assert_eq!(w.mode.v, 0xc3);
     // the corpus' other setreg targets (hwreg 20 and 21, 32 bits) are kept aside
     let mut w = wave(32);
-    run(&mut w, &[sopk(0x15, 0, 0xf814), 0xdead_beef, sopk(0x12, 7, 0xf814)]);
+    run(
+        &mut w,
+        &[sopk(0x15, 0, 0xf814), 0xdead_beef, sopk(0x12, 7, 0xf814)],
+    );
     assert_eq!(w.su(7), 0xdead_beef);
     assert_eq!(w.mode.v, 0);
 }
@@ -528,14 +600,24 @@ fn dpp16_every_control() {
             for bc in [false, true] {
                 let mut w = wave(lanes);
                 fill(&mut w, 2, 0xdead);
-                run(&mut w, &[vop2(V_ADD_NC_U32, 2, 0xfa, 31), dpp16(ctrl, 1, 0xf, 0xf, bc, false)]);
+                run(
+                    &mut w,
+                    &[
+                        vop2(V_ADD_NC_U32, 2, 0xfa, 31),
+                        dpp16(ctrl, 1, 0xf, 0xf, bc, false),
+                    ],
+                );
                 for l in 0..lanes {
                     let want = match dpp_ref(ctrl, l) {
                         Some(s) => s * 3 + 7,
                         None if bc => 0,
                         None => 0xdead,
                     };
-                    assert_eq!(w.vu(2, l), want, "wave{lanes} ctrl {ctrl:#x} bc {bc} lane {l}");
+                    assert_eq!(
+                        w.vu(2, l),
+                        want,
+                        "wave{lanes} ctrl {ctrl:#x} bc {bc} lane {l}"
+                    );
                 }
             }
         }
@@ -545,7 +627,13 @@ fn dpp16_every_control() {
 #[test]
 fn dpp16_row_and_bank_masks() {
     let mut w = wave(64);
-    run(&mut w, &[vop2(V_ADD_NC_U32, 2, 0xfa, 31), dpp16(0xe4, 1, 0b1010, 0b0110, true, false)]);
+    run(
+        &mut w,
+        &[
+            vop2(V_ADD_NC_U32, 2, 0xfa, 31),
+            dpp16(0xe4, 1, 0b1010, 0b0110, true, false),
+        ],
+    );
     for l in 0..64 {
         let on = (0b1010 >> (l / 16)) & 1 == 1 && (0b0110 >> ((l >> 2) & 3)) & 1 == 1;
         assert_eq!(w.vu(2, l), if on { l * 3 + 7 } else { 0 }, "lane {l}");
@@ -557,8 +645,18 @@ fn dpp_fetch_inactive() {
     for fi in [false, true] {
         let mut w = wave(32);
         set_exec(&mut w, !0b10u64);
-        run(&mut w, &[vop2(V_ADD_NC_U32, 2, 0xfa, 31), dpp16(0xb1, 1, 0xf, 0xf, true, fi)]);
-        assert_eq!(w.vu(2, 0), if fi { 10 } else { 0 }, "lane 0 reads masked-off lane 1");
+        run(
+            &mut w,
+            &[
+                vop2(V_ADD_NC_U32, 2, 0xfa, 31),
+                dpp16(0xb1, 1, 0xf, 0xf, true, fi),
+            ],
+        );
+        assert_eq!(
+            w.vu(2, 0),
+            if fi { 10 } else { 0 },
+            "lane 0 reads masked-off lane 1"
+        );
         assert_eq!(w.vu(2, 1), 0, "lane 1 is off");
         assert_eq!(w.vu(2, 2), 3 * 3 + 7);
     }
@@ -566,7 +664,13 @@ fn dpp_fetch_inactive() {
     let mut w = wave(32);
     fill(&mut w, 2, 0xdead);
     set_exec(&mut w, !0b10u64);
-    run(&mut w, &[vop2(V_ADD_NC_U32, 2, 0xfa, 31), dpp16(0xb1, 1, 0xf, 0xf, false, false)]);
+    run(
+        &mut w,
+        &[
+            vop2(V_ADD_NC_U32, 2, 0xfa, 31),
+            dpp16(0xb1, 1, 0xf, 0xf, false, false),
+        ],
+    );
     assert_eq!(w.vu(2, 0), 0xdead);
     assert_eq!(w.vu(2, 3), 2 * 3 + 7);
 }
@@ -596,7 +700,13 @@ fn dpp_on_reversed_integer_op_permutes_vsrc1() {
         w.set_v(31, l, C::u32(l * 1000)).unwrap();
     }
     // v_subrev_nc_u32 v2, v31 (DPP word's VGPR), v1: D = vsrc1 - src0, row_shr:1 on vsrc1
-    run(&mut w, &[vop2(V_SUBREV_NC_U32, 2, 0xfa, 1), dpp16(0x111, 31, 0xf, 0xf, true, false)]);
+    run(
+        &mut w,
+        &[
+            vop2(V_SUBREV_NC_U32, 2, 0xfa, 1),
+            dpp16(0x111, 31, 0xf, 0xf, true, false),
+        ],
+    );
     for l in 0..32 {
         let s1 = if l % 16 == 0 { 0 } else { (l - 1) * 3 + 7 };
         assert_eq!(w.vu(2, l), s1.wrapping_sub(l * 1000), "lane {l}");
@@ -668,7 +778,18 @@ fn permlanex16() {
             let ex = 0xfff7_fffe_ffff_fffeu64;
             set_exec(&mut w, ex);
             let ex = ex & rdna2_sem::bv::mask(lanes) as u64;
-            run(&mut w, &vop3(V_PERMLANEX16, 2, [v(1), 10, 11], M { opsel, ..M::default() }));
+            run(
+                &mut w,
+                &vop3(
+                    V_PERMLANEX16,
+                    2,
+                    [v(1), 10, 11],
+                    M {
+                        opsel,
+                        ..M::default()
+                    },
+                ),
+            );
             let sel = (s2 as u64) << 32 | s1 as u64;
             for l in 0..lanes {
                 let from = ((l / 16) ^ 1) * 16 + (sel >> (4 * (l % 16)) & 0xf) as u32;
@@ -698,7 +819,11 @@ fn mbcnt() {
         p.extend(vop3(V_MBCNT_HI, 2, [11, v(2), 0], M::default()));
         run(&mut w, &p);
         for l in 0..lanes {
-            let below = if l == 0 { 0 } else { m & (u64::MAX >> (64 - l)) };
+            let below = if l == 0 {
+                0
+            } else {
+                m & (u64::MAX >> (64 - l))
+            };
             assert_eq!(w.vu(2, l), below.count_ones(), "wave{lanes} lane {l}");
         }
     }
@@ -711,29 +836,33 @@ fn swizzle_matches_isa_examples() {
         (
             0xe000,
             [
-                0x1, 0x11, 0x9, 0x19, 0x5, 0x15, 0xd, 0x1d, 0x3, 0x13, 0xb, 0x1b, 0x7, 0x17, 0xf, 0x1f, 0x2, 0x12, 0xa,
-                0x1a, 0x6, 0x16, 0xe, 0x1e, 0x4, 0x14, 0xc, 0x1c, 0x8, 0x18, 0x10, 0x20,
+                0x1, 0x11, 0x9, 0x19, 0x5, 0x15, 0xd, 0x1d, 0x3, 0x13, 0xb, 0x1b, 0x7, 0x17, 0xf,
+                0x1f, 0x2, 0x12, 0xa, 0x1a, 0x6, 0x16, 0xe, 0x1e, 0x4, 0x14, 0xc, 0x1c, 0x8, 0x18,
+                0x10, 0x20,
             ],
         ),
         (
             0xe010,
             [
-                0x1, 0x9, 0x5, 0xd, 0x3, 0xb, 0x7, 0xf, 0x2, 0xa, 0x6, 0xe, 0x4, 0xc, 0x8, 0x10, 0x11, 0x19, 0x15, 0x1d,
-                0x13, 0x1b, 0x17, 0x1f, 0x12, 0x1a, 0x16, 0x1e, 0x14, 0x1c, 0x18, 0x20,
+                0x1, 0x9, 0x5, 0xd, 0x3, 0xb, 0x7, 0xf, 0x2, 0xa, 0x6, 0xe, 0x4, 0xc, 0x8, 0x10,
+                0x11, 0x19, 0x15, 0x1d, 0x13, 0x1b, 0x17, 0x1f, 0x12, 0x1a, 0x16, 0x1e, 0x14, 0x1c,
+                0x18, 0x20,
             ],
         ),
         (
             0xc000 | 1 << 5,
             [
-                0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0x9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf, 0x10, 0x11, 0x12, 0x13, 0x14,
-                0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x1,
+                0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0x9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf, 0x10, 0x11,
+                0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+                0x20, 0x1,
             ],
         ),
         (
             0xc000 | 1 << 10 | 1 << 5,
             [
-                0x20, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0x9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf, 0x10, 0x11, 0x12,
-                0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+                0x20, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0x9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf,
+                0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+                0x1e, 0x1f,
             ],
         ),
     ];
@@ -755,7 +884,13 @@ fn swizzle_matches_isa_examples() {
 #[test]
 fn ds_swizzle_modes_and_inactive_lanes() {
     for lanes in [32u32, 64] {
-        for off in [0x2000u16 | 0x1f, 0x8000 | 0b00_01_10_11, 0xc000 | 1 << 10 | 3 << 5, 5 << 5, 0xe015] {
+        for off in [
+            0x2000u16 | 0x1f,
+            0x8000 | 0b00_01_10_11,
+            0xc000 | 1 << 10 | 3 << 5,
+            5 << 5,
+            0xe015,
+        ] {
             let mut w = wave(lanes);
             fill(&mut w, 2, 0xdead);
             let ex = 0xffff_ffff_fff7_ff7fu64;
@@ -782,7 +917,8 @@ fn ds_bpermute() {
     for lanes in [32u32, 64] {
         let mut w = wave(lanes);
         for l in 0..lanes {
-            w.set_v(3, l, C::u32(((l * 7 + 3) % lanes) * 4 + lanes * 4 * 5)).unwrap();
+            w.set_v(3, l, C::u32(((l * 7 + 3) % lanes) * 4 + lanes * 4 * 5))
+                .unwrap();
         }
         set_exec(&mut w, 0xffff_fffe);
         run(&mut w, &ds(DS_BPERMUTE, 2, 3, 1, 0));
@@ -805,7 +941,14 @@ fn movrel_and_swap() {
     w.sgpr[M0 as usize] = C::u32(10);
     set_exec(&mut w, 0xffff_fff0);
     // ISA §12.8 examples: movrels v5, v7 reads v17; movreld v5, v7 writes v15
-    run(&mut w, &[vop1(V_MOVRELS, 5, v(7)), vop1(V_MOVRELD, 5, v(7)), vop1(V_SWAP, 7, v(17))]);
+    run(
+        &mut w,
+        &[
+            vop1(V_MOVRELS, 5, v(7)),
+            vop1(V_MOVRELD, 5, v(7)),
+            vop1(V_SWAP, 7, v(17)),
+        ],
+    );
     assert_eq!(w.vu(5, 4), 1704);
     assert_eq!(w.vu(5, 0), 0);
     assert_eq!(w.vu(15, 4), 704);
@@ -843,7 +986,15 @@ fn symbolic_wave_equals_concrete() {
         vopc(V_CMP_LT_F32, v(1), 2),
         vop2(V_CNDMASK, 5, v(4), 1),
     ];
-    p.extend(vop3(V_PERMLANEX16, 6, [v(5), 10, 11], M { opsel: 0, ..M::default() }));
+    p.extend(vop3(
+        V_PERMLANEX16,
+        6,
+        [v(5), 10, 11],
+        M {
+            opsel: 0,
+            ..M::default()
+        },
+    ));
     p.extend(vop3(V_READLANE, 12, [v(6), 13, 0], M::default()));
     p.extend(ds(DS_SWIZZLE, 7, 6, 0, 0xc000 | 7 << 5 | 3));
     p.extend(ds(DS_BPERMUTE, 8, 1, 7, 0));
@@ -860,7 +1011,9 @@ fn symbolic_wave_equals_concrete() {
         }
     }
     for _ in 0..4 {
-        let mut cw = Wave::<C>::init(lanes, 10, |_, w| C::new(w, (next() as u128) << 64 | next() as u128));
+        let mut cw = Wave::<C>::init(lanes, 10, |_, w| {
+            C::new(w, (next() as u128) << 64 | next() as u128)
+        });
         cw.sgpr[13] = C::u32((next() % 64) as u32);
         cw.mode = C::u32(0xc0);
         let mut env = HashMap::new();
@@ -881,7 +1034,11 @@ fn symbolic_wave_equals_concrete() {
         }
         for r in 0..10 {
             for l in 0..lanes as usize {
-                assert_eq!(rdna2_sem::smt::eval(&sw.vgpr[r][l], &env), cw.vgpr[r][l], "v{r} lane {l}");
+                assert_eq!(
+                    rdna2_sem::smt::eval(&sw.vgpr[r][l], &env),
+                    cw.vgpr[r][l],
+                    "v{r} lane {l}"
+                );
             }
         }
         for c in 0..128 {
@@ -916,12 +1073,22 @@ fn wave64_lane_local_block_equals_two_wave32_halves() {
         vopc(V_CMP_LT_F32, v(1), 2),
         vop2(V_CNDMASK, 5, v(4), 1),
     ];
-    p.extend(vop3(V_PERMLANEX16, 6, [v(5), 10, 11], M { opsel: 1, ..M::default() }));
+    p.extend(vop3(
+        V_PERMLANEX16,
+        6,
+        [v(5), 10, 11],
+        M {
+            opsel: 1,
+            ..M::default()
+        },
+    ));
     p.extend(ds(DS_SWIZZLE, 7, 6, 0, 0x8000 | 0b00_01_10_11));
     let prog = decode(&p);
     let mut next = rng(0x2545_f491_4f6c_dd1d);
     for _ in 0..16 {
-        let mut w = Wave::<C>::init(64, 10, |_, w| C::new(w, (next() as u128) << 64 | next() as u128));
+        let mut w = Wave::<C>::init(64, 10, |_, w| {
+            C::new(w, (next() as u128) << 64 | next() as u128)
+        });
         w.set_exec(&C::u64(u64::MAX));
         w.mode = C::u32(0xc0);
         let (mut h0, mut h1) = split_halves(&w);
@@ -944,7 +1111,8 @@ fn cmpx_writes_exec_only() {
         for vop3_form in [false, true] {
             let mut w = wave(lanes);
             for l in 0..lanes {
-                w.set_v(2, l, C::u32(if l % 3 == 0 { F1 } else { F3 })).unwrap();
+                w.set_v(2, l, C::u32(if l % 3 == 0 { F1 } else { F3 }))
+                    .unwrap();
             }
             fill(&mut w, 3, F2);
             let ex = 0xffff_0000_ffff_0fffu64;
@@ -956,8 +1124,10 @@ fn cmpx_writes_exec_only() {
                 vec![vopc(V_CMPX_LT_F32, v(2), 3)]
             };
             run(&mut w, &p);
-            let want: u64 =
-                (0..lanes).filter(|l| l % 3 == 0 && ex >> l & 1 == 1).map(|l| 1u64 << l).sum();
+            let want: u64 = (0..lanes)
+                .filter(|l| l % 3 == 0 && ex >> l & 1 == 1)
+                .map(|l| 1u64 << l)
+                .sum();
             assert_eq!(w.exec_u(), want, "wave{lanes} vop3 {vop3_form}");
             assert_eq!(w.vcc().v, 0x1234, "VCC untouched");
         }
@@ -974,7 +1144,10 @@ fn cmpx_writes_exec_only() {
         w.set_v(8, l, C::u32(0x5_0007)).unwrap();
     }
     run(&mut w, &[vopc(V_CMPX_LT_U64, v(6), 4)]); // {v7:v6} = 10 < {v5:v4}
-    assert_eq!(w.exec_u(), 0xff | (0..32).filter(|l| *l > 10).map(|l| 1u64 << l).sum::<u64>());
+    assert_eq!(
+        w.exec_u(),
+        0xff | (0..32).filter(|l| *l > 10).map(|l| 1u64 << l).sum::<u64>()
+    );
     set_exec(&mut w, u64::MAX);
     run(&mut w, &[vopc(V_CMPX_NE_U16, v(8), 0)]); // low half 7 != lane id
     assert_eq!(w.exec_u(), 0xffff_ffff & !(1 << 7));
@@ -988,18 +1161,30 @@ fn memory_through_memext() {
     use rdna2_sem::mem::{MemState, Policy};
     use rdna2_sem::memext::MemExt;
     let mubuf = |op: u32, vdata: u32, vaddr: u32, srsrc: u32, offset: u32| -> [u32; 2] {
-        [0xE000_0000 | op << 18 | 1 << 12 | offset, ZERO << 24 | (srsrc / 4) << 16 | vdata << 8 | vaddr]
+        [
+            0xE000_0000 | op << 18 | 1 << 12 | offset,
+            ZERO << 24 | (srsrc / 4) << 16 | vdata << 8 | vaddr,
+        ]
     };
     let smem = |op: u32, sdata: u32, sbase: u32, offset: u32| -> [u32; 2] {
-        [0xF400_0000 | op << 18 | sdata << 6 | sbase / 2, NULL_CODE << 25 | offset]
+        [
+            0xF400_0000 | op << 18 | sdata << 6 | (sbase / 2),
+            NULL_CODE << 25 | offset,
+        ]
     };
     let exp = |target: u32, en: u32, v: [u32; 4]| -> [u32; 2] {
-        [0xF800_0000 | 1 << 11 | target << 4 | en, v[3] << 24 | v[2] << 16 | v[1] << 8 | v[0]]
+        [
+            0xF800_0000 | 1 << 11 | target << 4 | en,
+            v[3] << 24 | v[2] << 16 | v[1] << 8 | v[0],
+        ]
     };
     for lanes in [32u32, 64] {
         let mut w = wave(lanes);
         // V# at 0x1_0000 (raw buffer, num_records 0x1000, dword format) in s[4:7]
-        for (i, x) in [0x0001_0000u32, 0, 0x1000, 0x3101_6fac].into_iter().enumerate() {
+        for (i, x) in [0x0001_0000u32, 0, 0x1000, 0x3101_6fac]
+            .into_iter()
+            .enumerate()
+        {
             w.sgpr[4 + i] = C::u32(x);
         }
         w.set_s(8, &C::u64(0x2_0000)).unwrap();
@@ -1010,7 +1195,8 @@ fn memory_through_memext() {
         p.extend(smem(0, 20, 8, 4)); // s_load_dword s20, s[8:9], 4
         p.extend(exp(0, 0xf, [1, 3, 1, 3])); // exp mrt0 v1, v3, v1, v3 done
         let mut st = MemState::<C>::new(0x1000, Policy::RDNA2);
-        st.global.write(&C::new(1, 1), &C::u64(0x2_0004), &C::u32(0xfeed_f00d));
+        st.global
+            .write(&C::new(1, 1), &C::u64(0x2_0004), &C::u32(0xfeed_f00d));
         let mut ext = MemExt::new(st);
         if wave::find_op("v_lshlrev_b32").is_none() {
             eprintln!("v_lshlrev_b32 not registered (int family): skipped");
@@ -1025,13 +1211,24 @@ fn memory_through_memext() {
             let on = ex >> l & 1 == 1;
             let stored = ext.st.global.read(&C::u64(0x1_0000 + 4 * l as u64), 4).v as u32;
             assert_eq!(stored == l * 3 + 7, on, "wave{lanes} lane {l} store");
-            assert_eq!(w.vu(3, l), if on { l * 3 + 7 } else { 0 }, "wave{lanes} lane {l} load");
+            assert_eq!(
+                w.vu(3, l),
+                if on { l * 3 + 7 } else { 0 },
+                "wave{lanes} lane {l} load"
+            );
         }
         assert_eq!(w.su(20), 0xfeed_f00d);
         assert_eq!(ext.st.exports.len(), 1);
         assert_eq!(ext.st.exports[0].exec.v as u64, ex);
         let d = ext.st.exports[0].data[1].as_ref().unwrap();
         assert_eq!(d[0].v as u32, 7);
-        assert!(ext.st.effects.iter().filter(|e| e.op == "buffer_store_dword").count() as u32 >= lanes - 2);
+        assert!(
+            ext.st
+                .effects
+                .iter()
+                .filter(|e| e.op == "buffer_store_dword")
+                .count() as u32
+                >= lanes - 2
+        );
     }
 }
