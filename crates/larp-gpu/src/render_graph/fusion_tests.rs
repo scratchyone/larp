@@ -258,3 +258,19 @@ fn a_mask_of_a_uniform_condition_is_no_vote() {
     w.extend([s_and_any, s_cselect_all]);
     assert_eq!(pointwise(&program(&w), &io(EIGHT)), Err(Refusal::Lanes));
 }
+
+#[test]
+fn a_branch_on_a_uniform_mask_is_no_vote_and_on_a_compare_is() {
+    let s_cmp_eq_s0_0 = 0xBF00_0000 | 6 << 16 | 128 << 8;
+    let s_cselect_exec = 0x8000_0000 | 0xa << 23 | 5 << 16 | 128 << 8 | 126;
+    let s_and_vcc = 0x8000_0000 | 0xe << 23 | 106 << 16 | 5 << 8 | 126;
+    let s_cbranch_vccz = 0xBF86_0000;
+    let v_cmp_gt_vcc = 0x7D88_0000;
+    assert_eq!(text(&[s_cbranch_vccz, v_cmp_gt_vcc])[1], "v_cmp_gt_u32 vcc, s0, v0");
+    let mut w = copy(3);
+    w.extend([s_cmp_eq_s0_0, s_cselect_exec, s_and_vcc, s_cbranch_vccz]);
+    assert_eq!(pointwise(&program(&w), &io(EIGHT)), Ok(()));
+    let mut w = copy(3);
+    w.extend([v_cmp_gt_vcc, s_cbranch_vccz]);
+    assert_eq!(pointwise(&program(&w), &io(EIGHT)), Err(Refusal::Lanes));
+}

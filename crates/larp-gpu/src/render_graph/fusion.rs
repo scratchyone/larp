@@ -340,7 +340,7 @@ fn at_own_pixel(f: &mut Follow, inst: &Inst) -> bool {
 }
 
 /// Lane exchanges: what a lane gets from another.
-const LANES: [&str; 8] = [
+const LANES: [&str; 7] = [
     "v_readlane_b32",
     "v_writelane_b32",
     "v_permlane16_b32",
@@ -348,8 +348,37 @@ const LANES: [&str; 8] = [
     "v_mbcnt_lo_u32_b32",
     "v_mbcnt_hi_u32_b32",
     "v_readfirstlane_b32",
-    "s_cbranch_vccz",
 ];
+
+/// The lane masks a lane's own values made: compares' lanes (EXEC as
+/// `v_cmpx` writes it among them), and what [`flows`] makes of them.
+fn varying(p: &Program) -> std::collections::HashSet<Value> {
+    let mut out = std::collections::HashSet::new();
+    loop {
+        let before = out.len();
+        for i in p.blocks.iter().flat_map(|b| &b.insts) {
+            let compare = i.name().starts_with("v_cmp");
+            let flows = matches!(i.machine.encoding, Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk)
+                && flows(i, &out)
+                && i.reads.iter().any(|r| out.contains(&r.1));
+            for &(reg, v) in &i.writes {
+                if (compare && !matches!(reg, Reg::V(_))) || flows {
+                    out.insert(v);
+                }
+            }
+        }
+        for b in &p.blocks {
+            for phi in &b.phis {
+                if phi.args.iter().any(|a| out.contains(a)) {
+                    out.insert(phi.value);
+                }
+            }
+        }
+        if out.len() == before {
+            return out;
+        }
+    }
+}
 
 /// Whether the compute program `p` (laid out as `cs` says) is pointwise:
 /// see the module's text.
@@ -368,6 +397,7 @@ pub(crate) fn refusal(p: &Program, cs: &ComputeIo) -> Result<(), (Refusal, &'sta
 pub(crate) fn refusal_with(p: &Program, cs: &ComputeIo, buffer_loads: bool) -> Result<(), (Refusal, &'static str)> {
     let mut f = Follow::new(p, cs);
     let masks = masks(p);
+    let varying = varying(p);
     for b in &p.blocks {
         if b.exit == larp_shader::ir::Exit::Indirect {
             return Err((Refusal::Code, "s_setpc_b64"));
@@ -419,10 +449,12 @@ pub(crate) fn refusal_with(p: &Program, cs: &ComputeIo, buffer_loads: bool) -> R
                         return Err((Refusal::Lanes, name));
                     }
                 }
-                Encoding::Sopp => {
-                    if LANES.contains(&name) || name.starts_with("s_cbranch_scc") && i.reads.iter().any(|r| masks.contains(&r.1)) {
-                        return Err((Refusal::Lanes, name));
-                    }
+                // A branch on lanes' own values made one bit: a vote.
+                Encoding::Sopp
+                    if (name.starts_with("s_cbranch_scc") || name.starts_with("s_cbranch_vcc"))
+                        && i.reads.iter().any(|r| varying.contains(&r.1)) =>
+                {
+                    return Err((Refusal::Lanes, name));
                 }
                 _ => {}
             }
