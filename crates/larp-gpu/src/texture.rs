@@ -242,6 +242,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
+    // (The copies are work on the list: `HostList::filter_redundant_globals`.)
+    list.note_gpu_work();
     list.keep(&through.buffer);
     true
 }

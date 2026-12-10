@@ -109,6 +109,8 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+mod barrier_plan;
+
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -2331,6 +2333,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
             }
         }
+        // (The copy and the pass are work on the list: no title barrier before them holds for one
+        // after.)
+        l.note_gpu_work();
         l.keep(&from_resource);
         l.keep(&resource);
         keep_span(l, &from_span);
@@ -2924,6 +2929,9 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
         let passes = record_jobs(ready, l, jobs, rehydrate);
+        // The refreshes, passes and builds above are work on the list, however far
+        // `record_jobs` got: no title barrier before them holds for a title barrier after.
+        l.note_gpu_work();
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -3014,6 +3022,7 @@ mod indexed_table_tests {
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let l4 = &l.list7;
+    let opt = crate::perf_flags::opt_barriers();
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -3088,6 +3097,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    let mut pool_writes = barrier_plan::PoolWrites::default();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3133,8 +3143,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+            // read it, and after a pass of this call that wrote it ([`barrier_plan::PoolWrites`]).
+            if pool_writes.wait_before(opt, array.at, array.len) {
+                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
@@ -3143,18 +3155,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         tables.push((k, (out.clone(), holds, ranges)));
         written.push(out);
     }
-    if !written.is_empty() {
-        let mut barriers = Vec::with_capacity(written.len() + 2);
-        barriers.push(uav_barrier_for(&ready.counts));
-        barriers.push(uav_barrier_for(&ready.copies._pool));
-        barriers.extend(written.iter().map(|w| {
-            transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-        }));
-        // SAFETY: an open list, live buffers in unordered access.
-        unsafe { l.list.ResourceBarrier(&barriers) };
-        for w in &written {
-            l.keep(w);
-        }
+    // (The inputs written are readied for the builds with the wait before them,
+    // [`barrier_plan::before_builds`], or by themselves where the call ends first.)
+    for w in &written {
+        l.keep(w);
     }
     // The builds.
     let mut descs = Vec::new();
@@ -3175,7 +3179,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
-    let mut built_dests: Vec<ID3D12Resource> = Vec::new();
     {
         let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
@@ -3265,9 +3268,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 None => info.ResultDataMaxSizeInBytes,
             };
             l.keep(&resource);
-            if !built_dests.iter().any(|r| r.as_raw() == resource.as_raw()) {
-                built_dests.push(resource.clone());
-            }
             let span = job.span.as_ref().map(|s| s.0.clone());
             keep_span(l, &span);
             // (a prebuilt structure's range: not handed out again before this list has run,
@@ -3406,7 +3406,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
         }
     }
+    let named = Named {
+        counts: &ready.counts,
+        pool: &ready.copies._pool,
+        inputs: &written,
+        post: post.as_ref().map(|p| &p.resource),
+    };
     if descs.is_empty() {
+        if !written.is_empty() {
+            emit_plan(l, &barrier_plan::inputs_ready(written.len()), &named);
+        }
         return passes;
     }
     // The layer's scratch, for a rehydrate call's builds.
@@ -3420,6 +3429,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             for (_, k, _, _) in &descs {
                 m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
             }
+            drop(m);
+            if !written.is_empty() {
+                emit_plan(l, &barrier_plan::inputs_ready(written.len()), &named);
+            }
             return passes;
         };
         Some(scratch)
@@ -3428,13 +3441,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
-    if let Some(p) = &post {
-        before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    // have been read by a dispatch before it. The post-build buffer is new, in the common
+    // state; the inputs the passes wrote go to the read state the builds need.
+    for call in barrier_plan::before_builds(opt, written.len(), post.is_some()) {
+        emit_plan(l, &call, &named);
     }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3458,24 +3469,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        if crate::perf_flags::opt_barriers() && !built_dests.is_empty() {
-            let mut after: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(built_dests.len() + usize::from(post.is_some()));
-            for r in &built_dests {
-                after.push(uav_barrier_for(r));
-            }
-            if let Some(p) = &post {
-                after.push(uav_barrier_for(&p.resource));
-            }
-            l4.ResourceBarrier(&after);
-        } else {
-            l4.ResourceBarrier(&[uav_barrier()]);
-        }
     }
+    // Behind the builds: what they and the copies of the positions wrote, and (the flag on) the
+    // post-build buffer to the copy source state for `give_sizes`, in one call.
+    emit_plan(l, &barrier_plan::after_builds(opt, post.is_some()), &named);
     l.note_gpu_work();
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
-    give_sizes(l, post.as_ref(), &jobs, &descs);
+    give_sizes(l, opt, post.as_ref(), &named, &jobs, &descs);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
@@ -3529,7 +3531,9 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
 /// memory, or that has no copy, is not answered (counted).
 fn give_sizes(
     l: &HostList,
+    opt: bool,
     post: Option<&Arc<PostBuild>>,
+    named: &Named,
     jobs: &[Job],
     descs: &[(
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
@@ -3539,15 +3543,14 @@ fn give_sizes(
     )],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
-        unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
+        // (The buffer was written by this list's builds; with the flag on `after_builds` took
+        // it to the copy source state.)
+        if let Some(call) = barrier_plan::sizes_head(opt, true) {
+            emit_plan(l, &call, named);
         }
         l.keep(&post.resource);
     }
+    let mut copied = 0usize;
     for (_, k, slot, fallback) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3594,12 +3597,57 @@ fn give_sizes(
             unsafe {
                 l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &src_post.resource, 8 * u64::from(src_slot), 8);
             }
+            copied += 1;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if let Some(call) = barrier_plan::sizes_tail(opt, copied) {
+        emit_plan(l, &call, named);
+    }
 }
+
+/// The resources a build call's barrier plans name ([`barrier_plan`]).
+struct Named<'a> {
+    counts: &'a ID3D12Resource,
+    pool: &'a ID3D12Resource,
+    /// The inputs the call's passes wrote, in unordered access until readied.
+    inputs: &'a [ID3D12Resource],
+    post: Option<&'a ID3D12Resource>,
+}
+
+/// `plan` as one `ResourceBarrier` call on `l` (nothing when it is empty). An entry naming a
+/// resource the call does not have is left out.
+fn emit_plan(l: &HostList, plan: &[barrier_plan::Bar], named: &Named) {
+    use barrier_plan::{Bar, Res};
+    let barriers: Vec<D3D12_RESOURCE_BARRIER> = plan
+        .iter()
+        .filter_map(|bar| {
+            Some(match *bar {
+                Bar::AllUav => uav_barrier(),
+                Bar::Uav(Res::Counts) => uav_barrier_for(named.counts),
+                Bar::Uav(Res::Pool) => uav_barrier_for(named.pool),
+                Bar::InputRead(i) => transition(
+                    named.inputs.get(i)?,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                ),
+                Bar::PostIn => {
+                    transition(named.post?, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                }
+                Bar::PostOut => {
+                    transition(named.post?, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)
+                }
+            })
+        })
+        .collect();
+    if !barriers.is_empty() {
+        // SAFETY: an open list; every resource named is live and held by the list (the
+        // counters and the pool for the process, the inputs and the post-build buffer by
+        // `HostList::keep`), each in the state its entry starts from.
+        unsafe { l.list.ResourceBarrier(&barriers) };
+    }
+}
+
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
 /// dispatched (D3D12's limit is 65535).

@@ -4040,6 +4040,10 @@ impl State {
     /// the next draw or dispatch sets the heaps, root signatures and
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
+        // The foreign work (an upscaler's or sharpener's) is work on the list: a title
+        // barrier before it holds nothing for a title barrier after it
+        // (`HostList::filter_redundant_globals`).
+        list.note_gpu_work();
         self.flush_batch(list);
         self.set_again(list);
     }
@@ -10856,5 +10860,27 @@ mod picks_tests {
         println!(
             "bench_published_spans_vs_rebuild (80k slots, 6.4k copies, {PASSES} passes): naive_spans={naive_spans_us:.2} us/pass, cached_spans={cached_spans_us:.2} us/pass, take_put_1k={take_put_us:.2} us/pass, update_noop_1k={update_noop_us:.2} us/pass"
         );
+    }
+}
+
+#[cfg(test)]
+mod foreign_work_tests {
+    use super::State;
+    use crate::barriers::FULL;
+    use crate::host::pix_test_support::mock_host_list;
+
+    #[test]
+    fn foreign_work_ends_the_back_to_back_barrier_window() {
+        let (host, log) = mock_host_list();
+        host.record_globals(&[FULL]);
+        let mut again = vec![FULL];
+        host.filter_redundant_globals(&mut again);
+        assert!(again.is_empty(), "nothing recorded since the first: the second is redundant");
+        // An upscaler's evaluation (or a sharpener's pass) recorded on the list in between.
+        State::default().after_foreign(&host);
+        let mut after = vec![FULL];
+        host.filter_redundant_globals(&mut after);
+        assert_eq!(after, vec![FULL], "a title barrier behind foreign work is recorded");
+        assert!(log.failures.lock().unwrap().is_empty(), "{:?}", log.failures.lock().unwrap());
     }
 }
