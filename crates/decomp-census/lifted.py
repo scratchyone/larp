@@ -23,6 +23,7 @@ rows = [r for r in csv.DictReader(open(os.path.join(D, 'shaders.csv')))]
 out = csv.writer(open(os.path.join(D, 'lifted.csv'), 'w'))
 out.writerow(['i', 'stage', 'verdict', 'reason', 'ref_ins', 'lifted_ins', 'ms_reference', 'ms_lift', 'ms_opt_emit', 'ms_validate'])
 st = collections.defaultdict(lambda: collections.Counter()); reasons = collections.defaultdict(collections.Counter)
+rules = collections.defaultdict(collections.Counter)
 for r in rows:
     if r['error']: continue
     i = int(r['i']); s = r['stage']; v = r.get('verdict', '')
@@ -37,6 +38,9 @@ for r in rows:
             c['ship'] += shipped; c['ship_p'] += shipped ** 1.12
         if a is not None and b is not None:
             c['pairs'] += 1; c['ref'] += a; c['lif'] += b; c['ref_p'] += a ** 1.12; c['lif_p'] += b ** 1.12
+        for ru in filter(None, (r.get('rule_list') or '').split('|')):
+            name = ru.split('(')[0].split(' ')[0]
+            rules[k][(name, v)] += 1
         for ph in ('ms_reference', 'ms_lift', 'ms_opt_emit', 'ms_validate'):
             c[ph] += float(r.get(ph) or 0)
 L = ['# Lifted path census', '', '| stage | shaders | proven | tested | failed | fallback | lifted pairs | DXIL ref→lifted (pairs) | Σins^1.12 ref→lifted (pairs) | shipped DXIL vs today (proven only) | CPU s ref / lift / opt+emit / validate |', '|---|---|---|---|---|---|---|---|---|---|---|']
@@ -47,4 +51,6 @@ for k, c in sorted(st.items(), key=lambda kv: kv[0] == 'all'):
     L.append(f"| {k} | {c['n']} | {c['proven']} | {c['tested']} | {c['failed']} | {c['fallback']} | {c['pairs']} | {pr} | {pp} | {sh} | {c['ms_reference']/1e3:.1f} / {c['ms_lift']/1e3:.1f} / {c['ms_opt_emit']/1e3:.1f} / {c['ms_validate']/1e3:.1f} |")
 L += ['', '## Top non-shipping reasons (all stages)', '']
 for why, k in reasons['all'].most_common(15): L.append(f'- {k}: {why}')
+L += ['', '## Rule applications (all stages; rule, verdict of the shader: count)', '']
+for (name, v), k in sorted(rules['all'].items(), key=lambda kv: -kv[1])[:40]: L.append(f'- {name} [{v}]: {k}')
 open(os.path.join(D, 'lifted.md'), 'w').write('\n'.join(L) + '\n'); print('\n'.join(L))

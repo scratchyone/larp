@@ -133,7 +133,7 @@ fn main() {
                                 std::fs::write(format!("{d}/{i:05}.{:?}.lifted.dxil", h.stage), x).unwrap();
                             }
                             let row = format!(
-                                ",{},{},{bytes},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{}",
+                                ",{},{},{bytes},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{}",
                                 m.verdict.label(),
                                 m.verdict.reason().replace([',', '\n'], ";"),
                                 m.ms_reference,
@@ -142,11 +142,12 @@ fn main() {
                                 m.ms_validate,
                                 m.ms_smt,
                                 m.ms_diff,
-                                m.rules.len()
+                                m.rules.len(),
+                                m.rules.iter().map(|r| r.replace([',', '\n', '|'], ";")).collect::<Vec<_>>().join("|")
                             );
                             (Ok(m.reference), row)
                         }
-                        Err(_) => (Err(Box::new("panic") as Box<dyn std::any::Any + Send>), ",panic,decomp panicked,0,0,0,0,0,0,0,0".to_string()),
+                        Err(_) => (Err(Box::new("panic") as Box<dyn std::any::Any + Send>), ",panic,decomp panicked,0,0,0,0,0,0,0,0,".to_string()),
                     };
                     let ms = t.elapsed().as_secs_f64() * 1e3;
                     #[cfg(feature = "attrib")]
@@ -215,7 +216,7 @@ fn main() {
         write!(f, ",role_{r}").unwrap();
     }
     if cfg!(feature = "decomp") {
-        write!(f, ",verdict,reason,lifted_bytes,ms_reference,ms_lift,ms_opt_emit,ms_validate,ms_smt,ms_diff,rules").unwrap();
+        write!(f, ",verdict,reason,lifted_bytes,ms_reference,ms_lift,ms_opt_emit,ms_validate,ms_smt,ms_diff,rules,rule_list").unwrap();
     }
     writeln!(f).unwrap();
     for r in &rows {
