@@ -54,6 +54,54 @@ where
     bad
 }
 
+/// Runs the conformance checks through a recording device and writes the tape.
+fn tape_record<D: Device>(dev: D, path: &str) -> i32 {
+    let backend = dev.backend();
+    let h = match Harness::new(larp_rhi::tape::Recorder::new(dev)) {
+        Ok(h) => h,
+        Err(e) => { println!("harness FAIL {e:#}"); return 2; }
+    };
+    let names: Vec<&str> = larp_rhi::conformance::checks::<larp_rhi::tape::Recorder<D>>().iter().map(|c| c.0).collect();
+    let out = larp_rhi::conformance::run_all_marked(&h, None, |i, _| h.dev.frame(i));
+    let bad = out.iter().filter(|o| o.result.is_err()).count();
+    for o in out.iter().filter(|o| o.result.is_err()) {
+        println!("{} FAIL {:#}", o.name, o.result.as_ref().err().unwrap());
+    }
+    h.dev.frame(names.len() as u64);
+    let tape = h.dev.tape();
+    let ops = h.dev.op_count();
+    drop(h);
+    if let Err(e) = std::fs::write(path, &tape) {
+        println!("write FAIL {e}");
+        return 2;
+    }
+    println!("tape recorded on {backend}: {} checks ({bad} failed), {ops} ops, {} bytes -> {path}", names.len(), tape.len());
+    for (i, n) in names.iter().enumerate() {
+        println!("# frame {i} = {n}");
+    }
+    bad as i32
+}
+
+fn tape_play<D: Device>(dev: D, path: &str) -> i32 {
+    let backend = dev.backend();
+    let tape = match std::fs::read(path) {
+        Ok(t) => t,
+        Err(e) => { println!("read FAIL {e}"); return 2; }
+    };
+    let t0 = std::time::Instant::now();
+    match larp_rhi::tape::play(&dev, &tape) {
+        Ok(r) => {
+            println!("tape played on {backend}: {} ops, {} frames, {} submits, {} checks, {} mismatches, {:.1} ms",
+                r.ops, r.frames, r.submits, r.checks, r.mismatches.len(), t0.elapsed().as_secs_f64() * 1e3);
+            for m in &r.mismatches {
+                println!("mismatch {m}");
+            }
+            0
+        }
+        Err(e) => { println!("play FAIL {e:#}"); 2 }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("conform");
@@ -75,6 +123,24 @@ fn main() {
         },
         ("accel", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&Default::default()) {
             Ok(d) => accel(d),
+            Err(e) => { println!("device FAIL {e:#}"); 2 }
+        },
+        ("tape-record", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, ..Default::default() }) {
+            Ok(d) => tape_record(d, filter.unwrap_or("conform.tape")),
+            Err(e) => { println!("device FAIL {e:#}"); 2 }
+        },
+        #[cfg(windows)]
+        ("tape-record", BackendKind::D3d12) => match larp_rhi::d3d12::D3d12Device::new(&Default::default()) {
+            Ok(d) => tape_record(d, filter.unwrap_or("conform.tape")),
+            Err(e) => { println!("device FAIL {e:#}"); 2 }
+        },
+        ("tape-play", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, ..Default::default() }) {
+            Ok(d) => tape_play(d, filter.unwrap_or("conform.tape")),
+            Err(e) => { println!("device FAIL {e:#}"); 2 }
+        },
+        #[cfg(windows)]
+        ("tape-play", BackendKind::D3d12) => match larp_rhi::d3d12::D3d12Device::new(&Default::default()) {
+            Ok(d) => tape_play(d, filter.unwrap_or("conform.tape")),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
         ("bench", _) => { larp_rhi::bench::main(backend, &args[3..]); 0 }

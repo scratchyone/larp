@@ -174,9 +174,17 @@ pub fn checks<D: Device>() -> Vec<Check<D>> {
 }
 
 pub fn run_all<D: Device>(h: &Harness<D>, filter: Option<&str>) -> Vec<Outcome> {
+    run_all_marked(h, filter, |_, _| {})
+}
+
+/// [`run_all`], calling `mark(index, name)` before each check (the tape's frame marks).
+pub fn run_all_marked<D: Device>(h: &Harness<D>, filter: Option<&str>, mark: impl Fn(u64, &str)) -> Vec<Outcome> {
     checks::<D>()
         .into_iter()
-        .filter(|(n, _)| filter.is_none_or(|f| n.contains(f)))
+        .enumerate()
+        .filter(|(_, (n, _))| filter.is_none_or(|f| n.contains(f)))
+        .map(|(i, (name, f))| (i, name, f))
+        .map(|(i, name, f)| { mark(i as u64, name); (name, f) })
         .map(|(name, f)| Outcome {
             name,
             result: std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(h)))
