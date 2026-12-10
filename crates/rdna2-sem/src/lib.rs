@@ -12,6 +12,7 @@ pub mod fp;
 pub mod mem;
 pub mod mode;
 pub mod ops;
+pub mod prove;
 pub mod smt;
 pub mod uf;
 
