@@ -8,6 +8,7 @@
 pub mod candidate;
 pub mod dump;
 pub mod emit_dxil;
+pub mod eval;
 pub mod ir;
 pub mod lift;
 pub mod splice;

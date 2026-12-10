@@ -170,3 +170,49 @@ fn guarded_effects_run_under_an_if() {
     assert_eq!(count(f, |o| matches!(o, Op::Store { .. })), 2);
     assert_eq!(count(f, |o| matches!(o, Op::Load { .. })), 1);
 }
+
+/// A scalar the console's wave computes inside a divergent `if` is the whole wave's after
+/// the join (the diff test against rdna2-sem showed a per-lane phi gets it wrong): the
+/// join picks the value of the way taken latest in the code by any lane.
+#[test]
+fn scalar_through_a_divergent_join_is_the_waves() {
+    let l = lifted(programs::SCALAR_IN_DIVERGENT, false);
+    let f = &l.function;
+    assert_eq!(f.machine_ops(), 0, "{:?}", l.stats.machine_by_name);
+    assert_eq!(count(f, |o| matches!(o, Op::ReadFirstWhere)), 1);
+    assert_eq!(count(f, |o| matches!(o, Op::WaveMax)), 1);
+}
+
+/// A scalar counted in a loop lanes leave at different iterations, read after the loop:
+/// the console's value is the wave's last iteration's, so the exit takes the value of the
+/// lanes that iterated most.
+#[test]
+fn scalar_out_of_a_divergent_loop_is_the_waves() {
+    let l = lifted(programs::SCALAR_OUT_OF_LOOP, false);
+    let f = &l.function;
+    assert_eq!(f.machine_ops(), 0, "{:?}", l.stats.machine_by_name);
+    assert!(count(f, |o| matches!(o, Op::ReadFirstWhere)) >= 1);
+}
+
+/// DESIGN.md 4.1: the position/depth slice is tagged INVARIANT, the rest is not.
+#[test]
+fn position_slice_is_invariant() {
+    let l = lifted(programs::POSITION, false);
+    let f = &l.function;
+    let muls: Vec<_> = f.insts().into_iter().filter(|i| matches!(i.op, Op::FMul)).collect();
+    assert_eq!(muls.len(), 2);
+    let inv: Vec<bool> = muls.iter().map(|i| f.invariant.contains(&i.dst.expect("a result"))).collect();
+    assert_eq!(inv, vec![true, false]);
+    let add = f.insts().into_iter().find(|i| matches!(i.op, Op::FAdd)).expect("the add");
+    assert!(f.invariant.contains(&add.dst.expect("a result")));
+}
+
+#[test]
+fn reductions_dpp_permlane_and_a_guarded_readfirstlane() {
+    let l = lifted(programs::REDUCE, false);
+    let f = &l.function;
+    assert_eq!(f.machine_ops(), 0, "{:?}", l.stats.machine_by_name);
+    assert_eq!(count(f, |o| matches!(o, Op::DppWrites(_))), 2);
+    assert_eq!(count(f, |o| matches!(o, Op::Lanes(_))), 3);
+    assert_eq!(count(f, |o| matches!(o, Op::ReadFirstWhere)), 1);
+}
