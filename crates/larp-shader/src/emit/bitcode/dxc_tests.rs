@@ -2,12 +2,22 @@
 //! on translations already made compared with the lowering's on the CPU.
 
 use super::interp::run;
-use super::{Attr, Module, gradient_op};
+use super::{Attr, Module, lane_dependent};
 
 #[test]
-fn only_samples_with_implicit_derivatives_are_gradient_ops() {
-    for name in ["dx.op.sample.f32", "dx.op.sampleBias.f32", "dx.op.sampleCmp.f32", "dx.op.calculateLOD.f32"] {
-        assert!(gradient_op(name), "{name}");
+fn lane_dependent_ops_are_the_wave_quad_and_implicit_derivative_ones() {
+    for name in [
+        "dx.op.sample.f32",
+        "dx.op.sampleBias.f32",
+        "dx.op.sampleCmp.f32",
+        "dx.op.calculateLOD.f32",
+        "dx.op.quadReadLaneAt.i32",
+        "dx.op.quadOp.i32",
+        "dx.op.waveReadLaneFirst.i32",
+        "dx.op.waveActiveBallot",
+        "dx.op.waveAnyTrue",
+    ] {
+        assert!(lane_dependent(name), "{name}");
     }
     for name in [
         "dx.op.sampleLevel.f32",
@@ -16,16 +26,16 @@ fn only_samples_with_implicit_derivatives_are_gradient_ops() {
         "dx.op.textureLoad.f32",
         "dx.op.rawBufferLoad.f32",
         "dx.op.unary.f32",
-        "dx.op.quadReadLaneAt.i32",
+        "dx.op.waveGetLaneIndex",
         "main",
         "sample",
     ] {
-        assert!(!gradient_op(name), "{name}");
+        assert!(!lane_dependent(name), "{name}");
     }
 }
 
 #[test]
-fn dxc_bitcode_marks_only_gradient_ops_convergent() {
+fn dxc_bitcode_marks_only_lane_dependent_ops() {
     let mut m = Module::default();
     let f32t = m.float();
     let ty = m.func_ty(f32t, vec![]);
@@ -36,7 +46,7 @@ fn dxc_bitcode_marks_only_gradient_ops_convergent() {
     let plain: Vec<u64> = m.funcs.iter().map(|f| f.attr_list(false)).collect();
     let dxc: Vec<u64> = m.funcs.iter().map(|f| f.attr_list(true)).collect();
     assert_eq!(plain, [3, 3, 1, 2]);
-    assert_eq!(dxc, [7, 3, 5, 2]);
+    assert_eq!(dxc, [7, 3, 5, 6]);
 }
 
 #[test]

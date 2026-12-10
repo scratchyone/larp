@@ -4,7 +4,8 @@
 //! process through `IDxcOptimizer`
 //! (`dxcompiler.dll`, or `libdxcompiler.so` off Windows), before the
 //! container is hashed. The module goes in as [`Module::write_for_dxc`]
-//! writes it (the samples that take implicit derivatives `convergent`).
+//! writes it (the wave, quad and implicit-derivative operations
+//! `convergent` and `noduplicate`).
 //! The result is kept only when DXC's own validator accepts the container
 //! it makes; otherwise, or without the library, the shader is the one the
 //! lowering made.
