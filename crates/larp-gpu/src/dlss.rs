@@ -46,7 +46,7 @@
 //! virtual functions, whose layout is checked at start ([`Layout`]).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -1560,6 +1560,19 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             QUERIES[1].fetch_add(1, Relaxed);
             let index: i32 = read(desc, 0x10);
             let count: i32 = read(desc, 0x14);
+            // `LARP_DRS_DIAG`: the phase count of the scaled width (the
+            // title asked for its count once, at the full width).
+            let count = match crate::drsdiag::current() {
+                Some([width, _]) if width > 0 && SIZES[2].load(Relaxed) > 0 => {
+                    let scaled = jitter_phase_count(width, SIZES[2].load(Relaxed));
+                    static LAST_COUNT: AtomicI32 = AtomicI32::new(0);
+                    if LAST_COUNT.swap(scaled, Relaxed) != scaled {
+                        tracing::info!(title = count, scaled, width, "drs diag: jitter phase count of the scaled width");
+                    }
+                    scaled
+                }
+                _ => count,
+            };
             let (x, y): (*mut f32, *mut f32) = (read(desc, 0x18), read(desc, 0x20));
             if count <= 0 || x.is_null() || y.is_null() {
                 return FFX_PARAMETER;
@@ -2123,6 +2136,26 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 );
             }
         }
+        // `LARP_DRS_DIAG`: the frame drew into the top-left part of the
+        // targets (`crate::drsdiag`); DLSS takes that part.
+        let eval_render = match crate::drsdiag::current() {
+            Some(part) => {
+                let part = [part[0].min(render[0]), part[1].min(render[1])];
+                let part = if crop_padding_on() { crop_grid_padding(part, upscale) } else { part };
+                static LAST_PART: AtomicU64 = AtomicU64::new(0);
+                let key = (u64::from(part[0]) << 32) | u64::from(part[1]);
+                if LAST_PART.swap(key, Relaxed) != key {
+                    tracing::info!(
+                        texture = format_args!("{}x{}", render[0], render[1]),
+                        subrect = format_args!("{}x{}", part[0], part[1]),
+                        output = format_args!("{}x{}", upscale[0], upscale[1]),
+                        "drs diag: DLSS evaluates the scaled subrect"
+                    );
+                }
+                part
+            }
+            None => eval_render,
+        };
         let max_eval = if crop_padding_on() {
             crop_grid_padding(ctx.max_render, upscale)
         } else {

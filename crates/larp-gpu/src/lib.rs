@@ -54,6 +54,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod autoq;
 pub mod dlss;
+pub mod drsdiag;
 pub mod dlssfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
