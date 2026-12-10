@@ -205,7 +205,7 @@ pub(crate) fn opt_draw_batch() -> bool {
 #[inline]
 fn opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
-        let on = crate::host::parse_opt_in_flag(std::env::var_os(var).as_deref());
+        let on = larp_core::switch::on(var);
         tracing::info!(on, "perf: {label} ({var}, opt-in)");
         on
     })
