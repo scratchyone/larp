@@ -659,6 +659,8 @@ mod span_tests {
 /// Vulkan (same chunks, spans, idle unbinding; binds through
 /// `vkQueueBindSparse`, ordered by a timeline value, [`host_send`]).
 #[cfg(feature = "vulkan")]
+// Callers move onto it in the hook pass (P5-memory.md).
+#[allow(dead_code)]
 pub(crate) enum HostSparse {
     D3d12(Arc<Sparse>),
     Vk(crate::host_handle::HostBuffer, Arc<larp_rhi_mem::sparse::Sparse<larp_rhi::vk::VkDevice>>),
@@ -666,12 +668,16 @@ pub(crate) enum HostSparse {
 
 /// A span of a [`HostSparse`].
 #[cfg(feature = "vulkan")]
+// Callers move onto it in the hook pass (P5-memory.md).
+#[allow(dead_code)]
 pub(crate) enum HostSpan {
     D3d12(Span),
     Vk(larp_rhi_mem::sparse::Span<larp_rhi::vk::VkDevice>),
 }
 
 #[cfg(feature = "vulkan")]
+// Callers move onto it in the hook pass (P5-memory.md).
+#[allow(dead_code)]
 impl HostSparse {
     /// [`Sparse::new`] on the host's backend. `None`: the caller makes the
     /// buffer whole, as before.
@@ -709,6 +715,8 @@ impl HostSparse {
 /// `vkmem::binds_timeline()`, and the `Sent`'s pieces and buffers go to the
 /// layer's retire. `None`: nothing pending, or a D3D12 host (use [`send`]).
 #[cfg(feature = "vulkan")]
+// Callers move onto it in the hook pass (P5-memory.md).
+#[allow(dead_code)]
 pub(crate) fn host_send() -> Option<larp_rhi_mem::sparse::Sent<larp_rhi::vk::VkDevice>> {
     match crate::host_handle::backend() {
         crate::host_handle::Backend::D3d12 => None,

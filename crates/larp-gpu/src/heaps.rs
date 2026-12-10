@@ -596,6 +596,8 @@ mod tests {
 /// mapped kinds; it goes back once no handle holds the buffer
 /// (`vkmem::sweep`). `None`: the caller commits, as before.
 #[cfg(feature = "vulkan")]
+// Callers move onto it in the hook pass (P5-memory.md).
+#[allow(dead_code)]
 #[track_caller]
 pub(crate) fn host_buffer(
     device: &ID3D12Device,

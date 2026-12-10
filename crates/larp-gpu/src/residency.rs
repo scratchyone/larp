@@ -334,6 +334,8 @@ mod tests {
 /// tier through VK_EXT_pageable_device_local_memory (committed buffers only,
 /// as on D3D12; placed ones take their heap's).
 #[cfg(feature = "vulkan")]
+// Callers move onto it in the hook pass (P5-memory.md).
+#[allow(dead_code)]
 pub(crate) fn set_host_buffer(device: &ID3D12Device, buffer: &crate::host_handle::HostBuffer, priority: Priority) {
     use larp_rhi::Device;
     match buffer {

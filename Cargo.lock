@@ -277,6 +277,7 @@ dependencies = [
  "larp-gpu",
  "larp-pipeline",
  "larp-rhi",
+ "larp-rhi-mem",
  "larp-rhi-prof",
  "larp-rhi-rec",
  "larp-shader",
