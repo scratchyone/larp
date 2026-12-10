@@ -52,7 +52,7 @@ fn main() {
     larp_shader::emit::set_host_nvidia(true);
     larp_shader::emit::set_view_heap_limit(999_999);
     larp_shader::emit::set_view_title_limit(606_782);
-    let policy = Policy { smt_ms: 10_000, plan: larp_shader::emit::bitcode::check_bridge::Plan { seeds: 4, ..Default::default() }, ..Policy::default() };
+    let policy = Policy { smt_ms: 10_000, plan: larp_shader::emit::bitcode::check_bridge::Plan { seeds: 32, limit: 100_000, budget_ms: 120_000 }, ..Policy::default() };
     let only: Option<Vec<usize>> = std::env::var("ONLY").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect());
     let idx: Vec<usize> = (0..cs.len()).filter(|i| i % every == 0 && only.as_ref().is_none_or(|o| o.contains(i))).collect();
     let next = AtomicUsize::new(0);
@@ -72,7 +72,8 @@ fn main() {
                         if rules.is_empty() || on.starts_with("proven") {
                             return None;
                         }
-                        let (all_off, _) = verdict(c, "all", &policy, &reference);
+                        let (all_off, left) = verdict(c, "all", &policy, &reference);
+                        let all_off = format!("{all_off} [T2 sites left: {}]", left.len());
                         let mut names: Vec<String> =
                             rules.iter().map(|r| r.trim_start_matches("T2:").split('@').next().unwrap_or("").to_string()).collect();
                         names.sort();
