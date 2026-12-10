@@ -2091,6 +2091,31 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
+/// Native host operations certified to give exactly the bits of an emulation this
+/// translator emits (tools/bw-oracle runs every input of each through the host's own
+/// GPU and driver). `LARP_HOST_EXACT` names the certified ones, comma separated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostExact {
+    /// FMax/FMin order -0 below +0 (`minmax`): max_min needs no zero fix (`max_min`).
+    MinMaxZeros,
+    /// The host's `f32tof16` rounds toward zero as the console does, but for NaNs
+    /// (`f16rtz`).
+    F16Rtz,
+}
+
+pub(crate) fn host_exact(form: HostExact) -> bool {
+    static FORMS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (minmax, f16rtz) = *FORMS.get_or_init(|| {
+        let v = std::env::var("LARP_HOST_EXACT").unwrap_or_default();
+        let has = |n: &str| v.split(',').any(|x| x.trim() == n);
+        (has("minmax"), has("f16rtz"))
+    });
+    match form {
+        HostExact::MinMaxZeros => minmax,
+        HostExact::F16Rtz => f16rtz,
+    }
+}
+
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -4873,6 +4898,9 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if host_exact(HostExact::MinMaxZeros) {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);

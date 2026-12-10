@@ -40,8 +40,8 @@ const CLASSES: [&str; 7] = ["zero", "f32-denormal", "f16-denormal-range", "f16-n
 const F16_CMPS: [&str; 8] = [
     "legacy f32tof16 vs console RTZ",
     "legacy f32tof16 vs console RNE",
-    "legacy f32tof16 + NaN fix vs console RTZ",
-    "legacy f32tof16 + NaN fix vs console RNE",
+    "legacy f32tof16 + NaN/inf/overflow fix (rtz_full) vs console RTZ",
+    "RNE built from legacy f32tof16 + exact neighbour compare (rne_from_rtz) vs console RNE",
     "native (half) cast vs console RNE",
     "native (half) cast vs console RTZ",
     "native (half) cast + NaN fix vs console RNE",

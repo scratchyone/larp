@@ -21,6 +21,34 @@ uint native16(uint x) { half h = (half)asfloat(x); return (uint)asuint16(h); }
 uint native16(uint x) { return f32tof16(asfloat(x)) & 0xFFFFu; }
 #endif
 
+// Toward zero from the host's f32tof16 (if that rounds toward zero): NaN, infinity
+// and overflow (|x| >= 65536 gives the largest half) fixed up.
+uint rtz_full(uint x, uint n)
+{
+    uint a = x & 0x7FFFFFFFu, sg = (x >> 16) & 0x8000u;
+    if (a > 0x7F800000u) return f16_nan(x);
+    if (a == 0x7F800000u) return 0x7C00u | sg;
+    if (a >= 0x47800000u) return 0x7BFFu | sg;
+    return n;
+}
+
+// To nearest even from a toward-zero result n: the two neighbours are exact as
+// f32, and so are the distances to them.
+uint rne_from_rtz(uint x, uint n)
+{
+    uint a = x & 0x7FFFFFFFu, sg = (x >> 16) & 0x8000u;
+    if (a > 0x7F800000u) return f16_nan(x);
+    if (a >= 0x477FF000u) return 0x7C00u | sg;
+    uint h = n & 0x7FFFu;
+    float ax = asfloat(a);
+    float lo = f16tof32(h);
+    float hi = f16tof32(h + 1u);
+    float d1 = ax - lo;
+    float d2 = hi - ax;
+    bool up = (d1 > d2) || (d1 == d2 && (h & 1u) != 0u);
+    return (h + (up ? 1u : 0u)) | sg;
+}
+
 void log_mismatch(uint cmp, uint x, uint got, uint want)
 {
     uint at = LOG_BASE + cmp * (4 + NLOG * 12);
@@ -45,7 +73,11 @@ void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex)
         uint n = native16(x);
         bool isnan_ = (x & 0x7FFFFFFFu) > 0x7F800000u;
         uint nf = isnan_ ? f16_nan(x) : n;
+#ifdef HALF
         uint got[4] = { n, n, nf, nf };
+#else
+        uint got[4] = { n, n, rtz_full(x, n), rne_from_rtz(x, n) };
+#endif
 #ifdef HALF
         uint want[4] = { rne, rtz, rne, rtz };
 #else
