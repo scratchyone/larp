@@ -396,12 +396,18 @@ fn the_verifier_names_broken_modules() {
     let x = k.m.call(0, k.reads, vec![one, one]);
     let bad = k.m.select(0, x, one, one);
     k.m.call(0, k.writes, vec![bad, one]);
+    k.m.terminate(0, Term::Ret);
+    let faults = verify_module(&k.m).unwrap_err();
+    assert!(faults.iter().any(|e| e.contains("select")), "{faults:?}");
+
+    let mut k = kit();
+    let next = k.m.new_block();
+    k.m.terminate(0, Term::Br(next));
     let faults = verify_module(&k.m).unwrap_err();
     assert!(
         faults.iter().any(|e| e.contains("does not end")),
         "{faults:?}"
     );
-    assert!(faults.iter().any(|e| e.contains("select")), "{faults:?}");
     let _ = f;
 }
 
@@ -542,9 +548,7 @@ fn verify_pass_on_a_whole_compute_shader() {
     };
     let v = verify_pass_on_shader("dead", build, Options::default());
     assert!(v.changed());
-    if cfg!(windows) {
-        eprintln!("validated by dxil.dll: {}", v.validated);
-    }
+    println!("validated by dxil.dll: {}", v.validated);
 }
 
 #[test]
