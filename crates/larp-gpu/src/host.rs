@@ -6187,7 +6187,9 @@ fn plan_card_order(runs: &[&HostList]) {
     };
     if fill_late() {
         let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
-        FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
+        if !PLAN_PROBE.get() {
+            FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
+        }
     }
     let one_owner = |from: usize, to: usize| -> Option<usize> {
         let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
@@ -6322,7 +6324,9 @@ fn plan_card_order(runs: &[&HostList]) {
                         plan.insert(t.at, p);
                     }
                     Err(_) => {
-                        CARD_ORDER[2].fetch_add(1, Ordering::Relaxed);
+                        if !PLAN_PROBE.get() {
+                            CARD_ORDER[2].fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -6377,7 +6381,9 @@ fn plan_card_order(runs: &[&HostList]) {
                         plan.insert(t.at, p);
                     }
                     Err(_) => {
-                        CARD_ORDER[5].fetch_add(1, Ordering::Relaxed);
+                        if !PLAN_PROBE.get() {
+                            CARD_ORDER[5].fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -6580,6 +6586,108 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
         (line.written.clone(), line.by_copy.clone())
     };
     blocked_by(&written, &by_copy, runs, true)
+}
+
+thread_local! {
+    /// [`blocked_split`] plans a submission only to look at the plan:
+    /// [`plan_card_order`] counts nothing for the frame line then.
+    static PLAN_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Since the last frame-rate line: submissions cut by [`blocked_split`],
+/// and the lists sent ahead of their waits; groups of a submission sent as
+/// one by [`merge_groups`].
+static SPLIT_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static GROUPS_MERGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `LARP_OPT_SPLIT_BLOCKED`, with flights in the air ([`late`]): the place
+/// in `runs` ahead of which the lists can be sent at once while the rest
+/// waits for flights to land ([`late_blocked`] for `WHY_READ`, or a fill
+/// done on the CPU once its flights have landed), if there is one past the
+/// first list. The submission plans again for itself; this plan is only
+/// looked at.
+fn blocked_split(runs: &[&HostList]) -> Option<usize> {
+    if runs.len() < 2 {
+        return None;
+    }
+    let (written, by_copy) = {
+        let line = line();
+        if line.written.is_empty() {
+            return None;
+        }
+        (line.written.clone(), line.by_copy.clone())
+    };
+    // With nothing planned every read of what flights write blocks: if
+    // none does, nothing waits.
+    PLANNED.with(|p| p.borrow_mut().clear());
+    if blocked_by(&written, &by_copy, runs, false).is_none() {
+        return None;
+    }
+    PLAN_PROBE.set(true);
+    plan_card_order(runs);
+    PLAN_PROBE.set(false);
+    let waits: Vec<usize> = PLANNED.with(|p| {
+        p.borrow()
+            .values()
+            .filter_map(|v| match *v {
+                Planned::Wait(list, from, to) if touches(&written, from, to) => Some(list),
+                _ => None,
+            })
+            .collect()
+    });
+    let blocked: Vec<Option<usize>> =
+        runs.iter().map(|list| blocked_by(&written, &by_copy, std::slice::from_ref(list), false)).collect();
+    PLANNED.with(|p| p.borrow_mut().clear());
+    CARD_COPIES.with(|c| c.borrow_mut().clear());
+    split_at(&blocked, &waits)
+}
+
+/// [`blocked_split`]'s choice: `blocked`, per list, why it cannot be
+/// prepared before flights land; `waits`, lists with a fill done on the
+/// CPU once its flights have landed. The first list that waits, past the
+/// first; none if any list needs every flight landed (`WHY_RUN`: the rest
+/// would wait for the lists sent ahead too).
+fn split_at(blocked: &[Option<usize>], waits: &[usize]) -> Option<usize> {
+    if blocked.iter().any(|b| b.is_some_and(|why| why != WHY_READ)) {
+        return None;
+    }
+    let first = blocked.iter().position(Option::is_some).into_iter().chain(waits.iter().copied()).min()?;
+    (first > 0 && first < blocked.len()).then_some(first)
+}
+
+/// `order` (places in a submission's detached lists) cut at `at`: the
+/// lists of each side with the order in them. `None` where a list is named
+/// on both sides (a title list submitted twice): one flight holds a list.
+/// Lists no place names go with the second side.
+#[allow(clippy::type_complexity)]
+fn split_detached<T>(lists: Vec<T>, order: &[usize], at: usize) -> Result<((Vec<T>, Vec<usize>), (Vec<T>, Vec<usize>)), Vec<T>> {
+    let (first, second) = order.split_at(at);
+    if first.is_empty() || second.is_empty() || first.iter().any(|i| second.contains(i)) {
+        return Err(lists);
+    }
+    let mut to: Vec<Option<(bool, usize)>> = vec![None; lists.len()];
+    let (mut a, mut b): (Vec<T>, Vec<T>) = (Vec::new(), Vec::new());
+    for (i, list) in lists.into_iter().enumerate() {
+        if first.contains(&i) {
+            to[i] = Some((true, a.len()));
+            a.push(list);
+        } else {
+            to[i] = Some((false, b.len()));
+            b.push(list);
+        }
+    }
+    let place = |i: &usize| to[*i].map(|(_, at)| at).expect("a place in order names a list");
+    let first = first.iter().map(place).collect();
+    let second = second.iter().map(place).collect();
+    Ok(((a, first), (b, second)))
+}
+
+/// `LARP_OPT_MERGE_GROUPS` ([`Host::send_groups`]): whether a submission's
+/// `groups` (its lists that end at a bottom-of-pipe write, short of its
+/// last) go with the rest in one call and one signal: only while the other
+/// host queue has nothing in the air (`other_busy`).
+fn merge_groups(on: bool, groups: usize, other_busy: impl FnOnce() -> bool) -> bool {
+    on && groups > 0 && !other_busy()
 }
 
 /// [`blocked_by`] over one slice of steps against `written` (joined) and
@@ -7165,6 +7273,17 @@ fn relay_hand_back(back: &[Declared]) {
 fn late_line(frames: f64) {
     if !late() {
         return;
+    }
+    let split = SPLIT_STATS.each_ref().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames);
+    let merged = GROUPS_MERGED.swap(0, Ordering::Relaxed) as f64 / frames;
+    if crate::perf_flags::opt_split_blocked() || crate::perf_flags::opt_merge_groups() {
+        tracing::info!(
+            "  submissions per frame cut ahead of a wait for flights (LARP_OPT_SPLIT_BLOCKED) {:.1}, {:.1} lists sent \
+             ahead of their waits; signals between a submission's groups left out (LARP_OPT_MERGE_GROUPS) {:.1}",
+            split[0],
+            split[1],
+            merged,
+        );
     }
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::debug!(
@@ -11100,6 +11219,31 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
+        // A submission whose preparation waits for flights to land: the
+        // lists ahead of the first that waits go now, and the card runs
+        // them during the wait; the rest goes behind them, as if the title
+        // had submitted them apart.
+        let lists = if crate::perf_flags::opt_split_blocked() && order.len() > 1 {
+            let at = {
+                let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+                blocked_split(&runs)
+            };
+            match at {
+                Some(at) => match split_detached(lists, &order, at) {
+                    Ok(((ahead, ahead_order), (rest, rest_order))) => {
+                        SPLIT_STATS[0].fetch_add(1, Ordering::Relaxed);
+                        SPLIT_STATS[1].fetch_add(ahead_order.len() as u64, Ordering::Relaxed);
+                        self.execute_late(ahead, ahead_order, queue, after);
+                        self.execute_late(rest, rest_order, queue, after);
+                        return;
+                    }
+                    Err(lists) => lists,
+                },
+                None => lists,
+            }
+        } else {
+            lists
+        };
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
@@ -11748,6 +11892,18 @@ impl Host {
                 // A group that would end with the submission's last list
                 // is the submission itself.
                 ends.retain(|&end| end < lists.len());
+                // The marks between groups only let the other host queue
+                // start earlier ([`late_met`]); with nothing of its in the
+                // air the submission is one call and one signal, and each
+                // write counts from the flight's fence.
+                if merge_groups(
+                    crate::perf_flags::opt_merge_groups(),
+                    ends.len(),
+                    || self.has_flights(crate::queues::other(queue), 0),
+                ) {
+                    GROUPS_MERGED.fetch_add(ends.len() as u64, Ordering::Relaxed);
+                    ends.clear();
+                }
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
@@ -19631,5 +19787,76 @@ mod fault_address_tests {
         merge_refresh_span(&mut spans, 0x2000, 0x500, 0x10, 12);
         assert_eq!(spans.get(&0x1000), Some(&(0x100, 0x320, 3)));
         assert_eq!(spans.get(&0x2000), Some(&(0x500, 0x510, 12)));
+    }
+}
+
+#[cfg(test)]
+mod split_merge_tests {
+    use super::{WHY_READ, WHY_RUN, merge_groups, split_at, split_detached};
+
+    #[test]
+    fn split_goes_ahead_of_the_first_list_that_reads_what_flights_write() {
+        assert_eq!(split_at(&[None, None, Some(WHY_READ), None], &[]), Some(2));
+        assert_eq!(split_at(&[None, Some(WHY_READ), Some(WHY_READ)], &[]), Some(1));
+    }
+
+    #[test]
+    fn a_fill_done_on_the_cpu_after_its_flights_cuts_too_whichever_comes_first() {
+        assert_eq!(split_at(&[None, None, None, None], &[3]), Some(3));
+        assert_eq!(split_at(&[None, None, None, Some(WHY_READ)], &[2, 3]), Some(2));
+        assert_eq!(split_at(&[None, Some(WHY_READ), None], &[2]), Some(1));
+    }
+
+    #[test]
+    fn no_split_when_the_first_list_waits_nothing_waits_or_a_list_needs_every_flight() {
+        assert_eq!(split_at(&[Some(WHY_READ), None], &[]), None);
+        assert_eq!(split_at(&[None, None], &[0]), None);
+        assert_eq!(split_at(&[None, None, None], &[]), None);
+        assert_eq!(split_at(&[None, Some(WHY_READ), Some(WHY_RUN)], &[]), None);
+        assert_eq!(split_at(&[None, Some(WHY_RUN)], &[]), None);
+        assert_eq!(split_at(&[], &[]), None);
+    }
+
+    #[test]
+    fn detached_lists_split_keep_order_and_the_unnamed_go_behind() {
+        // Lists 0..5; the order runs 3, 0, 1, 4; list 2 is named by none.
+        let lists = vec!['a', 'b', 'c', 'd', 'e'];
+        let Ok(((ahead, ahead_order), (rest, rest_order))) = split_detached(lists, &[3, 0, 1, 4], 2) else {
+            panic!("disjoint sides split");
+        };
+        assert_eq!(ahead, vec!['a', 'd']);
+        assert_eq!(ahead_order.iter().map(|&i| ahead[i]).collect::<Vec<_>>(), vec!['d', 'a']);
+        assert_eq!(rest, vec!['b', 'c', 'e']);
+        assert_eq!(rest_order.iter().map(|&i| rest[i]).collect::<Vec<_>>(), vec!['b', 'e']);
+    }
+
+    #[test]
+    fn a_list_named_on_both_sides_is_not_split() {
+        let lists = vec![1, 2, 3];
+        assert_eq!(split_detached(lists, &[0, 1, 0, 2], 2).err(), Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn a_list_named_twice_on_one_side_splits() {
+        let Ok(((ahead, ahead_order), (rest, rest_order))) = split_detached(vec![1, 2, 3], &[0, 0, 1, 2], 2) else {
+            panic!("both names of list 0 are ahead");
+        };
+        assert_eq!((ahead, ahead_order), (vec![1], vec![0, 0]));
+        assert_eq!((rest, rest_order), (vec![2, 3], vec![0, 1]));
+    }
+
+    #[test]
+    fn an_empty_side_is_no_split() {
+        assert!(split_detached(vec![1, 2], &[0, 1], 0).is_err());
+        assert!(split_detached(vec![1, 2], &[0, 1], 2).is_err());
+    }
+
+    #[test]
+    fn groups_merge_only_when_on_and_the_other_queue_is_idle() {
+        assert!(merge_groups(true, 3, || false));
+        assert!(!merge_groups(true, 3, || true));
+        assert!(!merge_groups(false, 3, || false));
+        assert!(!merge_groups(true, 0, || panic!("not asked without groups")));
+        assert!(!merge_groups(false, 2, || panic!("not asked while off")));
     }
 }

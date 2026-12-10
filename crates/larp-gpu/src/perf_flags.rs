@@ -168,6 +168,36 @@ pub(crate) fn opt_draw_batch() -> bool {
     })
 }
 
+#[inline]
+fn opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = crate::host::parse_opt_in_flag(std::env::var_os(var).as_deref());
+        tracing::info!(on, "perf: {label} ({var}, opt-in)");
+        on
+    })
+}
+
+/// `LARP_OPT_SPLIT_BLOCKED=1`: a submission sent ahead whose preparation
+/// must wait for flights in the air to land (it reads on the CPU what they
+/// write) first sends its lists ahead of the first one that waits, so the
+/// card runs them during the wait instead of standing idle.
+#[inline]
+pub(crate) fn opt_split_blocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    opt_in(&ON, "LARP_OPT_SPLIT_BLOCKED", "send a blocked submission's unblocked lists ahead of its wait")
+}
+
+/// `LARP_OPT_MERGE_GROUPS=1`: a submission's lists go to the card in one
+/// `ExecuteCommandLists` and one fence signal, instead of a call and a
+/// signal behind every list that ends at a bottom-of-pipe write, while the
+/// other host queue has nothing in the air (the marks between groups only
+/// let that queue start earlier).
+#[inline]
+pub(crate) fn opt_merge_groups() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    opt_in(&ON, "LARP_OPT_MERGE_GROUPS", "one ExecuteCommandLists per submission while the other queue is idle")
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
