@@ -22,7 +22,7 @@ import os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import z3
-from rules import load_rules, typed_rule, rule_types, RuleError, width, is_float
+from rules import load_rules, typed_rule, rule_types, RuleError, width, is_float, instances
 from sem_z3 import Env, Eval
 
 ENVS = [("preserve", "one"), ("ftz", "one"), ("perop", "one"),
@@ -57,8 +57,8 @@ def mval(m, e):
     return str(r)
 
 
-def check_one(rule, ty, denorm, nan, timeout_ms):
-    vt, lhs, rhs, conds = typed_rule(rule, ty)
+def check_one(rule, ty, denorm, nan, timeout_ms, typed=None):
+    vt, lhs, rhs, conds = typed if typed is not None else typed_rule(rule, ty)
     env = Env(denorm, nan)
     vb = {v: z3.BitVec("v" + v[1:], width(t)) for v, t in vt.items()}
     ev = Eval(env, vb)
@@ -136,14 +136,32 @@ def check_one(rule, ty, denorm, nan, timeout_ms):
     return out
 
 
+def contraction_edges(t, acc=None):
+    """fmul feeding fadd/fsub (what a driver may fuse into an fma), as text."""
+    from rules import unparse
+    acc = [] if acc is None else acc
+    if isinstance(t, tuple):
+        head = t[0].split(":")[0]
+        if head in ("fadd", "fsub"):
+            for x in t[1:]:
+                if isinstance(x, tuple) and x[0].split(":")[0] == "fmul":
+                    acc.append(head + "<" + unparse(x))
+        for x in t[1:]:
+            contraction_edges(x, acc)
+    return acc
+
+
 def prove_rule(rule, envs, timeout_ms):
     res = {"id": rule.get("id"), "num": rule.get("num"), "tier": rule.get("tier"), "lhs": rule["lhs"], "rhs": rule["rhs"],
            "cond": rule.get("cond", []), "ty": rule.get("ty"), "checks": []}
     try:
+        ninst = 0
         for ty in rule_types(rule):
-            for d, n in envs:
-                c = check_one(rule, ty, d, n, timeout_ms)
-                res["checks"].append(c)
+            for _vt, typed in instances(rule, ty):
+                ninst += 1
+                for d, n in envs:
+                    c = check_one(rule, ty, d, n, timeout_ms, typed)
+                    res["checks"].append(c)
     except (RuleError, z3.Z3Exception) as e:
         res["verdict"] = "error"
         res["error"] = str(e)
@@ -151,7 +169,7 @@ def prove_rule(rule, envs, timeout_ms):
     ok = {tuple(c["env"].split("/nan-")) for c in res["checks"] if c["result"] == "unsat"}
     bad = [c for c in res["checks"] if c["result"] == "sat"]
     unk = [c for c in res["checks"] if c["result"] == "unknown"]
-    ntys = len(rule_types(rule))
+    ntys = ninst
     per_env = {}
     for c in res["checks"]:
         per_env.setdefault(c["env"], []).append(c["result"])
@@ -175,6 +193,15 @@ def prove_rule(rule, envs, timeout_ms):
         if any(n == "payload" for _, n in envs) else None
     res["lhs_may_be_poison"] = any(c.get("lhs_may_be_poison") for c in res["checks"])
     res["solver"] = "z3 " + z3.get_version_string()
+    from rules import parse
+    try:
+        res["contraction_sensitive"] = sorted(contraction_edges(parse(rule["lhs"]))) != \
+            sorted(contraction_edges(parse(rule["rhs"])))
+        rh = lambda s: (parse(s)[0].split(":")[0] if isinstance(parse(s), tuple) else "")
+        # a root fmul appearing/disappearing changes whether the CONSUMER fadd can fuse
+        res["root_fmul_changes"] = (rh(rule["lhs"]) == "fmul") != (rh(rule["rhs"]) == "fmul")
+    except Exception:  # noqa
+        res["contraction_sensitive"] = None
     return res
 
 

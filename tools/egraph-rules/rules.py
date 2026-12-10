@@ -248,6 +248,12 @@ class Node:
         return "(%s:%s %s)" % (self.op, self.ty, " ".join(map(repr, self.args)))
 
 
+class Unresolved(RuleError):
+    def __init__(self, groups):
+        RuleError.__init__(self, "unresolved types: %s" % groups)
+        self.groups = groups  # list of (vars, kind)
+
+
 def infer(terms, var_tys):
     """terms: list of (term, expected type or None, is_fact). Returns (var types, typed roots)."""
     ti = TypeInf()
@@ -359,11 +365,15 @@ def infer(terms, var_tys):
             ti.fix(r.tv, exp)
         roots.append(r)
     out_vars = {}
+    groups = {}
     for n, v in varv.items():
         ty = ti.get(v)
         if ty is None:
-            raise RuleError("cannot infer type of %s (add \"vars\")" % n)
+            r = ti.find(v)
+            groups.setdefault(r, ([], ti.kind[r]))[0].append(n)
         out_vars[n] = ty
+    if groups:
+        raise Unresolved(list(groups.values()))
     for n in allnodes:
         n.ty = ti.get(n.tv)
         if n.ty is None:
@@ -388,6 +398,34 @@ def typed_rule(rule, ty):
     if roots[0].ty != roots[1].ty:
         raise RuleError("lhs/rhs types differ")
     return vt, roots[0], roots[1], roots[2:]
+
+
+POLY = {"I": ["i8", "i16", "i32", "i64"], "F": ["f16", "f32", "f64"],
+        "X": ["i8", "i16", "i32", "i64", "f16", "f32", "f64"], "B": ["i1"]}
+
+
+def instances(rule, ty):
+    """Typed instances of a rule at root type ty; type-polymorphic variables are
+    instantiated at every type of their kind (i1 included for plain ints)."""
+    import itertools
+    try:
+        return [(dict(rule.get("vars", {})), typed_rule(rule, ty))]
+    except Unresolved as u:
+        doms = [POLY[k] + (["i1"] if k in ("I", "X") else []) for _, k in u.groups]
+        out = []
+        for combo in itertools.product(*doms):
+            vt = dict(rule.get("vars", {}))
+            for (names, _), t in zip(u.groups, combo):
+                for n in names:
+                    vt[n] = t
+            r2 = dict(rule, vars=vt)
+            try:
+                out.append((vt, typed_rule(r2, ty)))
+            except RuleError:
+                continue
+        if not out:
+            raise RuleError("no well-typed instance")
+        return out
 
 
 def load_rules(path):
