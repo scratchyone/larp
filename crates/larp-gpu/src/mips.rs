@@ -599,6 +599,25 @@ pub(crate) fn has_ops() -> bool {
     !OPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
+/// The textures the first `most` ops waiting name (into, from, shown),
+/// for making ahead of their recording; the ops stay queued.
+pub(crate) fn peek_textures(most: usize) -> Vec<Arc<Hosted>> {
+    let ops = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for op in ops.iter().take(most) {
+        match op {
+            Op::Upload { into, .. } => out.push(into.clone()),
+            Op::Copy { from, into, .. } => {
+                out.push(from.clone());
+                out.push(into.clone());
+            }
+            Op::Shows { hosted, .. } => out.push(hosted.clone()),
+            Op::MapTiles { .. } | Op::GpuDetile { .. } | Op::UnmapMips { .. } => break,
+        }
+    }
+    out
+}
+
 /// The first ops waiting, in order, up to `most` and up to the first that
 /// `takes` refuses (left first in the queue); whether one was refused.
 pub(crate) fn take_while(most: usize, mut takes: impl FnMut(&Op) -> bool) -> (Vec<Op>, bool) {
