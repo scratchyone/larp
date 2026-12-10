@@ -215,7 +215,10 @@ fn run(a: &Args) -> Result<(), String> {
         };
         if native.wave64 {
             wave64 += 1;
-            continue;
+            // V5 retargets wave64 programs to wave32 where T5 proves it exact.
+            if !a.v5 {
+                continue;
+            }
         }
         wave32 += 1;
         let StageIo::Cs(cs) = &native.io else {
