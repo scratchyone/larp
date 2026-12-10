@@ -50,8 +50,14 @@ impl Fmt {
         1u128 << (self.m - 1)
     }
     /// The default NaN RDNA2 writes for an invalid operation (0 × ∞, ∞ − ∞, √−1...):
-    /// positive, quiet, zero payload.
+    /// **negative**, quiet, zero payload (f32 0xffc00000, f16 0xfe00). Sources: the
+    /// RDNA2 guide's examples (log(−1), rsq(−∞) → 0xffc00000) and AnyPS5's RDNA2
+    /// measurements of add/sub/mul/fma (docs/dev/debt/shader.md).
     pub const fn default_nan(self) -> u128 {
+        self.sign_bit() | self.exp_mask() | self.quiet_bit()
+    }
+    /// The positive quiet NaN (IEEE's usual default), for the reference tests.
+    pub const fn pos_nan(self) -> u128 {
         self.exp_mask() | self.quiet_bit()
     }
     pub const fn inf(self) -> u128 {
@@ -77,9 +83,9 @@ pub mod rm {
 /// case always gives [`Fmt::default_nan`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NanRule {
-    /// The first NaN operand in operand order, quieted (payload kept). The RDNA2
-    /// guide's pseudocode for min/max/med3 and measured rows for unary ops (AnyPS5
-    /// hw-oracle, gfx1030/gfx1036) support this for one NaN operand.
+    /// The first NaN operand in operand order, payload kept, quieted only when
+    /// MODE.IEEE is set (with IEEE clear a signaling NaN passes unchanged). Measured
+    /// on RDNA2 by AnyPS5 (gfx103x) for unary ops, add/mul/fma and the packed ops.
     FirstQuieted,
     /// Always [`Fmt::default_nan`].
     Default,
@@ -88,7 +94,10 @@ pub enum NanRule {
 /// When an output-flushed result counts as denormal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tiny {
-    /// The rounded result is below the smallest normal (as x86 FTZ).
+    /// IEEE 754 tininess after rounding: the value rounded to the format's
+    /// precision with an unbounded exponent, in the operation's round mode, is below
+    /// the smallest normal. Measured on gfx103x by AnyPS5: 0x3f7fffff × 0x00800000
+    /// flushes to 0, 0x3f7ffffe × 0x00800001 gives 0x00800000.
     AfterRounding,
     /// The exact result is below the smallest normal.
     BeforeRounding,
@@ -198,12 +207,13 @@ pub fn flush_out<B: Bv>(f: Fmt, x: &B, keep: &B) -> B {
 
 /// The NaN an operation with NaN operands `xs` (already input-flushed) gives, and
 /// whether any operand is a NaN.
-pub fn nan_result<B: Bv>(f: Fmt, xs: &[&B], p: Policy) -> (B, B) {
+pub fn nan_result<B: Bv>(f: Fmt, xs: &[&B], p: Policy, ieee: &B) -> (B, B) {
     let mut any = B::f();
     let mut r = B::lit(f.w(), f.default_nan());
     if p.nan == NanRule::FirstQuieted {
         for x in xs.iter().rev() {
-            r = B::ite(&is_nan(f, x), &quiet(f, x), &r);
+            let q = B::ite(ieee, &quiet(f, x), x);
+            r = B::ite(&is_nan(f, x), &q, &r);
         }
     }
     for x in xs {
@@ -267,8 +277,10 @@ pub fn shr_sticky<B: Bv>(x: &B, n: &B) -> B {
 /// `sig == 0` gives ±0 with `sign`. Overflow follows the rounding mode (∞ or the
 /// largest finite). `den_out` 0 flushes a denormal result to ±0 per [`Tiny`].
 pub fn round_pack<B: Bv>(f: Fmt, sign: &B, exp: &B, sig: &B, c: &Ctl<B>) -> B {
+    // Room for the kept bits, guard, round and a spare: widen on the right (the
+    // top bit keeps its exponent).
+    let sig = if sig.width() < f.m + 4 { sig.zext(f.m + 4).shli(f.m + 4 - sig.width()) } else { sig.clone() };
     let w = sig.width();
-    assert!(w >= f.m + 3, "round_pack needs guard bits");
     // Normalize: top bit to W-1.
     let lz = sig.clz();
     let sig = sig.shl(&lz);
@@ -318,7 +330,21 @@ pub fn round_pack<B: Bv>(f: Fmt, sign: &B, exp: &B, sig: &B, c: &Ctl<B>) -> B {
     let out = B::ite(&sig.is_zero(), &zero_of(f, sign), &out);
     // Output denormal flush.
     let tiny = match c.policy.tiny {
-        Tiny::AfterRounding => is_denorm(f, &out),
+        Tiny::AfterRounding => {
+            // round to m+1 bits with no exponent floor; a carry out of the
+            // mantissa lifts the exponent by one
+            let u = shr_sticky(&sig, &B::lit(8, keep_shift - 2)).trunc(f.m + 4);
+            let (ulsb, ug, ur) = (u.bit(2), u.bit(1), u.bit(0));
+            let uin = ug.bor(&ur);
+            let uup = B::ite(
+                &r.eqi(rm::RNE),
+                &ug.band(&ur.bor(&ulsb)),
+                &B::ite(&r.eqi(rm::RTP), &uin.band(&sign.not()), &B::ite(&r.eqi(rm::RTN), &uin.band(sign), &B::f())),
+            );
+            let all_ones = u.extract(f.m + 2, 2).eq(&B::ones(f.m + 1));
+            let e2 = B::ite(&uup.band(&all_ones), &exp.addi(1), &exp);
+            e2.slt(&emin).band(&sig.any())
+        }
         Tiny::BeforeRounding => below.band(&sig.any()),
     };
     B::ite(&tiny.band(&c.den_out.not()), &zero_of(f, sign), &out)
@@ -333,7 +359,7 @@ fn cancel_sign<B: Bv>(c: &Ctl<B>) -> B {
 pub fn add<B: Bv>(f: Fmt, a: &B, b: &B, c: &Ctl<B>) -> B {
     let a = flush_in(f, a, &c.den_in);
     let b = flush_in(f, b, &c.den_in);
-    let (nan, any_nan) = nan_result(f, &[&a, &b], c.policy);
+    let (nan, any_nan) = nan_result(f, &[&a, &b], c.policy, &c.ieee);
     let (ia, ib) = (is_inf(f, &a), is_inf(f, &b));
     let (sa, sb) = (sign(f, &a), sign(f, &b));
     let inf_inf_opp = ia.band(&ib).band(&sa.xor(&sb));
@@ -377,7 +403,7 @@ pub fn sub<B: Bv>(f: Fmt, a: &B, b: &B, c: &Ctl<B>) -> B {
 pub fn mul<B: Bv>(f: Fmt, a: &B, b: &B, c: &Ctl<B>) -> B {
     let a = flush_in(f, a, &c.den_in);
     let b = flush_in(f, b, &c.den_in);
-    let (nan, any_nan) = nan_result(f, &[&a, &b], c.policy);
+    let (nan, any_nan) = nan_result(f, &[&a, &b], c.policy, &c.ieee);
     let s = sign(f, &a).xor(&sign(f, &b));
     let (ia, ib, za, zb) = (is_inf(f, &a), is_inf(f, &b), is_zero(f, &a), is_zero(f, &b));
     let invalid = ia.band(&zb).bor(&ib.band(&za));
@@ -400,7 +426,7 @@ pub fn fma<B: Bv>(f: Fmt, a: &B, b: &B, cc: &B, c: &Ctl<B>) -> B {
     let a = flush_in(f, a, &c.den_in);
     let b = flush_in(f, b, &c.den_in);
     let z = flush_in(f, cc, &c.den_in);
-    let (nan, any_nan) = nan_result(f, &[&a, &b, &z], c.policy);
+    let (nan, any_nan) = nan_result(f, &[&a, &b, &z], c.policy, &c.ieee);
     let ps = sign(f, &a).xor(&sign(f, &b));
     let (ia, ib, za, zb) = (is_inf(f, &a), is_inf(f, &b), is_zero(f, &a), is_zero(f, &b));
     let (iz, zz, zs) = (is_inf(f, &z), is_zero(f, &z), sign(f, &z));
@@ -451,7 +477,10 @@ pub fn convert<B: Bv>(from: Fmt, to: Fmt, x: &B, c: &Ctl<B>) -> B {
     // NaN: keep the top payload bits, quieted.
     let pay = man(from, &x);
     let pay = if to.m >= from.m { pay.zext(to.m).shli(to.m - from.m) } else { pay.extract(from.m - 1, from.m - to.m) };
-    let nan_out = s.concat(&B::ones(to.e)).concat(&pay).ori(to.quiet_bit());
+    let nan_raw = s.concat(&B::ones(to.e)).concat(&pay);
+    let nan_out = B::ite(&c.ieee, &nan_raw.ori(to.quiet_bit()), &nan_raw);
+    // a narrowed signaling payload that became all zero must stay a NaN
+    let nan_out = B::ite(&man(to, &nan_out).is_zero(), &nan_out.ori(to.quiet_bit()), &nan_out);
     let nan_out = if c.policy.nan == NanRule::Default { B::lit(to.w(), to.default_nan()) } else { nan_out };
     let u = unpack(from, &x);
     let w = (from.m + 1).max(to.m + 3) + 2;

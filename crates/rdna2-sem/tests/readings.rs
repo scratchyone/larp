@@ -1,7 +1,7 @@
 //! The symbolic reading, evaluated, equals the concrete reading: every lane op, on
 //! random and edge inputs under random MODE values.
 
-use rdna2_sem::bv::{Bv, C, S};
+use rdna2_sem::bv::{C, S};
 use rdna2_sem::ops::{self, LaneIn};
 use std::collections::HashMap;
 
