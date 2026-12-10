@@ -350,14 +350,17 @@ const LANES: [&str; 7] = [
     "v_readfirstlane_b32",
 ];
 
-/// The lane masks a lane's own values made: compares' lanes (EXEC as
-/// `v_cmpx` writes it among them), and what [`flows`] makes of them.
+/// The lane masks a lane's own values made: the lanes of compares that
+/// read a vector register (EXEC as `v_cmpx` writes it among them), and
+/// what [`flows`] makes of them.
 fn varying(p: &Program) -> std::collections::HashSet<Value> {
     let mut out = std::collections::HashSet::new();
     loop {
         let before = out.len();
         for i in p.blocks.iter().flat_map(|b| &b.insts) {
-            let compare = i.name().starts_with("v_cmp");
+            // A compare of scalars alone gives every lane one answer.
+            let compare = i.name().starts_with("v_cmp")
+                && !matches!(&i.fields, Fields::Valu(v) if v.src.iter().all(|op| !matches!(op, Operand::Vector { .. })));
             let flows = matches!(i.machine.encoding, Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk)
                 && flows(i, &out)
                 && i.reads.iter().any(|r| out.contains(&r.1));

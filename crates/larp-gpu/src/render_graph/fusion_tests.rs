@@ -274,3 +274,14 @@ fn a_branch_on_a_uniform_mask_is_no_vote_and_on_a_compare_is() {
     w.extend([v_cmp_gt_vcc, s_cbranch_vccz]);
     assert_eq!(pointwise(&program(&w), &io(EIGHT)), Err(Refusal::Lanes));
 }
+
+#[test]
+fn a_branch_on_a_compare_of_scalars_is_no_vote() {
+    // v_cmp_gt_u32 vcc, s0, s1 (VOP3 form, op 0x0c4), then s_cbranch_vccz.
+    let v_cmp_scalars = [0b110101 << 26 | 0x0c4 << 16 | 106, 1 << 9];
+    assert_eq!(text(&v_cmp_scalars), ["v_cmp_gt_u32 vcc, s0, s1"]);
+    let mut w = copy(3);
+    w.extend(v_cmp_scalars);
+    w.push(0xBF86_0000);
+    assert_eq!(pointwise(&program(&w), &io(EIGHT)), Ok(()));
+}
