@@ -37,6 +37,7 @@
 
 mod builder;
 mod compute;
+mod opt;
 #[cfg(test)]
 mod tests;
 
