@@ -13,6 +13,7 @@ use larp_shader::{Container, FourCC};
 
 use crate::emit_dxil::{EmitError, EmitStats, Env, NoEnv, emit};
 use crate::ir::Function;
+use crate::splice::SpliceEnv;
 
 /// Where the body goes in: before larp-shader's ≈40 exact clean-up passes (they then run
 /// on the emitted code too) or after them (the emitter's output exactly).
@@ -41,6 +42,9 @@ pub struct Candidate {
     pub emitted_insts: usize,
     /// The structural verifier on the module after emission and the optimiser.
     pub verified: Result<(), Vec<String>>,
+    /// `main`'s reached instructions in the finished module (after the clean-up), the
+    /// number to compare with [`final_reference_insts`].
+    pub final_insts: usize,
     /// Why the optimiser was skipped (it refused or panicked; the emitted body stays).
     pub opt_refused: Option<String>,
 }
@@ -62,8 +66,10 @@ struct EmitHook {
     func: Function,
     at: At,
     opt: Opt,
-    env: Box<dyn Env>,
+    /// `None`: splice machine-model values from the reference ([`SpliceEnv`]).
+    env: Option<Box<dyn Env>>,
     out: Rc<RefCell<Option<HookOut>>>,
+    final_insts: Rc<RefCell<usize>>,
 }
 
 impl EmitHook {
@@ -74,7 +80,15 @@ impl EmitHook {
         let reference = br.reached_insts();
         let f = std::mem::replace(&mut self.func, Function::new(false));
         let opt = self.opt;
-        let r = emit(&f, br, self.env.as_mut()).map(|e| {
+        let mut splice;
+        let env: &mut dyn Env = match self.env.as_mut() {
+            Some(e) => e.as_mut(),
+            None => {
+                splice = SpliceEnv::new(br.snapshot(), br.reference_values(), &f);
+                &mut splice
+            }
+        };
+        let r = emit(&f, br, env).map(|e| {
             let emitted = br.reached_insts();
             let mut refused = None;
             if let Some(mode) = opt {
@@ -107,6 +121,7 @@ impl Hook for EmitHook {
         if self.at == At::AfterCleanUp {
             self.run(br);
         }
+        *self.final_insts.borrow_mut() = br.reached_insts();
     }
 }
 
@@ -114,7 +129,20 @@ impl Hook for EmitHook {
 /// return the candidate. `env` resolves memory, descriptors, inputs and exports.
 pub fn candidate(container: &[u8], func: Function, at: At, opt: Opt, env: Box<dyn Env>) -> Result<Candidate, CandidateError> {
     let out = Rc::new(RefCell::new(None));
-    let hook = EmitHook { func, at, opt, env, out: out.clone() };
+    let hook = EmitHook { func, at, opt, env: Some(env), out: out.clone(), final_insts: Rc::default() };
+    finish(container, hook, out)
+}
+
+/// [`candidate`] with machine-model values spliced from the reference's entry block
+/// ([`SpliceEnv`]); emits before the clean-up, where the lowering's value map holds.
+pub fn candidate_spliced(container: &[u8], func: Function, opt: Opt) -> Result<Candidate, CandidateError> {
+    let out = Rc::new(RefCell::new(None));
+    let hook = EmitHook { func, at: At::BeforeCleanUp, opt, env: None, out: out.clone(), final_insts: Rc::default() };
+    finish(container, hook, out)
+}
+
+fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>) -> Result<Candidate, CandidateError> {
+    let fin = hook.final_insts.clone();
     let (r, _) = with_hook(Box::new(hook), || larp_shader::emit::translate(container));
     let shader = r.map_err(CandidateError::Translate)?;
     let got = out.borrow_mut().take();
@@ -122,7 +150,7 @@ pub fn candidate(container: &[u8], func: Function, at: At, opt: Opt, env: Box<dy
         None => Err(CandidateError::NoBridge),
         Some(Err(e)) => Err(CandidateError::Emit(e)),
         Some(Ok((emit, reference_insts, emitted_insts, candidate_insts, verified, opt_refused))) => {
-            Ok(Candidate { shader, emit, reference_insts, emitted_insts, candidate_insts, verified, opt_refused })
+            Ok(Candidate { shader, emit, reference_insts, emitted_insts, candidate_insts, verified, final_insts: *fin.borrow(), opt_refused })
         }
     }
 }
@@ -168,4 +196,22 @@ pub fn interface_diff(reference: &HostShader, candidate: &HostShader) -> Vec<Str
         (r, c) => out.push(format!("container parse: reference {:?}, candidate {:?}", r.is_ok(), c.is_ok())),
     }
     out
+}
+
+struct CountHook(Rc<RefCell<usize>>);
+
+impl Hook for CountHook {
+    fn before_clean_up(&mut self, _: &mut Bridge<'_>) {}
+    fn after_clean_up(&mut self, br: &mut Bridge<'_>) {
+        *self.0.borrow_mut() = br.reached_insts();
+    }
+}
+
+/// Today's translation of `container` and `main`'s reached instructions in its finished
+/// module (the same count as [`Candidate::final_insts`]).
+pub fn final_reference_insts(container: &[u8]) -> Result<(HostShader, usize), ShaderError> {
+    let n = Rc::new(RefCell::new(0));
+    let (r, _) = with_hook(Box::new(CountHook(n.clone())), || larp_shader::emit::translate(container));
+    let k = *n.borrow();
+    r.map(|s| (s, k))
 }

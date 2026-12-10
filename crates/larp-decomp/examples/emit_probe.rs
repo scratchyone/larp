@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use larp_decomp::candidate::{At, CandidateError, candidate_alu, interface_diff};
+use larp_decomp::candidate::{CandidateError, candidate_spliced, final_reference_insts, interface_diff};
 use larp_decomp::lift::{LiftInput, lift};
 
 fn containers(path: &str) -> Vec<Vec<u8>> {
@@ -36,9 +36,9 @@ fn short(s: &str) -> String {
 
 fn row(i: usize, c: &[u8]) -> String {
     let t0 = Instant::now();
-    let reference = larp_shader::emit::translate(c);
+    let reference = final_reference_insts(c);
     let ms_ref = t0.elapsed().as_secs_f64() * 1e3;
-    let reference = match reference {
+    let (reference, ref_final) = match reference {
         Ok(r) => r,
         Err(e) => return format!("{i}\t?\t\treference-error\t\t\t\t\t{ms_ref:.1}\t{}", short(&e.to_string())),
     };
@@ -59,22 +59,21 @@ fn row(i: usize, c: &[u8]) -> String {
     let machine = l.function.machine_ops();
     let first_machine = l.stats.machine_by_name.first().map(|(n, k)| format!("{n}x{k}")).unwrap_or_default();
     let t2 = Instant::now();
-    let r = candidate_alu(c, l.function, At::AfterCleanUp, Some(larp_midir::Mode::Auto));
+    let r = candidate_spliced(c, l.function, Some(larp_midir::Mode::Auto));
     let ms_emit = t2.elapsed().as_secs_f64() * 1e3;
     match r {
         Ok(cand) => {
             let diff = interface_diff(&reference, &cand.shader).join(";");
             format!(
-                "{i}\t{stage}\t{}\tlifted\t{machine}\tok\t{}\t{}\t{ms_ref:.1}/{ms_lift:.1}/{ms_emit:.1}\t{}{}",
-                cand.reference_insts,
-                cand.candidate_insts,
+                "{i}\t{stage}\t{ref_final}\tlifted\t{machine}\tok\t{}\t{}\t{ms_ref:.1}/{ms_lift:.1}/{ms_emit:.1}\t{}{}",
+                cand.final_insts,
                 if cand.verified.is_ok() { "verified" } else { "verify-fail" },
                 diff,
                 cand.opt_refused.map(|s| format!(" opt-refused:{}", short(&s))).unwrap_or_default()
             )
         }
         Err(CandidateError::Emit(e)) => {
-            format!("{i}\t{stage}\t\tlifted\t{machine}\tfallback\t\t\t{ms_ref:.1}/{ms_lift:.1}/{ms_emit:.1}\t{} | {first_machine}", short(&e.to_string()))
+            format!("{i}\t{stage}\t{ref_final}\tlifted\t{machine}\tfallback\t\t\t{ms_ref:.1}/{ms_lift:.1}/{ms_emit:.1}\t{} | {first_machine}", short(&e.to_string()))
         }
         Err(e) => format!("{i}\t{stage}\t\tlifted\t{machine}\terror\t\t\t{ms_ref:.1}/{ms_lift:.1}/{ms_emit:.1}\t{}", short(&format!("{e:?}"))),
     }

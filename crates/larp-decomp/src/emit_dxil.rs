@@ -134,7 +134,7 @@ pub struct NoEnv;
 
 impl Env for NoEnv {
     fn emit(&mut self, _: &mut Emitter<'_, '_>, inst: &Inst, _: &[Vec<Val>]) -> Result<Vec<Val>> {
-        Err(EmitError::Env(format!("{:?}", inst.op).chars().take(80).collect()))
+        Err(EmitError::Env(crate::splice::op_name(&inst.op)))
     }
 }
 
@@ -1107,7 +1107,13 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 };
                 self.dx_op("discard", 2, void, 82, &[c])?;
             }
-            Op::Machine(m) => return Err(EmitError::Machine(format!("{m:?}").chars().take(80).collect())),
+            Op::Machine(m) => match env.emit(self, i, a) {
+                Ok(v) => {
+                    self.rule(Rule::EnvOp);
+                    out = v;
+                }
+                Err(_) => return Err(EmitError::Machine(m.name().unwrap_or("?").to_owned())),
+            },
             Op::SysVal(_)
             | Op::Load { .. }
             | Op::Store { .. }

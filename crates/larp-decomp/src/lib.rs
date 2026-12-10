@@ -10,6 +10,7 @@ pub mod dump;
 pub mod emit_dxil;
 pub mod ir;
 pub mod lift;
+pub mod splice;
 pub mod structurize;
 
 pub use ir::{Function, Inst, Op, Origin, Region, Scalar, Ty, Uniformity, V, Var};

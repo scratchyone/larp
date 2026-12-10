@@ -4475,6 +4475,20 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let raw_loads = self.s.m.calls_named("dx.op.rawBufferLoad.");
+        // larp-decomp's splice table: which DXIL value holds each machine SSA value.
+        #[cfg(feature = "decomp")]
+        if super::bitcode::bridge::installed() {
+            super::bitcode::bridge::set_values(
+                self.vals
+                    .iter()
+                    .filter_map(|(v, x)| match *x {
+                        Val::I32(d) => Some((v.0, d, false)),
+                        Val::Bit(d) => Some((v.0, d, true)),
+                        Val::Missing(_) => None,
+                    })
+                    .collect(),
+            );
+        }
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()

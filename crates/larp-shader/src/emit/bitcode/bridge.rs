@@ -310,6 +310,13 @@ impl Bridge<'_> {
         }
     }
 
+    /// Which DXIL value the lowering gave each machine SSA value (`ir::Value` index,
+    /// value, whether it is a lane bit rather than an i32), as the lowering left the
+    /// module: valid in `before_clean_up` (the clean-up renumbers). Taken once.
+    pub fn reference_values(&self) -> Vec<(u32, Val, bool)> {
+        VALUES.with(|x| std::mem::take(&mut *x.borrow_mut())).into_iter().map(|(i, v, b)| (i, val(v), b)).collect()
+    }
+
     /// The module behind the bridge (for the checker's copies, `check_bridge`).
     #[allow(dead_code)]
     pub(crate) fn module(&self) -> &Module {
@@ -454,6 +461,17 @@ pub trait Hook {
 
 thread_local! {
     static HOOK: RefCell<Option<Box<dyn Hook>>> = const { RefCell::new(None) };
+    static VALUES: RefCell<Vec<(u32, V, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether a hook is installed on this thread.
+pub(crate) fn installed() -> bool {
+    HOOK.with(|h| h.borrow().is_some())
+}
+
+/// The lowering's map from machine SSA values to DXIL values, for the hook.
+pub(crate) fn set_values(v: Vec<(u32, V, bool)>) {
+    VALUES.with(|x| *x.borrow_mut() = v);
 }
 
 /// Runs `f` with `hook` installed on this thread; gives the hook back.
