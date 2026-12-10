@@ -979,6 +979,8 @@ impl Shader {
         self.set_opt_context();
         if passes != 0 {
             self.m.optimise(passes);
+            #[cfg(test)]
+            super::spec::observe(&self.m);
             super::spec::note_stats(
                 self.m.spec_stats(),
                 [self.m.spec_ceiling(1), self.m.spec_ceiling(7), self.m.spec_ceiling(15)],

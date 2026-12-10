@@ -118,6 +118,8 @@ mod rect;
 mod sampler;
 mod shader;
 pub mod spec;
+#[cfg(test)]
+mod spec_tests;
 mod threading;
 pub mod validator;
 mod wave;

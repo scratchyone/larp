@@ -121,3 +121,20 @@ pub(super) fn note_stats(s: Stats, c: [Ceiling; 3]) {
 pub fn last_stats() -> Option<(Stats, [Ceiling; 3])> {
     STATS.with(|x| x.take())
 }
+
+#[cfg(test)]
+thread_local! {
+    static OBSERVED: RefCell<Option<super::bitcode::Module>> = const { RefCell::new(None) };
+}
+
+/// The module this thread finished last (tests: the differential of a variant against the
+/// program it was made from).
+#[cfg(test)]
+pub(super) fn observe(m: &super::bitcode::Module) {
+    OBSERVED.with(|o| *o.borrow_mut() = Some(m.clone()));
+}
+
+#[cfg(test)]
+pub(super) fn observed() -> Option<super::bitcode::Module> {
+    OBSERVED.with(|o| o.borrow_mut().take())
+}

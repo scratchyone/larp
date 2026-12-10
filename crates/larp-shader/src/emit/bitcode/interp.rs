@@ -190,6 +190,21 @@ pub(crate) struct Thread {
 
 /// The handle of the user-data buffer while a [`Thread`] runs.
 const USER_TABLE: u64 = 0x05e7_0000_0000_0000;
+/// A root constant buffer view in ROOT_CBV_SPACE whose bytes [`with_cbv_bytes`] gives.
+const GIVEN_CBV: u64 = 0xc6f0_0000_0000_0000;
+
+thread_local! {
+    static CBV_BYTES: std::cell::RefCell<HashMap<u64, Vec<u8>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Runs `f` with the root constant buffer views `b<register>` in ROOT_CBV_SPACE holding
+/// `bytes` (past their end, zeros), instead of made-up values.
+pub(crate) fn with_cbv_bytes<R>(bytes: HashMap<u64, Vec<u8>>, f: impl FnOnce() -> R) -> R {
+    CBV_BYTES.with(|c| *c.borrow_mut() = bytes);
+    let r = f();
+    CBV_BYTES.with(|c| c.borrow_mut().clear());
+    r
+}
 
 struct Machine<'a> {
     m: &'a Module,
@@ -730,6 +745,28 @@ impl Machine<'_> {
                 || (short.starts_with("threadIdInGroup") && a.get(1) == Some(&0)))
         {
             return Val::S(t);
+        }
+        if short == "createHandleFromBinding"
+            && a.len() >= 5
+            && a[3] == u64::from(ROOT_CBV_SPACE)
+            && a[4] == 2
+            && CBV_BYTES.with(|c| c.borrow().contains_key(&a[1]))
+        {
+            return Val::S(GIVEN_CBV | a[1]);
+        }
+        if short.starts_with("cbufferLoadLegacy") && a.len() >= 3 && a[1] & !0xffff_ffff == GIVEN_CBV {
+            let row = a[2] & 0xffff_ffff;
+            let cols = CBV_BYTES.with(|c| {
+                let c = c.borrow();
+                let b = &c[&(a[1] & 0xffff_ffff)];
+                (0..4u64)
+                    .map(|k| {
+                        let at = (row * 16 + k * 4) as usize;
+                        Val::S(b.get(at..at + 4).map_or(0, |w| u64::from(u32::from_le_bytes(w.try_into().unwrap()))))
+                    })
+                    .collect()
+            });
+            return Val::A(cols);
         }
         // The host's own tables in ROOT_CBV_SPACE, recognised by their reads below.
         if short == "createHandleFromBinding"
