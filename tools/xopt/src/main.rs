@@ -1,0 +1,131 @@
+//! xopt: an exact, profile-guided layout optimiser for x86-64 PE images.
+//!
+//!   xopt scan <image> [--pin <file>] [--profile <prof.json>]
+//!   xopt layout <image> --out <new> [--profile <prof.json>] [--pin <file>] [--order hot|reverse|all]
+//!   xopt validate <old> <new>
+//!
+//! `--pin` lists function RVAs (hex, one per line, `#` comments) that must
+//! stay where they are (code the host patches or hooks). The profile is
+//! `cpusample.py profile` output: samples per function and call edges.
+
+mod analyze;
+mod layout;
+mod pe;
+mod rewrite;
+mod validate;
+
+use std::collections::{BTreeMap, HashSet};
+
+use anyhow::{Context, Result, bail};
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+}
+
+fn pins(args: &[String]) -> Result<HashSet<u32>> {
+    let mut out = HashSet::new();
+    if let Some(p) = arg(args, "--pin") {
+        for line in std::fs::read_to_string(&p).with_context(|| p.clone())?.lines() {
+            let l = line.split('#').next().unwrap().trim();
+            if l.is_empty() {
+                continue;
+            }
+            out.insert(u32::from_str_radix(l.trim_start_matches("0x"), 16).with_context(|| l.to_string())?);
+        }
+    }
+    Ok(out)
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = args.first() else {
+        bail!("usage: xopt scan|layout|validate ...");
+    };
+    match cmd.as_str() {
+        "scan" => {
+            let pe = pe::Pe::parse(std::fs::read(&args[1])?)?;
+            let an = analyze::analyze(&pe, &pins(&args)?)?;
+            let prof = arg(&args, "--profile").map(|p| layout::Profile::read(&p)).transpose()?;
+            let mut by: BTreeMap<&str, (usize, u64, u64)> = BTreeMap::new();
+            let mut total = (0usize, 0u64, 0u64);
+            for f in &an.funcs {
+                let w = prof.as_ref().map_or(0, |p| p.samples(f.rf.begin));
+                let e = by.entry(f.pin.unwrap_or("movable")).or_default();
+                e.0 += 1;
+                e.1 += (f.rf.end - f.rf.begin) as u64;
+                e.2 += w;
+                total.0 += 1;
+                total.1 += (f.rf.end - f.rf.begin) as u64;
+                total.2 += w;
+            }
+            println!("{} functions, {} bytes of code in them, {} relocations", total.0, total.1, an.relocs.len());
+            for s in &pe.sections {
+                println!("  section {:8} va {:#010x} vsize {:#x} raw {:#x} chars {:#x}", s.name, s.va, s.vsize, s.rsize, s.chars);
+            }
+            println!("{:45} {:>8} {:>7} {:>12} {:>7} {:>9}", "class", "funcs", "%", "bytes", "%", "%samples");
+            let mut rows: Vec<_> = by.into_iter().collect();
+            rows.sort_by_key(|r| std::cmp::Reverse(r.1.1));
+            for (k, (n, b, w)) in rows {
+                println!(
+                    "{:45} {:>8} {:>6.1}% {:>12} {:>6.1}% {:>8.1}%",
+                    k,
+                    n,
+                    100.0 * n as f64 / total.0 as f64,
+                    b,
+                    100.0 * b as f64 / total.1 as f64,
+                    if total.2 > 0 { 100.0 * w as f64 / total.2 as f64 } else { 0.0 }
+                );
+            }
+        }
+        "layout" => {
+            let pe = pe::Pe::parse(std::fs::read(&args[1])?)?;
+            let out = arg(&args, "--out").context("--out")?;
+            let an = analyze::analyze(&pe, &pins(&args)?)?;
+            let order = match arg(&args, "--profile") {
+                Some(p) => layout::order(&an, &layout::Profile::read(&p)?),
+                None => {
+                    let mut v: Vec<u32> = an.funcs.iter().filter(|f| f.pin.is_none()).map(|f| f.rf.begin).collect();
+                    match arg(&args, "--order").as_deref() {
+                        Some("reverse") => v.reverse(),
+                        Some("all") | None => {}
+                        Some(o) => bail!("unknown --order {o}"),
+                    }
+                    v
+                }
+            };
+            let rw = rewrite::rewrite(&pe, &an, &rewrite::Plan { order })?;
+            println!("moved {} functions, retargeted {} call sites, skipped {}", rw.moved.len(), rw.retargeted_sites, rw.skipped.len());
+            std::fs::write(&out, &rw.pe.data)?;
+            let rep = validate::validate(&pe, &pe::Pe::parse(rw.pe.data.clone())?)?;
+            print_report(&rep);
+            if !rep.failures.is_empty() {
+                std::fs::remove_file(&out)?;
+                bail!("validation failed; output removed");
+            }
+        }
+        "validate" => {
+            let a = pe::Pe::parse(std::fs::read(&args[1])?)?;
+            let b = pe::Pe::parse(std::fs::read(&args[2])?)?;
+            let rep = validate::validate(&a, &b)?;
+            print_report(&rep);
+            if !rep.failures.is_empty() {
+                std::process::exit(1);
+            }
+        }
+        _ => bail!("unknown command {cmd}"),
+    }
+    Ok(())
+}
+
+fn print_report(r: &validate::Report) {
+    println!(
+        "validate: {} moved functions proven ({} instruction pairs), {} retargeted call sites checked, {} failures",
+        r.moved,
+        r.instructions_paired,
+        r.retargeted_sites,
+        r.failures.len()
+    );
+    for f in r.failures.iter().take(30) {
+        println!("  FAIL {f}");
+    }
+}
