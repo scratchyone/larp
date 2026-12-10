@@ -917,7 +917,7 @@ impl Shader {
             self.m.optimise(passes);
             super::spec::note_stats(
                 self.m.spec_stats(),
-                [self.m.spec_ceiling(1), self.m.spec_ceiling(3), self.m.spec_ceiling(7)],
+                [self.m.spec_ceiling(1), self.m.spec_ceiling(7), self.m.spec_ceiling(15)],
             );
             let used = self.m.usage();
             for (flag, used) in [

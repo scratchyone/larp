@@ -1,7 +1,7 @@
 //! Counts of a finished module for value specialisation (`emit::spec`).
 
 use super::{Attr, Cast, Const, Module, Op, Term, TypeDef, V, successors};
-use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, SLOT_TABLE_CBVS};
+use crate::emit::shader::{ROOT_CBV_SPACE, USER_DATA_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, SLOT_TABLE_CBVS};
 use crate::emit::spec::{Ceiling, Stats};
 
 impl Module {
@@ -38,7 +38,13 @@ impl Module {
     }
 
     /// The root slot and resource class of a handle made from a binding in [`ROOT_CBV_SPACE`].
-    fn root_binding(&self, mut h: V) -> Option<(i64, i64)> {
+    fn root_binding(&self, h: V) -> Option<(i64, i64)> {
+        self.binding(h).and_then(|(space, lo, class)| (space == i64::from(ROOT_CBV_SPACE)).then_some((lo, class)))
+    }
+
+    /// The space, first register and resource class of a handle made from a binding, through
+    /// `annotateHandle`.
+    fn binding(&self, mut h: V) -> Option<(i64, i64, i64)> {
         for _ in 0..4 {
             let V::Inst(i) = h else { return None };
             let Op::Call(_, args) = &self.insts[i as usize].op else { return None };
@@ -58,14 +64,17 @@ impl Module {
                     _ => None,
                 })
             };
-            return (k(2) == Some(i64::from(ROOT_CBV_SPACE))).then_some((k(0)?, k(3)?));
+            return Some((k(2)?, k(0)?, k(3)?));
         }
         None
     }
 
     /// Whether a load through `h` is a seed of `mask`'s classes: 1 table constants, 2 view
-    /// shapes (strides, shifts), 4 view slot tables.
+    /// shapes (strides, shifts), 4 view slot tables, 8 user data (inline values and pointers).
     fn seed_handle(&self, h: V, mask: u8) -> bool {
+        if mask & 8 != 0 && self.binding(h).is_some_and(|(space, _, class)| space == i64::from(USER_DATA_SPACE) && class == 2) {
+            return true;
+        }
         let Some((slot, class)) = self.root_binding(h) else { return false };
         (mask & 1 != 0 && class == 2 && slot >= i64::from(SLOT_TABLE_CBVS))
             || (mask & 2 != 0 && class == 0 && (slot == i64::from(SLOT_STRIDES) || slot == i64::from(SLOT_SHIFTS)))

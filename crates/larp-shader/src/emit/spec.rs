@@ -113,7 +113,7 @@ pub(super) fn note_stats(s: Stats, c: [Ceiling; 3]) {
 }
 
 /// The counts of the last module this thread finished.
-/// Ceilings: table constants; and view shapes; and view slot tables.
+/// Ceilings: table constants; and view shapes and slot tables; and user data.
 pub fn last_stats() -> Option<(Stats, [Ceiling; 3])> {
     STATS.with(|x| x.take())
 }
