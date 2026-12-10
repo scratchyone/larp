@@ -107,6 +107,26 @@ fn knobs_json(k: &Knobs) -> String {
     )
 }
 
+/// `TUNE_CONFIGS=<file>`: lines of `<program hash> <opt 0x hex> <host float>`, the
+/// configs to translate for those programs instead of the first round's search.
+fn configs() -> &'static HashMap<String, Vec<Knobs>> {
+    static C: std::sync::OnceLock<HashMap<String, Vec<Knobs>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        let mut m: HashMap<String, Vec<Knobs>> = HashMap::new();
+        if let Ok(text) = std::env::var("TUNE_CONFIGS").and_then(|p| std::fs::read_to_string(p).map_err(|_| std::env::VarError::NotPresent)) {
+            for l in text.lines() {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                if let [h, opt, hf] = w[..] {
+                    if let (Some(opt), Ok(hf)) = (opt.strip_prefix("0x").and_then(|o| u32::from_str_radix(o, 16).ok()), hf.parse()) {
+                        m.entry(h.rsplit(':').next().unwrap_or(h).to_string()).or_default().push(Knobs { opt: Some(opt), host_float: Some(hf) });
+                    }
+                }
+            }
+        }
+        m
+    })
+}
+
 struct Program {
     stage: String,
     hash: String,
@@ -179,6 +199,13 @@ fn search(c: &[u8], hash: &str, random: usize, seed: u64, out: &str) -> Option<P
     };
     keep(&mut p, Some(reference));
     let ref_id = p.reference.clone();
+    // A round of the search after the first: only the configs the model asked for.
+    if let Some(list) = configs().get(hash) {
+        for k in list {
+            keep(&mut p, run(*k, c));
+        }
+        return Some(p);
+    }
     // each pass left out
     for bit in (0..32).map(|b| 1u32 << b).filter(|b| ALL & b != 0) {
         let id = keep(&mut p, run(Knobs { opt: Some(ALL & !bit), ..Knobs::default() }, c));

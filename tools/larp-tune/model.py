@@ -230,7 +230,39 @@ def cmd_best(a):
         if r < math.log(1 - a.min_gain) and (p not in out or r < out[p]["log_ratio"]):
             out[p] = {"variant": v, "knobs": rec["knobs"], "log_ratio": r, "tier": rec["tier"]}
     json.dump(out, open(a.out, "w"), indent=1)
+    with open(os.path.splitext(a.out)[0] + ".table", "w") as t:
+        t.write("# larp-tune: this machine's proven winners (LARP_TUNE_TABLE)\n")
+        for p, w in sorted(out.items()):
+            t.write(f"{p.split(':')[1]} {w['knobs']['opt']} {w['knobs']['host_float']}  # {math.expm1(w['log_ratio'])*100:+.1f}%\n")
     print(f"{len(out)} programs with a kept winner -> {a.out}")
+
+
+def cmd_mutate(a):
+    """Configs for the next round: one and two live-bit flips of each program's best measured
+    variants (and of its reference), not already in the pack; model-ranked when a model can be
+    trained, else all of them up to --n per program."""
+    progs, refs = load_pack(a.pack)
+    y, _ = load_results(a.results)
+    pm = json.load(open(os.path.join(a.pack, "manifest.json")))
+    live = {e["program"]: int(e.get("live_bits", "0x1ffffff"), 16) for e in pm["programs"]}
+    lines = []
+    for p, vs in progs.items():
+        have = {(int(r["knobs"]["opt"], 16), r["knobs"]["host_float"]) for r in vs.values()}
+        measured = sorted((y[(p, v)], v) for v in vs if (p, v) in y)
+        seeds = [vs[v]["knobs"] for _, v in measured[: a.seeds]] + [vs[refs[p]]["knobs"]]
+        bits = [1 << b for b in range(25) if live.get(p, 0) >> b & 1]
+        new = []
+        for k in seeds:
+            o, hf = int(k["opt"], 16), k["host_float"]
+            for i, b in enumerate(bits):
+                for c in [o ^ b] + [o ^ b ^ b2 for b2 in bits[i + 1:]]:
+                    if (c, hf) not in have and (c, hf) not in new:
+                        new.append((c, hf))
+        random.Random(p).shuffle(new)
+        for c, hf in new[: a.n]:
+            lines.append(f"{p} 0x{c:x} {hf}")
+    open(a.out, "w").write("\n".join(lines) + "\n")
+    print(f"{len(lines)} new configs over {len(progs)} programs -> {a.out}")
 
 
 def cmd_selftest(_):
@@ -279,9 +311,15 @@ def main():
             s.add_argument("--keep-only", action="store_true")
         if name == "best":
             s.add_argument("--min-gain", type=float, default=0.02)
+    s = sp.add_parser("mutate")
+    s.add_argument("--pack", required=True)
+    s.add_argument("--results", nargs="*", default=[])
+    s.add_argument("--out", required=True)
+    s.add_argument("--seeds", type=int, default=3)
+    s.add_argument("--n", type=int, default=40)
     sp.add_parser("selftest")
     a = ap.parse_args()
-    {"pick": cmd_pick, "eval": cmd_eval, "best": cmd_best, "selftest": cmd_selftest}[a.cmd](a)
+    {"pick": cmd_pick, "eval": cmd_eval, "best": cmd_best, "mutate": cmd_mutate, "selftest": cmd_selftest}[a.cmd](a)
 
 
 if __name__ == "__main__":
