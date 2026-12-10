@@ -27,6 +27,13 @@ pub(crate) const ARM_FILE: &str = "gpuprof.arm";
 /// The variable naming the seconds after the first present a capture is
 /// armed at, once.
 pub(crate) const ARM_AFTER_VAR: &str = "LARP_GPU_PROFILE_ARM_AFTER_S";
+/// Arm again every so many seconds (from [`ARM_AFTER_VAR`]'s, or the first
+/// present), [`ARM_COUNT_VAR`] times in all: with counters on, each capture
+/// takes the next metric group (`super::nvperf`).
+pub(crate) const ARM_EVERY_VAR: &str = "LARP_GPU_PROFILE_ARM_EVERY_S";
+/// How many captures [`ARM_EVERY_VAR`] arms ([`ARM_COUNT_DEFAULT`] if unset).
+pub(crate) const ARM_COUNT_VAR: &str = "LARP_GPU_PROFILE_ARM_COUNT";
+pub(crate) const ARM_COUNT_DEFAULT: u32 = 8;
 
 // ----------------------------------------------------------------------------
 // Work
@@ -305,6 +312,8 @@ pub(crate) enum Source {
     File,
     /// [`ARM_AFTER_VAR`]'s seconds passed.
     After,
+    /// [`ARM_EVERY_VAR`]'s interval came round.
+    Every,
 }
 
 impl Source {
@@ -313,6 +322,7 @@ impl Source {
             Source::Key => "key",
             Source::File => "file",
             Source::After => "after_s",
+            Source::Every => "every_s",
         }
     }
 }
@@ -383,7 +393,8 @@ impl Taken {
 ///
 /// A counters capture (`LARP_GPU_PROFILE_COUNTERS=1`, `super::nvperf`) also
 /// has, before `runs`, `counters_meta: {status, sdk_version, chip, metrics,
-/// metrics_left_out: [[metric, why]], passes, queue, isolation:
+/// group: {index, of, metrics} | null, metrics_left_out: [[metric, why]],
+/// passes, full_list_passes, queue, isolation:
 /// "range-profiler", ranges_pushed, ranges_decoded, ranges_dropped,
 /// stretches_with_counters, note}`, and each stretch its `range` name and
 /// `counters`; without it neither key is written.
@@ -554,7 +565,21 @@ fn counters_meta(o: &mut String, m: &super::nvperf::Meta) {
         }
         o.push_str(&string(metric));
     }
-    o.push_str("],\"metrics_left_out\":[");
+    o.push_str("],\"group\":");
+    match m.group {
+        Some((index, of)) => {
+            let _ = write!(o, "{{\"index\":{index},\"of\":{of},\"metrics\":[");
+            for (i, metric) in m.metrics.iter().enumerate() {
+                if i > 0 {
+                    o.push(',');
+                }
+                o.push_str(&string(metric));
+            }
+            o.push_str("]}");
+        }
+        None => o.push_str("null"),
+    }
+    o.push_str(",\"metrics_left_out\":[");
     for (i, (metric, why)) in m.left_out.iter().enumerate() {
         if i > 0 {
             o.push(',');
@@ -563,8 +588,9 @@ fn counters_meta(o: &mut String, m: &super::nvperf::Meta) {
     }
     let _ = write!(
         o,
-        "],\"passes\":{},\"queue\":{},\"isolation\":\"range-profiler\",\"ranges_pushed\":{},\"ranges_decoded\":{},\"ranges_dropped\":{},\"stretches_with_counters\":{},\"note\":{}}},",
+        "],\"passes\":{},\"full_list_passes\":{},\"queue\":{},\"isolation\":\"range-profiler\",\"ranges_pushed\":{},\"ranges_decoded\":{},\"ranges_dropped\":{},\"stretches_with_counters\":{},\"note\":{}}},",
         m.passes,
+        m.full_list_passes.map_or("null".to_owned(), |n| n.to_string()),
         string(m.queue),
         m.ranges_pushed,
         m.ranges_decoded,
@@ -635,6 +661,30 @@ pub(crate) fn write(folder: &std::path::Path, c: &report::Capture, t: &Taken) {
 static FIRST: OnceLock<Instant> = OnceLock::new();
 /// [`ARM_AFTER_VAR`] armed its capture.
 static AFTER_DONE: AtomicBool = AtomicBool::new(false);
+/// [`ARM_EVERY_VAR`]'s arms taken so far, and when the last was.
+static EVERY: std::sync::Mutex<(u32, Option<Instant>)> = std::sync::Mutex::new((0, None));
+
+/// [`ARM_EVERY_VAR`]'s schedule: whether an arm is due at `now`, with
+/// `done` taken (the last at `last`) of `count`, starting `after` past the
+/// first present `first`.
+pub(crate) fn every_due(
+    first: Instant,
+    now: Instant,
+    after: Duration,
+    every: Duration,
+    count: u32,
+    done: u32,
+    last: Option<Instant>,
+) -> bool {
+    done < count
+        && now.saturating_duration_since(first) >= after
+        && last.is_none_or(|l| now.saturating_duration_since(l) >= every)
+}
+
+/// [`ARM_COUNT_VAR`]'s value: a whole number of captures.
+pub(crate) fn parse_count(value: &str) -> Option<u32> {
+    value.trim().parse().ok()
+}
 
 /// At each present.
 #[inline(always)]
@@ -673,7 +723,30 @@ pub(crate) fn second(now: Instant, folder: impl FnOnce() -> std::path::PathBuf) 
         }
         parsed
     });
-    if let (Some(after), Some(first)) = (after, FIRST.get())
+    static REPEAT: OnceLock<Option<(Duration, u32)>> = OnceLock::new();
+    let repeat = *REPEAT.get_or_init(|| {
+        let every = parse_after(&std::env::var(ARM_EVERY_VAR).ok()?).filter(|d| !d.is_zero());
+        if every.is_none() {
+            tracing::warn!("gpu_profile: {ARM_EVERY_VAR} is not a positive number of seconds; ignored");
+        }
+        let count = std::env::var(ARM_COUNT_VAR)
+            .ok()
+            .and_then(|v| parse_count(&v))
+            .unwrap_or(ARM_COUNT_DEFAULT);
+        every.map(|e| (e, count))
+    });
+    if let (Some((every, count)), Some(first)) = (repeat, FIRST.get()) {
+        let mut state = EVERY.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, last) = *state;
+        if every_due(*first, now, after.unwrap_or_default(), every, count, done, last)
+            && super::arm_as(Trigger::now(
+                Source::Every,
+                Some(format!("{ARM_EVERY_VAR}={} #{}/{count}", every.as_secs_f64(), done + 1)),
+            ))
+        {
+            *state = (done + 1, Some(now));
+        }
+    } else if let (Some(after), Some(first)) = (after, FIRST.get())
         && !AFTER_DONE.load(Relaxed)
         && now.saturating_duration_since(*first) >= after
         && super::arm_as(Trigger::now(

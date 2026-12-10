@@ -2,8 +2,9 @@
 //! NVIDIA's Nsight Perf SDK D3D12 range profiler, in process.
 //!
 //! When a capture is armed, a profiling session starts on the direct
-//! queue with one pass of a single-pass metric config ([`METRICS`],
-//! trimmed until the config needs one pass). The captured frame's marks
+//! queue with one pass of a single-pass metric group: [`WANTED`] is packed
+//! into as few single-pass groups as the card allows ([`pack`]), and each
+//! capture takes the next group in turn. The captured frame's marks
 //! (`crate::cardzones`) then also push a range on their list, named
 //! `L<list>.<mark> <mark name>`, popped at the next mark or the list's
 //! close; the next present ends the pass. While the capture settles the
@@ -36,33 +37,135 @@ use windows::core::Interface;
 
 use ffi::*;
 
-/// The metrics asked for, most wanted first; those that would need a
-/// second pass, or that the chip does not have, are left out
-/// ([`Meta::left_out`]).
-pub(crate) const METRICS: &[&str] = &[
-    "gpu__time_duration.sum",
-    "sm__throughput.avg.pct_of_peak_sustained_elapsed",
-    "sm__inst_executed.sum",
-    "sm__inst_executed.avg.pct_of_peak_sustained_elapsed",
-    "l1tex__throughput.avg.pct_of_peak_sustained_elapsed",
-    "lts__throughput.avg.pct_of_peak_sustained_elapsed",
-    "dram__throughput.avg.pct_of_peak_sustained_elapsed",
-    "sm__warps_active.avg.pct_of_peak_sustained_active",
-    "sm__warps_launched.sum",
-    "sm__threads_launched.sum",
-    "pda__throughput.avg.pct_of_peak_sustained_elapsed",
-    "vaf__throughput.avg.pct_of_peak_sustained_elapsed",
-    "pes__throughput.avg.pct_of_peak_sustained_elapsed",
-    "vpc__throughput.avg.pct_of_peak_sustained_elapsed",
-    "raster__throughput.avg.pct_of_peak_sustained_elapsed",
-    "zrop__throughput.avg.pct_of_peak_sustained_elapsed",
-    "crop__throughput.avg.pct_of_peak_sustained_elapsed",
-    "prop__throughput.avg.pct_of_peak_sustained_elapsed",
-    "sm__inst_executed_pipe_uniform.sum",
+/// A metric asked for, and what stands in for it when it alone needs more
+/// than one pass (each part packed on its own).
+pub(crate) struct Want {
+    pub(crate) name: &'static str,
+    pub(crate) parts: &'static [&'static str],
+}
+
+/// In every group, so each capture has a duration to scale by.
+pub(crate) const ANCHOR: &str = "gpu__time_duration.sum";
+
+const fn want(name: &'static str) -> Want {
+    Want { name, parts: &[] }
+}
+
+/// The metrics asked for, most wanted first. They are packed into as few
+/// single-pass groups as the card allows ([`pack`]); each capture takes the
+/// next group.
+pub(crate) const WANTED: &[Want] = &[
+    want(ANCHOR),
+    Want {
+        name: "sm__throughput.avg.pct_of_peak_sustained_elapsed",
+        parts: &[
+            "sm__inst_executed_pipe_fma.avg.pct_of_peak_sustained_elapsed",
+            "sm__inst_executed_pipe_alu.avg.pct_of_peak_sustained_elapsed",
+            "sm__inst_executed_pipe_fmaheavy.avg.pct_of_peak_sustained_elapsed",
+            "sm__inst_executed_pipe_xu.avg.pct_of_peak_sustained_elapsed",
+            "sm__inst_executed_pipe_lsu.avg.pct_of_peak_sustained_elapsed",
+        ],
+    },
+    want("sm__inst_executed.sum"),
+    want("sm__inst_executed.avg.pct_of_peak_sustained_elapsed"),
+    Want {
+        name: "l1tex__throughput.avg.pct_of_peak_sustained_elapsed",
+        parts: &[
+            "l1tex__t_sectors.avg.pct_of_peak_sustained_elapsed",
+            "l1tex__data_pipe_lsu_wavefronts.avg.pct_of_peak_sustained_elapsed",
+            "l1tex__f_wavefronts.avg.pct_of_peak_sustained_elapsed",
+        ],
+    },
+    Want {
+        name: "lts__throughput.avg.pct_of_peak_sustained_elapsed",
+        parts: &["lts__t_sectors.avg.pct_of_peak_sustained_elapsed"],
+    },
+    want("dram__throughput.avg.pct_of_peak_sustained_elapsed"),
+    want("sm__warps_active.avg.pct_of_peak_sustained_active"),
+    want("sm__warps_launched.sum"),
+    want("sm__threads_launched.sum"),
+    want("pda__throughput.avg.pct_of_peak_sustained_elapsed"),
+    want("vaf__throughput.avg.pct_of_peak_sustained_elapsed"),
+    want("pes__throughput.avg.pct_of_peak_sustained_elapsed"),
+    want("vpc__throughput.avg.pct_of_peak_sustained_elapsed"),
+    want("raster__throughput.avg.pct_of_peak_sustained_elapsed"),
+    want("zrop__throughput.avg.pct_of_peak_sustained_elapsed"),
+    want("crop__throughput.avg.pct_of_peak_sustained_elapsed"),
+    want("prop__throughput.avg.pct_of_peak_sustained_elapsed"),
+    want("sm__inst_executed_pipe_uniform.sum"),
 ];
 
+/// [`WANTED`] packed: the single-pass groups (each led by [`ANCHOR`]),
+/// and what was left out or replaced, with why.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Packing {
+    pub(crate) groups: Vec<Vec<String>>,
+    pub(crate) left_out: Vec<(String, String)>,
+}
+
+/// Packs `wanted` into single-pass groups, asking `passes` how many passes
+/// a set of metrics needs (an error: the card cannot take it). A metric
+/// that needs more than one pass even beside [`ANCHOR`] alone is replaced
+/// by its parts; the rest go first-fit into the groups, in order.
+pub(crate) fn pack(
+    wanted: &[Want],
+    passes: &mut dyn FnMut(&[String]) -> Result<usize, String>,
+) -> Result<Packing, String> {
+    let anchor = vec![ANCHOR.to_owned()];
+    match passes(&anchor) {
+        Ok(1) => {}
+        Ok(n) => return Err(format!("{ANCHOR} alone needs {n} passes")),
+        Err(e) => return Err(e),
+    }
+    let mut out = Packing::default();
+    let mut units: Vec<String> = Vec::new();
+    let mut alone = |name: &str| -> Result<(), String> {
+        let set = [ANCHOR.to_owned(), name.to_owned()];
+        match passes(&set) {
+            Ok(1) => Ok(()),
+            Ok(n) => Err(format!("needs {n} passes even alone")),
+            Err(e) => Err(e),
+        }
+    };
+    for w in wanted.iter().filter(|w| w.name != ANCHOR) {
+        match alone(w.name) {
+            Ok(()) => units.push(w.name.to_owned()),
+            Err(why) if w.parts.is_empty() => out.left_out.push((w.name.to_owned(), why)),
+            Err(why) => {
+                out.left_out
+                    .push((w.name.to_owned(), format!("{why}; replaced by its parts {:?}", w.parts)));
+                for &part in w.parts {
+                    match alone(part) {
+                        Ok(()) => units.push(part.to_owned()),
+                        Err(why) => out.left_out.push((part.to_owned(), why)),
+                    }
+                }
+            }
+        }
+    }
+    units.dedup();
+    for unit in units {
+        let mut placed = false;
+        for g in &mut out.groups {
+            g.push(unit.clone());
+            if passes(g) == Ok(1) {
+                placed = true;
+                break;
+            }
+            g.pop();
+        }
+        if !placed {
+            out.groups.push(vec![ANCHOR.to_owned(), unit]);
+        }
+    }
+    if out.groups.is_empty() {
+        out.groups.push(anchor);
+    }
+    Ok(out)
+}
+
 /// What the JSON says about how the counters were taken.
-pub(crate) const NOTE: &str = "The range profiler serializes ranges: the driver waits for the GPU to go idle at each push and pop, so a stretch's gpu__time_duration is its work alone, and its start/end ticks (taken in the same, serialized frame) can differ from it and from a capture without counters; both are kept. Counters are device-wide, so async compute work beside a direct-queue range counts in it; compute-queue stretches have no range.";
+pub(crate) const NOTE: &str = "The range profiler serializes ranges: the driver waits for the GPU to go idle at each push and pop, so a stretch's gpu__time_duration is its work alone, and its start/end ticks (taken in the same, serialized frame) can differ from it and from a capture without counters; both are kept. Counters are device-wide, so async compute work beside a direct-queue range counts in it; compute-queue stretches have no range. Each capture takes one single-pass metric group (group.index of group.of, in turn), so metrics from different groups come from different frames.";
 
 /// The prefix of gpuprof's own marks (`super::args::COPIES`): no range is
 /// pushed for them, so their stretches keep `counters: null`.
@@ -108,11 +211,16 @@ pub(crate) struct Meta {
     pub(crate) status: String,
     pub(crate) sdk_version: Option<String>,
     pub(crate) chip: Option<String>,
-    /// The metrics in the config, in [`METRICS`] order.
+    /// The metrics of this capture's group ([`ANCHOR`] first).
     pub(crate) metrics: Vec<String>,
-    /// Metrics asked for and left out, with why.
+    /// This capture's group, and how many there are ([`pack`]).
+    pub(crate) group: Option<(usize, usize)>,
+    /// Metrics asked for and left out or replaced by parts, with why.
     pub(crate) left_out: Vec<(String, String)>,
+    /// The config's passes (1).
     pub(crate) passes: usize,
+    /// Passes all of [`WANTED`] the chip knows would need as one config.
+    pub(crate) full_list_passes: Option<usize>,
     pub(crate) queue: &'static str,
     pub(crate) ranges_pushed: u64,
     pub(crate) ranges_decoded: usize,
@@ -136,11 +244,25 @@ struct Prepared {
     version: String,
     chip: CString,
     availability: Vec<u8>,
+    groups: Vec<Group>,
+    left_out: Vec<(String, String)>,
+    full_list_passes: Option<usize>,
+}
+
+/// One single-pass metric group: its config and counter data prefix.
+struct Group {
+    metrics: Vec<String>,
     config: Vec<u8>,
     prefix: Vec<u8>,
-    metrics: Vec<String>,
-    left_out: Vec<(String, String)>,
-    passes: usize,
+}
+
+/// Captures that took a group so far: the next takes the one after.
+static ROTATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The group of `groups` a capture takes after `taken` captures took one
+/// (a capture whose session fails does not count, so its group comes again).
+fn turn(taken: &std::sync::atomic::AtomicUsize, groups: usize) -> usize {
+    taken.load(Relaxed) % groups.max(1)
 }
 
 static PREPARED: OnceLock<Result<Prepared, String>> = OnceLock::new();
@@ -220,8 +342,17 @@ fn prepare(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Prepared
     v.api_set = API_SET_D3D12_PROFILER;
     let version = match nv!(api, query_version_number, &mut v) {
         Ok(()) => format!(
-            "{}.{}.{} (d3d12 profiler api {}.{}.{})",
-            v.rel_major, v.rel_minor, v.rel_patch, v.major, v.minor, v.patch
+            "{} (d3d12 profiler api {}.{}.{}, rel {}.{}.{})",
+            path.parent()
+                .and_then(Path::parent)
+                .and_then(Path::file_name)
+                .map_or("?".into(), |f| f.to_string_lossy()),
+            v.major,
+            v.minor,
+            v.patch,
+            v.rel_major,
+            v.rel_minor,
+            v.rel_patch
         ),
         Err(e) => format!("unknown ({e})"),
     };
@@ -253,43 +384,73 @@ fn prepare(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Prepared
         tracing::warn!("gpu_profile: counters: no counter availability ({e}); scheduling without it");
         Vec::new()
     });
-    let (metrics, mut left_out, deps) = dependencies(&api, &chip, &availability)?;
-    let mut kept: Vec<usize> = Vec::new();
-    for i in 0..metrics.len() {
-        let mut trial = kept.clone();
-        trial.push(i);
-        match schedule(&api, &chip, &availability, &requests(&deps, &trial), false) {
-            Ok((1, _)) => kept = trial,
-            Ok((passes, _)) => left_out.push((metrics[i].clone(), format!("would need {passes} passes"))),
-            Err(e) => left_out.push((metrics[i].clone(), e)),
+    let evaluator = Evaluator::new(&api, &chip, &availability, None)?;
+    let mut deps: HashMap<String, Result<Vec<CString>, String>> = HashMap::new();
+    let mut raw_of = |names: &[String]| -> Result<Vec<CString>, String> {
+        let mut out: Vec<CString> = Vec::new();
+        for n in names {
+            let d = deps
+                .entry(n.clone())
+                .or_insert_with(|| evaluator.request(n).and_then(|r| evaluator.dependencies(&r)));
+            for c in d.as_ref().map_err(Clone::clone)? {
+                if !out.contains(c) {
+                    out.push(c.clone());
+                }
+            }
         }
+        Ok(out)
+    };
+    // What a true replay would cost: everything asked for that the chip knows, as one config.
+    let known: Vec<String> = WANTED
+        .iter()
+        .map(|w| w.name.to_owned())
+        .filter(|n| raw_of(std::slice::from_ref(n)).is_ok())
+        .collect();
+    let full_list_passes = raw_of(&known)
+        .and_then(|raw| schedule(&api, &chip, &availability, &raw, false))
+        .map(|(n, _)| n)
+        .ok();
+    let packing = pack(WANTED, &mut |names| {
+        let raw = raw_of(names)?;
+        schedule(&api, &chip, &availability, &raw, false).map(|(n, _)| n)
+    })?;
+    let mut groups = Vec::with_capacity(packing.groups.len());
+    for (i, metrics) in packing.groups.iter().enumerate() {
+        let raw = raw_of(metrics)?;
+        let (passes, config) = schedule(&api, &chip, &availability, &raw, true)?;
+        if passes != 1 {
+            return Err(format!("group {i} needs {passes} passes"));
+        }
+        let prefix = prefix(&api, &chip, &raw)?;
+        tracing::info!(
+            group = i,
+            of = packing.groups.len(),
+            metrics = ?metrics,
+            "gpu_profile: counters: group"
+        );
+        groups.push(Group {
+            metrics: metrics.clone(),
+            config,
+            prefix,
+        });
     }
-    if kept.is_empty() {
-        return Err(format!("no metric fits one pass: {left_out:?}"));
-    }
-    let raw = requests(&deps, &kept);
-    let (passes, config) = schedule(&api, &chip, &availability, &raw, true)?;
-    let prefix = prefix(&api, &chip, &raw)?;
-    let metrics: Vec<String> = kept.iter().map(|&i| metrics[i].clone()).collect();
-    left_out.sort_by_key(|(m, _)| METRICS.iter().position(|x| x == m));
+    drop(evaluator);
     tracing::info!(
         chip = ?chip,
         device = %device_name,
-        passes,
-        metrics = ?metrics,
-        left_out = ?left_out,
-        "gpu_profile: counters: config ready"
+        groups = groups.len(),
+        full_list_passes = ?full_list_passes,
+        left_out = ?packing.left_out,
+        "gpu_profile: counters: config ready (one group per capture, in turn)"
     );
     Ok(Prepared {
         api,
         version,
         chip,
         availability,
-        config,
-        prefix,
-        metrics,
-        left_out,
-        passes,
+        groups,
+        left_out: packing.left_out,
+        full_list_passes,
     })
 }
 
@@ -385,38 +546,6 @@ impl Drop for Evaluator<'_> {
         d.metrics_evaluator = self.at;
         let _ = nv!(self.api, metrics_evaluator_destroy, &mut d);
     }
-}
-
-/// Of [`METRICS`]: those the chip knows, those it does not (with why),
-/// and the raw counters each known one needs.
-fn dependencies(
-    api: &Api,
-    chip: &CStr,
-    availability: &[u8],
-) -> Result<(Vec<String>, Vec<(String, String)>, Vec<Vec<CString>>), String> {
-    let e = Evaluator::new(api, chip, availability, None)?;
-    let (mut known, mut left_out, mut deps) = (Vec::new(), Vec::new(), Vec::new());
-    for &m in METRICS {
-        match e.request(m).and_then(|r| e.dependencies(&r)) {
-            Ok(d) => {
-                known.push(m.to_owned());
-                deps.push(d);
-            }
-            Err(why) => left_out.push((m.to_owned(), why)),
-        }
-    }
-    Ok((known, left_out, deps))
-}
-
-/// The raw counter requests of the metrics `kept`, each counter once.
-fn requests(deps: &[Vec<CString>], kept: &[usize]) -> Vec<CString> {
-    let mut out: Vec<CString> = Vec::new();
-    for d in kept.iter().flat_map(|&i| &deps[i]) {
-        if !out.contains(d) {
-            out.push(d.clone());
-        }
-    }
-    out
 }
 
 fn raw(names: &[CString]) -> Vec<RawCounterRequest> {
@@ -548,17 +677,20 @@ pub(crate) fn begin() -> bool {
     let started = (|| {
         let host = crate::host::host().ok_or("no host D3D12 device")?;
         let queue = host.host_queue(crate::queues::GRAPHICS).clone();
-        PREPARED
+        let p = PREPARED
             .get_or_init(|| prepare(&host.device, &queue))
             .as_ref()
             .map_err(Clone::clone)?;
-        start(queue)
+        let group = turn(&ROTATION, p.groups.len());
+        let session = start(queue, group)?;
+        ROTATION.fetch_add(1, Relaxed);
+        Ok((session, group))
     })();
     begun(started)
 }
 
 /// [`begin`]'s outcome: the capture's state, and the one log line on failure.
-fn begun(started: Result<Session, String>) -> bool {
+fn begun(started: Result<(Session, usize), String>) -> bool {
     PUSHED.store(0, Relaxed);
     REFUSED.store(0, Relaxed);
     let mut meta = Meta {
@@ -568,12 +700,17 @@ fn begun(started: Result<Session, String>) -> bool {
     if let Some(p) = prepared() {
         meta.sdk_version = Some(p.version.clone());
         meta.chip = Some(p.chip.to_string_lossy().into_owned());
-        meta.metrics = p.metrics.clone();
         meta.left_out = p.left_out.clone();
-        meta.passes = p.passes;
+        meta.full_list_passes = p.full_list_passes;
     }
     let session = match started {
-        Ok(s) => {
+        Ok((s, group)) => {
+            if let Some(p) = prepared() {
+                meta.metrics = p.groups[group].metrics.clone();
+                meta.group = Some((group, p.groups.len()));
+                meta.passes = 1;
+                tracing::info!(group, of = p.groups.len(), metrics = ?meta.metrics, "gpu_profile: counters: this capture's group");
+            }
             meta.status = "ok".to_owned();
             Some(s)
         }
@@ -593,11 +730,12 @@ fn begun(started: Result<Session, String>) -> bool {
     on
 }
 
-fn start(queue: ID3D12CommandQueue) -> Result<Session, String> {
+fn start(queue: ID3D12CommandQueue, group: usize) -> Result<Session, String> {
     let p = prepared().ok_or("not prepared")?;
     let api = &p.api;
+    let g = &p.groups[group];
     let mut options = CounterDataImageOptions::new();
-    (options.counter_data_prefix, options.counter_data_prefix_size) = (p.prefix.as_ptr(), p.prefix.len());
+    (options.counter_data_prefix, options.counter_data_prefix_size) = (g.prefix.as_ptr(), g.prefix.len());
     options.max_num_ranges = MAX_RANGES as u32;
     options.max_num_range_tree_nodes = 2 * MAX_RANGES as u32;
     options.max_range_name_length = NAME_MAX as u32;
@@ -649,7 +787,7 @@ fn start(queue: ID3D12CommandQueue) -> Result<Session, String> {
     };
     let mut c = QueueSetConfig::new();
     c.command_queue = session.queue.as_raw();
-    (c.config, c.config_size) = (p.config.as_ptr(), p.config.len());
+    (c.config, c.config_size) = (g.config.as_ptr(), g.config.len());
     (c.min_nesting_level, c.num_nesting_levels, c.pass_index, c.target_nesting_level) = (1, 1, 0, 1);
     let mut b = QueueBeginPass::new();
     b.command_queue = session.queue.as_raw();
@@ -836,7 +974,7 @@ pub(crate) fn attach(capture: &mut super::report::Capture, taken: Option<Taken>)
     };
     let mut ranges = Vec::new();
     if let (Some(image), Some(p)) = (image, prepared()) {
-        match evaluate(p, &image) {
+        match evaluate(p, &meta.metrics, &image) {
             Ok(r) => ranges = r,
             Err(e) => {
                 tracing::warn!("gpu_profile: counters: {e}");
@@ -872,16 +1010,15 @@ pub(crate) fn join(capture: &mut super::report::Capture, mut meta: Meta, ranges:
     capture.counters = Some(meta);
 }
 
-/// Each decoded range's name and its values, in `p.metrics` order.
-fn evaluate(p: &Prepared, image: &[u8]) -> Result<Vec<(String, Vec<f64>)>, String> {
+/// Each decoded range's name and its values, in `metrics` order.
+fn evaluate(p: &Prepared, metrics: &[String], image: &[u8]) -> Result<Vec<(String, Vec<f64>)>, String> {
     let api = &p.api;
     let e = Evaluator::new(api, &p.chip, &p.availability, Some(image))?;
     let mut a = MetricsEvaluatorSetDeviceAttributes::new();
     a.metrics_evaluator = e.at;
     (a.counter_data_image, a.counter_data_image_size) = (image.as_ptr(), image.len());
     nv!(api, metrics_evaluator_set_device_attributes, &mut a)?;
-    let requests = p
-        .metrics
+    let requests = metrics
         .iter()
         .map(|m| e.request(m))
         .collect::<Result<Vec<_>, _>>()?;
@@ -945,7 +1082,7 @@ mod tests {
         assert!(e.contains("could not be loaded"), "{e}");
 
         // The capture goes on with timestamps only, and says why.
-        let started = locate(None, &empty).and_then(|p| open(&p)).and_then(|_| Err::<Session, String>("unreachable".to_owned()));
+        let started = locate(None, &empty).and_then(|p| open(&p)).and_then(|_| Err::<(Session, usize), String>("unreachable".to_owned()));
         assert!(!begun(started));
         assert!(!counting());
         assert!(!push_would_run());
@@ -962,6 +1099,93 @@ mod tests {
     /// Whether a push would reach the library (none is loaded here).
     fn push_would_run() -> bool {
         prepared().is_some()
+    }
+
+    /// A stand-in for the SDK's scheduler: each metric uses so many counter
+    /// slots, a pass holds 8, and names it does not know are refused.
+    fn oracle(names: &[String]) -> Result<usize, String> {
+        let mut slots = 0usize;
+        for n in names {
+            slots += match n.as_str() {
+                ANCHOR => 1,
+                "big" => 30,
+                "big.a" | "big.b" => 4,
+                "big.huge" => 9,
+                "m3" => 3,
+                "m5" => 5,
+                "m2" => 2,
+                "m6" => 6,
+                _ => return Err(format!("unknown metric {n}")),
+            };
+        }
+        Ok(slots.div_ceil(8).max(1))
+    }
+
+    #[test]
+    fn nvperf_pack_groups_against_a_synthetic_pass_oracle() {
+        let wanted = [
+            Want { name: ANCHOR, parts: &[] },
+            Want { name: "big", parts: &["big.a", "big.huge", "big.b"] },
+            Want { name: "m5", parts: &[] },
+            Want { name: "nope", parts: &[] },
+            Want { name: "m3", parts: &[] },
+            Want { name: "m6", parts: &[] },
+            Want { name: "m2", parts: &[] },
+        ];
+        let mut calls = 0;
+        let p = pack(&wanted, &mut |n| {
+            calls += 1;
+            oracle(n)
+        })
+        .expect("packs");
+        // "big" alone needs 4 passes, so its parts stand in (big.huge needs
+        // 2 even alone); then first fit in order: big.a, big.b (1+4+4 > 8:
+        // a new group), m5 (new), m3 (beside big.a), m6 (new), m2 (beside big.b).
+        assert_eq!(
+            p.groups,
+            vec![
+                vec![ANCHOR, "big.a", "m3"],
+                vec![ANCHOR, "big.b", "m2"],
+                vec![ANCHOR, "m5"],
+                vec![ANCHOR, "m6"],
+            ]
+            .into_iter()
+            .map(|g| g.into_iter().map(str::to_owned).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+        );
+        for g in &p.groups {
+            assert_eq!(g[0], ANCHOR);
+            assert_eq!(oracle(g), Ok(1), "{g:?}");
+        }
+        let left: Vec<&str> = p.left_out.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(left, ["big", "big.huge", "nope"]);
+        assert!(p.left_out[0].1.contains("4 passes") && p.left_out[0].1.contains("big.a"));
+        assert!(p.left_out[1].1.contains("2 passes"));
+        assert!(p.left_out[2].1.contains("unknown"));
+        assert!(calls > 0);
+
+        // Nothing but the anchor fits: one group of the anchor.
+        let only = pack(&[Want { name: "nope", parts: &[] }], &mut oracle).expect("packs");
+        assert_eq!(only.groups, vec![vec![ANCHOR.to_owned()]]);
+        // An anchor that does not fit one pass is an error.
+        assert!(pack(&wanted, &mut |_| Ok(2)).is_err());
+    }
+
+    #[test]
+    fn nvperf_groups_rotate_across_captures() {
+        let taken = std::sync::atomic::AtomicUsize::new(0);
+        let mut seen = Vec::new();
+        for capture in 0..7 {
+            let g = turn(&taken, 3);
+            seen.push(g);
+            // The fourth capture's session fails: its group comes again.
+            if capture != 3 {
+                taken.fetch_add(1, Relaxed);
+            }
+        }
+        assert_eq!(seen, [0, 1, 2, 0, 0, 1, 2]);
+        assert_eq!(turn(&taken, 1), 0);
+        assert_eq!(turn(&taken, 0), 0);
     }
 
     #[test]

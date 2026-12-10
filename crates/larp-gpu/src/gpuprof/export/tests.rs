@@ -611,7 +611,9 @@ fn gpuprof_export_json_with_counters_has_counters_and_meta() {
             "sm__inst_executed.sum".to_owned(),
         ],
         left_out: vec![("prop__throughput.avg.pct_of_peak_sustained_elapsed".to_owned(), "would need 2 passes".to_owned())],
+        group: Some((1, 3)),
         passes: 1,
+        full_list_passes: Some(42),
         queue: "direct",
         ranges_pushed: 2,
         ..Meta::default()
@@ -646,8 +648,10 @@ fn gpuprof_export_json_with_counters_has_counters_and_meta() {
             "sdk_version",
             "chip",
             "metrics",
+            "group",
             "metrics_left_out",
             "passes",
+            "full_list_passes",
             "queue",
             "isolation",
             "ranges_pushed",
@@ -662,6 +666,13 @@ fn gpuprof_export_json_with_counters_has_counters_and_meta() {
     assert_eq!(meta.get("metrics").arr().len(), 3);
     assert_eq!(meta.get("metrics_left_out").arr()[0].arr()[1].str(), "would need 2 passes");
     assert_eq!(meta.get("passes").int(), 1);
+    assert_eq!(meta.get("full_list_passes").int(), 42);
+    let group = meta.get("group");
+    assert_eq!(group.keys(), ["index", "of", "metrics"]);
+    assert_eq!(group.get("index").int(), 1);
+    assert_eq!(group.get("of").int(), 3);
+    assert_eq!(group.get("metrics").arr()[0].str(), "gpu__time_duration.sum");
+    assert_eq!(group.get("metrics").arr().len(), 3);
     assert_eq!(meta.get("queue").str(), "direct");
     assert_eq!(meta.get("isolation").str(), "range-profiler");
     assert_eq!(meta.get("ranges_pushed").int(), 2);
@@ -691,4 +702,26 @@ fn gpuprof_export_json_with_counters_has_counters_and_meta() {
             s.get("counters");
         }
     }
+}
+
+#[test]
+fn gpuprof_export_every_s_arms_on_schedule_up_to_count() {
+    let first = Instant::now();
+    let at = |s: u64| first + Duration::from_secs(s);
+    let (after, every) = (Duration::from_secs(10), Duration::from_secs(5));
+    // Not before the start offset.
+    assert!(!every_due(first, at(9), after, every, 3, 0, None));
+    assert!(every_due(first, at(10), after, every, 3, 0, None));
+    // Then every 5 s after the last taken arm.
+    assert!(!every_due(first, at(14), after, every, 3, 1, Some(at(10))));
+    assert!(every_due(first, at(15), after, every, 3, 1, Some(at(10))));
+    // A refused arm (capture still read) leaves `last`: due again next second.
+    assert!(every_due(first, at(16), after, every, 3, 1, Some(at(10))));
+    // Capped by the count.
+    assert!(!every_due(first, at(100), after, every, 3, 3, Some(at(20))));
+    assert!(!every_due(first, at(100), after, every, 0, 0, None));
+    assert_eq!(parse_count(" 12 "), Some(12));
+    assert_eq!(parse_count("-1"), None);
+    assert_eq!(parse_count("lots"), None);
+    assert_eq!(Source::Every.label(), "every_s");
 }
