@@ -81,8 +81,13 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 mod guarded_facts;
+mod mesh_counts;
 mod mesh_pso;
 mod msps;
+
+pub(crate) use mesh_counts::MeshCounts;
+#[cfg(test)]
+pub(crate) use mesh_counts::Request;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -194,6 +199,14 @@ pub const MS_PS_REMAT: u32 = 8_388_608;
 /// are that value ([`Module::eliminate_uniform_wave_reads`] in its graphics
 /// form).
 pub const MS_PS_UNIFORM: u32 = 16_777_216;
+/// Mesh output counts: a mesh program declares the vertex and primitive
+/// counts its allocation request asks for (`s_sendmsg` GS_ALLOC_REQ) instead
+/// of its maxima, where every thread of the group computes that request the
+/// same, or else as the threads that send it leave it in groupshared memory
+/// (read after a group barrier); output writes past the counts are skipped
+/// and the prologue culls only the primitives declared (`mesh_counts`). Runs on the module as the
+/// lowering made it, before the other passes.
+pub const MESH_COUNTS: u32 = 33_554_432;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD
@@ -215,7 +228,8 @@ pub const MODULE: u32 = DEAD
     | CS_HOT
     | MESH_PSO_OPT
     | MS_PS_REMAT
-    | MS_PS_UNIFORM;
+    | MS_PS_UNIFORM
+    | MESH_COUNTS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
 
