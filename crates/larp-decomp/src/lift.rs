@@ -116,10 +116,18 @@ pub fn lift(input: &LiftInput<'_>) -> Result<Lifted, LiftError> {
             })
             .collect(),
     };
-    if let Some(b) = scalar_out_of_divergent_loop(p, st) {
-        return Err(LiftError::Lanes(format!("b{b}: a scalar value out of a divergent loop")));
-    }
+    let fixes = divergent_loops(p, st).map_err(|b| LiftError::Lanes(format!("b{b}: a scalar value out of a divergent loop")))?;
     l.classify_wave_phis();
+    for fx in fixes {
+        let cnt = l.f.new_var(Ty::I32, VarKind::Flag);
+        let z = l.k32(0);
+        l.entry.push(Inst { op: Op::VarSet(cnt), ty: Ty::VOID, dst: None, args: vec![z], origin: Origin::NONE });
+        l.loop_count.insert(fx.header, cnt);
+        for ph in &p.blocks[fx.exit].phis {
+            l.wave_phis.remove(&ph.value);
+        }
+        l.loop_exit.insert(fx.exit, (cnt, fx.values));
+    }
     l.entry_inputs();
     let (body, report) = structurize::structurize(&mut l, &cfg).map_err(|e| {
         if let Some(e) = e.strip_prefix("lanes: ") { LiftError::Lanes(e.to_string()) } else { LiftError::Unstructured(e) }
@@ -169,6 +177,10 @@ struct L<'a> {
     /// Values some instruction or phi reads as data (not as a lane mask).
     data_reads: HashSet<Value>,
     casts: HashMap<(V, Ty), V>,
+    /// Divergent loops with escaping scalars (by header): the lane's iteration count.
+    loop_count: HashMap<usize, Var>,
+    /// Their exit blocks: the count and the escaping scalars, made the wave's there.
+    loop_exit: HashMap<usize, (Var, Vec<Value>)>,
     /// Scalar phis at divergent joins: the variable each edge sets to its way's rank.
     wave_phis: HashMap<Value, Var>,
     /// The DPP permutation of the VALU instruction being lifted (its src0).
@@ -219,6 +231,8 @@ impl<'a> L<'a> {
             in_mask: HashSet::new(),
             dpp: None,
             wave_phis: HashMap::new(),
+            loop_count: HashMap::new(),
+            loop_exit: HashMap::new(),
             bools: HashMap::new(),
             consts: HashMap::new(),
             lane_id: None,
@@ -896,6 +910,37 @@ impl<'a> L<'a> {
         self.halves.clear();
         self.bools.clear();
         let block = &self.p.blocks[b];
+        // a divergent loop's header: one more iteration for the lanes here
+        if let Some(&cnt) = self.loop_count.get(&b) {
+            let g = self.inst(Op::VarGet(cnt), Ty::I32, vec![]);
+            let gv = g.dst.expect("a result");
+            self.code.push(g);
+            let one = self.k32(1);
+            let n = self.emit(Op::IAdd, Ty::I32, vec![gv, one]);
+            let set = self.inst(Op::VarSet(cnt), Ty::VOID, vec![n]);
+            self.code.push(set);
+        }
+        // its exit: the escaping scalars of the lanes that left last are the wave's
+        let fix = self.loop_exit.get(&b).cloned();
+        let last = match &fix {
+            Some((cnt, values)) => {
+                let g = self.inst(Op::VarGet(*cnt), Ty::I32, vec![]);
+                let gv = g.dst.expect("a result");
+                self.code.push(g);
+                let m = self.emit(Op::WaveMax, Ty::I32, vec![gv]);
+                let last = self.emit(Op::ICmp(Cc::Eq), Ty::I1, vec![gv, m]);
+                for &v in values {
+                    if let Ok(x) = self.dword(v) {
+                        let ty = self.f.ty(x);
+                        let w = self.emit(Op::ReadFirstWhere, ty, vec![last, x]);
+                        self.data.insert(v, w);
+                        self.wide.remove(&v);
+                    }
+                }
+                Some(last)
+            }
+            None => None,
+        };
         // phis
         for ph in &block.phis {
             if let Some(&var) = self.mask_vars.get(&ph.value).or(self.phi_vars.get(&ph.value)) {
@@ -932,6 +977,10 @@ impl<'a> L<'a> {
                     self.emit(Op::ReadFirstWhere, ty, vec![mine, d])
                 }
                 None => d,
+            };
+            let d = match last {
+                Some(last) if self.scalar_phi(ph) => self.emit(Op::ReadFirstWhere, ty, vec![last, d]),
+                _ => d,
             };
             self.data.insert(ph.value, d);
             self.f.map.values.insert(ph.value.0, Piece { value: d, elem: 0 });
@@ -2817,10 +2866,18 @@ impl Emit for L<'_> {
     }
 }
 
-/// A scalar (wave) value made inside a loop that lanes leave at different iterations and
-/// read after it: on the console the wave computed it until the last lane left, a lane's
-/// own last iteration does not give it. Returns the loop's header.
-fn scalar_out_of_divergent_loop(p: &Program, st: &Structured) -> Option<usize> {
+/// A loop lanes leave at different iterations whose scalar (wave) values are read after
+/// it: on the console the wave computed them until the last lane left. With one exit
+/// block, reached only from the loop, and each escaping value made in a block every exit
+/// passes, the lanes that left last hold the wave's value ([`L::lift_block`] picks it
+/// there); anything else is refused.
+struct LoopFix {
+    header: usize,
+    exit: usize,
+    values: Vec<Value>,
+}
+
+fn divergent_loops(p: &Program, st: &Structured) -> Result<Vec<LoopFix>, usize> {
     let n = p.blocks.len();
     let succ = |b: usize| -> Vec<usize> {
         match st.exits[b] {
@@ -2835,9 +2892,10 @@ fn scalar_out_of_divergent_loop(p: &Program, st: &Structured) -> Option<usize> {
             preds[s].push(b);
         }
     }
-    // back edges: to a block on the DFS stack
+    // back edges (to a block on the DFS stack) and a reverse postorder
     let mut state = vec![0u8; n];
     let mut back = Vec::new();
+    let mut post = Vec::new();
     let mut stack = vec![(0usize, 0usize)];
     state[0] = 1;
     while let Some(&mut (b, ref mut k)) = stack.last_mut() {
@@ -2855,11 +2913,59 @@ fn scalar_out_of_divergent_loop(p: &Program, st: &Structured) -> Option<usize> {
             }
         } else {
             state[b] = 2;
+            post.push(b);
             stack.pop();
         }
     }
+    let rpo: Vec<usize> = post.iter().rev().copied().collect();
+    let mut index = vec![usize::MAX; n];
+    for (k, &b) in rpo.iter().enumerate() {
+        index[b] = k;
+    }
+    let mut idom = vec![usize::MAX; n];
+    idom[0] = 0;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo.iter().skip(1) {
+            let mut new = usize::MAX;
+            for &q in &preds[b] {
+                if idom[q] == usize::MAX {
+                    continue;
+                }
+                new = if new == usize::MAX {
+                    q
+                } else {
+                    let (mut x, mut y) = (q, new);
+                    while x != y {
+                        while index[x] > index[y] {
+                            x = idom[x];
+                        }
+                        while index[y] > index[x] {
+                            y = idom[y];
+                        }
+                    }
+                    x
+                };
+            }
+            if new != usize::MAX && idom[b] != new {
+                idom[b] = new;
+                changed = true;
+            }
+        }
+    }
+    let dominates = |a: usize, mut b: usize| loop {
+        if a == b {
+            return true;
+        }
+        if b == 0 || idom[b] == usize::MAX {
+            return false;
+        }
+        b = idom[b];
+    };
     let uniform = |b: Bool| st.bools.support(b).into_iter().all(|a| matches!(a, Atom::Uniform(_) | Atom::Constant(_)));
     let scalar_reg = |r: Reg| !matches!(r, Reg::V(_)) && !is_exec(r);
+    let mut fixes = Vec::new();
     for &(latch, h) in &back {
         let mut body = vec![false; n];
         body[h] = true;
@@ -2879,31 +2985,48 @@ fn scalar_out_of_divergent_loop(p: &Program, st: &Structured) -> Option<usize> {
         if !divergent {
             continue;
         }
-        let mut made = HashSet::new();
+        // scalar values made in the loop: value -> block
+        let mut made: HashMap<Value, usize> = HashMap::new();
         for b in (0..n).filter(|&b| body[b]) {
             for ph in &p.blocks[b].phis {
                 if scalar_reg(ph.reg) {
-                    made.insert(ph.value);
+                    made.insert(ph.value, b);
                 }
             }
             for inst in &p.blocks[b].insts {
                 for &(r, v) in &inst.writes {
                     if scalar_reg(r) && !st.masks.contains_key(&v) && !st.highs.contains_key(&v) {
-                        made.insert(v);
+                        made.insert(v, b);
                     }
                 }
             }
         }
+        let mut escaping: Vec<Value> = Vec::new();
         for b in (0..n).filter(|&b| !body[b]) {
             let blk = &p.blocks[b];
             let phi_reads = blk.phis.iter().filter(|ph| !st.phi_masks.contains_key(&ph.value)).flat_map(|ph| ph.args.iter());
             let inst_reads = blk.insts.iter().flat_map(|i| i.reads.iter().map(|r| &r.1));
-            if phi_reads.chain(inst_reads).any(|v| made.contains(v)) {
-                return Some(h);
+            for v in phi_reads.chain(inst_reads) {
+                if made.contains_key(v) && !escaping.contains(v) {
+                    escaping.push(*v);
+                }
             }
         }
+        if escaping.is_empty() {
+            continue;
+        }
+        let exits: Vec<(usize, usize)> =
+            (0..n).filter(|&b| body[b]).flat_map(|b| succ(b).into_iter().filter(|&t| !body[t]).map(move |t| (b, t))).collect();
+        let exit = exits[0].1;
+        let fixable = exits.iter().all(|&(_, t)| t == exit)
+            && preds[exit].iter().all(|&q| body[q])
+            && escaping.iter().all(|v| exits.iter().all(|&(src, _)| dominates(made[v], src)));
+        if !fixable {
+            return Err(h);
+        }
+        fixes.push(LoopFix { header: h, exit, values: escaping });
     }
-    None
+    Ok(fixes)
 }
 
 /// Values read as data: by any instruction but the mask moves (which the lane form
