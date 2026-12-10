@@ -41,6 +41,10 @@ pub(crate) enum RootArg {
 
 /// A held dispatch: what its bind set, and its groups.
 pub(crate) struct Node {
+    /// Its pipeline: the programs, for a backend that records a level its
+    /// own way (a work graph).
+    #[allow(dead_code)]
+    pub(crate) pipeline: Arc<crate::pipeline::host::HostPipeline>,
     pub(crate) heaps: [Option<ID3D12DescriptorHeap>; 2],
     pub(crate) root: ID3D12RootSignature,
     pub(crate) pso: ID3D12PipelineState,

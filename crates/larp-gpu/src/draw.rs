@@ -3435,7 +3435,13 @@ impl State {
     /// every argument the program reads: what the list had is forgotten
     /// before it, and after it (the window sets it when it records). False
     /// if the dispatch is to be recorded at once.
-    fn hold_dispatch(&mut self, list: &HostList, sched: &crate::framec::Sched, p: &HostPipeline, groups: [u32; 3]) -> bool {
+    fn hold_dispatch(
+        &mut self,
+        list: &HostList,
+        sched: &crate::framec::Sched,
+        p: &std::sync::Arc<HostPipeline>,
+        groups: [u32; 3],
+    ) -> bool {
         self.flush_batch(list);
         if list.pass_state_left() {
             return false;
@@ -3466,6 +3472,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| format!("dispatch {}", p.name));
         let node = crate::framec::Node {
+            pipeline: p.clone(),
             heaps,
             root: p.root.clone(),
             pso: p.pso.clone(),
@@ -5825,7 +5832,7 @@ impl State {
 
     /// [`State::dispatch`] with its host pipeline `p`.
     #[inline]
-    fn dispatch_with(&mut self, list: &HostList, p: &HostPipeline, [x, y, z]: [u32; 3], threads: bool) {
+    fn dispatch_with(&mut self, list: &HostList, p: &std::sync::Arc<HostPipeline>, [x, y, z]: [u32; 3], threads: bool) {
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
