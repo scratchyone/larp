@@ -14,15 +14,15 @@ The source of each pass and of each define variant is census.py's
 push size come from the DXBC's own declarations (fxcrun's disassembly), so
 the table needs no hand-kept numbers:
 
+Bindless (larp-rhi's layout today, HOME-3077's dxbc2spv), when it fits:
   t_k texture  -> set 0 [k]     t_k raw/structured buffer -> set 2 [k]
   u_k texture  -> set 1 [k]     u_k buffer                -> set 2 [k]
   s_k          -> set 3 [k]     cb0 space 0               -> push data at 0
+Local (PipelineLayout::Local + push_descriptors, dxbc2spv_local) otherwise:
+a second constant buffer, b0 over PUSH_BYTES (248), a t and a u buffer at
+the same k, or typed buffer views. A register space other than 0 is refused.
 
-A pass that does not fit is listed, not translated: a second constant
-buffer, a register space other than 0, a t and a u buffer at the same k,
-or push data over larp-rhi's PUSH_BYTES (248).
-
-Usage: fxc.py --tools DIR --emit OUTDIR [--only S] [-j N]
+Usage: fxc.py --tools DIR --local-tool PATH --emit OUTDIR [--only S] [-j N]
        fxc.py --check OUTDIR     (sources unchanged since the emit; no tools needed)
 DIR is HOME-3077's fxc-vkd3d-tools (fxcrun.exe, d3dcompiler_47.dll, dxbc2spv,
 vkd3d-prefix/). Needs wine, spirv-opt, spirv-val.
@@ -50,45 +50,46 @@ def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
-def layout(asm):
-    """(srvs, uavs, samplers, push bytes, problems) from FXC's declarations."""
-    problems = []
-    tex, tbuf, utex, ubuf, smp = set(), set(), set(), set(), set()
-    push = 0
+DCL = re.compile(r"^dcl_(\w+)\b.*?\b(CB|T|U|S)(\d+)\[(\d+):(\d+)\](?:\[(\d+)\])?.*?space=(\d+)")
+
+
+def ranges(asm):
+    """FXC's resource declarations: (kind, class, lo, hi, cb vec4s, space)."""
+    out = []
     for line in asm.splitlines():
-        line = line.strip()
-        m = re.match(r"dcl_(\w+)(?:\s*\([^)]*\))*(?:\s*\([^)]*\))?\s+([TUSC]B?)(\d+)\[(\d+):(\d+)\](?:\[(\d+)\])?.*?space=(\d+)", line)
-        if not m:
-            continue
-        kind, cls, _, lo, hi, size, space = m.groups()
-        lo, hi, space = int(lo), int(hi), int(space)
-        if space != 0:
-            problems.append(f"{line[:60]}: register space {space}")
-        regs = set(range(lo, hi + 1))
-        if cls == "CB":
-            if lo != 0 or hi != 0:
-                problems.append(f"constant buffer b{lo}..b{hi} (only b0 is push data)")
-            push = int(size or 0) * 16
-        elif cls == "S":
-            smp |= regs
-        elif cls == "T":
-            (tbuf if kind in ("resource_raw", "resource_structured") or "buffer" in line.split()[0] and kind.startswith("resource_buffer") else tex).update(regs)
-            if kind == "resource_buffer":
-                problems.append(f"{line[:60]}: typed buffer SRV (no texel buffers in the Bindless layout)")
-        elif cls == "U":
-            if kind.startswith("uav_raw") or kind.startswith("uav_structured"):
-                ubuf |= regs
-            elif "buffer" in line:
-                problems.append(f"{line[:60]}: typed buffer UAV")
-                ubuf |= regs
-            else:
-                utex |= regs
-    if tbuf & ubuf:
-        problems.append(f"t and u buffers share slots {sorted(tbuf & ubuf)} in set 2")
-    if push > PUSH_BYTES:
-        problems.append(f"push data {push} B over {PUSH_BYTES}")
-    n = lambda s: max(s) + 1 if s else 0  # noqa: E731
-    return n(tex | tbuf), n(utex | ubuf), n(smp), push, problems
+        m = DCL.match(line.strip())
+        if m:
+            kind, cls, _, lo, hi, size, space = m.groups()
+            out.append((kind, cls, int(lo), int(hi), int(size or 0), int(space)))
+    return out
+
+
+def plan(decls):
+    """How a pass binds on Vulkan: ("bindless", args) when larp-rhi's Bindless
+    layout takes it (HOME-3077's dxbc2spv), else ("local", args) for
+    dxbc2spv_local, or ("refused", reasons)."""
+    if any(d[5] != 0 for d in decls):
+        return "refused", [f"register space {d[5]} ({d[1]}{d[2]})" for d in decls if d[5] != 0]
+    cbs = [d for d in decls if d[1] == "CB"]
+    push = next((d[4] * 16 for d in cbs if d[2] == 0), 0)
+    buffer = lambda d: "raw" in d[0] or "structured" in d[0] or d[0].endswith("buffer")  # noqa: E731
+    typed_buffer = [d for d in decls if d[0] in ("resource_buffer", "uav_typed_buffer")]
+    tb = {r for d in decls if d[1] == "T" and buffer(d) for r in range(d[2], d[3] + 1)}
+    ub = {r for d in decls if d[1] == "U" and buffer(d) for r in range(d[2], d[3] + 1)}
+    why_local = []
+    if any(d[2] != 0 or d[3] != 0 for d in cbs):
+        why_local.append("constant buffers past b0")
+    if push > 248:
+        why_local.append(f"b0 is {push} B, over PUSH_BYTES")
+    if tb & ub:
+        why_local.append(f"t and u buffers share k {sorted(tb & ub)}")
+    if typed_buffer:
+        why_local.append("typed buffer views (texel buffers)")
+    if not why_local:
+        n = lambda cls: max((d[3] + 1 for d in decls if d[1] == cls), default=0)  # noqa: E731
+        return "bindless", [n("T"), n("U"), n("S"), push]
+    specs = [f"{'C' if d[1] == 'CB' else d[1]}:{d[2]}:{d[3]}" for d in decls]
+    return "local", dict(push=push if push <= 248 else 0, ranges=specs, why=why_local)
 
 
 def one(p, a, work):
@@ -106,13 +107,18 @@ def one(p, a, work):
         rec["status"] = f"fxc failed ({r.returncode}): {r.stderr.strip()[-300:]}"
         return rec
     asm = (d / "out.asm").read_text(errors="replace")
-    srvs, uavs, samplers, push, problems = layout(asm)
-    rec.update(srvs=srvs, uavs=uavs, samplers=samplers, push=push)
-    if problems:
-        rec["status"] = "does not fit: " + "; ".join(problems)
+    kind, args = plan(ranges(asm))
+    rec["layout"] = kind
+    if kind == "refused":
+        rec["status"] = "not translated: " + "; ".join(args)
         return rec
-    r = run([str(tools / "dxbc2spv"), str(d / "out.dxbc"), str(d / "raw.spv"), str(srvs), str(uavs), str(samplers), str(push)],
-            env=env)
+    if kind == "bindless":
+        rec.update(srvs=args[0], uavs=args[1], samplers=args[2], push=args[3])
+        cmd = [str(tools / "dxbc2spv"), str(d / "out.dxbc"), str(d / "raw.spv")] + [str(x) for x in args]
+    else:
+        rec.update(push=args["push"], ranges=args["ranges"], local_because=args["why"])
+        cmd = [a.local_tool, str(d / "out.dxbc"), str(d / "raw.spv"), str(args["push"])] + args["ranges"]
+    r = run(cmd, env=env)
     if r.returncode:
         rec["status"] = f"vkd3d-shader failed: {r.stderr.strip()[-300:]}"
         return rec
@@ -145,7 +151,9 @@ def emit(a):
         if r["status"] == "ok":
             shutil.copy(work / r["id"] / "out.spv", out / f"{r['id']}.spv")
             rows.append(f'    ("{r["id"]}", include_bytes!("{r["id"]}.spv")),')
-        print(f"{r['id']:28} {r['status'][:300]}" + (f"  [t{r.get('srvs')} u{r.get('uavs')} s{r.get('samplers')} push {r.get('push')}]" if "srvs" in r else ""))
+        lay = f"bindless t{r['srvs']} u{r['uavs']} s{r['samplers']} push {r['push']}" if r.get("layout") == "bindless" else \
+            f"local push {r.get('push')} {' '.join(r.get('ranges', []))} ({'; '.join(r.get('local_because', []))})" if r.get("layout") == "local" else ""
+        print(f"{r['id']:28} {r['status'][:300]}  [{lay}]")
     ver = run(["sha256sum", str(Path(a.tools) / "d3dcompiler_47.dll")]).stdout.split()[0]
     (out / "manifest.json").write_text(json.dumps(dict(
         route="FXC (d3dcompiler_47 via fxcrun, flags 0) -> DXBC -> vkd3d-shader 1.20 + vkd3d-srv-ssbo.patch (dxbc2spv) -> spirv-opt --remove-duplicates",
@@ -178,6 +186,7 @@ def check(d):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tools")
+    ap.add_argument("--local-tool", help="dxbc2spv_local built against the tools' vkd3d-prefix")
     ap.add_argument("--emit")
     ap.add_argument("--check")
     ap.add_argument("--only")
