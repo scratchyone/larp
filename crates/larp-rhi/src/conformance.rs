@@ -601,7 +601,7 @@ const QUAD_UNORM: [u8; 4] = [255, 0, 255, 255];
 
 fn quad<D: Device>(h: &Harness<D>, indirect: bool) -> Result<Vec<u8>> {
     // A quad as two indexed triangles from four vertices, drawn indirectly.
-    let _vb = vertex_buffer(h, &[[-0.5, -0.5, 0.0, 1.0], [-0.5, 0.5, 0.0, 1.0], [0.5, 0.5, 0.0, 1.0], [0.5, -0.5, 0.0, 1.0]], 22)?;
+    let _vb = vertex_buffer(h, &[[-0.5, -0.5, 0.5, 1.0], [-0.5, 0.5, 0.5, 1.0], [0.5, 0.5, 0.5, 1.0], [0.5, -0.5, 0.5, 1.0]], 22)?;
     let idx: Vec<u8> = [0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
     let ib = h.upload(&idx)?;
     let args: Vec<u8> = [6u32, 1, 0, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
