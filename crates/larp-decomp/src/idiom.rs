@@ -273,8 +273,16 @@ pub fn find(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
             return out;
         }
     }
-    // no fixpoint in the budget: value-preserving rewrites on the original facts only
-    find_once(dag, facts).into_iter().filter(|r| !is_sink(r.rule)).collect()
+    // Out of rounds: the last state is still consistent (`sinks` verified sign-dead with
+    // exactly that set applied, `cur` judged on that graph's facts); later sink candidates
+    // are left out.
+    let mut out: Vec<Rewrite> = cur.into_iter().filter(|r| !is_sink(r.rule)).collect();
+    for &n in &sinks {
+        let rule = if matches!(dag.node(n).op, NodeOp::Ir(Op::MulLegacy)) { LM_SIGN_SINK } else { MM_SIGN_SINK };
+        out.push(Rewrite { node: n, rule });
+    }
+    out.sort_by_key(|r| r.node);
+    out
 }
 
 /// One pass: every rewrite `facts` justify on `dag` as it stands (sign-sink rewrites judged

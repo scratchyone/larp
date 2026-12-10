@@ -26,7 +26,7 @@ fn row(c: &[u8]) -> Result<(String, Vec<u64>), String> {
     let occ = |m: &dyn Fn(&Op) -> bool| insts.iter().filter(|i| m(&i.op)).count() as u64;
     let lm = occ(&|o| matches!(o, Op::MulLegacy));
     let mad = occ(&|o| matches!(o, Op::MadLegacy { .. }));
-    let mm = occ(&|o| matches!(o, Op::FMax { ieee: false } | Op::FMin { ieee: false }));
+    let mm = occ(&|o| matches!(o, Op::FMax { .. } | Op::FMin { .. }));
     let med3 = occ(&|o| matches!(o, Op::FMed3 { .. }));
     let m24 = occ(&|o| matches!(o, Op::IMul24 { hi: false, signed: false }));
     let n = insts.len() as u64;
