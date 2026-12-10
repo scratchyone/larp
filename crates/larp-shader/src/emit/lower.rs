@@ -17688,6 +17688,124 @@ mod int_image_load_tests {
         assert!(!dxil_int_constants(&both).contains(&0xFFFF_0000));
     }
 
+    /// The pixel program `words` (perspective-center i and j in v0 and v1, one
+    /// 16-bit input at attribute 0 when `fp16`, else a 32-bit one), lowered.
+    fn lower_ps_words(words: &[u32], fp16: bool) -> Result<Vec<u8>, crate::ShaderError> {
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: vec![crate::native::PsInput {
+                    usage: crate::native::Usage::Generic,
+                    row: 0,
+                    mask: 1,
+                    attr: 0,
+                    flat: false,
+                    fp16,
+                    pack2: false,
+                    row2: 0,
+                }],
+                input_addr: 1 << 1,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let stage_io = io::raise(&p, &native)?;
+        let element = |name: &str, kind, interp, usage| super::SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage,
+            half: false,
+        };
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: vec![element("TEXCOORD", 0, 2, 1)],
+            outputs: vec![element("SV_Target", 16, 0, 15)],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .map(|l| l.dxil)
+    }
+
+    /// `v_interp_p1ll_f16 v2, v0, attr0.x` with `w0`/`w1` ORed into its VOP3 words,
+    /// then `v_interp_p2_f16 v3, v1, attr0.x, v2` and `exp mrt0 v3 x4 done vm`.
+    fn interp_f16_pair_with_p1(w0: u32, w1: u32) -> Result<Vec<u8>, crate::ShaderError> {
+        let mut words = vec![vop1(0x001, 3, 256 + 1)];
+        let mut p1 = vop3(0x342, 2, 0, 256, 0);
+        p1[0] |= w0;
+        p1[1] |= w1;
+        words.extend_from_slice(&p1);
+        words.extend_from_slice(&vop3(0x35a, 3, 0, 256 + 1, 256 + 2));
+        words.extend_from_slice(&[0xF800_180F, 0x0303_0303, S_ENDPGM]);
+        lower_ps_words(&words, true)
+    }
+
+    #[test]
+    fn interp_p1ll_f16_modifiers_are_not_dropped() {
+        // HOME-3116 (RDNA2 ISA op 834: D.f32 = P10.f16 * S0.f32 + P0.f16, a VOP3 with
+        // the I/J VGPR in src1). neg/abs on i, clamp and omod change the first half's
+        // f32 result, which the second half adds to P20 * j. When the pair folds into one
+        // host interpolation (`io::Halves::pair`) the first half's modifiers are never
+        // looked at, so each form translates exactly like the plain one. Either honour
+        // them or refuse the form.
+        let plain = interp_f16_pair_with_p1(0, 0).expect("plain pair");
+        let dropped: Vec<&str> = [
+            ("neg i", 0, 1 << 30),
+            ("abs i", 1 << 9, 0),
+            ("clamp", 1 << 15, 0),
+            ("omod mul:2", 0, 1 << 27),
+        ]
+        .into_iter()
+        .filter(|&(_, w0, w1)| interp_f16_pair_with_p1(w0, w1).is_ok_and(|d| d == plain))
+        .map(|(what, _, _)| what)
+        .collect();
+        assert!(dropped.is_empty(), "dropped on v_interp_p1ll_f16: {dropped:?}");
+    }
+
+    #[test]
+    fn ps_valid_mask_comes_from_the_last_vm_export_not_the_done_one() {
+        // HOME-3116 (RDNA2 ISA §11.1/§11.2.1: "If multiple exports are sent with VM set
+        // to 1, the mask from the final export is used"; DONE only marks the last export).
+        //   exp mrt0 v0, v0, v0, v0 vm          (EXEC = every lane: all valid)
+        //   v_cmpx_gt_f32 0.5, v0               (EXEC = lanes with i < 0.5)
+        //   exp null off, off, off, off done    (no vm: the valid mask stays all lanes)
+        //   s_endpgm
+        // No pixel is discarded on the console. `io::raise` drops the vm bit and the
+        // lowering discards the lanes outside the done export's EXEC.
+        let vopc = |op: u32, src0: u32, vsrc1: u32| 0x3E << 25 | op << 17 | vsrc1 << 9 | src0;
+        let words = [
+            0xF800_100F,
+            0x0000_0000,
+            vopc(0x014, 240, 0),
+            0xF800_0890,
+            0x0000_0000,
+            S_ENDPGM,
+        ];
+        let d = lower_ps_words(&words, false).expect("lower");
+        let names = dxil_names(&d);
+        assert!(
+            !names.iter().any(|n| n == "dx.op.discard"),
+            "a done export without vm discards pixels: {names:?}"
+        );
+    }
+
     #[test]
     fn int_image_load_emits_texture_load_i32() {
         // v_cvt_f32_u32 v0, v5
