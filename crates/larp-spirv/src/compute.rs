@@ -555,7 +555,10 @@ impl<'a> Emit<'a> {
     }
 
     /// The module's words.
-    pub fn run(mut self) -> Result<(Vec<u32>, Stats, Vec<[u32; 4]>), (usize, Why)> {
+    pub fn run(
+        mut self,
+        options: &crate::Options,
+    ) -> Result<(Vec<u32>, Stats, Vec<[u32; 4]>), (usize, Why)> {
         let StageIo::Cs(cs) = &self.native.io else {
             unreachable!()
         };
@@ -621,6 +624,19 @@ impl<'a> Emit<'a> {
             self.m.capability(cap::COMPUTE_DERIVATIVE_GROUP_LINEAR);
             // DerivativeGroupLinearKHR.
             self.m.execution_mode(function, 5290, &[]);
+        }
+        // The console's float mode (`inst::FLOAT_MODE`): (execution mode, capability, width).
+        let controls = [
+            (options.shader_denorm_flush_to_zero_float32, 4460, 4465, 32),
+            (options.shader_denorm_preserve_float16, 4459, 4464, 16),
+            (options.shader_rounding_mode_rte_float32, 4462, 4467, 32),
+            (options.shader_rounding_mode_rte_float16, 4462, 4467, 16),
+        ];
+        for (on, mode, capability, width) in controls {
+            if on {
+                self.m.capability(capability);
+                self.m.execution_mode(function, mode, &[width]);
+            }
         }
         self.m.name(function, "main");
         self.stats.spirv_function_insts = sb::instructions(

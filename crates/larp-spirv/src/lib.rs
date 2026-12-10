@@ -61,8 +61,9 @@ pub struct Stats {
     pub loops: usize,
     /// Values that cross blocks, kept in function variables.
     pub crossing_values: usize,
-    /// Writes of the shader's float mode (rounding, denormals) not carried over.
-    pub ignored_mode_writes: usize,
+    /// Writes of the float mode (MODE rounding and denormal fields), each checked to keep
+    /// the mode the entry point declares.
+    pub mode_writes: usize,
     /// Typed buffer accesses (format decoded at run time).
     pub typed_accesses: usize,
     /// Of those, the ones whose format is known when translated (lowered for it alone).
@@ -95,6 +96,29 @@ impl Spirv {
     }
 }
 
+/// The console's float mode as entry-point float controls (`SPV_KHR_float_controls`, core
+/// since SPIR-V 1.4): f32 denormals flushed, f16 denormals kept, rounding to nearest even.
+/// Each needs the device's `VkPhysicalDeviceFloatControlsProperties` member of the same name;
+/// all are on by default. With one off, that behaviour is the device's default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    pub shader_denorm_flush_to_zero_float32: bool,
+    pub shader_denorm_preserve_float16: bool,
+    pub shader_rounding_mode_rte_float32: bool,
+    pub shader_rounding_mode_rte_float16: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            shader_denorm_flush_to_zero_float32: true,
+            shader_denorm_preserve_float16: true,
+            shader_rounding_mode_rte_float32: true,
+            shader_rounding_mode_rte_float16: true,
+        }
+    }
+}
+
 /// [`compute_program`] of the compute program in a console shader container.
 pub fn compute(container: &[u8]) -> Result<Spirv, ShaderError> {
     let c = Container::parse(container)?;
@@ -115,6 +139,14 @@ pub fn compute(container: &[u8]) -> Result<Spirv, ShaderError> {
 /// per-program rules, no spilled user-data rewrite: a spilled table is
 /// memory like any other).
 pub fn compute_program(native: &NativeProgram) -> Result<Spirv, ShaderError> {
+    compute_program_with(native, &Options::default())
+}
+
+/// [`compute_program`] with the float controls `options` allows.
+pub fn compute_program_with(
+    native: &NativeProgram,
+    options: &Options,
+) -> Result<Spirv, ShaderError> {
     let larp_shader::native::StageIo::Cs(cs) = &native.io else {
         return Err(ShaderError::Unsupported {
             offset: 0,
@@ -126,7 +158,7 @@ pub fn compute_program(native: &NativeProgram) -> Result<Spirv, ShaderError> {
     let unsupported =
         |(offset, what): (usize, &'static str)| ShaderError::Unsupported { offset, what };
     let e = compute::Emit::new(native, &p, &st).map_err(|w| unsupported((0, w)))?;
-    let (words, stats, static_samplers) = e.run().map_err(unsupported)?;
+    let (words, stats, static_samplers) = e.run(options).map_err(unsupported)?;
     Ok(Spirv {
         words,
         local_size: cs.threads,

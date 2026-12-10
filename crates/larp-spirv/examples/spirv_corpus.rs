@@ -153,7 +153,7 @@ fn one(
                 t.loops,
                 t.crossing_values,
                 t.approximations,
-                t.ignored_mode_writes,
+                t.mode_writes,
                 t.typed_accesses,
                 t.image_ops,
             );

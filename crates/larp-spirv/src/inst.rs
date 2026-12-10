@@ -48,6 +48,27 @@ fn valu(inst: &Inst) -> &Valu {
 }
 
 /// The first register of a register operand.
+/// The console's FLOAT_MODE at every program's start.
+pub(super) const FLOAT_MODE: u32 = 0xC0;
+
+/// The 16-bit integer VALU operations [`Emit::int16`] lowers.
+const INT16: &[&str] = &[
+    "v_add_nc_u16",
+    "v_add_u16",
+    "v_sub_nc_u16",
+    "v_sub_u16",
+    "v_subrev_nc_u16",
+    "v_subrev_u16",
+    "v_mul_lo_u16",
+    "v_lshlrev_b16",
+    "v_lshrrev_b16",
+    "v_ashrrev_i16",
+    "v_max_u16",
+    "v_min_u16",
+    "v_max_i16",
+    "v_min_i16",
+];
+
 fn first(op: &Operand) -> Option<Reg> {
     match *op {
         Operand::Scalar { code, .. } if code != NULL => Some(Reg::S(code)),
@@ -74,7 +95,7 @@ impl Emit<'_> {
         };
         let name = inst.name();
         match &inst.fields {
-            Fields::Sopp { .. } => self.sopp(name),
+            Fields::Sopp { imm } => self.sopp(name, *imm),
             Fields::Sop { .. } => self.sop(inst),
             Fields::Smem { .. } => self.smem(inst),
             Fields::Valu(_) => self.valu(inst, guard),
@@ -418,7 +439,7 @@ impl Emit<'_> {
 
     // ---- scalar program control ----------------------------------------
 
-    fn sopp(&mut self, name: &'static str) -> Result<(), Why> {
+    fn sopp(&mut self, name: &'static str, imm: u16) -> Result<(), Why> {
         match name {
             "s_barrier" => {
                 let w = self.c_u32(sb::SCOPE_WORKGROUP);
@@ -431,12 +452,28 @@ impl Emit<'_> {
             }
             "s_setprio" | "s_sleep" | "s_icache_inv" | "s_ttracedata" | "s_code_end" | "s_nop"
             | "s_clause" => Ok(()),
-            "s_round_mode" | "s_denorm_mode" => {
-                self.stats.ignored_mode_writes += 1;
-                Ok(())
-            }
+            // MODE bits 3:0 (rounding) and 7:4 (denormals).
+            "s_round_mode" => self.mode_write(0, 4, u32::from(imm)),
+            "s_denorm_mode" => self.mode_write(4, 4, u32::from(imm)),
             _ => Err(name),
         }
+    }
+
+    /// A write of MODE bits `off..off + size` with `x`. Every program starts in FLOAT_MODE
+    /// 0xC0 (`larp-shader` `emit/lower.rs` `round16`: rounding to nearest even everywhere, f32
+    /// denormals flushed, f16/f64 denormals kept), which the entry point's float-control
+    /// execution modes declare; a write that keeps it is exact as nothing, one that changes
+    /// the rounding or denormals (or touches MODE bits past them) is refused.
+    fn mode_write(&mut self, off: u32, size: u32, x: u32) -> Result<(), Why> {
+        if off + size > 8 {
+            return Err("a MODE write past the float rounding and denormal fields");
+        }
+        let mask = ((1u32 << size) - 1) << off;
+        if (x << off ^ FLOAT_MODE) & mask != 0 {
+            return Err("a float mode change (rounding or denormals)");
+        }
+        self.stats.mode_writes += 1;
+        Ok(())
     }
 
     // ---- scalar ALU -------------------------------------------------------
@@ -447,8 +484,24 @@ impl Emit<'_> {
         };
         let name = inst.name();
         if matches!(name, "s_setreg_imm32_b32" | "s_setreg_b32") {
-            self.stats.ignored_mode_writes += 1;
-            return Ok(());
+            let h = u32::from(imm.ok_or("a hardware register write")? as u16);
+            let (id, off, size) = (h & 0x3F, h >> 6 & 0x1F, (h >> 11 & 0x1F) + 1);
+            return match id {
+                // FLAT_SCRATCH_LO/HI: the scratch base, for scratch this translation refuses.
+                20 | 21 => Ok(()),
+                1 => {
+                    let x = match src.first() {
+                        Some(Operand::Literal(x)) => *x,
+                        Some(Operand::Scalar { code, .. }) => inst
+                            .read(Reg::S(*code))
+                            .and_then(|v| self.constants.get(&v).copied())
+                            .ok_or("a float mode set from a register")?,
+                        _ => return Err("a float mode set from a register"),
+                    };
+                    self.mode_write(off, size, x)
+                }
+                _ => Err("a hardware register write"),
+            };
         }
         // Mask logic: the lane form already holds its result as lane bits.
         // EXEC is implicit in the lane form (guards and reached flags).
@@ -964,11 +1017,85 @@ impl Emit<'_> {
 
     // ---- vector ALU -----------------------------------------------------
 
+    /// 16-bit integer operations on the low (or `op_sel`/SDWA-selected) halves: the result's
+    /// low 16 bits go to the destination's low half (or the high one `op_sel` names), the
+    /// other half kept, as `larp-shader`'s `write_half` has it; SDWA places it as for 32 bits.
+    fn int16(&mut self, inst: &Inst, g: Option<Id>) -> Result<(), Why> {
+        let v = valu(inst).clone();
+        let name = inst.name();
+        if v.clamp || v.omod != 0 || v.abs != 0 || v.neg != 0 || v.dpp.is_some() {
+            return Err("modifiers on a 16-bit integer operation");
+        }
+        let ffff = self.c_u32(0xFFFF);
+        let k16 = self.c_u32(16);
+        let half = |e: &mut Self, k: usize| -> Result<Id, Why> {
+            let x = e.src(inst, k)?;
+            let x = if v.opsel >> k & 1 != 0 {
+                e.u(op::SHIFT_RIGHT_LOGICAL, x, k16)
+            } else {
+                x
+            };
+            Ok(e.u(op::BITWISE_AND, x, ffff))
+        };
+        let (a, b) = (half(self, 0)?, half(self, 1)?);
+        let sext = |e: &mut Self, x: Id| {
+            let t = e.u(op::SHIFT_LEFT_LOGICAL, x, k16);
+            e.u(op::SHIFT_RIGHT_ARITHMETIC, t, k16)
+        };
+        let r = match name {
+            "v_add_nc_u16" | "v_add_u16" => self.u(op::I_ADD, a, b),
+            "v_sub_nc_u16" | "v_sub_u16" => self.u(op::I_SUB, a, b),
+            "v_subrev_nc_u16" | "v_subrev_u16" => self.u(op::I_SUB, b, a),
+            "v_mul_lo_u16" => self.u(op::I_MUL, a, b),
+            "v_lshlrev_b16" | "v_lshrrev_b16" | "v_ashrrev_i16" => {
+                let m = self.c_u32(15);
+                let n = self.u(op::BITWISE_AND, a, m);
+                let (opc, x) = match name {
+                    "v_lshlrev_b16" => (op::SHIFT_LEFT_LOGICAL, b),
+                    "v_lshrrev_b16" => (op::SHIFT_RIGHT_LOGICAL, b),
+                    _ => (op::SHIFT_RIGHT_ARITHMETIC, sext(self, b)),
+                };
+                self.u(opc, x, n)
+            }
+            _ => {
+                let (a, b, f) = match name {
+                    "v_max_u16" => (a, b, glsl::U_MAX),
+                    "v_min_u16" => (a, b, glsl::U_MIN),
+                    "v_max_i16" => (sext(self, a), sext(self, b), glsl::S_MAX),
+                    _ => (sext(self, a), sext(self, b), glsl::S_MIN),
+                };
+                self.ext(self.t.u32_, f, &[a, b])
+            }
+        };
+        let r = self.u(op::BITWISE_AND, r, ffff);
+        if v.sdwa.is_some() {
+            return self.out(inst, r, g);
+        }
+        let d = valu_or_dst(inst).ok_or("a destination")?;
+        let old = match inst.read(d) {
+            Some(o) => self.data(o)?,
+            None => self.c_u32(0),
+        };
+        let x = if v.opsel >> 3 & 1 != 0 {
+            let o = self.u(op::BITWISE_AND, old, ffff);
+            let x = self.u(op::SHIFT_LEFT_LOGICAL, r, k16);
+            self.u(op::BITWISE_OR, o, x)
+        } else {
+            let keep = self.c_u32(0xFFFF_0000);
+            let o = self.u(op::BITWISE_AND, old, keep);
+            self.u(op::BITWISE_OR, o, r)
+        };
+        self.write_v(inst, 0, x, g)
+    }
+
     fn valu(&mut self, inst: &Inst, g: Option<Id>) -> Result<(), Why> {
         let name = inst.name();
         let v = valu(inst).clone();
         if name.starts_with("v_cmp_") || name.starts_with("v_cmpx_") {
             return self.compare(inst, g);
+        }
+        if INT16.contains(&name) {
+            return self.int16(inst, g);
         }
         if v.opsel != 0
             && !name.starts_with("v_pk_")
@@ -1322,6 +1449,68 @@ impl Emit<'_> {
                 self.out(inst, r, g)?;
             }
             "v_ffbl_b32" => ux(self, glsl::FIND_I_LSB, 1)?,
+            "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => {
+                let n = self.isrc(inst, 0)?;
+                let src = *v.src.get(1).ok_or("a missing operand")?;
+                let (lo, hi) = (self.operand(inst, &src, 0)?, self.operand(inst, &src, 1)?);
+                let x = self.addr64(lo, hi);
+                let m = self.c_u32(63);
+                let n = self.u(op::BITWISE_AND, n, m);
+                let opc = match name {
+                    "v_lshlrev_b64" => op::SHIFT_LEFT_LOGICAL,
+                    "v_lshrrev_b64" => op::SHIFT_RIGHT_LOGICAL,
+                    _ => op::SHIFT_RIGHT_ARITHMETIC,
+                };
+                let r = self.i(opc, self.t.u64_, &[x, n]);
+                let r = self.i(op::BITCAST, self.t.v2u32, &[r]);
+                for k in 0..2u8 {
+                    let w = self.i(op::COMPOSITE_EXTRACT, self.t.u32_, &[r, u32::from(k)]);
+                    self.write_v(inst, k, w, g)?;
+                }
+            }
+            "v_swap_b32" => {
+                let (Some(&Operand::Vector { reg: sreg, .. }), Some(Operand::Vector { reg: dreg, .. })) =
+                    (v.src.first(), v.dst)
+                else {
+                    return Err("v_swap_b32");
+                };
+                let a = inst.read(Reg::V(dreg)).ok_or("v_swap_b32")?;
+                let b = inst.read(Reg::V(sreg)).ok_or("v_swap_b32")?;
+                let (a, b) = (self.data(a)?, self.data(b)?);
+                let put = |e: &mut Self, r: u8, x: Id, old: Id| -> Result<(), Why> {
+                    let value = inst.write(Reg::V(r)).ok_or("an unwritten destination")?;
+                    let x = match g {
+                        Some(g) => e.sel(e.t.u32_, g, x, old),
+                        None => x,
+                    };
+                    e.define(Key::Data(value), x);
+                    Ok(())
+                };
+                put(self, dreg, b, a)?;
+                if dreg != sreg {
+                    put(self, sreg, a, b)?;
+                }
+            }
+            "v_cvt_pk_u8_f32" => {
+                // src0 rounded to nearest even and saturated to a byte, into byte src1[1:0]
+                // of src2.
+                let f = self.fsrc(inst, 0)?;
+                let (b, d) = (self.isrc(inst, 1)?, self.isrc(inst, 2)?);
+                let f = self.ext(self.t.f32_, glsl::ROUND_EVEN, &[f]);
+                let (lo, hi) = (self.c_f32(0.0), self.c_f32(255.0));
+                let f = self.ext(self.t.f32_, glsl::N_CLAMP, &[f, lo, hi]);
+                let x = self.i(op::CONVERT_F_TO_U, self.t.u32_, &[f]);
+                let three = self.c_u32(3);
+                let sh = self.u(op::BITWISE_AND, b, three);
+                let sh = self.u(op::SHIFT_LEFT_LOGICAL, sh, three);
+                let x = self.u(op::SHIFT_LEFT_LOGICAL, x, sh);
+                let ff = self.c_u32(0xFF);
+                let hole = self.u(op::SHIFT_LEFT_LOGICAL, ff, sh);
+                let hole = self.u_un(op::NOT, hole);
+                let d = self.u(op::BITWISE_AND, d, hole);
+                let r = self.u(op::BITWISE_OR, d, x);
+                self.out(inst, r, g)?;
+            }
             "v_lshlrev_b32" => shift(self, op::SHIFT_LEFT_LOGICAL, true)?,
             "v_lshrrev_b32" => shift(self, op::SHIFT_RIGHT_LOGICAL, true)?,
             "v_ashrrev_i32" => shift(self, op::SHIFT_RIGHT_ARITHMETIC, true)?,
