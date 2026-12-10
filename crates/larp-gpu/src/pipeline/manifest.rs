@@ -74,8 +74,9 @@ const RUNTIME_ONLY: [&str; 21] = [
     "LARP_DSP_REVERB",
     "LARP_SUBRENDER_WORKERS",
 ];
-/// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+/// Nor do those with these prefixes (the bench routes move the player and
+/// the clock, never a pipeline).
+const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_BENCH_"];
 /// Nor do these folders and files, which say where larp keeps or finds
 /// things outside the title's pipelines: its data, the blobs' folder (which
 /// is in the identity as the folder itself), captures, the input script,
@@ -715,6 +716,9 @@ mod tests {
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_DSP_REVERB", "0"),
             ("LARP_SUBRENDER_WORKERS", "6"),
+            ("LARP_BENCH_ROUTE", "reflections"),
+            ("LARP_BENCH_SCENE_FILE", "D:\\scenes\\mine.ini"),
+            ("LARP_BENCH_FRAME_LOCK", "60"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
