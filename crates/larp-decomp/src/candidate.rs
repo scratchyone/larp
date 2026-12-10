@@ -58,10 +58,12 @@ pub enum CandidateError {
     /// The emitter refused (the shader falls back whole).
     Emit(EmitError),
     /// The program writes a value other pipelines must reproduce bit for bit (a vertex or
-    /// mesh program's position, a pixel program's depth): until the invariant slice is
-    /// proven identical in DXIL to the reference's, such programs keep the reference
+    /// mesh program's position, a pixel program's depth) and the candidate's code for
+    /// those values is not the reference's, instruction for instruction: the program keeps the reference
     /// (Rachel's cross-pipeline invariance rule; z-fighting otherwise).
     Invariant(&'static str),
+    /// The candidate's code uses a feature (SFI0 bits) the reference's does not declare.
+    Features(u64),
     /// The hook never ran (the translation took a path without the bridge, e.g. a
     /// shader with no clean-up passes).
     NoBridge,
@@ -87,21 +89,33 @@ impl EmitHook {
         }
         let reference = br.reached_insts();
         let diff = std::env::var_os("EMIT_DIFF").is_some();
-        let seeds = 0..4u64;
+        let seeds = 0..std::env::var("EMIT_DIFF_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(4u64);
         let ref_runs: Vec<_> = if diff { seeds.clone().map(|k| br.record(k, 200_000, u64::MAX)).collect() } else { Vec::new() };
         let f = std::mem::replace(&mut self.func, Function::new(false));
         // A pixel program whose lanes the reference discards (EXEC kills it lowers as
         // `discard`) but whose DIR has no kill would keep those pixels: fall back.
-        if reference_discards(br) && !has_kill(&f) {
-            *self.out.borrow_mut() = Some(Err(EmitError::Unsupported("the reference discards; the DIR has no kill".into())));
+        let origins = br.reference_origins();
+        let discard_at = reference_discards(br, &origins);
+        let discards = !discard_at.is_empty();
+        if discards && !has_kill(&f) {
+            let at: Vec<String> = discard_at.iter().take(3).map(|(b, i)| if *b == u32::MAX { "-".into() } else { format!("b{b}.{i}") }).collect();
+            *self.out.borrow_mut() =
+                Some(Err(EmitError::Unsupported(format!("the reference discards; the DIR has no kill (at {})", at.join(" ")))));
             return;
+        }
+        // The checker holds every branch condition instruction-identical where the program
+        // has an invariant output or discards: emit those slices verbatim too.
+        let mut f = f;
+        if discards || !f.invariant.is_empty() {
+            f.mark_invariant_with(true);
         }
         let opt = self.opt;
         let mut splice;
         let env: &mut dyn Env = match self.env.as_mut() {
             Some(e) => e.as_mut(),
             None => {
-                splice = SpliceEnv::new(br.snapshot(), br.reference_values(), br.reference_origins(), &f);
+                splice = SpliceEnv::new(br.snapshot(), br.reference_values(), origins.clone(), &f);
+                splice.loops = br.reference_loops();
                 &mut splice
             }
         };
@@ -173,22 +187,46 @@ impl Hook for EmitHook {
 pub fn candidate(container: &[u8], func: Function, at: At, opt: Opt, env: Box<dyn Env>) -> Result<Candidate, CandidateError> {
     let out = Rc::new(RefCell::new(None));
     let hook = EmitHook { func, at, opt, env: Some(env), out: out.clone(), final_insts: Rc::default(), kept: Rc::default() };
-    finish(container, hook, out)
+    finish(container, hook, out, Guard::Off)
 }
 
 /// [`candidate`] with machine-model values spliced from the reference's entry block
 /// ([`SpliceEnv`]); emits before the clean-up, where the lowering's value map holds.
 pub fn candidate_spliced(container: &[u8], func: Function, opt: Opt) -> Result<Candidate, CandidateError> {
-    let out = Rc::new(RefCell::new(None));
-    let hook = EmitHook { func, at: At::BeforeCleanUp, opt, env: None, out: out.clone(), final_insts: Rc::default(), kept: Rc::default() };
-    finish(container, hook, out)
+    candidate_spliced_against(container, func, opt, None)
 }
 
-fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>) -> Result<Candidate, CandidateError> {
+/// [`candidate_spliced`] with today's translation of the same container already made
+/// (for the feature-flag and invariant-slice guards; made here when `None`).
+pub fn candidate_spliced_against(container: &[u8], func: Function, opt: Opt, reference: Option<&Reference>) -> Result<Candidate, CandidateError> {
+    let out = Rc::new(RefCell::new(None));
+    let hook = EmitHook { func, at: At::BeforeCleanUp, opt, env: None, out: out.clone(), final_insts: Rc::default(), kept: Rc::default() };
+    finish(container, hook, out, Guard::Against(reference))
+}
+
+/// Today's translation of a container and its finished module.
+pub struct Reference {
+    pub shader: HostShader,
+    pub kept: larp_shader::emit::bitcode::check_bridge::Kept,
+    /// `main`'s reached instructions in the finished module ([`final_reference_insts`]).
+    pub insts: usize,
+}
+
+fn sfi0(dxil: &[u8]) -> Option<u64> {
+    let c = Container::parse(dxil).ok()?;
+    let p = c.parts.iter().find(|p| &p.fourcc.0 == b"SFI0")?;
+    Some(u64::from_le_bytes(p.data.get(..8)?.try_into().ok()?))
+}
+
+/// Whether [`finish`] holds the candidate to the reference's feature flags and invariant
+/// slice (against the given translation, or one made there).
+enum Guard<'a> {
+    Off,
+    Against(Option<&'a Reference>),
+}
+
+fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>, guard: Guard<'_>) -> Result<Candidate, CandidateError> {
     let fin = hook.final_insts.clone();
-    if let Some(why) = invariant_outputs(container) {
-        return Err(CandidateError::Invariant(why));
-    }
     let kept = hook.kept.clone();
     let (r, _) = with_hook(Box::new(hook), || larp_shader::emit::translate(container));
     let shader = r.map_err(CandidateError::Translate)?;
@@ -198,6 +236,32 @@ fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>) -
         Some(Err(e)) => Err(CandidateError::Emit(e)),
         Some(Ok((emit, reference_insts, emitted_insts, candidate_insts, verified, opt_refused))) => {
             let module = kept.borrow_mut().take();
+            // DESIGN.md 4.1: the code for position, clip/cull, depth, discards and (then)
+            // every branch condition must be the reference's, instruction for instruction.
+            let made;
+            let (guarded, reference) = match guard {
+                Guard::Off => (false, None),
+                Guard::Against(Some(r)) => (true, Some(r)),
+                Guard::Against(None) => {
+                    made = reference_kept(container);
+                    (true, made.as_ref())
+                }
+            };
+            // The candidate may drop a feature the reference declares, never add one.
+            if let (Some(r), Some(c)) = (reference.and_then(|r| sfi0(&r.shader.dxil)), sfi0(&shader.dxil))
+                && c & !r != 0
+            {
+                return Err(CandidateError::Features(c & !r));
+            }
+            if guarded && let Some(m) = &module {
+                let mine = m.invariant_slice();
+                if !mine.is_empty() && reference.map(|r| r.kept.invariant_slice()) != Some(mine) {
+                    return Err(CandidateError::Invariant(match invariant_outputs(container) {
+                        Some(_) => "invariant slice not instruction-identical",
+                        None => "discard/branch slice not instruction-identical",
+                    }));
+                }
+            }
             Ok(Candidate { shader, emit, reference_insts, emitted_insts, candidate_insts, verified, final_insts: *fin.borrow(), opt_refused, module })
         }
     }
@@ -269,6 +333,25 @@ impl Hook for CountHook {
     }
 }
 
+struct KeepHook(Rc<RefCell<Option<(larp_shader::emit::bitcode::check_bridge::Kept, usize)>>>);
+
+
+impl Hook for KeepHook {
+    fn before_clean_up(&mut self, _: &mut Bridge<'_>) {}
+    fn after_clean_up(&mut self, br: &mut Bridge<'_>) {
+        *self.0.borrow_mut() = Some((larp_shader::emit::bitcode::check_bridge::Kept::of(br), br.reached_insts()));
+    }
+}
+
+/// Today's translation of `container` and its finished module (after the clean-up).
+pub fn reference_kept(container: &[u8]) -> Option<Reference> {
+    let k = Rc::new(RefCell::new(None));
+    let (r, _) = with_hook(Box::new(KeepHook(k.clone())), || larp_shader::emit::translate(container));
+    let shader = r.ok()?;
+    let (kept, insts) = k.borrow_mut().take()?;
+    Some(Reference { shader, kept, insts })
+}
+
 /// Today's translation of `container` and `main`'s reached instructions in its finished
 /// module (the same count as [`Candidate::final_insts`]).
 pub fn final_reference_insts(container: &[u8]) -> Result<(HostShader, usize), ShaderError> {
@@ -321,11 +404,42 @@ pub fn invariant_outputs(container: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn reference_discards(br: &Bridge<'_>) -> bool {
-    use larp_shader::emit::decomp_bridge::OpDef;
+/// The machine instructions (origins) the reference's discards were made for, except the
+/// loop-limit abort's (the emitter makes its own, `Rule::LoopLimit`).
+fn reference_discards(br: &Bridge<'_>, origins: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    use larp_shader::emit::decomp_bridge::{OpDef, TermDef, Val};
     let s = br.snapshot();
-    let discard = s.funcs.iter().position(|f| f.name == "dx.op.discard");
-    discard.is_some_and(|d| s.insts.iter().any(|i| matches!(&i.op, OpDef::Call(f, _) if *f as usize == d)))
+    let Some(d) = s.funcs.iter().position(|f| f.name == "dx.op.discard") else { return Vec::new() };
+    // the abort block: the not-taken side of `icmp ult (add counter, 1), limit` on a back edge
+    let counted = |c: Val| match c {
+        Val::Inst(k) => match s.insts[k as usize].op {
+            OpDef::Cmp(36, Val::Inst(n), _) => {
+                matches!(s.insts[n as usize].op, OpDef::Bin(0, Val::Inst(p), _) if matches!(s.insts[p as usize].op, OpDef::Phi(_)))
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    let aborts: std::collections::HashSet<usize> = s
+        .blocks
+        .iter()
+        .filter_map(|b| match b.term {
+            Some(TermDef::CondBr(c, _, f)) if counted(c) && s.blocks[f].body.len() == 1 => Some(f),
+            _ => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (k, b) in s.blocks.iter().enumerate() {
+        if aborts.contains(&k) {
+            continue;
+        }
+        for &i in &b.body {
+            if matches!(&s.insts[i as usize].op, OpDef::Call(f, _) if *f as usize == d) {
+                out.push(origins.get(i as usize).copied().unwrap_or((u32::MAX, u32::MAX)));
+            }
+        }
+    }
+    out
 }
 
 fn has_kill(f: &Function) -> bool {

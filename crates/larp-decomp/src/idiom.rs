@@ -895,8 +895,13 @@ pub fn rewrite_function(f: &mut crate::ir::Function) -> DirRewrites {
     for r in &rws {
         by_node.insert(r.node, r.rule);
     }
-    // DESIGN.md 4.1: the position/depth/clip slice is emitted as the reference emits it.
+    // DESIGN.md 4.1: the position/depth/clip slice is emitted as the reference emits it;
+    // where there is one or the program kills lanes, so is every branch condition's and
+    // kill's (the checker holds those instruction-identical too).
     f.mark_invariant();
+    if !f.invariant.is_empty() || f.insts().iter().any(|i| matches!(i.op, Op::Kill)) {
+        f.mark_invariant_with(true);
+    }
     let mut want: std::collections::HashMap<V, RuleId> = Default::default();
     for (&v, &n) in &dd.map {
         if f.invariant.contains(&v) {

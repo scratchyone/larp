@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 
-use larp_shader::emit::decomp_bridge::{InstDef, OpDef, Snapshot, TyDef, Val};
+use larp_shader::emit::decomp_bridge::{InstDef, OpDef, RefLoop, Snapshot, TyDef, Val};
 
 use crate::emit_dxil::{EmitError, Emitter, Env, Result};
 use crate::ir::{Function, Inst, Op, Scalar, V};
@@ -46,6 +46,8 @@ pub struct SpliceEnv {
     mask_of: HashMap<u32, V>,
     /// Entry-block reference inst → its copy in the new body.
     copied: HashMap<u32, Val>,
+    /// The machine program's loops as the lowering limited them.
+    pub loops: Vec<RefLoop>,
     /// Reference instructions copied, DIR instructions spliced.
     pub copied_insts: usize,
     pub spliced: usize,
@@ -71,11 +73,14 @@ impl SpliceEnv {
             origins,
             reference: values.into_iter().map(|(k, v, b)| (k, (v, b))).collect(),
             holds,
-            pieces: f.map.results.iter().chain(&f.map.values).map(|(&ir, p)| ((p.value.0, p.elem), ir)).collect(),
+            // (in machine-value order, so where several machine values share a DIR value
+            // the same one wins every run)
+            pieces: sorted(&f.map.results).chain(sorted(&f.map.values)).map(|(ir, p)| ((p.value.0, p.elem), ir)).collect(),
             piece_of: f.map.values.iter().map(|(&ir, p)| (ir, (p.value, p.elem))).collect(),
-            masks: f.map.masks.iter().map(|(&ir, v)| (v.0, ir)).collect(),
+            masks: sorted(&f.map.masks).map(|(ir, v)| (v.0, ir)).collect(),
             mask_of: f.map.masks.iter().map(|(&ir, v)| (ir, *v)).collect(),
             copied: HashMap::new(),
+            loops: Vec::new(),
             copied_insts: 0,
             spliced: 0,
         }
@@ -201,12 +206,24 @@ impl SpliceEnv {
                 OpDef::Gep(t, p, out)
             }
             OpDef::Load(p) => OpDef::Load(a(self, p)?),
+            // The lowering's own prologue effects (`prologue`): copied once, in order.
+            OpDef::AtomicRmw(k, p, x) if self.prologue_effect(i) => OpDef::AtomicRmw(k, a(self, p)?, a(self, x)?),
+            OpDef::CmpXchg(p, x, y) if self.prologue_effect(i) => OpDef::CmpXchg(a(self, p)?, a(self, x)?, a(self, y)?),
+            OpDef::Store(p, x) if self.prologue_effect(i) => OpDef::Store(a(self, p)?, a(self, x)?),
             other => return Err(EmitError::Env(format!("entry op {other:?}").chars().take(50).collect())),
         };
         let c = e.push_entry(ty, op);
         self.copied_insts += 1;
         self.copied.insert(i, c);
         Ok(c)
+    }
+
+    /// Whether entry-block reference instruction `i` is a memory write the lowering made
+    /// for no machine instruction (its prologue: a group-shared counter, ...).
+    fn prologue_effect(&self, i: u32) -> bool {
+        self.in_entry.get(i as usize).copied().unwrap_or(false)
+            && self.origins.get(i as usize).is_none_or(|o| o.0 == u32::MAX)
+            && matches!(self.snap.insts[i as usize].op, OpDef::Store(..) | OpDef::AtomicRmw(..) | OpDef::CmpXchg(..))
     }
 
     fn value(&mut self, e: &mut Emitter<'_, '_>, m: u32, s: Scalar) -> Result<Val> {
@@ -246,6 +263,28 @@ impl SpliceEnv {
 }
 
 impl Env for SpliceEnv {
+    /// The lowering's prologue memory writes, copied first and in the reference's order,
+    /// whether or not anything the body emits reads their results.
+    fn prologue(&mut self, e: &mut Emitter<'_, '_>) -> Result<()> {
+        let entry: Vec<u32> = self.snap.blocks.first().map(|b| b.body.clone()).unwrap_or_default();
+        for i in entry {
+            if self.prologue_effect(i) {
+                self.copy_entry(e, i)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The loop whose header is the earliest (in the lowering's order) of the machine
+    /// loop headers among `blocks`: the DIR loop's own header (nested loops' come later).
+    fn loop_limit(&mut self, blocks: &std::collections::BTreeSet<u32>) -> Result<Option<(u32, bool)>> {
+        let own = self.loops.iter().filter(|l| blocks.contains(&l.header)).min_by_key(|l| l.rpo);
+        match own {
+            Some(l) => Ok(l.limit.map(|n| (n, l.discards))),
+            None => Err(EmitError::Unsupported("a loop whose machine header the reference did not see".into())),
+        }
+    }
+
     fn emit(&mut self, e: &mut Emitter<'_, '_>, inst: &Inst, args: &[Vec<Val>]) -> Result<Vec<Val>> {
         self.splice(e, inst, args).map_err(|err| match err {
             EmitError::Env(s) => EmitError::Env(format!("{}: {s}", op_name(&inst.op))),
@@ -339,6 +378,12 @@ impl SpliceEnv {
         }
         Ok(out)
     }
+}
+
+fn sorted<T: Copy>(m: &HashMap<u32, T>) -> impl Iterator<Item = (u32, T)> {
+    let mut v: Vec<(u32, T)> = m.iter().map(|(&k, &x)| (k, x)).collect();
+    v.sort_by_key(|&(k, _)| k);
+    v.into_iter()
 }
 
 fn missing(inst: &Inst) -> EmitError {

@@ -382,7 +382,8 @@ impl Pipeline for LiftEmit {
                 .collect();
         let ms_lift = t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
-        let c = crate::candidate::candidate_spliced(container, function, Some(larp_midir::Mode::Auto))
+        let r = crate::candidate::Reference { shader: reference.shader.clone(), kept: reference.reference_module.clone(), insts: 0 };
+        let c = crate::candidate::candidate_spliced_against(container, function, Some(larp_midir::Mode::Auto), Some(&r))
             .map_err(|e| format!("emit: {}", format!("{e:?}").chars().take(120).collect::<String>()))?;
         let ms_opt_emit = t.elapsed().as_secs_f64() * 1e3;
         if let Err(v) = &c.verified {

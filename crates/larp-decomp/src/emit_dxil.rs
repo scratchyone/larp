@@ -37,6 +37,17 @@ pub enum EmitError {
     Malformed(String),
 }
 
+impl EmitError {
+    /// The same reason, naming what read the unresolved value.
+    pub fn read_by(&self, reader: &str) -> EmitError {
+        match self {
+            EmitError::Env(s) => EmitError::Env(format!("{s} [read by {reader}]")),
+            EmitError::Unsupported(s) => EmitError::Unsupported(format!("{s} [read by {reader}]")),
+            other => other.clone(),
+        }
+    }
+}
+
 impl std::fmt::Display for EmitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -66,6 +77,10 @@ pub enum Rule {
     ClampSaturate,
     /// `FMin`/`FMax` as `dx.op.binary(FMin/FMax)`.
     FMinMaxOp,
+    /// f32 `FMin`/`FMax` as the reference's `max_min` (DXIL min/max plus the ±0 order).
+    FMinMaxReference,
+    /// f32 `FMed3` as the reference's `med3` (median, the least where any is NaN).
+    FMed3Reference,
     /// `FMed3` as max(min(a, b), min(max(a, b), c)).
     FMed3MinMax,
     /// Float compares as `fcmp` with the same predicate.
@@ -74,7 +89,7 @@ pub enum Rule {
     FRoundOp,
     /// f32 ↔ f16 / f64 conversions, round to nearest (`fptrunc` / `fpext`).
     FCvtNearest,
-    /// Float → int with the ISA's saturation: `fpto[su]i` plus range/NaN selects.
+    /// Float → int as the reference lowers it: D3D `fpto[su]i` (saturating, NaN → 0).
     FToISaturating,
     /// Int → float, `[su]itofp`.
     IToF,
@@ -122,6 +137,15 @@ pub enum Rule {
     QuadOp,
     /// Resolved by the [`Env`] (memory, descriptors, inputs, exports, system values).
     EnvOp,
+    /// A value in the cross-pipeline invariant slice (DESIGN.md 4.1: position, clip/cull,
+    /// depth): the reference's own lowering, verbatim.
+    InvariantVerbatim,
+    /// A value whose operands the emitter could not resolve (no machine value for them),
+    /// taken whole as the reference's DXIL for the machine value the lift tied to it.
+    SpliceByValue,
+    /// A loop's iteration limit as the reference's (`LOOP_LIMIT`): counter, compare,
+    /// leave (a pixel discards).
+    LoopLimit,
 }
 
 /// Resolves the machine-model ops (memory, descriptors, inputs, exports, system values)
@@ -131,6 +155,15 @@ pub trait Env {
     /// Emit `inst` (whose args are already emitted, `args[i]` the elements of arg i) and
     /// return the elements of its result (empty for void).
     fn emit(&mut self, e: &mut Emitter<'_, '_>, inst: &Inst, args: &[Vec<Val>]) -> Result<Vec<Val>>;
+    /// Code the body starts with (the reference's prologue effects); none by default.
+    fn prologue(&mut self, _: &mut Emitter<'_, '_>) -> Result<()> {
+        Ok(())
+    }
+    /// The iteration limit the reference puts on the loop whose body comes from machine
+    /// blocks `blocks`, and whether a lane it stops discards; `None`: no limit.
+    fn loop_limit(&mut self, _blocks: &BTreeSet<u32>) -> Result<Option<(u32, bool)>> {
+        Ok(None)
+    }
 }
 
 /// The environment that resolves nothing.
@@ -154,6 +187,8 @@ pub struct EmitStats {
     /// ISA-semantic ops emitted in the emitter's own form because the environment had
     /// no reference lowering for them (T4: these need the rule proofs).
     pub native_isa_semantic: usize,
+    /// Which ops those were (op name → count), for the probe.
+    pub native_isa_ops: BTreeMap<String, usize>,
     /// Whether the code uses wave or quad ops (the container's feature flags must then
     /// declare them; see [`emit`]).
     pub wave_ops: bool,
@@ -166,6 +201,8 @@ struct LoopCtx {
     header_phis: BTreeMap<u32, Vec<u32>>,
     continues: Vec<(usize, Defs)>,
     breaks: Vec<(usize, Defs)>,
+    /// The reference's iteration limit on this loop: (counter phi, limit).
+    counter: Option<(u32, u32)>,
 }
 
 type Defs = BTreeMap<u32, Vec<Val>>;
@@ -185,6 +222,8 @@ pub struct Emitter<'b, 'm> {
     tys: BTreeMap<TyDefKey, u32>,
     /// DIR values the environment could not give, with why.
     poisoned: BTreeMap<u32, EmitError>,
+    /// The block a lane stopped by a loop's iteration limit leaves through.
+    abort: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -260,6 +299,27 @@ impl<'b, 'm> Emitter<'b, 'm> {
 
     pub fn undef_of(&mut self, ty: u32) -> Val {
         Val::Const(self.br.intern_const(ty, &ConstDef::Undef))
+    }
+
+    /// Ends the current block with the back edge to the innermost loop's `header`,
+    /// counting the iteration where the reference limits the loop.
+    fn back_edge(&mut self, header: usize) -> Result<()> {
+        let counter = self.loops.last().and_then(|c| c.counter);
+        let Some((phi, limit)) = counter else {
+            self.terminate(TermDef::Br(header));
+            return Ok(());
+        };
+        let b = self.block()?;
+        let one = self.i32k(1);
+        let next = self.bin(0, Val::Inst(phi), one)?;
+        let lim = self.i32k(limit);
+        let ok = self.cmp(36, next, lim)?;
+        if let OpDef::Phi(inc) = &mut self.insts[phi as usize].op {
+            inc.push((next, b));
+        }
+        let abort = self.abort.ok_or_else(|| EmitError::Malformed("no abort block".into()))?;
+        self.terminate(TermDef::CondBr(ok, header, abort));
+        Ok(())
     }
 
     // ---- instructions ----
@@ -465,7 +525,7 @@ impl<'b, 'm> Emitter<'b, 'm> {
             }
             Region::If { cond, then, els } => {
                 if let Some(why) = self.poisoned.get(&cond.0) {
-                    return Err(why.clone());
+                    return Err(why.read_by("a branch"));
                 }
                 let c = *self.val(*cond)?.first().ok_or_else(|| EmitError::Malformed("empty cond".into()))?;
                 let (tb, eb, join) = (self.new_block(), self.new_block(), self.new_block());
@@ -505,13 +565,38 @@ impl<'b, 'm> Emitter<'b, 'm> {
                     self.defs.insert(k, ids.iter().map(|&i| Val::Inst(i)).collect());
                     header_phis.insert(k, ids);
                 }
-                self.loops.push(LoopCtx { header, exit, header_phis, continues: Vec::new(), breaks: Vec::new() });
+                // The reference's iteration limit (LOOP_LIMIT): a counter phi, checked on
+                // every back edge, past it the lane leaves (a pixel discards).
+                let mut blocks = BTreeSet::new();
+                origin_blocks(body, &mut blocks);
+                let counter = match env.loop_limit(&blocks)? {
+                    Some((limit, discards)) => {
+                        self.rule(Rule::LoopLimit);
+                        let t32 = self.int_ty(32);
+                        let zero = self.i32k(0);
+                        if self.abort.is_none() {
+                            let a = self.new_block();
+                            let back = self.cur.replace(a);
+                            if discards {
+                                let t = self.konst(Scalar::I1, 1);
+                                let void = self.void_ty();
+                                self.dx_op("discard", 2, void, 82, &[t])?;
+                            }
+                            self.terminate(TermDef::Ret);
+                            self.cur = back;
+                            self.abort = Some(a);
+                        }
+                        Some((self.phi(header, t32, vec![(zero, pre)]), limit))
+                    }
+                    None => None,
+                };
+                self.loops.push(LoopCtx { header, exit, header_phis, continues: Vec::new(), breaks: Vec::new(), counter });
                 self.cur = Some(header);
                 self.regions(body, env)?;
                 if let Some(end) = self.cur {
                     let d = self.defs.clone();
                     self.loops.last_mut().unwrap().continues.push((end, d));
-                    self.terminate(TermDef::Br(header));
+                    self.back_edge(header)?;
                 }
                 let ctx = self.loops.pop().unwrap();
                 for (k, ids) in &ctx.header_phis {
@@ -543,7 +628,8 @@ impl<'b, 'm> Emitter<'b, 'm> {
                     ctx.exit
                 } else {
                     ctx.continues.push((b, d));
-                    ctx.header
+                    let h = ctx.header;
+                    return self.back_edge(h);
                 };
                 self.terminate(TermDef::Br(target));
             }
@@ -573,6 +659,20 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 let pure = !i.op.has_effect() && !matches!(i.op, Op::VarSet(_));
                 return match i.dst {
                     Some(d) if pure => {
+                        // The lift tied a machine value to this result: the reference's
+                        // DXIL for it stands in for the whole unresolved chain (an f16
+                        // interpolation's dword, the last step of a med3).
+                        if let Ok(out) = env.emit(self, i, &[])
+                            && out.len() == usize::from(i.ty.lanes.max(1))
+                        {
+                            self.rule(Rule::SpliceByValue);
+                            let slot = d.0 as usize;
+                            if self.vals.len() <= slot {
+                                self.vals.resize(slot + 1, None);
+                            }
+                            self.vals[slot] = Some(out);
+                            return Ok(());
+                        }
                         self.poisoned.insert(d.0, why);
                         let t = self.scalar_ty(i.ty.scalar);
                         let u = self.undef_of(t);
@@ -583,7 +683,7 @@ impl<'b, 'm> Emitter<'b, 'm> {
                         self.vals[slot] = Some(vec![u; usize::from(i.ty.lanes.max(1))]);
                         Ok(())
                     }
-                    _ => Err(why),
+                    _ => Err(why.read_by(&crate::splice::op_name(&i.op))),
                 };
             }
             args.push(self.val(a)?.clone());
@@ -593,7 +693,7 @@ impl<'b, 'm> Emitter<'b, 'm> {
             // A value the environment cannot give stays unresolved until something other
             // than the environment reads it (the environment's splices read the reference's
             // operands, not these): a descriptor dword the reference turned into a handle.
-            Err(why) if to_env && !i.op.has_effect() && i.dst.is_some() => {
+            Err(why) if (to_env || reference_first(&i.op)) && !i.op.has_effect() && i.dst.is_some() => {
                 let d = i.dst.unwrap();
                 self.poisoned.insert(d.0, why);
                 let t = self.scalar_ty(i.ty.scalar);
@@ -625,8 +725,25 @@ impl<'b, 'm> Emitter<'b, 'm> {
         // the ones its facts discharge into plain ops (`FMul`, `FMax { ieee: true }`, ...).
         // T2's discharged forms (`Function::facts_native`: min/max whose zero fixup or
         // med3 whose NaN path its facts proved dead) are emitted bare.
+        // DESIGN.md 4.1: a value in the invariant slice is the reference's instructions,
+        // whatever the op, where the lift tied a machine value to it (the finished slice is
+        // compared instruction for instruction in `candidate`).
+        let frozen = i.dst.is_some_and(|d| self.func().invariant.contains(&d))
+            && !goes_to_env(&i.op)
+            && !matches!(i.op, Op::Const(_) | Op::Undef | Op::VarGet(_) | Op::VarSet(_));
+        if frozen {
+            match env.emit(self, i, a) {
+                Ok(v) => {
+                    self.rule(Rule::InvariantVerbatim);
+                    return Ok(v);
+                }
+                // No machine value to take (plumbing, a T1 expansion): the emitter's form,
+                // which the finished-slice comparison in `candidate` accepts or refuses.
+                Err(_) => {}
+            }
+        }
         let discharged = i.dst.is_some_and(|d| self.func().facts_native.contains(&d));
-        if reference_first(&i.op) && !discharged {
+        if !frozen && reference_first(&i.op) && !discharged {
             match env.emit(self, i, a) {
                 Ok(v) => {
                     self.rule(Rule::EnvOp);
@@ -641,6 +758,7 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 Err(_) => {}
             }
             self.stats.native_isa_semantic += 1;
+            *self.stats.native_isa_ops.entry(crate::splice::op_name(&i.op)).or_default() += 1;
         }
         let s = i.ty.scalar;
         let n = usize::from(i.ty.lanes.max(1));
@@ -733,22 +851,34 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 self.rule(Rule::ClampSaturate);
                 each!(|me: &mut Self, e| me.unary_op("unary", s, 7, el(0, e)))
             }
-            Op::FMin { .. } | Op::FMax { .. } => {
+            Op::FMin { .. } | Op::FMax { .. } if discharged => {
                 need(2)?;
                 self.rule(Rule::FMinMaxOp);
-                self.stats.discharged += usize::from(discharged);
+                self.stats.discharged += 1;
                 let code = if matches!(i.op, Op::FMax { .. }) { 35 } else { 36 };
                 each!(|me: &mut Self, e| me.binary_op(s, code, el(0, e), el(1, e)))
             }
-            Op::FMed3 { .. } => {
+            Op::FMin { .. } | Op::FMax { .. } if s == Scalar::F32 => {
+                need(2)?;
+                self.rule(Rule::FMinMaxReference);
+                let max = matches!(i.op, Op::FMax { .. });
+                each!(|me: &mut Self, e| me.max_min(max, el(0, e), el(1, e)))
+            }
+            Op::FMed3 { .. } if discharged => {
                 need(3)?;
                 self.rule(Rule::FMed3MinMax);
+                self.stats.discharged += 1;
                 each!(|me: &mut Self, e| {
                     let lo = me.binary_op(s, 36, el(0, e), el(1, e))?;
                     let hi = me.binary_op(s, 35, el(0, e), el(1, e))?;
                     let hc = me.binary_op(s, 36, hi, el(2, e))?;
                     me.binary_op(s, 35, lo, hc)
                 })
+            }
+            Op::FMed3 { .. } if s == Scalar::F32 => {
+                need(3)?;
+                self.rule(Rule::FMed3Reference);
+                each!(|me: &mut Self, e| me.med3(el(0, e), el(1, e), el(2, e)))
             }
             Op::FCmp(cc) => {
                 need(2)?;
@@ -1320,6 +1450,37 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 let (op, sign) = (self.i8k(3), self.i8k(1));
                 out.push(self.dx_op("waveActiveOp.i32", 2, t32, 119, &[a[0][0], op, sign])?);
             }
+            Op::ReadFirstWhere => {
+                need(2)?;
+                self.rule(Rule::WaveOp);
+                self.stats.wave_ops = true;
+                // The lowest active lane with the condition: min over (cond ? lane : ~0),
+                // then that lane's x.
+                let t32 = self.int_ty(32);
+                let lane = self.dx_op("waveGetLaneIndex", 3, t32, 111, &[])?;
+                let none = self.i32k(u32::MAX);
+                let pick = self.select(a[0][0], lane, none)?;
+                let (op, sign) = (self.i8k(2), self.i8k(1));
+                let first = self.dx_op("waveActiveOp.i32", 2, t32, 119, &[pick, op, sign])?;
+                for e in 0..n {
+                    let x = el(1, e);
+                    let v = match s {
+                        Scalar::I32 | Scalar::F32 => {
+                            let t = self.scalar_ty(s);
+                            let ov = Self::overload(s);
+                            self.dx_op(&format!("waveReadLaneAt.{ov}"), 2, t, 117, &[x, first])?
+                        }
+                        Scalar::I1 => {
+                            let w = self.cast(1, x, t32)?;
+                            let r = self.dx_op("waveReadLaneAt.i32", 2, t32, 117, &[w, first])?;
+                            let z = self.i32k(0);
+                            self.cmp(33, r, z)?
+                        }
+                        _ => return Err(EmitError::Unsupported(format!("ReadFirstWhere of {s:?}"))),
+                    };
+                    out.push(v);
+                }
+            }
             // No native lowering here yet: the reference's own lowering of the instruction,
             // through the environment, or the shader falls back.
             other => match env.emit(self, i, a) {
@@ -1336,34 +1497,81 @@ impl<'b, 'm> Emitter<'b, 'm> {
         Ok(out)
     }
 
+    /// `v_max_f32`/`v_min_f32` exactly as the reference lowers them (lower.rs `max_min`):
+    /// DXIL FMax/FMin, then of two zeros +0 unless both are -0 (max), -0 unless neither
+    /// (min); bare under the same host and clean-up switches the reference reads.
+    fn max_min(&mut self, max: bool, a: Val, b: Val) -> Result<Val> {
+        let r = self.binary_op(Scalar::F32, if max { 35 } else { 36 }, a, b)?;
+        let nonzero_k = |me: &Self, v: Val| me.br.const_float(v).is_some_and(|k| k & 0x7FFF_FFFF != 0);
+        if larp_shader::emit::host_float_bits() & 1 != 0
+            || (larp_shader::emit::shader_opt() & larp_shader::emit::bitcode::opt::BIT_ALG != 0
+                && (a == b || nonzero_k(self, a) || nonzero_k(self, b)))
+        {
+            return Ok(r);
+        }
+        let i32t = self.int_ty(32);
+        let f32t = self.scalar_ty(Scalar::F32);
+        let ia = self.cast(11, a, i32t)?;
+        let ib = self.cast(11, b, i32t)?;
+        let either = self.bin(11, ia, ib)?;
+        let magnitude = self.i32k(0x7FFF_FFFF);
+        let either = self.bin(10, either, magnitude)?;
+        let zero = self.i32k(0);
+        let zeros = self.cmp(32, either, zero)?;
+        let sign = self.bin(if max { 10 } else { 11 }, ia, ib)?;
+        let signed = self.cast(11, sign, f32t)?;
+        self.select(zeros, signed, r)
+    }
+
+    /// `v_med3_f32` exactly as the reference lowers it (lower.rs `med3`): the median by
+    /// DXIL FMin/FMax, the least of the three where any is NaN.
+    fn med3(&mut self, a: Val, b: Val, third: Val) -> Result<Val> {
+        if larp_shader::emit::host_float_bits() & 4 != 0 {
+            let k = [a, b, third].map(|x| self.br.const_float(x).map(f32::from_bits));
+            let ordered = match k {
+                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                _ => None,
+            };
+            if let Some((v, k1, k2, x, y)) = ordered
+                && !x.is_nan()
+                && !y.is_nan()
+            {
+                let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
+                let raised = self.binary_op(Scalar::F32, 35, v, lo)?;
+                return self.binary_op(Scalar::F32, 36, raised, hi);
+            }
+        }
+        let lo = self.binary_op(Scalar::F32, 36, a, b)?;
+        let hi = self.binary_op(Scalar::F32, 35, a, b)?;
+        let t = self.binary_op(Scalar::F32, 36, hi, third)?;
+        let median = self.binary_op(Scalar::F32, 35, lo, t)?;
+        let least = self.binary_op(Scalar::F32, 36, lo, third)?;
+        let i32t = self.int_ty(32);
+        let mut nan = None;
+        for x in [a, b, third] {
+            let bits = self.cast(11, x, i32t)?;
+            let mask = self.i32k(0x7FFF_FFFF);
+            let abs = self.bin(10, bits, mask)?;
+            let inf = self.i32k(0x7F80_0000);
+            let n = self.cmp(34, abs, inf)?;
+            nan = Some(match nan {
+                None => n,
+                Some(m) => self.bin(11, m, n)?,
+            });
+        }
+        self.select(nan.expect("three"), least, median)
+    }
+
     /// ISA float → int conversion: NaN → 0, saturating at the type's range.
     fn ftoi(&mut self, x: Val, signed: bool) -> Result<Val> {
+        // As the reference lowers `v_cvt_[iu]32_f32`: D3D's `fpto[su]i` saturates and gives
+        // 0 for NaN, as the ISA does; an explicit range guard here would be code the
+        // reference does not have (and a different function where DXIL leaves the
+        // out-of-range result to the driver).
         let t = self.int_ty(32);
-        if signed {
-            let r = self.cast(4, x, t)?;
-            let hi = self.f32k(2_147_483_648.0);
-            let lo = self.f32k(-2_147_483_648.0);
-            let over = self.cmp(3, x, hi)?;
-            let under = self.cmp(4, x, lo)?;
-            let nan = self.cmp(8, x, x)?;
-            let max = self.i32k(i32::MAX as u32);
-            let min = self.i32k(i32::MIN as u32);
-            let zero = self.i32k(0);
-            let r = self.select(over, max, r)?;
-            let r = self.select(under, min, r)?;
-            self.select(nan, zero, r)
-        } else {
-            let r = self.cast(3, x, t)?;
-            let hi = self.f32k(4_294_967_296.0);
-            let m1 = self.f32k(-1.0);
-            let over = self.cmp(3, x, hi)?;
-            // Unordered or <= -1: NaN and values that truncate below zero give 0.
-            let under = self.cmp(13, x, m1)?;
-            let max = self.i32k(u32::MAX);
-            let zero = self.i32k(0);
-            let r = self.select(over, max, r)?;
-            self.select(under, zero, r)
-        }
+        self.cast(if signed { 4 } else { 3 }, x, t)
     }
 
     /// Same bits, other type: elementwise when the element sizes match, else through
@@ -1458,6 +1666,7 @@ fn reference_first(op: &Op) -> bool {
             | Op::FirstBit { .. }
             | Op::Barrier
             | Op::Kill
+            | Op::FCmp(Cc::Class)
     )
 }
 
@@ -1480,6 +1689,9 @@ fn native_exact(op: &Op) -> bool {
             | Op::Bfe { .. }
             | Op::FirstBit { .. }
             | Op::Kill
+            | Op::FMin { ieee: true }
+            | Op::FMax { ieee: true }
+            | Op::FMed3 { ieee: true }
     )
 }
 
@@ -1512,6 +1724,21 @@ fn int_of(bits: u32) -> Scalar {
         16 => Scalar::I16,
         32 => Scalar::I32,
         _ => Scalar::I64,
+    }
+}
+
+/// The machine blocks the instructions of `rs` come from.
+fn origin_blocks(rs: &[Region], out: &mut BTreeSet<u32>) {
+    for r in rs {
+        match r {
+            Region::Block(is) => out.extend(is.iter().filter(|i| !i.origin.is_none()).map(|i| i.origin.block)),
+            Region::If { then, els, .. } => {
+                origin_blocks(then, out);
+                origin_blocks(els, out);
+            }
+            Region::Loop(b) => origin_blocks(b, out),
+            _ => {}
+        }
     }
 }
 
@@ -1589,7 +1816,9 @@ pub fn emit(f: &Function, br: &mut Bridge<'_>, env: &mut dyn Env) -> Result<Emit
         stats: EmitStats::default(),
         tys: BTreeMap::new(),
         poisoned: BTreeMap::new(),
+        abort: None,
     };
+    env.prologue(&mut e)?;
     e.regions(&f.body, env)?;
     e.terminate(TermDef::Ret);
     // Blocks nothing reaches (a loop exit no break takes) end in a return.

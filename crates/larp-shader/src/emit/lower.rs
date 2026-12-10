@@ -4315,10 +4315,22 @@ impl<'a> Lower<'a> {
         // that count to a literal (`super::counted`): they end by what
         // the code states.
         let mut counted = None;
+        #[cfg(feature = "decomp")]
+        let mut loops = Vec::new();
         for &b in &order {
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
-            let header = p.blocks[b].preds.iter().any(|&q| back(q))
+            let is_loop = p.blocks[b].preds.iter().any(|&q| back(q));
+            let header = is_loop
                 && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();
+            #[cfg(feature = "decomp")]
+            if is_loop {
+                loops.push(super::bitcode::bridge::RefLoop {
+                    header: b as u32,
+                    rpo: self.rpo[b] as u32,
+                    limit: header.then(|| self.loop_cap()),
+                    discards: self.s.pixel,
+                });
+            }
             if header {
                 let blk = self.block[b].expect("reachable");
                 let _attr = super::attrib::role(super::attrib::Role::LoopLimit);
@@ -4326,6 +4338,8 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        #[cfg(feature = "decomp")]
+        super::bitcode::bridge::set_loops(loops);
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
             // (every region lies behind its branch, `ir::unfit`)
@@ -16717,6 +16731,16 @@ impl<'a> Lower<'a> {
     /// A back edge to header `to` (a back edge keeps its block, no
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
+    /// The iteration limit of this program's loops ([`Self::count_iteration`]).
+    fn loop_cap(&self) -> u32 {
+        match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => 1 << 7,
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            LOOP_LIMIT => 1 << 12,
+            named => named,
+        }
+    }
+
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
         let _attr = super::attrib::role(super::attrib::Role::LoopLimit);
         let c = self.cur;
@@ -16734,12 +16758,7 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
+        let limit = self.loop_cap();
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
         if super::loop_report() {

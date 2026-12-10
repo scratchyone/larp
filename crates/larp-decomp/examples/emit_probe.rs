@@ -12,7 +12,7 @@
 
 use std::time::Instant;
 
-use larp_decomp::candidate::{CandidateError, candidate_spliced, final_reference_insts, interface_diff, take_last_diff};
+use larp_decomp::candidate::{CandidateError, candidate_spliced_against, final_reference_insts, interface_diff, reference_kept, take_last_diff};
 use larp_decomp::lift::{LiftInput, lift};
 
 fn containers(path: &str) -> Vec<Vec<u8>> {
@@ -33,17 +33,19 @@ fn containers(path: &str) -> Vec<Vec<u8>> {
 }
 
 fn short(s: &str) -> String {
-    s.chars().filter(|c| *c != '\t' && *c != '\n').take(70).collect()
+    s.chars().filter(|c| *c != '\t' && *c != '\n').take(150).collect()
 }
 
 fn row(i: usize, c: &[u8]) -> String {
     let t0 = Instant::now();
-    let reference = final_reference_insts(c);
+    let made = reference_kept(c);
     let ms_ref = t0.elapsed().as_secs_f64() * 1e3;
-    let (reference, ref_final) = match reference {
-        Ok(r) => r,
-        Err(e) => return format!("{i}\t?\t\treference-error\t\t\t\t\t{ms_ref:.1}\t{}", short(&e.to_string())),
+    let Some(made) = made else {
+        let e = final_reference_insts(c).err().map(|e| e.to_string()).unwrap_or_else(|| "no module".into());
+        return format!("{i}\t?\t\treference-error\t\t\t\t\t{ms_ref:.1}\t{}", short(&e));
     };
+    let ref_final = made.insts;
+    let reference = &made.shader;
     let stage = format!("{:?}", reference.stage);
     let t1 = Instant::now();
     let lifted = (|| {
@@ -58,14 +60,23 @@ fn row(i: usize, c: &[u8]) -> String {
         Ok(l) => l,
         Err(e) => return format!("{i}\t{stage}\t\tlift-fail\t\t\t\t\t{ms_ref:.1}/{ms_lift:.1}\t{}", short(&e)),
     };
+    let mut function = l.function;
+    let nt2 = if std::env::var("EMIT_T2").is_ok_and(|v| v == "0") {
+        0
+    } else {
+        larp_decomp::idiom::rewrite_function(&mut function).log.len()
+    };
     if std::env::var_os("EMIT_PROBE_DIR").is_some() {
-        eprintln!("{}", l.function);
+        let mut fnat: Vec<u32> = function.facts_native.iter().map(|v| v.0).collect();
+        fnat.sort();
+        eprintln!("facts_native {fnat:?}");
+        eprintln!("{}", function);
     }
-    let machine = l.function.machine_ops();
+    let machine = function.machine_ops();
     let first_machine = l.stats.machine_by_name.first().map(|(n, k)| format!("{n}x{k}")).unwrap_or_default();
     let _ = take_last_diff();
     let t2 = Instant::now();
-    let r = candidate_spliced(c, l.function, Some(larp_midir::Mode::Auto));
+    let r = candidate_spliced_against(c, function, Some(larp_midir::Mode::Auto), Some(&made));
     let ms_emit = t2.elapsed().as_secs_f64() * 1e3;
     match r {
         Ok(cand) => {
@@ -73,9 +84,10 @@ fn row(i: usize, c: &[u8]) -> String {
                 let _ = std::fs::write(format!("{dir}/{i}.cand.dxil"), &cand.shader.dxil);
                 let _ = std::fs::write(format!("{dir}/{i}.ref.dxil"), &reference.dxil);
             }
-            let mut diff = interface_diff(&reference, &cand.shader).join(";");
+            let mut diff = interface_diff(reference, &cand.shader).join(";");
+            diff = format!("{diff} t2:{nt2} fn:{}", cand.emit.discharged);
             if cand.emit.native_isa_semantic > 0 {
-                diff = format!("{diff} native-isa:{}", cand.emit.native_isa_semantic);
+                diff = format!("{diff} native-isa:{} {:?}", cand.emit.native_isa_semantic, cand.emit.native_isa_ops);
             }
             if let Some(d) = take_last_diff() {
                 diff = format!("{diff} INTERP-DIFF {}", d.chars().take(400).collect::<String>());
