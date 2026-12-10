@@ -9585,9 +9585,7 @@ impl Host {
         };
         crate::submitzones::count(crate::submitzones::Count::Copies, copies.len() as u64);
         crate::submitzones::count(crate::submitzones::Count::CopyBytes, copies.iter().map(|c| c.len).sum());
-        for c in copies {
-            crate::submitzones::count_class(c.class as usize, c.len);
-        }
+        crate::submitzones::count_classes(copies.iter().map(|c| (c.class as usize, c.len)));
         let runs_timer = crate::submitzones::part(crate::submitzones::Part::CopyRuns);
         let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
         drop(runs_timer);
