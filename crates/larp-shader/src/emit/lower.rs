@@ -4352,6 +4352,15 @@ impl<'a> Lower<'a> {
         self.exported[b] || self.has_done_export(b)
     }
 
+    /// In block `b`, which has the pixel program's last export, the export whose EXEC is
+    /// the valid mask: the last one up to it with `vm` set (RDNA2 ISA 11.2.1), else the
+    /// last export itself (a program that sets no valid mask in that block).
+    fn valid_mask_export(&self, b: usize) -> Option<usize> {
+        let export = |k: usize| self.exports.get(&(b, k));
+        let done = (0..self.x.p.blocks[b].insts.len()).rev().find(|&k| export(k).is_some_and(|e| e.done))?;
+        Some((0..=done).rev().find(|&k| export(k).is_some_and(|e| e.valid_mask)).unwrap_or(done))
+    }
+
     fn has_done_export(&self, b: usize) -> bool {
         (0..self.x.p.blocks[b].insts.len())
             .any(|i| self.exports.get(&(b, i)).is_some_and(|e| e.done))
@@ -13882,8 +13891,19 @@ impl<'a> Lower<'a> {
                 let h = 2 * attribute.channel + u8::from(attribute.high);
                 let c = self.cur;
                 if name == "v_interp_p1ll_f16" {
-                    // An f32 result from 16-bit vertex values.
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    // An f32 result from 16-bit vertex values, omod then clamp applied.
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let Fields::Valu(v) = &inst.fields else {
+                        unreachable!()
+                    };
+                    if v.omod != 0 {
+                        let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod)];
+                        let k = self.s.m.f32(factor.to_bits());
+                        f = self.s.m.bin(c, Bin::Mul, f, k);
+                    }
+                    if v.clamp {
+                        f = self.unary(7, f);
+                    }
                     self.as_int(f)
                 } else if f16 {
                     // omod, then clamp, before the one rounding to 16 bits (as
@@ -15628,23 +15648,23 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard
             && !mesh
         {
-            // Also a pixel's export before its last one under the EXEC of the last one: the
-            // lanes outside that EXEC are discarded, which the last one does as well (killed
-            // lanes that went on with their quad, [`crate::structure::live_quad_sources`],
-            // get to them).
-            let before_done = || {
-                (i + 1..self.x.p.blocks[b].insts.len()).any(|k| {
-                    self.exports.get(&(b, k)).is_some_and(|d| d.done)
-                        && self.x.st.guards[b][k] == self.x.st.guards[b][i]
-                })
-            };
-            if !(self.s.pixel && (e.done || before_done())) {
+            // A pixel's export under the EXEC of the valid-mask export: the lanes outside
+            // that EXEC are discarded, which every such export does (killed lanes that went
+            // on with their quad, [`crate::structure::live_quad_sources`], get to them).
+            let mask = if self.s.pixel { self.valid_mask_export(b) } else { None };
+            let discards = mask.is_some_and(|k| self.x.st.guards[b][k] == self.x.st.guards[b][i]);
+            // The last export, without `vm`, under another EXEC that writes nothing: it
+            // changes no pixel's data and leaves the valid mask as it was.
+            let writes_nothing = e.target == Target::Null || e.values.iter().all(Option::is_none);
+            if !discards && !(self.s.pixel && e.done && !e.valid_mask && writes_nothing) {
                 return Err("a conditional export");
             }
-            let t = self.s.m.bool(true);
-            let kill = self.s.m.bin(c, Bin::Xor, g, t);
-            self.s
-                .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+            if discards {
+                let t = self.s.m.bool(true);
+                let kill = self.s.m.bin(c, Bin::Xor, g, t);
+                self.s
+                    .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+            }
         }
         if mesh && e.target == Target::Primitive {
             return self.emit_indices(e, guard);
@@ -17804,6 +17824,11 @@ mod int_image_load_tests {
             !names.iter().any(|n| n == "dx.op.discard"),
             "a done export without vm discards pixels: {names:?}"
         );
+        // With vm on the done export, its EXEC is the valid mask: the lanes outside it go.
+        let mut with_vm = words;
+        with_vm[3] |= 1 << 12;
+        let names = dxil_names(&lower_ps_words(&with_vm, false).expect("lower"));
+        assert!(names.iter().any(|n| n == "dx.op.discard"), "{names:?}");
     }
 
     #[test]

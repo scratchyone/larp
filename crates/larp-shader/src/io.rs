@@ -7,9 +7,10 @@
 //! barycentrics; `v_interp_mov` reads one vertex's value. After the 32-bit
 //! export patch ([`NativeProgram::patched_code`]) exports carry plain
 //! 32-bit values: `mrt<n>` is render target n, `mrtz` depth, stencil and
-//! sample mask, `null` nothing. A lane whose EXEC bit is clear at the
-//! export that ends the program (`done`) is discarded: that export's guard
-//! after structurisation.
+//! sample mask, `null` nothing. A lane whose EXEC bit is clear at the last
+//! export with `vm` set is discarded (RDNA2 ISA 11.2.1: that export's EXEC
+//! is the valid mask; `done` only marks the last export): that export's
+//! guard after structurisation.
 //!
 //! Vertex shaders that run as the hardware VS get the vertex id in v0, the
 //! primitive id in v2 and the instance id in v3; the fetch shader loads
@@ -176,8 +177,10 @@ pub struct Export {
     pub values: [Option<Value>; 4],
     /// Two f16 values per dword.
     pub compressed: bool,
-    /// The program's last export (for pixels: kills the lanes not in EXEC).
+    /// The program's last export.
     pub done: bool,
+    /// `vm`: for pixels, EXEC is the valid mask (the last one sent counts).
+    pub valid_mask: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -425,7 +428,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                     src,
                     compr,
                     done,
-                    ..
+                    vm,
                 } => {
                     let target = match *target {
                         t @ 0..=7 => Target::Color(t),
@@ -458,6 +461,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                         values,
                         compressed: *compr,
                         done: *done,
+                        valid_mask: *vm,
                     });
                 }
                 _ => {}
@@ -639,7 +643,9 @@ impl Halves<'_> {
     /// `acc`, the barycentric `j`, and attribute `attr`: every first half
     /// must read the same attribute channel. With j and every first half's
     /// i loaded as one kind's, the pair interpolates with that kind;
-    /// otherwise each half evaluates on its own (`Interp::Weighted`).
+    /// otherwise each half evaluates on its own (`Interp::Weighted`), as it
+    /// does when a 16-bit first half has modifiers (neg, abs, clamp, omod
+    /// change its f32 result, which one host interpolation cannot carry).
     fn pair(
         &self,
         attr: &Operand,
@@ -666,7 +672,12 @@ impl Halves<'_> {
                     ..
                 } if inst.name() == "v_interp_p1_f32" => (*attr, inst.read(Reg::V(*reg))),
                 Fields::Valu(v) if inst.name() == "v_interp_p1ll_f16" => match v.src.get(1) {
-                    Some(&Operand::Vector { reg, .. }) => (v.src[0], inst.read(Reg::V(reg))),
+                    Some(&Operand::Vector { reg, .. }) => {
+                        if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
+                            kind = None;
+                        }
+                        (v.src[0], inst.read(Reg::V(reg)))
+                    }
                     _ => return Err("an interpolation without its first half"),
                 },
                 _ => return Err("an interpolation without its first half"),
