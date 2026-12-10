@@ -21788,6 +21788,8 @@ pub(crate) mod pix_test_support {
             direct_deferred: Mutex::default(),
             had_barriers: std::sync::atomic::AtomicBool::new(false),
             last_globals: Mutex::default(),
+            hdr_scene: std::sync::atomic::AtomicUsize::new(0),
+            hdr_read: std::sync::atomic::AtomicUsize::new(0),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
