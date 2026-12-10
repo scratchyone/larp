@@ -1096,7 +1096,7 @@ mod tests {
             Run {
                 queue: 0,
                 list: "layer: copies back behind the lists",
-                stretches: vec![own("layer: copies back behind the lists", 1_000, 2_000)],
+                stretches: vec![own("layer: copies back behind the lists", 500, 1_000)],
             },
             Run {
                 queue: 0,
