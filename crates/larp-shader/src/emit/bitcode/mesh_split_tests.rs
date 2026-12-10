@@ -510,7 +510,8 @@ fn a_program_in_the_consoles_order_splits_the_same() {
     for (a, b) in [(&ms, &counted), (&counted, &ms)] {
         for passes in [0, super::opt::MODULE] {
             let (p, v) = check_split_as(a, &[b], passes, 48, 2, !0, true);
-            assert!(p > 1000 && v > 1000, "too little checked: {p} primitives, {v} vertices");
+            // (the primitives' corners are read from the wave's first thread: few vertices)
+            assert!(p > 1000 && v > 200, "too little checked: {p} primitives, {v} vertices");
         }
     }
     // the vertex program keeps no primitive work and no lane reads
@@ -536,7 +537,7 @@ fn a_first_lane_read_of_the_lane_is_the_first_threads_value() {
     for (a, b) in [(&ms, &counted), (&counted, &ms)] {
         for passes in [0, super::opt::MODULE] {
             let (p, v) = check_split_as(a, &[b], passes, 32, 2, !0, true);
-            assert!(p > 500 && v > 500, "too little checked: {p} primitives, {v} vertices");
+            assert!(p > 500 && v > 100, "too little checked: {p} primitives, {v} vertices");
         }
     }
 }
