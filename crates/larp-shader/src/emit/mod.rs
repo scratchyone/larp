@@ -246,38 +246,37 @@ pub fn loop_report() -> bool {
 ///   result is in [0, 1] and never NaN; `max(x, +0.0)` with its signed-zero
 ///   fixup reads NaN, -0.0 and +0.0 alike).
 ///
+/// `LARP_SHADER_PASSES` then edits that set by name (`+name`, `-name`,
+/// `all`, `module`, `none`; the names are `bitcode::compiler::registry`'s:
+/// `LARP_SHADER_PASSES=-hoist,-cfg`). A word that names no pass is left
+/// out.
+///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
-pub fn shader_opt() -> u32 {
-    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+pub fn shader_opt() -> u64 {
+    static PASSES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| {
-        let passes = parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref());
-        if root_cbv_requested(std::env::var("LARP_OPT_ROOT_CBV").ok().as_deref()) {
-            passes | bitcode::opt::ROOT_CBV
-        } else {
-            passes
-        }
+        let bits = parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref())
+            | bitcode::compiler::registry::opt_ins(|name| std::env::var(name).ok());
+        apply_shader_passes(bits, std::env::var("LARP_SHADER_PASSES").ok().as_deref())
     })
 }
 
-/// Whether `LARP_OPT_ROOT_CBV`'s value turns on [`bitcode::opt::ROOT_CBV`]:
-/// `1`, `on` or `true` (trimmed); off when unset or anything else.
-fn root_cbv_requested(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+/// `bits` edited by `LARP_SHADER_PASSES`'s value.
+fn apply_shader_passes(bits: u64, spec: Option<&str>) -> u64 {
+    spec.map_or(bits, |spec| bitcode::compiler::registry::apply(bits, spec).0)
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
+/// `LARP_SHADER_OPT`'s value; every default pass when it is unset or
 /// unreadable.
-fn parse_shader_opt(value: Option<&str>) -> u32 {
+fn parse_shader_opt(value: Option<&str>) -> u64 {
     let parsed = value
         .map(str::trim)
         .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            Some(hex) => u64::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::KNOWN)
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,

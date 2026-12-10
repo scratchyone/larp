@@ -105,113 +105,113 @@ use crate::emit::shader::{
 };
 
 /// Dead-code elimination.
-pub const DEAD: u32 = 1;
+pub const DEAD: u64 = 1;
 /// Constants folded, identities removed.
-pub const FOLD: u32 = 2;
+pub const FOLD: u64 = 2;
 /// One instruction for one value.
-pub const REUSE: u32 = 4;
+pub const REUSE: u64 = 4;
 /// What a branch taken says about its condition.
-pub const FACTS: u32 = 8;
+pub const FACTS: u64 = 8;
 /// One read for one place within a block, while nothing is stored.
-pub const LOADS: u32 = 16;
+pub const LOADS: u64 = 16;
 /// One read for one place of a buffer the program cannot change, over the
 /// blocks above it.
-pub const FIXED: u32 = 64;
+pub const FIXED: u64 = 64;
 /// Merges contiguous intra-block scalar `rawBufferLoad.f32` calls into wide loads.
-pub const COALESCE: u32 = 128;
+pub const COALESCE: u64 = 128;
 /// Carries of adds that cannot wrap, and clamped shifted offsets as one
 /// clamp and an add (after [`COALESCE`], whose patterns they are).
-pub const WRAP: u32 = 256;
+pub const WRAP: u64 = 256;
 
 /// How deep [`WRAP`] follows operands for an upper bound.
 const WRAP_DEPTH: u32 = 8;
 /// Eliminates or narrows provably redundant `v_mul_legacy_f32` zero-guards.
-pub const FINITE_MUL: u32 = 512;
+pub const FINITE_MUL: u64 = 512;
 /// One instruction for a value several blocks compute, in the block above
 /// them all.
-pub const HOIST: u32 = 1024;
+pub const HOIST: u64 = 1024;
 /// With [`FOLD`]: comparisons keyed in one canonical operand order (for
 /// [`REUSE`] and [`FACTS`]), `i32` loop joins of float bits retyped to
 /// `f32`, guards a value's every reader already implies unwrapped
 /// (`guarded_facts`), and empty or one-way blocks folded into their
 /// neighbours ([`Module::simplify_cfg`]); larp#781.
-pub const CFG: u32 = 2048;
+pub const CFG: u64 = 2048;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
-pub const FIRST: u32 = 32;
+pub const FIRST: u64 = 32;
 /// Wave64-to-Wave32 barrier reduction: skips split-wave LDS barriers where
 /// neither a prior read nor a conflicting write occurred since the last kept
 /// barrier, batches independent intra-block half-wave exchanges into a single
 /// barrier with ping-pong double-buffered LDS slots, and merges adjacent
 /// barriers with no intervening memory operations.
-pub const WAVE_BARRIERS: u32 = 4096;
+pub const WAVE_BARRIERS: u64 = 4096;
 /// Lowers RNE `f16_bits_nearest` via `dx.op.legacyF32ToF16` after exact f32
 /// RNE rounding (`(|f| + c) - c`), with exact overflow and NaN-payload selects.
-pub const F16_HW_NEAREST: u32 = 8192;
+pub const F16_HW_NEAREST: u64 = 8192;
 /// Bitwise/fcmp algebraic identities in `FOLD` and transitive `-0.0`-sink
 /// propagation in `FINITE_MUL`.
-pub const BIT_ALG: u32 = 16384;
+pub const BIT_ALG: u64 = 16384;
 /// Lowers `v_bfe_u32`/`v_bfe_i32` and `s_bfe_u32`/`s_bfe_i32` directly to
 /// native DXIL `dx.op.tertiary.i32` `Ubfe` (52) / `Ibfe` (51).
-pub const NATIVE_BFE: u32 = 32768;
+pub const NATIVE_BFE: u64 = 32768;
 /// Lowers hot scalar and packed FP16 & I16 shader operations to native SM 6.2+
 /// `half` and `i16` DXIL (`Native16BitOps`) when supported by the host GPU.
-pub const NATIVE_16BIT: u32 = 65536;
+pub const NATIVE_16BIT: u64 = 65536;
 /// Unified bitcast-carrier (`Phi` + `Select`) retyping in both directions
 /// (`i32 <-> f32`, `i16 <-> f16`), `rawBufferLoad.f32` -> `.i32` retyping when
 /// all extracted lanes are integer-bitcast, `Select` boolean/negated-condition
 /// canonicalization, and single-use `lshr + and` -> `Ubfe` fusion.
-pub const BITCAST_CARRIERS: u32 = 131072;
+pub const BITCAST_CARRIERS: u64 = 131072;
 /// Exact min-cut bitcast-carrier (`Phi` + `Select` + `WaveReadLane*`) retyping,
 /// cost-based `rawBufferLoad.f32` -> `.i32` retyping, and float bit-pattern
 /// folding (`isnan`/`ord`/`FAbs`/`|x|==0`).
-pub const MINCUT_RETYPE: u32 = 262144;
+pub const MINCUT_RETYPE: u64 = 262144;
 /// Deep guarded-demand (`i1` select/or/xor + `Phi` branch edges), native DXIL
 /// fusion (`FMad`/`IMad`/`IMin`/`IMax`/`UMin`/`UMax`/`Ubfe`/`Ibfe`/`Bfi`),
 /// shared-condition nested-select merging, exact `fneg`/`icmp(select)` folds,
 /// pure `waveGetLaneIndex`, and `-0.0` sink refinements.
-pub const GUARDED_FUSE: u32 = 524288;
+pub const GUARDED_FUSE: u64 = 524288;
 /// Hot Mesh + Pixel shader optimizations: `quadReadLaneAt`/`quadOp` min-cut
 /// bitcast-carrier retyping, constant-index `createHandleFromHeap` & pure float
 /// DXIL op hoisting, pure `isHelperLane`, `FAbs`-aware & loop-`Phi` fixpoint
 /// `FMax`/`FMin` signed-zero fixup elimination, `fcmp(select)` & integer
 /// `add(add(x,c1),c2)` folding, and `rawBufferLoad.i32` coalescing.
-pub const MS_PS_HOT: u32 = 1_048_576;
+pub const MS_PS_HOT: u64 = 1_048_576;
 /// Hot Compute shader optimizations: `SLOT_MEMORY` page-table `fixed_read` GVN
 /// & `SLOT_SHIFTS`/`SLOT_MEMORY` hoisting, exact `lshr(or/xor/and/add)` &
 /// 64-bit zero-extended shift narrowing, `urem`/`udiv` power-of-two & `UMin`
 /// range folds, `Saturate(FMax/FMin(x, x))` & non-NaN `FMax/FMin(x, x)` folds,
 /// and cold-branch sinking of single-target-only pure instructions.
-pub const CS_HOT: u32 = 2_097_152;
+pub const CS_HOT: u64 = 2_097_152;
 /// Structural Mega-Mesh + Pixel PSO optimizations: 64-bit packed equality
 /// narrowing, zombie waterfall-loop elimination, loop-invariant code motion,
 /// phi-aware CFG simplification & tiny pure-ALU if-conversion, non-speculative
 /// anticipable read-only SRV load hoisting, `select` branch fact learning,
 /// `legacy_mul` constant-factor guard narrowing, and dominator-tree late
 /// sinking.
-pub const MESH_PSO_OPT: u32 = 4_194_304;
+pub const MESH_PSO_OPT: u64 = 4_194_304;
 /// Mesh + Pixel register pressure: after every other pass, cheap integer
 /// values (adds, shifts, masks, clamps), pixel inputs and thread indices a
 /// dominating block made for uses in later blocks are made again at those
 /// uses when at most one of the leaves they are made of is not already live
 /// there, so no program point holds more values than before
 /// (`msps::remat_cheap_values`).
-pub const MS_PS_REMAT: u32 = 8_388_608;
+pub const MS_PS_REMAT: u64 = 8_388_608;
 /// Mesh + Pixel lane reads of uniform values: `waveReadLaneFirst`,
 /// `waveReadLaneAt`, `quadReadLaneAt` and `quadOp` of a value every lane
 /// (helper lanes included) computes the same (constants, constant buffers,
 /// the group, and reads of views nothing in the draw writes at such places)
 /// are that value ([`Module::eliminate_uniform_wave_reads`] in its graphics
 /// form).
-pub const MS_PS_UNIFORM: u32 = 16_777_216;
+pub const MS_PS_UNIFORM: u64 = 16_777_216;
 /// With [`CS_HOT`]: a dominated `rawBufferLoad` of a place a dominating read
 /// of the same `(handle, base, shift)` stops just short of (at most 16 bytes
 /// from that read's first dword) is answered by widening the dominating
 /// read's mask, where [`CS_HOT`]'s forwarding needs it to cover the place
 /// already ([`Module::forward_overlapping_raw_loads`]).
-pub const WIDEN_LOADS: u32 = 33_554_432;
+pub const WIDEN_LOADS: u64 = 33_554_432;
 /// Mesh output counts: a mesh program declares the vertex and primitive
 /// counts its allocation request asks for (`s_sendmsg` GS_ALLOC_REQ) instead
 /// of its maxima, where every thread of the group computes that request the
@@ -219,14 +219,14 @@ pub const WIDEN_LOADS: u32 = 33_554_432;
 /// (read after a group barrier); output writes past the counts are skipped
 /// and the prologue culls only the primitives declared (`mesh_counts`). Runs on the module as the
 /// lowering made it, before the other passes.
-pub const MESH_COUNTS: u32 = 67_108_864;
+pub const MESH_COUNTS: u64 = 67_108_864;
 /// Title memory read field by field (`pages`): with low bits of an address
 /// known zero (an aligned node), the page numbers and carries of its fields'
 /// addresses are those of one address, so their directory lookups and
 /// handles are one value, reads that cannot cross a page skip the crossing
 /// paths, and a page fault noted again under the same condition is noted
 /// once.
-pub const PAGES: u32 = 134_217_728;
+pub const PAGES: u64 = 134_217_728;
 /// Not a pass over the module, and in neither [`MODULE`] nor [`ALL`]: the
 /// lowering reads a table's constant view at offsets its code fixes through
 /// a root constant buffer view (`b<SLOT_TABLE_CBVS + k>`, the view of
@@ -234,18 +234,18 @@ pub const PAGES: u32 = 134_217_728;
 /// its bytes, so the host's driver can give them as constant operands. Opt-in
 /// (`LARP_OPT_ROOT_CBV=1`, [`crate::emit::shader_opt`]): the host binds the
 /// same bytes the raw loads read.
-pub const ROOT_CBV: u32 = 268_435_456;
+pub const ROOT_CBV: u64 = 268_435_456;
 /// Group barriers keep their UAV fence only where it orders a UAV access
 /// before them against one after them ([`Module::narrow_barrier_fences`]):
 /// elsewhere the barrier is the sync with the group-memory fence alone.
-pub const BARRIER_FENCES: u32 = 536_870_912;
+pub const BARRIER_FENCES: u64 = 536_870_912;
 /// [`FINITE_MUL`] facts beyond arithmetic: a depth comparison's result
 /// (`sampleCmp*`, channel 0) is in `[0.0, 1.0]` and never NaN, and
 /// `max(x, +0.0)` with its signed-zero fixup maps NaN, `-0.0` and `+0.0` in
 /// `x` to `+0.0`.
-pub const FINITE_SRC: u32 = 1_073_741_824;
+pub const FINITE_SRC: u64 = 1_073_741_824;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD
+pub const MODULE: u64 = DEAD
     | FOLD
     | REUSE
     | FACTS
@@ -271,8 +271,13 @@ pub const MODULE: u32 = DEAD
     | PAGES
     | BARRIER_FENCES
     | FINITE_SRC;
-/// Every pass.
-pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
+/// Every pass on by default.
+pub const ALL: u64 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
+/// The opt-in passes: off by default, each on with its `LARP_OPT_*` switch
+/// (`compiler::registry`), `LARP_SHADER_PASSES` or `LARP_SHADER_OPT`.
+pub const OPT_IN: u64 = ROOT_CBV;
+/// Every pass `LARP_SHADER_OPT` can name.
+pub const KNOWN: u64 = ALL | OPT_IN;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -547,14 +552,7 @@ enum Moved {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
-    /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
-    /// Immediate dominator per block (`usize::MAX` for unreachable blocks).
-    idom: Vec<usize>,
-}
+use super::compiler::analysis::{DefUse, DomTree as Tree};
 
 fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
     if a >= idom.len() || b >= idom.len() || idom[a] == usize::MAX || idom[b] == usize::MAX {
@@ -744,8 +742,14 @@ pub(super) fn effect(f: &Func) -> Effect {
 }
 
 impl Module {
-    /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
-    pub(crate) fn optimise(&mut self, passes: u32) {
+    /// Runs the clean-up passes named in `passes` ([`ALL`]: every one),
+    /// through the pass pipeline (`compiler::manager::STANDARD`).
+    pub(crate) fn optimise(&mut self, passes: u64) {
+        super::compiler::PassManager::new(passes).run(self);
+    }
+
+    /// The pipeline's first step: every pass before the barrier clean-up.
+    pub(super) fn optimise_front(&mut self, passes: u64) {
         let guarded_fuse = passes & GUARDED_FUSE != 0;
         let ms_ps_hot = passes & MS_PS_HOT != 0;
         let cs_hot = passes & CS_HOT != 0;
@@ -999,27 +1003,19 @@ impl Module {
                 self.merge(passes);
             }
         }
-        if passes & BARRIER_FENCES != 0 {
-            self.narrow_barrier_fences();
-        }
-        if passes & WAVE_BARRIERS != 0 {
-            if cs_hot {
-                self.eliminate_redundant_tgsm_barriers();
-            }
-            self.merge_adjacent_barriers();
-        }
-        if passes & DEAD != 0 {
-            self.drop_dead();
-        }
-        if mesh_pso_opt {
-            self.narrow_raw_load_masks();
-            self.sink_dominator_tree(guarded_fuse, ms_ps_hot);
-        } else if cs_hot {
-            self.sink_single_branch();
-        }
-        if self.is_mesh_or_pixel && passes & MS_PS_REMAT != 0 && self.remat_cheap_values() {
+    }
+
+    /// [`MS_PS_REMAT`] and the clean-up after it (`compiler::manager`).
+    pub(super) fn remat_and_drop_dead(&mut self) {
+        if self.remat_cheap_values() {
             self.drop_dead_insts();
         }
+    }
+
+    /// [`MESH_PSO_OPT`]'s last passes (`compiler::manager`).
+    pub(super) fn narrow_raw_load_masks_and_sink(&mut self, guarded_fuse: bool, ms_ps_hot: bool) {
+        self.narrow_raw_load_masks();
+        self.sink_dominator_tree(guarded_fuse, ms_ps_hot);
     }
 
     /// Per function: what a call of it does.
@@ -1071,83 +1067,7 @@ impl Module {
     }
 
     fn dominator_tree(&self) -> Tree {
-        let n = self.blocks.len();
-        let succs = |b: usize| successors(self.blocks[b].term);
-        // Reverse postorder, as `write` lays the blocks out.
-        let mut seen = vec![false; n];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            top.1 += 1;
-            match succs(b).get(k) {
-                Some(&s) if !seen[s] => {
-                    seen[s] = true;
-                    stack.push((s, 0));
-                }
-                Some(_) => {}
-                None => {
-                    post.push(b);
-                    stack.pop();
-                }
-            }
-        }
-        post.reverse();
-        let order = post;
-        let mut number = vec![usize::MAX; n];
-        for (k, &b) in order.iter().enumerate() {
-            number[b] = k;
-        }
-        let mut preds = vec![Vec::new(); n];
-        for &b in &order {
-            for &s in succs(b).iter() {
-                preds[s].push(b);
-            }
-        }
-        // Immediate dominators (Cooper, Harvey and Kennedy's iteration).
-        let mut idom = vec![usize::MAX; n];
-        idom[0] = 0;
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &b in &order[1..] {
-                let mut new = usize::MAX;
-                for &p in &preds[b] {
-                    if idom[p] == usize::MAX {
-                        continue;
-                    }
-                    if new == usize::MAX {
-                        new = p;
-                        continue;
-                    }
-                    let (mut x, mut y) = (p, new);
-                    while x != y {
-                        while number[x] > number[y] {
-                            x = idom[x];
-                        }
-                        while number[y] > number[x] {
-                            y = idom[y];
-                        }
-                    }
-                    new = x;
-                }
-                if idom[b] != new {
-                    idom[b] = new;
-                    changed = true;
-                }
-            }
-        }
-        let mut children = vec![Vec::new(); n];
-        for &b in &order[1..] {
-            children[idom[b]].push(b);
-        }
-        Tree {
-            order,
-            children,
-            preds,
-            idom,
-        }
+        Tree::compute(self)
     }
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
@@ -3415,7 +3335,7 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    fn merge(&mut self, passes: u64) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -7099,8 +7019,15 @@ impl Module {
     /// they read, transitively; empties unreachable blocks and returns
     /// reachability (leaving function/table cleanup to [`Self::drop_dead`]).
     fn drop_dead_insts(&mut self) -> Vec<bool> {
-        let effects = self.effects();
         let reached = self.reached();
+        self.drop_dead_insts_in(&reached);
+        reached
+    }
+
+    /// [`Self::drop_dead_insts`] with the blocks reached from the entry
+    /// given.
+    fn drop_dead_insts_in(&mut self, reached: &[bool]) {
+        let effects = self.effects();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
@@ -7138,14 +7065,21 @@ impl Module {
                 blk.phis.clear();
             }
         }
-        reached
     }
 
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
-        self.drop_dead_insts();
+    #[cfg(test)]
+    pub(super) fn drop_dead(&mut self) {
+        let reached = self.reached();
+        self.drop_dead_in(&reached);
+    }
+
+    /// [`DEAD`] with the blocks reached from the entry given
+    /// (`compiler::manager`).
+    pub(super) fn drop_dead_in(&mut self, reached: &[bool]) {
+        self.drop_dead_insts_in(reached);
         self.drop_unused_functions();
         self.drop_unused_tables();
     }
@@ -7796,7 +7730,7 @@ impl Module {
     /// same `(handle, base, shift, clamped)` with no intervening aliasing write.
     /// Eliminates redundant narrower loads (e.g. a `mask=3` load at `+20` after a
     /// dominating `mask=15` load at `+16`) and restores downstream GVN.
-    fn forward_overlapping_raw_loads(&mut self, passes: u32) -> bool {
+    fn forward_overlapping_raw_loads(&mut self, passes: u64) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -10568,24 +10502,29 @@ impl Module {
     /// 2. Leading barrier before disjoint LDS stores (`B1(9) -> stores(W) -> B2`)
     ///    when every backward path from `B1` reaches entry or another `barrier(>=9)`
     ///    before any LDS load/store/atomic overlapping `W` or any UAV write.
-    fn eliminate_redundant_tgsm_barriers(&mut self) -> bool {
+    #[cfg(test)]
+    pub(super) fn eliminate_redundant_tgsm_barriers(&mut self) -> bool {
+        let cfg = super::compiler::analysis::Cfg::compute(self);
+        self.eliminate_redundant_tgsm_barriers_in(&cfg.preds)
+    }
+
+    /// Whether the module declares `dx.op.barrier`.
+    pub(super) fn has_barrier_function(&self) -> bool {
+        self.funcs.iter().any(|f| f.name == "dx.op.barrier")
+    }
+
+    /// [`Self::eliminate_redundant_tgsm_barriers`] over the blocks'
+    /// predecessors (`Cfg::preds`: a block twice for a branch with both
+    /// targets the same; the backward walk visits each once).
+    pub(super) fn eliminate_redundant_tgsm_barriers_in(&mut self, preds: &[Vec<usize>]) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let has_bar = self.funcs.iter().any(|f| f.name == "dx.op.barrier");
-        if !has_bar {
+        if !self.has_barrier_function() {
             return false;
         }
 
         let n = self.blocks.len();
-        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for b in 0..n {
-            for &s in successors(self.blocks[b].term).iter() {
-                if s < n && !preds[s].contains(&b) {
-                    preds[s].push(b);
-                }
-            }
-        }
 
         let bar_mode = |m: &Self, id: u32| -> Option<u32> {
             let Op::Call(f, ref args) = m.insts[id as usize].op else {
@@ -10807,7 +10746,7 @@ impl Module {
     /// Merges adjacent `dx.op.barrier` calls within a basic block when no
     /// memory operation or non-pure call occurs between them, OR-ing their
     /// barrier mode flags.
-    fn merge_adjacent_barriers(&mut self) -> bool {
+    pub(super) fn merge_adjacent_barriers(&mut self) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -10880,7 +10819,7 @@ impl Module {
     /// after `a` is entry-dirty, so in `K'`, and the last of `K'` before `b`
     /// is exit-dirty. Barriers run uniformly over the group, so the pairs
     /// split between two threads at one barrier are such paths too.
-    fn narrow_barrier_fences(&mut self) -> bool {
+    pub(super) fn narrow_barrier_fences(&mut self) -> bool {
         const SYNC: u32 = 1;
         const UAV_GLOBAL: u32 = 2;
         const UAV_GROUP: u32 = 4;
@@ -11034,38 +10973,26 @@ impl Module {
     /// single-predecessor successor when every use of the instruction lies inside
     /// that successor. Avoids executing cold-path math (such as `urem _, 4095`
     /// for VA page-fault logging) on the hot branch.
-    fn sink_single_branch(&mut self) -> bool {
+    #[cfg(test)]
+    pub(super) fn sink_single_branch(&mut self) -> bool {
+        if self.blocks.len() < 2 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let edges_in = super::compiler::analysis::Cfg::compute(self).edges_in();
+        let uses = DefUse::compute(self);
+        self.sink_single_branch_in(&tree, &edges_in, &uses)
+    }
+
+    /// [`Self::sink_single_branch`] with the dominator tree, each block's
+    /// incoming edges (the entry's one more) and the def-use chains given
+    /// (`compiler::manager`).
+    pub(super) fn sink_single_branch_in(&mut self, tree: &Tree, pred_count: &[u32], uses: &DefUse) -> bool {
         let n_blocks = self.blocks.len();
         if n_blocks < 2 {
             return false;
         }
         let effects = self.effects_with_lane_id(true, true);
-        let tree = self.dominator_tree();
-        let mut pred_count = vec![0u32; n_blocks];
-        pred_count[0] = 1;
-        for blk in &self.blocks {
-            match blk.term {
-                Some(Term::Br(s)) => pred_count[s] += 1,
-                Some(Term::CondBr(_, t, f)) => {
-                    pred_count[t] += 1;
-                    pred_count[f] += 1;
-                }
-                _ => {}
-            }
-        }
-        let mut total_uses = vec![0u32; self.insts.len()];
-        for blk in &self.blocks {
-            for &id in blk.phis.iter().chain(&blk.body) {
-                for_each_operand(&self.insts[id as usize].op, |v| {
-                    if let V::Inst(u) = v {
-                        total_uses[u as usize] += 1;
-                    }
-                });
-            }
-            if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term {
-                total_uses[c as usize] += 1;
-            }
-        }
         let mut changed = false;
         for &b in &tree.order {
             let Some(Term::CondBr(cond, t, f)) = self.blocks[b].term else {
@@ -11111,8 +11038,8 @@ impl Module {
                 let mut kept: Vec<u32> = Vec::with_capacity(self.blocks[b].body.len());
                 for &id in self.blocks[b].body.iter().rev() {
                     let sinkable = V::Inst(id) != cond
-                        && total_uses[id as usize] > 0
-                        && uses_in_target.get(&id).copied().unwrap_or(0) == total_uses[id as usize]
+                        && uses.use_count(id) > 0
+                        && uses_in_target.get(&id).copied().unwrap_or(0) == uses.use_count(id)
                         && match &self.insts[id as usize].op {
                             Op::Bin(op, _, rhs) => {
                                 if self.int_bits(self.insts[id as usize].ty).is_some()
@@ -12347,7 +12274,7 @@ mod tests {
             MINCUT_RETYPE, GUARDED_FUSE, MS_PS_HOT, CS_HOT, MESH_PSO_OPT, MS_PS_REMAT, MS_PS_UNIFORM,
             WIDEN_LOADS, MESH_COUNTS, PAGES, BARRIER_FENCES, FINITE_SRC,
         ];
-        let mut seen = 0u32;
+        let mut seen = 0u64;
         for bit in passes {
             assert_eq!(bit.count_ones(), 1, "{bit:#x} is not one bit");
             assert_eq!(seen & bit, 0, "{bit:#x} is taken twice");
@@ -13159,7 +13086,7 @@ mod finite_mul_tests {
     /// Runs `m` before and after `passes` over 512 made-up inputs (with
     /// [`emit_special_f32`] operands every pair of specials comes up) and
     /// asserts every run has the same effects.
-    fn assert_bit_exact(m: &mut Module, passes: u32) {
+    fn assert_bit_exact(m: &mut Module, passes: u64) {
         let before: Vec<_> = (0..512).map(|s| super::super::interp::run(m, s, 10_000)).collect();
         m.optimise(passes);
         for (seed, exp) in before.iter().enumerate() {
@@ -16285,7 +16212,7 @@ mod cfg_tests {
 
     #[test]
     fn barrier_fences_drop_the_uav_fence_where_it_orders_no_uav_pair() {
-        let build = |passes: u32| {
+        let build = |passes: u64| {
             let (mut k, e) = fence_kit();
             let (h_srv, h_uav) = (k.h_srv, k.h_uav);
             // B0: only a read-only view and group memory behind it: no UAV fence.

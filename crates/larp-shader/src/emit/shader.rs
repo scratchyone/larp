@@ -909,7 +909,25 @@ impl Shader {
         });
     }
 
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_passes(super::shader_opt() & super::bitcode::opt::MODULE)
+    }
+
+    /// What the clean-up reads of the program ([`Self::finish`]).
+    pub(crate) fn set_opt_context(&mut self) {
+        self.m.preserve_fp_contraction = self.mesh.is_some()
+            || self.geometry.is_some()
+            || (!self.pixel && self.threads.is_none())
+            || self
+                .outputs
+                .iter()
+                .any(|o| o.name == "SV_Position" || o.name.starts_with("SV_Depth"));
+        self.m.is_compute = self.threads.is_some();
+        self.m.is_mesh_or_pixel = self.mesh.is_some() || self.pixel;
+    }
+
+    /// [`Self::finish`] with the clean-up passes given (module bits).
+    pub(crate) fn finish_with_passes(mut self, passes: u64) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         if let Some(mesh) = self.mesh
@@ -930,16 +948,7 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        self.m.preserve_fp_contraction = self.mesh.is_some()
-            || self.geometry.is_some()
-            || (!self.pixel && self.threads.is_none())
-            || self
-                .outputs
-                .iter()
-                .any(|o| o.name == "SV_Position" || o.name.starts_with("SV_Depth"));
-        self.m.is_compute = self.threads.is_some();
-        self.m.is_mesh_or_pixel = self.mesh.is_some() || self.pixel;
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        self.set_opt_context();
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
