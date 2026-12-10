@@ -71,11 +71,26 @@ DIR (`wave::retarget`) applies the same rules on a lifted `Function`: flips `wav
 ballots to 32 bits, folds `if any(x) { if x {..} }` to `if x {..}`, and keeps an unused
 integer atomic of a wave count as the half count.
 
+## 2b. Barrier-free host wave numbering (`LARP_OPT_WAVE_NUMBER`, larp-shader)
+
+Half-local programs need each host wave to be exactly one console half in lane order.
+Today's `wave_base` gets that from an LDS counter: every thread zeroes it, **group barrier**,
+each wave's first lane adds 32. With `LARP_OPT_WAVE_NUMBER=1` (opt-in, bit 37) and a group of
+`n` host waves with `n` a power of two, nobody zeroes the counter: each wave's first lane
+adds 1 and the wave takes `(old mod n) * 32`. The `n` waves read `n` consecutive values
+`g, g+1, .., g+n-1` (mod 2^32) for whatever `g` the dword held, and those have `n` distinct
+residues mod `n` because `n` divides 2^32. So the waves get distinct numbers 0..n-1, every
+console thread runs exactly once, and the barrier is gone. Assumption: reading LDS that no
+one wrote yields some value (D3D leaves groupshared contents undefined at group start, not
+the read undefined behaviour); a driver that folded an atomic on undefined groupshared memory
+would break this. Needs a GPU check before it is on by default.
+
 ## 3. Assumptions (what the console leaves free)
 
 * `CommutativeAtomic`: different waves' atomics on one address take effect in no fixed order;
   an integer add/and/or/xor/min/max with unused return ends in the same memory for any split
   of a sum into parts (associative and commutative mod 2^32). No float atomics.
+* `UnzeroedCounter`: see 2b.
 * `AppendOrder`: a first-lane reservation per half reserves two runs of 32 instead of one of
   64. The set of slots over the dispatch is the same; which record sits where changes, as it
   already does between waves on the console. larp-shader's `wave_local` relies on the same.
