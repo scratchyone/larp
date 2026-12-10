@@ -39,7 +39,11 @@ fn part<'a>(container: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
 fn every_compute_program_has_a_node() {
     let out = std::env::var_os("LARP_NODE_OUT").map(std::path::PathBuf::from);
     for (name, kind, threads, wave64) in cases() {
+        // A console wave64 program on a host of 32-lane waves: the host
+        // program requires waves of 32 (the node's ranged wave size).
+        let was = super::lower::TEST_HOST_WAVE32.replace(wave64.then_some(true));
         let (shader, node) = programs::translate(&programs::program(kind, threads, wave64));
+        super::lower::TEST_HOST_WAVE32.set(was);
         let node = node.unwrap_or_else(|| panic!("{name}: no node"));
         assert!(part(&shader.dxil, b"PSV0").is_some(), "{name}: the compute container");
         assert!(part(&node, b"PSV0").is_none(), "{name}: a library has no PSV0");
@@ -48,6 +52,13 @@ fn every_compute_program_has_a_node() {
         let dxil = part(&node, b"DXIL").expect("DXIL");
         assert_eq!(u32::from_le_bytes(dxil[..4].try_into().unwrap()), 6 << 16 | 0x68, "{name}: lib_6_8");
         assert_eq!(part(&shader.dxil, b"SFI0"), part(&node, b"SFI0"), "{name}: the same features");
+        let psv = part(&shader.dxil, b"PSV0").unwrap();
+        // PSV0 runtime info (after its size word): the minimum wave lane
+        // count at byte 16.
+        let lanes = u32::from_le_bytes(psv[20..24].try_into().unwrap());
+        if wave64 {
+            assert_eq!(lanes, 32, "{name}: a host wave size of 32");
+        }
         if let Some(dir) = &out {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join(format!("{name}.cs.dxil")), &shader.dxil).unwrap();
