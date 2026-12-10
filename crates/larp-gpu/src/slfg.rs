@@ -993,6 +993,37 @@ fn dynamic_target() -> f32 {
     asked
 }
 
+/// Whether the frame's colour without the interface (`desc`, a texture of
+/// `crate::hudless`'s ring) is tagged as DLSS-G's `HUDLessColor` as it is,
+/// on a present whose back buffer is a plain copy of the shown texture
+/// (`whole` in `crate::host`): with the back buffer's `size` and `format`
+/// it is laid on the back buffer exactly as the shown texture is, so
+/// [`Hudless::record`]'s 4K pass, which decodes and encodes it again (PQ
+/// and both gamut matrices with HDR10 output) into a texture of its own,
+/// only makes a less exact copy of it. `LARP_SL_HUDLESS_COMPOSE=1` keeps
+/// that pass.
+pub(crate) fn hudless_as_is(desc: &D3D12_RESOURCE_DESC, size: [u32; 2], format: DXGI_FORMAT) -> bool {
+    static COMPOSE: OnceLock<bool> = OnceLock::new();
+    let compose = *COMPOSE.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_SL_HUDLESS_COMPOSE");
+        if on {
+            tracing::info!("Streamline: the colour without the interface is drawn into a texture of its own at every present (LARP_SL_HUDLESS_COMPOSE=1)");
+        }
+        on
+    });
+    !compose && laid_as_is(desc, size, format)
+}
+
+fn laid_as_is(desc: &D3D12_RESOURCE_DESC, size: [u32; 2], format: DXGI_FORMAT) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Width == u64::from(size[0])
+        && desc.Height == size[1]
+        && desc.DepthOrArraySize == 1
+        && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1
+        && desc.Format == format
+}
+
 /// The HUD-free picture in swap-chain coordinates. Each presenter list
 /// slot owns one and reuses it after its previous GPU submission finishes.
 #[derive(Default)]
@@ -1745,6 +1776,41 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_plain_texture_of_the_back_buffers_size_and_format_is_tagged_as_it_is() {
+        let size = [3840, 2160];
+        let format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        let ring = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 3840,
+            Height: 2160,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        assert!(laid_as_is(&ring, size, format));
+        assert!(laid_as_is(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..ring }, size, format), "a copy's");
+        let others = [
+            D3D12_RESOURCE_DESC { Width: 1920, ..ring },
+            D3D12_RESOURCE_DESC { Height: 2176, ..ring },
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..ring },
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R10G10B10A2_TYPELESS, ..ring },
+            D3D12_RESOURCE_DESC { MipLevels: 2, ..ring },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..ring },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..ring },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..ring },
+        ];
+        for other in others {
+            assert!(!laid_as_is(&other, size, format), "{other:?}");
+        }
+        let sdr = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..ring };
+        assert!(laid_as_is(&sdr, size, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!laid_as_is(&sdr, size, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
+    }
 
     #[test]
     fn the_dynamic_mode_is_limited_at_the_period_of_its_target() {
