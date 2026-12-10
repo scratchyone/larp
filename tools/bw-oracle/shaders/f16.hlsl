@@ -43,7 +43,8 @@ uint hw_nearest(uint x)
     if (a >= 0x477FF000u) return 0x7C00u | sg;
     uint e = max((int)(a & 0x7F800000u), (int)0x38800000u) + (13u << 23);
     float magic = asfloat(e);
-    float r = (asfloat(a) + magic) - magic;
+    precise float up = asfloat(a) + magic;
+    precise float r = up - magic;
     return (f32tof16(r) & 0x7FFFu) | sg;
 }
 
@@ -58,8 +59,8 @@ uint rne_from_rtz(uint x, uint n)
     float ax = asfloat(a);
     float lo = f16tof32(h);
     float hi = f16tof32(h + 1u);
-    float d1 = ax - lo;
-    float d2 = hi - ax;
+    precise float d1 = ax - lo;
+    precise float d2 = hi - ax;
     bool up = (d1 > d2) || (d1 == d2 && (h & 1u) != 0u);
     return (h + (up ? 1u : 0u)) | sg;
 }
