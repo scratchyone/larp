@@ -116,6 +116,10 @@ pub enum Rule {
     BarrierOp,
     /// `Kill` / `Region::Discard` as `dx.op.discard(true)`.
     DiscardOp,
+    /// f32 `Fma` as `dx.op.tertiary(FMad)`, exactly as the reference lowers `v_fma_f32`.
+    FmaAsReference,
+    /// `QuadAny` as the OR of the lane bit read across X, Y and the diagonal of the quad.
+    QuadOp,
     /// Resolved by the [`Env`] (memory, descriptors, inputs, exports, system values).
     EnvOp,
 }
@@ -1246,6 +1250,52 @@ impl<'b, 'm> Emitter<'b, 'm> {
                         other => Err(EmitError::Unsupported(other.to_owned())),
                     }
                 })
+            }
+            Op::Fma if s == Scalar::F32 => {
+                // The reference lowers v_fma_f32 (and fmaak/fmamk) as dx.op fmad; the same
+                // here keeps the two bit-identical (T1, lower.rs's shortcut).
+                need(3)?;
+                self.rule(Rule::FmaAsReference);
+                each!(|me: &mut Self, e| {
+                    let t = me.scalar_ty(s);
+                    me.dx_op("tertiary.f32", 1, t, 46, &[el(0, e), el(1, e), el(2, e)])
+                })
+            }
+            Op::BitCount if self.arg_scalar(i, 0) == Scalar::I64 => {
+                self.rule(Rule::BitsOp);
+                each!(|me: &mut Self, e| {
+                    let t32 = me.int_ty(32);
+                    let k = me.konst(Scalar::I64, 32);
+                    let lo = me.cast(0, el(0, e), t32)?;
+                    let h = me.bin(8, el(0, e), k)?;
+                    let hi = me.cast(0, h, t32)?;
+                    let a = me.dx_op("unaryBits.i32", 1, t32, 31, &[lo])?;
+                    let b = me.dx_op("unaryBits.i32", 1, t32, 31, &[hi])?;
+                    me.bin(0, a, b)
+                })
+            }
+            Op::QuadAny => {
+                need(1)?;
+                self.rule(Rule::QuadOp);
+                self.stats.wave_ops = true;
+                let t32 = self.int_ty(32);
+                let b = self.cast(1, a[0][0], t32)?;
+                let mut acc = b;
+                for dir in 0..3u8 {
+                    let d = self.i8k(dir);
+                    let x = self.dx_op("quadOp.i32", 2, t32, 123, &[b, d])?;
+                    acc = self.bin(11, acc, x)?;
+                }
+                let z = self.i32k(0);
+                out.push(self.cmp(33, acc, z)?);
+            }
+            Op::WaveMax if s == Scalar::I32 => {
+                need(1)?;
+                self.rule(Rule::WaveOp);
+                self.stats.wave_ops = true;
+                let t32 = self.int_ty(32);
+                let (op, sign) = (self.i8k(3), self.i8k(1));
+                out.push(self.dx_op("waveActiveOp.i32", 2, t32, 119, &[a[0][0], op, sign])?);
             }
             // No native lowering here yet: the reference's own lowering of the instruction,
             // through the environment, or the shader falls back.
