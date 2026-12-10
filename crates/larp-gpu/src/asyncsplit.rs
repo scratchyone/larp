@@ -98,13 +98,25 @@ pub(crate) fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
     if crate::host::parse_opt_in_flag(Some(value)) { Mode::Split } else { Mode::Off }
 }
 
+/// The value that picks the mode: `LARP_OPT_ASYNC_SPLIT` when set, else
+/// its alias `LARP_OPT_ASYNC_COMPUTE`.
+pub(crate) fn requested<'a>(
+    split: Option<&'a std::ffi::OsStr>,
+    compute: Option<&'a std::ffi::OsStr>,
+) -> Option<&'a std::ffi::OsStr> {
+    split.or(compute)
+}
+
 /// The mode of this run: [`Mode::Split`] needs host queue `COMPUTE` to be a
 /// true compute queue (`crate::queues::async_compute`); without one a split
 /// request measures only.
 pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let asked = parse_mode(std::env::var_os("LARP_OPT_ASYNC_SPLIT").as_deref());
+        let asked = parse_mode(requested(
+            std::env::var_os("LARP_OPT_ASYNC_SPLIT").as_deref(),
+            std::env::var_os("LARP_OPT_ASYNC_COMPUTE").as_deref(),
+        ));
         let mode = if asked == Mode::Split && !crate::queues::async_compute() {
             tracing::warn!(
                 "async split: LARP_OPT_ASYNC_SPLIT=1 needs the async compute queue (LARP_ASYNC_COMPUTE on, \
@@ -521,6 +533,8 @@ pub(crate) fn finished(span: Span, why: Ended) {
             joined_by_next_dispatch = ended[3],
             joined_at_list_end = ended[4],
             keys_qualified = qualified,
+            submissions_split = crate::host::ASYNC_SPLIT_STATS[0].swap(0, Relaxed),
+            segments_sent = crate::host::ASYNC_SPLIT_STATS[1].swap(0, Relaxed),
             "async split: census"
         );
     }

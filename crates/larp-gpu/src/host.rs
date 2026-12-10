@@ -5980,7 +5980,7 @@ struct Sent {
 /// what is to be done once it has run.
 /// Submissions split for async spans, and the segments they went in
 /// (`crate::asyncsplit`, [`Host::execute_split`]).
-pub(crate) static SPLIT_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(crate) static ASYNC_SPLIT_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A run of a graphics submission's lists on one host queue
 /// ([`segments`]).
@@ -12236,8 +12236,8 @@ impl Host {
                 owner[i] = s;
             }
         }
-        SPLIT_STATS[0].fetch_add(1, Ordering::Relaxed);
-        SPLIT_STATS[1].fetch_add(segs.len() as u64, Ordering::Relaxed);
+        ASYNC_SPLIT_STATS[0].fetch_add(1, Ordering::Relaxed);
+        ASYNC_SPLIT_STATS[1].fetch_add(segs.len() as u64, Ordering::Relaxed);
         let behind = |seg: &Segment, serial: bool| {
             let mut a = after;
             if seg.queue == COMPUTE || serial {
@@ -12319,7 +12319,11 @@ impl Host {
         // lists ahead of the first that waits go now, and the card runs
         // them during the wait; the rest goes behind them, as if the title
         // had submitted them apart.
-        let lists = if crate::perf_flags::opt_split_blocked() && order.len() > 1 {
+        // A segment that borrows its host lists (`Host::execute_split`'s
+        // shared case) is sent whole: `lists` and `order` are the whole
+        // submission's there, and cutting them would send other segments'
+        // lists again.
+        let lists = if crate::perf_flags::opt_split_blocked() && order.len() > 1 && borrowed.is_empty() {
             let at = {
                 let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
                 blocked_split(&runs)
@@ -12343,7 +12347,7 @@ impl Host {
         // A submission that finds its queue drained: its first lists go now
         // and the card runs them while the rest is prepared, as if the
         // title had submitted them apart (`LARP_OPT_SPLIT_IDLE`).
-        let lists = if IDLE_SPLITTING.get() {
+        let lists = if IDLE_SPLITTING.get() || !borrowed.is_empty() {
             lists
         } else {
             match self.split_idle(lists, &order, queue) {

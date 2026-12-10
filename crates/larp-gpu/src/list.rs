@@ -281,6 +281,7 @@ fn split_cut(list: &mut List, cut: crate::asyncsplit::Cut) {
         }
         list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(host);
         crate::query::take_over(host, open);
+        replay_open_pix_if(list, host, crate::pix::forward_enabled());
     }
 }
 
