@@ -6108,8 +6108,10 @@ impl State {
         }
         let stage = &p.stages[0];
         let lay = &stage.plan;
-        if lay.memory || lay.lists || lay.structures || stage.walks_listed || stage.heap_structures {
-            return open("reads title memory by address or through lists");
+        // Tables read through lists (`t<SLOT_TABLES>`) are fine: on Vulkan the program reads
+        // each named entry's V# in the window, whatever the D3D12 path's lists say.
+        if lay.memory || lay.structures || stage.walks_listed || stage.heap_structures {
+            return open("reads title memory by address or through structure walks");
         }
         let roots = self.roots_ref(true);
         let arg = |slot: u8| match roots.get(usize::from(slot))? {

@@ -387,6 +387,7 @@ fn a_translated_program_runs_through_the_window_in_timeline_order() {
             pipeline: &routed.pipeline,
             push: push_for(&routed, va_base, [0, 0], 0, &user),
             groups: [1, 1, 1],
+            label: 0,
         };
         submitter
             .submit(&dev, &[d], h.d3d12_signal, h.vk_signal)
@@ -590,6 +591,7 @@ fn console_vsharps_in_title_blocks_run_through_the_window() {
         pipeline: &routed.pipeline,
         push: push_for(&routed, va_base, [table, 0], 0, &user),
         groups: [1, 1, 1],
+        label: 0,
     };
     submitter
         .submit(&dev, &[d], h.d3d12_signal, h.vk_signal)

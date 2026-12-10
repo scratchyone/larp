@@ -342,6 +342,7 @@ impl Live {
                 pipeline: &p.pipeline,
                 push: crate::push_for(p, va_base, *heaps, *code, user),
                 groups: *groups,
+                label: u64::from_be_bytes(p.id.0[..8].try_into().expect("8 bytes")),
             })
             .collect();
         // SAFETY: a live fence and queue.

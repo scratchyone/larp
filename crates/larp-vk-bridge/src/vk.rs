@@ -75,6 +75,8 @@ pub struct Vk {
     sparse: Option<(Mutex<vk::Queue>, u32)>,
     pub(crate) caps: DeviceCaps,
     memory: vk::PhysicalDeviceMemoryProperties,
+    /// Nanoseconds per timestamp tick (`VkPhysicalDeviceLimits::timestampPeriod`).
+    timestamp_period: f32,
     cache: vk::PipelineCache,
     pub(crate) mem_win32: Option<ash::khr::external_memory_win32::Device>,
     pub(crate) sem_win32: Option<ash::khr::external_semaphore_win32::Device>,
@@ -247,6 +249,9 @@ impl Vk {
         };
         // SAFETY: plain query.
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
+        // SAFETY: plain query.
+        let timestamp_period =
+            unsafe { instance.get_physical_device_properties(physical) }.limits.timestamp_period;
         // SAFETY: a valid create info.
         let cache = match unsafe {
             device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
@@ -288,6 +293,7 @@ impl Vk {
             sparse,
             caps,
             memory,
+            timestamp_period,
             cache,
             mem_win32,
             sem_win32,
@@ -842,12 +848,28 @@ pub struct Dispatch<'a> {
     pub pipeline: &'a Pipeline,
     pub push: PushConstants,
     pub groups: [u32; 3],
+    /// What the dispatch's GPU time is reported under ([`take_times`]): the first eight
+    /// bytes of its program's id, big-endian.
+    pub label: u64,
+}
+
+/// GPU time of submissions on the bridge's queue, by label: (label of each dispatch, the
+/// submission's nanoseconds from its first dispatch's start to its last one's end, number of
+/// dispatches). Read once a submission's slot comes round again.
+static TIMES: Mutex<Vec<(Vec<u64>, u64)>> = Mutex::new(Vec::new());
+
+/// The submission times gathered since the last call ([`TIMES`]).
+pub fn take_times() -> Vec<(Vec<u64>, u64)> {
+    std::mem::take(&mut *TIMES.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 struct Slot {
     cmd: vk::CommandBuffer,
     /// The timeline value whose signal says the slot's work is done.
     done_at: u64,
+    /// Two timestamps around the slot's dispatches, and their labels while unread.
+    query: vk::QueryPool,
+    labels: Vec<u64>,
 }
 
 /// Records and submits dispatches on the compute queue, each submission
@@ -907,11 +929,27 @@ impl Submitter {
                 // SAFETY: a valid allocate info; the pool is used under the slots' lock only.
                 let cmd = unsafe { d.allocate_command_buffers(&info) }
                     .map_err(|r| VkError::vk("vkAllocateCommandBuffers", r))?[0];
-                slots.push(Slot { cmd, done_at: 0 });
+                let qi = vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2);
+                // SAFETY: a valid create info.
+                let query = unsafe { d.create_query_pool(&qi, None) }
+                    .map_err(|r| VkError::vk("vkCreateQueryPool", r))?;
+                slots.push(Slot { cmd, done_at: 0, query, labels: Vec::new() });
                 slots.len() - 1
             }
         };
         let cmd = slots[at].cmd;
+        let query = slots[at].query;
+        if !slots[at].labels.is_empty() {
+            let mut t = [0u64; 2];
+            // SAFETY: the slot's last submission is done (its value is reached).
+            if unsafe { d.get_query_pool_results(query, 0, &mut t, vk::QueryResultFlags::TYPE_64) }.is_ok() {
+                let ns = (t[1].wrapping_sub(t[0]) as f64 * f64::from(vk.timestamp_period)) as u64;
+                let labels = std::mem::take(&mut slots[at].labels);
+                TIMES.lock().unwrap_or_else(|e| e.into_inner()).push((labels, ns));
+            }
+        }
         // SAFETY: the slot's last work is done (its value is reached); the
         // pool is used under the slots' lock; every handle is live.
         unsafe {
@@ -923,6 +961,8 @@ impl Submitter {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|r| VkError::vk("vkBeginCommandBuffer", r))?;
+            d.cmd_reset_query_pool(cmd, query, 0, 2);
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, query, 0);
             let barrier = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
@@ -950,6 +990,7 @@ impl Submitter {
                 );
                 d.cmd_dispatch(cmd, x.groups[0], x.groups[1], x.groups[2]);
             }
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, query, 1);
             let release = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(
@@ -988,6 +1029,7 @@ impl Submitter {
                 .map_err(|r| VkError::vk("vkQueueSubmit", r))?;
         }
         slots[at].done_at = signal;
+        slots[at].labels = dispatches.iter().map(|x| x.label).collect();
         Ok(())
     }
 
@@ -1000,6 +1042,9 @@ impl Submitter {
         // SAFETY: the device is idle for this (teardown).
         unsafe {
             let _ = vk.raw().device_wait_idle();
+            for slot in self.slots.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                vk.raw().destroy_query_pool(slot.query, None);
+            }
             vk.raw().destroy_command_pool(self.pool, None);
         }
     }

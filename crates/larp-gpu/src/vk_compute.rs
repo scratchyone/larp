@@ -90,7 +90,65 @@ pub(crate) fn offer(container: &[u8]) -> Option<ProgramId> {
     if !larp_vk_bridge::enabled() {
         return None;
     }
+    if let Some(only) = subst() {
+        let id = ProgramId::of(container);
+        if !only.contains(&label(&id)) {
+            return None;
+        }
+    }
     Some(live()?.bridge.prepare(container))
+}
+
+/// `LARP_VK_SUBST`: the programs that may run on Vulkan, by the 16 hex digits gpuprof names
+/// them by (comma-separated); unset, every program the bridge qualifies. A measurement
+/// switch for the replay A/B: one arm with it, one without the bridge.
+fn subst() -> Option<&'static [u64]> {
+    static ONLY: OnceLock<Option<Vec<u64>>> = OnceLock::new();
+    ONLY.get_or_init(|| {
+        let v = std::env::var("LARP_VK_SUBST").ok()?;
+        let list: Vec<u64> = v
+            .split(',')
+            .filter_map(|h| u64::from_str_radix(h.trim(), 16).ok())
+            .collect();
+        tracing::info!(programs = ?v, "vk-bridge: LARP_VK_SUBST, only these programs may run on Vulkan");
+        Some(list)
+    })
+    .as_deref()
+}
+
+fn label(id: &ProgramId) -> u64 {
+    u64::from_be_bytes(id.0[..8].try_into().expect("8 bytes"))
+}
+
+/// Folds the bridge queue's measured submission times into per-program sums and logs each
+/// program every 256 dispatches: count, mean and least GPU microseconds of one dispatch
+/// (each submission here holds one).
+fn times() {
+    use std::collections::HashMap;
+    static SUMS: std::sync::Mutex<Option<HashMap<u64, (u64, u64, u64)>>> = std::sync::Mutex::new(None);
+    let got = larp_vk_bridge::vk::take_times();
+    if got.is_empty() {
+        return;
+    }
+    let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
+    let sums = sums.get_or_insert_with(HashMap::new);
+    for (labels, ns) in got {
+        let Some(&first) = labels.first() else { continue };
+        let e = sums.entry(first).or_insert((0, 0, u64::MAX));
+        e.0 += labels.len() as u64;
+        e.1 += ns;
+        e.2 = e.2.min(ns);
+        if e.0 >= 256 {
+            tracing::info!(
+                program = %format!("{first:016x}"),
+                dispatches = e.0,
+                gpu_us_mean = e.1 as f64 / e.0 as f64 / 1000.0,
+                gpu_us_min = e.2 as f64 / 1000.0,
+                "vk-subst: Vulkan GPU time"
+            );
+            *e = (0, 0, u64::MAX);
+        }
+    }
 }
 
 /// Counts a dispatch that stays on D3D12, and logs the counts now and then.
@@ -102,7 +160,8 @@ pub(crate) fn stayed(f: &Fallback) {
 
 fn counted(live: &Live) {
     static SEEN: AtomicU64 = AtomicU64::new(0);
-    if SEEN.fetch_add(1, Ordering::Relaxed).is_multiple_of(1 << 16) {
+    let every = if subst().is_some() { 1 << 10 } else { 1 << 16 };
+    if SEEN.fetch_add(1, Ordering::Relaxed).is_multiple_of(every) {
         let c = live.bridge.counters();
         let (made, refused) = c.programs();
         tracing::info!(
@@ -393,6 +452,7 @@ pub(crate) fn run(queue: &ID3D12CommandQueue, run: &Run) {
         run.heaps,
         0u64,
     )];
+    times();
     if let Err(why) = live.run(queue, &one) {
         static FAILED: AtomicU64 = AtomicU64::new(0);
         if FAILED.fetch_add(1, Ordering::Relaxed) < 8 {
