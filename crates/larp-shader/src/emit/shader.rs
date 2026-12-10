@@ -977,9 +977,29 @@ impl Shader {
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         self.set_opt_context();
+        #[cfg(feature = "decomp")]
+        let hooked = super::bitcode::bridge::before(&mut self.m);
         if passes != 0 {
             self.m.optimise(passes);
+            #[cfg(feature = "decomp")]
+            super::bitcode::bridge::after(&mut self.m);
             let used = self.m.usage();
+            // A decompiler hook may have put in code that uses a feature the lowering's
+            // did not: declare what the code uses (the interface check compares SFI0).
+            #[cfg(feature = "decomp")]
+            if hooked {
+                for (flag, on) in [
+                    (flags::WAVE_OPS, used.wave_ops),
+                    (flags::INT64, used.int64),
+                    (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
+                    (flags::RESOURCE_HEAP, used.heap_views),
+                    (flags::SAMPLER_HEAP, used.heap_samplers),
+                ] {
+                    if on {
+                        self.flags |= flag;
+                    }
+                }
+            }
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
@@ -1319,6 +1339,18 @@ impl Shader {
         self.m.single_latches();
         #[cfg(test)]
         super::lane_reach_tests::note_runs(&self.m);
+        // Outputs every pipeline must compute bit for bit alike (position, clip and cull
+        // distances, depth): the attribution counts their backward slice.
+        #[cfg(feature = "attrib")]
+        {
+            self.m.invariant_sigs = self
+                .outputs
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e.kind, 3 | 6 | 7 | 17 | 18 | 19))
+                .map(|(i, _)| i as i64)
+                .collect();
+        }
         let dxil = container::program(kind << 16 | 0x66, &self.m.write());
         // DXC's optimizer over the module (opt-in, `super::dxc`).
         let for_dxc = super::dxc_o3()

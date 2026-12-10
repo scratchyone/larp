@@ -101,7 +101,7 @@ fn lane_reach_corpus() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(super::bitcode::opt::LANE_REACH | super::bitcode::opt::GUARD_REGIONS);
     let every = super::bitcode::opt::ALL | super::bitcode::opt::GUARD_REGIONS;
-    let (new, old) = (every, every & !bits);
+    let (new, old) = (every | bits, every & !bits);
     let out = env("LARP_REACH_OUT").unwrap_or_else(|| "lane_reach.tsv".into());
     let only: Option<HashSet<u64>> = env("LARP_REACH_HASHES").map(|f| {
         std::fs::read_to_string(f)

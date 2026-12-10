@@ -641,6 +641,10 @@ pub struct Function {
     /// them). It must be bit-identical across pipelines, so no pass may rewrite it: it is
     /// emitted as the reference emits it.
     pub invariant: std::collections::HashSet<V>,
+    /// Values T2's facts proved need none of the reference lowering's exact-semantics
+    /// scaffolding (FMax/FMin both-zero fixup, med3 NaN path): the emitter lowers these
+    /// instructions as the bare DXIL op (T2 rules MM_NOFIX, MM_SIGN_SINK, MED3_NONAN).
+    pub facts_native: std::collections::HashSet<V>,
 }
 
 impl Function {
@@ -652,6 +656,7 @@ impl Function {
             vars: Vec::new(),
             map: Correspondence::default(),
             invariant: std::collections::HashSet::new(),
+            facts_native: std::collections::HashSet::new(),
         }
     }
 

@@ -150,6 +150,29 @@ fn f32_out(x: f32) -> u64 {
     if x.is_nan() { NAN32 } else { u64::from(x.to_bits()) }
 }
 
+/// Whether the `dx.op` call `short` (opcode and arguments `a`) is one whose
+/// result DXIL leaves to the driver ([`Semantics::strict`]).
+fn driver_defined(short: &str, a: &[u64], ftz: bool) -> bool {
+    let Some(&op) = a.first() else { return false };
+    let float = |p: &str| short.starts_with(p) && (short.ends_with(".f32") || short.ends_with(".f16") || short.ends_with(".f64"));
+    if float("unary") {
+        return matches!(op, 12..=25) && op != 22;
+    }
+    if float("tertiary") {
+        return op == 46;
+    }
+    if float("binary") && matches!(op, 35 | 36) {
+        let bits = if short.ends_with(".f16") { 16 } else if short.ends_with(".f64") { 64 } else { 32 };
+        let read = |k: usize| {
+            let x = a.get(k).copied().unwrap_or(0);
+            if ftz && bits == 32 { ftz32(x) } else { x }
+        };
+        let zero = |x: u64| x & Machine::mask(bits - 1) == 0;
+        return zero(read(1)) && zero(read(2)) && read(1) != read(2);
+    }
+    false
+}
+
 pub(crate) fn name_hash(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
@@ -188,11 +211,84 @@ pub(crate) struct Thread {
     pub user: Vec<(u32, u32)>,
 }
 
+/// How [`run_sem`] reads the module: what the default run ([`run`]) does with
+/// every field off. The checker (`check_bridge`) runs each candidate against
+/// its reference with `strict` on, once per `ftz`, and with `edge` on and off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Semantics {
+    /// The float operations DXIL does not define to the bit (`sin`, `cos`,
+    /// `tan`, `exp`, `log`, `sqrt`, `rsqrt`, `fdiv`, `frem`, `FMad`, whose
+    /// contraction is the driver's choice; `FMax`/`FMin` of a +0/-0 pair;
+    /// float to integer casts out of range or of NaN) are fixed functions
+    /// of their arguments (a hash), as calls without an effect are: two
+    /// modules agree on them only when they apply the same one to equal
+    /// arguments.
+    pub strict: bool,
+    /// f32 denormals read and written as zero of the same sign by float
+    /// arithmetic and compares. The module declares no `fp32-denorm-mode`,
+    /// so DXIL's `any` lets the driver do either: the checker runs both.
+    pub ftz: bool,
+    /// Values made up for calls and memory are a quarter of the time any
+    /// bits, a quarter one of the edge cases of their type (signed zeros,
+    /// infinities, NaNs with payloads, denormals, 2^24 neighbours, lane-mask
+    /// patterns), and half a float near 1 (sums and products that round)
+    /// or a small integer.
+    pub edge: bool,
+}
+
+const EDGE32: [u64; 32] = [
+    0, 0x8000_0000, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0x7fff_ffff, 0xffc0_0001, 0x7f80_0001,
+    0x0000_0001, 0x807f_ffff, 0x0080_0000, 0x3f80_0000, 0xbf80_0000, 0x4b80_0000, 0x4b80_0001,
+    0x4b7f_ffff, 0x7f7f_ffff, 0x3f00_0000, 0x3380_0000, 0xffff_ffff, 0x0000_ffff, 0xffff_0000,
+    0x00ff_ffff, 0x0100_0000, 0x0100_0001, 0xaaaa_aaaa, 0x5555_5555, 31, 32, 33, 0x4f80_0000, 0xcf00_0000,
+];
+const EDGE16: [u64; 14] =
+    [0, 0x8000, 0x7c00, 0xfc00, 0x7e00, 0x7fff, 0x0001, 0x03ff, 0x0400, 0x3c00, 0x7bff, 0xbc00, 0xffff, 0x8001];
+const EDGE64: [u64; 8] = [
+    0,
+    !0,
+    1,
+    0x0000_0000_ffff_ffff,
+    0xffff_ffff_0000_0000,
+    0x8000_0000_0000_0000,
+    0x5555_5555_5555_5555,
+    0x0000_0001_0000_0001,
+];
+
+/// A `bits`-wide value picked by `h` ([`Semantics::edge`]).
+fn edge_case(h: u64, bits: u32) -> u64 {
+    let k = (h >> 32) as usize;
+    match h >> 62 {
+        0 => return h,
+        2 | 3 if bits == 16 || bits == 32 => {
+            // a float of moderate size (sums and products round), or a small integer
+            let (eb, mb, lo) = if bits == 16 { (10u64, 10, 12) } else { (23, 23, 124) };
+            if h >> 61 & 1 == 0 {
+                let e = lo + (h >> 40) % 11;
+                return (h >> 33 & 1) << (bits - 1) | e << eb | (h & ((1 << mb) - 1));
+            }
+            return (h >> 40) % 64;
+        }
+        _ => {}
+    }
+    match bits {
+        16 => EDGE16[k % EDGE16.len()],
+        32 => EDGE32[k % EDGE32.len()],
+        64 => EDGE64[k % EDGE64.len()],
+        _ => h,
+    }
+}
+
+fn ftz32(x: u64) -> u64 {
+    if x & 0x7f80_0000 == 0 { x & 0x8000_0000 } else { x }
+}
+
 /// The handle of the user-data buffer while a [`Thread`] runs.
 const USER_TABLE: u64 = 0x05e7_0000_0000_0000;
 
 struct Machine<'a> {
     m: &'a Module,
+    sem: Semantics,
     /// The compute thread [`run_thread`] runs as.
     coarse_thread: Option<Thread>,
     seed: u64,
@@ -252,11 +348,22 @@ impl Machine<'_> {
                     .map(|k| self.shaped(*e, mix(h, u64::from(k))))
                     .collect(),
             ),
-            TypeDef::Int(b) => Val::S(h & self.narrow & Self::mask(*b)),
-            TypeDef::Half => Val::S(h & self.narrow & 0xffff),
-            TypeDef::Float => Val::S(h & self.narrow & 0xffff_ffff),
+            TypeDef::Int(b) => Val::S(self.made(h, *b) & self.narrow & Self::mask(*b)),
+            TypeDef::Half => Val::S(self.made(h, 16) & self.narrow & 0xffff),
+            TypeDef::Float => Val::S(self.made(h, 32) & self.narrow & 0xffff_ffff),
             _ => Val::S(h),
         }
+    }
+    fn made(&self, h: u64, bits: u32) -> u64 {
+        if self.sem.edge { edge_case(h, bits) } else { h }
+    }
+    /// An f32 operand or result as the denormal mode reads it.
+    fn den(&self, x: u64) -> u64 {
+        if self.sem.ftz { ftz32(x) } else { x }
+    }
+    /// The fixed function standing for an operation DXIL leaves to the driver.
+    fn free(&self, what: u64, args: &[u64]) -> u64 {
+        hash_all(what ^ 0x5eed_f4ee ^ mix(self.seed, 0x5a17), args)
     }
     fn constant(&self, i: u32) -> Val {
         let (t, c) = &self.m.consts[i as usize];
@@ -328,11 +435,15 @@ impl Machine<'_> {
                 Bin::Xor => a ^ b,
             };
             r & m
+        } else if self.sem.strict && matches!(op, Bin::SDiv | Bin::URem) {
+            let m = if self.is_double(ty) { !0 } else if self.is_half(ty) { 0xffff } else { 0xffff_ffff };
+            self.free(op as u64, &[a, b]) & m
         } else if self.is_double(ty) {
             Self::float_bin(op, f64::from_bits(a), f64::from_bits(b)).to_bits()
         } else if self.is_half(ty) {
             f16_round(Self::float_bin(op, f16_value(a), f16_value(b)))
         } else {
+            let (a, b) = (self.den(a), self.den(b));
             let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
             let r = match op {
                 Bin::Add => x + y,
@@ -342,7 +453,7 @@ impl Machine<'_> {
                 Bin::URem => x % y,
                 _ => panic!("float {op:?}"),
             };
-            f32_out(r)
+            self.den(f32_out(r))
         }
     }
 
@@ -369,8 +480,8 @@ impl Machine<'_> {
             (f16_value(a), f16_value(b))
         } else {
             (
-                f64::from(f32::from_bits(a as u32)),
-                f64::from(f32::from_bits(b as u32)),
+                f64::from(f32::from_bits(self.den(a) as u32)),
+                f64::from(f32::from_bits(self.den(b) as u32)),
             )
         };
         let uno = x.is_nan() || y.is_nan();
@@ -407,7 +518,7 @@ impl Machine<'_> {
             } else if self.is_half(from) {
                 f16_value(x)
             } else {
-                f64::from(f32::from_bits(x as u32))
+                f64::from(f32::from_bits(self.den(x) as u32))
             }
         };
         let to_float = |x: f64| -> u64 {
@@ -416,9 +527,20 @@ impl Machine<'_> {
             } else if self.is_half(to) {
                 f16_round(x)
             } else {
-                f32_out(x as f32)
+                self.den(f32_out(x as f32))
             }
         };
+        if self.sem.strict && matches!(op, Cast::FpToUi | Cast::FpToSi) {
+            let (x, b) = (fl(a).trunc(), tb.unwrap());
+            let (lo, hi) = if op == Cast::FpToUi {
+                (0.0, 2f64.powi(b as i32))
+            } else {
+                (-(2f64.powi(b as i32 - 1)), 2f64.powi(b as i32 - 1))
+            };
+            if x.is_nan() || x < lo || x >= hi {
+                return self.free(op as u64, &[a]) & Self::mask(b);
+            }
+        }
         match op {
             Cast::Trunc => a & Self::mask(tb.unwrap()),
             Cast::ZExt => a,
@@ -453,7 +575,7 @@ impl Machine<'_> {
     fn arithmetic(&self, short: &str, a: &[u64], ty: Ty) -> Option<u64> {
         let int = |k: usize| a.get(k).map(|&x| x & 0xffff_ffff);
         let s32 = |k: usize| a.get(k).map(|&x| x as u32 as i32);
-        let fl = |k: usize| a.get(k).map(|&x| f32::from_bits(x as u32));
+        let fl = |k: usize| a.get(k).map(|&x| f32::from_bits(self.den(x) as u32));
         let bits32 = self.bits(ty) == Some(32);
         let f32ty = matches!(self.m.types[ty.0 as usize], TypeDef::Float);
         let op = a.first()?;
@@ -739,19 +861,22 @@ impl Machine<'_> {
         {
             return Val::S(HOST_TABLE | a[1]);
         }
-        if let Some(v) = self.arithmetic(&short, &a, ty) {
+        let bit_defined = !self.sem.strict || !driver_defined(&short, &a, self.sem.ftz);
+        if let Some(v) = self.arithmetic(&short, &a, ty).filter(|_| bit_defined) {
             let float_op = ["unary.f32", "binary.f32", "tertiary.f32"].contains(&short.as_str());
             if float_op && a[0] != 6 && f32::from_bits(v as u32).is_nan() {
                 return Val::S(NAN32);
             }
-            return Val::S(v);
+            return Val::S(if float_op { self.den(v) } else { v });
         }
         let class = if short == "waveGetLaneIndex" || short == "waveGetLaneCount" {
             Effect::Pure
         } else {
             self.effects[f as usize]
         };
-        let h0 = |a: &[u64]| hash_all(nh, a);
+        // strict runs make every fixed function (inputs, UFs) anew for each seed
+        let salt = if self.sem.strict { mix(self.seed, 0x5a17) } else { 0 };
+        let h0 = |a: &[u64]| hash_all(nh ^ salt, a);
         match class {
             Effect::Pure => self.shaped(ty, h0(&a)),
             Effect::Lanes => {
@@ -776,7 +901,7 @@ impl Machine<'_> {
                             .mem
                             .get(&(handle, place))
                             .copied()
-                            .unwrap_or_else(|| hash_all(self.seed, &[handle, place]));
+                            .unwrap_or_else(|| self.made(hash_all(self.seed, &[handle, place]), 32));
                         out.push(Val::S(host_contract(handle, x & 0xffff_ffff)));
                     }
                     out.push(Val::S(0));
@@ -994,8 +1119,18 @@ pub(crate) fn run_thread(m: &Module, seed: u64, limit: usize, thread: Thread) ->
     run_with(m, seed, limit, !0, Some(thread))
 }
 
+/// [`run_narrow`] read as `sem` says.
+pub(crate) fn run_sem(m: &Module, seed: u64, limit: usize, narrow: u64, sem: Semantics) -> Record {
+    run_with_sem(m, seed, limit, narrow, None, sem)
+}
+
 fn run_with(m: &Module, seed: u64, limit: usize, narrow: u64, thread: Option<Thread>) -> Record {
+    run_with_sem(m, seed, limit, narrow, thread, Semantics::default())
+}
+
+fn run_with_sem(m: &Module, seed: u64, limit: usize, narrow: u64, thread: Option<Thread>, sem: Semantics) -> Record {
     let mut mach = Machine::new(m, seed, narrow, None);
+    mach.sem = sem;
     mach.coarse_thread = thread;
     mach.run(limit);
     let mem = std::mem::take(&mut mach.mem);
@@ -1058,6 +1193,7 @@ impl<'a> Machine<'a> {
         Machine {
             narrow,
             m,
+            sem: Semantics::default(),
             seed,
             vals: vec![None; m.insts.len()],
             mem: HashMap::new(),
