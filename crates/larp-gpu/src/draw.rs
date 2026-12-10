@@ -3937,6 +3937,10 @@ impl State {
     }
 
     pub(crate) fn set_shading_rate(&mut self, list: &HostList, base_rate: u32, combiners: Option<[u32; 2]>) {
+        crate::vrs::note_title_rate(base_rate, combiners);
+        if !crate::vrs::forwards_on(list) {
+            return;
+        }
         let next = Some((base_rate, combiners));
         if crate::perf_flags::opt_state_elision()
             && self.vrs_rate_bound_list == list.id()
@@ -3951,6 +3955,10 @@ impl State {
     }
 
     pub(crate) fn set_shading_rate_image(&mut self, list: &HostList, resource: crate::object::This) {
+        crate::vrs::note_title_image(resource.is_null());
+        if !crate::vrs::forwards_on(list) {
+            return;
+        }
         let addr = resource as usize;
         if crate::perf_flags::opt_state_elision()
             && self.vrs_image_bound_list == list.id()
