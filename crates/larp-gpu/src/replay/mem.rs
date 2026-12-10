@@ -38,6 +38,11 @@ struct State {
     /// Every range the capture has seen, for the player's reservation
     /// (`ranges.tsv`): start → (length, watched).
     seen: BTreeMap<usize, (usize, bool)>,
+    /// What each write-watched page held when last sent (a hash): a page
+    /// written again with the same bytes is not sent again.
+    sent: HashMap<usize, [u8; 16]>,
+    /// Pages found written but unchanged, and bytes not sent for them.
+    unchanged: (u64, u64),
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -138,6 +143,15 @@ pub(crate) fn before_submission(lists: &[u8]) {
                         }
                         let from = (page * PAGE).max(at);
                         let to = ((page + 1) * PAGE).min(at + r.len);
+                        // SAFETY: a written page of a tracked range.
+                        let hash: [u8; 16] = blake3::hash(unsafe { std::slice::from_raw_parts(from as *const u8, to - from) }).as_bytes()[..16]
+                            .try_into()
+                            .unwrap_or_default();
+                        if s.sent.insert(from, hash) == Some(hash) {
+                            s.unchanged.0 += 1;
+                            s.unchanged.1 += (to - from) as u64;
+                            continue;
+                        }
                         run = match run {
                             Some((a, b)) if b == from => Some((a, to)),
                             Some((a, b)) => {
@@ -238,4 +252,9 @@ pub(crate) fn ranges_tsv() -> String {
         }
     }
     out
+}
+
+/// Written pages found unchanged and not sent: (pages, bytes).
+pub(crate) fn unchanged() -> (u64, u64) {
+    state().as_ref().map_or((0, 0), |s| s.unchanged)
 }

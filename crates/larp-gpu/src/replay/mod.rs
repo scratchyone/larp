@@ -312,7 +312,8 @@ fn finish(config: &Config) {
     if let Err(e) = std::fs::write(config.dir.join("ranges.tsv"), mem::ranges_tsv()) {
         tracing::error!(%e, "replay capture: ranges.tsv not written");
     }
-    tracing::info!(bytes, frames = FRAME.load(Ordering::Relaxed), "replay capture: done");
+    let (pages, saved) = mem::unchanged();
+    tracing::info!(bytes, frames = FRAME.load(Ordering::Relaxed), unchanged_pages = pages, unchanged_mb = saved >> 20, "replay capture: done");
 }
 
 /// Ends recording at once (the stream failed).
