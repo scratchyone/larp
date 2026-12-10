@@ -162,6 +162,9 @@ static CHECKED_ON: OnceLock<windows::Win32::Foundation::LUID> = OnceLock::new();
 struct Proxies {
     _device: ID3D12Device,
     queue: ID3D12CommandQueue,
+    /// With [`present_queue_asked`]: a second direct queue made through the
+    /// proxy for the swap chain alone, and the native queue behind it.
+    present: Option<(ID3D12CommandQueue, ID3D12CommandQueue)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -729,18 +732,64 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     // SAFETY: the reference slGetNativeInterface added.
     let native = unsafe { ID3D12CommandQueue::from_raw(native) };
     tracing::info!("Streamline: the direct queue was made through the device proxy (frame generation)");
-    let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue });
+    let present = present_queue_asked().then(|| own_present_queue(sl, &proxy_device)).flatten();
+    let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue, present });
     Some(native)
+}
+
+/// `LARP_SL_PRESENT_QUEUE=1`: the swap chain is made on a direct queue of
+/// its own, so DLSS-G, which holds the queue the swap chain presents on
+/// until its work for that present has run
+/// (`DLSSGQueueParallelismMode::eBlockPresentingClientQueue`, the only mode
+/// D3D12 has), holds that queue alone and not the title's: the next
+/// frame's work runs beside it. The host orders the two queues with fences
+/// (`crate::host`).
+pub(crate) fn present_queue_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| larp_core::switch::on("LARP_SL_PRESENT_QUEUE"))
+}
+
+fn own_present_queue(sl: &Sl, proxy_device: &ID3D12Device) -> Option<(ID3D12CommandQueue, ID3D12CommandQueue)> {
+    let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+    // SAFETY: plain queue creation through the proxy.
+    let proxy: ID3D12CommandQueue = match unsafe { proxy_device.CreateCommandQueue(&desc) } {
+        Ok(q) => q,
+        Err(e) => {
+            tracing::warn!(error = %e, "Streamline: no present queue of its own from the device proxy; the swap chain presents on the title's queue");
+            return None;
+        }
+    };
+    let mut native = std::ptr::null_mut();
+    // SAFETY: a proxy queue; the native one comes back with a reference.
+    let code = unsafe { (sl.get_native_interface)(proxy.as_raw(), &mut native) };
+    if code != 0 || native.is_null() {
+        tracing::warn!("Streamline: no native queue behind the present queue's proxy: {} ({code}); the swap chain presents on the title's queue", abi::result_name(code));
+        return None;
+    }
+    // SAFETY: the reference slGetNativeInterface added.
+    let native = unsafe { ID3D12CommandQueue::from_raw(native) };
+    tracing::info!("Streamline: the swap chain gets a direct queue of its own (LARP_SL_PRESENT_QUEUE=1): DLSS-G holds it, not the title's");
+    Some((proxy, native))
 }
 
 /// Streamline's proxy of `factory` and its proxy of the direct queue, for
 /// the swap chain; `None` where frame generation through it is not ready.
-pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactory2, ID3D12CommandQueue)> {
+///
+/// The third: with a present queue of its own ([`present_queue_asked`]),
+/// the native queue behind the proxy the swap chain is made on, which the
+/// host fences its present's copy to and presents behind.
+pub(crate) fn swap_chain_factory(
+    factory: &IDXGIFactory2,
+) -> Option<(IDXGIFactory2, ID3D12CommandQueue, Option<ID3D12CommandQueue>)> {
     if !FG_READY.load(Acquire) {
         return None;
     }
     let sl = SL.get()?;
-    let queue = PROXIES.get()?.queue.clone();
+    let proxies = PROXIES.get()?;
+    let (queue, native) = match &proxies.present {
+        Some((proxy, native)) => (proxy.clone(), Some(native.clone())),
+        None => (proxies.queue.clone(), None),
+    };
     let mut raw = factory.as_raw();
     // SAFETY: as for the device: a new proxy with its own reference.
     let code = unsafe { (sl.upgrade_interface)(&mut raw) };
@@ -750,7 +799,7 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
         return None;
     }
     // SAFETY: the proxy's reference, now ours.
-    Some((unsafe { IDXGIFactory2::from_raw(raw) }, queue))
+    Some((unsafe { IDXGIFactory2::from_raw(raw) }, queue, native))
 }
 
 pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>) {

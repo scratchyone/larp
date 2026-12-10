@@ -12639,7 +12639,8 @@ impl Host {
     /// them finishes before the present copy runs. The caller keeps the
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
-    fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
+    /// Also the graphics queue's fence value signalled behind the list.
+    fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> (u64, u64) {
         late_threads();
         self.sweep(true);
         let active = enter_submit_guard();
@@ -12691,7 +12692,7 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        number
+        (number, fence)
     }
 
     /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
@@ -16857,6 +16858,38 @@ struct Presenter {
     ahead: Vec<(HostList, u64, Option<crate::planes::Composer>, crate::slfg::Hudless)>,
     hwnd: HWND,
     meter: Meter,
+    /// The swap chain's own queue, where it has one ([`PresentQueue`]).
+    present_queue: Option<PresentQueue>,
+}
+
+/// The direct queue the swap chain was made on where it is not the title's
+/// (`crate::slfg::present_queue_asked`): DLSS-G holds the queue a present
+/// is made on until its work for that present has run, so the title's
+/// next frame runs on the graphics queue beside it. The present waits on
+/// this queue for the graphics queue's signal behind the present's copy;
+/// the next present's copy (and everything after it on the graphics queue)
+/// waits for `fence` behind the Present before it, so the back buffer and
+/// the textures tagged for DLSS-G are not written while DLSS-G may still
+/// read them. The rings the tagged depth, motion vectors and colour
+/// without the interface come from hold them for more presents than that.
+struct PresentQueue {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    /// The value signalled behind the last Present (0: none yet).
+    presented: u64,
+}
+
+impl PresentQueue {
+    /// On the CPU, until everything sent to the queue has run (before the
+    /// swap chain's buffers are made again, or it is let go of).
+    fn idle(&self) {
+        // SAFETY: our fence; a null event blocks until the value is reached.
+        unsafe {
+            if self.fence.GetCompletedValue() < self.presented {
+                let _ = self.fence.SetEventOnCompletion(self.presented, HANDLE::default());
+            }
+        }
+    }
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -19523,6 +19556,9 @@ impl Host {
             );
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
+            if let Some(q) = presenter.as_ref().and_then(|p| p.present_queue.as_ref()) {
+                q.idle();
+            }
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
@@ -19543,6 +19579,9 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            if let Some(q) = &p.present_queue {
+                q.idle();
+            }
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -19578,6 +19617,9 @@ impl Host {
                 // Generated pictures still waiting belong to the previous
                 // encoding. Drain them only when a color-space attempt is due.
                 settle_now(WHY_SYNC);
+                if let Some(q) = &p.present_queue {
+                    q.idle();
+                }
                 crate::dlssfg::before_resize();
                 crate::slfg::resizing();
             }
@@ -19839,17 +19881,25 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
-            let flown = match slot {
+            if let Some(q) = p.present_queue.as_ref().filter(|q| q.presented != 0) {
+                // The back buffer and the tagged textures this copy writes:
+                // not before DLSS-G's work for the last present has run.
+                let waited = self.with_queue(crate::queues::GRAPHICS, |queue| unsafe { queue.Wait(&q.fence, q.presented) });
+                if let Err(e) = waited {
+                    fail(format_args!("the present's copy could not be put behind the last present ({e})"));
+                }
+            }
+            let (flown, copied) = match slot {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
                         .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
-                    let flown = self.execute_own(copy, textures);
+                    let (flown, copied) = self.execute_own(copy, textures);
                     p.ahead[i].1 = flown;
-                    flown
+                    (flown, copied)
                 }
                 None => {
                     self.execute(&[copy]);
-                    0
+                    (0, self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire))
                 }
             };
             #[cfg(feature = "diagnostics")]
@@ -19885,12 +19935,31 @@ impl Host {
                 }
                 let mark = if streamline { crate::slfg::present_mark() } else { crate::slfg::PRESENT_MARK };
                 let profiled = crate::gpuprof::recording();
-                // Serialized against GRAPHICS submissions (`Host::graphics_queue_lock`).
-                self.with_queue(crate::queues::GRAPHICS, |queue| {
-                    crate::gpuprof::around(&self.device, queue, mark, || {
-                        presented(p.swap_chain.Present(0, present_flags()));
-                    });
-                });
+                match p.present_queue.as_mut() {
+                    Some(q) => {
+                        if let Err(e) = q.queue.Wait(&self.fences[crate::queues::GRAPHICS], copied) {
+                            fail(format_args!("the present could not be put behind its copy ({e})"));
+                        }
+                        // Still serialized against GRAPHICS submissions
+                        // (`Host::graphics_queue_lock`): Streamline's Present
+                        // is the same call into the driver.
+                        with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+                            crate::gpuprof::around(&self.device, &q.queue, mark, || {
+                                presented(p.swap_chain.Present(0, present_flags()));
+                            });
+                        });
+                        q.presented += 1;
+                        if let Err(e) = q.queue.Signal(&q.fence, q.presented) {
+                            fail(format_args!("the present queue's fence could not be signalled ({e})"));
+                        }
+                    }
+                    // Serialized against GRAPHICS submissions (`Host::graphics_queue_lock`).
+                    None => self.with_queue(crate::queues::GRAPHICS, |queue| {
+                        crate::gpuprof::around(&self.device, queue, mark, || {
+                            presented(p.swap_chain.Present(0, present_flags()));
+                        });
+                    }),
+                }
                 if streamline {
                     crate::slfg::after_present();
                     if profiled {
@@ -20003,12 +20072,24 @@ impl Host {
             };
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+            let mut own_queue = None;
+            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue, native)| {
+                own_queue = native;
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            let mut present_queue = None;
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
+                    present_queue = match own_queue.map(|queue| (queue, self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE))) {
+                        Some((queue, Ok(fence))) => Some(PresentQueue { queue, fence, presented: 0 }),
+                        Some((_, Err(e))) => {
+                            // The swap chain is on a queue of its own all the
+                            // same: presents are not made behind their copies.
+                            return Err(e);
+                        }
+                        None => None,
+                    };
                     swap_chain
                 }
                 Some(Err(e)) => {
@@ -20079,6 +20160,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                present_queue,
             })
         }
     }
