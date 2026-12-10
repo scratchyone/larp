@@ -348,7 +348,8 @@ impl Analysis<L> for An {
                         }
                     }
                     // Saturate: NaN -> 0, clamped to [0, 1]
-                    7 => facts = Fact::NOTNAN.or(Fact::FINITE).or(Fact::NONNEG),
+                    // (not NONNEG: saturate(-0.0) may keep the sign)
+                    7 => facts = Fact::NOTNAN.or(Fact::FINITE),
                     _ => {}
                 }
             }

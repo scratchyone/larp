@@ -15,7 +15,9 @@
 
 use std::fmt::Write;
 
-use crate::{ExprDag, Kind, Ty};
+use std::collections::HashMap;
+
+use crate::{ExprDag, Fact, Kind, Ty};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -218,14 +220,55 @@ impl Enc {
     }
 }
 
+/// The facts a leaf is assumed to have, as SMT assertions on its bits.
+fn assume(t: Ty, v: &str, f: Fact) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some((e, s)) = fp_sort(t) {
+        let x = format!("((_ to_fp {e} {s}) {v})");
+        let sign = format!("(= ((_ extract {} {}) {v}) #b1)", t.bits() - 1, t.bits() - 1);
+        if f.has(Fact::NOTNAN) {
+            out.push(format!("(not (fp.isNaN {x}))"));
+        }
+        if f.has(Fact::FINITE) {
+            out.push(format!("(not (fp.isInfinite {x}))"));
+        }
+        if f.has(Fact::NONZERO) {
+            out.push(format!("(not (or (fp.isZero {x}) (fp.isSubnormal {x})))"));
+        }
+        if f.has(Fact::NODENORM) {
+            out.push(format!("(not (fp.isSubnormal {x}))"));
+        }
+        if f.has(Fact::NOTNEGZ) {
+            out.push(format!("(not (and (or (fp.isZero {x}) (fp.isSubnormal {x})) {sign}))"));
+        }
+        if f.has(Fact::NONNEG) {
+            out.push(format!("(or (fp.isNaN {x}) (not {sign}))"));
+        }
+    } else if f.has(Fact::NONZERO) {
+        out.push(format!("(not (= {v} (_ bv0 {})))", t.bits()));
+    }
+    out
+}
+
 /// The SMT-LIB2 query: sat iff some root differs.
 pub fn query(old: &ExprDag, new: &ExprDag, mode: Mode) -> String {
+    query_with(old, new, mode, &HashMap::new())
+}
+
+/// [`query`], assuming `facts` of the leaves.
+pub fn query_with(old: &ExprDag, new: &ExprDag, mode: Mode, facts: &HashMap<u32, Fact>) -> String {
     let mut e = Enc { out: String::new(), decls: String::new(), ufs: Default::default(), mode, n: 0 };
     let mut leaves = std::collections::BTreeSet::new();
+    let mut assumptions = std::collections::BTreeSet::new();
     for d in [old, new] {
         for n in &d.nodes {
             if let Kind::Leaf(l) = n.kind {
                 leaves.insert(format!("(declare-fun x{l}_{} () (_ BitVec {}))", n.ty.name(), n.ty.bits()));
+                if let Some(&f) = facts.get(&l) {
+                    for a in assume(n.ty, &format!("x{l}_{}", n.ty.name()), f) {
+                        assumptions.insert(format!("(assert {a})"));
+                    }
+                }
             }
         }
     }
@@ -240,6 +283,10 @@ pub fn query(old: &ExprDag, new: &ExprDag, mode: Mode) -> String {
         s.push_str(u);
         s.push('\n');
     }
+    for a in &assumptions {
+        s.push_str(a);
+        s.push('\n');
+    }
     s.push_str(&e.decls);
     s.push_str(&e.out);
     let diff: Vec<String> = a.iter().zip(&b).map(|(x, y)| format!("(not (= {x} {y}))")).collect();
@@ -249,8 +296,13 @@ pub fn query(old: &ExprDag, new: &ExprDag, mode: Mode) -> String {
 
 /// Runs the solver with a time limit in milliseconds.
 pub fn check(old: &ExprDag, new: &ExprDag, mode: Mode, ms: u64) -> Verdict {
+    check_with(old, new, mode, ms, &HashMap::new())
+}
+
+/// [`check`], assuming `facts` of the leaves.
+pub fn check_with(old: &ExprDag, new: &ExprDag, mode: Mode, ms: u64, facts: &HashMap<u32, Fact>) -> Verdict {
     use std::io::Write as _;
-    let q = query(old, new, mode);
+    let q = query_with(old, new, mode, facts);
     let z3 = std::env::var("LARP_SMT").unwrap_or_else(|_| "z3".into());
     let child = std::process::Command::new(z3)
         .args(["-in", "-smt2", &format!("-t:{ms}")])
@@ -272,12 +324,17 @@ pub fn check(old: &ExprDag, new: &ExprDag, mode: Mode, ms: u64) -> Verdict {
 
 /// Proven in both environments.
 pub fn proven(old: &ExprDag, new: &ExprDag, ms: u64) -> Verdict {
-    if check(old, new, Mode::Abstract, ms) == Verdict::Proven {
+    proven_with(old, new, ms, &HashMap::new())
+}
+
+/// Proven in both environments, assuming `facts` of the leaves.
+pub fn proven_with(old: &ExprDag, new: &ExprDag, ms: u64, facts: &HashMap<u32, Fact>) -> Verdict {
+    if check_with(old, new, Mode::Abstract, ms, facts) == Verdict::Proven {
         return Verdict::Proven;
     }
     let mut worst = Verdict::Proven;
     for m in [Mode::Ieee, Mode::Ftz] {
-        match check(old, new, m, ms) {
+        match check_with(old, new, m, ms, facts) {
             Verdict::Proven => {}
             Verdict::Refuted => return Verdict::Refuted,
             Verdict::Unknown => worst = Verdict::Unknown,

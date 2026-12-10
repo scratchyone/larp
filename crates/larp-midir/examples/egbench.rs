@@ -109,6 +109,7 @@ impl Hook for H {
                 st.put("aborted", es.aborted);
                 st.put("stopped_early", es.stopped_early);
                 st.put("proven", es.proven);
+                st.put("proven_with_facts", es.proven_with_facts);
                 st.put("refuted", es.refuted);
                 st.put("unknown", es.unknown);
                 for (k, v) in es.fired {
@@ -144,7 +145,7 @@ fn main() {
     let mut tsv = std::fs::OpenOptions::new().create(true).append(true).open(out.join(format!("eg-{tag}.tsv"))).unwrap();
     let cols = [
         "hash", "stage", "base_insts", "mid_insts", "eg_insts", "eg_agree", "eg_verify", "mid_ms", "eg_ms", "regions", "regions_changed", "region_ops_before",
-        "region_ops_after", "aborted", "stopped_early", "proven", "refuted", "unknown", "mid_err", "eg_err", "translate_err",
+        "region_ops_after", "aborted", "stopped_early", "proven", "refuted", "unknown", "proven_with_facts", "mid_err", "eg_err", "translate_err",
     ];
     writeln!(tsv, "{}", cols.join("\t")).unwrap();
     let mut seen = std::collections::HashSet::new();

@@ -28,6 +28,8 @@ pub struct Stats {
     pub refuted: usize,
     pub unknown: usize,
     pub proven: usize,
+    /// Proven only under facts about leaves from outside the region.
+    pub proven_with_facts: usize,
     pub fired: HashMap<String, usize>,
 }
 
@@ -324,12 +326,26 @@ fn region(f: &mut Func, r: &Region<'_>, cfg: &eg::Config, users: &HashMap<u32, (
     }
     let out = out?;
     if let Some(ms) = cfg.validate_ms {
-        match eg::smt::proven(&dag, &out, ms) {
-            eg::smt::Verdict::Proven => st.proven += 1,
+        let v = match eg::smt::proven(&dag, &out, ms) {
+            eg::smt::Verdict::Proven => {
+                st.proven += 1;
+                eg::smt::Verdict::Proven
+            }
+            v if lf.is_empty() => v,
+            _ => {
+                let v = eg::smt::proven_with(&dag, &out, ms, &lf);
+                if v == eg::smt::Verdict::Proven {
+                    st.proven_with_facts += 1;
+                }
+                v
+            }
+        };
+        match v {
+            eg::smt::Verdict::Proven => {}
             eg::smt::Verdict::Refuted => {
                 st.refuted += 1;
                 if std::env::var_os("EG_DUMP_REFUTED").is_some() {
-                    eprintln!("REFUTED\n{}", eg::smt::query(&dag, &out, eg::smt::Mode::Ieee));
+                    eprintln!("REFUTED\n{}", eg::smt::query_with(&dag, &out, eg::smt::Mode::Ieee, &lf));
                 }
                 return None;
             }
