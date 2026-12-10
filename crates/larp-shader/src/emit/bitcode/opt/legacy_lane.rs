@@ -51,6 +51,11 @@ pub struct LaneCounts {
     pub skip_unprofitable: u32,
     /// Selects of `+0.0` and a product whose condition is not a zero test of its factors.
     pub unmatched: u32,
+    /// Instructions in reached blocks before the pass, after it, and after it outside the
+    /// slow sides (what a lane that takes every fast side runs through, at most).
+    pub total_before: u32,
+    pub total_after: u32,
+    pub fast_path: u32,
 }
 
 thread_local! {
@@ -91,12 +96,16 @@ impl Module {
 
     /// `select(x == 0 [|| y == 0], +0.0, a * b)`, the tested values a factor each.
     fn legacy_guard(&self, id: u32) -> Option<(Guard, Vec<u32>)> {
-        let Op::Select(c, t, f) = self.insts[id as usize].op else { return None };
+        let Op::Select(c, t, f) = self.insts[id as usize].op else {
+            return None;
+        };
         if self.float_k(t).map(f32::to_bits) != Some(0) || self.float_k(t).is_none() {
             return None;
         }
         let V::Inst(p) = f else { return None };
-        let Op::Bin(Bin::Mul, a, b) = self.insts[p as usize].op else { return None };
+        let Op::Bin(Bin::Mul, a, b) = self.insts[p as usize].op else {
+            return None;
+        };
         if self.type_of(f) != self.ty_f32? {
             return None;
         }
@@ -108,7 +117,14 @@ impl Module {
             return None;
         }
         tested.dedup();
-        Some((Guard { sel: id, prod: f, tested }, nodes))
+        Some((
+            Guard {
+                sel: id,
+                prod: f,
+                tested,
+            },
+            nodes,
+        ))
     }
 
     /// Legacy multiply guards in reached code.
@@ -139,7 +155,9 @@ impl Module {
                 {
                     n += 1;
                     if std::env::var_os("LANE_DEBUG").is_some() {
-                        let Op::Select(c, ..) = self.insts[i as usize].op else { unreachable!() };
+                        let Op::Select(c, ..) = self.insts[i as usize].op else {
+                            unreachable!()
+                        };
                         if let V::Inst(ci) = c {
                             eprintln!("unmatched cond {:?}", self.insts[ci as usize].op);
                         }
@@ -153,19 +171,41 @@ impl Module {
     /// Splits every block's guarded legacy multiplies into a fast lane and an exact
     /// fallback ([`LEGACY_LANE`](super::LEGACY_LANE)).
     pub(crate) fn legacy_lane(&mut self) -> bool {
-        let mut counts = LaneCounts { guards: self.count_legacy_guards(), ..Default::default() };
+        let mut counts = LaneCounts {
+            guards: self.count_legacy_guards(),
+            ..Default::default()
+        };
         counts.unmatched = self.count_unmatched_zero_selects();
+        let body_count = |m: &Module, skip: &HashSet<usize>| {
+            let reached = m.reached();
+            m.blocks
+                .iter()
+                .enumerate()
+                .filter(|(b, _)| reached[*b] && !skip.contains(b))
+                .map(|(_, k)| k.body.len() as u32)
+                .sum::<u32>()
+        };
+        counts.total_before = body_count(self, &HashSet::new());
         let effects = self.effects();
         let movable_call: Vec<bool> = self
             .funcs
             .iter()
             .zip(&effects)
             .map(|(f, e)| {
-                let Some(name) = f.name.strip_prefix("dx.op.") else { return false };
+                let Some(name) = f.name.strip_prefix("dx.op.") else {
+                    return false;
+                };
                 *e == Effect::Pure
                     && ![
-                        "deriv", "eval", "quad", "wave", "calculateLOD", "isHelperLane",
-                        "attributeAtVertex", "createHandle", "annotateHandle",
+                        "deriv",
+                        "eval",
+                        "quad",
+                        "wave",
+                        "calculateLOD",
+                        "isHelperLane",
+                        "attributeAtVertex",
+                        "createHandle",
+                        "annotateHandle",
                     ]
                     .iter()
                     .any(|p| name.starts_with(p))
@@ -173,6 +213,7 @@ impl Module {
             .collect();
         let mut changed = false;
         let mut done: HashSet<usize> = HashSet::new();
+        let mut slows: HashSet<usize> = HashSet::new();
         for _ in 0..ROUNDS {
             let reached = self.reached();
             let mut any = false;
@@ -183,6 +224,7 @@ impl Module {
                 match self.lane_block(b, &movable_call, &mut counts) {
                     Some(slow) => {
                         done.insert(slow);
+                        slows.insert(slow);
                         any = true;
                         changed = true;
                     }
@@ -195,6 +237,11 @@ impl Module {
                 break;
             }
         }
+        if changed {
+            self.drop_dead_insts();
+        }
+        counts.total_after = body_count(self, &HashSet::new());
+        counts.fast_path = body_count(self, &slows);
         LAST.set(Some(counts));
         changed
     }
@@ -208,7 +255,12 @@ impl Module {
     }
 
     /// One region out of block `b`; returns the slow block made.
-    fn lane_block(&mut self, b: usize, movable_call: &[bool], counts: &mut LaneCounts) -> Option<usize> {
+    fn lane_block(
+        &mut self,
+        b: usize,
+        movable_call: &[bool],
+        counts: &mut LaneCounts,
+    ) -> Option<usize> {
         let body = self.blocks[b].body.clone();
         let mut guards: HashMap<u32, Guard> = HashMap::new();
         let mut cond_nodes: Vec<u32> = Vec::new();
@@ -248,7 +300,11 @@ impl Module {
                 }
             }
         }
-        let laned: Vec<u32> = body[..cut].iter().copied().filter(|i| guards.contains_key(i)).collect();
+        let laned: Vec<u32> = body[..cut]
+            .iter()
+            .copied()
+            .filter(|i| guards.contains_key(i))
+            .collect();
         if laned.is_empty() {
             return None;
         }
@@ -270,12 +326,14 @@ impl Module {
                 outside.insert(i);
             }
         }
-        // Guard conditions read only by laned guards (or each other) go to the slow side.
+        // Guard conditions read only by guards of this block (laned now or in a later round) or
+        // each other die once those guards are laned: the slow side reads clones of them.
         let laned_set: HashSet<u32> = laned.iter().copied().collect();
-        let pos: HashMap<u32, usize> = body.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+        let block_guards: HashSet<u32> = guards.keys().copied().collect();
         let mut cond: HashSet<u32> = cond_nodes
-            .into_iter()
-            .filter(|i| pos.get(i).is_some_and(|&k| k < cut) && !in_s.contains(i))
+            .iter()
+            .copied()
+            .filter(|i| !in_s.contains(i))
             .collect();
         loop {
             let drop: Vec<u32> = cond
@@ -283,9 +341,10 @@ impl Module {
                 .copied()
                 .filter(|i| {
                     outside.contains(i)
-                        || users
-                            .get(i)
-                            .is_some_and(|us| us.iter().any(|u| !laned_set.contains(u) && !cond.contains(u)))
+                        || users.get(i).is_some_and(|us| {
+                            us.iter()
+                                .any(|u| !block_guards.contains(u) && !cond.contains(u))
+                        })
                 })
                 .collect();
             if drop.is_empty() {
@@ -295,6 +354,22 @@ impl Module {
                 cond.remove(&i);
             }
         }
+        let mut trees: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &g in &laned {
+            let Op::Select(c, ..) = self.insts[g as usize].op else {
+                unreachable!()
+            };
+            let (mut t, mut nodes) = (Vec::new(), Vec::new());
+            self.zero_tests(c, &mut t, &mut nodes);
+            nodes.reverse();
+            trees.insert(g, nodes);
+        }
+        let dying: HashSet<u32> = trees
+            .values()
+            .flatten()
+            .copied()
+            .filter(|i| cond.contains(i))
+            .collect();
         // Distinct factors, as the fast side has them.
         let mut factors: Vec<V> = Vec::new();
         for &g in &laned {
@@ -304,10 +379,14 @@ impl Module {
                 }
             }
         }
-        let region: Vec<u32> = body[..cut].iter().copied().filter(|i| in_s.contains(i)).collect();
-        let slow_conds: Vec<u32> = body[..cut].iter().copied().filter(|i| cond.contains(i)).collect();
-        let is_bitcast = |m: &Module, i: u32| matches!(m.insts[i as usize].op, Op::Cast(Cast::Bitcast, _));
-        let before = (region.len() + slow_conds.len()) as u32;
+        let region: Vec<u32> = body[..cut]
+            .iter()
+            .copied()
+            .filter(|i| in_s.contains(i))
+            .collect();
+        let is_bitcast =
+            |m: &Module, i: u32| matches!(m.insts[i as usize].op, Op::Cast(Cast::Bitcast, _));
+        let before = (region.len() + dying.len()) as u32;
         let before_alu = before - region.iter().filter(|&&i| is_bitcast(self, i)).count() as u32;
         let work = (region.len() - laned.len()) as u32;
         let work_alu = work - region.iter().filter(|&&i| is_bitcast(self, i)).count() as u32;
@@ -318,14 +397,25 @@ impl Module {
         if after_alu >= before_alu {
             counts.skip_unprofitable += laned.len() as u32;
             if std::env::var_os("LANE_DEBUG").is_some() {
-                eprintln!("unprofitable: guards {} work {} conds {} factors {} region {}", laned.len(), work, slow_conds.len(), nf, region.len());
+                eprintln!(
+                    "unprofitable: guards {} work {} conds {} factors {} region {}",
+                    laned.len(),
+                    work,
+                    dying.len(),
+                    nf,
+                    region.len()
+                );
             }
             return None;
         }
         // Build: the fast side stays in `b`, the slow side is `slow`, `join` takes the tail.
         let slow = self.new_block();
         let join = self.new_block();
-        let head: Vec<u32> = body[..cut].iter().copied().filter(|i| !in_s.contains(i) && !cond.contains(i)).collect();
+        let head: Vec<u32> = body[..cut]
+            .iter()
+            .copied()
+            .filter(|i| !in_s.contains(i))
+            .collect();
         let tail: Vec<u32> = body[cut..].to_vec();
         self.blocks[b].body = head;
         let mut map: HashMap<u32, V> = HashMap::new();
@@ -351,7 +441,12 @@ impl Module {
         }
         let i32t = self.int(32);
         let umin_ty = self.func_ty(i32t, vec![i32t, i32t, i32t]);
-        let umin = self.function("dx.op.binary.i32", umin_ty, Some(super::super::Attr::ReadNone), false);
+        let umin = self.function(
+            "dx.op.binary.i32",
+            umin_ty,
+            Some(super::super::Attr::ReadNone),
+            false,
+        );
         let k40 = self.i32(40);
         let one = self.i32(1);
         let mut acc: Option<V> = None;
@@ -371,13 +466,49 @@ impl Module {
         let ok = self.cmp(b, pred::IUGE, acc.expect("a factor"), lim);
         let term = self.blocks[b].term.take();
         self.blocks[b].term = Some(Term::CondBr(ok, join, slow));
-        self.blocks[slow].body = body[..cut].iter().copied().filter(|i| in_s.contains(i) || cond.contains(i)).collect();
+        // The slow side: the region as it was, each laned guard reading its own clone of its
+        // condition (the originals die with their last guard).
+        let mut slow_body: Vec<u32> = Vec::new();
+        let mut cloned: HashMap<u32, V> = HashMap::new();
+        for &id in &region {
+            if let Some(nodes) = trees.get(&id) {
+                for &n in nodes {
+                    if cloned.contains_key(&n) {
+                        continue;
+                    }
+                    let mut op = self.insts[n as usize].op.clone();
+                    map_operands(&mut op, |v| match v {
+                        V::Inst(i) => cloned.get(&i).copied().unwrap_or(v),
+                        v => v,
+                    });
+                    let ty = self.insts[n as usize].ty;
+                    let c = self.insts.len() as u32;
+                    self.insts.push(super::super::Inst { ty, op });
+                    slow_body.push(c);
+                    cloned.insert(n, V::Inst(c));
+                }
+                if let Op::Select(c, _, _) = &mut self.insts[id as usize].op
+                    && let V::Inst(ci) = *c
+                {
+                    *c = cloned[&ci];
+                }
+            }
+            slow_body.push(id);
+        }
+        let slow_conds: Vec<u32> = slow_body
+            .iter()
+            .copied()
+            .filter(|i| !in_s.contains(i))
+            .collect();
+        self.blocks[slow].body = slow_body;
         self.blocks[slow].term = Some(Term::Br(join));
         // Joins for region values read past it.
         let mut phi_of: HashMap<u32, V> = HashMap::new();
         for &id in &region {
             let read_past = outside.contains(&id)
-                || users.get(&id).is_some_and(|us| us.iter().any(|u| !in_s.contains(u) && !cond.contains(u)))
+                || users
+                    .get(&id)
+                    .is_some_and(|us| us.iter().any(|u| !in_s.contains(u)))
                 || matches!(term, Some(Term::CondBr(V::Inst(i), _, _)) if i == id);
             if !read_past {
                 continue;
@@ -389,7 +520,12 @@ impl Module {
             phi_of.insert(id, ph);
         }
         let joins: HashSet<u32> = self.blocks[join].phis.iter().copied().collect();
-        let skip: HashSet<u32> = region.iter().chain(&slow_conds).copied().chain(joins.iter().copied()).collect();
+        let skip: HashSet<u32> = region
+            .iter()
+            .chain(&slow_conds)
+            .copied()
+            .chain(joins.iter().copied())
+            .collect();
         let fast_new: HashSet<u32> = self.blocks[b].body.iter().copied().collect();
         let rename = |v: V| match v {
             V::Inst(i) => phi_of.get(&i).copied().unwrap_or(v),
@@ -399,7 +535,12 @@ impl Module {
             if bb == slow {
                 continue;
             }
-            let ids: Vec<u32> = self.blocks[bb].phis.iter().chain(&self.blocks[bb].body).copied().collect();
+            let ids: Vec<u32> = self.blocks[bb]
+                .phis
+                .iter()
+                .chain(&self.blocks[bb].body)
+                .copied()
+                .collect();
             for id in ids {
                 if skip.contains(&id) || (bb == b && fast_new.contains(&id)) {
                     continue;
@@ -499,7 +640,14 @@ mod tests {
     fn legacy_lane_is_exact_on_a_shared_factor() {
         let (mut m, b, f32t) = mk();
         scaled(&mut m, b, f32t);
-        let v = verify_pass_with("legacy-lane", &m, Options { seeds: 256, ..Options::default() });
+        let v = verify_pass_with(
+            "legacy-lane",
+            &m,
+            Options {
+                seeds: 256,
+                ..Options::default()
+            },
+        );
         assert!(v.changed(), "the lane should take the region");
         let k = super::last_counts();
         assert!(k.is_some_and(|k| k.laned == 6 && k.regions == 1), "{k:?}");
@@ -513,7 +661,10 @@ mod tests {
         let p = legacy(&mut m, b, a, x);
         sink(&mut m, b, f32t, p);
         let v = verify_pass("legacy-lane", &m);
-        assert!(!v.changed(), "one guard on two factors costs as much as its lane");
+        assert!(
+            !v.changed(),
+            "one guard on two factors costs as much as its lane"
+        );
     }
 
     /// Control: the fast side alone (every guard its product) differs from the guards on
@@ -579,12 +730,28 @@ mod tests {
                 continue;
             };
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                verify_pass_with("legacy-lane", &m, Options { seeds: 16, limit: 20_000, ..Options::default() })
+                verify_pass_with(
+                    "legacy-lane",
+                    &m,
+                    Options {
+                        seeds: 16,
+                        limit: 20_000,
+                        ..Options::default()
+                    },
+                )
             }));
             match r {
                 Ok(v) => {
                     let k = super::last_counts().unwrap_or_default();
-                    writeln!(out, "{h},ok,changed={},runs={},finished={},laned={}", v.changed(), v.runs, v.finished, k.laned).unwrap();
+                    writeln!(
+                        out,
+                        "{h},ok,changed={},runs={},finished={},laned={}",
+                        v.changed(),
+                        v.runs,
+                        v.finished,
+                        k.laned
+                    )
+                    .unwrap();
                 }
                 Err(e) => {
                     bad += 1;
@@ -593,7 +760,15 @@ mod tests {
                         .cloned()
                         .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
                         .unwrap_or_default();
-                    writeln!(out, "{h},FAIL,{}", msg.replace([',', '\n'], ";").chars().take(400).collect::<String>()).unwrap();
+                    writeln!(
+                        out,
+                        "{h},FAIL,{}",
+                        msg.replace([',', '\n'], ";")
+                            .chars()
+                            .take(400)
+                            .collect::<String>()
+                    )
+                    .unwrap();
                 }
             }
             out.flush().unwrap();

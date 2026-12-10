@@ -42,7 +42,7 @@ fn main() {
     let mut out = std::fs::File::create(&a[3]).unwrap();
     writeln!(
         out,
-        "hash,stage,dxil_bytes,insts,blocks,peak,guards,laned,regions,factors,fast_before,fast_after,fast_before_alu,fast_after_alu,skip_const,skip_unprofitable,unmatched,error"
+        "hash,stage,dxil_bytes,insts,blocks,peak,guards,laned,regions,factors,fast_before,fast_after,fast_before_alu,fast_after_alu,skip_const,skip_unprofitable,unmatched,total_before,total_after,fast_path,error"
     )
     .unwrap();
     let mut seen = HashSet::new();
@@ -63,7 +63,7 @@ fn main() {
                 }
                 writeln!(
                     out,
-                    "{h},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
+                    "{h},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
                     hs.stage,
                     hs.dxil.len(),
                     s.insts,
@@ -79,12 +79,20 @@ fn main() {
                     k.after_alu,
                     k.skip_const,
                     k.skip_unprofitable,
-                    k.unmatched
+                    k.unmatched,
+                    k.total_before,
+                    k.total_after,
+                    k.fast_path
                 )
                 .unwrap();
             }
             Ok(Err(e)) => {
-                writeln!(out, "{h},,,,,,,,,,,,,,{}", e.to_string().replace([',', '\n'], ";")).unwrap();
+                writeln!(
+                    out,
+                    "{h},,,,,,,,,,,,,,{}",
+                    e.to_string().replace([',', '\n'], ";")
+                )
+                .unwrap();
             }
             Err(_) => writeln!(out, "{h},,,,,,,,,,,,,,panic").unwrap(),
         }
