@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 28] = [
+const RUNTIME_ONLY: [&str; 29] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -80,6 +80,7 @@ const RUNTIME_ONLY: [&str; 28] = [
     "LARP_TARGETING_DIAG",
     "LARP_LOOK_STAMP",
     "LARP_LOOKDIAG",
+    "LARP_GEOMETRY_WHOLE_GUARD",
 ];
 /// Nor do those with these prefixes (the bench routes move the player and
 /// the clock, never a pipeline).
@@ -171,7 +172,6 @@ const MANIFEST_AFFECTING: [&str; 173] = [
     "LARP_FSR_FG_VERSION",
     "LARP_FSR_PRE_EXPOSURE",
     "LARP_GEOMETRY_TILED",
-    "LARP_GEOMETRY_WHOLE_GUARD",
     "LARP_GPU_DETILE",
     "LARP_GPU_DETILE_MIN_BYTES",
     "LARP_GPU_PROFILE_TOP",
