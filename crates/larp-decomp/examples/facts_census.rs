@@ -70,6 +70,9 @@ fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>, Vec<String>), String> {
     let t = std::time::Instant::now();
     let table = facts::solve(&dag);
     let solve_us = t.elapsed().as_micros() as u64;
+    if std::env::var_os("CENSUS_TRACE").is_some() {
+        eprintln!("nodes {} solve {:.1} ms", dag.nodes.len(), solve_us as f64 / 1e3);
+    }
     let cert_ok = u64::from(facts::check(&dag, &table).is_ok());
     let rws = idiom::find(&dag, &table);
     // S2: HOME-2944's unsound ceiling, every opaque float read finite within ±1e6.
@@ -79,7 +82,7 @@ fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>, Vec<String>), String> {
             .then(|| Fact::F(FFact { nan: false, lo: -1e6, hi: 1e6, nzero: true, pzero: true, mag: 0.0 }))
     };
     let table2 = facts::solve_with(&dag, &s2);
-    let rws2 = idiom::find(&dag, &table2);
+    let rws2 = idiom::find_once(&dag, &table2);
     // S1: only uniform opaque floats (cbuffer constants, user data: checkable once per
     // draw on the CPU, or once per wave) assumed finite.
     let s1 = |n: NodeId| -> Option<Fact> {
@@ -103,8 +106,8 @@ fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>, Vec<String>), String> {
             .then(|| Fact::F(FFact { nan: false, lo: f64::from(f32::MIN_POSITIVE), hi: f64::from(f32::MAX), nzero: false, pzero: false, mag: f64::from(f32::MIN_POSITIVE) }))
     };
     let table3 = facts::solve_with(&dag, &s3);
-    let rws3 = idiom::find(&dag, &table3);
-    let rws1 = idiom::find(&dag, &table1);
+    let rws3 = idiom::find_once(&dag, &table3);
+    let rws1 = idiom::find_once(&dag, &table1);
     let count = |rs: &[idiom::Rewrite], r: idiom::RuleId| rs.iter().filter(|x| x.rule == r).count() as u64;
     let is_op = |f: &dyn Fn(&Op) -> bool| dag.nodes.iter().filter(|n| matches!(&n.op, NodeOp::Ir(op) if f(op))).count() as u64;
     let lm_occ = is_op(&|o| matches!(o, Op::MulLegacy | Op::MadLegacy { .. }));
@@ -240,7 +243,8 @@ fn main() {
     }
     let threads: usize = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(1);
     let every: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(8);
-    let idx: Vec<usize> = (0..cs.len()).filter(|i| i % every == 0).collect();
+    let only: Option<Vec<usize>> = std::env::var("CENSUS_ONLY").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect());
+    let idx: Vec<usize> = (0..cs.len()).filter(|i| only.as_ref().map_or(i % every == 0, |o| o.contains(i))).collect();
     let next = AtomicUsize::new(0);
     let rows = Mutex::new(Vec::new());
     let classes: Mutex<std::collections::BTreeMap<(String, String), u64>> = Mutex::new(Default::default());
@@ -250,7 +254,14 @@ fn main() {
             s.spawn(|| loop {
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&i) = idx.get(k) else { break };
+                let t = std::time::Instant::now();
+                if std::env::var_os("CENSUS_TRACE").is_some() {
+                    eprintln!("start {i}");
+                }
                 let r = std::panic::catch_unwind(|| row(cs[i]));
+                if t.elapsed().as_secs_f64() > 2.0 {
+                    eprintln!("slow: {i} {:.1} s", t.elapsed().as_secs_f64());
+                }
                 let line = match r {
                     Ok(Ok((st, v, srcs))) => {
                         let mut cl = classes.lock().unwrap();

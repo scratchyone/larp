@@ -425,7 +425,8 @@ pub fn fmul(a: FFact, b: FFact) -> FFact {
     let p = [emul(a.lo, b.lo), emul(a.lo, b.hi), emul(a.hi, b.lo), emul(a.hi, b.hi)];
     let lo = p.iter().cloned().fold(f64::INFINITY, f64::min);
     let hi = p.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let mag = a.mag * b.mag;
+    // (0 × ∞ would be NaN: a factor with no bound gives none)
+    let mag = if a.mag == 0.0 || b.mag == 0.0 { 0.0 } else { a.mag * b.mag };
     // a zero result: a zero operand, or underflow (or a flush) below the smallest normal
     let zero = a.nzero || a.pzero || b.nzero || b.pzero || mag < 2.0 * MINP;
     let zpos = zero && ((a.sign_pos() && b.sign_pos()) || (a.sign_neg() && b.sign_neg()));
@@ -881,9 +882,13 @@ pub fn solve_with(dag: &ExprDag, hyp: &dyn Fn(NodeId) -> Option<Fact>) -> FactTa
     let n = dag.nodes.len();
     let mut facts: Vec<Fact> = dag.nodes.iter().map(|x| Fact::bottom(x.ty)).collect();
     let mut changes = vec![0u32; n];
+    let mut frozen = vec![false; n];
     loop {
         let mut changed = false;
         for i in 0..n {
+            if frozen[i] {
+                continue;
+            }
             let id = NodeId(i as u32);
             let new = hyp(id).unwrap_or_else(|| transfer(dag, id, &|x| facts[x.ix()]));
             let old = facts[i];
@@ -898,6 +903,7 @@ pub fn solve_with(dag: &ExprDag, hyp: &dyn Fn(NodeId) -> Option<Fact>) -> FactTa
             };
             if changes[i] > 64 {
                 facts[i] = Fact::top(dag.nodes[i].ty);
+                frozen[i] = true;
             }
             changed = true;
         }

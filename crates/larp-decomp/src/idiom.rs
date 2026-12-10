@@ -171,26 +171,30 @@ pub fn sign_dead(dag: &ExprDag, facts: &FactTable) -> Vec<bool> {
     let mut dead: Vec<bool> = (0..dag.nodes.len())
         .map(|i| dag.nodes[i].ty == Scalar::F32 && !roots[i] && !users[i].is_empty())
         .collect();
-    loop {
-        let mut changed = false;
-        // users mostly come after their operands: a reverse sweep settles chains in one pass
-        for i in (0..dag.nodes.len()).rev() {
-            if !dead[i] {
-                continue;
-            }
-            let v = NodeId(i as u32);
-            let ok = users[i].iter().all(|&u| {
-                sign_insensitive_use(dag, facts, u, v) || (dead[u.ix()] && sign_propagating_use(dag, facts, u, v))
-            });
-            if !ok {
-                dead[i] = false;
-                changed = true;
-            }
+    // worklist: a value's verdict depends on its users'; when one flips to observed, its
+    // operands are re-checked
+    let mut work: Vec<usize> = (0..dag.nodes.len()).rev().filter(|&i| dead[i]).collect();
+    let mut queued = dead.clone();
+    while let Some(i) = work.pop() {
+        queued[i] = false;
+        if !dead[i] {
+            continue;
         }
-        if !changed {
-            return dead;
+        let v = NodeId(i as u32);
+        let ok = users[i].iter().all(|&u| {
+            sign_insensitive_use(dag, facts, u, v) || (dead[u.ix()] && sign_propagating_use(dag, facts, u, v))
+        });
+        if !ok {
+            dead[i] = false;
+            for &a in &dag.nodes[i].args {
+                if dead[a.ix()] && !queued[a.ix()] {
+                    queued[a.ix()] = true;
+                    work.push(a.ix());
+                }
+            }
         }
     }
+    dead
 }
 
 /// For a max/min with a ±0 constant operand: the facts of the other operand. A denormal
@@ -273,8 +277,9 @@ pub fn find(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
     find_once(dag, facts).into_iter().filter(|r| !is_sink(r.rule)).collect()
 }
 
-/// One pass: every rewrite `facts` justify on `dag` as it stands.
-fn find_once(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
+/// One pass: every rewrite `facts` justify on `dag` as it stands (sign-sink rewrites judged
+/// alone; [`find`] composes them).
+pub fn find_once(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
     let dead = sign_dead(dag, facts);
     let insensitive = |n: NodeId| -> bool { dead[n.ix()] };
     let mut out = Vec::new();
