@@ -44,15 +44,44 @@ pub fn error_kind(e: &larp_shader::ShaderError) -> &'static str {
     }
 }
 
+fn is_nan(w: u32) -> bool {
+    w & 0x7f80_0000 == 0x7f80_0000 && w & 0x007f_ffff != 0
+}
+
+/// Whether two output words differ; with `nan_equal`, two f32 NaNs of any
+/// payload or sign do not.
+pub fn words_differ(a: u32, b: u32, nan_equal: bool) -> bool {
+    a != b && !(nan_equal && is_nan(a) && is_nan(b))
+}
+
+fn word_at(v: &[u8], i: usize) -> u32 {
+    v.get(4 * i..4 * i + 4).map_or(0, |s| u32::from_le_bytes(s.try_into().unwrap()))
+}
+
 /// The first difference of two output sets: (buffer, byte, old word, new word).
 pub fn first_difference(
     old: &[(world::BufKey, Vec<u8>)],
     new: &[(world::BufKey, Vec<u8>)],
 ) -> Option<(String, usize, u32, u32)> {
+    first_difference_nan(old, new, false)
+}
+
+/// [`first_difference`], NaNs equal to NaNs with `nan_equal`.
+pub fn first_difference_nan(
+    old: &[(world::BufKey, Vec<u8>)],
+    new: &[(world::BufKey, Vec<u8>)],
+    nan_equal: bool,
+) -> Option<(String, usize, u32, u32)> {
     for (k, a) in old {
         let Some((_, b)) = new.iter().find(|(kk, _)| kk == k) else {
             return Some((format!("{k} (only old)"), 0, 0, 0));
         };
+        if nan_equal && a.len() == b.len() {
+            if let Some(i) = (0..a.len() / 4).find(|&i| words_differ(word_at(a, i), word_at(b, i), true)) {
+                return Some((k.to_string(), 4 * i, word_at(a, i), word_at(b, i)));
+            }
+            continue;
+        }
         if a != b {
             let at = a.iter().zip(b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
             let word = |v: &[u8]| {
@@ -65,10 +94,15 @@ pub fn first_difference(
     new.iter().find(|(k, _)| !old.iter().any(|(kk, _)| kk == k)).map(|(k, _)| (format!("{k} (only new)"), 0, 0, 0))
 }
 
-/// Differing dwords of two output sets, counted.
-pub fn differing_words(old: &[(world::BufKey, Vec<u8>)], new: &[(world::BufKey, Vec<u8>)]) -> usize {
-    old.iter()
-        .filter_map(|(k, a)| new.iter().find(|(kk, _)| kk == k).map(|(_, b)| (a, b)))
-        .map(|(a, b)| a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count())
-        .sum()
+/// Differing dwords of two output sets, counted: (all, those where not both are NaNs).
+pub fn differing_words(old: &[(world::BufKey, Vec<u8>)], new: &[(world::BufKey, Vec<u8>)]) -> (usize, usize) {
+    let mut n = (0, 0);
+    for (a, b) in old.iter().filter_map(|(k, a)| new.iter().find(|(kk, _)| kk == k).map(|(_, b)| (a, b))) {
+        for i in 0..a.len().min(b.len()) / 4 {
+            let (x, y) = (word_at(a, i), word_at(b, i));
+            n.0 += usize::from(x != y);
+            n.1 += usize::from(words_differ(x, y, true));
+        }
+    }
+    n
 }

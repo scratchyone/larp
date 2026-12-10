@@ -52,8 +52,8 @@ side() { # side <label> <rev[+patch]>
   local extra=""; [ "$label" = old ] && extra=${OLD_ENV:-}; [ "$label" = new ] && extra=${NEW_ENV:-}
   env $extra "$work/bin/fuzz-diff-$label" translate "$corpus" "$work/run-$label" --rev "$spec ($(git -C "$wt" rev-parse --short HEAD))${extra:+ $extra}" --jobs "$jobs"
 }
-side old "$old"
-side new "$new"
+# REUSE=1: keep run-old/ and run-new/ from an earlier run (executor or report changes only).
+if [ "${REUSE:-0}" != 1 ]; then side old "$old"; side new "$new"; fi
 # How many translations the change touches at all (identical DXIL needs no execution).
 nd=0; nt=0
 for f in "$work"/run-old/*.dxil; do nt=$((nt + 1)); cmp -s "$f" "$work/run-new/$(basename "$f")" || nd=$((nd + 1)); done
@@ -70,14 +70,25 @@ t0=$(date +%s.%N)
 # One Wine process per core, each a shard of the corpus (a small dispatch keeps lavapipe on one core).
 shards=${SHARDS:-$(nproc)}
 for i in $(seq 0 $((shards - 1))); do
-  (cd "$work/bin" && VK_DRIVER_FILES=${LVP_ICD:?set LVP_ICD to the wide-wave lavapipe ICD json (tools/build-lavapipe.sh)} \
-    WINEDLLOVERRIDES="d3d12,d3d12core=n" LP_NATIVE_VECTOR_WIDTH=${LANES_BITS:-1024} VKD3D_DEBUG=none WINEDEBUG=-all \
-    wine fuzz-diff.exe exec --corpus "$(z "$corpus")" --old "$(z "$work/run-old")" --new "$(z "$work/run-new")" \
-      --out "$(z "$work/exec")" --seeds "$seeds" --shard "$i/$shards" ${EXEC_ARGS:-} > "$work/exec/log.$i" 2>&1) &
+  (
+    # A program that kills the executor is listed in crashed.<i> and the shard resumes after it.
+    for attempt in $(seq 1 100); do
+      if (cd "$work/bin" && timeout "${EXEC_TIMEOUT:-3600}" env VK_DRIVER_FILES=${LVP_ICD:?set LVP_ICD to the wide-wave lavapipe ICD json (tools/setup-box.sh)} \
+        WINEDLLOVERRIDES="d3d12,d3d12core=n" LP_NATIVE_VECTOR_WIDTH=${LANES_BITS:-1024} VKD3D_DEBUG=none WINEDEBUG=-all \
+        wine fuzz-diff.exe exec --corpus "$(z "$corpus")" --old "$(z "$work/run-old")" --new "$(z "$work/run-new")" \
+          --out "$(z "$work/exec")" --seeds "$seeds" --shard "$i/$shards" ${EXEC_ARGS:-} >> "$work/exec/log.$i" 2>&1) \
+         && [ ! -f "$work/exec/progress.$i" ]; then break; fi
+      [ -f "$work/exec/progress.$i" ] && { cat "$work/exec/progress.$i"; echo; } >> "$work/exec/crashed.$i"
+    done
+  ) &
 done
 wait
-{ head -1 "$work/exec/exec.0.tsv"; for f in "$work"/exec/exec.*.tsv; do tail -n +2 "$f"; done | sort; } > "$work/exec/exec.tsv"
+{ head -1 "$work/exec/exec.0.tsv"; for f in "$work"/exec/exec.*.tsv; do tail -n +2 "$f"; done | sort -t$'\t' -k1,1 -u; } > "$work/exec/exec.tsv"
+# A comparison of two identical translators proves nothing: say so.
+nd=0; for f in "$work"/run-old/*.dxil; do cmp -s "$f" "$work/run-new/$(basename "$f")" || nd=$((nd + 1)); done
+echo "translations whose DXIL differs between old and new: $nd"
 n=$(($(wc -l < "$work/exec/exec.tsv") - 1)); secs=$(echo "$(date +%s.%N) - $t0" | bc)
+cat "$work"/exec/crashed.* 2>/dev/null | sed 's/^/executor crashed on: /' || true
 echo "exec: $n programs x 2 translations x $seeds seeds in $secs s ($(echo "scale=2; $n / $secs" | bc) programs/s, $shards processes)"
 rep=()
 if [ -n "$DXC" ]; then rep=(--dxc "$DXC/bin/dxc" --dxv "$DXC/bin/dxv"); export LD_LIBRARY_PATH=$DXC/lib:${LD_LIBRARY_PATH:-}; fi

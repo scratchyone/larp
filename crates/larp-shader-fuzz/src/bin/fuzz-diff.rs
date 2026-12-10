@@ -3,9 +3,10 @@
 //!
 //! ```text
 //! fuzz-diff translate <corpus> <out> [--wave 32|64] [--title-limit N] [--rev TEXT] [--jobs N]
-//! fuzz-diff exec --corpus C --old A --new B --out DIR [--seeds N] [--dxil dxil.dll] [--oracle DIR] [--dump DIR] [--no-repeat] [--shard I/N]   (Windows / Wine)
+//! fuzz-diff exec --corpus C --old A --new B --out DIR [--seeds N] [--dxil dxil.dll] [--oracle DIR] [--dump DIR] [--no-repeat] [--nan-equal] [--shard I/N] [--timeout S]   (Windows / Wine)
 //! fuzz-diff report --corpus C --old A --new B --exec DIR [--dxc PATH] [--dxv PATH]
 //! fuzz-diff world --corpus C --out DIR [--seeds N]
+//! fuzz-diff views <container...>
 //! fuzz-diff mkcs <code.bin> <out> [--threads N] [--wave64] [--vgprs N] [--lds BYTES]
 //! ```
 
@@ -57,12 +58,16 @@ fn die(m: &str) -> ! {
     std::process::exit(2)
 }
 
-/// Container files of a corpus directory, by name (sidecars left out).
+/// Container files (`DXBC`) of a corpus directory, by name.
 fn corpus(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())))
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_file() && p.extension().is_none_or(|x| x != "meta"))
+        .filter(|p| {
+            let mut magic = [0u8; 4];
+            std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic)).is_ok() && &magic == b"DXBC"
+        })
         .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
         .collect();
     v.sort();
@@ -159,6 +164,19 @@ fn world_cmd(a: &Args) {
             let w = world::world(&p, seed, &bounds(&path));
             oracle::write_world(&out.join(&name).join(format!("s{seed}")), &w).unwrap();
         }
+    }
+}
+
+/// `views <container>`: each descriptor use the harness finds, and the view it makes.
+fn views_cmd(a: &Args) {
+    for f in &a.pos {
+        let p = diff::program(&std::fs::read(f).unwrap_or_default()).unwrap_or_else(|e| die(&e));
+        let (views, conflicts, uses) = world::view_uses(&p);
+        println!("{f}:");
+        for (slot, entry, name, view) in uses {
+            println!("  param {slot} entry {entry} (byte {}): {name} -> {view:?}", entry * 32);
+        }
+        println!("  views: {views:?}\n  conflicts: {conflicts:?}");
     }
 }
 
@@ -303,6 +321,8 @@ fn exec(a: &Args) {
     let oracle_dir = a.get("oracle").map(PathBuf::from);
     let dump_dir = a.get("dump").map(PathBuf::from);
     let repeat = !a.flags.iter().any(|f| f == "no-repeat");
+    // `--nan-equal`: two f32 NaNs (any payload, any sign) compare equal.
+    let nan_equal = a.flags.iter().any(|f| f == "nan-equal");
     std::fs::create_dir_all(&out).unwrap();
     let (co, cn) = (config(&old), config(&new));
     let title: u32 = co.get("title_limit").and_then(|v| v.parse().ok()).unwrap_or(1024);
@@ -314,8 +334,7 @@ fn exec(a: &Args) {
     let ex = diff::exec::Exec::new().unwrap_or_else(|e| die(&format!("no D3D12 device: {e}")));
     eprintln!("device: wave lanes {}..{}", ex.lanes[0], ex.lanes[1]);
     let mut validator = a.get("dxil").map(|p| Validator::load(Some(Path::new(p))).unwrap_or_else(|e| die(&e)));
-    let header = "program\tdxv_old\tdxv_new\tpso_old\tpso_new\tseeds\tverdict\tdiff_words\tfirst_diff\toracle_old\toracle_new\texec_ms\tpso_ms";
-    let mut rows = vec![header.to_owned()];
+    let header = "program\tdxv_old\tdxv_new\tpso_old\tpso_new\tseeds\tverdict\tdiff_words\tnon_nan_words\tfirst_diff\toracle_old\toracle_new\texec_ms\tpso_ms";
     let t0 = Instant::now();
     // `--shard i/n`: every n-th program from the i-th, for n processes side by side.
     let (shard, shards) = a
@@ -324,13 +343,73 @@ fn exec(a: &Args) {
         .and_then(|(i, n)| Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?)))
         .unwrap_or((0, 1));
     let files: Vec<_> = corpus(&src).into_iter().enumerate().filter(|(i, _)| i % shards == shard).map(|(_, f)| f).collect();
+    // Rows go out as they are made, so a run that a program crashes resumes after it
+    // (`progress.<shard>` names the program in hand; the caller lists it in
+    // `crashed.<shard>` and runs again).
+    let tsv = out.join(if shards > 1 { format!("exec.{shard}.tsv") } else { "exec.tsv".into() });
+    let done: std::collections::BTreeSet<String> = std::fs::read_to_string(&tsv)
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split('\t').next().map(String::from))
+        .collect();
+    // `crashed.<shard>`: `<name>` (the process died on it) or `<name>\thang` (the watchdog stopped it).
+    let crashed_file = out.join(format!("crashed.{shard}"));
+    let crashed: BTreeMap<String, &str> = std::fs::read_to_string(&crashed_file)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| match l.split_once('\t') {
+            Some((n, _)) => (n.to_owned(), "hang"),
+            None => (l.to_owned(), "exec-crash"),
+        })
+        .collect();
+    // `--timeout S` (default 120): a program still running after S seconds is a hang; the
+    // watchdog records it and ends the process, and the caller resumes after it.
+    let limit = a.num("timeout", 120);
+    let current: std::sync::Arc<std::sync::Mutex<Option<(String, Instant)>>> = Default::default();
+    {
+        let current = current.clone();
+        let (crashed_file, progress) = (crashed_file.clone(), out.join(format!("progress.{shard}")));
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if let Some((name, t)) = current.lock().unwrap().clone()
+                && t.elapsed().as_secs() >= limit
+            {
+                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&crashed_file).unwrap();
+                std::io::Write::write_all(&mut f, format!("{name}\thang\n").as_bytes()).unwrap();
+                let _ = std::fs::remove_file(&progress);
+                eprintln!("watchdog: {name} ran past {limit} s");
+                std::process::exit(3);
+            }
+        });
+    }
+    let mut sink = std::fs::OpenOptions::new().create(true).append(true).open(&tsv).unwrap();
+    if done.is_empty() {
+        std::io::Write::write_all(&mut sink, format!("{header}\n").as_bytes()).unwrap();
+    }
+    let progress = out.join(format!("progress.{shard}"));
+    let mut rows: Vec<String> = Vec::new();
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
     for (name, path) in &files {
+        for r in rows.drain(..) {
+            std::io::Write::write_all(&mut sink, format!("{r}\n").as_bytes()).unwrap();
+        }
+        if done.contains(name) {
+            continue;
+        }
+        if let Some(&why) = crashed.get(name) {
+            *tally.entry(why.into()).or_default() += 1;
+            let what = if why == "hang" { "ran past the watchdog's limit" } else { "the executor process died on it" };
+            rows.push(format!("{name}\t-\t-\t-\t-\t0\t{why}\t0\t0\t{what}\t-\t-\t0\t0"));
+            continue;
+        }
+        std::fs::write(&progress, name).unwrap();
+        *current.lock().unwrap() = Some((name.clone(), Instant::now()));
         let t = Instant::now();
         let prog = match diff::program(&std::fs::read(path).unwrap_or_default()) {
             Ok(p) => p,
             Err(e) => {
-                rows.push(format!("{name}\t-\t-\t-\t-\t0\tbad-container\t0\t{e}\t-\t-\t0\t0"));
+                rows.push(format!("{name}\t-\t-\t-\t-\t0\tbad-container\t0\t0\t{e}\t-\t-\t0\t0"));
                 continue;
             }
         };
@@ -370,9 +449,14 @@ fn exec(a: &Args) {
         let mut verdict = "same".to_owned();
         let mut first = String::new();
         let mut words = 0usize;
+        let mut real_words = 0usize;
         let mut ran = 0u64;
         let mut oracle_v = ["-".to_owned(), "-".to_owned()];
         match (&po, &pn, &so, &sn) {
+            (Some(Ok(_)), Some(Ok(_)), Some(_), Some(_)) if !world::world(&prog, 0, &b).conflicts.is_empty() => {
+                verdict = "view-conflict".into();
+                first = format!("table entries taken as two different views: {:?}", world::world(&prog, 0, &b).conflicts);
+            }
             (Some(Ok(po)), Some(Ok(pn)), Some(so), Some(sn)) => {
                 for seed in 0..seeds {
                     let w = world::world(&prog, seed, &b);
@@ -381,13 +465,22 @@ fn exec(a: &Args) {
                     ran += 1;
                     // A program whose result depends on the order its threads run in
                     // (racing stores) differs from itself: no translation is to blame.
-                    if repeat
-                        && let (Ok(o), Ok(again)) = (&ro, run(so, po))
-                        && let Some((k, at, x, y)) = diff::first_difference(o, &again)
-                    {
-                        verdict = "racy".into();
-                        first = format!("seed{seed} old twice: {k}+{at:#x} {x:08x} vs {y:08x}");
-                        break;
+                    if repeat {
+                        let mut unsteady = None;
+                        if let (Ok(o), Ok(again)) = (&ro, run(so, po))
+                            && let Some(d) = diff::first_difference_nan(o, &again, nan_equal)
+                        {
+                            unsteady = Some(("old", d));
+                        } else if let (Ok(n), Ok(again)) = (&rn, run(sn, pn))
+                            && let Some(d) = diff::first_difference_nan(n, &again, nan_equal)
+                        {
+                            unsteady = Some(("new", d));
+                        }
+                        if let Some((side, (k, at, x, y))) = unsteady {
+                            verdict = "racy".into();
+                            first = format!("seed{seed} {side} twice: {k}+{at:#x} {x:08x} vs {y:08x}");
+                            break;
+                        }
                     }
                     match (ro, rn) {
                         (Ok(o), Ok(n)) => {
@@ -410,7 +503,7 @@ fn exec(a: &Args) {
                                     }
                                 }
                             }
-                            if let Some((k, at, x, y)) = diff::first_difference(&o, &n) {
+                            if let Some((k, at, x, y)) = diff::first_difference_nan(&o, &n, nan_equal) {
                                 if verdict == "same" {
                                     verdict = "DIFFERS".into();
                                     first = format!("seed{seed} {k}+{at:#x} old={x:08x} new={y:08x}");
@@ -422,7 +515,8 @@ fn exec(a: &Args) {
                                         }
                                     }
                                 }
-                                words += diff::differing_words(&o, &n);
+                                words += diff::differing_words(&o, &n).0;
+                                real_words += diff::differing_words(&o, &n).1;
                             }
                         }
                         (Err(e), _) => {
@@ -450,7 +544,7 @@ fn exec(a: &Args) {
         }
         *tally.entry(verdict.clone()).or_default() += 1;
         rows.push(format!(
-            "{name}\t{dxv_o}\t{dxv_n}\t{}\t{}\t{ran}\t{verdict}\t{words}\t{first}\t{}\t{}\t{:.1}\t{pso_ms:.1}",
+            "{name}\t{dxv_o}\t{dxv_n}\t{}\t{}\t{ran}\t{verdict}\t{words}\t{real_words}\t{first}\t{}\t{}\t{:.1}\t{pso_ms:.1}",
             ptxt(&po),
             ptxt(&pn),
             oracle_v[0],
@@ -458,8 +552,11 @@ fn exec(a: &Args) {
             t.elapsed().as_secs_f64() * 1e3
         ));
     }
-    let tsv = if shards > 1 { format!("exec.{shard}.tsv") } else { "exec.tsv".into() };
-    std::fs::write(out.join(tsv), rows.join("\n") + "\n").unwrap();
+    *current.lock().unwrap() = None;
+    for r in rows.drain(..) {
+        std::io::Write::write_all(&mut sink, format!("{r}\n").as_bytes()).unwrap();
+    }
+    let _ = std::fs::remove_file(&progress);
     let secs = t0.elapsed().as_secs_f64();
     println!(
         "executed {} programs x 2 translations x {seeds} seeds in {secs:.2} s ({:.2} programs/s)",
@@ -481,13 +578,14 @@ fn exec(_: &Args) {
 fn main() {
     let v: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = v.first() else { die("translate | exec | report | world | mkcs") };
-    let a = args(&v[1..], &["wave64", "no-repeat"]);
+    let a = args(&v[1..], &["wave64", "no-repeat", "nan-equal"]);
     match cmd.as_str() {
         "translate" => translate(&a),
         "exec" => exec(&a),
         "report" => report(&a),
         "world" => world_cmd(&a),
         "mkcs" => mkcs(&a),
+        "views" => views_cmd(&a),
         _ => die("translate | exec | report | world | mkcs"),
     }
 }
