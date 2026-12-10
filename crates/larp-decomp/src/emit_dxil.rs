@@ -835,6 +835,26 @@ impl<'b, 'm> Emitter<'b, 'm> {
             *self.stats.native_isa_ops.entry(crate::splice::op_name(&i.op)).or_default() += 1;
         }
         let s = i.ty.scalar;
+        // A console wave of 64 runs as two host waves of 32: the host's wave ops see half
+        // of it (the reference exchanges through group-shared memory and barriers there).
+        if self.func().wave64
+            && larp_shader::emit::host_uses_wave32()
+            && matches!(
+                i.op,
+                Op::ReadFirstLane
+                    | Op::ReadLane
+                    | Op::Ballot
+                    | Op::WaveAny
+                    | Op::WaveAll
+                    | Op::WaveMax
+                    | Op::ReadFirstWhere
+                    | Op::ActiveCount
+                    | Op::FirstActiveLane
+                    | Op::LaneId
+            )
+        {
+            return Err(EmitError::Unsupported(format!("{} of a wave of 64 on host waves of 32", crate::splice::op_name(&i.op))));
+        }
         if i.dst.is_some() && !env.type_ok(s) {
             // The reference keeps this in 32-bit dwords: left unresolved, so the dword the
             // lift tied a machine value to comes whole from the reference.
