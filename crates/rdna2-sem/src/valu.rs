@@ -20,7 +20,7 @@ use crate::fp::{self, Fmt, Policy};
 use crate::mode;
 use crate::ops::{LaneIn, Ty};
 use crate::wave::{
-    self, LitKind, Reading, Unsupported, Wave, code, find_op, inline_const, kind_of, unsupported,
+    self, LitKind, Reading, Unsupported, Wave, find_op, inline_const, kind_of, unsupported,
 };
 
 /// What a DPP16 source lane that EXEC masks off reads when FI is 0.
@@ -685,13 +685,10 @@ fn generic<B: Reading>(w: &mut Wave<B>, it: &Inst, exec: &B) -> Result<(), Unsup
         let m = mask_of(&bits);
         if compare {
             if cmpx {
+                // GFX10 v_cmpx writes EXEC only, in both encodings (RDNA changed this
+                // from GCN, where it also wrote VCC/SDST; LLVM's GFX10 v_cmpx_e64 has no
+                // sdst operand). Every corpus VOP3 v_cmpx encodes SDST = exec.
                 w.set_exec(&m);
-                if let Some(Operand::Scalar { code: c, .. }) = v.dst
-                    && c != code::EXEC
-                    && c != code::NULL
-                {
-                    w.set_mask(sreg(&v.dst)?, &m)?;
-                }
             } else {
                 w.set_mask(sreg(&v.dst)?, &m)?;
             }
