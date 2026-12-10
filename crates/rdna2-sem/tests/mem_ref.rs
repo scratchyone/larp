@@ -741,7 +741,7 @@ fn global_sequences() {
                 .map(|_| {
                     let a = 0x1000 + r.below(24) * 2;
                     let va = if saddr {
-                        vec![C::u32((a - sbase) as u32 & 0xffff_fffe)]
+                        vec![C::u32(a.wrapping_sub(sbase) as u32 & 0xffff_fffe)]
                     } else {
                         vec![C::u32(a as u32), C::u32(0)]
                     };
