@@ -193,3 +193,26 @@ fn scalar_out_of_a_divergent_loop_is_refused() {
     let r = lift(&LiftInput { program: &p, structured: &st, native: None, io: None, resources: None });
     assert!(matches!(r, Err(larp_decomp::lift::LiftError::Lanes(ref e)) if e.contains("divergent loop")), "{:?}", r.err());
 }
+
+/// DESIGN.md 4.1: the position/depth slice is tagged INVARIANT, the rest is not.
+#[test]
+fn position_slice_is_invariant() {
+    let l = lifted(programs::POSITION, false);
+    let f = &l.function;
+    let muls: Vec<_> = f.insts().into_iter().filter(|i| matches!(i.op, Op::FMul)).collect();
+    assert_eq!(muls.len(), 2);
+    let inv: Vec<bool> = muls.iter().map(|i| f.invariant.contains(&i.dst.expect("a result"))).collect();
+    assert_eq!(inv, vec![true, false]);
+    let add = f.insts().into_iter().find(|i| matches!(i.op, Op::FAdd)).expect("the add");
+    assert!(f.invariant.contains(&add.dst.expect("a result")));
+}
+
+#[test]
+fn reductions_dpp_permlane_and_a_guarded_readfirstlane() {
+    let l = lifted(programs::REDUCE, false);
+    let f = &l.function;
+    assert_eq!(f.machine_ops(), 0, "{:?}", l.stats.machine_by_name);
+    assert_eq!(count(f, |o| matches!(o, Op::DppWrites(_))), 2);
+    assert_eq!(count(f, |o| matches!(o, Op::Lanes(_))), 3);
+    assert_eq!(count(f, |o| matches!(o, Op::ReadFirstWhere)), 1);
+}
