@@ -69,7 +69,17 @@ fn tape_record<D: Device>(dev: D, path: &str) -> i32 {
         Err(e) => { println!("harness FAIL {e:#}"); return 2; }
     };
     let names: Vec<&str> = larp_rhi::conformance::checks::<larp_rhi::tape::Recorder<D>>().iter().map(|c| c.0).collect();
-    let out = larp_rhi::conformance::run_all_marked(&h, None, |i, _| h.dev.frame(i));
+    // LARP_TAPE_SKIP=name,name: checks left out (on devices without address capture, the ones that keep device addresses in data).
+    let skip: Vec<String> = std::env::var("LARP_TAPE_SKIP").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    let out: Vec<_> = larp_rhi::conformance::checks::<larp_rhi::tape::Recorder<D>>()
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (n, _))| !skip.iter().any(|s| s == n))
+        .map(|(i, (name, f))| {
+            h.dev.frame(i as u64);
+            larp_rhi::conformance::Outcome { name, result: f(&h) }
+        })
+        .collect();
     let bad = out.iter().filter(|o| o.result.is_err()).count();
     for o in out.iter().filter(|o| o.result.is_err()) {
         println!("{} FAIL {:#}", o.name, o.result.as_ref().err().unwrap());
@@ -98,8 +108,8 @@ fn tape_play<D: Device>(dev: D, path: &str) -> i32 {
     let t0 = std::time::Instant::now();
     match larp_rhi::tape::play(&dev, &tape) {
         Ok(r) => {
-            println!("tape played on {backend}: {} ops, {} frames, {} submits, {} checks, {} mismatches, {:.1} ms",
-                r.ops, r.frames, r.submits, r.checks, r.mismatches.len(), t0.elapsed().as_secs_f64() * 1e3);
+            println!("tape played on {backend}: {} ops, {} frames, {} submits, {} checks, {} mismatches, {} buffers relocated ({} with their address taken), {:.1} ms",
+                r.ops, r.frames, r.submits, r.checks, r.mismatches.len(), r.relocated, r.moved_taken, t0.elapsed().as_secs_f64() * 1e3);
             for m in &r.mismatches {
                 println!("mismatch {m}");
             }
@@ -132,7 +142,7 @@ fn main() {
             Ok(d) => accel(d),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
-        ("tape-record", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, title_slots: (64, 16), ..Default::default() }) {
+        ("tape-record", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, title_slots: (64, 16), capture_replay: true, ..Default::default() }) {
             Ok(d) => tape_record(d, filter.unwrap_or("conform.tape")),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
@@ -141,7 +151,7 @@ fn main() {
             Ok(d) => tape_record(d, filter.unwrap_or("conform.tape")),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
-        ("tape-play", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, title_slots: (64, 16), ..Default::default() }) {
+        ("tape-play", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, title_slots: (64, 16), capture_replay: true, ..Default::default() }) {
             Ok(d) => tape_play(d, filter.unwrap_or("conform.tape")),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },

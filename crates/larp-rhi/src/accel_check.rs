@@ -23,18 +23,17 @@ use crate::accel::*;
 use crate::conformance::Harness;
 use crate::*;
 
-pub const GRID: u32 = 32;
-pub const RAYS: u32 = GRID * GRID;
-pub const HIT_BYTES: u64 = 32;
-pub const BUILD_FLAGS: u32 =
-    flags::ALLOW_UPDATE | flags::ALLOW_COMPACTION | flags::PREFER_FAST_TRACE;
+const GRID: u32 = 32;
+const RAYS: u32 = GRID * GRID;
+const HIT_BYTES: u64 = 32;
+const BUILD_FLAGS: u32 = flags::ALLOW_UPDATE | flags::ALLOW_COMPACTION | flags::PREFER_FAST_TRACE;
 
-pub fn f32s(v: &[f32]) -> Vec<u8> {
+fn f32s(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
 /// Grid vertices at `z`.
-pub fn grid_vertices(z: f32) -> Vec<f32> {
+fn grid_vertices(z: f32) -> Vec<f32> {
     let mut v = Vec::new();
     for j in 0..9 {
         for i in 0..9 {
@@ -44,7 +43,7 @@ pub fn grid_vertices(z: f32) -> Vec<f32> {
     v
 }
 
-pub fn grid_indices() -> Vec<u8> {
+fn grid_indices() -> Vec<u8> {
     let mut idx: Vec<u16> = Vec::new();
     for j in 0..8u16 {
         for i in 0..8u16 {
@@ -56,18 +55,18 @@ pub fn grid_indices() -> Vec<u8> {
     idx.iter().flat_map(|i| i.to_le_bytes()).collect()
 }
 
-pub fn quad_vertices() -> Vec<f32> {
+fn quad_vertices() -> Vec<f32> {
     vec![
         -0.5, -0.5, -1.0, 0.5, -0.5, -1.0, 0.5, 0.5, -1.0, -0.5, -0.5, -1.0, 0.5, 0.5, -1.0, -0.5,
         0.5, -1.0,
     ]
 }
 
-pub fn transform(tx: f32, ty: f32, tz: f32) -> [f32; 12] {
+fn transform(tx: f32, ty: f32, tz: f32) -> [f32; 12] {
     [1.0, 0.0, 0.0, tx, 0.0, 1.0, 0.0, ty, 0.0, 0.0, 1.0, tz]
 }
 
-pub fn instance(t: [f32; 12], id: u32, mask: u32, flags: u32, blas: u64) -> Vec<u8> {
+fn instance(t: [f32; 12], id: u32, mask: u32, flags: u32, blas: u64) -> Vec<u8> {
     let mut b = f32s(&t);
     b.extend_from_slice(&(id & 0xff_ffff | mask << 24).to_le_bytes());
     b.extend_from_slice(&(flags << 24).to_le_bytes());

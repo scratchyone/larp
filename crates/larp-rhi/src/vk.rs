@@ -36,6 +36,9 @@ pub struct Options {
     pub sampler_slots: u32,
     /// View and sampler slots of the title layout (V1-abi): 0 for none.
     pub title_slots: (u32, u32),
+    /// Make buffers and memory replayable at the same device addresses
+    /// (tapes of programs that keep device addresses in their data).
+    pub capture_replay: bool,
 }
 
 struct QueueSlot {
@@ -43,6 +46,40 @@ struct QueueSlot {
     family: u32,
     flags: vk::QueueFlags,
     lock: Mutex<()>,
+    /// A timeline every submission on the queue signals, so sparse binds
+    /// (which Vulkan does not order against submissions) can be ordered
+    /// on it, as D3D12 orders UpdateTileMappings (HOME-3124 H2).
+    order: vk::Semaphore,
+    /// The last value signalled on `order`, and binds later submissions must wait for.
+    state: Mutex<(u64, Vec<(vk::Semaphore, u64)>)>,
+}
+
+impl QueueSlot {
+    /// The next submission's ordering: what it waits for and the value it signals.
+    fn next_submit(&self) -> (Vec<(vk::Semaphore, u64)>, u64) {
+        let mut st = self.state.lock().unwrap();
+        st.0 += 1;
+        (std::mem::take(&mut st.1), st.0)
+    }
+    /// A bind ordered on this queue and run on `exec`: it waits for everything
+    /// submitted here so far, and what is submitted here next waits for it.
+    fn order_bind(&self, exec: &QueueSlot) -> ((vk::Semaphore, u64), (vk::Semaphore, u64)) {
+        let wait = {
+            let st = self.state.lock().unwrap();
+            (self.order, st.0)
+        };
+        let signal = if std::ptr::eq(self, exec) {
+            let mut st = self.state.lock().unwrap();
+            st.0 += 1;
+            (self.order, st.0)
+        } else {
+            let mut st = exec.state.lock().unwrap();
+            st.0 += 1;
+            (exec.order, st.0)
+        };
+        self.state.lock().unwrap().1.push(signal);
+        (wait, signal)
+    }
 }
 
 pub(crate) struct Inner {
@@ -71,6 +108,7 @@ pub(crate) struct Inner {
     /// Slots per binding of the set layouts (resource, sampler).
     slots: [u32; 2],
     shader_stages: vk::ShaderStageFlags,
+    capture_replay: bool,
     /// The title layout, when the device was asked for one.
     title: Option<title::Title>,
     /// What an empty slot holds, per set: a null descriptor (a point/clamp sampler for samplers).
@@ -102,6 +140,17 @@ impl Drop for Inner {
             self.device.destroy_pipeline_layout(self.layout, None);
             for l in self.set_layouts {
                 self.device.destroy_descriptor_set_layout(l, None);
+            }
+            let mut done: Vec<vk::Semaphore> = Vec::new();
+            for q in &self.queues {
+                if !done.contains(&q.order) {
+                    done.push(q.order);
+                    self.device.destroy_semaphore(q.order, None);
+                }
+            }
+            if let Some(t) = self.title.take() {
+                self.device.destroy_pipeline_layout(t.layout, None);
+                self.device.destroy_descriptor_set_layout(t.set, None);
             }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
@@ -692,11 +741,23 @@ impl Inner {
     }
 
     fn allocate(&self, req: vk::MemoryRequirements, mem: MemKind, address: bool) -> Result<vk::DeviceMemory> {
+        self.allocate_at(req, mem, address, None)
+    }
+
+    fn allocate_at(&self, req: vk::MemoryRequirements, mem: MemKind, address: bool, replay: Option<u64>) -> Result<vk::DeviceMemory> {
         let ty = self.memory_type(req.memory_type_bits, mem)?;
-        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut f = vk::MemoryAllocateFlags::DEVICE_ADDRESS;
+        if self.capture_replay {
+            f |= vk::MemoryAllocateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY;
+        }
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(f);
+        let mut opaque = vk::MemoryOpaqueCaptureAddressAllocateInfo::default().opaque_capture_address(replay.unwrap_or(0));
         let mut info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
         if address {
             info = info.push_next(&mut flags);
+            if replay.is_some_and(|r| r != 0) {
+                info = info.push_next(&mut opaque);
+            }
         }
         Ok(unsafe { self.device.allocate_memory(&info, None) }.context("vkAllocateMemory")?)
     }
@@ -850,6 +911,9 @@ impl VkDevice {
         let mesh = mesh && fms.mesh_shader == vk::TRUE;
         let need = |ok: vk::Bool32, what: &str| if ok == vk::TRUE { Ok(()) } else { Err(anyhow!("{what} missing")) };
         need(f12.buffer_device_address, "bufferDeviceAddress")?;
+        // Asked for and missing (lavapipe): buffers land where they land, and
+        // a tape replay says so (`tape::Report::relocated`).
+        let capture_replay = options.capture_replay && f12.buffer_device_address_capture_replay == vk::TRUE;
         need(f12.timeline_semaphore, "timelineSemaphore")?;
         need(f12.runtime_descriptor_array, "runtimeDescriptorArray")?;
         need(f13.dynamic_rendering, "dynamicRendering")?;
@@ -863,6 +927,7 @@ impl VkDevice {
 
         let mut e12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
+            .buffer_device_address_capture_replay(capture_replay)
             .timeline_semaphore(true)
             .draw_indirect_count(f12.draw_indirect_count == vk::TRUE)
             .descriptor_indexing(f12.descriptor_indexing == vk::TRUE)
@@ -1050,7 +1115,11 @@ impl VkDevice {
                 // Square tiles only (D3D12 has one tile size); the largest the card takes.
                 tile: if vrs_image { tile.width.min(tile.height) } else { 0 },
                 rates_4x: has_rate(2, 4) && has_rate(4, 2) && has_rate(4, 4),
-                sum_combiner: fsr_props.fragment_shading_rate_non_trivial_combiner_ops == vk::TRUE,
+                // D3D12's SUM adds log2 sizes, which is a true multiply: VK MUL is one
+                // only with fragmentShadingRateStrictMultiplyCombiner (else it may add
+                // sizes, so 1x1 MUL 1x1 = 2x2).
+                sum_combiner: fsr_props.fragment_shading_rate_non_trivial_combiner_ops == vk::TRUE
+                    && fsr_props.fragment_shading_rate_strict_multiply_combiner == vk::TRUE,
                 image: vrs_image,
             })
         } else {
@@ -1064,11 +1133,16 @@ impl VkDevice {
             slots
                 .entry((f, i))
                 .or_insert_with(|| {
+                    let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+                    let order = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }
+                        .expect("queue order timeline");
                     Arc::new(QueueSlot {
                         queue: unsafe { device.get_device_queue(f, i) },
                         family: f,
                         flags: families[f as usize].queue_flags,
                         lock: Mutex::new(()),
+                        order,
+                        state: Mutex::new((0, Vec::new())),
                     })
                 })
                 .clone()
@@ -1201,6 +1275,7 @@ impl VkDevice {
             descriptor_sizes: (desc_sizes[0].max(desc_sizes[1]).max(desc_sizes[2]) as u32, desc_sizes[3] as u32),
             sparse_granule,
             sparse_buffers,
+            sparse_unbound_zero: sparse_buffers && props.sparse_properties.residency_non_resident_strict == vk::TRUE,
             mesh_shaders: mesh,
             shader_objects: shader_object,
             subgroup_sizes: (sg_props.min_subgroup_size, sg_props.max_subgroup_size),
@@ -1250,6 +1325,7 @@ impl VkDevice {
             calibrated: calibrated_fns,
             null_descriptors: Default::default(),
             title: None,
+            capture_replay,
         });
         let null_descriptors = {
             let i = &inner;
@@ -1276,6 +1352,72 @@ impl VkDevice {
             Arc::get_mut(&mut inner).expect("fresh").title = Some(t);
         }
         Ok(VkDevice { inner, caps })
+    }
+
+    fn create_heap_at(&self, desc: &HeapDesc, replay: Option<u64>) -> Result<Heap> {
+        let bits = match desc.usage {
+            HeapUse::Buffers => self.inner.buffer_type_bits,
+            _ => self.inner.texture_type_bits,
+        };
+        let req = vk::MemoryRequirements { size: desc.size, alignment: 65536, memory_type_bits: bits };
+        let memory = self.inner.allocate_at(req, desc.mem, desc.usage == HeapUse::Buffers, replay)?;
+        let mapped = if desc.mem.mapped() {
+            match unsafe { self.inner.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
+                Ok(p) => p as *mut u8,
+                Err(e) => {
+                    unsafe { self.inner.device.free_memory(memory, None) };
+                    return Err(e).context("vkMapMemory");
+                }
+            }
+        } else {
+            std::ptr::null_mut()
+        };
+        Ok(Heap { inner: self.inner.clone(), memory, mapped, desc: *desc })
+    }
+
+    fn create_buffer_at(&self, desc: &BufferDesc, at: Placement<'_, Heap>, replay: Option<[u64; 2]>) -> Result<Buffer> {
+        let reserved = matches!(at, Placement::Reserved);
+        let d = &self.inner.device;
+        let mut opaque = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(replay.map_or(0, |r| r[0]));
+        let mut info = self.inner.share_buffer(buffer_info(desc, reserved));
+        if self.inner.capture_replay {
+            info.flags |= vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY;
+            if replay.is_some() {
+                info = info.push_next(&mut opaque);
+            }
+        }
+        let raw = unsafe { d.create_buffer(&info, None) }.context("vkCreateBuffer")?;
+        let req = unsafe { d.get_buffer_memory_requirements(raw) };
+        let (own, mem_kind, memory, offset) = match at {
+            Placement::Committed => {
+                let m = self.inner.allocate_at(req, desc.mem, true, replay.map(|r| r[1]))?;
+                (Some(m), desc.mem, Some(m), 0)
+            }
+            Placement::Placed(h, off) => {
+                if off % req.alignment != 0 {
+                    bail!("placed buffer at {off:#x}, alignment {:#x}", req.alignment);
+                }
+                (None, h.desc.mem, Some(h.memory), off)
+            }
+            Placement::Reserved => (None, desc.mem, None, 0),
+        };
+        if let Some(m) = memory {
+            unsafe { d.bind_buffer_memory(raw, m, offset) }.context("vkBindBufferMemory")?;
+        }
+        let mapped = match (&at, memory) {
+            (Placement::Placed(h, off), _) if !h.mapped.is_null() => unsafe { h.mapped.add(*off as usize) },
+            (Placement::Committed, Some(m)) if mem_kind.mapped() => unsafe {
+                d.map_memory(m, offset, desc.size, vk::MemoryMapFlags::empty()).context("vkMapMemory")? as *mut u8
+            },
+            _ => std::ptr::null_mut(),
+        };
+        let address = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw)) };
+        if own.is_some() && desc.mem == MemKind::Device {
+            // D3D12 hands out committed resources zeroed; programs (and
+            // tapes) may rely on it.
+            self.inner.zero_buffer(raw, desc.size)?;
+        }
+        Ok(Buffer { inner: self.inner.clone(), raw, own, mapped, address, desc: *desc })
     }
 
     pub fn native(&self) -> Native {
@@ -1322,24 +1464,38 @@ impl Device for VkDevice {
     }
 
     fn create_heap(&self, desc: &HeapDesc) -> Result<Heap> {
-        let bits = match desc.usage {
-            HeapUse::Buffers => self.inner.buffer_type_bits,
-            _ => self.inner.texture_type_bits,
-        };
-        let req = vk::MemoryRequirements { size: desc.size, alignment: 65536, memory_type_bits: bits };
-        let memory = self.inner.allocate(req, desc.mem, desc.usage == HeapUse::Buffers)?;
-        let mapped = if desc.mem.mapped() {
-            match unsafe { self.inner.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
-                Ok(p) => p as *mut u8,
-                Err(e) => {
-                    unsafe { self.inner.device.free_memory(memory, None) };
-                    return Err(e).context("vkMapMemory");
-                }
-            }
-        } else {
-            std::ptr::null_mut()
-        };
-        Ok(Heap { inner: self.inner.clone(), memory, mapped, desc: *desc })
+        self.create_heap_at(desc, None)
+    }
+
+    fn heap_capture(&self, heap: &Heap) -> Option<u64> {
+        self.inner.capture_replay.then(|| unsafe {
+            self.inner.device.get_device_memory_opaque_capture_address(&vk::DeviceMemoryOpaqueCaptureAddressInfo::default().memory(heap.memory))
+        })
+    }
+
+    fn create_heap_replaying(&self, desc: &HeapDesc, capture: u64) -> Result<Heap> {
+        self.create_heap_at(desc, Some(capture))
+    }
+
+    fn address_capture(&self, buffer: &Buffer) -> Option<[u64; 2]> {
+        if !self.inner.capture_replay {
+            return None;
+        }
+        let d = &self.inner.device;
+        let b = unsafe { d.get_buffer_opaque_capture_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer.raw)) };
+        let m = buffer
+            .own
+            .map(|m| unsafe { d.get_device_memory_opaque_capture_address(&vk::DeviceMemoryOpaqueCaptureAddressInfo::default().memory(m)) })
+            .unwrap_or(0);
+        Some([b, m])
+    }
+
+    fn create_buffer_replaying(&self, desc: &BufferDesc, at: Placement<'_, Heap>, capture: [u64; 2]) -> Result<Buffer> {
+        self.create_buffer_at(desc, at, Some(capture))
+    }
+
+    fn create_buffer(&self, desc: &BufferDesc, at: Placement<'_, Heap>) -> Result<Buffer> {
+        self.create_buffer_at(desc, at, None)
     }
 
     fn buffer_footprint(&self, desc: &BufferDesc) -> (u64, u64) {
@@ -1358,42 +1514,6 @@ impl Device for VkDevice {
         (r.size, r.alignment)
     }
 
-    fn create_buffer(&self, desc: &BufferDesc, at: Placement<'_, Heap>) -> Result<Buffer> {
-        let reserved = matches!(at, Placement::Reserved);
-        let d = &self.inner.device;
-        let raw = unsafe { d.create_buffer(&self.inner.share_buffer(buffer_info(desc, reserved)), None) }.context("vkCreateBuffer")?;
-        let req = unsafe { d.get_buffer_memory_requirements(raw) };
-        let (own, mem_kind, memory, offset) = match at {
-            Placement::Committed => {
-                let m = self.inner.allocate(req, desc.mem, true)?;
-                (Some(m), desc.mem, Some(m), 0)
-            }
-            Placement::Placed(h, off) => {
-                if off % req.alignment != 0 {
-                    bail!("placed buffer at {off:#x}, alignment {:#x}", req.alignment);
-                }
-                (None, h.desc.mem, Some(h.memory), off)
-            }
-            Placement::Reserved => (None, desc.mem, None, 0),
-        };
-        if let Some(m) = memory {
-            unsafe { d.bind_buffer_memory(raw, m, offset) }.context("vkBindBufferMemory")?;
-        }
-        let mapped = match (&at, memory) {
-            (Placement::Placed(h, off), _) if !h.mapped.is_null() => unsafe { h.mapped.add(*off as usize) },
-            (Placement::Committed, Some(m)) if mem_kind.mapped() => unsafe {
-                d.map_memory(m, offset, desc.size, vk::MemoryMapFlags::empty()).context("vkMapMemory")? as *mut u8
-            },
-            _ => std::ptr::null_mut(),
-        };
-        let address = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw)) };
-        if own.is_some() && desc.mem == MemKind::Device {
-            // D3D12 hands out committed resources zeroed; programs (and
-            // tapes) may rely on it.
-            self.inner.zero_buffer(raw, desc.size)?;
-        }
-        Ok(Buffer { inner: self.inner.clone(), raw, own, mapped, address, desc: *desc })
-    }
 
     fn create_texture(&self, desc: &TextureDesc, at: Placement<'_, Heap>) -> Result<Texture> {
         let d = &self.inner.device;
@@ -1784,10 +1904,15 @@ impl Device for VkDevice {
         let slot = &self.inner.queues[queue as usize];
         let cmds: Vec<vk::CommandBufferSubmitInfo> =
             lists.iter().map(|l| vk::CommandBufferSubmitInfo::default().command_buffer(l.cmd)).collect();
-        let w = Self::timeline_infos(waits, vk::PipelineStageFlags2::ALL_COMMANDS);
-        let s = Self::timeline_infos(signals, vk::PipelineStageFlags2::ALL_COMMANDS);
-        let info = vk::SubmitInfo2::default().command_buffer_infos(&cmds).wait_semaphore_infos(&w).signal_semaphore_infos(&s);
+        let mut w = Self::timeline_infos(waits, vk::PipelineStageFlags2::ALL_COMMANDS);
+        let mut s = Self::timeline_infos(signals, vk::PipelineStageFlags2::ALL_COMMANDS);
         let _g = slot.lock.lock().unwrap();
+        let (binds, value) = slot.next_submit();
+        for (sem, v) in binds {
+            w.push(vk::SemaphoreSubmitInfo::default().semaphore(sem).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+        }
+        s.push(vk::SemaphoreSubmitInfo::default().semaphore(slot.order).value(value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+        let info = vk::SubmitInfo2::default().command_buffer_infos(&cmds).wait_semaphore_infos(&w).signal_semaphore_infos(&s);
         unsafe { self.inner.device.queue_submit2(slot.queue, &[info], vk::Fence::null()) }.context("vkQueueSubmit2")?;
         Ok(())
     }
@@ -1800,7 +1925,8 @@ impl Device for VkDevice {
         waits: &[(&Timeline, u64)],
         signals: &[(&Timeline, u64)],
     ) -> Result<()> {
-        let mut slot = &self.inner.queues[queue as usize];
+        let asked = &self.inner.queues[queue as usize];
+        let mut slot = asked;
         if !slot.flags.contains(vk::QueueFlags::SPARSE_BINDING) {
             slot = &self.inner.queues[QueueKind::Graphics as usize];
             if !slot.flags.contains(vk::QueueFlags::SPARSE_BINDING) {
@@ -1820,17 +1946,24 @@ impl Device for VkDevice {
             raw.push(vk::SparseMemoryBind { resource_offset: b.offset, size: b.size, memory, memory_offset, flags: Default::default() });
         }
         let buf_binds = [vk::SparseBufferMemoryBindInfo::default().buffer(buffer.raw).binds(&raw)];
-        let wsem: Vec<vk::Semaphore> = waits.iter().map(|(t, _)| t.raw).collect();
-        let wval: Vec<u64> = waits.iter().map(|(_, v)| *v).collect();
-        let ssem: Vec<vk::Semaphore> = signals.iter().map(|(t, _)| t.raw).collect();
-        let sval: Vec<u64> = signals.iter().map(|(_, v)| *v).collect();
+        let _g = slot.lock.lock().unwrap();
+        let (after, done) = asked.order_bind(slot);
+        let mut wsem: Vec<vk::Semaphore> = waits.iter().map(|(t, _)| t.raw).collect();
+        let mut wval: Vec<u64> = waits.iter().map(|(_, v)| *v).collect();
+        let mut ssem: Vec<vk::Semaphore> = signals.iter().map(|(t, _)| t.raw).collect();
+        let mut sval: Vec<u64> = signals.iter().map(|(_, v)| *v).collect();
+        if after.1 > 0 {
+            wsem.push(after.0);
+            wval.push(after.1);
+        }
+        ssem.push(done.0);
+        sval.push(done.1);
         let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wval).signal_semaphore_values(&sval);
         let info = vk::BindSparseInfo::default()
             .wait_semaphores(&wsem)
             .signal_semaphores(&ssem)
             .buffer_binds(&buf_binds)
             .push_next(&mut tl);
-        let _g = slot.lock.lock().unwrap();
         unsafe { self.inner.device.queue_bind_sparse(slot.queue, &[info], vk::Fence::null()) }.context("vkQueueBindSparse")?;
         Ok(())
     }
@@ -1874,7 +2007,8 @@ impl Device for VkDevice {
         waits: &[(&Timeline, u64)],
         signals: &[(&Timeline, u64)],
     ) -> Result<()> {
-        let mut slot = &self.inner.queues[queue as usize];
+        let asked = &self.inner.queues[queue as usize];
+        let mut slot = asked;
         if !slot.flags.contains(vk::QueueFlags::SPARSE_BINDING) {
             slot = &self.inner.queues[QueueKind::Graphics as usize];
             if !slot.flags.contains(vk::QueueFlags::SPARSE_BINDING) {
@@ -1918,10 +2052,18 @@ impl Device for VkDevice {
             .collect();
         let image_binds = [vk::SparseImageMemoryBindInfo::default().image(texture.raw).binds(&image)];
         let opaque_binds = [vk::SparseImageOpaqueMemoryBindInfo::default().image(texture.raw).binds(&opaque)];
-        let wsem: Vec<vk::Semaphore> = waits.iter().map(|(t, _)| t.raw).collect();
-        let wval: Vec<u64> = waits.iter().map(|(_, v)| *v).collect();
-        let ssem: Vec<vk::Semaphore> = signals.iter().map(|(t, _)| t.raw).collect();
-        let sval: Vec<u64> = signals.iter().map(|(_, v)| *v).collect();
+        let _g = slot.lock.lock().unwrap();
+        let (after, done) = asked.order_bind(slot);
+        let mut wsem: Vec<vk::Semaphore> = waits.iter().map(|(t, _)| t.raw).collect();
+        let mut wval: Vec<u64> = waits.iter().map(|(_, v)| *v).collect();
+        let mut ssem: Vec<vk::Semaphore> = signals.iter().map(|(t, _)| t.raw).collect();
+        let mut sval: Vec<u64> = signals.iter().map(|(_, v)| *v).collect();
+        if after.1 > 0 {
+            wsem.push(after.0);
+            wval.push(after.1);
+        }
+        ssem.push(done.0);
+        sval.push(done.1);
         let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wval).signal_semaphore_values(&sval);
         let mut info = vk::BindSparseInfo::default().wait_semaphores(&wsem).signal_semaphores(&ssem).push_next(&mut tl);
         if !image.is_empty() {
@@ -1930,7 +2072,6 @@ impl Device for VkDevice {
         if !opaque.is_empty() {
             info = info.image_opaque_binds(&opaque_binds);
         }
-        let _g = slot.lock.lock().unwrap();
         unsafe { self.inner.device.queue_bind_sparse(slot.queue, &[info], vk::Fence::null()) }.context("vkQueueBindSparse")?;
         Ok(())
     }
@@ -1974,7 +2115,14 @@ impl Device for VkDevice {
 
     fn wait_idle(&self) -> Result<()> {
         // Hold every queue's lock: vkDeviceWaitIdle needs them all.
-        let locks: Vec<_> = self.inner.queues.iter().map(|q| q.lock.lock().unwrap()).collect();
+        // Kinds may share one queue (lavapipe): lock each slot once.
+        let mut slots: Vec<&Arc<QueueSlot>> = Vec::new();
+        for q in &self.inner.queues {
+            if !slots.iter().any(|s| Arc::ptr_eq(s, q)) {
+                slots.push(q);
+            }
+        }
+        let locks: Vec<_> = slots.iter().map(|q| q.lock.lock().unwrap()).collect();
         let r = unsafe { self.inner.device.device_wait_idle() };
         drop(locks);
         Ok(r?)

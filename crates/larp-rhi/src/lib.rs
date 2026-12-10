@@ -912,6 +912,9 @@ pub struct Caps {
     /// Granule of sparse binding (queried, never assumed).
     pub sparse_granule: u64,
     pub sparse_buffers: bool,
+    /// Unbound sparse buffer pages read zero and drop writes (Vulkan
+    /// residencyNonResidentStrict, D3D12 tiled resources tier 2).
+    pub sparse_unbound_zero: bool,
     pub mesh_shaders: bool,
     pub shader_objects: bool,
     pub subgroup_sizes: (u32, u32),
@@ -1087,6 +1090,28 @@ pub trait Device: Sized + Send + Sync + 'static {
         let _ = (buffer, residency);
     }
     fn wait_idle(&self) -> Result<()>;
+
+    /// Opaque capture addresses of a buffer and of its own memory (0 when it has
+    /// none), so a replay makes it at the same device address
+    /// (bufferDeviceAddressCaptureReplay). None when the device was not made
+    /// for capture.
+    fn address_capture(&self, buffer: &Self::Buffer) -> Option<[u64; 2]> {
+        let _ = buffer;
+        None
+    }
+    /// [`Device::create_buffer`] at the device address `capture` stood for.
+    fn create_buffer_replaying(&self, desc: &BufferDesc, at: Placement<'_, Self::Heap>, capture: [u64; 2]) -> Result<Self::Buffer> {
+        let _ = capture;
+        self.create_buffer(desc, at)
+    }
+    fn heap_capture(&self, heap: &Self::Heap) -> Option<u64> {
+        let _ = heap;
+        None
+    }
+    fn create_heap_replaying(&self, desc: &HeapDesc, capture: u64) -> Result<Self::Heap> {
+        let _ = capture;
+        self.create_heap(desc)
+    }
 
     /// A compute pipeline over the title layout ([`DescriptorHeapKind::Title`],
     /// V1-abi v2): set 0 the title heap, set 1 the program's static samplers

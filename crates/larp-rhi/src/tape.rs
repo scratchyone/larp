@@ -21,7 +21,7 @@ use anyhow::{Context, anyhow, bail, ensure};
 use crate::*;
 
 /// The tape file's first bytes.
-pub const MAGIC: &[u8; 8] = b"LRHITAP1";
+pub const MAGIC: &[u8; 8] = b"LRHITAP2";
 
 // ---------------------------------------------------------------- wire ----
 
@@ -453,8 +453,8 @@ macro_rules! ops {
 ops! {
     Frame { n: u64 },
     Blob { id: u32, dxil: Vec<u8>, spirv: Vec<u8> },
-    CreateHeap { id: u32, desc: HeapDesc },
-    CreateBuffer { id: u32, desc: BufferDesc, at: PlaceRec },
+    CreateHeap { id: u32, desc: HeapDesc, capture: Option<u64> },
+    CreateBuffer { id: u32, desc: BufferDesc, at: PlaceRec, capture: Option<[u64; 2]>, address: u64 },
     CreateTexture { id: u32, desc: TextureDesc, at: PlaceRec },
     CreateDescriptorHeap { id: u32, kind: DescriptorHeapKind, slots: u32 },
     WriteDescriptor { heap: u32, slot: u32, view: DescRec },
@@ -474,6 +474,7 @@ ops! {
     BufferResidency { buffer: u32, residency: Residency },
     WaitIdle {},
     Destroy { id: u32 },
+    AddressTaken { buffer: u32 },
     Begin { list: u32 },
     End { list: u32 },
     Barriers { list: u32, globals: Vec<GlobalBarrier>, buffers: Vec<((Stage, Stage), (Access, Access), u32)>, textures: Vec<TexBarrierRec> },
@@ -529,6 +530,8 @@ pub struct Sink {
     blobs: Mutex<HashMap<[u8; 32], u32>>,
     mapped: Mutex<HashMap<u32, Mapped>>,
     heap_mem: Mutex<HashMap<u32, MemKind>>,
+    /// Buffers whose device address the program asked for.
+    taken: Mutex<std::collections::HashSet<u32>>,
     ops: AtomicU32,
 }
 
@@ -614,6 +617,7 @@ impl<D: Device> Recorder<D> {
             blobs: Mutex::new(HashMap::new()),
             mapped: Mutex::new(HashMap::new()),
             heap_mem: Mutex::new(HashMap::new()),
+            taken: Mutex::new(Default::default()),
             ops: AtomicU32::new(0),
         });
         Recorder { inner, sink }
@@ -695,7 +699,7 @@ impl<D: Device> Device for Recorder<D> {
     fn create_heap(&self, desc: &HeapDesc) -> Result<Self::Heap> {
         let h = self.inner.create_heap(desc)?;
         let id = self.sink.id();
-        self.sink.push(Op::CreateHeap { id, desc: *desc });
+        self.sink.push(Op::CreateHeap { id, desc: *desc, capture: self.inner.heap_capture(&h) });
         self.sink.heap_mem.lock().unwrap().insert(id, desc.mem);
         Ok(self.rec(id, h))
     }
@@ -713,7 +717,7 @@ impl<D: Device> Device for Recorder<D> {
         let (pr, at) = place::<D>(&at);
         let b = self.inner.create_buffer(desc, at)?;
         let id = self.sink.id();
-        self.sink.push(Op::CreateBuffer { id, desc: *desc, at: pr });
+        self.sink.push(Op::CreateBuffer { id, desc: *desc, at: pr, capture: self.inner.address_capture(&b), address: self.inner.device_address(&b) });
         if let Some(p) = self.inner.mapped(&b) {
             let cpu_writes = matches!(mem, MemKind::Upload | MemKind::Shared | MemKind::GpuUpload);
             // The bytes a mapped buffer starts with are part of the state:
@@ -734,6 +738,9 @@ impl<D: Device> Device for Recorder<D> {
         Ok(self.rec(id, t))
     }
     fn device_address(&self, buffer: &Self::Buffer) -> u64 {
+        if self.sink.taken.lock().unwrap().insert(buffer.id) {
+            self.sink.push(Op::AddressTaken { buffer: buffer.id });
+        }
         self.inner.device_address(&buffer.inner)
     }
     fn mapped(&self, buffer: &Self::Buffer) -> Option<*mut u8> {
@@ -1194,6 +1201,12 @@ pub struct Report {
     pub frames: u64,
     pub submits: u64,
     pub checks: u64,
+    /// Buffers made at another device address than the recording's: a
+    /// program that keeps addresses in its data reads wrong there.
+    pub relocated: u64,
+    moved: Vec<u32>,
+    /// Relocated buffers whose address the program had asked for.
+    pub moved_taken: u64,
     /// The last frame mark seen.
     pub frame: u64,
     pub mismatches: Vec<String>,
@@ -1294,16 +1307,27 @@ fn step<D: Device>(dev: &D, o: &mut Objects<D>, op: Op, report: &mut Report) -> 
         Op::Blob { id, dxil, spirv } => {
             o.0.insert(id, Obj::Blob(dxil, spirv));
         }
-        Op::CreateHeap { id, desc } => {
-            let h = dev.create_heap(&desc)?;
+        Op::CreateHeap { id, desc, capture } => {
+            let h = match capture {
+                Some(c) => dev.create_heap_replaying(&desc, c)?,
+                None => dev.create_heap(&desc)?,
+            };
             o.0.insert(id, Obj::Heap(h));
         }
-        Op::CreateBuffer { id, desc, at } => {
-            let b = match at.0 {
-                0 => dev.create_buffer(&desc, Placement::Committed)?,
-                1 => dev.create_buffer(&desc, Placement::Placed(o.heap(at.1)?, at.2))?,
-                _ => dev.create_buffer(&desc, Placement::Reserved)?,
+        Op::CreateBuffer { id, desc, at, capture, address } => {
+            let place = match at.0 {
+                0 => Placement::Committed,
+                1 => Placement::Placed(o.heap(at.1)?, at.2),
+                _ => Placement::Reserved,
             };
+            let b = match capture {
+                Some(c) => dev.create_buffer_replaying(&desc, place, c)?,
+                None => dev.create_buffer(&desc, place)?,
+            };
+            if dev.device_address(&b) != address {
+                report.relocated += 1;
+                report.moved.push(id);
+            }
             o.0.insert(id, Obj::Buffer(b, desc));
         }
         Op::CreateTexture { id, desc, at } => {
@@ -1415,6 +1439,14 @@ fn step<D: Device>(dev: &D, o: &mut Objects<D>, op: Op, report: &mut Report) -> 
         Op::HeapResidency { heap, residency } => dev.set_heap_residency(o.heap(heap)?, residency),
         Op::BufferResidency { buffer, residency } => dev.set_buffer_residency(o.buffer(buffer)?, residency),
         Op::WaitIdle {} => dev.wait_idle()?,
+        Op::AddressTaken { buffer } => {
+            // The address was asked for while recording and this device made the
+            // buffer elsewhere (no bufferDeviceAddressCaptureReplay): if the
+            // program kept it in its data, the replay reads wrong there.
+            if report.moved.contains(&buffer) {
+                report.moved_taken += 1;
+            }
+        }
         Op::Destroy { id } => {
             o.0.remove(&id);
         }

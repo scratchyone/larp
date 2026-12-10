@@ -572,10 +572,16 @@ impl D3d12Device {
             let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32);
             let mut o6 = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
             let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o6).cast(), size_of_val(&o6) as u32);
+            // SUM is optional (OPTIONS10), as larp-gpu's vrs asks it.
+            let mut o10 = D3D12_FEATURE_DATA_D3D12_OPTIONS10::default();
+            let sum = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS10, (&raw mut o10).cast(), size_of_val(&o10) as u32)
+                .is_ok()
+                && o10.VariableRateShadingSumCombinerSupported.as_bool();
             let vrs = (o6.VariableShadingRateTier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_2.0).then(|| VrsCaps {
                 tile: o6.ShadingRateImageTileSize,
                 rates_4x: o6.AdditionalShadingRatesSupported.as_bool(),
-                sum_combiner: true,
+                sum_combiner: sum,
                 image: true,
             });
             let mut o16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
@@ -606,6 +612,7 @@ impl D3d12Device {
                 ),
                 sparse_granule: 65536,
                 sparse_buffers: o.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_1.0,
+                sparse_unbound_zero: o.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_2.0,
                 mesh_shaders: o7.MeshShaderTier.0 >= D3D12_MESH_SHADER_TIER_1.0,
                 shader_objects: false,
                 subgroup_sizes: (o1.WaveLaneCountMin, o1.WaveLaneCountMax),
