@@ -123,3 +123,45 @@ pub fn logic_op(o: u32) -> vk::LogicOp {
         _ => L::NO_OP,
     }
 }
+
+/// A D3D12 static sampler as Vulkan sampler state, and its reduction mode (min/max filters).
+pub fn sampler(s: &crate::root::StaticSampler) -> (vk::SamplerCreateInfo<'static>, Option<vk::SamplerReductionMode>) {
+    let f = s.filter;
+    let linear = |bit: u32| if f & bit != 0 { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+    let aniso = f & 0x40 != 0;
+    let address = |a: u32| match a {
+        2 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        3 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        4 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+        5 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
+        _ => vk::SamplerAddressMode::REPEAT,
+    };
+    let border = match s.border {
+        1 => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+        2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+        3 => vk::BorderColor::INT_OPAQUE_BLACK,
+        4 => vk::BorderColor::INT_OPAQUE_WHITE,
+        _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+    };
+    let reduction = match (f >> 7) & 3 {
+        2 => Some(vk::SamplerReductionMode::MIN),
+        3 => Some(vk::SamplerReductionMode::MAX),
+        _ => None,
+    };
+    let info = vk::SamplerCreateInfo::default()
+        .mag_filter(if aniso { vk::Filter::LINEAR } else { linear(0x4) })
+        .min_filter(if aniso { vk::Filter::LINEAR } else { linear(0x10) })
+        .mipmap_mode(if aniso || f & 0x1 != 0 { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
+        .address_mode_u(address(s.address[0]))
+        .address_mode_v(address(s.address[1]))
+        .address_mode_w(address(s.address[2]))
+        .mip_lod_bias(f32::from_bits(s.mip_lod_bias))
+        .anisotropy_enable(aniso)
+        .max_anisotropy(s.max_anisotropy.clamp(1, 16) as f32)
+        .compare_enable((f >> 7) & 3 == 1)
+        .compare_op(compare(s.compare))
+        .min_lod(f32::from_bits(s.min_lod))
+        .max_lod(f32::from_bits(s.max_lod))
+        .border_color(border);
+    (info, reduction)
+}

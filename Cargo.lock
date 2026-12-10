@@ -345,6 +345,7 @@ dependencies = [
  "ash",
  "blake3",
  "larp-vkfmt",
+ "larp-vkpipe",
  "windows",
 ]
 
