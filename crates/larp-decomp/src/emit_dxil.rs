@@ -137,6 +137,10 @@ pub trait Env {
     /// Emit `inst` (whose args are already emitted, `args[i]` the elements of arg i) and
     /// return the elements of its result (empty for void).
     fn emit(&mut self, e: &mut Emitter<'_, '_>, inst: &Inst, args: &[Vec<Val>]) -> Result<Vec<Val>>;
+    /// Code the body starts with (the reference's prologue effects); none by default.
+    fn prologue(&mut self, _: &mut Emitter<'_, '_>) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The environment that resolves nothing.
@@ -1662,6 +1666,7 @@ pub fn emit(f: &Function, br: &mut Bridge<'_>, env: &mut dyn Env) -> Result<Emit
         tys: BTreeMap::new(),
         poisoned: BTreeMap::new(),
     };
+    env.prologue(&mut e)?;
     e.regions(&f.body, env)?;
     e.terminate(TermDef::Ret);
     // Blocks nothing reaches (a loop exit no break takes) end in a return.

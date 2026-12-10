@@ -201,12 +201,24 @@ impl SpliceEnv {
                 OpDef::Gep(t, p, out)
             }
             OpDef::Load(p) => OpDef::Load(a(self, p)?),
+            // The lowering's own prologue effects (`prologue`): copied once, in order.
+            OpDef::AtomicRmw(k, p, x) if self.prologue_effect(i) => OpDef::AtomicRmw(k, a(self, p)?, a(self, x)?),
+            OpDef::CmpXchg(p, x, y) if self.prologue_effect(i) => OpDef::CmpXchg(a(self, p)?, a(self, x)?, a(self, y)?),
+            OpDef::Store(p, x) if self.prologue_effect(i) => OpDef::Store(a(self, p)?, a(self, x)?),
             other => return Err(EmitError::Env(format!("entry op {other:?}").chars().take(50).collect())),
         };
         let c = e.push_entry(ty, op);
         self.copied_insts += 1;
         self.copied.insert(i, c);
         Ok(c)
+    }
+
+    /// Whether entry-block reference instruction `i` is a memory write the lowering made
+    /// for no machine instruction (its prologue: a group-shared counter, ...).
+    fn prologue_effect(&self, i: u32) -> bool {
+        self.in_entry.get(i as usize).copied().unwrap_or(false)
+            && self.origins.get(i as usize).is_none_or(|o| o.0 == u32::MAX)
+            && matches!(self.snap.insts[i as usize].op, OpDef::Store(..) | OpDef::AtomicRmw(..) | OpDef::CmpXchg(..))
     }
 
     fn value(&mut self, e: &mut Emitter<'_, '_>, m: u32, s: Scalar) -> Result<Val> {
@@ -246,6 +258,18 @@ impl SpliceEnv {
 }
 
 impl Env for SpliceEnv {
+    /// The lowering's prologue memory writes, copied first and in the reference's order,
+    /// whether or not anything the body emits reads their results.
+    fn prologue(&mut self, e: &mut Emitter<'_, '_>) -> Result<()> {
+        let entry: Vec<u32> = self.snap.blocks.first().map(|b| b.body.clone()).unwrap_or_default();
+        for i in entry {
+            if self.prologue_effect(i) {
+                self.copy_entry(e, i)?;
+            }
+        }
+        Ok(())
+    }
+
     fn emit(&mut self, e: &mut Emitter<'_, '_>, inst: &Inst, args: &[Vec<Val>]) -> Result<Vec<Val>> {
         self.splice(e, inst, args).map_err(|err| match err {
             EmitError::Env(s) => EmitError::Env(format!("{}: {s}", op_name(&inst.op))),
