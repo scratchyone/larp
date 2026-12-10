@@ -37,6 +37,26 @@ struct World {
 
 static WORLD: OnceLock<World> = OnceLock::new();
 
+thread_local! {
+    static ROOT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The serialized root signature of the pipeline this thread makes next (set where
+/// `probe::root` is, so the creation sites need no new argument).
+pub(crate) fn root(blob: &[u8]) {
+    if WORLD.get().is_some() {
+        ROOT.with(|r| {
+            let mut r = r.borrow_mut();
+            r.clear();
+            r.extend_from_slice(blob);
+        });
+    }
+}
+
+fn current_root() -> Vec<u8> {
+    ROOT.with(|r| r.borrow().clone())
+}
+
 /// Called once by the Vulkan host when its device is made: where the DXIL path's descriptors
 /// live (`heaps`, V1/P4's), and the device. Loads dxil-spirv and the pipeline cache.
 pub fn install(device: Arc<VkDevice>, heaps: Heaps) -> Result<(), String> {
@@ -239,21 +259,22 @@ fn make(root: &[u8], subs: Vec<(i32, Vec<u8>)>, name: &str) -> windows::core::Re
 ///
 /// # Safety
 /// `stream` is a whole stream of subobjects whose pointers are live.
-pub(crate) unsafe fn stream<S>(root: &[u8], stream: &S, name: &str) -> Option<windows::core::Result<HostPipeline>> {
+pub(crate) unsafe fn stream<S>(stream: &S, name: &str) -> Option<windows::core::Result<HostPipeline>> {
     WORLD.get()?;
+    let root = current_root();
     // SAFETY: the caller's guarantee.
     let subs = unsafe { stream_subobjects(stream) };
-    Some(subs.ok_or_else(|| failed(format!("{name}: a stream subobject this layer does not know"))).and_then(|s| make(root, s, name)))
+    Some(subs.ok_or_else(|| failed(format!("{name}: a stream subobject this layer does not know"))).and_then(|s| make(&root, s, name)))
 }
 
 /// A graphics pipeline from its description on Vulkan; `None` without the Vulkan world.
-pub(crate) fn graphics(root: &[u8], desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str) -> Option<windows::core::Result<HostPipeline>> {
+pub(crate) fn graphics(desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str) -> Option<windows::core::Result<HostPipeline>> {
     WORLD.get()?;
-    Some(make(root, graphics_subobjects(desc), name))
+    Some(make(&current_root(), graphics_subobjects(desc), name))
 }
 
 /// A compute pipeline on Vulkan; `None` without the Vulkan world.
-pub(crate) fn compute(root: &[u8], cs: &D3D12_SHADER_BYTECODE, name: &str) -> Option<windows::core::Result<HostPipeline>> {
+pub(crate) fn compute(cs: &D3D12_SHADER_BYTECODE, name: &str) -> Option<windows::core::Result<HostPipeline>> {
     WORLD.get()?;
-    Some(make(root, vec![(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS.0, code(cs).to_vec())], name))
+    Some(make(&current_root(), vec![(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS.0, code(cs).to_vec())], name))
 }
