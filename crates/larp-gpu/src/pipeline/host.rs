@@ -3409,7 +3409,25 @@ fn cached_root_signature(device: &ID3D12Device, key: RootSignatureKey) -> window
     let (root, blob) = root_signature(device, &params, &samplers, key.compute)?;
     let created = Arc::new(CachedRootSignature { root, blob });
     let mut write = cache.write().unwrap_or_else(|e| e.into_inner());
-    Ok(Arc::clone(write.entry(key).or_insert(created)))
+    let kept = Arc::clone(write.entry(key).or_insert(created));
+    ROOT_BLOBS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(kept.root.as_raw() as usize, Arc::clone(&kept.blob));
+    Ok(kept)
+}
+
+/// The serialized blob of every cached root signature, by the root
+/// signature's address (cached root signatures are never let go, so an
+/// address names one for the run).
+static ROOT_BLOBS: RwLock<Option<HashMap<usize, Arc<[u8]>>>> = RwLock::new(None);
+
+/// The serialized root signature `root` was made from, if it is one of the
+/// cached host root signatures (`crate::workgraph::level` makes its local
+/// root signature of it).
+pub(crate) fn root_blob(root: &ID3D12RootSignature) -> Option<Arc<[u8]>> {
+    ROOT_BLOBS.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&(root.as_raw() as usize)).cloned()
 }
 
 const COMPILER_MIB: u64 = 1024 * 1024;

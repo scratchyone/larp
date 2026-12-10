@@ -13874,6 +13874,9 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        if let Some(sched) = self.list.sched() {
+            sched.cleared();
+        }
         {
             let mut deferred = self.deferred();
             deferred.clear();
