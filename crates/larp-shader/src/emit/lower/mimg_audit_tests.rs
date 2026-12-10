@@ -119,6 +119,7 @@ fn gather4_l(dim: u32) -> Result<super::Lowered, String> {
 /// 2D path's comment describes. Correct: refuse, or read the named level.
 fn assert_gather4_l_keeps_its_level(dim: u32, what: &str) {
     if let Ok(l) = gather4_l(dim) {
+        dump(&format!("gather4_l_dim{dim}"), &l.dxil);
         let names = dxil_names(&l.dxil);
         assert!(
             !names.iter().any(|n| n == "dx.op.textureGather.f32"),
@@ -128,13 +129,13 @@ fn assert_gather4_l_keeps_its_level(dim: u32, what: &str) {
 }
 
 #[test]
-#[ignore = "HOME-3114 bug: gather4_l on 2D arrays reads level 0"]
+#[ignore = "HOME-3114 bug: gather4_l on 2D arrays reads level 0 (no corpus program; not fixed here)"]
 fn mimg_audit_gather4_l_on_a_2d_array_does_not_drop_its_level() {
     assert_gather4_l_keeps_its_level(DIM_2D_ARRAY, "2D array");
 }
 
 #[test]
-#[ignore = "HOME-3114 bug: gather4_l on cubes reads level 0"]
+#[ignore = "HOME-3114 bug: gather4_l on cubes reads level 0 (no corpus program; not fixed here)"]
 fn mimg_audit_gather4_l_on_a_cube_does_not_drop_its_level() {
     assert_gather4_l_keeps_its_level(DIM_CUBE, "cube");
 }
@@ -143,6 +144,7 @@ fn mimg_audit_gather4_l_on_a_cube_does_not_drop_its_level() {
 #[test]
 fn mimg_audit_gather4_l_on_2d_reads_texels_at_the_level() {
     let l = gather4_l(DIM_2D).expect("lower");
+    dump("gather4_l_dim1", &l.dxil);
     let names = dxil_names(&l.dxil);
     assert!(!names.iter().any(|n| n == "dx.op.textureGather.f32"), "{names:?}");
     assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
@@ -156,7 +158,6 @@ fn mimg_audit_gather4_l_on_2d_reads_texels_at_the_level() {
 /// undefined on D3D12). Correct: an integer store (`textureStore.i32`) when the data is
 /// integer.
 #[test]
-#[ignore = "HOME-3114 bug: integer image stores are emitted as textureStore.f32"]
 fn mimg_audit_an_integer_image_store_is_not_a_float_store() {
     let mut body = Vec::new();
     for (v, k) in [(5u32, 1u32), (6, 2)] {
@@ -170,9 +171,77 @@ fn mimg_audit_an_integer_image_store_is_not_a_float_store() {
     body.extend(mimg(IMAGE_STORE, DIM_2D, 0xF, 0, 5, 8, 0));
     body.extend(v_mov_lit(4, 0));
     let l = lower_cs(true, &body).expect("lower");
+    dump("int_store", &l.dxil);
     let names = dxil_names(&l.dxil);
     assert!(
         !names.iter().any(|n| n == "dx.op.textureStore.f32"),
         "integer data stored as floats: {names:?}"
     );
+    assert!(names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+}
+
+/// With `MIMG_AUDIT_DXIL_DIR` set, writes `dxil` there as `<name>.dxil` (for `dxv`).
+fn dump(name: &str, dxil: &[u8]) {
+    if let Ok(dir) = std::env::var("MIMG_AUDIT_DXIL_DIR") {
+        std::fs::write(format!("{dir}/{name}.dxil"), dxil).expect("write DXIL");
+    }
+}
+
+/// A float image store (control: `v_cvt_f32_u32` data stays `textureStore.f32`).
+#[test]
+fn mimg_audit_a_float_image_store_stays_a_float_store() {
+    let mut body = Vec::new();
+    for (v, k) in [(5u32, 1u32), (6, 2)] {
+        body.extend(v_mov_lit(v, k));
+    }
+    for v in 0..4u32 {
+        body.extend(v_mov_lit(10 + v, 7 + v));
+        // v_cvt_f32_u32 vN, v(10+N)
+        body.push(0x7E00_0000 | v << 17 | 0x06 << 9 | (256 + 10 + v));
+    }
+    body.extend(mimg(IMAGE_STORE, DIM_2D, 0xF, 0, 5, 8, 0));
+    body.extend(v_mov_lit(4, 0));
+    let l = lower_cs(true, &body).expect("lower");
+    dump("float_store", &l.dxil);
+    let names = dxil_names(&l.dxil);
+    assert!(names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+}
+
+/// A level past the view's last reads the last (ISA: the level is clamped to the view's
+/// levels), not texels of a level the view lacks: the level the texels are read at is
+/// `max(min(round(max(lod, 0)), levels - 1), 0)`, with `levels` from the level-0 dimensions.
+#[test]
+#[ignore = "requires dxc on PATH to disassemble emitted DXIL"]
+fn mimg_audit_gather4_l_level_is_kept_within_the_view() {
+    let l = gather4_l(DIM_2D).expect("lower");
+    let dump = super::test_dxc::disassemble(&l.dxil);
+    let result_of = |call: &str| -> Vec<String> {
+        dump.lines()
+            .filter_map(|line| line.trim().split_once(" = "))
+            .filter(|(_, i)| i.contains(call))
+            .map(|(r, _)| r.to_string())
+            .collect()
+    };
+    let mins = result_of("@dx.op.binary.f32(i32 36,");
+    let loads: Vec<&str> = dump.lines().filter(|l| l.contains("@dx.op.textureLoad.f32(i32 66,")).collect();
+    assert_eq!(loads.len(), 4, "{dump}");
+    let level = loads[0]
+        .split("i32 66, %dx.types.Handle ")
+        .nth(1)
+        .and_then(|r| r.split(", ").nth(1))
+        .and_then(|m| m.strip_prefix("i32 "))
+        .expect("level operand")
+        .to_string();
+    let def = dump
+        .lines()
+        .find(|l| l.trim().starts_with(&format!("{level} = fptoui float ")))
+        .unwrap_or_else(|| panic!("{level} from fptoui: {dump}"));
+    let from = def.split("fptoui float ").nth(1).unwrap().split(' ').next().unwrap();
+    let max = dump
+        .lines()
+        .find(|l| l.trim().starts_with(&format!("{from} = call float @dx.op.binary.f32(i32 35,")))
+        .unwrap_or_else(|| panic!("{from} from FMax: {dump}"));
+    assert!(mins.iter().any(|m| max.contains(&format!("float {m},")) || max.contains(&format!("float {m})"))),
+        "the level is not clamped to the view's last: {max}");
 }

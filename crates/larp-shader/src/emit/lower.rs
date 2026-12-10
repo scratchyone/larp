@@ -14243,12 +14243,19 @@ impl<'a> Lower<'a> {
             let Operand::Vector { reg, .. } = *data else {
                 return Err("image store data");
             };
+            // Integers (every channel made by an integer operation or a constant) go to the
+            // view as they are: the console hands the VGPRs' bits to the view's format, and a
+            // float store of them on an integer view is the mismatch
+            // [`Self::image_load_read_as_int`] describes for loads.
+            let int_store = !*d16 && self.image_store_writes_int(inst);
             let mut vals = Vec::new();
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
-                vals.push(if *d16 {
+                vals.push(if int_store {
+                    self.i32_of(v)?
+                } else if *d16 {
                     let mut x = self.i32_of(v)?;
                     if k % 2 == 1 {
                         let k16 = self.s.m.i32(16);
@@ -14261,6 +14268,7 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
+            let props = if int_store { (props.0, 0x405) } else { props };
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -14270,7 +14278,11 @@ impl<'a> Lower<'a> {
             let void = self.s.t.void;
             self.s.op(
                 self.cur,
-                "textureStore.f32",
+                if int_store {
+                    "textureStore.i32"
+                } else {
+                    "textureStore.f32"
+                },
                 Attr::NoUnwind,
                 void,
                 67,
@@ -14984,6 +14996,91 @@ impl<'a> Lower<'a> {
             }
         }
         saw_int
+    }
+
+    /// Whether every data channel of `image_store` `inst` is an integer: made by an integer
+    /// operation, or a constant (either type), with at least one integer operation. Moves and
+    /// selects pass their VGPR operands' kinds through; anything else (a load, a phi, an
+    /// SGPR) is unknown, and the store stays a float one.
+    fn image_store_writes_int(&self, inst: &Inst) -> bool {
+        let Fields::Image {
+            data: Operand::Vector { reg, .. },
+            ..
+        } = &inst.fields
+        else {
+            return false;
+        };
+        let p = self.x.p;
+        let mut defs: HashMap<Value, &Inst> = HashMap::new();
+        for b in &p.blocks {
+            for u in &b.insts {
+                for &(_, v) in &u.writes {
+                    defs.insert(v, u);
+                }
+            }
+        }
+        // Some(true) integer, Some(false) float or unknown, None a constant.
+        fn kind(p: &Program, defs: &HashMap<Value, &Inst>, v: Value, depth: u32) -> Option<bool> {
+            let Some(u) = defs.get(&v) else {
+                return Some(false);
+            };
+            let name = u.name();
+            if depth < 8 && matches!(name, "v_mov_b32" | "v_cndmask_b32") {
+                let operands = crate::ir::operand_reads(p, u);
+                let vs: Vec<Value> = u
+                    .reads
+                    .iter()
+                    .filter(|r| operands.contains(&r.0))
+                    .filter_map(|r| matches!(r.0, Reg::V(_)).then_some(r.1))
+                    .collect();
+                let sgpr = u
+                    .reads
+                    .iter()
+                    .any(|r| operands.contains(&r.0) && matches!(r.0, Reg::S(_)) && name == "v_mov_b32");
+                if sgpr {
+                    return Some(false);
+                }
+                if vs.is_empty() {
+                    return if name == "v_mov_b32" { None } else { Some(false) };
+                }
+                let mut any = None;
+                for w in vs {
+                    match kind(p, defs, w, depth + 1) {
+                        Some(false) => return Some(false),
+                        Some(true) => any = Some(true),
+                        None => {}
+                    }
+                }
+                return any;
+            }
+            if !name.starts_with("v_") {
+                return Some(false);
+            }
+            const INT: &[&str] = &[
+                "_u32", "_i32", "_u16", "_i16", "_u24", "_i24", "_b32", "_b16", "_u64", "_i64",
+            ];
+            let int = name.starts_with("v_cvt_u32")
+                || name.starts_with("v_cvt_i32")
+                || name.starts_with("v_cvt_flr_i32")
+                || name.starts_with("v_cvt_rpi_i32")
+                || (!name.starts_with("v_cvt_f")
+                    && !name.starts_with("v_cvt_pk")
+                    && !name.starts_with("v_cmp")
+                    && INT.iter().any(|x| name.ends_with(x)));
+            Some(int)
+        }
+        let mut any = false;
+        for k in 0..4u8 {
+            let Some(v) = inst.read(Reg::V(reg + k)) else {
+                return false;
+            };
+            match kind(p, &defs, v, 0) {
+                Some(false) => return false,
+                Some(true) => any = true,
+                None => {}
+            }
+        }
+        any
     }
 
     /// The direction a cube sample's face coordinates stand for: the
