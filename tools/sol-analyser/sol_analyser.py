@@ -534,6 +534,7 @@ RANGE_SUM = [
     ("sm__inst_executed", "inst_executed"),
     ("dram__bytes", "vram_bytes"),
     ("sm__inst_executed_pipe_uniform", "inst_uniform"),
+    ("smsp__thread_inst_executed", "thread_inst_executed"),
 ]
 
 
@@ -552,6 +553,8 @@ def attribute_inline(cap: Capture) -> Optional[List[Attributed]]:
                     if base.startswith(b):
                         pct[key] = max(pct.get(key, 0.0), v)
                         break
+            elif name.startswith("smsp__thread_inst_executed_per_inst_executed"):
+                pct["lanes:active_per_warp_inst"] = v
             elif name.endswith(".sum"):
                 for b, key in RANGE_SUM:
                     if base == b:
