@@ -338,6 +338,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-present"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "larp-rhi",
+ "windows",
+]
+
+[[package]]
 name = "larp-rhi"
 version = "0.1.0"
 dependencies = [
