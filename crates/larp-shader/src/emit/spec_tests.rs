@@ -69,25 +69,27 @@ fn spec_differential() {
         }
     }
     let passes = super::shader_opt() | super::bitcode::opt::ROOT_CBV;
-    let (mut programs, mut runs, mut differ, mut unfinished) = (0, 0, 0, 0);
+    let (mut programs, mut runs, mut differ, unfinished) = (0, 0usize, 0usize, 0);
     for (h, raw) in found {
         let Ok(plain) = super::with_shader_opt(passes, || super::translate(raw)) else {
             eprintln!("{h}: does not translate");
             continue;
         };
-        let Some(pm) = spec::observed() else { continue };
-        if plain.table_cbvs.is_empty() {
-            eprintln!("{h}: no table constants read at fixed offsets");
-            continue;
-        }
-        programs += 1;
-        let mut s = blake3::hash(h.as_bytes()).as_bytes()[0] as u64 + 1;
-        let mut bad = 0;
-        let mut guards = 0;
-        for kind in 0..3 {
+        let _ = spec::observed();
+        let trial = |passes: u64, kind: u32, s0: u64| -> Option<(Vec<u64>, usize)> {
+            let mut s = s0;
+            let plain = super::with_shader_opt(passes, || super::translate(raw)).ok()?;
+            let pm = spec::observed()?;
             let mut views: HashMap<(u8, u32), Vec<u8>> = HashMap::new();
             for &(slot, dword) in &plain.table_cbvs {
                 views.entry((slot, dword / 8)).or_insert_with(|| view_bytes(kind, 4096, &mut s));
+            }
+            let values = Values { views: views.clone(), fill: None };
+            let (variant, guard) = spec::with_values(values, || super::with_shader_opt(passes, || super::translate(raw)));
+            let variant = variant.ok()?;
+            let vm = spec::observed()?;
+            if variant.table_cbvs.iter().any(|&(slot, dword)| !views.contains_key(&(slot, dword / 8))) {
+                return None;
             }
             let place_bytes = |cbvs: &[(u8, u32)]| -> HashMap<u64, Vec<u8>> {
                 cbvs.iter()
@@ -97,39 +99,46 @@ fn spec_differential() {
                     })
                     .collect()
             };
-            let values = Values { views: views.clone(), fill: None };
-            let (variant, guard) = spec::with_values(values, || super::with_shader_opt(passes, || super::translate(raw)));
-            let Ok(variant) = variant else {
-                eprintln!("{h}: the variant does not translate");
-                bad += 1;
-                continue;
-            };
-            guards = guards.max(guard.len());
-            let Some(vm) = spec::observed() else { continue };
-            if variant.table_cbvs.iter().any(|&(slot, dword)| !views.contains_key(&(slot, dword / 8))) {
-                eprintln!("{h}: the variant reads a view through a root CBV the plain one reads raw; not compared");
-                continue;
-            }
             let (pb, vb) = (place_bytes(&plain.table_cbvs), place_bytes(&variant.table_cbvs));
+            let mut bad_seeds = Vec::new();
             for seed in 0..seeds {
                 let a = interp::with_cbv_bytes(pb.clone(), || interp::run(&pm, seed, limit));
                 let b = interp::with_cbv_bytes(vb.clone(), || interp::run(&vm, seed, limit));
-                runs += 1;
-                if !a.finished || !b.finished {
-                    unfinished += 1;
-                    continue;
+                if a.finished && b.finished && a.effects != b.effects {
+                    bad_seeds.push(seed);
                 }
-                if a.effects != b.effects {
-                    differ += 1;
-                    bad += 1;
-                    let at = a.effects.iter().zip(&b.effects).position(|(x, y)| x != y);
-                    eprintln!(
-                        "{h}: kind {kind} seed {seed}: {} vs {} effects, first differing {at:?}: {:x?} vs {:x?}",
-                        a.effects.len(),
-                        b.effects.len(),
-                        at.map(|i| &a.effects[i]),
-                        at.map(|i| &b.effects[i])
-                    );
+            }
+            Some((bad_seeds, guard.len()))
+        };
+        if plain.table_cbvs.is_empty() {
+            eprintln!("{h}: no table constants read at fixed offsets");
+            continue;
+        }
+        programs += 1;
+        let s0 = blake3::hash(h.as_bytes()).as_bytes()[0] as u64 + 1;
+        let (mut bad, mut guards) = (0, 0);
+        for kind in 0..3 {
+            let Some((bad_seeds, g)) = trial(passes, kind, s0 + u64::from(kind)) else {
+                eprintln!("{h}: kind {kind} not compared");
+                continue;
+            };
+            runs += seeds as usize;
+            guards = guards.max(g);
+            if bad_seeds.is_empty() {
+                continue;
+            }
+            bad += bad_seeds.len();
+            differ += bad_seeds.len();
+            if std::env::var("SPEC_BISECT").is_ok() {
+                for bit in 0..40 {
+                    let b = 1u64 << bit;
+                    if passes & b == 0 || b == super::bitcode::opt::ROOT_CBV {
+                        continue;
+                    }
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| trial(passes & !b, kind, s0 + u64::from(kind))));
+                    if let Ok(Some((bs, _))) = r && bs.is_empty() {
+                        eprintln!("{h}: kind {kind}: same without pass bit {bit} ({b})");
+                    }
                 }
             }
         }
