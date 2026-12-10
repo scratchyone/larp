@@ -162,6 +162,20 @@ pub fn assume_bound() -> f32 {
     })
 }
 
+/// `LARP_PERCEPTUAL_RELAX`: a mask of `1 << SEED_*` categories whose exact
+/// seeds are dropped (research only: each relaxes Rachel's must-be-exact
+/// list, which is hers to approve; unset or 0 = none).
+pub fn relax() -> u32 {
+    static R: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *R.get_or_init(|| {
+        std::env::var("LARP_PERCEPTUAL_RELAX")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+            & !(1 << SEED_POSITION)
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -262,7 +276,7 @@ impl Module {
     /// Per instruction, whether it is exact, and per instruction, whether it
     /// is a tolerant store (module docs).
     pub(crate) fn perceptual_classify(&self) -> (Vec<bool>, Vec<bool>) {
-        self.perceptual_classify_from(u32::MAX)
+        self.perceptual_classify_from(u32::MAX & !relax())
     }
 
     /// [`Self::perceptual_classify`] with only the exact seeds of the

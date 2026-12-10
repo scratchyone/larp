@@ -150,6 +150,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_OPT",
     "LARP_PERCEPTUAL",
     "LARP_PERCEPTUAL_INPUT_LOG2",
+    "LARP_PERCEPTUAL_RELAX",
 ];
 
 /// Content-addressed BLAKE3 digest of emitted host DXIL stage bytecode.
