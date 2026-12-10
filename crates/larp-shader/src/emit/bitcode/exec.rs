@@ -30,7 +30,8 @@ use super::{Bin, Cast, Const, Module, Op, Term, Ty, TypeDef, V};
 /// What a run did, beyond the buffers it stored to.
 #[derive(Debug, Clone, Default)]
 pub struct Outcome {
-    /// Approximate `dx.op`s run (by DXIL opcode), any thread.
+    /// Approximate operations run, any thread: `dx.op`s by DXIL opcode, LLVM's
+    /// float divide and remainder as 1000 + their `Bin` code.
     pub approximate: Vec<u32>,
     /// Places where LLVM gives poison or undefined behaviour and the executor
     /// carried on with a stated value (out-of-range float to integer, a
@@ -600,6 +601,11 @@ impl Machine<'_> {
 
     fn bin(&mut self, ty: Ty, op: Bin, a: u64, b: u64) -> u64 {
         if let Some(k) = self.fk(ty) {
+            if matches!(op, Bin::SDiv | Bin::URem) && k != Fk::D {
+                // D3D's f32 (and min-precision) divide is bounded at 2.5 ULP, not
+                // correctly rounded: the exact quotient here is one admissible answer.
+                self.out.approximate.push(1000 + op as u32);
+            }
             return self.farith(k, op, a, b);
         }
         let bits = self.bits(ty).expect("integer");
