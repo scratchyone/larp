@@ -311,6 +311,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-midir"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "larp-shader",
+ "larp-spirv",
+]
+
+[[package]]
 name = "larp-pe"
 version = "0.1.0"
 dependencies = [
