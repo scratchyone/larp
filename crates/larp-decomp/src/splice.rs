@@ -219,12 +219,15 @@ impl SpliceEnv {
         Ok(c)
     }
 
-    /// Whether entry-block reference instruction `i` is a memory write the lowering made
-    /// for no machine instruction (its prologue: a group-shared counter, ...).
+    /// Whether entry-block reference instruction `i` is an effect the lowering made for no
+    /// machine instruction (its prologue: a group-shared counter, the barrier after it, ...).
     fn prologue_effect(&self, i: u32) -> bool {
+        let void = self.snap.types.iter().position(|t| *t == TyDef::Void).map(|t| t as u32);
+        let d = &self.snap.insts[i as usize];
         self.in_entry.get(i as usize).copied().unwrap_or(false)
             && self.origins.get(i as usize).is_none_or(|o| o.0 == u32::MAX)
-            && matches!(self.snap.insts[i as usize].op, OpDef::Store(..) | OpDef::AtomicRmw(..) | OpDef::CmpXchg(..))
+            && (matches!(d.op, OpDef::Store(..) | OpDef::AtomicRmw(..) | OpDef::CmpXchg(..))
+                || matches!(d.op, OpDef::Call(f, _) if Some(d.ty) == void && self.snap.funcs[f as usize].attr != Some(1)))
     }
 
     fn value(&mut self, e: &mut Emitter<'_, '_>, m: u32, s: Scalar) -> Result<Val> {
