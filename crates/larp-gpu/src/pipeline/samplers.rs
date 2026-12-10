@@ -28,10 +28,12 @@
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
 //! GPL-3.0-or-later) and its Wine version in larpcity/larp #1008, which this
 //! fork keeps under Wine ([`wine`]: a list beside the blobs, each sampler made
-//! in a pipeline of its own; `LARP_SAMPLER_ORDER=0` turns it off).
+//! in a pipeline of its own; `LARP_SAMPLER_ORDER=0` turns it off). A cache
+//! whose list a fork build wrote on native Windows keeps that list there too,
+//! with its `-so1` blobs: they hold the list's places, not the title's.
 
 mod wine;
-pub(crate) use wine::{know, know_desc};
+pub(crate) use wine::{know, know_desc, listed_at};
 
 use std::sync::{Mutex, OnceLock};
 
@@ -97,7 +99,7 @@ static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
-    if crate::host::on_wine() {
+    if crate::host::on_wine() || wine::on() {
         wine::prime(device);
         return;
     }

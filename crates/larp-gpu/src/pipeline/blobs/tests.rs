@@ -583,3 +583,64 @@ fn mesh_pipelines_use_explicit_blob_cache_by_default() {
     assert_eq!(&*res.unwrap(), BLOB_A);
     assert_eq!(how_made(), "blob");
 }
+
+/// A cache a fork build wrote on native Windows with its samplers made in the
+/// order of its list (`static-samplers.txt`) keeps reading its `-so1` folder:
+/// its blobs hold the list's places and are named without them.
+#[test]
+fn a_native_sampler_list_keeps_its_so1_folder_and_blobs() {
+    let scratch = Scratch::new();
+    let name = |identity| native_windows_dir(&scratch.0, identity).file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name(A).ends_with("-plain"), "{}", name(A));
+    let plain = disk(&scratch.0, A);
+    let driver = Driver::default();
+    assert!(!driver.request(&plain, BLOB_B, false));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&plain, BLOB_B);
+    drop(plain);
+
+    let so1 = native_windows_dir(&scratch.0, A);
+    write(&so1, PSO, BLOB_A, false);
+    fs::write(scratch.0.join("static-samplers.txt"), "15 3 3 3 0 1 1 0 0 41400000\n").unwrap();
+    assert!(name(A).ends_with("-plain-so1"), "{}", name(A));
+    assert!(name(WindowsIdentity { pix: true, ..A }).ends_with("-pix-so1"));
+
+    let listed = disk(&scratch.0, A);
+    assert!(listed.on_disk(PSO));
+    assert!(!driver.request(&listed, BLOB_A, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+}
+
+/// The rolling fallback index a fork build left in a `-so1` folder is found
+/// there and still serves its old-gen `.plib` names: the index format and
+/// the naming of pipelines in list order are the fork's.
+#[test]
+fn a_native_sampler_list_keeps_the_rolling_fallback_of_its_so1_folder() {
+    use super::super::rolling::{self, FallbackEntry, FallbackIndex, FallbackLookup};
+
+    let scratch = Scratch::new();
+    fs::write(scratch.0.join("static-samplers.txt"), "15 3 3 3 0 1 1 0 0 41400000\n").unwrap();
+    let so1 = native_windows_dir(&scratch.0, A);
+    assert!(so1.to_string_lossy().ends_with("-plain-so1"));
+    fs::create_dir_all(&so1).unwrap();
+
+    let root = b"serialized root with one static sampler";
+    let (vs, ps) = (b"old-gen vs dxil".as_slice(), b"old-gen ps dxil".as_slice());
+    let plib = rolling::content_pso_name("graphics", root, &[vs, ps], "state");
+    let pending = [7u8; 16];
+    let entry = FallbackEntry {
+        plib_name: parse_hex_key_16(&plib).unwrap(),
+        abi_hash: [9u8; 16],
+        domain: rolling::DOMAIN_GRAPHICS,
+        stage_shader_keys: vec![[1u8; 32], [2u8; 32]],
+    };
+    let entries = HashMap::from([(pending, entry.clone())]);
+    fs::write(so1.join("rolling-fallback.bin"), rolling::encode_fallback_index(&entries)).unwrap();
+
+    let index = FallbackIndex::open(Some(native_windows_dir(&scratch.0, A)));
+    assert_eq!(index.lookup(&pending, &[9u8; 16]), FallbackLookup::Compatible(entry.clone()));
+    assert_eq!(index.lookup_any(&pending).map(|e| e.plib_name_hex()), Some(plib));
+
+    let plain = FallbackIndex::open(Some(so1.with_file_name(so1.file_name().unwrap().to_string_lossy().trim_end_matches("-so1"))));
+    assert_eq!(plain.lookup(&pending, &[9u8; 16]), FallbackLookup::Missing);
+}

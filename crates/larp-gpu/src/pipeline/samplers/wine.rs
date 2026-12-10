@@ -86,9 +86,41 @@ fn wanted() -> bool {
 
 /// Under Wine, unless turned off. On native Windows the places are fixed by
 /// the title's list instead (`super::prime`, `super::places`), and blob
-/// names hold them there.
+/// names hold them there, except for a cache a build before that made
+/// native blobs under this list ([`kept_natively`]).
 pub(crate) fn on() -> bool {
-    crate::host::on_wine() && wanted()
+    wanted() && (crate::host::on_wine() || kept_natively())
+}
+
+/// Whether the cache folder holds a list written on native Windows by a
+/// build that fixed the places by it there (fd809ca): its blobs, in the
+/// `-so1` folders (`super::super::blobs::native_windows_dir`), hold the
+/// list's places and are named without them, so they stay valid only with
+/// the samplers made in the list's order.
+fn kept_natively() -> bool {
+    static KEPT: OnceLock<bool> = OnceLock::new();
+    if let Some(kept) = KEPT.get() {
+        return *kept;
+    }
+    let Some(dir) = super::super::blobs::dir() else {
+        return false;
+    };
+    *KEPT.get_or_init(|| {
+        let kept = listed_at(dir);
+        if kept && !crate::host::on_wine() {
+            tracing::info!(
+                list = %dir.join(FILE).display(),
+                "static samplers: this cache's list fixes their places on native Windows too, its -so1 blobs are kept"
+            );
+        }
+        kept
+    })
+}
+
+/// Whether `root`, a folder of cached blobs, holds a list ([`FILE`]) to make
+/// the samplers in, unless turned off.
+pub(crate) fn listed_at(root: &std::path::Path) -> bool {
+    wanted() && root.join(FILE).is_file()
 }
 
 /// What the static samplers' order adds to the identity of the pipelines'

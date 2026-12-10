@@ -94,6 +94,10 @@ pub(super) enum Scope<'a> {
 pub(super) fn native_windows_dir(root: &Path, identity: WindowsIdentity) -> PathBuf {
     let adapter = blake3::Hash::from_bytes(identity.adapter);
     let mode = if identity.pix { "pix" } else { "plain" };
+    // Blobs made with the samplers in the order of the cache's list, named
+    // without their places (`super::samplers::listed_at`), apart from those
+    // named with the title's places.
+    let mode = if super::samplers::listed_at(root) { format!("{mode}-so1") } else { mode.to_owned() };
     root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver))
 }
 
