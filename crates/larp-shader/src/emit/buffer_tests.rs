@@ -1016,6 +1016,64 @@ mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// `v_cubesc_f32`, `v_cubetc_f32` and `v_cubema_f32` of (v1, v2, v3) as on RDNA2: a negated
+    /// coordinate is the input with its sign bit flipped (a denormal is not flushed), and a
+    /// zero major axis gives +0.
+    #[test]
+    fn cube_face_coordinates_negate_by_the_sign_bit_and_give_plus_zero_for_a_zero_axis() {
+        const INF: u32 = 0x7F80_0000;
+        const NEG_INF: u32 = 0xFF80_0000;
+        // (x, y, z), then sc, tc and ma.
+        let cases: [([u32; 3], [u32; 3]); 6] = [
+            (
+                [NEG_INF, 0x8000_0007, 0x0000_0007],
+                [0x0000_0007, 0x0000_0007, NEG_INF],
+            ),
+            (
+                [INF, 0x0000_0007, 0x8000_0007],
+                [0x0000_0007, 0x8000_0007, INF],
+            ),
+            (
+                [0x0000_0000, NEG_INF, 0x0000_0007],
+                [0x0000_0000, 0x8000_0007, NEG_INF],
+            ),
+            (
+                [0x0000_0007, 0x0000_0000, NEG_INF],
+                [0x8000_0007, 0x8000_0000, NEG_INF],
+            ),
+            (
+                [0x8000_0000, 0x8000_0000, 0x8000_0000],
+                [0x8000_0000, 0x0000_0000, 0x0000_0000],
+            ),
+            (
+                [0x0000_0000, 0x0000_0000, 0x8000_0000],
+                [0x0000_0000, 0x8000_0000, 0x0000_0000],
+            ),
+        ];
+        let inputs: Vec<[u32; 4]> = cases.iter().map(|&([x, y, z], _)| [x, y, z, 0]).collect();
+        for (i, (op, name)) in [
+            (0x145u32, "v_cubesc_f32"),
+            (0x146, "v_cubetc_f32"),
+            (0x147, "v_cubema_f32"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let body = [
+                (0x35 << 26) | (op << 16),
+                (u32::from(vgpr(3)) << 18) | (u32::from(vgpr(2)) << 9) | u32::from(vgpr(1)),
+            ];
+            let shader = build_valu_cs(&body);
+            run_cases(&shader, &inputs, |label, [x, y, z, _], got| {
+                let want = cases.iter().find(|c| c.0 == [x, y, z]).expect("a case").1[i];
+                assert_eq!(
+                    got, want,
+                    "{label} {name} ({x:#010x}, {y:#010x}, {z:#010x}): {got:#010x}"
+                );
+            });
+        }
+    }
+
     mod host_float_tests {
         use super::*;
 

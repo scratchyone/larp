@@ -13480,7 +13480,8 @@ impl<'a> Lower<'a> {
             "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32" => {
                 // Cube-map face coordinates (AMD's ISA): the major axis is z
                 // when |z| >= |x| and |z| >= |y|, else y when |y| >= |x|,
-                // else x.
+                // else x. As on RDNA2, a negated coordinate flips the sign bit
+                // (no flush, NaNs kept) and a zero major axis gives +0.
                 let (x, y, z) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let (ax, ay, az) = (self.unary(6, x), self.unary(6, y), self.unary(6, z));
                 let zx = self.s.m.cmp(c, pred::OGE, az, ax);
@@ -13490,8 +13491,10 @@ impl<'a> Lower<'a> {
                 let zero = self.s.m.f32(0);
                 let neg = |l: &mut Self, v: V| l.s.m.cmp(c, pred::OLT, v, zero);
                 let minus = |l: &mut Self, v: V| {
-                    let z = l.s.m.f32(0x8000_0000);
-                    l.s.m.bin(c, Bin::Sub, z, v)
+                    let x = l.as_int(v);
+                    let s = l.s.m.i32(0x8000_0000);
+                    let x = l.s.m.bin(c, Bin::Xor, x, s);
+                    l.as_float(x)
                 };
                 let pick = |l: &mut Self, zv: V, yv: V, xv: V| {
                     let t = l.s.m.select(c, ymaj, yv, xv);
@@ -13530,7 +13533,9 @@ impl<'a> Lower<'a> {
                     _ => {
                         let t = pick(self, z, y, x);
                         let two = self.s.m.f32(2.0f32.to_bits());
-                        self.s.m.bin(c, Bin::Mul, t, two)
+                        let r = self.s.m.bin(c, Bin::Mul, t, two);
+                        let is_zero = self.s.m.cmp(c, pred::OEQ, t, zero);
+                        self.s.m.select(c, is_zero, zero, r)
                     }
                 };
                 float(self, r)
