@@ -298,7 +298,7 @@ pub fn profile(p: &Program, st: &Structured, info: Info) -> Profile {
                         && !n.contains("_co_ci_")
                         && !n.starts_with("v_mbcnt")
                         && !n.starts_with("v_div_fmas")
-                        && inst.reads.iter().any(|&(r, v)| matches!(r, Reg::S(_)) && is_mask(v))
+                        && inst.reads.iter().any(|&(r, v)| matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1) && is_mask(v))
                     {
                         srcs |= src::MASK_DATA;
                     }
@@ -338,7 +338,7 @@ pub fn profile(p: &Program, st: &Structured, info: Info) -> Profile {
                 // a section's internal lane reads are the section's; its result is SECTION
                 new |= srcs;
                 let vary_out = read_vary
-                    || matches!(&inst.fields, Fields::Valu(_)) && inst.reads.iter().any(|&(r, v)| matches!(r, Reg::S(_)) && is_mask(v))
+                    || matches!(&inst.fields, Fields::Valu(_)) && inst.reads.iter().any(|&(r, v)| matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1) && is_mask(v))
                     || n.starts_with("v_mbcnt")
                     || matches!(&inst.fields, Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. } | Fields::Ds { .. } | Fields::Vintrp { .. });
                 for &(r, w) in &inst.writes {

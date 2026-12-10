@@ -7,6 +7,8 @@
 pub mod classify;
 pub mod plan;
 pub mod retarget;
+#[cfg(test)]
+mod tests;
 
 pub use classify::{Class, Info, Profile, Sink, profile};
 pub use plan::{Assumption, Obligation, Verdict, plan};

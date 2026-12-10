@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use larp_shader::gfx10::{Fields, Operand};
 use larp_shader::ir::{EXEC, Program, Reg, Value};
-use larp_shader::structure::{LaneExit, Structured};
+use larp_shader::structure::{LaneExit, Structured, structure_wide};
 
 use super::classify::{self, Class, Info, Profile, Sink, src};
 
@@ -138,7 +138,15 @@ fn region(p: &Program, from: usize, stop: Option<usize>) -> Vec<usize> {
 }
 
 /// [`Obligation::HalfBranch`] (a)–(d) for the branch closing `b`; Err(reason).
-fn half_branch(p: &Program, st: &Structured, pdom: &[Option<usize>], b: usize) -> Result<(), &'static str> {
+fn half_branch(p: &Program, st0: &Structured, pdom: &[Option<usize>], b: usize) -> Result<(), &'static str> {
+    // The plain lane form takes a mask branch per lane (each lane by its own bit), so its
+    // reach inside the region already assumes what is to be shown. The form with this one
+    // branch taken by the whole wave keeps the console's EXEC as guards past it.
+    if st0.wave_any.get(b).copied().flatten().is_none() {
+        return Ok(());
+    }
+    let wide: HashSet<usize> = [b].into_iter().collect();
+    let st = &structure_wide(p, &wide).map_err(|_| "the wave-wide form of the branch does not structure")?;
     let LaneExit::Branch { when, taken, not_taken } = st.exits[b] else {
         return Err("a branch the lane form does not know");
     };
