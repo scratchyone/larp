@@ -477,8 +477,11 @@ pub fn fma<B: Bv>(f: Fmt, a: &B, b: &B, cc: &B, c: &Ctl<B>) -> B {
     // An invalid product (0 × ∞) gives the default NaN even when the addend is a NaN
     // (measured on RDNA2, AnyPS5 `F32ArithmeticNan`: ∞ × 0 + qNaN = 0xffc00000).
     let inv_prod = ia.band(&zb).bor(&ib.band(&za));
+    // ∞ − ∞ is invalid only when no operand is a NaN (a NaN factor makes the
+    // product a NaN, not ∞).
+    let inf_inf = invalid.band(&inv_prod.not()).band(&any_nan.not());
     let r = B::ite(&any_nan, &nan, &flush_out(f, &r, &c.den_out));
-    B::ite(&invalid.bor(&inv_prod), &B::lit(f.w(), f.default_nan()), &r)
+    B::ite(&inf_inf.bor(&inv_prod), &B::lit(f.w(), f.default_nan()), &r)
 }
 
 /// Converts between formats (widening is exact; narrowing rounds by `c.round`).
