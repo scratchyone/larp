@@ -57,12 +57,16 @@ fn die(m: &str) -> ! {
     std::process::exit(2)
 }
 
-/// Container files of a corpus directory, by name (sidecars left out).
+/// Container files (`DXBC`) of a corpus directory, by name.
 fn corpus(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())))
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_file() && p.extension().is_none_or(|x| x != "meta"))
+        .filter(|p| {
+            let mut magic = [0u8; 4];
+            std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic)).is_ok() && &magic == b"DXBC"
+        })
         .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
         .collect();
     v.sort();

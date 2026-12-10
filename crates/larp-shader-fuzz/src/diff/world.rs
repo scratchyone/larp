@@ -139,6 +139,8 @@ pub struct World {
 #[derive(Debug, Clone)]
 pub struct Bounds {
     pub buffer_bytes: usize,
+    /// Bytes of each writable buffer (`uav0_bytes`), when more than `buffer_bytes`.
+    pub uav_bytes: usize,
     /// Views made for each table range the used-resource list names.
     pub entries_per_range: u32,
     pub max_groups: u32,
@@ -152,7 +154,7 @@ pub struct Bounds {
 
 impl Default for Bounds {
     fn default() -> Self {
-        Bounds { buffer_bytes: 64 << 10, entries_per_range: 8, max_groups: 3, dispatch: None, views: Vec::new() }
+        Bounds { buffer_bytes: 64 << 10, uav_bytes: 0, entries_per_range: 8, max_groups: 3, dispatch: None, views: Vec::new() }
     }
 }
 
@@ -181,6 +183,7 @@ impl Bounds {
             let Ok(v) = v.trim().parse::<u64>() else { continue };
             match k.trim() {
                 "buffer_bytes" => b.buffer_bytes = (v as usize).next_multiple_of(256).clamp(256, 16 << 20),
+                "uav0_bytes" | "uav_bytes" => b.uav_bytes = (v as usize).next_multiple_of(256).clamp(256, 16 << 20),
                 "entries_per_range" => b.entries_per_range = (v as u32).clamp(1, 256),
                 "max_groups" => b.max_groups = (v as u32).clamp(1, 64),
                 _ => {}
@@ -305,7 +308,8 @@ pub fn world(p: &NativeProgram, seed: u64, bounds: &Bounds) -> World {
 
 fn buffer(seed: u64, key: BufKey, kind: ResourceType, view: View, bounds: &Bounds) -> ConsoleBuffer {
     let mut r = Rng::stream(seed, &key.to_string());
-    let bytes = fill(&mut r, view.bytes(bounds.buffer_bytes));
+    let size = if kind == ResourceType::Uav { bounds.buffer_bytes.max(bounds.uav_bytes) } else { bounds.buffer_bytes };
+    let bytes = fill(&mut r, view.bytes(size));
     ConsoleBuffer { key, kind, writable: kind == ResourceType::Uav, view, bytes }
 }
 
