@@ -75,7 +75,7 @@ fn row(i: usize, c: &[u8]) -> String {
             }
             let mut diff = interface_diff(&reference, &cand.shader).join(";");
             if let Some(d) = take_last_diff() {
-                diff = format!("{diff} INTERP-DIFF {}", short(&d));
+                diff = format!("{diff} INTERP-DIFF {}", d.chars().take(400).collect::<String>());
             }
             format!(
                 "{i}\t{stage}\t{ref_final}\tlifted\t{machine}\tok\t{}\t{}\t{ms_ref:.1}/{ms_lift:.1}/{ms_emit:.1}\t{}{}",
