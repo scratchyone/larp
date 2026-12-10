@@ -26,9 +26,12 @@
 //! waves of 32.
 
 pub mod handle;
+pub mod heaps;
+pub mod layout;
 pub mod qualify;
 pub mod timeline;
 pub mod vk;
+pub mod vsharp;
 pub mod window;
 
 #[cfg(windows)]
@@ -45,7 +48,10 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use larp_spirv::Spirv;
 
+pub use heaps::{Piece, TitleHeaps};
+pub use layout::{RootArg, user_sgprs};
 pub use qualify::{DeviceCaps, Fallback, Policy, Requirements};
+pub use vsharp::BufferDesc;
 pub use window::{Range, VaWindow};
 
 /// `LARP_OPT_VK_COMPUTE=1`: open the bridge. Read once.
@@ -107,6 +113,9 @@ pub struct Program<P> {
     pub req: Requirements,
     /// User SGPRs the dispatch pushes.
     pub user_sgprs: u8,
+    /// Where the root parameters arrive in them ([`layout::user_sgprs`]);
+    /// empty for a program made from SPIR-V alone.
+    pub layout: Vec<larp_shader::RootParam>,
     pub stats: larp_spirv::Stats,
 }
 
@@ -206,17 +215,22 @@ impl<B: Backend> Inner<B> {
         }
         let options = self.backend.caps().float_controls;
         let translated = std::panic::catch_unwind(|| translate(container, &options));
-        let spirv = match translated {
+        let (layout, spirv) = match translated {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => return Entry::Refused(Fallback::Untranslated(e.to_string())),
             Err(_) => {
                 return Entry::Refused(Fallback::Untranslated("the translator panicked".into()));
             }
         };
-        self.make_spirv(id, &spirv)
+        self.make_spirv(id, &spirv, layout)
     }
 
-    fn make_spirv(&self, id: ProgramId, spirv: &Spirv) -> Entry<B::Pipeline> {
+    fn make_spirv(
+        &self,
+        id: ProgramId,
+        spirv: &Spirv,
+        layout: Vec<larp_shader::RootParam>,
+    ) -> Entry<B::Pipeline> {
         let req = match qualify::qualify(spirv, self.backend.caps(), self.policy) {
             Ok(r) => r,
             Err(f) => return Entry::Refused(f),
@@ -227,6 +241,7 @@ impl<B: Backend> Inner<B> {
                 pipeline,
                 req,
                 user_sgprs: spirv.user_sgprs,
+                layout,
                 stats: spirv.stats.clone(),
             })),
             Err(e) => Entry::Refused(Fallback::PipelineFailed(e)),
@@ -329,7 +344,7 @@ impl<B: Backend> Bridge<B> {
 
     /// Makes an already translated program's pipeline (tests, tools).
     pub fn prepare_spirv(&self, id: ProgramId, spirv: &Spirv) -> Route<B::Pipeline> {
-        let e = self.inner.make_spirv(id, spirv);
+        let e = self.inner.make_spirv(id, spirv, Vec::new());
         let route = match &e {
             Entry::Ready(p) => Route::Vulkan(Arc::clone(p)),
             Entry::Refused(f) => Route::D3d12(f.clone()),
@@ -346,6 +361,27 @@ impl<B: Backend> Bridge<B> {
         let route = self.decide(id, footprint);
         self.inner.counters.route(route.fallback());
         route
+    }
+
+    /// The made program `id`, or why there is none, without counting a
+    /// routing decision (the caller plans the dispatch with it, then routes).
+    pub fn ready(&self, id: ProgramId) -> Result<Arc<Program<B::Pipeline>>, Fallback> {
+        match self
+            .inner
+            .programs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+        {
+            None | Some(Entry::Preparing) => Err(Fallback::Preparing),
+            Some(Entry::Refused(f)) => Err(f.clone()),
+            Some(Entry::Ready(p)) => Ok(Arc::clone(p)),
+        }
+    }
+
+    /// Counts a dispatch the caller kept on D3D12 for `f` before routing it.
+    pub fn stayed(&self, f: &Fallback) {
+        self.inner.counters.route(Some(f));
     }
 
     fn decide(&self, id: ProgramId, footprint: Option<&[Range]>) -> Route<B::Pipeline> {
@@ -423,11 +459,12 @@ impl<B: Backend> Bridge<B> {
     }
 }
 
-/// `larp_spirv::compute` with the device's float controls.
+/// `larp_spirv::compute` with the device's float controls, and the
+/// program's root layout.
 fn translate(
     container: &[u8],
     options: &larp_spirv::Options,
-) -> Result<Spirv, larp_shader::ShaderError> {
+) -> Result<(Vec<larp_shader::RootParam>, Spirv), larp_shader::ShaderError> {
     use larp_shader::ShaderError;
     use larp_shader::native::HwStage;
     let c = larp_shader::Container::parse(container)?;
@@ -441,7 +478,10 @@ fn translate(
             offset: 0,
             what: "a container without a compute program",
         })?;
-    larp_spirv::compute_program_with(&native, options)
+    Ok((
+        native.layout.clone(),
+        larp_spirv::compute_program_with(&native, options)?,
+    ))
 }
 
 /// The push constants of a dispatch of `p` under `va_base`.

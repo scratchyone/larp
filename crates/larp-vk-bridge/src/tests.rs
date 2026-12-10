@@ -277,6 +277,7 @@ fn push_constants_follow_larp_spirv_layout() {
             local_size: [64, 1, 1],
         },
         user_sgprs: 4,
+        layout: Vec::new(),
         stats: Default::default(),
     };
     let push = push_for(&p, 0x1122_3344_5566_7788, [0xAA, 0xBB], 0xCC, &[1, 2]);
@@ -446,6 +447,186 @@ fn routed_owner(p: Arc<Program<vk::Pipeline>>, dev: &vk::Vk) -> Option<()> {
     let p = Arc::try_unwrap(p).ok()?;
     dev.destroy_pipeline(p.pipeline);
     Some(())
+}
+
+/// Reads two descriptors from the table whose 32-bit title address the root
+/// layout puts in s0 (high half s1 = 0): a raw source in slot 0 and a
+/// structured destination in slot 1. Each lane loads its float from the
+/// source, adds 1.0 and stores it at record `lane` of the destination.
+fn table_copy() -> (NativeProgram, Spirv) {
+    let mut body = s_load_dwordx4(8, 0).to_vec();
+    let mut slot1 = s_load_dwordx4(12, 0);
+    slot1[1] |= vsharp::SLOT_BYTES as u32; // offset 0x20: the next slot
+    body.extend(slot1);
+    body.push(vop2(0x1A, 1, 0x82, 0)); // v_lshlrev_b32 v1, 2, v0
+    body.extend(mubuf(0x0C, 2, 1, 8)); // buffer_load_dword v2, v1, s[8:11] offen
+    body.push(vop2(0x03, 2, 0xF2, 2)); // v_add_f32 v2, 1.0, v2
+    let mut store = mubuf(0x1C, 2, 0, 12); // buffer_store_dword v2, v0, s[12:15]
+    store[0] &= !(1 << 12); // not offen,
+    store[0] |= 1 << 13; // idxen: v0 is the record
+    body.extend(store);
+    let mut native = program(&body);
+    native.layout = vec![larp_shader::RootParam {
+        root: larp_shader::RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 2,
+        base_register: 0,
+        user_data: 0,
+        slot: 0,
+    }];
+    larp_shader::emit::set_host_max_wave(32);
+    let spirv = larp_spirv::compute_program(&native).expect("translates");
+    (native, spirv)
+}
+
+/// The in-frame path with every part of its own: title memory in blocks
+/// ([`TitleHeaps`]) bound into the window at their title addresses, a
+/// descriptor table below 4 GiB whose slots hold console V#s made by
+/// [`vsharp`] (raw and structured), the user SGPRs filled from the root
+/// layout ([`layout`]), and a program whose source crosses a block edge.
+/// The structured view's record count bounds the stores, as on the console.
+#[test]
+fn console_vsharps_in_title_blocks_run_through_the_window() {
+    let _s = serial();
+    let Some(dev) = device() else { return };
+    if !dev.caps().sparse_buffer {
+        eprintln!("skipped: no sparse buffers on {}", dev.caps().name);
+        return;
+    }
+    let dev = Arc::new(dev);
+    let policy = Policy {
+        any_subgroup_when_lane_free: true,
+        ..Policy::default()
+    };
+    let bridge = Bridge::new(Arc::clone(&dev), policy, 32, false);
+    let (native, s) = table_copy();
+    assert_eq!(s.stats.subgroup_ops, 0);
+    let id = ProgramId([4; 32]);
+    let program = match bridge.prepare_spirv(id, &s) {
+        Route::Vulkan(p) => p,
+        Route::D3d12(f) => panic!("refused: {f}"),
+    };
+
+    const LOW: u64 = 0x4000_0000;
+    const BLOCK: u64 = 1 << 20;
+    let mut window = dev.create_window(LOW, 8 * BLOCK, false).expect("window");
+    assert!(BLOCK.is_multiple_of(window.window.granule()));
+    let mut heaps = TitleHeaps::<(vk::Memory, usize)>::new(BLOCK).unwrap();
+
+    let table = LOW + 0x100;
+    let src = LOW + BLOCK - 0x80; // 32 lanes in block 0, 32 in block 1
+    let dst = LOW + 2 * BLOCK + 0x40;
+    let source = BufferDesc::raw(src, 64 * 4);
+    // 60 records of 16 bytes: lanes 60-63 store past the view, which drops them.
+    let dest = BufferDesc::structured(dst, 16, 60);
+    let slots = Range::new(table, 2 * vsharp::SLOT_BYTES);
+    let footprint = [slots, source.reach(), Range::new(dst, 64 * 16)];
+    for r in footprint {
+        heaps
+            .ensure(r, |block| {
+                let m = dev.allocate(block.len, true).map_err(|e| e.to_string())?;
+                dev.bind(&mut window, block, Some((&m, 0)))
+                    .map_err(|e| e.to_string())?;
+                let at = dev.map(&m).map_err(|e| e.to_string())? as usize;
+                Ok((m, at))
+            })
+            .expect("blocks");
+    }
+    assert_eq!(heaps.len(), 3);
+    bridge.set_window(Some(window.window.clone()));
+    let va_base = bridge.va_base().unwrap();
+
+    let write = |at: u64, bytes: &[u8]| {
+        let pieces = heaps.pieces(Range::new(at, bytes.len() as u64)).unwrap();
+        let mut from = 0;
+        for (p, (_, base)) in pieces {
+            let n = p.len as usize;
+            // SAFETY: mapped block memory, `offset + len` inside it.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes[from..].as_ptr(),
+                    (*base as *mut u8).add(p.offset as usize),
+                    n,
+                )
+            };
+            from += n;
+        }
+    };
+    let read = |at: u64| -> f32 {
+        let (p, (_, base)) = heaps.pieces(Range::new(at, 4)).unwrap().remove(0);
+        // SAFETY: as above.
+        f32::from_bits(unsafe {
+            (*base as *const u8)
+                .add(p.offset as usize)
+                .cast::<u32>()
+                .read_unaligned()
+        })
+    };
+    write(table, &source.slot().unwrap());
+    write(table + vsharp::SLOT_BYTES, &dest.slot().unwrap());
+    let floats: Vec<u8> = (0..64)
+        .flat_map(|l| (l as f32 * 0.25).to_le_bytes())
+        .collect();
+    write(src, &floats);
+    let sentinel: Vec<u8> = (0..64 * 4).flat_map(|_| (-7.0f32).to_le_bytes()).collect();
+    write(dst, &sentinel);
+
+    let routed = match bridge.route(id, Some(&footprint)) {
+        Route::Vulkan(p) => p,
+        Route::D3d12(f) => panic!("stayed on D3D12: {f}"),
+    };
+    assert!(Arc::ptr_eq(&routed, &program));
+    let user = user_sgprs(&native.layout, routed.user_sgprs, |slot| {
+        (slot == 0).then_some(RootArg::Table(table))
+    })
+    .expect("user SGPRs");
+    assert_eq!(user, [table as u32, 0, 0, 0]);
+
+    let timeline = dev.timeline_semaphore(0).expect("timeline");
+    let submitter = vk::Submitter::new(&dev, timeline).expect("submitter");
+    let mut tl = timeline::Timeline::new(0);
+    let h = tl.handoff().unwrap();
+    let d = vk::Dispatch {
+        pipeline: &routed.pipeline,
+        push: push_for(&routed, va_base, [table, 0], 0, &user),
+        groups: [1, 1, 1],
+    };
+    submitter
+        .submit(&dev, &[d], h.d3d12_signal, h.vk_signal)
+        .expect("submit");
+    dev.signal_semaphore(timeline, h.d3d12_signal).unwrap();
+    dev.wait_semaphore(timeline, h.vk_signal, 10_000_000_000)
+        .expect("the dispatch signals");
+    for lane in 0..64u64 {
+        let got = read(dst + 16 * lane);
+        if lane < 60 {
+            assert_eq!(got, lane as f32 * 0.25 + 1.0, "lane {lane}");
+        } else {
+            assert_eq!(got, -7.0, "lane {lane} is past the view's records");
+        }
+        // The bytes between records are not the view's.
+        assert_eq!(read(dst + 16 * lane + 4), -7.0, "lane {lane} +4");
+    }
+    // An unmade block: the same dispatch with a footprint reaching it stays.
+    let far = Range::new(LOW + 6 * BLOCK, 4);
+    assert!(!heaps.holds(far));
+    assert_eq!(
+        bridge.route(id, Some(&[far])).fallback(),
+        Some(&Fallback::NotInWindow)
+    );
+
+    submitter.destroy(&dev);
+    dev.destroy_semaphore(timeline);
+    drop(routed);
+    drop(program);
+    for p in bridge.drain() {
+        assert!(routed_owner(p, &dev).is_some());
+    }
+    dev.destroy_window(window);
+    for (_, (m, _)) in heaps.drain() {
+        dev.unmap(&m);
+        dev.free(m);
+    }
 }
 
 /// The pipeline of a real program is made with `requiredSubgroupSize = 32`

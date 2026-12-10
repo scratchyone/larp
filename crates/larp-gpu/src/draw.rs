@@ -5474,13 +5474,16 @@ impl State {
 
     /// Runs a dispatch on the host. `threads`: x, y and z count threads
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
-    /// thread groups.
-    pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+    /// thread groups. A dispatch the Vulkan bridge takes
+    /// (`LARP_OPT_VK_COMPUTE`) is bound and its memory copied into the
+    /// window here, and the cut it needs is returned for the title list to
+    /// make (`crate::list`).
+    pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) -> Option<crate::vk_compute::Cut> {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return;
+            return None;
         }
         // The console's structure builder never runs (`crate::bvh`): reached only with its
         // calls not hooked.
@@ -5492,7 +5495,7 @@ impl State {
                 self.pipeline as This,
                 "a stage of the console's ray-tracing structure builder, which never runs".to_owned(),
             );
-            return;
+            return None;
         }
         let Some((at, p)) = crate::pipeline::host_pipeline_cached(self.pipeline as This, &mut self.ready) else {
             once!(
@@ -5505,13 +5508,146 @@ impl State {
                 crate::pipeline::note_drop(self.pipeline as This);
                 self.list_dropped_roots([x, y, z]);
             }
-            return;
+            return None;
         };
-        if let Some(id) = crate::pipeline::vk_program(self.pipeline as This) {
-            crate::vk_compute::route(id);
+        let cut = match crate::pipeline::vk_program(self.pipeline as This) {
+            Some(id) => self.on_vulkan(list, &p, id, [x, y, z], threads),
+            None => None,
+        };
+        if cut.is_none() {
+            self.dispatch_with(list, &p, [x, y, z], threads);
         }
-        self.dispatch_with(list, &p, [x, y, z], threads);
         crate::pipeline::give_back_host_pipeline(&mut self.ready, at, p);
+        cut
+    }
+
+    /// A dispatch of program `id` on Vulkan, if the bridge takes it: its
+    /// footprint closed and known (`crate::vk_compute::Plan`), bound as a
+    /// D3D12 dispatch is (the host copies brought up to date and their
+    /// writes declared), and its memory copied into the window on `list`.
+    /// `None`: it runs on D3D12 (the reason counted by the bridge).
+    fn on_vulkan(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        id: larp_vk_bridge::ProgramId,
+        asked: [u32; 3],
+        threads: bool,
+    ) -> Option<crate::vk_compute::Cut> {
+        let mut plan = crate::vk_compute::Plan::new(id)?;
+        let groups = if threads { groups_of(p, asked) } else { asked };
+        let planned = self.plan_vulkan(list, p, groups, &mut plan);
+        let ready = match planned {
+            Ok(()) => plan.finish(),
+            Err(f) => Err(f),
+        };
+        let ready = match ready {
+            Ok(r) => r,
+            Err(f) => {
+                crate::vk_compute::stayed(&f);
+                return None;
+            }
+        };
+        self.flush_batch(list);
+        if !self.bind(list, p, true) {
+            // Dropped, as on D3D12; nothing was recorded for it.
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        list.note_program(|| format!("dispatch {} (Vulkan)", p.name));
+        let cut = ready.record_in(list);
+        self.invalidate_vrs_image();
+        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        Some(cut)
+    }
+
+    /// What a dispatch of `p` reaches, into `plan`: the user SGPRs from the
+    /// compute roots, every table entry the program names (its V#, the
+    /// bytes it views and their host copy), and every root view. An error
+    /// for a footprint the bound state does not close.
+    fn plan_vulkan(
+        &self,
+        list: &HostList,
+        p: &HostPipeline,
+        groups: [u32; 3],
+        plan: &mut crate::vk_compute::Plan,
+    ) -> Result<(), larp_vk_bridge::Fallback> {
+        use larp_vk_bridge::{Fallback, RootArg};
+        let open = |why| Err(Fallback::OpenFootprint(why));
+        if list.is_compute() {
+            return open("a compute list (the shared fence orders one host queue)");
+        }
+        if !p.compute || p.stages.len() != 1 {
+            return open("not one compute stage");
+        }
+        if p.group_base.is_some() && groups[0] > crate::indirect::PART {
+            return Err(Fallback::Workgroup(groups));
+        }
+        let stage = &p.stages[0];
+        let lay = &stage.plan;
+        if lay.memory || lay.lists || lay.structures || stage.walks_listed || stage.heap_structures {
+            return open("reads title memory by address or through lists");
+        }
+        let roots = self.roots_ref(true);
+        let arg = |slot: u8| match roots.get(usize::from(slot))? {
+            Root::Table(handle) => Some(RootArg::Table(*handle)),
+            Root::View(address, _) => Some(RootArg::Address(*address)),
+            Root::Constants(c) => Some(RootArg::Constants(c.clone())),
+            Root::None => None,
+        };
+        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This));
+        plan.dispatch(groups, |layout, n| larp_vk_bridge::user_sgprs(layout, n, arg), [heap.map_or(0, |h| h.start), 0])?;
+        for table in &lay.tables {
+            if !table.indexed.is_empty() || table.every_slot {
+                return open("views picked from a table by index");
+            }
+            let Some(&Root::Table(first)) = roots.get(usize::from(table.slot)) else {
+                return Err(Fallback::Layout(format!("table {} unset", table.slot)));
+            };
+            for (k, kind) in table.named.iter().enumerate() {
+                let Some(kind) = kind else { continue };
+                let handle = first + k as u64 * larp_vk_bridge::vsharp::SLOT_BYTES;
+                let Some(view) = crate::descriptor::view(handle) else {
+                    return open("a named table entry holds no view");
+                };
+                let Some(vsharp) = crate::descriptor::host::buffer_vsharp(&view) else {
+                    return open("a named table entry is no buffer view a V# holds");
+                };
+                plan.slot(handle, &vsharp)?;
+                let copy = match &view {
+                    View::Constant(address, size) => crate::shadow::find(*address, u64::from(*size)),
+                    _ => crate::descriptor::host::buffer_copy(&view).map(|(found, _, _)| found.shared()),
+                };
+                let reach = vsharp.reach();
+                if reach.len == 0 {
+                    continue;
+                }
+                let Some(copy) = copy else {
+                    return open("a view's memory has no host copy");
+                };
+                plan.buffer(reach.start, reach.len, *kind == ResourceType::Uav, copy)?;
+            }
+        }
+        let views = |list: &[(u8, u32)], write: bool| -> Result<Vec<(u64, u64, bool)>, Fallback> {
+            list.iter()
+                .map(|&(slot, _)| match roots.get(usize::from(slot)) {
+                    Some(&Root::View(address, size)) => Ok((address, size, write)),
+                    _ => Err(Fallback::Layout(format!("root view {slot} unset"))),
+                })
+                .collect()
+        };
+        let mut root_views = views(&stage.root_cbvs, false)?;
+        root_views.extend(views(&stage.root_srvs, false)?);
+        root_views.extend(views(&stage.root_uavs, true)?);
+        for (address, size, write) in root_views {
+            let Some(copy) = crate::shadow::find(address, size) else {
+                return open("a root view's memory has no host copy");
+            };
+            // A root view without a size reads on to its copy's end.
+            let len = if size > 0 { size } else { copy.left(address) };
+            plan.buffer(address, len, write, copy)?;
+        }
+        Ok(())
     }
 
     /// [`State::dispatch`] with its host pipeline `p`.

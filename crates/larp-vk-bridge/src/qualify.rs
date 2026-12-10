@@ -41,6 +41,16 @@ pub enum Fallback {
     UnknownFootprint,
     /// Part of what the dispatch reaches has no memory bound in the window.
     NotInWindow,
+    /// The dispatch can reach title memory no root argument or named table
+    /// entry bounds (the named reason: memory by address, views picked by
+    /// index, a view that is no buffer's).
+    OpenFootprint(&'static str),
+    /// Its user SGPRs cannot be filled from the root arguments
+    /// (`crate::layout`).
+    Layout(String),
+    /// Title memory it reaches could not be put behind the window (shared
+    /// heap creation, import or bind failed: named).
+    Mirror(String),
 }
 
 impl fmt::Display for Fallback {
@@ -67,6 +77,9 @@ impl fmt::Display for Fallback {
             Self::PipelineFailed(why) => write!(f, "pipeline refused: {why}"),
             Self::UnknownFootprint => write!(f, "the memory it reaches is not known"),
             Self::NotInWindow => write!(f, "reaches memory not bound in the window"),
+            Self::OpenFootprint(why) => write!(f, "its footprint is open: {why}"),
+            Self::Layout(why) => write!(f, "user SGPRs: {why}"),
+            Self::Mirror(why) => write!(f, "no window memory: {why}"),
         }
     }
 }
@@ -89,6 +102,9 @@ impl Fallback {
             Self::PipelineFailed(_) => "pipeline-failed",
             Self::UnknownFootprint => "unknown-footprint",
             Self::NotInWindow => "not-in-window",
+            Self::OpenFootprint(_) => "open-footprint",
+            Self::Layout(_) => "layout",
+            Self::Mirror(_) => "mirror",
         }
     }
 }
