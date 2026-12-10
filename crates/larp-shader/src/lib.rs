@@ -153,6 +153,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/host.rs"),
         include_str!("emit/lower/table_cbv_tests.rs"),
         include_str!("emit/lower/coarsen_tests.rs"),
+        include_str!("emit/lower/memory_tests.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),

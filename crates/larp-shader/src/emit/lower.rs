@@ -38,6 +38,9 @@ mod fp16;
 #[path = "lower/memory.rs"]
 mod memory;
 #[cfg(test)]
+#[path = "lower/memory_tests.rs"]
+mod memory_tests;
+#[cfg(test)]
 #[path = "lower/coarsen_tests.rs"]
 mod coarsen_tests;
 
