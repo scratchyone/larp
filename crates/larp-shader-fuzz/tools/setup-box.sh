@@ -8,7 +8,8 @@
 # (8 with AVX2), so a translation that declares WaveSize(32) cannot run. With
 # LP_NATIVE_VECTOR_WIDTH=1024 it reports 32 but llvmpipe still builds compute shaders 16 lanes
 # wide (lp_state_cs.c caps cs_type.length at 16): lanes 16-31 of every wave silently do nothing.
-# The patch lifts the 16-lane caps (compute, texture functions) and LP_MAX_VECTOR_WIDTH to 2048,
+# The patch lifts the 16-lane caps (compute, texture functions) and LP_MAX_VECTOR_WIDTH to 2048
+# (LP_MIN_VECTOR_ALIGN stays 64: raising it breaks texel fetches),
 # so waves of 32 (1024 bits) and 64 (2048 bits) run whole. tools/check_wave32.py checks it.
 set -euo pipefail
 d=$(mkdir -p "$1" && cd "$1" && pwd); here=$(cd "$(dirname "$0")" && pwd)
