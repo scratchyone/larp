@@ -206,3 +206,13 @@ fn position_slice_is_invariant() {
     let add = f.insts().into_iter().find(|i| matches!(i.op, Op::FAdd)).expect("the add");
     assert!(f.invariant.contains(&add.dst.expect("a result")));
 }
+
+#[test]
+fn reductions_dpp_permlane_and_a_guarded_readfirstlane() {
+    let l = lifted(programs::REDUCE, false);
+    let f = &l.function;
+    assert_eq!(f.machine_ops(), 0, "{:?}", l.stats.machine_by_name);
+    assert_eq!(count(f, |o| matches!(o, Op::DppWrites(_))), 2);
+    assert_eq!(count(f, |o| matches!(o, Op::Lanes(_))), 3);
+    assert_eq!(count(f, |o| matches!(o, Op::ReadFirstWhere)), 1);
+}

@@ -171,6 +171,8 @@ struct L<'a> {
     casts: HashMap<(V, Ty), V>,
     /// Scalar phis at divergent joins: the variable each edge sets to its way's rank.
     wave_phis: HashMap<Value, Var>,
+    /// The DPP permutation of the VALU instruction being lifted (its src0).
+    dpp: Option<LaneShuffle>,
     /// Masks whose lane bit is being made ([`Self::mask_bit`]), against cycles.
     in_mask: HashSet<Value>,
     /// The SDWA fields of the VALU instruction being lifted.
@@ -215,6 +217,7 @@ impl<'a> L<'a> {
             halves: HashMap::new(),
             sdwa: None,
             in_mask: HashSet::new(),
+            dpp: None,
             wave_phis: HashMap::new(),
             bools: HashMap::new(),
             consts: HashMap::new(),
@@ -232,7 +235,7 @@ impl<'a> L<'a> {
             Op::ReadFirstLane | Op::ReadLane | Op::Ballot | Op::WaveAny | Op::WaveAll | Op::WaveMax | Op::ReadFirstWhere | Op::Const(_) => {
                 Uniformity::Uniform
             }
-            Op::LaneId | Op::Lanes(_) | Op::Derivative { .. } | Op::Interp { .. } | Op::Undef | Op::Machine(_) => {
+            Op::LaneId | Op::Lanes(_) | Op::DppWrites(_) | Op::Derivative { .. } | Op::Interp { .. } | Op::Undef | Op::Machine(_) => {
                 Uniformity::Varying
             }
             Op::VarGet(_) => Uniformity::Varying,
@@ -667,6 +670,17 @@ impl<'a> L<'a> {
 
     fn src_k(&mut self, inst: &larp_shader::ir::Inst, srcs: &[Operand], k: usize, ty: Ty) -> Result<V, Why> {
         let op = srcs.get(k).ok_or("a missing operand")?;
+        if let Some(sh) = self.dpp
+            && k == 0
+        {
+            if ty.bits() != 32 {
+                return Err("DPP on a wide operand");
+            }
+            let x = self.src(inst, op, Ty::I32)?;
+            let z = self.k32(0);
+            let s = self.emit(Op::Lanes(sh), Ty::I32, vec![x, z]);
+            return Ok(self.cast(s, ty));
+        }
         if let Some(sd) = self.sdwa
             && k < 2
             && sd.src_sel[k] < 6
@@ -746,6 +760,16 @@ impl<'a> L<'a> {
         if matches!(op, Operand::Scalar { code: 125, .. }) {
             return Ok(());
         }
+        let x = match (self.dpp, *op) {
+            (Some(sh), Operand::Vector { reg, dwords: 1 }) => {
+                let w = self.emit(Op::DppWrites(sh), Ty::I1, vec![]);
+                let old = inst.read(Reg::V(reg)).ok_or("an old value")?;
+                let old = self.dword_as(old, Ty::I32)?;
+                let x = self.cast(x, Ty::I32);
+                self.emit(Op::Select, Ty::I32, vec![w, x, old])
+            }
+            _ => x,
+        };
         let x = match self.sdwa {
             Some(sd) if sd.dst_sel < 6 => {
                 let Operand::Vector { reg, dwords: 1 } = *op else {
@@ -1032,7 +1056,7 @@ impl<'a> L<'a> {
                 self.write_op(inst, data, x, None)
             }
             Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, format, lds, tfe, cache } => {
-                if *lds || *tfe || name.contains("d16") || name.contains("_lds") {
+                if *lds || *tfe || name.contains("_lds") || name.contains("d16") && name.contains("atomic") {
                     return Err("a buffer op with lds/tfe/d16");
                 }
                 let desc = self.src(inst, rsrc, Ty::v(Scalar::I32, 4))?;
@@ -1163,7 +1187,7 @@ impl<'a> L<'a> {
                 }
             }
             Fields::Image { data, addr, rsrc, sampler, dmask, dim, unorm, r128, a16, d16, tfe, lwe, cache } => {
-                if *d16 || *tfe || *lwe || *r128 {
+                if *tfe || *lwe || *r128 || *d16 && name.starts_with("image_atomic") {
                     return Err("an image op with d16/tfe/lwe/r128");
                 }
                 let rn = Self::regs(rsrc).len() as u8;
@@ -1204,7 +1228,12 @@ impl<'a> L<'a> {
                 } else {
                     return Err("an image op");
                 };
-                self.effectful(inst, op, args, Some(data), guard)
+                self.effectful(inst, op, args, Some(data), guard)?;
+                if *d16 && !name.starts_with("image_get") {
+                    let comps = if name.starts_with("image_gather4") { 4 } else { dmask.count_ones() as usize };
+                    self.d16_halves(inst, Some(data), comps, false)?;
+                }
+                Ok(())
             }
             Fields::Exp { target, src, compr, done, vm } => {
                 let mut args = Vec::new();
@@ -1322,7 +1351,47 @@ impl<'a> L<'a> {
         if !name.contains("load") {
             return Err("a buffer op");
         }
-        self.effectful(inst, Op::Load { space, name, addr, format, glc, slc, dlc }, args, data.as_ref(), guard)
+        self.effectful(inst, Op::Load { space, name, addr, format, glc, slc, dlc }, args, data.as_ref(), guard)?;
+        if name.contains("d16") {
+            let comps = match name.rsplit('_').next() {
+                Some("x") => 1,
+                Some("xy") => 2,
+                Some("xyz") => 3,
+                Some("xyzw") => 4,
+                _ => return Err("a d16 load"),
+            };
+            self.d16_halves(inst, data.as_ref(), comps, name.contains("_hi_"))?;
+        }
+        Ok(())
+    }
+
+    /// After a d16 load of `comps` 16-bit components (two per dword, low first): a last
+    /// half-filled dword keeps its register's other half (`hi`: the components fill high
+    /// halves, one per dword, as `_d16_hi_` loads do).
+    fn d16_halves(&mut self, inst: &larp_shader::ir::Inst, data: Option<&Operand>, comps: usize, hi: bool) -> Result<(), Why> {
+        let regs = data.map(Self::regs).unwrap_or_default();
+        let (last, keep) = if hi {
+            if comps != 1 {
+                return Err("a d16_hi load of several components");
+            }
+            (0, 0xFFFFu32)
+        } else if comps % 2 == 1 {
+            (comps / 2, 0xFFFF_0000)
+        } else {
+            return Ok(());
+        };
+        let r = *regs.get(last).ok_or("a d16 destination")?;
+        let new = inst.write(r).ok_or("an unwritten destination")?;
+        let old = inst.read(r).ok_or("an old value")?;
+        let (newv, oldv) = (self.dword_as(new, Ty::I32)?, self.dword_as(old, Ty::I32)?);
+        let (k, nk) = (self.k32(keep), self.k32(!keep));
+        let a = self.emit(Op::And, Ty::I32, vec![oldv, k]);
+        let b = self.emit(Op::And, Ty::I32, vec![newv, nk]);
+        let m = self.emit(Op::Or, Ty::I32, vec![a, b]);
+        self.data.insert(new, m);
+        self.wide.remove(&new);
+        self.f.map.values.insert(new.0, Piece { value: m, elem: 0 });
+        Ok(())
     }
 
     /// An op with an effect (or a load), its result written to `dst`: at block level when
@@ -2098,7 +2167,7 @@ impl<'a> L<'a> {
         if name.starts_with("v_fma_mix") {
             return self.fma_mix(inst, name, v, guard);
         }
-        if v.opsel != 0 && !name.starts_with("v_pk_") && !is_half(name) && !(name.starts_with("v_cmp") && name.contains("16")) {
+        if v.opsel != 0 && !name.starts_with("v_pk_") && !is_half(name) && !name.starts_with("v_permlane") && !(name.starts_with("v_cmp") && name.contains("16")) {
             return Err("op_sel");
         }
         if name.starts_with("v_pk_") {
@@ -2120,8 +2189,27 @@ impl<'a> L<'a> {
                 // under a guard: inside `if (guard)`, so the active source lanes are EXEC's
                 return self.effectful(inst, Op::Lanes(sh), vec![x, old], v.dst.as_ref(), guard);
             }
-            return Err("DPP");
+            // an ALU op with DPP: src0 through the permutation (0 where it reads no lane),
+            // the write only where DPP lets the lane write (the old value elsewhere)
+            if guard.is_some() {
+                return Err("a guarded DPP op");
+            }
+            if !matches!(v.dst, Some(Operand::Vector { dwords: 1, .. })) {
+                return Err("DPP with a wide or scalar result");
+            }
+            let sh = match d {
+                Dpp::Row { ctrl, row_mask, bank_mask, bound_ctrl, fi } => LaneShuffle::Dpp { ctrl, row_mask, bank_mask, bound_ctrl, fi },
+                Dpp::Lanes { sel, fi } => LaneShuffle::Dpp8 { sel, fi },
+            };
+            self.dpp = Some(sh);
+            let r = self.valu_plain(inst, name, v, guard);
+            self.dpp = None;
+            return r;
         }
+        self.valu_plain(inst, name, v, guard)
+    }
+
+    fn valu_plain(&mut self, inst: &larp_shader::ir::Inst, name: &'static str, v: &Valu, guard: Option<V>) -> Result<(), Why> {
         let clamp = v.clamp;
         let f32 = Ty::F32;
         let i32 = Ty::I32;
@@ -2462,12 +2550,20 @@ impl<'a> L<'a> {
                 self.write_op(inst, &v.dst, r, guard)
             }
             "v_readfirstlane_b32" => {
-                if guard.is_some() {
-                    return Err("a guarded cross-lane op");
-                }
                 let a = self.src_k(inst, &v.src, 0, i32)?;
-                let r = self.emit(Op::ReadFirstLane, i32, vec![a]);
+                // under a guard, EXEC's first lane is the first that reaches here with it
+                let r = match guard {
+                    Some(g) => self.emit(Op::ReadFirstWhere, i32, vec![g, a]),
+                    None => self.emit(Op::ReadFirstLane, i32, vec![a]),
+                };
                 self.write_op(inst, &v.dst, r, None)
+            }
+            "v_permlane16_b32" | "v_permlanex16_b32" => {
+                let x = self.src_k(inst, &v.src, 0, i32)?;
+                let (s1, s2) = (self.src_k(inst, &v.src, 1, i32)?, self.src_k(inst, &v.src, 2, i32)?);
+                let old = self.old_dst(inst, v.dst.as_ref())?;
+                let sh = LaneShuffle::Permlane16 { x: name == "v_permlanex16_b32", fi: v.opsel & 1 != 0, bound_ctrl: v.opsel & 2 != 0 };
+                self.effectful(inst, Op::Lanes(sh), vec![x, s1, s2, old], v.dst.as_ref(), guard)
             }
             "v_readlane_b32" => {
                 let a = self.src_k(inst, &v.src, 0, i32)?;

@@ -474,7 +474,8 @@ pub enum Op {
     /// The largest (unsigned) arg over the active lanes.
     WaveMax,
     /// (cond: I1, x): `x` of the lowest active lane whose `cond` is set, in every lane
-    /// (undefined when none is). What a wave (scalar) register holds after a join lanes
+    /// (undefined when none is; `v_readfirstlane` with an empty EXEC reads lane 0). What a
+    /// wave (scalar) register holds after a join lanes
     /// reach by different ways: the value of the way the console's wave took last.
     ReadFirstWhere,
     /// Lane's bit: is any active lane's I1 arg set / are all of them.
@@ -483,10 +484,15 @@ pub enum Op {
     /// Number of active lanes / lane id of the first active lane.
     ActiveCount,
     FirstActiveLane,
-    /// Cross-lane read of arg 0 under a permutation (extra args: selects or addresses);
-    /// lanes whose source is out of range or inactive take the last arg (the old value),
-    /// per ISA `bound_ctrl`/`fi`.
+    /// Cross-lane read of arg 0 under a permutation (extra args: selects or addresses).
+    /// A lane whose source lane is out of range, or inactive without `fi`, reads 0 with
+    /// `bound_ctrl` and else the last arg (the old value); a DPP lane whose row or bank
+    /// mask bit is clear also takes the last arg.
     Lanes(LaneShuffle),
+    /// Whether this lane writes the result of an ALU op with DPP `shuffle`: its row and
+    /// bank are enabled by the masks, and its source lane is valid (in range, and active
+    /// or `fi`) or `bound_ctrl` is set. Lanes that do not write keep their old value.
+    DppWrites(LaneShuffle),
     /// Pixel derivatives (`coarse`, x or y).
     Derivative { y: bool, coarse: bool },
     /// Whole-quad: is the I1 set in any of the quad's four lanes, inactive (helper or
