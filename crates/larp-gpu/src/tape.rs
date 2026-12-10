@@ -1115,6 +1115,14 @@ fn meta_json(config: &Config, window: Option<Window>) -> String {
         DROPPED.load(Relaxed),
         LOST.load(Relaxed)
     );
+    out.push_str(",\"reservations\":[");
+    for (n, (base, len, kind, flags, protect)) in crate::regions::all().into_iter().enumerate() {
+        if n > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "[{base},{len},{kind},{flags},{protect}]");
+    }
+    out.push(']');
     out.push_str(",\"env\":{");
     for (n, (k, v)) in env.iter().enumerate() {
         if n > 0 {
