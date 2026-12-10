@@ -243,7 +243,8 @@ fn main() {
     }
     let threads: usize = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(1);
     let every: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(8);
-    let idx: Vec<usize> = (0..cs.len()).filter(|i| i % every == 0).collect();
+    let only: Option<Vec<usize>> = std::env::var("CENSUS_ONLY").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect());
+    let idx: Vec<usize> = (0..cs.len()).filter(|i| only.as_ref().map_or(i % every == 0, |o| o.contains(i))).collect();
     let next = AtomicUsize::new(0);
     let rows = Mutex::new(Vec::new());
     let classes: Mutex<std::collections::BTreeMap<(String, String), u64>> = Mutex::new(Default::default());
@@ -254,6 +255,9 @@ fn main() {
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&i) = idx.get(k) else { break };
                 let t = std::time::Instant::now();
+                if std::env::var_os("CENSUS_TRACE").is_some() {
+                    eprintln!("start {i}");
+                }
                 let r = std::panic::catch_unwind(|| row(cs[i]));
                 if t.elapsed().as_secs_f64() > 2.0 {
                     eprintln!("slow: {i} {:.1} s", t.elapsed().as_secs_f64());
