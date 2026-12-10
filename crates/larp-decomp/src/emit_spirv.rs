@@ -365,14 +365,60 @@ fn escaping(f: &Function) -> HashSet<u32> {
 /// Variable keys: DIR variables, and escaping values (bit 63).
 type Key = u64;
 const VAL_KEY: u64 = 1 << 63;
+/// The title address (u64) of the dword a descriptor variable holds (see `addr_vars`).
+const SHADOW_KEY: u64 = 1 << 62;
 
-fn keys_set(rs: &[Region], esc: &HashSet<u32>, out: &mut BTreeSet<Key>) {
+/// Variables that only ever hold descriptor dwords straight from a scalar load (possibly
+/// through other such variables or a scalar join, `ReadFirstWhere`): their dword's title
+/// address travels beside them, so a T# merged at a join still has a heap slot.
+fn addr_vars(f: &Function) -> HashSet<u32> {
+    let insts = f.insts();
+    let defs: HashMap<u32, &Inst> = insts.iter().filter_map(|i| i.dst.map(|d| (d.0, *i))).collect();
+    let mut sets: HashMap<u32, Vec<V>> = HashMap::new();
+    for i in &insts {
+        if let Op::VarSet(v) = i.op
+            && f.vars[v.0 as usize].ty == Ty::I32
+        {
+            sets.entry(v.0).or_default().push(i.args[0]);
+        }
+    }
+    let mut ok: HashSet<u32> = sets.keys().copied().collect();
+    loop {
+        let addressable = |v: V, ok: &HashSet<u32>| -> bool {
+            let mut v = v;
+            for _ in 0..8 {
+                let Some(i) = defs.get(&v.0) else { return false };
+                match &i.op {
+                    Op::Extract(_) => {
+                        return defs.get(&i.args[0].0).is_some_and(|l| matches!(l.op, Op::Load { space: Space::ScalarGlobal, .. }));
+                    }
+                    Op::VarGet(var) => return ok.contains(&var.0),
+                    Op::ReadFirstWhere => v = i.args[1],
+                    _ => return false,
+                }
+            }
+            false
+        };
+        let bad: Vec<u32> = ok.iter().copied().filter(|k| !sets[k].iter().all(|&a| addressable(a, &ok))).collect();
+        if bad.is_empty() {
+            return ok;
+        }
+        for b in bad {
+            ok.remove(&b);
+        }
+    }
+}
+
+fn keys_set(rs: &[Region], esc: &HashSet<u32>, av: &HashSet<u32>, out: &mut BTreeSet<Key>) {
     for r in rs {
         match r {
             Region::Block(is) => {
                 for i in is {
                     if let Op::VarSet(v) = i.op {
                         out.insert(u64::from(v.0));
+                        if av.contains(&v.0) {
+                            out.insert(SHADOW_KEY | u64::from(v.0));
+                        }
                     }
                     if let Some(d) = i.dst
                         && esc.contains(&d.0)
@@ -382,10 +428,10 @@ fn keys_set(rs: &[Region], esc: &HashSet<u32>, out: &mut BTreeSet<Key>) {
                 }
             }
             Region::If { then, els, .. } => {
-                keys_set(then, esc, out);
-                keys_set(els, esc, out);
+                keys_set(then, esc, av, out);
+                keys_set(els, esc, av, out);
             }
-            Region::Loop(b) => keys_set(b, esc, out),
+            Region::Loop(b) => keys_set(b, esc, av, out),
             _ => {}
         }
     }
@@ -454,6 +500,8 @@ pub struct SpirvEmitter<'f> {
     memo: HashMap<(usize, Id, u8), Id>,
     lvn: HashMap<Vec<u32>, Id>,
     nc: HashSet<Id>,
+    addr_vars: HashSet<u32>,
+    addr_of: HashMap<u32, Id>,
     /// Title address (u64 id) a ScalarGlobal load read from, by its result value.
     load_addr: HashMap<u32, Id>,
     /// Defining instruction of each value.
@@ -602,6 +650,9 @@ impl<'f> SpirvEmitter<'f> {
     }
 
     fn key_elems(&mut self, k: Key) -> (Id, usize) {
+        if k & SHADOW_KEY != 0 && k & VAL_KEY == 0 {
+            return (self.t.u64_, 1);
+        }
         let ty = if k & VAL_KEY != 0 { self.f.ty(V((k & !VAL_KEY) as u32)) } else { self.f.vars[k as usize].ty };
         let s = self.sty(ty.scalar);
         (s, usize::from(ty.lanes.max(1)))
@@ -710,7 +761,7 @@ impl<'f> SpirvEmitter<'f> {
                 let hl = self.blocks[header].label;
                 self.terminate(None, o::BRANCH, &[hl]);
                 let mut set = BTreeSet::new();
-                keys_set(body, &self.esc, &mut set);
+                keys_set(body, &self.esc, &self.addr_vars, &mut set);
                 let mut phis = BTreeMap::new();
                 let pre_label = self.blocks[pre].label;
                 for &k in &set {
@@ -863,11 +914,25 @@ impl<'f> SpirvEmitter<'f> {
             Op::VarGet(var) => {
                 self.rule(Rule::VarSsa);
                 out = self.read_key(u64::from(var.0));
+                if self.addr_vars.contains(&var.0)
+                    && let Some(d) = i.dst
+                {
+                    let ad = self.read_key(SHADOW_KEY | u64::from(var.0))[0];
+                    self.addr_of.insert(d.0, ad);
+                }
             }
             Op::VarSet(var) => {
                 need(1)?;
                 self.rule(Rule::VarSsa);
                 self.defs.insert(u64::from(var.0), a[0].clone());
+                if self.addr_vars.contains(&var.0) {
+                    match self.dword_addr(i.args[0], 0, 0)? {
+                        Some(ad) => {
+                            self.defs.insert(SHADOW_KEY | u64::from(var.0), vec![ad]);
+                        }
+                        None => return Err(EmitError::Malformed("descriptor variable without an address".into())),
+                    }
+                }
             }
             Op::FAdd | Op::FSub | Op::FMul => {
                 need(2)?;
@@ -1571,7 +1636,25 @@ impl<'f> SpirvEmitter<'f> {
                 each!(|me: &mut Self, e| {
                     me.stats.subgroup_ops += 1;
                     me.i(o::GNU_BROADCAST, t, &[sg, el(1, e), at])
-                })
+                });
+                // A descriptor dword's title address follows the same lane.
+                if let Some(d) = i.dst
+                    && let Some(ad) = self.dword_addr(i.args[1], 0, 0)?
+                {
+                    // As two dwords (64-bit subgroup ops need extended types).
+                    let (u64_, u) = (self.t.u64_, self.t.u32_);
+                    let lo = self.i(o::U_CONVERT, u, &[ad])?;
+                    let k32 = self.k32(32);
+                    let h = self.i(o::SHIFT_RIGHT_LOGICAL, u64_, &[ad, k32])?;
+                    let hi = self.i(o::U_CONVERT, u, &[h])?;
+                    let lo = self.i(o::GNU_BROADCAST, u, &[sg, lo, at])?;
+                    let hi = self.i(o::GNU_BROADCAST, u, &[sg, hi, at])?;
+                    let lo = self.zext64(lo)?;
+                    let hi = self.zext64(hi)?;
+                    let hs = self.i(o::SHIFT_LEFT_LOGICAL, u64_, &[hi, k32])?;
+                    let r = self.i(o::BITWISE_OR, u64_, &[hs, lo])?;
+                    self.addr_of.insert(d.0, r);
+                }
             }
             Op::WriteLane => {
                 need(3)?;
@@ -2778,6 +2861,8 @@ pub fn emit_compute(f: &Function, setup: ComputeSetup, opts: Options) -> Result<
         memo: HashMap::new(),
         lvn: HashMap::new(),
         nc: HashSet::new(),
+        addr_vars: addr_vars(f),
+        addr_of: HashMap::new(),
         load_addr: HashMap::new(),
         defs_of: f.insts().into_iter().filter_map(|i| i.dst.map(|d| (d.0, i))).collect(),
         images: HashMap::new(),
@@ -2973,8 +3058,20 @@ impl SpirvEmitter<'_> {
             return None;
         }
         let i = self.defs_of.get(&v.0)?;
+        let scalar = self.f.ty(v).lanes <= 1 && self.f.ty(v).bits() == 32;
+        let arg = |k: usize| -> Option<u32> { self.const_elem(*i.args.get(k)?, 0, depth + 1) };
         match &i.op {
             Op::Const(b) => b.get(e).or(b.first()).map(|&x| x as u32),
+            // Folded scalar integer ops of constants (S# fields the program computes from
+            // constants, e.g. `v_bfrev` of an immediate).
+            Op::BitRev if scalar => arg(0).map(u32::reverse_bits),
+            Op::Bitcast if scalar && self.f.ty(i.args[0]).bits() == 32 => arg(0),
+            Op::And if scalar => Some(arg(0)? & arg(1)?),
+            Op::Or if scalar => Some(arg(0)? | arg(1)?),
+            Op::Xor if scalar => Some(arg(0)? ^ arg(1)?),
+            Op::IAdd if scalar => Some(arg(0)?.wrapping_add(arg(1)?)),
+            Op::Shl if scalar => Some(arg(0)? << (arg(1)? & 31)),
+            Op::LShr if scalar => Some(arg(0)? >> (arg(1)? & 31)),
             Op::Extract(k) => self.const_elem(i.args[0], usize::from(*k), depth + 1),
             Op::Vector => {
                 let mut at = e;
@@ -2991,11 +3088,61 @@ impl SpirvEmitter<'_> {
         }
     }
 
+    /// Title address (u64 id) of dword `e` of `v` when it comes unedited from a scalar load,
+    /// directly or through descriptor variables / scalar joins.
+    fn dword_addr(&mut self, v: V, e: usize, depth: u32) -> Result<Option<Id>> {
+        if depth > 16 {
+            return Ok(None);
+        }
+        if e == 0
+            && let Some(&a) = self.addr_of.get(&v.0)
+        {
+            return Ok(Some(a));
+        }
+        let Some(i) = self.defs_of.get(&v.0).copied() else { return Ok(None) };
+        match &i.op {
+            Op::Load { space: Space::ScalarGlobal, .. } => {
+                let Some(&at) = self.load_addr.get(&v.0) else { return Ok(None) };
+                if e == 0 {
+                    return Ok(Some(at));
+                }
+                let d = self.k64(4 * e as u64);
+                Ok(Some(self.add64(at, d)?))
+            }
+            Op::Extract(k) => self.dword_addr(i.args[0], usize::from(*k), depth + 1),
+            Op::Vector => {
+                let mut at = e;
+                for &a in &i.args {
+                    let n = usize::from(self.f.ty(a).lanes.max(1));
+                    if at < n {
+                        return self.dword_addr(a, at, depth + 1);
+                    }
+                    at -= n;
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Heap slot of the descriptor value `v` (`dwords` long): its whole dword run must come
     /// unedited from one scalar load. `member`: push-constant member of the heap (1 views,
     /// 2 samplers), `shift`: log2 slot size.
     fn desc_slot(&mut self, v: V, dwords: usize, member: u32, shift: u32) -> Result<Id> {
-        let (load, k) = self.elem_origin(v, 0, 0).ok_or_else(|| EmitError::Env("a descriptor built in registers".into()))?;
+        let Some((load, k)) = self.elem_origin(v, 0, 0) else {
+            // Merged at a join: every dword must carry its address; the first one's is the
+            // descriptor's.
+            let mut first = None;
+            for d in 0..dwords {
+                match self.dword_addr(v, d, 0)? {
+                    Some(a) if d == 0 => first = Some(a),
+                    Some(_) => {}
+                    None => return Err(EmitError::Env(format!("a descriptor built in registers ({v})"))),
+                }
+            }
+            let at = first.unwrap();
+            return self.slot_of(at, member, shift);
+        };
         for d in 1..dwords {
             if self.elem_origin(v, d, 0) != Some((load, k + d)) {
                 return Err(EmitError::Env("an edited descriptor".into()));
@@ -3012,6 +3159,11 @@ impl SpirvEmitter<'_> {
             let d = self.k64(4 * k as u64);
             self.add64(at, d)?
         };
+        self.slot_of(at, member, shift)
+    }
+
+    fn slot_of(&mut self, at: Id, member: u32, shift: u32) -> Result<Id> {
+        let u64_ = self.t.u64_;
         let (pu64, push) = (self.push_u64, self.push);
         let m = self.k32(member);
         let p = self.i(o::ACCESS_CHAIN, pu64, &[push, m])?;
@@ -3200,8 +3352,8 @@ impl SpirvEmitter<'_> {
             }
             _ => unreachable!(),
         };
-        if info.a16 || info.d16 {
-            return Err(EmitError::Unsupported("a16/d16 image".into()));
+        if info.d16 {
+            return Err(EmitError::Unsupported("d16 image".into()));
         }
         let (coords, dim, arrayed) = match info.dim {
             0 => (1usize, 0u32, false),
@@ -3223,8 +3375,38 @@ impl SpirvEmitter<'_> {
         // Address dwords, flattened.
         let first = if sampling { 2 } else { 1 };
         let end = if kind >= 2 && kind <= 3 { a.len() - 1 } else { a.len() };
-        let addr: Vec<Id> = a[first..end].iter().flatten().copied().collect();
-        let addr_s: Vec<Scalar> = i.args[first..end].iter().flat_map(|&v| std::iter::repeat_n(self.f.ty(v).scalar, usize::from(self.f.ty(v).lanes.max(1)))).collect();
+        let mut addr: Vec<Id> = a[first..end].iter().flatten().copied().collect();
+        let mut addr_s: Vec<Scalar> = i.args[first..end].iter().flat_map(|&v| std::iter::repeat_n(self.f.ty(v).scalar, usize::from(self.f.ty(v).lanes.max(1)))).collect();
+        if info.a16 {
+            // 16-bit address components, two to a dword (low half first), after the 32-bit
+            // ones (depth reference). Integer coordinates are zero-extended; float ones
+            // are f16 widened exactly.
+            let pre = match &i.op {
+                Op::Sample { mode, .. } | Op::Gather { mode, .. } => usize::from(mode.compare),
+                _ => 0,
+            };
+            let mut wide = addr[..pre.min(addr.len())].to_vec();
+            let mut wide_s = addr_s[..pre.min(addr_s.len())].to_vec();
+            for k in pre..addr.len() {
+                let x = self.as_u32(addr[k], if addr_s[k] == Scalar::F32 { Scalar::F32 } else { Scalar::I32 })?;
+                if sampling {
+                    let v2 = self.m.type_vector(f, 2);
+                    let p = self.ext(v2, 62, &[x])?; // UnpackHalf2x16
+                    for h in 0..2u32 {
+                        wide.push(self.i(o::COMPOSITE_EXTRACT, f, &[p, h])?);
+                        wide_s.push(Scalar::F32);
+                    }
+                } else {
+                    let m = self.k32(0xFFFF);
+                    let k16 = self.k32(16);
+                    wide.push(self.i(o::BITWISE_AND, u, &[x, m])?);
+                    wide.push(self.i(o::SHIFT_RIGHT_LOGICAL, u, &[x, k16])?);
+                    wide_s.extend([Scalar::I32, Scalar::I32]);
+                }
+            }
+            addr = wide;
+            addr_s = wide_s;
+        }
         let channels: Vec<usize> = (0..4).filter(|c| info.dmask >> c & 1 != 0).collect();
         let lod_op = 0x2u32;
         let vec_of = |me: &mut Self, xs: &[Id], st: Id| -> Result<Id> {

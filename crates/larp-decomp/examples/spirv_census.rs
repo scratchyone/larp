@@ -58,6 +58,9 @@ fn row(i: usize, c: &[u8], dump: Option<&str>) -> Option<String> {
         Ok(l) => l,
         Err(e) => return Some(format!("{i}\t{ref_insts}\tlift-fail\t\t\t\t\t\t\t\t\t{:.1}\t{}", t0.elapsed().as_secs_f64() * 1e3, short(&e))),
     };
+    if std::env::var_os("SPIRV_CENSUS_DIR").is_some() {
+        eprintln!("{}", l.function);
+    }
     let machine = l.function.machine_ops();
     let wave = if l.function.wave64 { "w64" } else { "w32" };
     let setup = ComputeSetup::from_native(cs);
