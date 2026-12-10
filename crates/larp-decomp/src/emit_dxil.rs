@@ -622,9 +622,18 @@ impl<'b, 'm> Emitter<'b, 'm> {
         // does), the emitter's form only where the environment has none. T2 rewrites
         // the ones its facts discharge into plain ops (`FMul`, `FMax { ieee: true }`, ...).
         if reference_first(&i.op) {
-            if let Ok(v) = env.emit(self, i, a) {
-                self.rule(Rule::EnvOp);
-                return Ok(v);
+            match env.emit(self, i, a) {
+                Ok(v) => {
+                    self.rule(Rule::EnvOp);
+                    return Ok(v);
+                }
+                // No native form proven equal to the reference's for these: signed zeros
+                // (min/max/med3), the reference's choice of function (rcp, rsq, sqrt, exp,
+                // log, sin, cos, fract), its barrier mode.
+                Err(e) if !native_exact(&i.op) => {
+                    return Err(EmitError::Unsupported(format!("{} ({e})", crate::splice::op_name(&i.op)).chars().take(90).collect()));
+                }
+                Err(_) => {}
             }
             self.stats.native_isa_semantic += 1;
         }
@@ -1436,6 +1445,28 @@ fn reference_first(op: &Op) -> bool {
             | Op::Bfe { .. }
             | Op::FirstBit { .. }
             | Op::Barrier
+            | Op::Kill
+    )
+}
+
+/// Of the [`reference_first`] ops, those whose native form here is exact against the ISA
+/// meaning the reference implements (used only when the reference's lowering cannot be
+/// spliced): conversions, rounding, saturating float→int, the legacy-mul guard, unfused
+/// mad, saturate (NaN → 0), bit-field ops, f32 fma as the reference's fmad.
+fn native_exact(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::FCvt { .. }
+            | Op::FToI { .. }
+            | Op::IToF { .. }
+            | Op::FRound(_)
+            | Op::MulLegacy
+            | Op::MadLegacy { fused: false }
+            | Op::FMad
+            | Op::Fma
+            | Op::Clamp
+            | Op::Bfe { .. }
+            | Op::FirstBit { .. }
             | Op::Kill
     )
 }
