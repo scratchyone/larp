@@ -87,6 +87,7 @@ Because AnyPS5 is GPL-2.0-only, its table is not in this repository: `tests/hw.r
 | F32ArithmeticNan (`ExpectedNoIeee`, `ExpectedIeee`) | #2083 | gfx1035 | 0x1C0, 0x3C0 | 1,024 (minus dropped rows) |
 | F32FmaDenormalMode1 | #16440 | gfx1036 | 0x1D0 = 0x3D0 | 520 |
 | F32FmaDenormalMode2 | #12253 | gfx1036 | 0x1E0 = 0x3E0 | 512 |
+| SdwaCvtF32Ubyte | #10708 | gfx1036 (Ryzen 7 9800X3D iGPU) | 0x1C0 | 896 (the test's measured select table; results are f32 of byte N, 896 of 896 per the PR) |
 
 Rows of gfx10.1-only opcodes (`v_mad_legacy_f32`, `v_mac_f32`, `v_mad_f32`, `v_madak_f32`, `v_madmk_f32`, `v_mac_legacy_f32`, `v_mul_lo_i32`) measured on a gfx103x GPU are dropped: there the encoding runs a different instruction (VOP3 0x140 is `v_fma_legacy_f32`).
 
