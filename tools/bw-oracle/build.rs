@@ -9,6 +9,8 @@ fn main() {
         ("f16.hlsl", "f16_half", &["-T", "cs_6_2", "-enable-16bit-types", "-DHALF"]),
         ("minmax.hlsl", "minmax", &["-T", "cs_6_0"]),
         ("fmt.hlsl", "fmt", &["-T", "cs_6_0"]),
+        ("med3.hlsl", "med3", &["-T", "cs_6_0"]),
+        ("h2f.hlsl", "h2f", &["-T", "cs_6_0"]),
     ];
     for (src, name, args) in jobs {
         println!("cargo:rerun-if-changed=shaders/{src}");

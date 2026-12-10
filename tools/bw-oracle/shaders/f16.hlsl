@@ -14,10 +14,12 @@ cbuffer C : register(b0) { uint base; };
 RWByteAddressBuffer o : register(u0);
 
 #ifdef HALF
-#define CMP0 4
+#define CMP0 5
+#define NC 4
 uint native16(uint x) { half h = (half)asfloat(x); return (uint)asuint16(h); }
 #else
 #define CMP0 0
+#define NC 5
 uint native16(uint x) { return f32tof16(asfloat(x)) & 0xFFFFu; }
 #endif
 
@@ -30,6 +32,19 @@ uint rtz_full(uint x, uint n)
     if (a == 0x7F800000u) return 0x7C00u | sg;
     if (a >= 0x47800000u) return 0x7BFFu | sg;
     return n;
+}
+
+// lower.rs f16_bits_nearest under F16_HW_NEAREST: (|x| + c) - c rounds to the
+// half grid in f32, then the host's f32tof16 of the now exact half.
+uint hw_nearest(uint x)
+{
+    uint a = x & 0x7FFFFFFFu, sg = (x >> 16) & 0x8000u;
+    if (a > 0x7F800000u) return f16_nan(x);
+    if (a >= 0x477FF000u) return 0x7C00u | sg;
+    uint e = max((int)(a & 0x7F800000u), (int)0x38800000u) + (13u << 23);
+    float magic = asfloat(e);
+    float r = (asfloat(a) + magic) - magic;
+    return (f32tof16(r) & 0x7FFFu) | sg;
 }
 
 // To nearest even from a toward-zero result n: the two neighbours are exact as
@@ -62,8 +77,8 @@ void log_mismatch(uint cmp, uint x, uint got, uint want)
 [numthreads(256, 1, 1)]
 void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex)
 {
-    uint cnt[4 * NCLASS];
-    [unroll] for (uint i = 0; i < 4 * NCLASS; i++) cnt[i] = 0;
+    uint cnt[NC * NCLASS];
+    [unroll] for (uint i = 0; i < NC * NCLASS; i++) cnt[i] = 0;
     uint first = base + ((g.y * 512u + g.x) * 256u + t) * PER_THREAD;
     for (uint k = 0; k < PER_THREAD; k++) {
         uint x = first + k;
@@ -74,23 +89,23 @@ void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex)
         bool isnan_ = (x & 0x7FFFFFFFu) > 0x7F800000u;
         uint nf = isnan_ ? f16_nan(x) : n;
 #ifdef HALF
-        uint got[4] = { n, n, nf, nf };
+        uint got[NC] = { n, n, nf, nf };
 #else
-        uint got[4] = { n, n, rtz_full(x, n), rne_from_rtz(x, n) };
+        uint got[NC] = { n, n, rtz_full(x, n), rne_from_rtz(x, n), hw_nearest(x) };
 #endif
 #ifdef HALF
-        uint want[4] = { rne, rtz, rne, rtz };
+        uint want[NC] = { rne, rtz, rne, rtz };
 #else
-        uint want[4] = { rtz, rne, rtz, rne };
+        uint want[NC] = { rtz, rne, rtz, rne, rne };
 #endif
-        [unroll] for (uint c = 0; c < 4; c++) {
+        [unroll] for (uint c = 0; c < NC; c++) {
             if (got[c] != want[c]) {
                 cnt[c * NCLASS + cls]++;
                 log_mismatch(CMP0 + c, x, got[c], want[c]);
             }
         }
     }
-    [unroll] for (uint j = 0; j < 4 * NCLASS; j++) {
+    [unroll] for (uint j = 0; j < NC * NCLASS; j++) {
         uint s = WaveActiveSum(cnt[j]);
         if (WaveIsFirstLane() && s != 0) o.InterlockedAdd(((CMP0 * NCLASS) + j) * 4, s);
     }

@@ -31,17 +31,21 @@ static F16_LEGACY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/f16_legacy.
 static F16_HALF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/f16_half.dxil"));
 static MINMAX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/minmax.dxil"));
 static FMT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fmt.dxil"));
+static MED3: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/med3.dxil"));
+static H2F: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/h2f.dxil"));
+const MED3_CTX: [&str; 7] = ["(0,1)", "(1,0)", "(-1,1)", "(-0,1)", "(0,-0)", "(0.5,2)", "(-65504,65504)"];
 
 const NCLASS: usize = 8;
 const NLOG: usize = 16;
 const LOG_BASE: usize = 1024;
-const F16_OUT: usize = LOG_BASE + 8 * (4 + NLOG * 12);
+const F16_OUT: usize = LOG_BASE + 9 * (4 + NLOG * 12);
 const CLASSES: [&str; 7] = ["zero", "f32-denormal", "f16-denormal-range", "f16-normal-range", "overflow", "infinity", "nan"];
-const F16_CMPS: [&str; 8] = [
+const F16_CMPS: [&str; 9] = [
     "legacy f32tof16 vs console RTZ",
     "legacy f32tof16 vs console RNE",
     "legacy f32tof16 + NaN/inf/overflow fix (rtz_full) vs console RTZ",
     "RNE built from legacy f32tof16 + exact neighbour compare (rne_from_rtz) vs console RNE",
+    "decomp/base F16_HW_NEAREST form ((|x|+c)-c, then legacy f32tof16) vs console RNE",
     "native (half) cast vs console RNE",
     "native (half) cast vs console RTZ",
     "native (half) cast + NaN fix vs console RNE",
@@ -341,6 +345,12 @@ fn run(rep: &mut String) -> Result<()> {
         if let Err(e) = minmax_test(&mut g, rep) {
             writeln!(rep, "minmax ERROR: {e:?}").unwrap();
         }
+        if let Err(e) = med3_test(&mut g, rep) {
+            writeln!(rep, "med3 ERROR: {e:?}").unwrap();
+        }
+        if let Err(e) = h2f_test(&mut g, rep) {
+            writeln!(rep, "h2f ERROR: {e:?}").unwrap();
+        }
         if let Err(e) = fmt_test(&mut g, rep) {
             writeln!(rep, "fmt ERROR: {e:?}").unwrap();
         }
@@ -381,7 +391,7 @@ unsafe fn f16_test(g: &mut Gpu, rep: &mut String, native16: bool) -> Result<()> 
     }
     let w = u32s(&g.readback(&out, F16_OUT)?);
     for (c, name) in F16_CMPS.iter().enumerate() {
-        if c >= 4 && !native16 {
+        if c >= 5 && !native16 {
             continue;
         }
         let counts = &w[c * NCLASS..c * NCLASS + 7];
@@ -458,6 +468,72 @@ unsafe fn minmax_test(g: &mut Gpu, rep: &mut String) -> Result<()> {
             writeln!(rep, "      a=0x{a:08x} b=0x{b:08x} native=0x{nat:08x} today=0x{r:08x}").unwrap();
         }
     }
+    Ok(())
+}
+
+unsafe fn med3_test(g: &mut Gpu, rep: &mut String) -> Result<()> {
+    writeln!(rep, "\n== med3: console median vs native clamp min(max(x,lo),hi), constant pairs x 3 operand orders ==").unwrap();
+    let v = specials();
+    let n = v.len();
+    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let src = g.upload(&bytes, D3D12_RESOURCE_FLAG_NONE)?;
+    let nctx = MED3_CTX.len() * 3;
+    let size = n * nctx * 8;
+    let out = g.uav_buffer(size)?;
+    let (rs, pso) = g.pipeline(MED3)?;
+    let (sva, ova) = unsafe { (src.GetGPUVirtualAddress(), out.GetGPUVirtualAddress()) };
+    g.run(|l| unsafe {
+        l.SetComputeRootSignature(&rs);
+        l.SetPipelineState(&pso);
+        l.SetComputeRoot32BitConstant(0, n as u32, 0);
+        l.SetComputeRootShaderResourceView(1, sva);
+        l.SetComputeRootUnorderedAccessView(2, ova);
+        l.Dispatch((n as u32).div_ceil(64), 1, 1);
+        Ok(())
+    })?;
+    let w = u32s(&g.readback(&out, size)?);
+    for k in 0..nctx {
+        let bad: Vec<(u32, u32, u32)> =
+            (0..n).filter_map(|i| { let (a, b) = (w[(i * nctx + k) * 2], w[(i * nctx + k) * 2 + 1]); (a != b).then_some((v[i], a, b)) }).collect();
+        writeln!(rep, "pair {} order {}: {} mismatches of {}{}", MED3_CTX[k / 3], k % 3, bad.len(), n, if bad.is_empty() { " EXACT" } else { "" }).unwrap();
+        for (x, a, b) in bad.iter().take(4) {
+            writeln!(rep, "      x=0x{x:08x} native=0x{a:08x} today=0x{b:08x}").unwrap();
+        }
+    }
+    Ok(())
+}
+
+unsafe fn h2f_test(g: &mut Gpu, rep: &mut String) -> Result<()> {
+    writeln!(rep, "\n== h2f: legacy f16tof32 on all 65536 halves vs exact value ==").unwrap();
+    let size = 65536 * 4;
+    let out = g.uav_buffer(size)?;
+    let (rs, pso) = g.pipeline(H2F)?;
+    let ova = unsafe { out.GetGPUVirtualAddress() };
+    g.run(|l| unsafe {
+        l.SetComputeRootSignature(&rs);
+        l.SetPipelineState(&pso);
+        l.SetComputeRootUnorderedAccessView(0, ova);
+        l.Dispatch(1024, 1, 1);
+        Ok(())
+    })?;
+    let w = u32s(&g.readback(&out, size)?);
+    let (mut bad, mut nans) = (Vec::new(), std::collections::BTreeMap::<u32, u32>::new());
+    for h in 0..65536u32 {
+        match half_ref(h) {
+            Some(want) => {
+                if w[h as usize] != want {
+                    bad.push((h, w[h as usize], want));
+                }
+            }
+            None => *nans.entry(w[h as usize]).or_default() += 1,
+        }
+    }
+    writeln!(rep, "{} mismatches of {} non-NaN halves{}", bad.len(), 65536 - 2046, if bad.is_empty() { " EXACT" } else { "" }).unwrap();
+    for (h, got, want) in bad.iter().take(6) {
+        writeln!(rep, "      h=0x{h:04x} got=0x{got:08x} want=0x{want:08x}").unwrap();
+    }
+    let keeps = (0..65536u32).filter(|&h| half_ref(h).is_none()).all(|h| w[h as usize] == (((h & 0x8000) << 16) | 0x7F80_0000 | ((h & 0x3FF) << 13)));
+    writeln!(rep, "NaN halves: {} distinct results; payload and sign kept exactly (no quieting): {keeps}", nans.len()).unwrap();
     Ok(())
 }
 
