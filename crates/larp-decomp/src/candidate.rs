@@ -272,7 +272,10 @@ fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>, g
             }
             if guarded && let Some(m) = &module {
                 let mine = m.invariant_slice();
-                if !mine.is_empty() && reference.map(|r| r.kept.invariant_slice()) != Some(mine) {
+                if !mine.is_empty() && reference.map(|r| r.kept.invariant_slice()).as_ref() != Some(&mine) {
+                    if std::env::var_os("EMIT_SLICE_DUMP").is_some() {
+                        eprintln!("SLICE cand\n{mine}\nSLICE ref\n{}", reference.map(|r| r.kept.invariant_slice()).unwrap_or_default());
+                    }
                     return Err(CandidateError::Invariant(match invariant_outputs(container) {
                         Some(_) => "invariant slice not instruction-identical",
                         None => "discard/branch slice not instruction-identical",
