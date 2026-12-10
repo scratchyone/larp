@@ -199,7 +199,12 @@ fn template(s: Shape) -> Module {
             let va = m.bin(ja, Bin::Mul, flat, k3j);
             let va = m.call(ja, f_wave_i, vec![k118, va]);
             m.terminate(ja, Term::Br(vtop));
+            // (a division by a lane value that is 0 on the first thread's
+            // index: the first thread never comes this way)
             let vb = m.bin(jb, Bin::Xor, flat, k5j);
+            let k15 = m.i32(15);
+            let by = m.bin(jb, Bin::And, flat, k15);
+            let vb = m.bin(jb, Bin::UDiv, vb, by);
             m.terminate(jb, Term::Br(vtop));
             let p = m.phi(vtop, i32t);
             m.set_phi(p, vec![(va, ja), (vb, jb)]);
@@ -435,6 +440,7 @@ impl Runs {
     fn vertex(&self, vs: &Module, seed: u64, v: u64) -> Vec<[u64; 4]> {
         let r = run_thread_narrow(vs, seed, LIMIT, self.narrow, self.thread(0, 0, Some(v as u32)));
         assert!(r.finished, "seed {seed} vertex {v}: no return");
+        assert!(r.zero_divisions.is_empty(), "seed {seed} vertex {v}: a division by 0 the vertex program made");
         calls(r)
             .map(|a| {
                 assert_eq!(a[0], 5, "seed {seed}: vertex program effect {}", a[0]);
