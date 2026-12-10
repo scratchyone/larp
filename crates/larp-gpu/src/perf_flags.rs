@@ -38,10 +38,11 @@ pub(crate) fn opt_copy_batch() -> bool {
 /// The copy queue's batch of a submission (fed heap, taken buffers and
 /// buffer objects, pieces) planned, recorded and sent by the copy sender
 /// thread (`crate::host`'s `copy_async`), not the submitting thread.
+/// Opt-in (`LARP_OPT_ASYNC_COPY=1`) until an in-world A/B proves it.
 #[inline]
 pub(crate) fn opt_async_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    opt_copy_batch() && env_bool(&ON, "LARP_OPT_ASYNC_COPY", "copy-queue batch sent from its own thread")
+    opt_copy_batch() && opt_in(&ON, "LARP_OPT_ASYNC_COPY", "copy-queue batch sent from its own thread")
 }
 
 #[inline]
