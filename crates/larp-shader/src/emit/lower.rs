@@ -8444,8 +8444,9 @@ impl<'a> Lower<'a> {
             {
                 // The counts the program asks for (m0 = vertices | primitives << 12),
                 // for `MESH_COUNTS` to declare in place of the maxima.
-                let m0 = inst.read(Reg::S(crate::ir::M0)).map(|v| self.i32_of(v));
-                self.s.mesh_counts.requests.push(m0.and_then(Result::ok));
+                let m0 = inst.read(Reg::S(crate::ir::M0)).and_then(|v| self.i32_of(v).ok());
+                let request = self.s.m.request_at(self.cur, m0);
+                self.s.mesh_counts.requests.push(request);
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -16307,6 +16308,7 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(a, Term::Ret);
         self.abort = Some(a);
+        self.s.mesh_counts.abort = Some(a);
         a
     }
 

@@ -19,29 +19,54 @@
 //! Each output write runs only when its vertex or primitive index is below
 //! the count declared (D3D12 leaves writes past the counts undefined), and a
 //! primitive naming a vertex past the vertices declared is culled, as one
-//! naming a vertex no lane writes was. Anything else keeps the maxima.
+//! naming a vertex no lane writes was.
+//!
+//! When the request is not such a value (the console builds it in one wave,
+//! from the wave's index and its lanes, and reads it from the first lane),
+//! the threads that send it leave it in a groupshared dword, and every thread
+//! reads it there after a group barrier that fences groupshared memory alone,
+//! in the same deepest block: the counts declared are those the console's
+//! sending wave asked for, the same in every thread. Anything else keeps the
+//! maxima.
 
 use std::collections::HashMap;
 
-use super::super::{Bin, Const, Inst, Module, Op, Term, V, pred};
+use super::super::{Attr, Bin, Const, Inst, Module, Op, Term, V, pred};
 use super::{Effect, effect, successors};
 
 /// Most instructions made again for the request.
 const MAX_CLONES: usize = 64;
 /// Deepest value chain followed when asking whether every thread computes a value the same.
 const MAX_DEPTH: u32 = 96;
+/// `dx.op.barrier`'s mode for the request read from groupshared memory: the
+/// group's threads meet (1), and groupshared memory is fenced (8), not
+/// device memory.
+const GROUP_SHARED_BARRIER: u32 = 1 | 8;
 
 /// What the lowering of a mesh program leaves for [`Module::exact_mesh_counts`].
 #[derive(Debug, Default)]
 pub(crate) struct MeshCounts {
-    /// m0 of each output allocation request lowered (`None`: m0 had no value).
-    pub requests: Vec<Option<V>>,
+    /// Each output allocation request lowered.
+    pub requests: Vec<Request>,
     /// The prologue's `setMeshOutputCounts` and its one culling `emitIndices`
     /// (both in the entry block), and the thread's index in the group.
     pub prologue: Option<(V, V, V)>,
     /// `emitIndices`' compares of a vertex index with the vertices lanes write
     /// (`icmp uge index, written`).
     pub vertex_bounds: Vec<V>,
+    /// The block a lane stopped by the loop limit returns from (`Lower::abort_block`).
+    pub abort: Option<usize>,
+}
+
+/// An output allocation request (`s_sendmsg` GS_ALLOC_REQ) and where it is sent.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Request {
+    /// m0 (`None`: m0 had no value).
+    pub m0: Option<V>,
+    /// The block it is sent in.
+    pub block: usize,
+    /// The instruction of `block` it is sent after (`None`: at its top).
+    pub after: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,32 +75,70 @@ enum Kind {
     Primitive,
 }
 
+/// Where the plan's request comes from at the counts.
+enum Source {
+    /// Made again there (the instructions, leaves first).
+    Clones(Vec<u32>),
+    /// Stored at this place (block, position) by the threads that send it,
+    /// and read after a group barrier.
+    Sent(usize, usize),
+    /// Made again at the end of the plan's block (`at_q`, then, in the
+    /// threads for which `c` holds, `in_s`: leaves first), stored by those
+    /// threads and read after a group barrier between the block and its
+    /// branch.
+    Hoisted {
+        c: V,
+        at_q: Vec<u32>,
+        in_s: Vec<u32>,
+    },
+}
+
 impl Module {
+    /// A request with `m0` sent now in `block`, after what it holds so far.
+    pub(crate) fn request_at(&self, block: usize, m0: Option<V>) -> Request {
+        Request {
+            m0,
+            block,
+            after: self.blocks[block].body.last().copied(),
+        }
+    }
+
     /// [`MESH_COUNTS`](super::MESH_COUNTS) over a mesh program just lowered;
     /// `written` is the vertices lanes write (the maximum, at most the
-    /// lanes), `max_primitives` the primitives declared. False (and the
-    /// module as it was) when the request cannot be declared.
+    /// lanes), `max_primitives` the primitives declared. The bytes of
+    /// groupshared memory it adds, or None (and the module as it was) when
+    /// the request cannot be declared.
     pub(crate) fn exact_mesh_counts(
         &mut self,
         plan: &MeshCounts,
         written: u32,
         max_primitives: u32,
-    ) -> bool {
-        let Some(plan) = self.mesh_counts_plan(plan) else {
-            return false;
+    ) -> Option<u32> {
+        let plan = self.mesh_counts_plan(plan)?;
+        let shared = if matches!(plan.source, Source::Clones(_)) {
+            0
+        } else {
+            4
         };
         self.apply_mesh_counts(plan, written, max_primitives);
-        true
+        Some(shared)
     }
 
     fn mesh_counts_plan(&self, mc: &MeshCounts) -> Option<Plan> {
-        let [Some(V::Inst(m0))] = mc.requests[..] else {
+        let [
+            Request {
+                m0: Some(V::Inst(m0)),
+                block: sent_in,
+                after,
+            },
+        ] = mc.requests[..]
+        else {
             return None;
         };
         let (V::Inst(counts), V::Inst(cull), thread) = mc.prologue? else {
             return None;
         };
-        if self.blocks.is_empty() || self.has_aliasing_memory_write() {
+        if self.blocks.is_empty() {
             return None;
         }
         let n = self.blocks.len();
@@ -256,9 +319,46 @@ impl Module {
             doms: &doms,
             memo: HashMap::new(),
         };
-        if !uni.value(V::Inst(m0), 0) {
+        let uniform = !self.has_aliasing_memory_write() && uni.value(V::Inst(m0), 0);
+        // Otherwise (or when it cannot be made again where the counts go) the
+        // request is read where the threads that send it left it: right after
+        // it is sent, once, in a block every thread may reach.
+        let sent = (|| {
+            let (b, k) = match after {
+                Some(x) => {
+                    let &(b, k) = at.get(&x)?;
+                    (
+                        b,
+                        if self.blocks[b].phis.contains(&x) {
+                            0
+                        } else {
+                            k + 1
+                        },
+                    )
+                }
+                None => (sent_in, 0),
+            };
+            (b < n && reached[b] && !in_loop[b]).then_some((b, k))
+        })();
+        if !uniform && sent.is_none() {
             return None;
         }
+        // Whether a path leads from `from` to `to`.
+        let reaches = |from: usize, to: usize| -> bool {
+            let mut seen = vec![false; n];
+            let mut stack: Vec<usize> =
+                successors(self.blocks[from].term).iter().copied().collect();
+            while let Some(b) = stack.pop() {
+                if b == to {
+                    return true;
+                }
+                if !seen[b] {
+                    seen[b] = true;
+                    stack.extend(successors(self.blocks[b].term).iter().copied());
+                }
+            }
+            false
+        };
         // Whether the thread's index is made before `pos` of `d`.
         let thread_at = |d: usize, pos: usize| match thread {
             V::Inst(t) => at
@@ -266,31 +366,254 @@ impl Module {
                 .is_some_and(|&(b, k)| (b != d && doms(b, d)) || (b == d && k < pos)),
             _ => false,
         };
-        let mut d = lca;
-        loop {
-            if !in_loop[d] && passes_all(d) {
-                let pos = first_use(d);
-                if thread_at(d, pos)
-                    && let Some(clones) = self.clones(V::Inst(m0), d, pos, &at, &doms)
-                {
-                    return Some(Plan {
-                        m0,
-                        counts,
-                        cull,
-                        thread,
-                        d,
-                        pos,
-                        clones,
-                        writes,
-                        bounds,
-                    });
+        for made_again in [true, false] {
+            if made_again && !uniform {
+                continue;
+            }
+            let mut d = lca;
+            loop {
+                if !in_loop[d] && passes_all(d) {
+                    let pos = first_use(d);
+                    let source = if made_again {
+                        self.clones(V::Inst(m0), d, pos, &at, &doms)
+                            .map(Source::Clones)
+                    } else {
+                        // Sent before every thread meets here.
+                        sent.filter(|&(s, k)| if s == d { k <= pos } else { !reaches(d, s) })
+                            .map(|(s, k)| Source::Sent(s, k))
+                    };
+                    if thread_at(d, pos)
+                        && let Some(source) = source
+                    {
+                        return Some(Plan {
+                            m0,
+                            counts,
+                            cull,
+                            thread,
+                            d,
+                            pos,
+                            source,
+                            writes,
+                            bounds,
+                        });
+                    }
+                }
+                if d == 0 || idom[d] == usize::MAX {
+                    break;
+                }
+                d = idom[d];
+            }
+        }
+        // What the sending threads do before the first write is not a block
+        // every thread passes (the console's thread 0 writes a culled
+        // primitive in its own branch when the counts are out of range).
+        // They send it from the branch they take (`p` ends `br c, s, x` and
+        // is `s`'s one way in, and every thread passes `p` but those the loop
+        // limit stops): the request and `c` are made again at the end of a
+        // block `q` above `p` that every thread passes, the threads for
+        // which `c` holds store the request there, and every thread meets
+        // after it, before `q`'s branch. `q` is `p` when no loop can stop a
+        // lane before it.
+        let (s, k) = sent?;
+        let p = match preds[s][..] {
+            [p] => p,
+            _ => return None,
+        };
+        let Some(Term::CondBr(c, t, x)) = self.blocks[p].term else {
+            return None;
+        };
+        let abort = mc.abort;
+        let all_but_stopped = |d: usize| -> bool {
+            let mut seen = vec![false; n];
+            let mut stack = vec![0usize];
+            seen[0] = true;
+            while let Some(b) = stack.pop() {
+                if b == d || Some(b) == abort {
+                    continue;
+                }
+                if matches!(self.blocks[b].term, Some(Term::Ret) | None) {
+                    return false;
+                }
+                for &s in successors(self.blocks[b].term).iter() {
+                    if !seen[s] {
+                        seen[s] = true;
+                        stack.push(s);
+                    }
                 }
             }
-            if d == 0 || idom[d] == usize::MAX {
+            true
+        };
+        if t != s || x == s || in_loop[p] || !all_but_stopped(p) {
+            return None;
+        }
+        let below = |b: usize| b != p && doms(p, b);
+        if !writes.iter().all(|w| below(at[&w.0].0)) || !bounds.iter().all(|&i| below(at[&i].0)) {
+            return None;
+        }
+        let in_s = self.sender_clones(m0, s, k, &at)?;
+        let mut q = p;
+        loop {
+            if !in_loop[q]
+                && passes_all(q)
+                && thread_at(q, usize::MAX)
+                && let Some(at_q) = self.meeting_clones(c, &in_s, s, p, q, &at, &doms)
+            {
+                return Some(Plan {
+                    m0,
+                    counts,
+                    cull,
+                    thread,
+                    d: q,
+                    pos: usize::MAX,
+                    source: Source::Hoisted { c, at_q, in_s },
+                    writes,
+                    bounds,
+                });
+            }
+            if q == 0 || idom[q] == usize::MAX {
                 return None;
             }
-            d = idom[d];
+            q = idom[q];
         }
+    }
+
+    /// The instructions of `m0`'s chain that `s` makes before `k` (leaves
+    /// first), to make again where the threads that send store it: None when
+    /// one cannot be made again, or when `s` has an effect before `k`.
+    fn sender_clones(
+        &self,
+        m0: u32,
+        s: usize,
+        k: usize,
+        at: &HashMap<u32, (usize, usize)>,
+    ) -> Option<Vec<u32>> {
+        let effects: Vec<Effect> = self.funcs.iter().map(effect).collect();
+        let prefix = &self.blocks[s].body[..k.min(self.blocks[s].body.len())];
+        if !self.blocks[s].phis.is_empty()
+            || prefix.iter().any(|&i| match &self.insts[i as usize].op {
+                Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
+                _ => false,
+            })
+        {
+            return None;
+        }
+        // (the threads that run `s` run the copies: wave reads read the same lanes)
+        self.chain(&[m0], &effects, at, |b, _| b == s, |i| prefix.contains(&i))
+    }
+
+    /// The instructions to make again at the end of `q` (leaves first) for
+    /// `c` and what `in_s` reads, made in blocks between `q` and `p`: None
+    /// when one cannot be. A wave read is made again only from `p`, which
+    /// the lanes of `q` all reach (but those the loop limit stops), and no
+    /// memory is read again.
+    #[allow(clippy::too_many_arguments)]
+    fn meeting_clones(
+        &self,
+        c: V,
+        in_s: &[u32],
+        s: usize,
+        p: usize,
+        q: usize,
+        at: &HashMap<u32, (usize, usize)>,
+        doms: &dyn Fn(usize, usize) -> bool,
+    ) -> Option<Vec<u32>> {
+        let effects: Vec<Effect> = self.funcs.iter().map(effect).collect();
+        let mut roots: Vec<u32> = Vec::new();
+        if let V::Inst(i) = c {
+            roots.push(i);
+        }
+        for &i in in_s {
+            super::super::for_each_operand(&self.insts[i as usize].op, |o| {
+                if let V::Inst(x) = o
+                    && at.get(&x).is_some_and(|a| a.0 != s)
+                {
+                    roots.push(x);
+                }
+            });
+        }
+        let there = |b: usize| doms(b, q);
+        self.chain(
+            &roots,
+            &effects,
+            at,
+            |b, i| {
+                !there(b)
+                    && doms(b, p)
+                    && !self.blocks[b].phis.contains(&i)
+                    && match &self.insts[i as usize].op {
+                        Op::Call(f, _) => match effects[*f as usize] {
+                            Effect::Pure => true,
+                            Effect::Lanes => b == p,
+                            _ => false,
+                        },
+                        _ => true,
+                    }
+            },
+            |_| true,
+        )
+        .filter(|made| {
+            // what is not made again is there
+            made.iter().all(|&i| {
+                let mut ok = true;
+                super::super::for_each_operand(&self.insts[i as usize].op, |o| {
+                    if let V::Inst(x) = o
+                        && !made.contains(&x)
+                    {
+                        ok &= at.get(&x).is_some_and(|a| there(a.0));
+                    }
+                });
+                ok
+            }) && roots
+                .iter()
+                .all(|r| made.contains(r) || at.get(r).is_some_and(|a| there(a.0)))
+        })
+    }
+
+    /// `roots`' chain (leaves first): the instructions `remake(block, inst)`
+    /// takes, of kinds made again (values, pure and lane-reading calls,
+    /// none that writes), and those `allowed` (None past `MAX_CLONES`, or
+    /// on an instruction `remake` takes that `allowed` does not or of
+    /// another kind); the rest are left where they are.
+    fn chain(
+        &self,
+        roots: &[u32],
+        effects: &[Effect],
+        at: &HashMap<u32, (usize, usize)>,
+        remake: impl Fn(usize, u32) -> bool,
+        allowed: impl Fn(u32) -> bool,
+    ) -> Option<Vec<u32>> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut stack: Vec<(u32, bool)> = roots.iter().map(|&r| (r, false)).collect();
+        while let Some((i, done)) = stack.pop() {
+            if done {
+                out.push(i);
+                continue;
+            }
+            if !seen.insert(i) {
+                continue;
+            }
+            let &(b, _) = at.get(&i)?;
+            if !remake(b, i) {
+                continue;
+            }
+            if !allowed(i) || out.len() + stack.len() > MAX_CLONES {
+                return None;
+            }
+            match &self.insts[i as usize].op {
+                Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Select(..) | Op::Extract(..) => {}
+                Op::Call(f, _) if matches!(effects[*f as usize], Effect::Pure | Effect::Lanes) => {}
+                _ => return None,
+            }
+            stack.push((i, true));
+            super::super::for_each_operand(&self.insts[i as usize].op, |o| {
+                if let V::Inst(x) = o {
+                    stack.push((x, false));
+                }
+            });
+        }
+        Some(out)
     }
 
     /// The instructions of `v`'s chain to make again at `pos` of block `d`
@@ -385,38 +708,136 @@ impl Module {
             counts,
             cull,
             thread,
-            d,
-            pos,
-            clones,
+            mut d,
+            mut pos,
+            source,
             writes,
             bounds,
         } = p;
+        let i32t = self.int(32);
+        // The groupshared dword the senders leave the request in, and its address.
+        let slot = (!matches!(source, Source::Clones(_))).then(|| {
+            let arr = self.array(1, i32t);
+            let g = self.global("mesh_counts", arr, 3);
+            let ptr = self.ptr_in(i32t, 3);
+            let k0 = self.i32(0);
+            Inst {
+                ty: ptr,
+                op: Op::Gep(arr, g, vec![k0, k0]),
+            }
+        });
+        if let (Source::Sent(s, k), Some(addr)) = (&source, &slot) {
+            let mut sent = Cursor { d: *s, pos: *k };
+            let addr = sent.put(self, addr.clone());
+            let void = self.void();
+            sent.put(
+                self,
+                Inst {
+                    ty: void,
+                    op: Op::Store(addr, V::Inst(m0)),
+                },
+            );
+            if *s == d && *k <= pos {
+                pos = sent.pos;
+            }
+        }
+        if let (Source::Hoisted { c, at_q, in_s }, Some(addr)) = (&source, &slot) {
+            // q: ..., c and what the request reads again, br c, st, j;
+            // st: the request again, stored, br j; j: (every thread meets)
+            // q's branch
+            let (st, j) = (self.new_block(), self.new_block());
+            let mut copy: HashMap<u32, V> = HashMap::new();
+            let mut remake = |m: &mut Module, cur: &mut Cursor, list: &[u32]| {
+                for &i in list {
+                    let mut inst = m.insts[i as usize].clone();
+                    super::map_operands(&mut inst.op, |o| match o {
+                        V::Inst(x) => copy.get(&x).copied().unwrap_or(o),
+                        _ => o,
+                    });
+                    let v = cur.put(m, inst);
+                    copy.insert(i, v);
+                }
+            };
+            let end = self.blocks[d].body.len();
+            remake(self, &mut Cursor { d, pos: end }, at_q);
+            let mut made = Cursor { d: st, pos: 0 };
+            remake(self, &mut made, in_s);
+            let c = match *c {
+                V::Inst(x) => copy.get(&x).copied().unwrap_or(*c),
+                c => c,
+            };
+            let req = copy.get(&m0).copied().unwrap_or(V::Inst(m0));
+            let addr = made.put(self, addr.clone());
+            let void = self.void();
+            made.put(
+                self,
+                Inst {
+                    ty: void,
+                    op: Op::Store(addr, req),
+                },
+            );
+            self.blocks[st].term = Some(Term::Br(j));
+            self.blocks[j].term = self.blocks[d].term.take();
+            self.blocks[d].term = Some(Term::CondBr(c, st, j));
+            self.retarget_phis(d, j);
+            (d, pos) = (j, 0);
+        }
         self.blocks[0].body.retain(|&x| x != counts && x != cull);
         let mut at = Cursor { d, pos };
-        // The request, made again here. A first-lane read of it is the value
-        // read: every thread holds the same.
-        let mut copy: HashMap<u32, V> = HashMap::new();
-        for &i in &clones {
-            let mut inst = self.insts[i as usize].clone();
-            super::map_operands(&mut inst.op, |o| match o {
-                V::Inst(x) => copy.get(&x).copied().unwrap_or(o),
-                _ => o,
-            });
-            let v = match &inst.op {
-                Op::Call(f, args)
-                    if self.funcs[*f as usize]
-                        .name
-                        .starts_with("dx.op.waveReadLaneFirst")
-                        && self.type_of(args[1]) == inst.ty =>
-                {
-                    args[1]
+        let req = match source {
+            Source::Clones(clones) => {
+                // The request, made again here. A first-lane read of it is
+                // the value read: every thread holds the same.
+                let mut copy: HashMap<u32, V> = HashMap::new();
+                for &i in &clones {
+                    let mut inst = self.insts[i as usize].clone();
+                    super::map_operands(&mut inst.op, |o| match o {
+                        V::Inst(x) => copy.get(&x).copied().unwrap_or(o),
+                        _ => o,
+                    });
+                    let v = match &inst.op {
+                        Op::Call(f, args)
+                            if self.funcs[*f as usize]
+                                .name
+                                .starts_with("dx.op.waveReadLaneFirst")
+                                && self.type_of(args[1]) == inst.ty =>
+                        {
+                            args[1]
+                        }
+                        _ => at.put(self, inst),
+                    };
+                    copy.insert(i, v);
                 }
-                _ => at.put(self, inst),
-            };
-            copy.insert(i, v);
-        }
-        let req = copy.get(&m0).copied().unwrap_or(V::Inst(m0));
-        let (i32t, i1) = (self.int(32), self.int(1));
+                copy.get(&m0).copied().unwrap_or(V::Inst(m0))
+            }
+            Source::Sent(..) | Source::Hoisted { .. } => {
+                // Every thread meets the senders here and reads what they left.
+                let void = self.void();
+                let t = self.func_ty(void, vec![i32t, i32t]);
+                self.ptr(t);
+                let barrier = self.function("dx.op.barrier", t, Some(Attr::NoDuplicate), false);
+                let V::Func(barrier) = barrier else {
+                    unreachable!()
+                };
+                let (k80, mode) = (self.i32(80), self.i32(GROUP_SHARED_BARRIER));
+                at.put(
+                    self,
+                    Inst {
+                        ty: void,
+                        op: Op::Call(barrier, vec![k80, mode]),
+                    },
+                );
+                let addr = at.put(self, slot.expect("a slot for the request"));
+                at.put(
+                    self,
+                    Inst {
+                        ty: i32t,
+                        op: Op::Load(addr),
+                    },
+                )
+            }
+        };
+        let i1 = self.int(1);
         let (mask, k12, kw, kp, k0, k1) = (
             self.i32(0x3FF),
             self.i32(12),
@@ -579,7 +1000,7 @@ struct Plan {
     thread: V,
     d: usize,
     pos: usize,
-    clones: Vec<u32>,
+    source: Source,
     writes: Vec<(u32, Kind, V)>,
     bounds: Vec<u32>,
 }

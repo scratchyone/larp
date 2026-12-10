@@ -92,7 +92,7 @@ mod mesh_pso;
 mod msps;
 mod pages;
 
-pub(crate) use mesh_counts::MeshCounts;
+pub(crate) use mesh_counts::{MeshCounts, Request};
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -213,8 +213,9 @@ pub const WIDEN_LOADS: u32 = 33_554_432;
 /// Mesh output counts: a mesh program declares the vertex and primitive
 /// counts its allocation request asks for (`s_sendmsg` GS_ALLOC_REQ) instead
 /// of its maxima, where every thread of the group computes that request the
-/// same; output writes past the counts are skipped and the prologue culls
-/// only the primitives declared (`mesh_counts`). Runs on the module as the
+/// same, or else as the threads that send it leave it in groupshared memory
+/// (read after a group barrier); output writes past the counts are skipped
+/// and the prologue culls only the primitives declared (`mesh_counts`). Runs on the module as the
 /// lowering made it, before the other passes.
 pub const MESH_COUNTS: u32 = 67_108_864;
 /// Title memory read field by field (`pages`): with low bits of an address

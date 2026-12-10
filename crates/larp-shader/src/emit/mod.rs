@@ -234,7 +234,9 @@ pub fn loop_report() -> bool {
 ///   the same view, base and shift is a lane of that read, its mask grown.
 ///   67108864 mesh output counts: a mesh program declares the counts its
 ///   allocation request asks for instead of its maxima, where every thread
-///   computes the request the same (writes past them are skipped).
+///   computes the request the same, or else as the threads that send it
+///   leave it in groupshared memory, read after a group barrier (writes past
+///   them are skipped).
 ///   134217728 title memory read field by field: page lookups of the fields
 ///   of an aligned node as one lookup, the paths of reads that cannot cross
 ///   a page left out, and a page fault noted again noted once.
