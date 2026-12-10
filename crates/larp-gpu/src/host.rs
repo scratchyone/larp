@@ -17283,6 +17283,7 @@ impl Meter {
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
             crate::draw::batch_line(line_frames);
+            crate::recordcost::line(line_frames);
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]

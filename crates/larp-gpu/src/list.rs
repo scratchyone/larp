@@ -258,7 +258,13 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock());
+    if crate::recordcost::on() {
+        let start = crate::recordcost::call_begin();
+        f(list, &mut state.lock());
+        crate::recordcost::call_end(start);
+    } else {
+        f(list, &mut state.lock());
+    }
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -1185,9 +1191,14 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         // SAFETY: the title passes one of our lists.
         let state = unsafe { &(*this.cast::<List>()).state };
-        state.lock().flush_kept(host);
+        let census = {
+            let mut s = state.lock();
+            s.flush_kept(host);
+            if crate::recordcost::census_on() { s.census_take() } else { Vec::new() }
+        };
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
+        crate::recordcost::list_close(this as usize, census);
     }
     S_OK
 }
@@ -1197,6 +1208,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
+    crate::recordcost::list_reset(this as usize);
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.

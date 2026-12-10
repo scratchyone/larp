@@ -542,6 +542,9 @@ pub(crate) struct State {
     /// The compute host pipelines this recording's dispatches found
     /// ([`crate::pipeline::ReadyCache`]).
     ready: crate::pipeline::ReadyCache,
+    /// `LARP_RECORD_COST=census`: this recording's bound commands'
+    /// fingerprints (`crate::recordcost`).
+    census: Vec<[u64; 4]>,
 }
 
 #[derive(Default)]
@@ -3736,6 +3739,7 @@ impl State {
             kept_unk,
             tex_reads,
             ready,
+            census,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -3816,6 +3820,7 @@ impl State {
         kept_unk.reuse();
         tex_reads.clear();
         ready.clear();
+        census.clear();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -5028,6 +5033,83 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if !crate::recordcost::on() {
+            return self.bind_inner(list, p, compute);
+        }
+        let start = crate::recordcost::ticks();
+        let bound = self.bind_inner(list, p, compute);
+        crate::recordcost::bind_end(start);
+        if bound && crate::recordcost::census_on() {
+            self.census_note(compute);
+        }
+        bound
+    }
+
+    /// The fingerprints of the title state a command is bound with
+    /// (`crate::recordcost`).
+    #[cold]
+    fn census_note(&mut self, compute: bool) {
+        use crate::recordcost::Mix;
+        let mut m = Mix::new();
+        m.add(self.pipeline as u64);
+        m.add(u64::from(compute));
+        m.add(self.heaps[0] as u64);
+        m.add(self.heaps[1] as u64);
+        if !compute {
+            m.add(self.targets_key);
+            m.add(u64::from(self.topology));
+        }
+        let pipe = m.get();
+        let roots = self.roots_ref(compute);
+        for r in roots {
+            match r {
+                Root::None => m.add(0),
+                Root::Table(t) => {
+                    m.add(1);
+                    m.add(*t);
+                }
+                Root::Constants(c) => {
+                    m.add(2);
+                    m.add(c.len() as u64);
+                }
+                Root::View(..) => m.add(3),
+            }
+        }
+        let tables = m.get();
+        for r in roots {
+            if let Root::View(a, s) = r {
+                m.add(*a);
+                m.add(*s);
+            }
+        }
+        if !compute {
+            for v in &self.vertex {
+                if v.address != 0 {
+                    m.add(v.address);
+                    m.add(u64::from(v.size) << 32 | u64::from(v.stride));
+                }
+            }
+            m.add(self.index.address);
+            m.add(u64::from(self.index.size) << 32 | u64::from(self.index.format));
+        }
+        let views = m.get();
+        for r in self.roots_ref(compute) {
+            if let Root::Constants(c) = r {
+                for w in c {
+                    m.add(u64::from(*w));
+                }
+            }
+        }
+        let consts = m.get();
+        self.census.push([pipe, tables, views, consts]);
+    }
+
+    /// `LARP_RECORD_COST`: the recording closes; its fingerprints go.
+    pub(crate) fn census_take(&mut self) -> Vec<[u64; 4]> {
+        std::mem::take(&mut self.census)
+    }
+
+    fn bind_inner(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).

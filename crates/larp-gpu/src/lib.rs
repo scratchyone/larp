@@ -112,6 +112,7 @@ pub mod query;
 pub mod queue;
 mod queues;
 mod record_stats;
+mod recordcost;
 pub mod reflex;
 pub mod regions;
 mod residency;
