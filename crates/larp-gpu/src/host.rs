@@ -8026,6 +8026,10 @@ fn relay_worker() {
 /// are not done with here (each flight's are, afterwards).
 fn relay_hand_back(back: &[Declared]) {
     let _zone = larp_tracy::zone!("relay: hand back what shaders wrote");
+    if crate::tape::on() {
+        let spans: Vec<(u64, u64)> = back.iter().flat_map(|(_, d)| d.iter().map(|&(from, to)| (from as u64, to as u64))).collect();
+        crate::tape::liveout("copyback", &spans);
+    }
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
         if shadow.carded() {

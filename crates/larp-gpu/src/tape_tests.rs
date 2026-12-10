@@ -387,3 +387,15 @@ fn off_a_list_takes_nothing() {
     assert!(list.tape.tape().is_none());
     assert!(log.ops.lock().unwrap().is_empty(), "nothing recorded into the list");
 }
+
+#[test]
+fn live_out_memory_of_the_frames_is_named_with_why() {
+    let tape = Taping::new();
+    liveout("present", &[(300, 400), (100, 200), (300, 400)]);
+    liveout("copyback", &[]);
+    FRAME.store(102, Relaxed);
+    liveout("copyback", &[(0, 8)]);
+    let lines = tape.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].2, "{\"t\":\"liveout\",\"f\":100,\"why\":\"present\",\"spans\":[[100,200],[300,400]]}");
+}
