@@ -17959,4 +17959,58 @@ mod walked_tests {
             "all three bad phis should be batched into a single retry round"
         );
     }
+
+    /// Lowers a one-wave wave32 compute program of `words` (no resources).
+    fn isa_audit_lower(words: &[u32]) -> Result<super::Lowered, crate::ShaderError> {
+        use crate::ir;
+        use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+        use crate::{io, resource, structure};
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+    }
+
+    /// HOME-3112. `s_round_mode` sets MODE[3:0] (ISA 3.4/SOPP opcode 36: "Set the round mode
+    /// from an immediate: simm16[3:0]"; bits 1:0 are the f32 round mode). Only bits 3:2 (16-bit
+    /// results, [`round16_after`]) are followed; the SOPP arm of the instruction match
+    /// (`Fields::Sopp { .. } => Ok(())`) accepts the f32 bits without a trace, so f32 math
+    /// after `s_round_mode 0x3` (round toward zero) keeps rounding to nearest on the host.
+    /// The same arm drops `s_denorm_mode` whole. Expected: a refusal (or modelling).
+    #[test]
+    #[ignore = "HOME-3112: s_round_mode f32 bits and s_denorm_mode are silently ignored"]
+    fn isa_audit_round_mode_f32_not_silent() {
+        let sopp = |op: u32, simm: u16| 0xBF80_0000 | (op << 16) | u32::from(simm);
+        // s_round_mode 0x3 (f32 toward zero); s_endpgm
+        assert!(isa_audit_lower(&[sopp(0x24, 0x3), sopp(1, 0)]).is_err(), "f32 round mode dropped");
+        // s_denorm_mode 0x0 (flush f32 and f64/f16 denormals); s_endpgm
+        assert!(isa_audit_lower(&[sopp(0x25, 0x0), sopp(1, 0)]).is_err(), "denorm mode dropped");
+    }
+
+    /// Control for the above: the harness lowers a plain program.
+    #[test]
+    fn isa_audit_lower_harness_lowers_endpgm() {
+        let sopp = |op: u32, simm: u16| 0xBF80_0000 | (op << 16) | u32::from(simm);
+        assert!(isa_audit_lower(&[sopp(1, 0)]).is_ok());
+    }
 }
