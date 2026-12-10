@@ -33,6 +33,19 @@ impl Emit<'_> {
         r
     }
 
+    /// The f32 in the bits `x` with a denormal flushed to the zero of its sign:
+    /// `exp(x) == 0 ? x & sign : x`.
+    fn ftz_bits(&mut self, x: Id) -> Id {
+        let em = self.c_u32(0x7F80_0000);
+        let e = self.u(op::BITWISE_AND, x, em);
+        let z = self.c_u32(0);
+        let den = self.cmp(op::I_EQUAL, e, z);
+        let sm = self.c_u32(0x8000_0000);
+        let sg = self.u(op::BITWISE_AND, x, sm);
+        let r = self.sel(self.t.u32_, den, sg, x);
+        self.as_f(r)
+    }
+
     fn fmin(&mut self, a: Id, b: Id) -> Id {
         // DXIL FMin (op 36): IEEE minNum, a NaN operand yields the other.
         self.ext(self.t.f32_, glsl::N_MIN, &[a, b])
@@ -93,7 +106,11 @@ impl Emit<'_> {
         let word1 = self.operand(inst, rsrc, 1)?;
         let pointer = x[0];
         let pointer_high = if wide { x[1] } else { self.c_u32(0) };
-        let f: Vec<Id> = x[1 + usize::from(wide)..].iter().map(|&v| self.as_f(v)).collect();
+        // D3D12 (NVIDIA) flushes f32 denormal inputs of FMin/FMax, compares and FAbs; NVIDIA
+        // Vulkan keeps them (G5, HOME-3069). The ray's floats reach those raw, so they are
+        // flushed once here, sign kept (HOME-3127 `exact_spirv::ftz`). Every other float the
+        // test reads goes through arithmetic first, which flushes on both.
+        let f: Vec<Id> = x[1 + usize::from(wide)..].iter().map(|&v| self.ftz_bits(v)).collect();
         let ray = Ray {
             extent: f[0],
             origin: [f[1], f[2], f[3]],
