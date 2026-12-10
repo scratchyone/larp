@@ -205,8 +205,75 @@ pub fn zero_const_operand(dag: &ExprDag, facts: &FactTable, n: NodeId) -> Option
         .map(|k| facts.get(node.args[1 - k]).f())
 }
 
-/// Finds every rewrite the facts allow, one per node (the best-saving one).
+fn is_sink(r: RuleId) -> bool {
+    matches!(r, LM_SIGN_SINK | MM_SIGN_SINK)
+}
+
+/// The graph with the sign-sink rewrites in `sinks` applied (their values may now be −0
+/// where the reference's were +0, so facts and other rewrites are re-judged on it).
+fn with_sinks(dag: &ExprDag, sinks: &[NodeId]) -> ExprDag {
+    let mut d = dag.clone();
+    for &n in sinks {
+        let op = match &d.nodes[n.ix()].op {
+            NodeOp::Ir(Op::MulLegacy) => Op::FMul,
+            NodeOp::Ir(Op::FMax { .. }) => Op::FMax { ieee: true },
+            NodeOp::Ir(Op::FMin { .. }) => Op::FMin { ieee: true },
+            _ => continue,
+        };
+        d.nodes[n.ix()].op = NodeOp::Ir(op);
+    }
+    d
+}
+
+/// Every rewrite the facts allow, one per node, composed soundly: value-preserving rewrites
+/// are judged on the facts of the graph with the chosen sign-sink rewrites applied, and a
+/// sink stays only while its value is still sign-dead (and, for a product, NaN-free in its
+/// zero case) in that graph. `facts` must be [`crate::facts::solve`] of `dag`.
 pub fn find(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
+    let mut sinks: Vec<NodeId> = Vec::new();
+    let mut cur = find_once(dag, facts);
+    for _ in 0..8 {
+        let new: Vec<NodeId> = cur.iter().filter(|r| is_sink(r.rule)).map(|r| r.node).collect();
+        let d = with_sinks(dag, &sinks.iter().chain(&new).copied().collect::<Vec<_>>());
+        let t = crate::facts::solve(&d);
+        let dead = sign_dead(&d, &t);
+        let mut keep: Vec<NodeId> = sinks
+            .iter()
+            .chain(&new)
+            .copied()
+            .filter(|&n| {
+                let node = d.node(n);
+                dead[n.ix()]
+                    && match dag.node(n).op {
+                        NodeOp::Ir(Op::MulLegacy) => no_zero_nan(&t.get(node.args[0]).f(), &t.get(node.args[1]).f()),
+                        _ => true,
+                    }
+            })
+            .collect();
+        keep.sort();
+        keep.dedup();
+        let d = with_sinks(dag, &keep);
+        let t = crate::facts::solve(&d);
+        let rest = find_once(&d, &t);
+        let stable = keep == sinks && rest.iter().all(|r| !is_sink(r.rule));
+        sinks = keep;
+        cur = rest;
+        if stable {
+            let mut out: Vec<Rewrite> = cur.into_iter().filter(|r| !is_sink(r.rule)).collect();
+            for &n in &sinks {
+                let rule = if matches!(dag.node(n).op, NodeOp::Ir(Op::MulLegacy)) { LM_SIGN_SINK } else { MM_SIGN_SINK };
+                out.push(Rewrite { node: n, rule });
+            }
+            out.sort_by_key(|r| r.node);
+            return out;
+        }
+    }
+    // no fixpoint in the budget: value-preserving rewrites on the original facts only
+    find_once(dag, facts).into_iter().filter(|r| !is_sink(r.rule)).collect()
+}
+
+/// One pass: every rewrite `facts` justify on `dag` as it stands.
+fn find_once(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
     let dead = sign_dead(dag, facts);
     let insensitive = |n: NodeId| -> bool { dead[n.ix()] };
     let mut out = Vec::new();
@@ -526,6 +593,32 @@ mod tests {
     }
 
     #[test]
+    fn sign_sink_composes_with_downstream_rules() {
+        use crate::dag::{ExprDag, NodeOp};
+        use crate::ir::{Op, Scalar};
+        let mut d = ExprDag::default();
+        let i = d.input(Scalar::I32, 0, false);
+        let a = d.push(NodeOp::Ir(Op::IToF { signed: true }), Scalar::F32, vec![i], false);
+        let x = d.input(Scalar::I32, 1, false);
+        let one = d.konst(Scalar::I32, 1);
+        let bit = d.push(NodeOp::Ir(Op::And), Scalar::I32, vec![x, one], false);
+        let b = d.push(NodeOp::Ir(Op::IToF { signed: false }), Scalar::F32, vec![bit], false); // {+0, 1}
+        let nb = d.push(NodeOp::Ir(Op::FNeg), Scalar::F32, vec![b], false); // {−0, −1}
+        let v = d.push(NodeOp::Ir(Op::MulLegacy), Scalar::F32, vec![a, nb], false);
+        let two = d.konst(Scalar::F32, u64::from(2.0f32.to_bits()));
+        let y = d.push(NodeOp::Ir(Op::MulLegacy), Scalar::F32, vec![v, two], false);
+        d.roots.push(y);
+        let t = crate::facts::solve(&d);
+        let once = find_once(&d, &t);
+        assert!(once.iter().any(|r| r.node == v && r.rule == LM_SIGN_SINK), "{once:?}");
+        assert!(once.iter().any(|r| r.node == y && r.rule == LM_NATIVE), "{once:?}");
+        // composed: once v may be −0, y's plain product would be −0 where legacy gives +0
+        let all = find(&d, &t);
+        assert!(all.iter().any(|r| r.node == v && r.rule == LM_SIGN_SINK), "{all:?}");
+        assert!(!all.iter().any(|r| r.node == y && r.rule == LM_NATIVE), "{all:?}");
+    }
+
+    #[test]
     fn legacy_mul_rules_on_edges() {
         // ok() against concrete legacy semantics over edge values, both denorm modes
         let vals: Vec<f32> = vec![0.0, -0.0, 1.0, -1.0, 2.5, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::from_bits(1), -f32::from_bits(1), 1e30, -1e-30, f32::MIN_POSITIVE];
@@ -548,4 +641,121 @@ mod tests {
             }
         }
     }
+}
+
+/// What [`rewrite_function`] did: the rewrite log (rule, DIR value rewritten) and the fact
+/// certificate it relied on (over [`crate::dir_dag::build`] of the input function).
+pub struct DirRewrites {
+    pub log: Vec<(RuleId, crate::ir::V)>,
+    pub dag: ExprDag,
+    pub facts: FactTable,
+}
+
+/// Runs facts + idioms on a DIR function and rewrites it in place with plain DIR ops (T3's
+/// emission contract): LM_NATIVE/LM_SIGN_SINK → FMul; LMAD_NATIVE → FMul + FAdd;
+/// LM_DROP_A/B → FCmp(Eq) + Select(+0, FMul); MM_NOFIX/MM_SIGN_SINK → FMax/FMin{ieee:true};
+/// MED3_NONAN → FMin/FMax{ieee:true} median chain; MUL24_NATIVE → IMul. Other rules are
+/// recorded by [`find`] but not applied here.
+pub fn rewrite_function(f: &mut crate::ir::Function) -> DirRewrites {
+    use crate::ir::{Inst, Region, Ty, V};
+    let dd = crate::dir_dag::build(f);
+    let facts = crate::facts::solve(&dd.dag);
+    let rws = find(&dd.dag, &facts);
+    let mut by_node: std::collections::HashMap<NodeId, RuleId> = Default::default();
+    for r in &rws {
+        by_node.insert(r.node, r.rule);
+    }
+    let mut want: std::collections::HashMap<V, RuleId> = Default::default();
+    for (&v, &n) in &dd.map {
+        if let Some(&r) = by_node.get(&n) {
+            want.insert(v, r);
+        }
+    }
+    let mut log = Vec::new();
+    fn walk(rs: &mut [Region], f: &mut crate::ir::Function, want: &std::collections::HashMap<V, RuleId>, log: &mut Vec<(RuleId, V)>) {
+        for r in rs.iter_mut() {
+            match r {
+                Region::Block(insts) => {
+                    let old = std::mem::take(insts);
+                    for i in old {
+                        let Some(dst) = i.dst else {
+                            insts.push(i);
+                            continue;
+                        };
+                        let Some(&rule) = want.get(&dst) else {
+                            insts.push(i);
+                            continue;
+                        };
+                        let u = f.values[dst.0 as usize].uniformity;
+                        let tmp = |f: &mut crate::ir::Function, insts: &mut Vec<Inst>, op: Op, ty: Ty, args: Vec<V>| -> V {
+                            let v = f.new_value(ty, u);
+                            insts.push(Inst { op, ty, dst: Some(v), args, origin: i.origin });
+                            v
+                        };
+                        let fin = |op: Op, args: Vec<V>| Inst { op, ty: i.ty, dst: Some(dst), args, origin: i.origin };
+                        let applied = match (rule, &i.op) {
+                            (LM_NATIVE | LM_SIGN_SINK, Op::MulLegacy) => {
+                                insts.push(fin(Op::FMul, i.args.clone()));
+                                true
+                            }
+                            (LMAD_NATIVE, Op::MadLegacy { .. }) => {
+                                let m = tmp(f, insts, Op::FMul, i.ty, i.args[..2].to_vec());
+                                insts.push(fin(Op::FAdd, vec![m, i.args[2]]));
+                                true
+                            }
+                            (LM_DROP_A | LM_DROP_B, Op::MulLegacy | Op::MadLegacy { .. }) => {
+                                let t = if rule == LM_DROP_A { i.args[1] } else { i.args[0] };
+                                let z = tmp(f, insts, Op::Const(vec![0]), Ty::F32, vec![]);
+                                let c = tmp(f, insts, Op::FCmp(Cc::Eq), Ty::I1, vec![t, z]);
+                                let m = tmp(f, insts, Op::FMul, i.ty, i.args[..2].to_vec());
+                                if matches!(i.op, Op::MadLegacy { .. }) {
+                                    let s = tmp(f, insts, Op::Select, i.ty, vec![c, z, m]);
+                                    insts.push(fin(Op::FAdd, vec![s, i.args[2]]));
+                                } else {
+                                    insts.push(fin(Op::Select, vec![c, z, m]));
+                                }
+                                true
+                            }
+                            (MM_NOFIX | MM_SIGN_SINK, Op::FMax { .. }) => {
+                                insts.push(fin(Op::FMax { ieee: true }, i.args.clone()));
+                                true
+                            }
+                            (MM_NOFIX | MM_SIGN_SINK, Op::FMin { .. }) => {
+                                insts.push(fin(Op::FMin { ieee: true }, i.args.clone()));
+                                true
+                            }
+                            (MED3_NONAN, Op::FMed3 { .. }) => {
+                                let (a, b, c) = (i.args[0], i.args[1], i.args[2]);
+                                let lo = tmp(f, insts, Op::FMin { ieee: true }, i.ty, vec![a, b]);
+                                let hi = tmp(f, insts, Op::FMax { ieee: true }, i.ty, vec![a, b]);
+                                let t = tmp(f, insts, Op::FMin { ieee: true }, i.ty, vec![hi, c]);
+                                insts.push(fin(Op::FMax { ieee: true }, vec![lo, t]));
+                                true
+                            }
+                            (MUL24_NATIVE, Op::IMul24 { hi: false, signed: false }) => {
+                                insts.push(fin(Op::IMul { hi: false, signed: false }, i.args.clone()));
+                                true
+                            }
+                            _ => false,
+                        };
+                        if applied {
+                            log.push((rule, dst));
+                        } else {
+                            insts.push(i);
+                        }
+                    }
+                }
+                Region::If { then, els, .. } => {
+                    walk(then, f, want, log);
+                    walk(els, f, want, log);
+                }
+                Region::Loop(b) => walk(b, f, want, log),
+                _ => {}
+            }
+        }
+    }
+    let mut body = std::mem::take(&mut f.body);
+    walk(&mut body, f, &want, &mut log);
+    f.body = body;
+    DirRewrites { log, dag: dd.dag, facts }
 }

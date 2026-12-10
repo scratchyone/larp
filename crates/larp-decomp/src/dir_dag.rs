@@ -222,5 +222,10 @@ mod tests {
         // legacy(x, 0.5): x ≥ +0 and 0.5 finite positive → native
         assert!(rws.iter().any(|r| r.node == d.map[&mv] && r.rule == crate::idiom::LM_NATIVE), "{rws:?}");
         let _ = l2v;
+        // and the DIR rewrite turns that legacy product into a plain FMul
+        let mut f2 = f.clone();
+        let rw = crate::idiom::rewrite_function(&mut f2);
+        assert!(rw.log.iter().any(|&(r, v)| r == crate::idiom::LM_NATIVE && v == mv));
+        assert!(f2.insts().iter().any(|i| i.dst == Some(mv) && i.op == Op::FMul));
     }
 }
