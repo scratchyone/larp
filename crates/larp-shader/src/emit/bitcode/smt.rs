@@ -1307,7 +1307,14 @@ pub(crate) fn region_query(r: &Module, x: &Module, regions: &[Region], den: Deno
     let map = same_outside(r, x, &out_r, &out_x, &all_roots)?;
     for g in regions {
         for &(p, q) in &g.leaves {
-            if !out_r.contains(&p) && map.iter().find(|m| m.0 == p).map(|m| m.1) != Some(q) {
+            // a leaf inside another region stands for its partner only as
+            // that region's root, proven there
+            let ok = if out_r.contains(&p) || out_x.contains(&q) {
+                all_roots.contains(&(p, q))
+            } else {
+                map.iter().find(|m| m.0 == p).map(|m| m.1) == Some(q)
+            };
+            if !ok {
                 return Err(format!("leaf %{p} does not correspond to %{q}"));
             }
         }
