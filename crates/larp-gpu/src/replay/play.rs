@@ -120,6 +120,31 @@ pub(crate) fn frame_presented() {
     super::bench::presented();
 }
 
+thread_local! {
+    static LAST_HANDED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+static FENCES: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+/// A fence the player made (the call that made it handed it out last).
+pub(crate) fn fence_made(ours: u64) {
+    let run = LAST_HANDED.with(std::cell::Cell::get);
+    FENCES.lock().unwrap_or_else(|e| e.into_inner()).insert(run, ours);
+}
+
+/// An address the title names in a list (waits, writes, copies): one inside
+/// a fence of the run (its value: the title reads it at the fence's GPU
+/// address) becomes the player's fence's; title memory stays (the player
+/// has it at the run's addresses).
+pub(crate) fn address(run: u64) -> u64 {
+    const FENCE_BYTES: u64 = 256;
+    let fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
+    match fences.range(..=run).next_back() {
+        Some((&f, &ours)) if run < f + FENCE_BYTES => ours + (run - f),
+        _ => run,
+    }
+}
+
 /// Commits `[at, at + len)` (reserved by the player before anything else,
 /// else reserved here): the run's address. Null if it can't be had.
 pub(crate) fn commit(at: usize, len: usize) -> *mut u8 {
