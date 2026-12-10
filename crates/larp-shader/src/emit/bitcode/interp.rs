@@ -361,6 +361,40 @@ impl Machine<'_> {
     fn den(&self, x: u64) -> u64 {
         if self.sem.ftz { ftz32(x) } else { x }
     }
+    /// A strict run's value for a driver-defined op that a spec axiom constrains
+    /// ([`super::smt::axiom`]): a per-seed function of the arguments, as free as the
+    /// axiom allows, so B.4 agrees with what B.3 assumes.
+    fn axiom_value(&self, short: &str, a: &[u64]) -> Option<u64> {
+        use super::smt::axiom;
+        let h = hash_all(name_hash(short) ^ mix(self.seed, 0x5a17), a);
+        let op = *a.first()?;
+        let f = |k: usize| f32::from_bits(self.den(a.get(k).copied().unwrap_or(0)) as u32);
+        let sign_clear_number = || {
+            let v = h & 0x7FFF_FFFF;
+            if f32::from_bits(v as u32).is_nan() { 0x7F80_0000 } else { v }
+        };
+        match (short, op) {
+            ("unary.f32", 24) if axiom("sqrt") && !f(1).is_nan() && !f(1).is_sign_negative() => Some(sign_clear_number()),
+            ("unary.f32", 25) if axiom("rsq") && !f(1).is_nan() && !f(1).is_sign_negative() => Some(sign_clear_number()),
+            ("unary.f32", 21) if axiom("exp") && !f(1).is_nan() => Some(sign_clear_number()),
+            ("unary.f32", 12 | 13) if axiom("trig") && f(1).is_finite() => {
+                let x = (h >> 40) as f32 / 16_777_216.0 * 2.0 - 1.0;
+                Some(u64::from(x.to_bits()))
+            }
+            ("tertiary.f32", 46) if axiom("fmad") => {
+                let (x, y, z) = (f(1), f(2), f(3));
+                let r = if h & 1 == 0 {
+                    x.mul_add(y, z)
+                } else {
+                    let m = f32::from_bits(self.den(u64::from((x * y).to_bits())) as u32);
+                    m + z
+                };
+                Some(if r.is_nan() { NAN32 } else { self.den(u64::from(r.to_bits())) })
+            }
+            ("binary.f32", 35 | 36) if axiom("zpair") => Some(a[1 + (h & 1) as usize] & 0xFFFF_FFFF),
+            _ => None,
+        }
+    }
     /// The fixed function standing for an operation DXIL leaves to the driver.
     fn free(&self, what: u64, args: &[u64]) -> u64 {
         hash_all(what ^ 0x5eed_f4ee ^ mix(self.seed, 0x5a17), args)
@@ -862,6 +896,9 @@ impl Machine<'_> {
             return Val::S(HOST_TABLE | a[1]);
         }
         let bit_defined = !self.sem.strict || !driver_defined(&short, &a, self.sem.ftz);
+        if !bit_defined && let Some(v) = self.axiom_value(&short, &a) {
+            return Val::S(v);
+        }
         if let Some(v) = self.arithmetic(&short, &a, ty).filter(|_| bit_defined) {
             let float_op = ["unary.f32", "binary.f32", "tertiary.f32"].contains(&short.as_str());
             if float_op && a[0] != 6 && f32::from_bits(v as u32).is_nan() {
