@@ -146,7 +146,9 @@ pub trait AccelList<D: AccelDevice>: CommandList<D> {
     /// [`AccelDevice::accel_scratch_align`]. With `compacted_size_to`, the
     /// structure's compacted size is written there as a u64 once the build is
     /// done (D3D12's post-build `COMPACTED_SIZE`); `flags` must then hold
-    /// `ALLOW_COMPACTION`.
+    /// `ALLOW_COMPACTION`, and the buffer must be device memory made with
+    /// `STORAGE` (D3D12 writes it as unordered access: a readback buffer
+    /// gets nothing).
     #[allow(clippy::too_many_arguments)]
     fn build_accel(
         &mut self,
