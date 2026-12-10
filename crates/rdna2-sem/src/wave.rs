@@ -293,6 +293,16 @@ pub fn step_ext<B: Reading>(
     inst: &Instruction,
     ext: &mut dyn Ext<B>,
 ) -> Result<Flow<B>, Unsupported> {
+    step_impl(w, inst, ext, None)
+}
+
+/// `imm`: the SOPP immediate when `inst` was decoded with a stand-in one.
+fn step_impl<B: Reading>(
+    w: &mut Wave<B>,
+    inst: &Instruction,
+    ext: &mut dyn Ext<B>,
+    imm: Option<u16>,
+) -> Result<Flow<B>, Unsupported> {
     let name = match inst.name() {
         Some(n) => n,
         None => {
@@ -307,7 +317,13 @@ pub fn step_ext<B: Reading>(
     let next = here + 4 * inst.words.len() as u64;
     w.pc = next;
     let r = match inst.encoding {
-        Encoding::Sopp => return sopp(w, name, here, next, &f),
+        Encoding::Sopp => {
+            let f = match imm {
+                Some(imm) => Fields::Sopp { imm },
+                None => f,
+            };
+            return sopp(w, name, here, next, &f);
+        }
         Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => {
             return salu(w, inst, name, here, next, &f);
         }
@@ -363,6 +379,10 @@ fn sopp<B: Reading>(
         "s_cbranch_vccnz" => w.vcc().any(),
         "s_cbranch_execz" => w.exec().is_zero(),
         "s_cbranch_execnz" => w.exec().any(),
+        // Debugger branches: no debugger is attached, so they never branch.
+        "s_cbranch_cdbgsys" | "s_cbranch_cdbguser" | "s_cbranch_cdbgsys_or_user" | "s_cbranch_cdbgsys_and_user" => {
+            return Ok(Flow::Next);
+        }
         "s_nop" | "s_waitcnt" | "s_barrier" | "s_sendmsg" | "s_inst_prefetch" | "s_code_end"
         | "s_setprio" | "s_sleep" | "s_icache_inv" | "s_ttracedata" | "s_dcache_inv" => {
             return Ok(Flow::Next);
@@ -603,6 +623,35 @@ fn salu<B: Reading>(
         }
         _ => {}
     }
+    if let Some(rest) = name.strip_prefix("s_movrel") {
+        // SGPR[D (+M0)] = SGPR[S0 (+M0)] (guide 12.3). Indexing out of the SGPR range
+        // is illegal (guide 3.6.1), so it is refused rather than given a meaning.
+        let Some(m0) = w.m0().konst() else {
+            return unsupported(format!("{name} with a symbolic M0"));
+        };
+        let m0 = m0 as usize;
+        let Some(Operand::Scalar { code: s0, .. }) = src.first() else {
+            return unsupported(format!("{name} source"));
+        };
+        let d = d.unwrap() as usize;
+        let s0 = *s0 as usize;
+        let (n, so, dof) = match rest {
+            "s_b32" => (1, m0, 0),
+            "s_b64" => (2, m0, 0),
+            "d_b32" => (1, 0, m0),
+            "d_b64" => (2, 0, m0),
+            "sd_2_b32" => (1, m0 & 0x3ff, m0 >> 16 & 0x3ff),
+            _ => return unsupported(name),
+        };
+        let (from, to) = (s0 + so, d + dof);
+        let legal = |base: usize, at: usize| if base < 106 { at + n <= 106 } else { at + n <= 128 };
+        if !legal(s0, from) || !legal(d, to) {
+            return unsupported(format!("{name}: index out of the SGPR range"));
+        }
+        let v = w.s_n(from as u8, n as u32)?;
+        w.set_s(to as u8, &v)?;
+        return Ok(Flow::Next);
+    }
     if let Some(op) = name
         .strip_suffix("_saveexec_b32")
         .or(name.strip_suffix("_saveexec_b64"))
@@ -760,6 +809,7 @@ pub fn run_ext(
     ext: &mut dyn Ext<C>,
 ) -> Result<usize, RunError> {
     let mut cache: BTreeMap<u64, Instruction> = BTreeMap::new();
+    let mut imm_of: BTreeMap<u64, u16> = BTreeMap::new();
     for n in 0..max_steps {
         let pc = w.pc;
         let inst = match cache.get(&pc) {
@@ -772,14 +822,36 @@ pub fn run_ext(
                         why: "pc outside the code".into(),
                     });
                 }
-                let list = gfx10::decode(&code[off as usize..]).map_err(|e| RunError::Decode {
-                    pc,
-                    why: e.to_string(),
-                })?;
-                for mut i in list {
-                    let at = pc + i.offset as u64;
-                    i.offset += off as usize;
-                    cache.entry(at).or_insert(i);
+                match gfx10::decode(&code[off as usize..]) {
+                    Ok(list) => {
+                        for mut i in list {
+                            let at = pc + i.offset as u64;
+                            i.offset += off as usize;
+                            cache.entry(at).or_insert(i);
+                        }
+                    }
+                    // larp's decoder follows control flow and refuses a branch that
+                    // leaves the slice (a target only a run-time path reaches from
+                    // here): decode this one instruction, a SOPP branch with its
+                    // offset zeroed and the real one kept aside.
+                    Err(e) => {
+                        let bad = || RunError::Decode { pc, why: e.to_string() };
+                        let mut words: Vec<u32> = code[off as usize..]
+                            .chunks_exact(4)
+                            .take(6)
+                            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                            .collect();
+                        let w0 = *words.first().ok_or_else(bad)?;
+                        if w0 >> 23 == 0x17F {
+                            imm_of.insert(pc, w0 as u16);
+                            words = vec![w0 & 0xffff_0000];
+                        }
+                        words.push(0xBF81_0000);
+                        let bytes: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        let i = gfx10::decode(&bytes).ok().and_then(|l| l.into_iter().find(|i| i.offset == 0));
+                        let i = i.ok_or_else(bad)?;
+                        cache.insert(pc, Instruction { offset: off as usize, ..i });
+                    }
                 }
                 match cache.get(&pc) {
                     Some(i) => i.clone(),
@@ -792,7 +864,7 @@ pub fn run_ext(
                 }
             }
         };
-        match step_ext(w, &inst, ext) {
+        match step_impl(w, &inst, ext, imm_of.get(&pc).copied()) {
             Ok(Flow::End) => return Ok(n + 1),
             Ok(_) => {}
             Err(why) => return Err(RunError::Unsupported { pc, why }),
