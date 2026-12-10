@@ -441,20 +441,7 @@ fn chosen(
     file: Option<(&str, Result<String, String>)>,
 ) -> Result<Option<Route>, String> {
     let route = route.map(str::trim).filter(|r| !r.is_empty());
-    let from_file = match file {
-        None => None,
-        Some((name, text)) => {
-            let text = text.map_err(|e| format!("LARP_BENCH_SCENE_FILE {name} not read: {e}"))?;
-            let stem = std::path::Path::new(name)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("scene");
-            Some(
-                scene::parse_file(&text, stem)
-                    .map_err(|e| format!("LARP_BENCH_SCENE_FILE {name}: {e}"))?,
-            )
-        }
-    };
+    let from_file = file_scenes(file)?;
     let Some(route) = route else {
         return match from_file {
             None => Ok(None),
@@ -486,6 +473,22 @@ fn chosen(
             builtin_names().join(", ")
         )
     })
+}
+
+/// The scenes of `LARP_BENCH_SCENE_FILE` (its name and text, or why it
+/// could not be read), none when it is not set.
+fn file_scenes(file: Option<(&str, Result<String, String>)>) -> Result<Option<Vec<Scene>>, String> {
+    let Some((name, text)) = file else {
+        return Ok(None);
+    };
+    let text = text.map_err(|e| format!("LARP_BENCH_SCENE_FILE {name} not read: {e}"))?;
+    let stem = std::path::Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("scene");
+    scene::parse_file(&text, stem)
+        .map(Some)
+        .map_err(|e| format!("LARP_BENCH_SCENE_FILE {name}: {e}"))
 }
 
 /// The route named by `LARP_BENCH_ROUTE` alone.
@@ -1467,8 +1470,22 @@ impl Driver {
             }
             Phase::Return(since) => {
                 if benchmark::returned(since)? {
-                    DONE.store(true, Relaxed);
-                    Phase::Stopped
+                    match benchmark::next() {
+                        Some(next) => {
+                            set_route(Route::Fly(next));
+                            SETUP_BEGAN.store(false, Relaxed);
+                            CAMERA.store(-1, Relaxed);
+                            HIDDEN.store(false, Relaxed);
+                            FOCUSED.store(false, Relaxed);
+                            *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            self.started = false;
+                            Phase::Settle(Instant::now())
+                        }
+                        None => {
+                            DONE.store(true, Relaxed);
+                            Phase::Stopped
+                        }
+                    }
                 } else {
                     Phase::Return(since)
                 }
@@ -2009,23 +2026,41 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
         .ok()
         .map(|p| p.trim().to_owned())
         .filter(|p| !p.is_empty());
-    let route = match chosen(
-        std::env::var("LARP_BENCH_ROUTE").ok().as_deref(),
-        file.as_deref()
-            .map(|p| (p, std::fs::read_to_string(p).map_err(|e| e.to_string()))),
-    ) {
-        Ok(Some(route)) => (route, benchmark::Start::Route),
-        Ok(None) => match benchmark::at_start() {
-            Ok(Some(asked)) => asked,
+    let read = file.as_deref()
+        .map(|p| (p, std::fs::read_to_string(p).map_err(|e| e.to_string())));
+    let route_named = std::env::var("LARP_BENCH_ROUTE").ok().filter(|r| !r.trim().is_empty());
+    let mut playlist = Vec::new();
+    let route = if route_named.is_none() && benchmark::named() {
+        // The scene file holds the benchmark's scenes.
+        match file_scenes(read).and_then(|s| benchmark::at_start(&s.unwrap_or_default())) {
+            Ok(Some((route, start, rest))) => {
+                playlist = rest;
+                (route, start)
+            }
             Ok(None) => return,
             Err(why) => {
                 tracing::warn!("benchmark: off: {why}");
                 return;
             }
-        },
-        Err(why) => {
-            tracing::warn!("bench route: off: {why}");
-            return;
+        }
+    } else {
+        match chosen(route_named.as_deref(), read) {
+            Ok(Some(route)) => (route, benchmark::Start::Route),
+            Ok(None) => match benchmark::at_start(&[]) {
+                Ok(Some((route, start, rest))) => {
+                    playlist = rest;
+                    (route, start)
+                }
+                Ok(None) => return,
+                Err(why) => {
+                    tracing::warn!("benchmark: off: {why}");
+                    return;
+                }
+            },
+            Err(why) => {
+                tracing::warn!("bench route: off: {why}");
+                return;
+            }
         }
     };
     let (route, start) = route;
@@ -2046,6 +2081,13 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     let mut extra = extra_natives(&route);
     if start != benchmark::Start::Route {
         extra.extend_from_slice(benchmark::NATIVES);
+    }
+    for s in &playlist {
+        for n in extra_natives(&Route::Fly(s.clone())) {
+            if !extra.iter().any(|e| e.name == n.name) {
+                extra.push(n);
+            }
+        }
     }
     for n in ALL.iter().chain(&extra) {
         if n.rva + 0x100 > size {
@@ -2084,6 +2126,14 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
             s.about
         );
     }
+    if !playlist.is_empty() {
+        tracing::info!(
+            "benchmark: playlist of {}: {}",
+            playlist.len() + 1,
+            std::iter::once(name.as_str()).chain(playlist.iter().map(|s| s.name.as_str())).collect::<Vec<_>>().join(", ")
+        );
+    }
+    benchmark::queue(playlist);
     set_route(route);
     BASE.store(base, Relaxed);
     SIZE.store(size, Relaxed);

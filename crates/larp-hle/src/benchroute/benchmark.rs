@@ -7,7 +7,11 @@
 //! `LARP_BENCHMARK=<route>` (one run once the player is in the world; with
 //! `LARP_BENCH_SEED` the world's randomness is pinned from the first frame,
 //! so runs started that way are the ones to compare). `LARP_BENCHMARK=off`
-//! takes it out of the menu and hooks nothing.
+//! takes it out of the menu and hooks nothing. `LARP_BENCHMARK=a,b,c` runs
+//! a playlist, one run after another in the same session, and a name may be
+//! a scene of `LARP_BENCH_SCENE_FILE` (unless `LARP_BENCH_ROUTE` is set,
+//! which makes the file a lapping route's). `LARP_BENCHMARK_SHOTS=<s,...>`
+//! asks for a picture (`LARP_CAPTURE`) at those seconds of each flight.
 //!
 //! A run: the route's setup as any route's (its time paused, its weather
 //! held, no wanted level, the ground at its start streamed in), the path
@@ -23,7 +27,7 @@
 //! is asked for the hook only reads a flag.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -91,6 +95,16 @@ static FROM_MENU: AtomicBool = AtomicBool::new(false);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 /// The settings in force when asked for (the menu's labels and values).
 static SETTINGS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// The playlist's runs still to come (`LARP_BENCHMARK=a,b,c`), in order.
+static QUEUE: Mutex<Vec<Scene>> = Mutex::new(Vec::new());
+/// Runs measured from the start's playlist.
+static RUNS: AtomicU32 = AtomicU32::new(0);
+/// The playlist's length.
+static PLAYLIST: AtomicU32 = AtomicU32::new(1);
+/// The last run ended cancelled or stopped: the playlist ends with it.
+static BROKEN: AtomicBool = AtomicBool::new(false);
+/// The flight's shots taken so far (`LARP_BENCHMARK_SHOTS`).
+static SHOTS_TAKEN: AtomicU32 = AtomicU32::new(0);
 /// The world as it was before the run.
 static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
 
@@ -126,21 +140,101 @@ pub fn measure_s() -> f32 {
 const RETURN_WAIT: Duration = Duration::from_secs(20);
 
 /// `LARP_BENCHMARK`, read at install: the menu's benchmark (unset), a run
-/// at the start (a route's name) or nothing (`off`).
-pub(super) fn at_start() -> Result<Option<(Route, Start)>, String> {
+/// or a playlist of runs at the start (route names, from `scenes` (the
+/// scene file's) or the built-ins), or nothing (`off`). The playlist's
+/// runs after the first are the third value.
+pub(super) fn at_start(scenes: &[Scene]) -> Result<Option<(Route, Start, Vec<Scene>)>, String> {
     let value = std::env::var("LARP_BENCHMARK").unwrap_or_default();
-    at_start_from(value.trim())
+    at_start_from(value.trim(), scenes)
 }
 
-fn at_start_from(value: &str) -> Result<Option<(Route, Start)>, String> {
+/// Whether `LARP_BENCHMARK` names routes to run at the start.
+pub(super) fn named() -> bool {
+    let value = std::env::var("LARP_BENCHMARK").unwrap_or_default();
+    !matches!(value.trim().to_ascii_lowercase().as_str(), "" | "off" | "0" | "false" | "no")
+}
+
+fn at_start_from(value: &str, scenes: &[Scene]) -> Result<Option<(Route, Start, Vec<Scene>)>, String> {
     match value.to_ascii_lowercase().as_str() {
-        "off" | "0" | "false" | "no" => Ok(None),
-        "" => Ok(builtin(DEFAULT_ROUTE).map(|s| (Route::Fly(s), Start::Menu))),
-        _ if value.eq_ignore_ascii_case("scout") => Err("scout is not a benchmark route".into()),
-        _ => builtin(value)
-            .map(|s| Some((Route::Fly(s), Start::Benchmark)))
-            .ok_or_else(|| format!("LARP_BENCHMARK={value:?} is not a route (the routes are {})", flights().join(", "))),
+        "off" | "0" | "false" | "no" => return Ok(None),
+        "" => return Ok(builtin(DEFAULT_ROUTE).map(|s| (Route::Fly(s), Start::Menu, Vec::new()))),
+        _ => {}
     }
+    let mut runs = Vec::new();
+    for name in value.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if name.eq_ignore_ascii_case("scout") {
+            return Err("scout is not a benchmark route".into());
+        }
+        let scene = scenes
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+            .cloned()
+            .or_else(|| builtin(name))
+            .ok_or_else(|| {
+                let mut known: Vec<String> = scenes.iter().map(|s| s.name.clone()).collect();
+                known.extend(flights());
+                format!("LARP_BENCHMARK: {name:?} is not a route (the routes are {})", known.join(", "))
+            })?;
+        runs.push(scene);
+    }
+    if runs.is_empty() {
+        return Err(format!("LARP_BENCHMARK={value:?} names no route"));
+    }
+    let first = runs.remove(0);
+    Ok(Some((Route::Fly(first), Start::Benchmark, runs)))
+}
+
+/// The playlist's runs after the first (`at_start`'s third value), kept
+/// for when each run before them is done.
+pub(super) fn queue(rest: Vec<Scene>) {
+    PLAYLIST.store(rest.len() as u32 + 1, Relaxed);
+    *QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = rest;
+}
+
+/// A run is done and the player back: the playlist's next scene, set up
+/// as a run, or none (the playlist is over, or broken off).
+pub(super) fn next() -> Option<Scene> {
+    let total = PLAYLIST.load(Relaxed);
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if BROKEN.load(Relaxed) {
+        if !queue.is_empty() {
+            tracing::warn!("benchmark: playlist broken off; {} runs not run", queue.len());
+            queue.clear();
+        }
+        return None;
+    }
+    if queue.is_empty() {
+        if total > 1 {
+            tracing::info!("benchmark: playlist done ({total} runs)");
+        }
+        return None;
+    }
+    let scene = queue.remove(0);
+    let k = total - queue.len() as u32;
+    drop(queue);
+    STAGE.store(PREPARING, Relaxed);
+    ACTIVE.store(true, Relaxed);
+    larp_gpu::benchrec::close();
+    larp_gpu::benchrec::status(Some(&larp_core::i18n::format("bench.status.preparing", &[&scene.name])));
+    tracing::info!("benchmark: playlist: {} next ({k} of {total})", scene.name);
+    Some(scene)
+}
+
+/// `LARP_BENCHMARK_SHOTS`: seconds of each flight a picture is asked for
+/// at (`LARP_CAPTURE`'s on-demand frame), in order.
+fn shots() -> &'static [f32] {
+    static SHOTS: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    SHOTS.get_or_init(|| parse_shots(&std::env::var("LARP_BENCHMARK_SHOTS").unwrap_or_default()))
+}
+
+fn parse_shots(value: &str) -> Vec<f32> {
+    let mut v: Vec<f32> = value
+        .split(',')
+        .filter_map(|s| s.trim().parse::<f32>().ok())
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .collect();
+    v.sort_by(f32::total_cmp);
+    v
 }
 
 /// The routes a benchmark flies: the built-ins but `scout`.
@@ -229,7 +323,11 @@ pub fn cancel() {
 /// The settling time before a run's setup: short when asked from the
 /// menu (the player has long been in the world).
 pub(super) fn settle() -> Duration {
-    if ACTIVE.load(Relaxed) && FROM_MENU.load(Relaxed) { Duration::from_secs(1) } else { SETTLE }
+    if ACTIVE.load(Relaxed) && (FROM_MENU.load(Relaxed) || RUNS.load(Relaxed) > 0) {
+        Duration::from_secs(1)
+    } else {
+        SETTLE
+    }
 }
 
 fn read_f32(cell: u64) -> f32 {
@@ -280,11 +378,24 @@ pub(super) fn flown(scene: &Scene, elapsed: f32) -> bool {
         return true;
     }
     let (warmup, measure) = (warmup_s(), measure_s());
+    let taken = SHOTS_TAKEN.load(Relaxed) as usize;
+    if let Some(&at) = shots().get(taken)
+        && elapsed >= at
+    {
+        SHOTS_TAKEN.store(taken as u32 + 1, Relaxed);
+        larp_gpu::capture::key();
+        tracing::info!(
+            presented_frame = larp_gpu::queue::presented(),
+            "benchmark: {}: shot {} at {elapsed:.2} s of the flight (asked for {at} s)",
+            scene.name,
+            taken + 1
+        );
+    }
     match STAGE.load(Relaxed) {
         PREPARING if elapsed >= warmup => {
             STAGE.store(MEASURING, Relaxed);
             larp_gpu::benchrec::status(None);
-            let from_start = !FROM_MENU.load(Relaxed);
+            let from_start = !FROM_MENU.load(Relaxed) && RUNS.fetch_add(1, Relaxed) == 0;
             let settings = std::mem::take(&mut *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()));
             let settings = if settings.is_empty() { crate::settings::snapshot() } else { settings };
             tracing::info!("benchmark: {}: measuring {measure} s from {elapsed:.1} s of the flight", scene.name);
@@ -378,6 +489,8 @@ fn give_back(s: &Saved) -> Step<()> {
 /// The run is over (`how`): idle again.
 fn end(how: &str) {
     tracing::info!("benchmark: {how}");
+    BROKEN.store(CANCEL.load(Relaxed) || how == "stopped", Relaxed);
+    SHOTS_TAKEN.store(0, Relaxed);
     *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     ACTIVE.store(false, Relaxed);
     FROM_MENU.store(false, Relaxed);
@@ -422,11 +535,36 @@ mod tests {
         let f = flights();
         assert!(f.iter().any(|n| n == "downtown"));
         assert!(!f.iter().any(|n| n == "scout"));
-        assert!(matches!(at_start_from(""), Ok(Some((Route::Fly(s), Start::Menu))) if s.name == DEFAULT_ROUTE));
-        assert!(matches!(at_start_from("off"), Ok(None)));
-        assert!(matches!(at_start_from("Shadows"), Ok(Some((Route::Fly(s), Start::Benchmark))) if s.name == "shadows"));
-        assert!(at_start_from("scout").is_err());
-        assert!(at_start_from("drive").unwrap_err().contains("downtown"));
+        assert!(matches!(at_start_from("", &[]), Ok(Some((Route::Fly(s), Start::Menu, _))) if s.name == DEFAULT_ROUTE));
+        assert!(matches!(at_start_from("off", &[]), Ok(None)));
+        assert!(matches!(at_start_from("Shadows", &[]), Ok(Some((Route::Fly(s), Start::Benchmark, rest))) if s.name == "shadows" && rest.is_empty()));
+        assert!(at_start_from("scout", &[]).is_err());
+        assert!(at_start_from("drive", &[]).unwrap_err().contains("downtown"));
+    }
+
+    #[test]
+    fn a_playlist_runs_scene_file_scenes_and_built_ins_in_order() {
+        let file = "[storm_walk]\nclock = 15:00\nweather = am_thunder_storm\ncamera = path\nheights = ground, 0\nlook = heading 80\nclosed = false\nwaypoint = 2002, 380, 1.7, 1.8\nwaypoint = 2022, 500, 1.7, 1.8\n\n[shadows]\nclock = 07:00\nweather = fog\ncamera = path\nheights = ground, 0\nlook = heading 80\nclosed = false\nwaypoint = 2002, 380, 1.7, 1.8\nwaypoint = 2022, 500, 1.7, 1.8\n";
+        let scenes = super::super::scene::parse_file(file, "library").unwrap();
+        let Ok(Some((Route::Fly(first), Start::Benchmark, rest))) =
+            at_start_from(" Storm_Walk , downtown,shadows ,", &scenes)
+        else {
+            panic!("a playlist of three")
+        };
+        assert_eq!(first.name, "storm_walk");
+        assert_eq!(rest.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["downtown", "shadows"]);
+        // The file's scene of a built-in's name takes its place.
+        assert_eq!(rest[1].weather, "fog");
+        let err = at_start_from("storm_walk,nowhere", &scenes).unwrap_err();
+        assert!(err.contains("nowhere") && err.contains("storm_walk") && err.contains("downtown"), "{err}");
+        assert!(at_start_from("downtown,scout", &scenes).is_err());
+        assert!(at_start_from(" , ", &scenes).is_err());
+    }
+
+    #[test]
+    fn shots_are_seconds_in_order() {
+        assert_eq!(parse_shots("40, 12.5,x,-1, 20"), [12.5, 20.0, 40.0]);
+        assert!(parse_shots("").is_empty());
     }
 
     #[test]
