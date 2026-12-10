@@ -1433,6 +1433,8 @@ fn reference_first(op: &Op) -> bool {
             | Op::Fma
             | Op::Bfe { .. }
             | Op::FirstBit { .. }
+            | Op::Barrier
+            | Op::Kill
     )
 }
 
