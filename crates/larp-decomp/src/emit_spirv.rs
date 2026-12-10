@@ -1588,7 +1588,8 @@ impl<'f> SpirvEmitter<'f> {
     }
 
 
-    /// Exact f32 → f16 bits, round toward zero (NaN → 0x7fff | sign, the canonical NaN;
+    /// Exact f32 → f16 bits, round toward zero, as D3D12's legacy f32tof16 on NVIDIA (G5:
+    /// NaN → 0x7fff of either sign, ±inf kept,
     /// finite overflow → ±65504; below the smallest f16 denormal → ±0).
     fn f32_to_f16_rtz(&mut self, x: Id) -> Result<Id> {
         let (u, b) = (self.t.u32_, self.t.bool_);
@@ -1632,9 +1633,12 @@ impl<'f> SpirvEmitter<'f> {
         let z = k(self, 0);
         let is_inf = self.i(o::I_EQUAL, b, &[m, z])?;
         let (inf, nan) = (k(self, 0x7C00), k(self, 0x7FFF));
-        let sp = self.sel(u, is_inf, inf, nan)?;
-        let mag = self.sel(u, special, sp, mag)?;
-        self.i(o::BITWISE_OR, u, &[sign, mag])
+        let mag = self.sel(u, special, inf, mag)?;
+        let r = self.i(o::BITWISE_OR, u, &[sign, mag])?;
+        // NaN → 0x7fff whatever its sign (windy D3D12, G5: 996 NaN inputs, both signs).
+        let not_inf = self.i(o::LOGICAL_NOT, b, &[is_inf])?;
+        let is_nan = self.i(o::LOGICAL_AND, b, &[special, not_inf])?;
+        self.sel(u, is_nan, nan, r)
     }
 
     /// For a lane permutation: the source lane, whether it is valid (in range, and
