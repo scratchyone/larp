@@ -68,7 +68,8 @@ fn spec_differential() {
             found.push((h, raw));
         }
     }
-    let passes = super::shader_opt() | super::bitcode::opt::ROOT_CBV;
+    let drop: u64 = std::env::var("SPEC_DROP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let passes = (super::shader_opt() | super::bitcode::opt::ROOT_CBV) & !drop;
     let (mut programs, mut runs, mut differ, unfinished) = (0, 0usize, 0usize, 0);
     for (h, raw) in found {
         let Ok(plain) = super::with_shader_opt(passes, || super::translate(raw)) else {
