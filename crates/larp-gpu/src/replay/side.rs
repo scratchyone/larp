@@ -33,6 +33,9 @@ pub(crate) enum Side {
     HeapRegions = 44,
     HeapFlipped = 45,
     TitleView = 46,
+    StreamedReleased = 47,
+    WcReserved = 48,
+    WcBorrowed = 49,
     // Ray-tracing structures (`crate::bvh`'s hooks, HOME-3145): 20 on, so
     // HOME-3048's kinds below 20 never meet them.
     RtHooked = 20,
@@ -570,6 +573,20 @@ fn play_heap(s: u16, rd: &mut Rd<'_>) -> Result<(), String> {
         s if s == Side::TitleView as u16 => {
             let (at, len, section, offset): (u64, u64, u64, u64) = (rd.v(), rd.v(), rd.v(), rd.v());
             crate::titleviews::title_memory_view(at as usize, len as usize, section as usize, offset);
+        }
+        s if s == Side::StreamedReleased as u16 => {
+            let (cpu, size, gpu, title, len, how): (u64, u64, u64, u64, u64, u64) = (rd.v(), rd.v(), rd.v(), rd.v(), rd.v(), rd.v());
+            let windows = crate::streamed::Windows { cpu: cpu as usize, size: size as usize, gpu: gpu as usize };
+            let how = if how == 0 { crate::streamed::Release::Chunk } else { crate::streamed::Release::InMap };
+            crate::streamed::released(windows, title as usize, len as usize, how);
+        }
+        s if s == Side::WcReserved as u16 => {
+            let (base, len, protect): (u64, u64, u64) = (rd.v(), rd.v(), rd.v());
+            crate::wcdemand::reserved(base as usize, len as usize, protect as u32);
+        }
+        s if s == Side::WcBorrowed as u16 => {
+            let (mem_flags, bind, memory, len): (u64, u64, u64, u64) = (rd.v(), rd.v(), rd.v(), rd.v());
+            crate::wcheap::created_borrowed(crate::wcheap::Resource { mem_flags: mem_flags as u16, bind: bind as u16, memory: memory as usize, len: len as usize });
         }
         _ => return Err(format!("unknown heap side call {s}")),
     }

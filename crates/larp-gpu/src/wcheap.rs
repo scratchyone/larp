@@ -398,6 +398,7 @@ pub fn create_ended(ok: bool) {
 /// the class it is registered at the return with count x stride, and its
 /// release is seen at `gbuf_release` ([`buffer_releasing`]).
 pub fn created_borrowed(resource: Resource) {
+    crate::replay::side::words(crate::replay::side::Side::WcBorrowed, &[u64::from(resource.mem_flags), u64::from(resource.bind), resource.memory as u64, resource.len as u64]);
     use crate::bufobj::Out;
     if !BORROWED_RELEASES.load(Relaxed)
         || resource.memory == 0

@@ -207,6 +207,7 @@ pub enum Release {
 /// back to the pager: what is final there stops being so. Called before
 /// the title's function runs, so before the range can be handed out again.
 pub fn released(windows: Windows, title: usize, size: usize, how: Release) {
+    crate::replay::side::words(crate::replay::side::Side::StreamedReleased, &[windows.cpu as u64, windows.size as u64, windows.gpu as u64, title as u64, size as u64, u64::from(matches!(how, Release::InMap))]);
     let _zone = larp_tracy::zone_fine!("streamed: released");
     // Textures the title placed there leave `crate::texevents`.
     crate::texevents::released(windows.bound(title), size.max(1));

@@ -74,6 +74,7 @@ pub fn on_demand(kind: u32, flags: u64, protect: u32) -> bool {
 /// The heap was reserved at `[base, base + len)`, its pages to be
 /// committed with the host protection `protect`.
 pub fn reserved(base: usize, len: usize, protect: u32) {
+    crate::replay::side::words(crate::replay::side::Side::WcReserved, &[base as u64, len as u64, u64::from(protect)]);
     PROTECT.store(protect as usize, Relaxed);
     RANGE[1].store(base + len, Relaxed);
     RANGE[0].store(base, Relaxed);
