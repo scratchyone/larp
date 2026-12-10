@@ -87,6 +87,8 @@ pub fn retarget(f: &Function, shared_lds: bool) -> Result<Retargeted, &'static s
                 Op::ReadLane | Op::WriteLane | Op::LaneId | Op::FirstActiveLane => c.other = true,
                 Op::Lanes(s) if half_local(s) => half_reads += usize::from(round == 0),
                 Op::Lanes(_) => c.other = true,
+                Op::DppWrites(s) if half_local(s) => half_reads += usize::from(round == 0),
+                Op::DppWrites(_) => c.other = true,
                 Op::Derivative { .. } | Op::QuadAny => half_reads += usize::from(round == 0),
                 Op::Load { space: Space::Lds, .. } if shared_lds => c.other = true,
                 Op::Machine(m) => {
