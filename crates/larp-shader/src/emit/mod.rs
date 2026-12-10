@@ -230,6 +230,8 @@ pub fn loop_report() -> bool {
 ///   non-speculative anticipable read-only SRV load hoisting, `select` branch
 ///   fact learning, `legacy_mul` constant-factor guard narrowing, and
 ///   dominator-tree late sinking).
+///   33554432 group barriers keep their UAV fence only where it orders a UAV
+///   access before them against one after them.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
