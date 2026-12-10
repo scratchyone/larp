@@ -6966,8 +6966,12 @@ mod tests {
         assert!(set_capture(hwnd, true));
         assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x79, 0));
         assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+        // `now()` counts from process start: let it pass the window first.
+        while super::super::now() < MENU_PENDING_MAX_US {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         MENU_PENDING_SINCE_US
-            .store(super::super::now().saturating_sub(MENU_PENDING_MAX_US), Ordering::Relaxed);
+            .store(super::super::now() - MENU_PENDING_MAX_US, Ordering::Relaxed);
         assert!(handle_window_message(hwnd, wm::WM_SETCURSOR, RAW, wm::HTCLIENT as isize));
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         assert!(owns_capture(RAW));
