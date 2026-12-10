@@ -1586,6 +1586,87 @@ impl<'f> SpirvEmitter<'f> {
                     None => w,
                 });
             }
+            Op::AlignBit { bytes } if s == Scalar::I32 => {
+                // ({a, b} >> shift) low 32 bits; shift = c & 31 (bits) or (c & 3) * 8 (bytes).
+                need(3)?;
+                self.rule(Rule::IArith);
+                let bytes = *bytes;
+                let u64_ = self.t.u64_;
+                each!(|me: &mut Self, e| {
+                    let hi = me.zext64(el(0, e))?;
+                    let lo = me.zext64(el(1, e))?;
+                    let k32 = me.k32(32);
+                    let hs = me.i(o::SHIFT_LEFT_LOGICAL, u64_, &[hi, k32])?;
+                    let v = me.i(o::BITWISE_OR, u64_, &[hs, lo])?;
+                    let sh = if bytes {
+                        let m3 = me.k32(3);
+                        let b3 = me.i(o::BITWISE_AND, t, &[el(2, e), m3])?;
+                        let k3 = me.k32(3);
+                        me.i(o::SHIFT_LEFT_LOGICAL, t, &[b3, k3])?
+                    } else {
+                        let m31 = me.k32(31);
+                        me.i(o::BITWISE_AND, t, &[el(2, e), m31])?
+                    };
+                    let r = me.i(o::SHIFT_RIGHT_LOGICAL, u64_, &[v, sh])?;
+                    me.i(o::U_CONVERT, t, &[r])
+                })
+            }
+            Op::BytePerm if s == Scalar::I32 => {
+                // v_perm_b32: byte i of the result by selector byte i of c over {a (bytes 4-7),
+                // b (bytes 0-3)}: 0-7 that byte, 8-11 the sign of byte 1/3/5/7 replicated,
+                // 12 zero, 13+ 0xff.
+                need(3)?;
+                self.rule(Rule::IArith);
+                let (u64_, b) = (self.t.u64_, self.t.bool_);
+                each!(|me: &mut Self, e| {
+                    let hi = me.zext64(el(0, e))?;
+                    let lo = me.zext64(el(1, e))?;
+                    let k32 = me.k32(32);
+                    let hs = me.i(o::SHIFT_LEFT_LOGICAL, u64_, &[hi, k32])?;
+                    let v = me.i(o::BITWISE_OR, u64_, &[hs, lo])?;
+                    let mut acc: Option<Id> = None;
+                    for i in 0..4u32 {
+                        let k = me.k32(8 * i);
+                        let s0 = me.i(o::SHIFT_RIGHT_LOGICAL, t, &[el(2, e), k])?;
+                        let ff = me.k32(0xFF);
+                        let sel = me.i(o::BITWISE_AND, t, &[s0, ff])?;
+                        let m7 = me.k32(7);
+                        let s7 = me.i(o::BITWISE_AND, t, &[sel, m7])?;
+                        let k3 = me.k32(3);
+                        let sh = me.i(o::SHIFT_LEFT_LOGICAL, t, &[s7, k3])?;
+                        let x = me.i(o::SHIFT_RIGHT_LOGICAL, u64_, &[v, sh])?;
+                        let x = me.i(o::U_CONVERT, t, &[x])?;
+                        let pick = me.i(o::BITWISE_AND, t, &[x, ff])?;
+                        // sign of byte 2*(sel-8)+1: bit 16*(sel & 3) + 15
+                        let k4 = me.k32(4);
+                        let s3 = me.i(o::BITWISE_AND, t, &[sel, k3])?;
+                        let sb = me.i(o::SHIFT_LEFT_LOGICAL, t, &[s3, k4])?;
+                        let k15 = me.k32(15);
+                        let bit = me.i(o::I_ADD, t, &[sb, k15])?;
+                        let y = me.i(o::SHIFT_RIGHT_LOGICAL, u64_, &[v, bit])?;
+                        let y = me.i(o::U_CONVERT, t, &[y])?;
+                        let one = me.k32(1);
+                        let y1 = me.i(o::BITWISE_AND, t, &[y, one])?;
+                        let neg = me.i(o::I_EQUAL, b, &[y1, one])?;
+                        let z = me.k32(0);
+                        let fill = me.sel(t, neg, ff, z)?;
+                        let k8 = me.k32(8);
+                        let k12 = me.k32(12);
+                        let lt8 = me.i(o::U_LESS_THAN, b, &[sel, k8])?;
+                        let lt12 = me.i(o::U_LESS_THAN, b, &[sel, k12])?;
+                        let is12 = me.i(o::I_EQUAL, b, &[sel, k12])?;
+                        let r = me.sel(t, is12, z, ff)?;
+                        let r = me.sel(t, lt12, fill, r)?;
+                        let r = me.sel(t, lt8, pick, r)?;
+                        let r = if i == 0 { r } else { me.i(o::SHIFT_LEFT_LOGICAL, t, &[r, k])? };
+                        acc = Some(match acc {
+                            None => r,
+                            Some(a) => me.i(o::BITWISE_OR, t, &[a, r])?,
+                        });
+                    }
+                    Ok(acc.unwrap())
+                })
+            }
             Op::Machine(m) => return Err(EmitError::Machine(m.name().unwrap_or("?").to_owned())),
             other => return Err(EmitError::Unsupported(crate::splice::op_name(other).chars().take(60).collect())),
         }

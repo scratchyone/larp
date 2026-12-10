@@ -92,10 +92,11 @@ fn main() {
     let dump = std::env::var("SPIRV_CENSUS_DUMP").ok();
     let limit = args.iter().position(|a| a == "--limit").map(|k| args[k + 1].parse().unwrap()).unwrap_or(usize::MAX);
     let mut done = 0;
+    let only: Option<Vec<usize>> = args.iter().position(|a| a == "--only").map(|k| args[k + 1].split(',').map(|x| x.parse().unwrap()).collect());
     larp_shader::emit::set_host_max_wave(32);
     println!("index\tref_dxil\tlift\tmachine_ops\temit\tspv_insts\tblocks\tphis\tno_contraction\tsubgroup_ops\tpointer_accesses\tms\twhy");
     for (i, c) in containers(path).iter().enumerate() {
-        if i % every != 0 {
+        if only.as_ref().map_or(i % every != 0, |o| !o.contains(&i)) {
             continue;
         }
         if let Some(r) = std::panic::catch_unwind(|| row(i, c, dump.as_deref())).unwrap_or_else(|_| Some(format!("{i}\t\tpanic"))) {
