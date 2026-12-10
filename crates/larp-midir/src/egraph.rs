@@ -172,37 +172,81 @@ struct Region<'a> {
     code: &'a [u32],
 }
 
+/// Facts about every pure scalar value of `f`, from the e-graph's analysis
+/// alone (no rewrites) over the whole function: values from other regions
+/// come into a region as leaves, and these are their facts.
+fn global_facts(f: &Func) -> HashMap<u32, eg::Fact> {
+    let mut g: eg::EG = egg::EGraph::new(eg::An::default());
+    let mut id_of: HashMap<u32, egg::Id> = HashMap::new();
+    let mut leaf_n = 0u32;
+    let mut out = HashMap::new();
+    for i in f.walk() {
+        let Some((ty, k)) = kind(f, i) else { continue };
+        let mut ids = Vec::new();
+        let mut ok = true;
+        for a in Func::args(&f.insts[i as usize].op) {
+            let Some(at) = arg_ty(f, a) else {
+                ok = false;
+                break;
+            };
+            let id = match a {
+                Arg::I(x) if id_of.contains_key(&x) => id_of[&x],
+                Arg::C(c) if const_bits(f, c, at).is_some() => g.add(eg::konst(at, const_bits(f, c, at).unwrap_or(0))),
+                _ => {
+                    leaf_n += 1;
+                    g.add(eg::L { op: egg::Symbol::from(eg::sym(&Kind::Leaf(leaf_n), at)), args: vec![] })
+                }
+            };
+            ids.push(id);
+        }
+        if !ok {
+            continue;
+        }
+        let id = g.add(eg::L { op: egg::Symbol::from(eg::sym(&k, ty)), args: ids });
+        id_of.insert(i, id);
+    }
+    g.rebuild();
+    for (i, id) in id_of {
+        let fa = g[id].data.facts;
+        if fa != eg::Fact::default() {
+            out.insert(i, fa);
+        }
+    }
+    out
+}
+
 /// Runs the superoptimiser over every region of `f`.
 pub fn run(f: &mut Func, cfg: &eg::Config) -> Stats {
     let mut st = Stats::default();
     let users = users(f);
+    let gf = global_facts(f);
     let mut repl: HashMap<u32, Arg> = HashMap::new();
     let mut body = std::mem::take(&mut f.body);
-    walk(f, &mut body, cfg, &users, &mut repl, &mut st);
+    walk(f, &mut body, cfg, &users, &gf, &mut repl, &mut st);
     f.body = body;
     crate::passes::apply(f, &repl);
     st
 }
 
-fn walk(f: &mut Func, nodes: &mut [Node], cfg: &eg::Config, users: &HashMap<u32, (Vec<u32>, bool)>, repl: &mut HashMap<u32, Arg>, st: &mut Stats) {
+fn walk(f: &mut Func, nodes: &mut [Node], cfg: &eg::Config, users: &HashMap<u32, (Vec<u32>, bool)>, gf: &HashMap<u32, eg::Fact>, repl: &mut HashMap<u32, Arg>, st: &mut Stats) {
     for n in nodes.iter_mut() {
         match n {
             Node::Code(code) => {
-                if let Some(new) = region(f, &Region { code }, cfg, users, repl, st) {
+                if let Some(new) = region(f, &Region { code }, cfg, users, gf, repl, st) {
                     *code = new;
                 }
             }
             Node::If { then, els, .. } => {
-                walk(f, then, cfg, users, repl, st);
-                walk(f, els, cfg, users, repl, st);
+                walk(f, then, cfg, users, gf, repl, st);
+                walk(f, els, cfg, users, gf, repl, st);
             }
-            Node::Loop { body } => walk(f, body, cfg, users, repl, st),
+            Node::Loop { body } => walk(f, body, cfg, users, gf, repl, st),
             _ => {}
         }
     }
 }
 
-fn region(f: &mut Func, r: &Region<'_>, cfg: &eg::Config, users: &HashMap<u32, (Vec<u32>, bool)>, repl: &mut HashMap<u32, Arg>, st: &mut Stats) -> Option<Vec<u32>> {
+fn region(f: &mut Func, r: &Region<'_>, cfg: &eg::Config, users: &HashMap<u32, (Vec<u32>, bool)>, gf: &HashMap<u32, eg::Fact>, repl: &mut HashMap<u32, Arg>, st: &mut Stats) -> Option<Vec<u32>> {
     // the region's pure instructions, as DAG nodes
     let mut dag = ExprDag::default();
     let mut node_of: HashMap<u32, usize> = HashMap::new();
@@ -259,7 +303,15 @@ fn region(f: &mut Func, r: &Region<'_>, cfg: &eg::Config, users: &HashMap<u32, (
     }
     dag.roots = roots.iter().map(|i| node_of[i]).collect();
     let before = dag.op_count();
-    let (out, rep) = eg::optimize(&dag, &HashMap::new(), cfg);
+    let mut lf: HashMap<u32, eg::Fact> = HashMap::new();
+    for (n, a) in leaves.iter().enumerate() {
+        if let Arg::I(x) = a
+            && let Some(&fa) = gf.get(x)
+        {
+            lf.insert(n as u32, fa);
+        }
+    }
+    let (out, rep) = eg::optimize(&dag, &lf, cfg);
     if !rep.stop.contains("Saturated") {
         st.stopped_early += 1;
     }
