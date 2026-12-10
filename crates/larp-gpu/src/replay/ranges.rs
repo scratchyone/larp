@@ -389,7 +389,8 @@ mod os {
 
     /// Reserves `r` exactly where it is; whether it was had there.
     pub(super) fn reserve(r: Range) -> bool {
-        use windows_sys::Win32::System::Memory::MEM_WRITE_WATCH;
+        /// `MEM_WRITE_WATCH` (windows-sys does not name it).
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
         let kind = if r.watch { MEM_RESERVE | MEM_WRITE_WATCH } else { MEM_RESERVE };
         // SAFETY: a reservation at a fixed address; nothing is touched.
         let at = unsafe { VirtualAlloc(r.start as *const _, r.len, kind, PAGE_NOACCESS) };
