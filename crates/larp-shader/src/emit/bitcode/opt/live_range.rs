@@ -61,7 +61,7 @@ impl Module {
     }
 
     /// The most values (by [`Module::value_weight`]) live at once.
-    fn live_peak(&self) -> u32 {
+    pub(crate) fn live_peak(&self) -> u32 {
         let (_, _, _, order, _) = self.natural_loops();
         let mut placed = vec![usize::MAX; self.insts.len()];
         for &b in &order {

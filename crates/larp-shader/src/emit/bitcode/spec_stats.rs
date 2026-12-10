@@ -34,6 +34,7 @@ impl Module {
                 }
             }
         }
+        s.peak = self.live_peak();
         s
     }
 
