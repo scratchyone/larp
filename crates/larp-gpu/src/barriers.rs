@@ -1483,6 +1483,12 @@ pub(crate) enum Wait {
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
+    /// Before the index program of a mesh dispatch drawn split
+    /// (`crate::meshsplit`), as [`Wait::ClampBefore`]: earlier writes before
+    /// its compute read of title memory.
+    SplitBefore,
+    /// After the index program, before the draw fetches its indices.
+    SplitAfter,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -1520,6 +1526,14 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
+            Wait::SplitBefore => Global {
+                sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+            },
+            Wait::SplitAfter => Global {
+                sync: [SYNC_COMPUTE_SHADING, windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32],
+                access: [ACCESS_UNORDERED_ACCESS, windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32],
+            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -1533,6 +1547,8 @@ impl Wait {
         match self {
             Wait::ClampBefore => "before a clamp",
             Wait::ClampAfter => "after a clamp",
+            Wait::SplitBefore => "before a split mesh dispatch's index program",
+            Wait::SplitAfter => "after a split mesh dispatch's index program",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1543,7 +1559,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
-            Wait::ClampBefore | Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
+            Wait::ClampBefore | Wait::ClampAfter | Wait::SplitBefore | Wait::SplitAfter => stats::SITE_CLAMP_AFTER,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
@@ -1570,7 +1586,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    if crate::perf_flags::opt_barriers() && matches!(wait, Wait::ClampBefore | Wait::CopyBefore) {
+    if crate::perf_flags::opt_barriers() && matches!(wait, Wait::ClampBefore | Wait::SplitBefore | Wait::CopyBefore) {
         let mut gs = vec![g];
         list.filter_redundant_globals(&mut gs);
         if !gs.is_empty() {
@@ -1583,6 +1599,12 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
             list.record_globals(&[g]);
         }
     }
+}
+
+/// Records the global barrier of `wait` into `list7` alone (no list notes), for tests.
+#[cfg(test)]
+pub(crate) fn record_wait(list7: &ID3D12GraphicsCommandList7, wait: Wait) {
+    record(list7, &[wait.global()], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture

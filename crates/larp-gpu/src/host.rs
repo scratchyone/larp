@@ -3854,6 +3854,9 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// Device-local buffer of the index places of mesh dispatches drawn
+    /// split (`crate::meshsplit`), grown as [`Self::indirect_args`] is.
+    split_indices: Mutex<Option<(ID3D12Resource, u64)>>,
     /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
@@ -5305,6 +5308,9 @@ struct Deferred {
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
+    /// The bytes of the split index buffer this recording's index places
+    /// took, from its start ([`HostList::split_index_place`]).
+    split_used: u64,
     /// Buffer objects (`crate::bufobj`) the list used while a write lock
     /// on them was open, each once: their bytes go up at its submission.
     open_uses: Vec<std::sync::Arc<crate::bufobj::Object>>,
@@ -5433,6 +5439,7 @@ impl Deferred {
             readback_backs,
             budget_zeroed,
             indirect_used,
+            split_used,
             open_uses,
             at_close,
             #[cfg(feature = "diagnostics")]
@@ -5463,6 +5470,7 @@ impl Deferred {
         readback_backs.reuse();
         *budget_zeroed = false;
         *indirect_used = 0;
+        *split_used = 0;
         open_uses.reuse();
         at_close.reuse();
         #[cfg(feature = "diagnostics")]
@@ -8812,6 +8820,7 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                split_indices: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
@@ -15263,6 +15272,44 @@ impl HostList {
             self.keep(&old_buf);
         }
         Some(buffer)
+    }
+
+    /// A place of `size` bytes (a multiple of 256) for the indices of a
+    /// mesh dispatch drawn split (`crate::meshsplit`): in the list's split
+    /// index buffer, from where the last place of this recording ended, in
+    /// a bigger buffer when the one in use is full (the old one is kept until
+    /// the list is reset). Like the clamps' places, no two places of a
+    /// recording overlap, so an index program's writes never land where an
+    /// earlier draw of the list fetches. The buffer and the offset.
+    pub(crate) fn split_index_place(&self, size: u64) -> Option<(ID3D12Resource, u64)> {
+        let at = self.deferred().split_used;
+        let end = at.checked_add(size)?;
+        let mut slot = self.split_indices.lock().unwrap_or_else(|e| e.into_inner());
+        let buffer = match &*slot {
+            Some((buffer, cap)) if *cap >= end => buffer.clone(),
+            _ => {
+                let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
+                let alloc = prev.saturating_mul(2).max(end).max(1 << 20).next_multiple_of(64 << 10);
+                let host = host()?;
+                let buffer = crate::heaps::buffer(
+                    &host.device,
+                    crate::heaps::Kind::Card,
+                    Pool::Bind,
+                    alloc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                )
+                .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
+                name(&buffer, || format!("split mesh indices {alloc:#x}"));
+                if let Some((old, _)) = slot.replace((buffer.clone(), alloc)) {
+                    self.keep(&old);
+                }
+                buffer
+            }
+        };
+        drop(slot);
+        self.deferred().split_used = end;
+        Some((buffer, at))
     }
 
     /// A place of `size` bytes in the list's indirect scratch buffer
@@ -22459,6 +22506,7 @@ pub(crate) mod pix_test_support {
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),
+            split_indices: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
             repeat: std::sync::atomic::AtomicU8::new(0),

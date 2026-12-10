@@ -126,6 +126,7 @@ pub mod shader_replace;
 mod ser;
 pub mod sharpen;
 mod memory;
+mod meshsplit;
 mod shadow;
 mod safecopy;
 mod staging;

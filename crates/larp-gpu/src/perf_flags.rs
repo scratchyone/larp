@@ -209,6 +209,26 @@ pub(crate) fn opt_draw_batch_draws() -> bool {
     opt_draw_batch() && env_bool(&ON, "LARP_OPT_DRAW_BATCH_DRAWS", "draw batching covers DrawInstanced/DrawIndexedInstanced")
 }
 
+/// `LARP_MESH_AS_VS=1`: a mesh pipeline whose mesh program splits into a
+/// vertex program and an index program (`larp_shader::emit::translate_mesh_split`)
+/// draws its mesh dispatches as an index dispatch and an indexed draw
+/// (`crate::meshsplit`).
+#[inline]
+pub(crate) fn mesh_as_vs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    opt_in(&ON, "LARP_MESH_AS_VS", "mesh dispatches drawn as vertex-split indexed draws")
+}
+
+/// `LARP_MESH_NULL_PS=1` (diagnostic, never for play): mesh pipelines, and
+/// their vertex-split twins, are made without their pixel stage and with
+/// every target's writes off, so a capture times the geometry stage and the
+/// rasterizer alone.
+#[inline]
+pub(crate) fn mesh_null_ps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    opt_in(&ON, "LARP_MESH_NULL_PS", "DIAGNOSTIC: mesh pipelines without their pixel stage")
+}
+
 #[inline]
 fn opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {

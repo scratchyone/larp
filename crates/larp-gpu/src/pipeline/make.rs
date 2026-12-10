@@ -4456,6 +4456,7 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             cuts: Default::default(),
+            splits: Default::default(),
             legacy_host: OnceLock::new(),
             legacy_quad_host: OnceLock::new(),
             legacy_translated: OnceLock::new(),
@@ -4526,6 +4527,7 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             cuts: Default::default(),
+            splits: Default::default(),
             legacy_host: OnceLock::new(),
             legacy_quad_host: OnceLock::new(),
             legacy_translated: OnceLock::new(),
@@ -6198,6 +6200,7 @@ mod ready_cache_tests {
             quad_stage: false,
             card_name: OnceLock::new(),
             group_base: None,
+            mesh_split: None,
         })
     }
 

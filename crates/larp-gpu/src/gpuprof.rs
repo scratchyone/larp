@@ -71,6 +71,23 @@ static OPEN: AtomicU64 = AtomicU64::new(0);
 /// Marks no timestamp was left for.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// `LARP_GPU_PROFILE_BY_PASS=1` (diagnostic): a capture marks draws by
+/// their targets and kind (mesh or not) alone, not by pipeline as well, so
+/// a run of small draws into one pass takes two timestamps rather than two
+/// a pipeline change (whose serialization inflates small draws' times).
+/// The pass and category tables stay; the pipeline and shader tables get
+/// one row a kind (`mesh draws (by pass)`, `draws (by pass)`).
+pub(crate) fn by_pass() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_GPU_PROFILE_BY_PASS");
+        if on {
+            tracing::info!("gpu_profile: draws timed by pass (LARP_GPU_PROFILE_BY_PASS)");
+        }
+        on
+    })
+}
+
 /// Whether marks are taken for a capture (from its start until it is read).
 #[inline(always)]
 pub(crate) fn active() -> bool {
