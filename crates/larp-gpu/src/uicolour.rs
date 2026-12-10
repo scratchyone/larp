@@ -67,6 +67,40 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 ";
 
+/// The layer's own panels (`crate::overlay`, drawn over the back buffer
+/// after the title's frame) put into the interface ([`merge`]), one
+/// dispatch a panel over its rectangle alone: t0 the back buffer with the
+/// panels on it (a copy of their rectangles), t1 the frame without the interface, t2 the panel's
+/// picture (RGBA8 rows `pitch` bytes apart, read where `opaque` is 0; a
+/// copied panel covers all), u0 the interface made by [`record`]. Where the
+/// panel covers anything, the interface takes its alpha over the title's
+/// (`over + (1 - over) * title`) and its colour from the back buffer as
+/// shown (`final - (1 - alpha) * hudless`); elsewhere it is left as it is.
+const MERGE_SOURCE: &str = r"
+Texture2D<float4> Final : register(t0);
+Texture2D<float4> Bare : register(t1);
+ByteAddressBuffer Picture : register(t2);
+RWTexture2D<float4> Interface : register(u0);
+cbuffer Panel : register(b0) { uint left; uint top; uint wide; uint high; uint pitch; uint opaque; };
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(wide, high))) {
+        return;
+    }
+    float over = 1.0;
+    if (opaque == 0) {
+        over = float(Picture.Load(id.y * pitch + id.x * 4) >> 24) / 255.0;
+    }
+    if (over <= 0.0) {
+        return;
+    }
+    uint2 p = id.xy + uint2(left, top);
+    float alpha = over + (1.0 - over) * saturate(Interface[p].a);
+    Interface[p] = float4(max(Final[p].rgb - (1.0 - alpha) * Bare[p].rgb, 0.0), alpha);
+}
+";
+
 /// What the composite's replay draws into (`crate::hudless::under_replay`):
 /// one channel, with a 10-bit mantissa for the alpha (the replays over
 /// black and white into the linear scene's `R11G11B10_FLOAT` had 6, or 5
@@ -79,6 +113,8 @@ pub(crate) const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
 /// Descriptors in a table: three views, then the output.
 const TABLE: u32 = 4;
+/// Root constants, the most either shader takes ([`MERGE_SOURCE`]'s).
+const CONSTANTS: u32 = 6;
 /// Tables in our heap, used as a ring: each lasts until its list has run.
 const TABLES: u32 = 32;
 
@@ -86,6 +122,9 @@ struct Shared {
     views: ID3D12DescriptorHeap,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// [`MERGE_SOURCE`]'s, under the same root signature; `None` where it
+    /// did not compile (the panels are then left out of the interface).
+    merge: Option<ID3D12PipelineState>,
     cpu: usize,
     gpu: u64,
     step: u32,
@@ -129,7 +168,7 @@ impl Shared {
             range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, TABLE - 1),
         ];
         let params = [
-            crate::host::root_param_constants(0, 3),
+            crate::host::root_param_constants(0, CONSTANTS),
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -168,6 +207,21 @@ impl Shared {
                     ..Default::default()
                 })
                 .map_err(|e| format!("its pipeline ({e})"))?;
+            let merge = crate::host::compile(MERGE_SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .map_err(|e| e.to_string())
+                .and_then(|code| {
+                    device
+                        .CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            pRootSignature: std::mem::transmute_copy(&root),
+                            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                            ..Default::default()
+                        })
+                        .map_err(|e| e.to_string())
+                })
+                .inspect_err(|e| {
+                    tracing::warn!(error = %e, "frame generation: the layer's panels cannot be put into DLSS-G's interface")
+                })
+                .ok();
             let views: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
@@ -183,6 +237,7 @@ impl Shared {
                 views,
                 root,
                 pso,
+                merge,
                 next: AtomicU32::new(0),
             })
         }
@@ -263,8 +318,8 @@ pub(crate) fn record(
         list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
         list.SetComputeRootSignature(&shared.root);
         list.SetPipelineState(&shared.pso);
-        let constants = [size[0], size[1], u32::from(under.is_none())];
-        list.SetComputeRoot32BitConstants(0, 3, constants.as_ptr().cast(), 0);
+        let constants = [size[0], size[1], u32::from(under.is_none()), 0, 0, 0];
+        list.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, table);
         list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
     }
@@ -276,6 +331,138 @@ pub(crate) fn record(
         );
     }
     true
+}
+
+/// Puts the layer's panels drawn over the back buffer this present
+/// (`placed`, `crate::overlay::record_placed`) into the interface `output`
+/// that [`record`] made on `list` just before (of `size`, in the
+/// unordered-access state), each over its rectangle alone ([`MERGE_SOURCE`]):
+/// from `final_` (the back buffer with the panels on it, of its size, of
+/// which the panels' rectangles are read; in a state a non-pixel shader
+/// reads) and `bare` (the frame without the interface, as
+/// for [`record`]). With the panels in it, `final = ui + (1 - ui.a) *
+/// hudless` holds for the back buffer as shown, so DLSS-G puts the panels
+/// back unmoved over the frames it generates instead of moving them with
+/// the scene. False, with nothing recorded, where there is no panel or the
+/// pass is not made.
+pub(crate) fn merge(
+    list: &ID3D12GraphicsCommandList,
+    size: [u32; 2],
+    final_: &ID3D12Resource,
+    bare: &ID3D12Resource,
+    output: &ID3D12Resource,
+    placed: &[crate::overlay::Placed],
+) -> bool {
+    let rects: Vec<_> = placed.iter().filter_map(|p| clipped(p.at, p.size, size).map(|r| (r, p))).collect();
+    if rects.is_empty() {
+        return false;
+    }
+    let Some(host) = crate::host::host() else { return false };
+    let device = &host.device;
+    let Ok(shared) = shared(device) else { return false };
+    let Some(pso) = shared.merge.as_ref() else { return false };
+    // SAFETY: live resources.
+    let descs = [final_, bare].map(|p| unsafe { p.GetDesc() });
+    if !sizes_match(size, &descs.map(|d| [d.Width as u32, d.Height])) {
+        return false;
+    }
+    // SAFETY: an open list; our heap, root signature and pipeline live for
+    // the run.
+    unsafe {
+        list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
+        list.SetComputeRootSignature(&shared.root);
+        list.SetPipelineState(pso);
+    }
+    for (k, ((left, top, wide, high), p)) in rects.into_iter().enumerate() {
+        let slot = shared.next.fetch_add(1, Relaxed) % TABLES * TABLE;
+        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+        for (at, (picture, desc)) in [final_, bare].iter().zip(descs.iter()).enumerate() {
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: crate::planes::view(desc).unwrap_or(desc.Format),
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                },
+            };
+            // SAFETY: a live texture and a slot of our heap.
+            unsafe { device.CreateShaderResourceView(*picture, Some(&srv), cpu(at as u32)) };
+        }
+        // The picture as raw words; a copied (opaque) panel reads none, and
+        // its slot holds a null view.
+        // SAFETY: a live buffer.
+        let words = p.alpha.as_ref().map(|(buffer, _)| (buffer, unsafe { buffer.GetDesc() }.Width / 4));
+        let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: words.as_ref().map_or(1, |(_, n)| (*n).max(1) as u32),
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: a live buffer (or none, a null view) and a slot of our heap.
+        unsafe { device.CreateShaderResourceView(words.map(|(b, _)| b), Some(&raw), cpu(2)) };
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: FORMAT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        };
+        // SAFETY: a live texture and a slot of our heap.
+        unsafe { device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(TABLE - 1)) };
+        let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) };
+        // The picture's rows start at the panel's top left: a cut at the
+        // output's left or top edge does not happen (`clipped` keeps `at`).
+        let pitch = p.alpha.as_ref().map_or(0, |(_, pitch)| *pitch);
+        let constants = [left, top, wide, high, pitch, u32::from(p.alpha.is_none())];
+        // SAFETY: an open list with our heap, root signature and pipeline
+        // set; the table was written above; the caller's resources live
+        // until the list has run. Panels that overlap are put in in turn.
+        unsafe {
+            if k > 0 {
+                list.ResourceBarrier(&[uav_barrier(output)]);
+            }
+            list.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, table);
+            list.Dispatch(wide.div_ceil(8), high.div_ceil(8), 1);
+        }
+    }
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !ONCE.swap(true, Relaxed) {
+        tracing::info!(
+            panels = placed.len(),
+            "frame generation: the layer's panels are put into DLSS-G's interface (UIColorAndAlpha) (first time)"
+        );
+    }
+    true
+}
+
+/// A UAV barrier on `resource`: one dispatch's writes before the next's.
+fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer for the `ResourceBarrier` call,
+                // never released by the barrier.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
+}
+
+/// A panel at `at` of `size` on an output of `output` (`[width, height]`):
+/// its rectangle as `(left, top, width, height)`, cut at the output's right
+/// and bottom edges; `None` where nothing of it is on the output.
+fn clipped(at: (u32, u32), size: (u32, u32), output: [u32; 2]) -> Option<(u32, u32, u32, u32)> {
+    let wide = size.0.min(output[0].checked_sub(at.0)?);
+    let high = size.1.min(output[1].checked_sub(at.1)?);
+    (wide > 0 && high > 0).then_some((at.0, at.1, wide, high))
 }
 
 /// The shader's sums for one pixel (for tests): the interface's colour
@@ -291,9 +478,24 @@ fn interface_of(shown: [f32; 3], bare: [f32; 3], under: f32) -> [f32; 4] {
     [c(0), c(1), c(2), 1.0 - under]
 }
 
+/// [`MERGE_SOURCE`]'s sums for one pixel of a panel's rectangle (for
+/// tests): the interface `title` made by [`record`], with the panel's
+/// coverage `over` (its picture's alpha, one where copied), from the back
+/// buffer as shown with the panel on it and the frame without the
+/// interface.
+#[cfg(test)]
+fn merged(shown: [f32; 3], bare: [f32; 3], title: [f32; 4], over: f32) -> [f32; 4] {
+    if over <= 0.0 {
+        return title;
+    }
+    let alpha = over + (1.0 - over) * title[3].clamp(0.0, 1.0);
+    let c = |k: usize| (shown[k] - (1.0 - alpha) * bare[k]).max(0.0);
+    [c(0), c(1), c(2), alpha]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{interface_of, sizes_match};
+    use super::{clipped, interface_of, merged, sizes_match};
 
     /// The composite: `out = colour + (1 - alpha) * under`.
     fn blend(colour: [f32; 3], alpha: f32, under: [f32; 3]) -> [f32; 3] {
@@ -362,6 +564,82 @@ mod tests {
         let bare = [0.25, 0.5, 0.125];
         let shown = blend([0.001, 0.0, 0.002], 0.0, bare);
         assert_eq!(interface_of(shown, bare, under_of(0.0)), [0.0; 4]);
+    }
+
+    /// The layer's panel blended over the frame as `crate::overlay`'s
+    /// blend state does it: `colour * over + (1 - over) * under`.
+    fn panel(colour: [f32; 3], over: f32, under: [f32; 3]) -> [f32; 3] {
+        [0, 1, 2].map(|c| colour[c] * over + (1.0 - over) * under[c])
+    }
+
+    /// The title's interface over `bare`, as [`record`] makes it.
+    fn title_over(bare: [f32; 3], ui: [f32; 3], alpha: f32) -> ([f32; 3], [f32; 4]) {
+        let shown = blend(ui, alpha, bare);
+        (shown, interface_of(shown, bare, under_of(alpha)))
+    }
+
+    #[test]
+    fn an_opaque_panel_over_the_scene_is_the_shown_frame() {
+        let bare = [0.3, 0.6, 0.1];
+        let (title_shown, title) = title_over(bare, [0.0; 3], 0.0);
+        assert_eq!(title, [0.0; 4]);
+        let text = [0.9, 0.85, 0.2];
+        let shown = panel(text, 1.0, title_shown);
+        let ui = merged(shown, bare, title, 1.0);
+        assert_eq!(ui[3], 1.0);
+        assert!((0..3).all(|c| near(ui[c], text[c])));
+        assert!(recomposes(ui, bare, shown));
+    }
+
+    #[test]
+    fn a_translucent_panel_over_the_scene_is_its_premultiplied_colour() {
+        let bare = [0.3, 0.6, 0.1];
+        let (title_shown, title) = title_over(bare, [0.0; 3], 0.0);
+        let (backdrop, over) = ([0.05, 0.05, 0.08], 0.6);
+        let shown = panel(backdrop, over, title_shown);
+        let ui = merged(shown, bare, title, over);
+        assert!(near(ui[3], over));
+        assert!((0..3).all(|c| near(ui[c], backdrop[c] * over)));
+        assert!(recomposes(ui, bare, shown));
+    }
+
+    /// Over the title's own interface the panel is laid alpha over it:
+    /// colour `panel * over + (1 - over) * ui`, alpha `over + (1 - over) *
+    /// ui.a`, and the frame as shown recomposes exactly.
+    #[test]
+    fn a_translucent_panel_over_the_titles_interface_is_laid_over_it() {
+        let bare = [0.4, 0.2, 0.7];
+        let (ui_colour, ui_alpha) = ([0.25, 0.25, 0.3], 0.5);
+        let (title_shown, title) = title_over(bare, ui_colour, ui_alpha);
+        assert!(recomposes(title, bare, title_shown));
+        for (colour, over) in [([0.9, 0.1, 0.1], 0.6), ([0.0, 0.0, 0.0], 0.35), ([1.0, 1.0, 1.0], 1.0), ([0.5, 0.5, 0.5], 1.0 / 255.0)] {
+            let shown = panel(colour, over, title_shown);
+            let ui = merged(shown, bare, title, over);
+            assert!(near(ui[3], over + (1.0 - over) * ui_alpha), "over {over}");
+            for c in 0..3 {
+                assert!(near(ui[c], colour[c] * over + (1.0 - over) * ui_colour[c]), "over {over} channel {c}");
+            }
+            assert!(recomposes(ui, bare, shown), "over {over}");
+        }
+    }
+
+    /// Where a panel covers nothing (its picture's alpha zero, or no panel
+    /// shown at all), the title's interface is left exactly as it was.
+    #[test]
+    fn where_no_panel_covers_the_titles_interface_is_untouched() {
+        let bare = [0.4, 0.2, 0.7];
+        let (title_shown, title) = title_over(bare, [0.3, 0.3, 0.3], 0.5);
+        assert_eq!(merged(title_shown, bare, title, 0.0), title);
+        let (scene_shown, nothing) = title_over(bare, [0.0; 3], 0.0);
+        assert_eq!(merged(scene_shown, bare, nothing, 0.0), [0.0; 4]);
+    }
+
+    #[test]
+    fn a_panel_is_cut_at_the_outputs_edges() {
+        assert_eq!(clipped((10, 20), (300, 40), [3840, 2160]), Some((10, 20, 300, 40)));
+        assert_eq!(clipped((3800, 2150), (300, 40), [3840, 2160]), Some((3800, 2150, 40, 10)));
+        assert_eq!(clipped((3840, 0), (300, 40), [3840, 2160]), None);
+        assert_eq!(clipped((0, 0), (0, 40), [3840, 2160]), None);
     }
 
     #[test]
