@@ -1451,6 +1451,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    larp_hle::drsdiag::frame_begins();
     crate::hud_virtual::frame_begins();
     original(token)
 }
@@ -1482,11 +1483,37 @@ pub fn reflex(blake3_hex: &str, base: usize) {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
+                    drs_diag(hooks.and_then(|h| h.drs_diag), base);
                 }
             }
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),
         }
     }
+}
+
+/// `LARP_DRS_DIAG` (`larp_gpu::drsdiag`): the title's render size and its
+/// viewports' refresh in the image at `base`, the refresh's first bytes
+/// compared before it is ever called.
+fn drs_diag(diag: Option<larp_game::hooks::DrsDiag>, base: usize) {
+    if larp_hle::drsdiag::asked().is_none() {
+        return;
+    }
+    let Some(d) = diag else {
+        tracing::warn!("drs diag: LARP_DRS_DIAG set, but this build has no render size to write; off");
+        return;
+    };
+    let f = &d.refresh;
+    // SAFETY: the title's image, mapped at `base`; `entry` is within its
+    // text.
+    let found = unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) };
+    if found != f.entry {
+        tracing::warn!("drs diag: frame_phase_viewports_refresh_q at title+{:#x} is not as expected; off", f.rva);
+        return;
+    }
+    // SAFETY: the function at that address, checked above, takes nothing
+    // and returns nothing (`larp_game::hooks::DrsDiag`).
+    let refresh: extern "system" fn() = unsafe { std::mem::transmute(base + f.rva) };
+    larp_hle::drsdiag::install(larp_hle::drsdiag::Title { size: base + d.render_size, refresh });
 }
 
 /// The two functions that bind a global block's shared table, as they

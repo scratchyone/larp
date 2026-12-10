@@ -49,6 +49,12 @@ pub(crate) fn idle(us: u64) {
     IDLE_US.fetch_add(us, Relaxed);
 }
 
+/// The card's idle microseconds and the upscaler's evaluations since the
+/// start (`crate::drsdiag`'s per-side card time).
+pub(crate) fn totals() -> (u64, u64) {
+    (IDLE_US.load(Relaxed), UPSCALED.load(Relaxed))
+}
+
 /// The upscaler evaluated a frame.
 pub(crate) fn upscaled() {
     UPSCALED.fetch_add(1, Relaxed);

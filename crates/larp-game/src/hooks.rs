@@ -407,6 +407,21 @@ pub struct UpscalerMode {
     pub reset_request: usize,
 }
 
+/// `LARP_DRS_DIAG` (`larp_gpu::drsdiag`): the title's render size and the
+/// refresh of its render phases' viewports from it.
+#[derive(Debug, Clone, Copy)]
+pub struct DrsDiag {
+    /// Offset in the image of `g_frame_render_size` (two `u32`s, width then
+    /// height), written only by `frame_set_output_render_size_q` in the
+    /// frame reset.
+    pub render_size: usize,
+    /// `frame_phase_viewports_refresh_q()`: for every render phase, its
+    /// viewport set to (0, 0) and the render or the output size (by the
+    /// phase), the viewport's derived constants with it; the body of the
+    /// frame reset's callback that does this, taking nothing.
+    pub refresh: Function,
+}
+
 /// The textures the card writes and the title's CPU reads by address
 /// (`larp_gpu` `copyback::buffers`): the title functions
 /// `apps/larp` `copyback.rs` replaces whole (each with its first
@@ -1469,6 +1484,7 @@ pub struct Hooks {
     pub descriptor_tables: Option<DescriptorTables>,
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
+    pub drs_diag: Option<DrsDiag>,
     pub capacities: Option<Capacities>,
     /// The title's 16-bit range allocator: its slot ensure wrapped in the
     /// allocator's own lock, and its free-node check made to reject the -1
@@ -1946,6 +1962,16 @@ const HOOKS: &[Hooks] = &[Hooks {
         watermark: 0x908_F02E,
         head_a: 0x908_F030,
         head_b: 0x908_F032,
+    }),
+    drs_diag: Some(DrsDiag {
+        render_size: 0x99F_ECF8,
+        // push r15; push r14; push r12; push rsi; push rdi; push rbx; sub rsp, 78h
+        // (compared only: the function is called, not detoured).
+        refresh: Function {
+            rva: 0x323_90D0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x78],
+            rip_relative: &[],
+        },
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
