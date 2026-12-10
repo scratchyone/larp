@@ -1185,7 +1185,10 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         // SAFETY: the title passes one of our lists.
         let state = unsafe { &(*this.cast::<List>()).state };
-        state.lock().flush_kept(host);
+        let mut state = state.lock();
+        state.flush_kept(host);
+        state.stream_close();
+        drop(state);
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
@@ -1376,6 +1379,7 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Barrier);
     split_at(this, crate::asyncsplit::Op::Other);
     thread_local! {
         static SCRATCH: std::cell::RefCell<(Vec<crate::barriers::Transition>, Vec<Barrier>)> =
@@ -1578,6 +1582,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Copy);
     split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     flush_pending_barrier(this, crate::draw::Why::Copy);
@@ -1606,6 +1611,7 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Copy);
     split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     flush_pending_barrier(this, crate::draw::Why::Copy);
@@ -1670,6 +1676,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Copy);
     split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     flush_pending_barrier(this, crate::draw::Why::Copy);
@@ -2029,6 +2036,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Resolve);
     split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: resolve");
     flush_pending_barrier(this, crate::draw::Why::Copy);
@@ -2102,6 +2110,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Clear);
     split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: clear");
     flush_pending(this, crate::draw::Why::Copy);
@@ -2159,6 +2168,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Clear);
     split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: clear");
     flush_pending(this, crate::draw::Why::Copy);
@@ -2211,6 +2221,7 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Copy);
     split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     flush_pending_barrier(this, crate::draw::Why::Copy);
@@ -2292,6 +2303,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Query);
     split_at(this, crate::asyncsplit::Op::Other);
     flush_pending(this, crate::draw::Why::Query);
     if let Some(host) = host_list(this)
@@ -2303,6 +2315,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Query);
     split_at(this, crate::asyncsplit::Op::Other);
     flush_pending(this, crate::draw::Why::Query);
     if let Some(host) = host_list(this)
@@ -2333,6 +2346,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Query);
     split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
@@ -2411,6 +2425,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Wait);
     split_at(this, crate::asyncsplit::Op::Other);
     flush_pending_barrier(this, crate::draw::Why::Barrier);
     if !this.is_null() {
@@ -3026,6 +3041,7 @@ extern "system" fn wait_value(
     mask: u32,
     _flags: u32,
 ) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Wait);
     split_at(this, crate::asyncsplit::Op::Other);
     wait_for(this, address, comparison, u64::from(reference), Some(mask));
 }
@@ -3036,6 +3052,7 @@ extern "system" fn wait_value64(
     reference: u64,
     _flags: u32,
 ) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Wait);
     split_at(this, crate::asyncsplit::Op::Other);
     wait_for(this, address, comparison, reference, None);
 }
@@ -3046,6 +3063,7 @@ extern "system" fn wait_value64(
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Barrier);
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     if count > 0 && crate::asyncsplit::on() {
         split_at(this, crate::asyncsplit::Op::Barrier(crate::barriers::split_class(count, groups)));
@@ -3082,12 +3100,14 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Write);
     split_at(this, crate::asyncsplit::Op::Other);
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    crate::cmdstream::mark(this, crate::cmdstream::Break::Write);
     split_at(this, crate::asyncsplit::Op::Other);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;

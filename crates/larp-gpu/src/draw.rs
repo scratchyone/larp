@@ -377,6 +377,9 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    /// The title's calls into this list as they come, when
+    /// `LARP_CMDSTREAM` records this frame (`crate::cmdstream`).
+    stream: Option<Box<crate::cmdstream::Rec>>,
     hud_radar_group: u8,
     pipeline: usize,
     /// View heap, sampler heap.
@@ -3607,6 +3610,30 @@ impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         self.clear();
         self.pipeline = pipeline as usize;
+        if let Some(r) = self.stream.take() {
+            crate::cmdstream::end(r);
+        }
+        self.stream = crate::cmdstream::begin(std::ptr::from_ref(self) as usize);
+        if !pipeline.is_null()
+            && let Some(r) = self.stream.as_deref_mut()
+        {
+            r.pipeline(pipeline);
+        }
+    }
+
+    /// The title closed the list: its recording, if any, is kept
+    /// (`crate::cmdstream`).
+    pub(crate) fn stream_close(&mut self) {
+        if let Some(r) = self.stream.take() {
+            crate::cmdstream::end(r);
+        }
+    }
+
+    /// A cut the title recorded (`crate::cmdstream::mark`).
+    pub(crate) fn stream_cut(&mut self, why: crate::cmdstream::Break) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.cut(why);
+        }
     }
 
     /// Sends the held draw batch, if any, onto `list` (`why`: what comes
@@ -3736,6 +3763,8 @@ impl State {
             kept_unk,
             tex_reads,
             ready,
+            // Kept: a recording runs from the list's reset to its close.
+            stream: _,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -3864,6 +3893,9 @@ impl State {
     }
 
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.topology(topology);
+        }
         if self.cache_topology(topology) {
             self.flush_batch(list, Why::FixedState);
             emit_topology(list, topology);
@@ -3877,6 +3909,9 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.pipeline(pipeline);
+        }
         self.pipeline = pipeline as usize;
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
@@ -4027,6 +4062,9 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.heaps(heaps);
+        }
         self.heaps = [0; 2];
         self.heap_tables = Default::default();
         for &h in heaps {
@@ -4066,6 +4104,9 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.table(compute, slot, handle);
+        }
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
@@ -4083,10 +4124,16 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.view(compute, slot, address, size);
+        }
         set(self.roots(compute), slot, Root::View(address, size));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.constants(compute, slot, values, offset);
+        }
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
@@ -4102,6 +4149,10 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            let v: Vec<_> = views.iter().map(|v| (v.address, v.size, v.stride)).collect();
+            r.vertex_buffers(start, views.len() as u32, &v);
+        }
         let elide = crate::perf_flags::opt_state_elision();
         let mut changed = !elide;
         for (i, v) in views.iter().enumerate() {
@@ -4118,6 +4169,9 @@ impl State {
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.vertex_buffers(start, count, &[]);
+        }
         let elide = crate::perf_flags::opt_state_elision();
         let mut changed = !elide;
         let zero = VertexView::default();
@@ -4133,6 +4187,9 @@ impl State {
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.index_buffer(view.map(|v| (v.address, v.size, v.format)));
+        }
         let next = view.copied().unwrap_or_default();
         if crate::perf_flags::opt_state_elision() && self.index == next {
             return;
@@ -4143,6 +4200,9 @@ impl State {
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.targets(handles, depth);
+        }
         if crate::host::host().is_none() {
             return;
         }
@@ -4293,6 +4353,13 @@ impl State {
     }
 
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            let w: Vec<u32> = viewports
+                .iter()
+                .flat_map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].map(f32::to_bits))
+                .collect();
+            r.rects(crate::cmdstream::Op::Viewports, &w);
+        }
         if self.cache_viewports(viewports) {
             self.flush_batch(list, Why::FixedState);
             crate::draw::viewports(list, viewports);
@@ -4309,6 +4376,10 @@ impl State {
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            let w: Vec<u32> = rects.iter().flat_map(|r| [r.left, r.top, r.right, r.bottom].map(|v| v as u32)).collect();
+            r.rects(crate::cmdstream::Op::Scissors, &w);
+        }
         if self.cache_scissors(rects) {
             self.flush_batch(list, Why::FixedState);
             crate::draw::scissors(list, rects);
@@ -4326,6 +4397,9 @@ impl State {
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.fixed(1, &factor.map_or([0; 4], |f| f.map(|v| u64::from(v.to_bits()))));
+        }
         if self.cache_blend_factor(factor) {
             self.flush_batch(list, Why::FixedState);
             crate::draw::blend_factor(list, factor);
@@ -4341,6 +4415,9 @@ impl State {
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.fixed(2, &[u64::from(reference)]);
+        }
         if self.cache_stencil_ref(reference) {
             self.flush_batch(list, Why::FixedState);
             crate::draw::stencil_ref(list, reference);
@@ -4358,6 +4435,9 @@ impl State {
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.fixed(3, &[u64::from(min.to_bits()), u64::from(max.to_bits())]);
+        }
         if self.cache_depth_bounds(min, max) {
             self.flush_batch(list, Why::FixedState);
             crate::draw::depth_bounds(list, min, max);
@@ -4365,6 +4445,9 @@ impl State {
     }
 
     pub(crate) fn set_shading_rate(&mut self, list: &HostList, base_rate: u32, combiners: Option<[u32; 2]>) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.fixed(4, &[u64::from(base_rate), combiners.map_or(u64::MAX, |c| u64::from(c[0]) | u64::from(c[1]) << 32)]);
+        }
         crate::vrs::note_title_rate(base_rate, combiners);
         if !crate::vrs::forwards_on(list) {
             return;
@@ -4383,6 +4466,9 @@ impl State {
     }
 
     pub(crate) fn set_shading_rate_image(&mut self, list: &HostList, resource: crate::object::This) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.fixed(5, &[resource as u64]);
+        }
         crate::vrs::note_title_image(resource.is_null());
         if !crate::vrs::forwards_on(list) {
             return;
@@ -5999,6 +6085,9 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.dispatch(x, y, z);
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -6951,6 +7040,9 @@ impl State {
     }
 
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.dispatch_mesh(x);
+        }
         if self.masked_out() {
             return;
         }
@@ -8932,6 +9024,9 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.draw(vertices, instances, first, first_instance);
+        }
         if self.masked_out() {
             return;
         }
@@ -9261,6 +9356,9 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.draw_indexed(indices, instances, first, base, first_instance);
+        }
         if self.masked_out() {
             return;
         }
@@ -9347,6 +9445,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> Prepare {
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.execute_indirect(kind, stride, max, arguments, count);
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
