@@ -1392,6 +1392,23 @@ mod gpu {
                 assert_eq!(got[0] & 0xFFFF, 0x3C01, "{backend}: got {:#06x}", got[0] & 0xFFFF);
             }
         }
+
+        /// HOME-3111. Under `s_round_mode` round-toward-zero for f16 (MODE[3:2] = 3), the f16
+        /// lowering forces the f32 path: an f32 add rounded to nearest, then `f16_bits` toward
+        /// zero. Rounding to nearest first can carry the sum up to the next f16: 0x3C01 +
+        /// 0x8001 = 1 + 2^-10 - 2^-24, which f32 rounds (a tie, to even) to 1 + 2^-10, kept by
+        /// the truncation; the f16 sum toward zero is 1.0 (0x3C00).
+        #[test]
+        #[ignore = "HOME-3111 repro: f16 toward zero after an f32 round to nearest"]
+        fn add_f16_toward_zero_rounds_once() {
+            let body = [
+                0xBF80_0000 | 0x24 << 16 | 0xC, // s_round_mode 0xc (f16/f64 toward zero)
+                vop2(0x32, 0, 2, vgpr(1)),      // v_add_f16 v0, v1, v2
+            ];
+            for (backend, got) in eval_shader(0, &body, &[[0x3C01, 0x8001, 0, 0]]) {
+                assert_eq!(got[0] & 0xFFFF, 0x3C00, "{backend}: got {:#06x}", got[0] & 0xFFFF);
+            }
+        }
     }
 
     const VCC_LO: u32 = 106;
