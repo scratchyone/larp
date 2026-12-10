@@ -102,7 +102,13 @@ impl<B: Bv> Wave<B> {
     pub fn init(lanes: u32, nvgpr: usize, mut init: impl FnMut(&str, u32) -> B) -> Self {
         assert!(lanes == 32 || lanes == 64, "a wave has 32 or 64 lanes");
         let sgpr = (0..128u32)
-            .map(|c| if c == code::NULL as u32 { B::zero(32) } else { init(&format!("s{c}"), 32) })
+            .map(|c| {
+                if c == code::NULL as u32 {
+                    B::zero(32)
+                } else {
+                    init(&format!("s{c}"), 32)
+                }
+            })
             .collect();
         let vgpr = (0..nvgpr)
             .map(|r| (0..lanes).map(|l| init(&format!("v{r}_{l}"), 32)).collect())
@@ -121,7 +127,11 @@ impl<B: Bv> Wave<B> {
 
     /// Scalar register `c` (32 bits); `null` reads 0.
     pub fn s(&self, c: u8) -> B {
-        if c == code::NULL { B::zero(32) } else { self.sgpr[c as usize].clone() }
+        if c == code::NULL {
+            B::zero(32)
+        } else {
+            self.sgpr[c as usize].clone()
+        }
     }
 
     /// `n` consecutive scalar registers from `c`, the first lowest.
@@ -155,7 +165,8 @@ impl<B: Bv> Wave<B> {
 
     /// A lane mask at `c` (`lanes` bits): one register in wave32, a pair in wave64.
     pub fn mask(&self, c: u8) -> B {
-        self.s_n(c, self.lanes / 32).expect("mask register in range")
+        self.s_n(c, self.lanes / 32)
+            .expect("mask register in range")
     }
 
     pub fn set_mask(&mut self, c: u8, m: &B) -> Result<(), Unsupported> {
@@ -242,7 +253,12 @@ impl Wave<S> {
 /// A handler for instructions outside the ALU (memory, export...).
 pub trait Ext<B: Bv> {
     /// `None`: not this handler's instruction.
-    fn exec(&mut self, w: &mut Wave<B>, inst: &Instruction, f: &Fields) -> Option<Result<(), Unsupported>>;
+    fn exec(
+        &mut self,
+        w: &mut Wave<B>,
+        inst: &Instruction,
+        f: &Fields,
+    ) -> Option<Result<(), Unsupported>>;
     /// The interpolation data of attribute `index`, channel `chan`, for lane `l`:
     /// the dwords `[P0, P10, P20]` (P10 = P1 − P0, P20 = P2 − P0) the interpolation
     /// instructions read from LDS. `None`: no attribute data.
@@ -256,7 +272,12 @@ pub trait Ext<B: Bv> {
 pub struct NoExt;
 
 impl<B: Bv> Ext<B> for NoExt {
-    fn exec(&mut self, _: &mut Wave<B>, _: &Instruction, _: &Fields) -> Option<Result<(), Unsupported>> {
+    fn exec(
+        &mut self,
+        _: &mut Wave<B>,
+        _: &Instruction,
+        _: &Fields,
+    ) -> Option<Result<(), Unsupported>> {
         None
     }
 }
@@ -267,10 +288,19 @@ pub fn step<B: Reading>(w: &mut Wave<B>, inst: &Instruction) -> Result<Flow<B>, 
     step_ext(w, inst, &mut NoExt)
 }
 
-pub fn step_ext<B: Reading>(w: &mut Wave<B>, inst: &Instruction, ext: &mut dyn Ext<B>) -> Result<Flow<B>, Unsupported> {
+pub fn step_ext<B: Reading>(
+    w: &mut Wave<B>,
+    inst: &Instruction,
+    ext: &mut dyn Ext<B>,
+) -> Result<Flow<B>, Unsupported> {
     let name = match inst.name() {
         Some(n) => n,
-        None => return unsupported(format!("unknown opcode {:?} {:#x}", inst.encoding, inst.opcode)),
+        None => {
+            return unsupported(format!(
+                "unknown opcode {:?} {:#x}",
+                inst.encoding, inst.opcode
+            ));
+        }
     };
     let f = inst.fields(w.lanes == 64);
     let here = w.pc;
@@ -285,7 +315,12 @@ pub fn step_ext<B: Reading>(w: &mut Wave<B>, inst: &Instruction, ext: &mut dyn E
         Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p => {
             crate::valu::valu(w, inst, name, &f)
         }
-        Encoding::Ds if matches!(name, "ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32") => {
+        Encoding::Ds
+            if matches!(
+                name,
+                "ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32"
+            ) =>
+        {
             crate::valu::ds_lanes(w, name, &f)
         }
         _ => match ext.exec(w, inst, &f) {
@@ -304,7 +339,13 @@ fn simm16(f: &Fields) -> u16 {
     }
 }
 
-fn sopp<B: Reading>(w: &mut Wave<B>, name: &str, here: u64, next: u64, f: &Fields) -> Result<Flow<B>, Unsupported> {
+fn sopp<B: Reading>(
+    w: &mut Wave<B>,
+    name: &str,
+    here: u64,
+    next: u64,
+    f: &Fields,
+) -> Result<Flow<B>, Unsupported> {
     let target = next.wrapping_add(((simm16(f) as i16 as i64) * 4) as u64);
     let _ = here;
     let cond = match name {
@@ -322,8 +363,10 @@ fn sopp<B: Reading>(w: &mut Wave<B>, name: &str, here: u64, next: u64, f: &Field
         "s_cbranch_vccnz" => w.vcc().any(),
         "s_cbranch_execz" => w.exec().is_zero(),
         "s_cbranch_execnz" => w.exec().any(),
-        "s_nop" | "s_waitcnt" | "s_barrier" | "s_sendmsg" | "s_inst_prefetch" | "s_code_end" | "s_setprio"
-        | "s_sleep" | "s_icache_inv" | "s_ttracedata" | "s_dcache_inv" => return Ok(Flow::Next),
+        "s_nop" | "s_waitcnt" | "s_barrier" | "s_sendmsg" | "s_inst_prefetch" | "s_code_end"
+        | "s_setprio" | "s_sleep" | "s_icache_inv" | "s_ttracedata" | "s_dcache_inv" => {
+            return Ok(Flow::Next);
+        }
         "s_round_mode" => {
             let k = w.mode.k(simm16(f) as u128 & 0xf);
             w.mode = w.mode.extract(31, 4).concat(&k.extract(3, 0));
@@ -331,7 +374,11 @@ fn sopp<B: Reading>(w: &mut Wave<B>, name: &str, here: u64, next: u64, f: &Field
         }
         "s_denorm_mode" => {
             let k = w.mode.k(simm16(f) as u128 & 0xf);
-            w.mode = w.mode.extract(31, 8).concat(&k.extract(3, 0)).concat(&w.mode.extract(3, 0));
+            w.mode = w
+                .mode
+                .extract(31, 8)
+                .concat(&k.extract(3, 0))
+                .concat(&w.mode.extract(3, 0));
             return Ok(Flow::Next);
         }
         _ => return unsupported(name),
@@ -342,14 +389,23 @@ fn sopp<B: Reading>(w: &mut Wave<B>, name: &str, here: u64, next: u64, f: &Field
             Ok(Flow::Jump(target))
         }
         Some(false) => Ok(Flow::Next),
-        None => Ok(Flow::Branch { cond, taken: target, next }),
+        None => Ok(Flow::Branch {
+            cond,
+            taken: target,
+            next,
+        }),
     }
 }
 
 /// Reads a scalar source operand at `width` bits (32 or 64). `signed` chooses how
 /// a 32-bit literal widens to 64 bits (RDNA2 guide 6.2.1: signed sign-extends,
 /// unsigned zero-extends; float operands take the literal as the high dword).
-pub(crate) fn scalar_src<B: Reading>(w: &Wave<B>, op: &Operand, width: u32, kind: LitKind) -> Result<B, Unsupported> {
+pub(crate) fn scalar_src<B: Reading>(
+    w: &Wave<B>,
+    op: &Operand,
+    width: u32,
+    kind: LitKind,
+) -> Result<B, Unsupported> {
     Ok(match *op {
         Operand::Scalar { code: c, .. } => {
             if c > 127 {
@@ -361,7 +417,11 @@ pub(crate) fn scalar_src<B: Reading>(w: &Wave<B>, op: &Operand, width: u32, kind
             251 => w.vcc().is_zero().zext(width),
             252 => w.exec().is_zero().zext(width),
             253 => w.scc.zext(width),
-            _ => B::lit(width, inline_const(c, width, kind).ok_or_else(|| Unsupported(format!("operand code {c}")))?),
+            _ => B::lit(
+                width,
+                inline_const(c, width, kind)
+                    .ok_or_else(|| Unsupported(format!("operand code {c}")))?,
+            ),
         },
         Operand::Literal(x) => B::lit(width, literal(x, width, kind)),
         _ => return unsupported(format!("operand {op:?} as a scalar source")),
@@ -385,10 +445,19 @@ pub(crate) fn inline_const(c: u8, width: u32, kind: LitKind) -> Option<u128> {
         193..=208 => int(-(c as i64 - 192)),
         240..=248 => {
             let i = (c - 240) as usize;
-            const F16: [u16; 9] = [0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000, 0x4400, 0xc400, 0x3118];
+            const F16: [u16; 9] = [
+                0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000, 0x4400, 0xc400, 0x3118,
+            ];
             const F32: [u32; 9] = [
-                0x3f00_0000, 0xbf00_0000, 0x3f80_0000, 0xbf80_0000, 0x4000_0000, 0xc000_0000, 0x4080_0000,
-                0xc080_0000, 0x3e22_f983,
+                0x3f00_0000,
+                0xbf00_0000,
+                0x3f80_0000,
+                0xbf80_0000,
+                0x4000_0000,
+                0xc000_0000,
+                0x4080_0000,
+                0xc080_0000,
+                0x3e22_f983,
             ];
             const F64: [u64; 9] = [
                 0x3fe0_0000_0000_0000,
@@ -435,7 +504,10 @@ pub(crate) fn kind_of(ty: &str) -> LitKind {
 
 fn dst_code(f: &Fields) -> Result<Option<u8>, Unsupported> {
     match f {
-        Fields::Sop { dst: Some(Operand::Scalar { code: c, .. }), .. } => {
+        Fields::Sop {
+            dst: Some(Operand::Scalar { code: c, .. }),
+            ..
+        } => {
             if *c > 127 {
                 unsupported(format!("scalar destination code {c}"))
             } else {
@@ -475,7 +547,9 @@ fn salu<B: Reading>(
         }
         "s_setpc_b64" | "s_swappc_b64" => {
             let t = scalar_src(w, &src[0], 64, LitKind::Unsigned)?;
-            let Some(t) = t.konst() else { return unsupported(format!("{name} to a symbolic address")) };
+            let Some(t) = t.konst() else {
+                return unsupported(format!("{name} to a symbolic address"));
+            };
             if name == "s_swappc_b64" {
                 w.set_s(d.unwrap(), &B::lit(64, next as u128))?;
             }
@@ -508,7 +582,9 @@ fn salu<B: Reading>(
             w.set_s(d.unwrap(), &v)?;
             return Ok(Flow::Next);
         }
-        "s_waitcnt_vscnt" | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt" => return Ok(Flow::Next),
+        "s_waitcnt_vscnt" | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt" => {
+            return Ok(Flow::Next);
+        }
         "s_wqm_b32" | "s_wqm_b64" => {
             let s0 = scalar_src(w, &src[0], bits, LitKind::Unsigned)?;
             let mut r: Option<B> = None;
@@ -527,7 +603,10 @@ fn salu<B: Reading>(
         }
         _ => {}
     }
-    if let Some(op) = name.strip_suffix("_saveexec_b32").or(name.strip_suffix("_saveexec_b64")) {
+    if let Some(op) = name
+        .strip_suffix("_saveexec_b32")
+        .or(name.strip_suffix("_saveexec_b64"))
+    {
         let s0 = scalar_src(w, &src[0], bits, LitKind::Unsigned)?;
         let exec = w.s_n(code::EXEC, bits / 32)?;
         let r = match op {
@@ -548,7 +627,10 @@ fn salu<B: Reading>(
         w.scc = r.any();
         return Ok(Flow::Next);
     }
-    if let Some(op) = name.strip_suffix("_wrexec_b32").or(name.strip_suffix("_wrexec_b64")) {
+    if let Some(op) = name
+        .strip_suffix("_wrexec_b32")
+        .or(name.strip_suffix("_wrexec_b64"))
+    {
         let s0 = scalar_src(w, &src[0], bits, LitKind::Unsigned)?;
         let exec = w.s_n(code::EXEC, bits / 32)?;
         let r = match op {
@@ -561,14 +643,15 @@ fn salu<B: Reading>(
         w.scc = r.any();
         return Ok(Flow::Next);
     }
-    let Some(op) = find_op(name) else { return unsupported(name) };
+    let Some(op) = find_op(name) else {
+        return unsupported(name);
+    };
     // Sources by the op's declared types: register-and-immediate forms first.
     let imm = simm16(f);
     let mut vals: Vec<B> = Vec::with_capacity(op.src.len());
     let read = |w: &Wave<B>, o: &Operand, t: ops::Ty| scalar_src(w, o, t.width(), kind);
-    let dst_old = |w: &Wave<B>, t: ops::Ty| -> Result<B, Unsupported> {
-        w.s_n(d.unwrap(), t.width() / 32)
-    };
+    let dst_old =
+        |w: &Wave<B>, t: ops::Ty| -> Result<B, Unsupported> { w.s_n(d.unwrap(), t.width() / 32) };
     let mut it = src.iter();
     for (i, &t) in op.src.iter().enumerate() {
         let v = match t {
@@ -576,7 +659,9 @@ fn salu<B: Reading>(
             ops::Ty::B16 => B::lit(16, imm as u128),
             _ => match name {
                 "s_addk_i32" | "s_mulk_i32" if i == 0 => dst_old(w, t)?,
-                n if (n.starts_with("s_bitset0") || n.starts_with("s_bitset1")) && i == 1 => dst_old(w, t)?,
+                n if (n.starts_with("s_bitset0") || n.starts_with("s_bitset1")) && i == 1 => {
+                    dst_old(w, t)?
+                }
                 _ => match it.next() {
                     Some(o) => read(w, o, t)?,
                     None => return unsupported(format!("{name}: missing source {i}")),
@@ -585,7 +670,10 @@ fn salu<B: Reading>(
         };
         vals.push(v);
     }
-    let out = (B::lane_fn(op))(&LaneIn { mode: w.mode.clone(), src: vals });
+    let out = (B::lane_fn(op))(&LaneIn {
+        mode: w.mode.clone(),
+        src: vals,
+    });
     if let (Some(d), Some(v)) = (d, out.d) {
         let v = if v.width() < 32 { v.zext(32) } else { v };
         w.set_s(d, &v)?;
@@ -619,12 +707,21 @@ pub fn find_op(name: &str) -> Option<&'static ops::Op> {
     use std::sync::OnceLock;
     static T: OnceLock<HashMap<&'static str, ops::Op>> = OnceLock::new();
     T.get_or_init(|| {
-        let mut t: HashMap<&'static str, ops::Op> = ops::all().into_iter().map(|o| (o.name, o)).collect();
+        let mut t: HashMap<&'static str, ops::Op> =
+            ops::all().into_iter().map(|o| (o.name, o)).collect();
         // v_cmpx_<p>_<t> is v_cmp_<p>_<t> per lane; valu writes EXEC.
         let x: Vec<ops::Op> = t
             .values()
-            .filter_map(|o| o.name.strip_prefix("v_cmp_").filter(|r| !r.starts_with("class")).map(|r| (o, r)))
-            .map(|(o, r)| ops::Op { name: Box::leak(format!("v_cmpx_{r}").into_boxed_str()), ..o.clone() })
+            .filter_map(|o| {
+                o.name
+                    .strip_prefix("v_cmp_")
+                    .filter(|r| !r.starts_with("class"))
+                    .map(|r| (o, r))
+            })
+            .map(|(o, r)| ops::Op {
+                name: Box::leak(format!("v_cmpx_{r}").into_boxed_str()),
+                ..o.clone()
+            })
             .collect();
         for o in x {
             t.entry(o.name).or_insert(o);
@@ -637,8 +734,14 @@ pub fn find_op(name: &str) -> Option<&'static ops::Op> {
 /// Error of [`run`].
 #[derive(Debug, Clone)]
 pub enum RunError {
-    Unsupported { pc: u64, why: Unsupported },
-    Decode { pc: u64, why: String },
+    Unsupported {
+        pc: u64,
+        why: Unsupported,
+    },
+    Decode {
+        pc: u64,
+        why: String,
+    },
     /// `max_steps` reached before `s_endpgm`.
     Steps,
 }
@@ -664,9 +767,15 @@ pub fn run_ext(
             None => {
                 let off = pc.wrapping_sub(base);
                 if off >= code.len() as u64 || !off.is_multiple_of(4) {
-                    return Err(RunError::Decode { pc, why: "pc outside the code".into() });
+                    return Err(RunError::Decode {
+                        pc,
+                        why: "pc outside the code".into(),
+                    });
                 }
-                let list = gfx10::decode(&code[off as usize..]).map_err(|e| RunError::Decode { pc, why: e.to_string() })?;
+                let list = gfx10::decode(&code[off as usize..]).map_err(|e| RunError::Decode {
+                    pc,
+                    why: e.to_string(),
+                })?;
                 for mut i in list {
                     let at = pc + i.offset as u64;
                     i.offset += off as usize;
@@ -674,7 +783,12 @@ pub fn run_ext(
                 }
                 match cache.get(&pc) {
                     Some(i) => i.clone(),
-                    None => return Err(RunError::Decode { pc, why: "no instruction".into() }),
+                    None => {
+                        return Err(RunError::Decode {
+                            pc,
+                            why: "no instruction".into(),
+                        });
+                    }
                 }
             }
         };
@@ -696,7 +810,11 @@ pub fn split_halves<B: Reading>(w: &Wave<B>) -> (Wave<B>, Wave<B>) {
     let half = |h: u32| {
         let mut x = w.clone();
         x.lanes = 32;
-        x.vgpr = w.vgpr.iter().map(|r| r[(32 * h) as usize..(32 * h + 32) as usize].to_vec()).collect();
+        x.vgpr = w
+            .vgpr
+            .iter()
+            .map(|r| r[(32 * h) as usize..(32 * h + 32) as usize].to_vec())
+            .collect();
         for m in [code::EXEC, code::VCC] {
             x.sgpr[m as usize] = w.sgpr[(m as u32 + h) as usize].clone();
             x.sgpr[m as usize + 1] = B::zero(32);
@@ -713,7 +831,12 @@ pub fn join_halves<B: Reading>(h0: &Wave<B>, h1: &Wave<B>) -> Wave<B> {
     assert!(h0.lanes == 32 && h1.lanes == 32);
     let mut x = h0.clone();
     x.lanes = 64;
-    x.vgpr = h0.vgpr.iter().zip(&h1.vgpr).map(|(a, b)| a.iter().chain(b).cloned().collect()).collect();
+    x.vgpr = h0
+        .vgpr
+        .iter()
+        .zip(&h1.vgpr)
+        .map(|(a, b)| a.iter().chain(b).cloned().collect())
+        .collect();
     for m in [code::EXEC, code::VCC] {
         x.sgpr[m as usize] = h0.sgpr[m as usize].clone();
         x.sgpr[m as usize + 1] = h1.sgpr[m as usize].clone();

@@ -9,6 +9,8 @@
 
 pub mod bv;
 pub mod fp;
+pub mod mem;
+pub mod memext;
 pub mod mode;
 pub mod ops;
 pub mod prove;
