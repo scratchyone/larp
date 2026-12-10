@@ -12896,6 +12896,11 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                // `LARP_FRAMEC_SCHED`: the records of its held dispatches,
+                // checked as the list goes to the card.
+                if let Some(s) = list.list.sched() {
+                    s.submitted();
+                }
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -13873,6 +13878,9 @@ impl HostList {
     /// list's last submission finished.
     fn clear(&self) {
         self._alive.used();
+        if let Some(s) = self.list.sched() {
+            s.cleared();
+        }
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
             let mut deferred = self.deferred();

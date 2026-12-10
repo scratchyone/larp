@@ -3786,7 +3786,7 @@ impl State {
                         let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
                             return Access::unknown();
                         };
-                        let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                        let Some(view) = crate::framec::noted_view(table + u64::from(u.table_offset_dwords) * 4) else {
                             return Access::unknown();
                         };
                         let uav = kind == ResourceType::Uav;
@@ -3812,7 +3812,7 @@ impl State {
                 match crate::render_graph::reach::table_spans(
                     reach,
                     table,
-                    crate::descriptor::view,
+                    crate::framec::noted_view,
                     view_spans,
                     writes,
                     &mut a,
@@ -3874,11 +3874,17 @@ impl State {
         if list.pass_state_left() {
             return false;
         }
-        let access = self.dispatch_access(p);
+        let (mut access, read) = crate::framec::noting(|| self.dispatch_access(p));
+        let records = crate::framec::Records::of(read, crate::framec::record_words);
         self.forget_host_state();
         self.sent.deferring = true;
         let bound = self.bind(list, p, true);
         self.sent.deferring = false;
+        // A record the bind read otherwise than the spans did: no spans known.
+        if !access.unknown && records.changed(crate::framec::record_words) {
+            crate::framec::stale();
+            access = crate::render_graph::Access::unknown();
+        }
         let args = self.sent.had[1]
             .iter()
             .map(|h| match h.kind {
@@ -3908,7 +3914,7 @@ impl State {
             groups,
             parts: p.group_base,
         };
-        sched.hold(&access, p.pso.as_raw() as u64, node);
+        sched.hold(&access, p.pso.as_raw() as u64, node, &records);
         list.note_gpu_work();
         self.invalidate_vrs_image();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
