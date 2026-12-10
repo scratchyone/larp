@@ -234,7 +234,7 @@ static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES>
 uint spvTextureSize(Texture1D<float4> Tex, uint Level, out uint Param)
 {
     uint ret;
-    Tex.GetDimensions(Level, ret.x, Param);
+    Tex.GetDimensions(Level, ret, Param);
     return ret;
 }
 

@@ -125,6 +125,8 @@ pub(crate) struct Inner {
     vrs: Option<ash::khr::fragment_shading_rate::Device>,
     /// Pixels per side of a shading-rate image texel (0 without the attachment).
     vrs_tile: u32,
+    /// occlusionQueryPrecise is on: occlusion queries begin PRECISE.
+    occlusion_precise: bool,
     /// vkGetCalibratedTimestamps (VK_KHR_ or VK_EXT_calibrated_timestamps) and the CPU
     /// time domain it pairs with the device's.
     calibrated: Option<(vk::PFN_vkGetCalibratedTimestampsKHR, vk::TimeDomainKHR)>,
@@ -965,6 +967,7 @@ impl VkDevice {
             .independent_blend(core.independent_blend == vk::TRUE)
             .depth_clamp(core.depth_clamp == vk::TRUE)
             .depth_bounds(core.depth_bounds == vk::TRUE)
+            .occlusion_query_precise(core.occlusion_query_precise == vk::TRUE)
             .image_cube_array(core.image_cube_array == vk::TRUE);
 
         // Queues: graphics; a compute family of its own if there is one; a
@@ -1289,6 +1292,7 @@ impl VkDevice {
             ),
             timestamp_bits: [0, 1, 2].map(|k| families[picks[k].0 as usize].timestamp_valid_bits),
             vrs: vrs_caps,
+            occlusion_precise: core.occlusion_query_precise == vk::TRUE,
         };
         let inner = Arc::new(Inner {
             _entry: entry,
@@ -1322,6 +1326,7 @@ impl VkDevice {
             accel_scratch_align,
             vrs: vrs_fns,
             vrs_tile: vrs_caps.map_or(0, |v| v.tile),
+            occlusion_precise: core.occlusion_query_precise == vk::TRUE,
             calibrated: calibrated_fns,
             null_descriptors: Default::default(),
             title: None,
@@ -2783,6 +2788,16 @@ impl CommandList<VkDevice> for List {
             ShadingCombiner::Sum => vk::FragmentShadingRateCombinerOpKHR::MUL,
         };
         unsafe { (f.fp().cmd_set_fragment_shading_rate_khr)(self.cmd, &vk::Extent2D { width, height }, &combiners.map(op)) };
+    }
+
+    fn begin_query(&mut self, pool: &QueryPool, index: u32) {
+        debug_assert_eq!(pool.kind, QueryKind::Occlusion);
+        let flags = if self.inner.occlusion_precise { vk::QueryControlFlags::PRECISE } else { vk::QueryControlFlags::empty() };
+        unsafe { self.inner.device.cmd_begin_query(self.cmd, pool.raw, index, flags) };
+    }
+
+    fn end_query(&mut self, pool: &QueryPool, index: u32) {
+        unsafe { self.inner.device.cmd_end_query(self.cmd, pool.raw, index) };
     }
 
     fn timestamp(&mut self, pool: &QueryPool, index: u32) {

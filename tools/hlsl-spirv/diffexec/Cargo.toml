@@ -1,0 +1,13 @@
+[package]
+name = "hlsl-spirv-diffexec"
+description = "Runs two SPIR-V compute modules with one interface on the same random inputs and compares every writable resource bit for bit."
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "std", "debug"] }
+serde_json = "1"

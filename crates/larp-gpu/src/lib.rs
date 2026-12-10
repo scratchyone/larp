@@ -229,3 +229,9 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+/// larp's own passes as SPIR-V (`spirv/`, made by `tools/hlsl-spirv/census.py --emit`).
+#[cfg(feature = "vulkan")]
+#[allow(dead_code)]
+#[path = "../spirv/table.rs"]
+mod vk_spirv;
