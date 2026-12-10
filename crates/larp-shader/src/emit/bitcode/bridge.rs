@@ -318,8 +318,8 @@ impl Bridge<'_> {
     }
 
     /// The machine program's loops and the iteration limits the lowering put on them
-    /// ([`RefLoop`]). Taken once.
-    pub fn reference_loops(&self) -> Vec<RefLoop> {
+    /// ([`RefLoop`]), and each machine block's place in the lowering's order. Taken once.
+    pub fn reference_loops(&self) -> (Vec<RefLoop>, Vec<u32>) {
         LOOPS.with(|x| std::mem::take(&mut *x.borrow_mut()))
     }
 
@@ -489,7 +489,7 @@ thread_local! {
     static VALUES: RefCell<Vec<(u32, V, bool)>> = const { RefCell::new(Vec::new()) };
     static ORIGIN: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((u32::MAX, u32::MAX)) };
     static ORIGINS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
-    static LOOPS: RefCell<Vec<RefLoop>> = const { RefCell::new(Vec::new()) };
+    static LOOPS: RefCell<(Vec<RefLoop>, Vec<u32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
 /// A loop of the machine program as the lowering treated it: its header (`ir` block), the
@@ -504,10 +504,11 @@ pub struct RefLoop {
     pub discards: bool,
 }
 
-/// Records the lowering's loops (see [`RefLoop`]), for the hook.
-pub(crate) fn set_loops(l: Vec<RefLoop>) {
+/// Records the lowering's loops (see [`RefLoop`]) and every machine block's place in its
+/// block order (`u32::MAX`: not lowered), for the hook.
+pub(crate) fn set_loops(l: Vec<RefLoop>, order: Vec<u32>) {
     if installed() {
-        LOOPS.with(|x| *x.borrow_mut() = l);
+        LOOPS.with(|x| *x.borrow_mut() = (l, order));
     }
 }
 
