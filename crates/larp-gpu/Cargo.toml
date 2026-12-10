@@ -57,9 +57,10 @@ aftermath = []
 # Test support only: compiles `d3d12ma/test_shim.cpp` (heaps on virtual blocks for
 # `texheap`'s tests). Turned on by the dev-dependency above; not for a build.
 test-shim = []
-# The Vulkan host backend (HOME-3062's native-Vulkan effort): recording
-# (`draw/vk_sink.rs`), profiling and VRS (`gpuprof`, `vrs`) and larp's own
-# passes as SPIR-V (`spirv/`). Off: the D3D12 build is unchanged.
+# The Vulkan host backend (HOME-3062's native-Vulkan effort; `host_handle`,
+# `LARP_BACKEND=vulkan`): recording (`draw/vk_sink.rs`), profiling and VRS
+# (`gpuprof`, `vrs`) and larp's own passes as SPIR-V (`spirv/`). Off: the D3D12
+# build's sections are unchanged (DESIGN §7's masked bar).
 vulkan = ["dep:larp-rhi", "dep:larp-rhi-rec", "dep:larp-rhi-prof"]
 
 [lints]

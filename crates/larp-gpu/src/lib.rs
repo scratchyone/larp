@@ -235,3 +235,5 @@ pub mod hud_layout;
 #[allow(dead_code)]
 #[path = "../spirv/table.rs"]
 mod vk_spirv;
+/// Host objects of either backend (D3D12 or, with `vulkan`, larp-rhi).
+pub mod host_handle;
