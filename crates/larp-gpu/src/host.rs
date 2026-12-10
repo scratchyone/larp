@@ -17034,6 +17034,18 @@ impl Meter {
                 tracing::info!("{line}");
             }
             crate::reflex::line();
+            crate::resource::rt_census();
+            if std::env::var_os("LARP_RTCENSUS").is_some() {
+                tracing::info!(
+                    "rt census: per frame: twin copies {twin_to_depth:.1} into depth textures and {twin_to_colour:.1} \
+                     into twins, depth planes drawn from their twins {planes:.1}; depth textures with unordered \
+                     access so far: {} made, bound as depth {} times, cleared as depth {} times; twins alive {}",
+                    crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
+                    crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
+                    crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
+                    crate::resource::TWINS[0].load(Ordering::Relaxed),
+                );
+            }
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();

@@ -4397,3 +4397,109 @@ mod resource_desc1_tests {
         }
     }
 }
+
+/// `LARP_RTCENSUS=<file>`: at every frame-rate line, the title textures the
+/// host renders to, takes depth into or writes as unordered access, one CSV
+/// row each (overwritten), and one line of totals by what can keep NVIDIA's
+/// lossless compression: whether the host texture is typed as the title's,
+/// castable, a stand-in of a wider format, a depth texture with a colour
+/// twin, and at least 512 by 512 (NVIDIA compresses nothing smaller).
+pub(crate) fn rt_census() {
+    use std::fmt::Write as _;
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(path) = PATH.get_or_init(|| std::env::var_os("LARP_RTCENSUS").map(Into::into)).as_ref() else {
+        return;
+    };
+    const TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    let mut csv = String::from(
+        "title,width,height,depth_or_array,mips,samples,title_format,title_flags,host_format,host_flags,typeless,casts,\
+         stand_in,twin,twin_bytes,placed,host_bytes,large\n",
+    );
+    // kinds: 0 depth, 1 target, 2 unordered only; columns: count, bytes,
+    // large, typeless, castable, stand-in, twinned, large bytes
+    let mut t = [[0u64; 8]; 3];
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: as in `census`: a texture leaves the table before it is
+        // freed, under the lock held here.
+        let r = unsafe { &*(at as *const Resource) };
+        let d = &r.desc;
+        if d.flags & (TARGET | DEPTH | UNORDERED) == 0 {
+            continue;
+        }
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, twin)) = made.as_ref() else { continue };
+        // SAFETY: a live texture.
+        let hd = unsafe { host.texture.GetDesc() };
+        let host_format = hd.Format.0 as u32;
+        let typeless = family(host_format) == host_format && host_format != pc_format(d.format);
+        let stand_in = d.flags & (TARGET | UNORDERED) != 0 && target_format(pc_format(d.format)) != pc_format(d.format);
+        let large = d.width >= 512 && d.height >= 512;
+        let twin_bytes = twin.as_ref().map_or(0, |t| {
+            t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)
+        });
+        let kind = if d.flags & DEPTH != 0 {
+            0
+        } else if d.flags & TARGET != 0 {
+            1
+        } else {
+            2
+        };
+        let k = &mut t[kind];
+        k[0] += 1;
+        k[1] += host.bytes;
+        k[2] += u64::from(large);
+        k[3] += u64::from(typeless);
+        k[4] += u64::from(!host.casts.is_empty());
+        k[5] += u64::from(stand_in);
+        k[6] += u64::from(twin.is_some());
+        if large {
+            k[7] += host.bytes;
+        }
+        let casts = host.casts.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+        let _ = writeln!(
+            csv,
+            "{at:#x},{},{},{},{},{},{},{:#x},{host_format},{:#x},{},{casts},{},{},{twin_bytes},{},{},{}",
+            d.width,
+            d.height,
+            d.depth_or_array_size,
+            d.mip_levels,
+            d.sample_count,
+            d.format,
+            d.flags,
+            hd.Flags.0,
+            u8::from(typeless),
+            u8::from(stand_in),
+            u8::from(twin.is_some()),
+            u8::from(r.host.placed.load(std::sync::atomic::Ordering::Relaxed)),
+            host.bytes,
+            u8::from(large),
+        );
+    }
+    drop(all);
+    if let Err(e) = std::fs::write(path, csv) {
+        tracing::warn!(error = %e, "rt census: the file could not be written");
+    }
+    const MIB: u64 = 1 << 20;
+    let kind = |k: &[u64; 8]| {
+        format!(
+            "{} ({} MiB; {} at least 512x512, {} MiB), typeless {}, castable {}, stand-ins {}, twinned {}",
+            k[0],
+            k[1] / MIB,
+            k[2],
+            k[7] / MIB,
+            k[3],
+            k[4],
+            k[5],
+            k[6]
+        )
+    };
+    tracing::info!(
+        "rt census: depth {}; render targets {}; unordered access only {}",
+        kind(&t[0]),
+        kind(&t[1]),
+        kind(&t[2])
+    );
+}
