@@ -12982,9 +12982,12 @@ impl Host {
             {
                 lists.push(Some(sync));
             }
+            let prelude_timer = crate::submitzones::part(crate::submitzones::Part::Prelude);
             if let Some(prelude) = list.prelude(&mut noted) {
                 lists.push(Some(prelude));
             }
+            drop(prelude_timer);
+            let _bookkeeping = crate::submitzones::part(crate::submitzones::Part::ListBookkeeping);
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
             // title list submitted again with no reset) is not run: its
@@ -13238,10 +13241,17 @@ impl Host {
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
-                self.behind_copies(queue);
+                {
+                    let _p = crate::submitzones::part(crate::submitzones::Part::ExecBehind);
+                    self.behind_copies(queue);
+                }
+                let _p = crate::submitzones::part(crate::submitzones::Part::ExecSend);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
-            self.card_sent(queue);
+            {
+                let _p = crate::submitzones::part(crate::submitzones::Part::CardSent);
+                self.card_sent(queue);
+            }
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
