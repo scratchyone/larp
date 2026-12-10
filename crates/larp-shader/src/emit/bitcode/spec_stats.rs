@@ -1,7 +1,7 @@
 //! Counts of a finished module for value specialisation (`emit::spec`).
 
 use super::{Attr, Cast, Const, Module, Op, Term, TypeDef, V, successors};
-use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_TABLE_CBVS};
+use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, SLOT_TABLE_CBVS};
 use crate::emit::spec::{Ceiling, Stats};
 
 impl Module {
@@ -37,34 +37,39 @@ impl Module {
         s
     }
 
-    /// Whether `h` is the handle of a table constant view's root CBV (`b<SLOT_TABLE_CBVS + k>`
-    /// in [`ROOT_CBV_SPACE`]), through `annotateHandle`.
-    fn table_cbv_handle(&self, mut h: V) -> bool {
+    /// The root slot and resource class of a handle made from a binding in [`ROOT_CBV_SPACE`].
+    fn root_binding(&self, mut h: V) -> Option<(i64, i64)> {
         for _ in 0..4 {
-            let V::Inst(i) = h else { return false };
-            let Op::Call(_, args) = &self.insts[i as usize].op else { return false };
-            let Some(n) = self.dx_name(&self.insts[i as usize].op) else { return false };
+            let V::Inst(i) = h else { return None };
+            let Op::Call(_, args) = &self.insts[i as usize].op else { return None };
+            let n = self.dx_name(&self.insts[i as usize].op)?;
             if n.starts_with("dx.op.annotateHandle") {
-                let Some(&x) = args.get(1) else { return false };
-                h = x;
+                h = *args.get(1)?;
                 continue;
             }
             if !n.starts_with("dx.op.createHandleFromBinding") {
-                return false;
+                return None;
             }
-            let Some(V::Const(c)) = args.get(1) else { return false };
-            let Some((_, Const::Aggregate(parts))) = self.consts.get(*c as usize) else { return false };
+            let Some(V::Const(c)) = args.get(1) else { return None };
+            let Some((_, Const::Aggregate(parts))) = self.consts.get(*c as usize) else { return None };
             let k = |j: usize| {
                 parts.get(j).and_then(|&p| match self.consts.get(p as usize) {
                     Some((_, Const::Int(x))) => Some(*x),
                     _ => None,
                 })
             };
-            return k(0).is_some_and(|lo| lo >= i64::from(SLOT_TABLE_CBVS))
-                && k(2) == Some(i64::from(ROOT_CBV_SPACE))
-                && k(3) == Some(2);
+            return (k(2) == Some(i64::from(ROOT_CBV_SPACE))).then_some((k(0)?, k(3)?));
         }
-        false
+        None
+    }
+
+    /// Whether a load through `h` is a seed of `mask`'s classes: 1 table constants, 2 view
+    /// shapes (strides, shifts), 4 view slot tables.
+    fn seed_handle(&self, h: V, mask: u8) -> bool {
+        let Some((slot, class)) = self.root_binding(h) else { return false };
+        (mask & 1 != 0 && class == 2 && slot >= i64::from(SLOT_TABLE_CBVS))
+            || (mask & 2 != 0 && class == 0 && (slot == i64::from(SLOT_STRIDES) || slot == i64::from(SLOT_SHIFTS)))
+            || (mask & 4 != 0 && class == 0 && slot == i64::from(SLOT_TABLES))
     }
 
     fn is_float_ty(&self, t: super::Ty) -> bool {
@@ -72,7 +77,7 @@ impl Module {
     }
 
     /// What the table constants alone decide ([`Ceiling`]).
-    pub(crate) fn spec_ceiling(&self) -> Ceiling {
+    pub(crate) fn spec_ceiling(&self, mask: u8) -> Ceiling {
         let reached = self.reached();
         let n = self.insts.len();
         let mut known = vec![false; n];
@@ -96,8 +101,8 @@ impl Module {
                 let k = match &inst.op {
                     Op::Call(f, args) => {
                         let name = self.funcs.get(*f as usize).map_or("", |f| f.name.as_str());
-                        if name.starts_with("dx.op.cbufferLoadLegacy") {
-                            let seed = args.get(1).is_some_and(|&h| self.table_cbv_handle(h));
+                        if name.starts_with("dx.op.cbufferLoadLegacy") || name.starts_with("dx.op.rawBufferLoad") {
+                            let seed = args.get(1).is_some_and(|&h| self.seed_handle(h, mask));
                             if seed {
                                 c.seeds += 1;
                             }
@@ -136,7 +141,7 @@ impl Module {
                 continue;
             }
             let inst = &self.insts[i as usize];
-            let seed = matches!(&inst.op, Op::Call(..)) && self.dx_name(&inst.op).is_some_and(|n| n.starts_with("dx.op.cbufferLoadLegacy"));
+            let seed = matches!(&inst.op, Op::Call(..)) && self.dx_name(&inst.op).is_some_and(|n| n.starts_with("dx.op.cbufferLoadLegacy") || n.starts_with("dx.op.rawBufferLoad"));
             if seed || matches!(inst.op, Op::Extract(..)) {
                 continue;
             }

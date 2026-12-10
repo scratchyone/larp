@@ -915,7 +915,10 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
-            super::spec::note_stats(self.m.spec_stats(), self.m.spec_ceiling());
+            super::spec::note_stats(
+                self.m.spec_stats(),
+                [self.m.spec_ceiling(1), self.m.spec_ceiling(3), self.m.spec_ceiling(7)],
+            );
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

@@ -67,7 +67,7 @@ pub struct Ceiling {
 thread_local! {
     static VALUES: RefCell<Option<Values>> = const { RefCell::new(None) };
     static GUARD: RefCell<BTreeMap<(u8, u32, u32), u32>> = const { RefCell::new(BTreeMap::new()) };
-    static STATS: Cell<Option<(Stats, Ceiling)>> = const { Cell::new(None) };
+    static STATS: Cell<Option<(Stats, [Ceiling; 3])>> = const { Cell::new(None) };
 }
 
 /// Runs `f` (a translation) with `values` for the table constants it reads at fixed offsets,
@@ -108,11 +108,12 @@ pub fn guard(guard: &[Guard], views: &HashMap<(u8, u32), Vec<u8>>) -> bool {
     })
 }
 
-pub(super) fn note_stats(s: Stats, c: Ceiling) {
+pub(super) fn note_stats(s: Stats, c: [Ceiling; 3]) {
     STATS.with(|x| x.set(Some((s, c))));
 }
 
 /// The counts of the last module this thread finished.
-pub fn last_stats() -> Option<(Stats, Ceiling)> {
+/// Ceilings: table constants; and view shapes; and view slot tables.
+pub fn last_stats() -> Option<(Stats, [Ceiling; 3])> {
     STATS.with(|x| x.take())
 }
