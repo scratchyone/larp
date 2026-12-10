@@ -195,12 +195,12 @@ mod tests {
         let set0 = Inst { op: Op::VarSet(var), ty: Ty::VOID, dst: None, args: vec![z0], origin: Origin::NONE };
         let (g, x) = inst(&mut f, Op::VarGet(var), Ty::F32, vec![]);
         let (kh, h) = inst(&mut f, Op::Const(vec![u64::from(0.5f32.to_bits())]), Ty::F32, vec![]);
-        let (ki, ii) = inst(&mut f, Op::SysVal(crate::ir::SysVal::LaneId), Ty::I32, vec![]);
+        let (ki, ii) = inst(&mut f, Op::SysVal(crate::ir::SysVal::Input { reg: larp_shader::ir::Reg::V(0) }), Ty::I32, vec![]);
         let (cv, fi) = inst(&mut f, Op::IToF { signed: false }, Ty::F32, vec![ii]);
         let (m, mv) = inst(&mut f, Op::MulLegacy, Ty::F32, vec![x, h]);
         let (a, av) = inst(&mut f, Op::FAdd, Ty::F32, vec![mv, fi]);
         let set1 = Inst { op: Op::VarSet(var), ty: Ty::VOID, dst: None, args: vec![av], origin: Origin::NONE };
-        let (kc, c) = inst(&mut f, Op::SysVal(crate::ir::SysVal::LaneId), Ty::I1, vec![]);
+        let (kc, c) = inst(&mut f, Op::SysVal(crate::ir::SysVal::Input { reg: larp_shader::ir::Reg::V(0) }), Ty::I1, vec![]);
         let (g2, x2) = inst(&mut f, Op::VarGet(var), Ty::F32, vec![]);
         let (l2, l2v) = inst(&mut f, Op::MulLegacy, Ty::F32, vec![x2, fi]);
         let st = Inst { op: Op::Export { target: crate::ir::ExpTarget(0), en: 1, compr: false, done: true, vm: false }, ty: Ty::VOID, dst: None, args: vec![l2v], origin: Origin::NONE };
