@@ -1360,6 +1360,37 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 let (op, sign) = (self.i8k(3), self.i8k(1));
                 out.push(self.dx_op("waveActiveOp.i32", 2, t32, 119, &[a[0][0], op, sign])?);
             }
+            Op::ReadFirstWhere => {
+                need(2)?;
+                self.rule(Rule::WaveOp);
+                self.stats.wave_ops = true;
+                // The lowest active lane with the condition: min over (cond ? lane : ~0),
+                // then that lane's x.
+                let t32 = self.int_ty(32);
+                let lane = self.dx_op("waveGetLaneIndex", 3, t32, 111, &[])?;
+                let none = self.i32k(u32::MAX);
+                let pick = self.select(a[0][0], lane, none)?;
+                let (op, sign) = (self.i8k(2), self.i8k(1));
+                let first = self.dx_op("waveActiveOp.i32", 2, t32, 119, &[pick, op, sign])?;
+                for e in 0..n {
+                    let x = el(1, e);
+                    let v = match s {
+                        Scalar::I32 | Scalar::F32 => {
+                            let t = self.scalar_ty(s);
+                            let ov = Self::overload(s);
+                            self.dx_op(&format!("waveReadLaneAt.{ov}"), 2, t, 117, &[x, first])?
+                        }
+                        Scalar::I1 => {
+                            let w = self.cast(1, x, t32)?;
+                            let r = self.dx_op("waveReadLaneAt.i32", 2, t32, 117, &[w, first])?;
+                            let z = self.i32k(0);
+                            self.cmp(33, r, z)?
+                        }
+                        _ => return Err(EmitError::Unsupported(format!("ReadFirstWhere of {s:?}"))),
+                    };
+                    out.push(v);
+                }
+            }
             // No native lowering here yet: the reference's own lowering of the instruction,
             // through the environment, or the shader falls back.
             other => match env.emit(self, i, a) {
