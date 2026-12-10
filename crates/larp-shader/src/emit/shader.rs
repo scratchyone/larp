@@ -978,7 +978,7 @@ impl Shader {
         // validator compares the flags with what the code uses).
         self.set_opt_context();
         if passes != 0 {
-            if super::spec::on() && self.m.preserve_fp_contraction {
+            if super::spec::on() && (self.m.preserve_fp_contraction || self.m.calls_named("dx.op.discard")) {
                 super::spec::note_refused();
             }
             self.m.optimise(passes);

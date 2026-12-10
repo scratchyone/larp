@@ -80,7 +80,8 @@ thread_local! {
 ///
 /// A program whose results other pipelines must match bit for bit (one that writes a position
 /// or depth: a depth prepass and the main pass must agree, else geometry clips and z-fights)
-/// is refused: the caller keeps the plain translation for it ([`refused`]), so a variant can
+/// is refused, and so is a pixel program that discards (an alpha-tested depth prepass and the
+/// main pass must kill the same pixels): the caller keeps the plain translation for it ([`refused`]), so a variant can
 /// never change bits another, unchanged pipeline shares.
 pub fn with_values<R>(values: Values, f: impl FnOnce() -> R) -> (R, Vec<Guard>) {
     REFUSED.with(|r| r.set(false));

@@ -10,6 +10,11 @@ impl Module {
         Some(self.funcs.get(*f as usize)?.name.as_str())
     }
 
+    /// Whether the module calls a function whose name starts with `prefix`.
+    pub(crate) fn calls_named(&self, prefix: &str) -> bool {
+        self.insts.iter().any(|i| self.dx_name(&i.op).is_some_and(|n| n.starts_with(prefix)))
+    }
+
     /// Counts of the reached code.
     pub(crate) fn spec_stats(&self) -> Stats {
         let reached = self.reached();
