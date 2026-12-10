@@ -3031,6 +3031,7 @@ fn graphics_depth_bounds_pipeline(
 /// mesh shader but the debug layer wants to agree with the shader (1323).
 /// The translation makes triangle mesh shaders only (`mesh_prologue`
 /// refuses others).
+#[allow(clippy::too_many_arguments)]
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -3277,6 +3278,7 @@ fn mesh_split(
         cs_root: croot.root.clone(),
         mirrored,
         out_param,
+        params: params.len() as u32,
         max_prims: split.max_prims,
     }))
 }
@@ -4867,14 +4869,17 @@ mod mesh_split_tests {
     }
 
     /// A synthetic split (hand-written index and vertex programs keeping
-    /// the binding contract of `larp_shader::emit::mesh_split`) drawn as
-    /// `crate::draw` draws a split mesh dispatch (`crate::meshsplit::record`),
-    /// on the root signatures [`split_root_keys`] makes: three groups of a
-    /// four-lane quad (two triangles and a degenerate slot each) over a 64x16
-    /// viewport of four 16-pixel columns. The index program reads the lanes
+    /// the binding contract of `larp_shader::emit::mesh_split`) recorded as
+    /// `crate::draw` records a segment of split mesh dispatches
+    /// (`crate::meshsplit::execute`), on the root signatures
+    /// [`split_root_keys`] makes: a dispatch of two groups and one of one,
+    /// each group a four-lane quad (two triangles and a degenerate slot)
+    /// over a 64x16 viewport of four 16-pixel columns, the second dispatch's
+    /// user data placing it at column 2. The index program reads the lanes
     /// and slots from the mirrored user data, so the columns are covered only
-    /// if the graphics arguments reached the compute bind point; the pixel
-    /// stage's parameter sits at the same register as the vertex stage's.
+    /// if each dispatch's graphics arguments reached the compute bind point
+    /// and each draw fetched its own place; the pixel stage's parameter sits
+    /// at the same register as the vertex stage's.
     #[test]
     #[ignore = "needs a D3D12 GPU with enhanced barriers and FXC (windy)"]
     fn mesh_split_synthetic_pair_draws_what_the_index_program_wrote() {
@@ -4893,10 +4898,10 @@ void main(uint3 g : SV_GroupID, uint t : SV_GroupThreadID) {
     idx.Store3(((g.x * P + t) * 3) * 4, g.x * L + local);
 }";
         const VS: &str = r"
-cbuffer U : register(b0, space0) { uint L; uint P; };
+cbuffer U : register(b0, space0) { uint L; uint P; uint column; };
 float4 main(uint id : SV_VertexID) : SV_Position {
     uint g = id / L, lane = id % L;
-    float x0 = -1.0 + 0.5 * g;
+    float x0 = -1.0 + 0.5 * (g + column);
     return float4((lane & 1) ? x0 + 0.5 : x0, (lane & 2) ? 1.0 : -1.0, 0.0, 1.0);
 }";
         const PS: &str = r"
@@ -4948,7 +4953,7 @@ void main(float4 pos : SV_Position) {
 
         // The mesh pipeline's root parameters: the mesh stage's user data,
         // then the pixel stage's (the same register, another visibility).
-        let params = vec![constants(2, MESH), constants(1, PIXEL), view(D3D12_ROOT_PARAMETER_TYPE_UAV, 3, PIXEL)];
+        let params = vec![constants(3, MESH), constants(1, PIXEL), view(D3D12_ROOT_PARAMETER_TYPE_UAV, 3, PIXEL)];
         let ((gp, gs), (cp, csm)) = split_root_keys(&params, &[], (1, 0)).unwrap();
         let key = |compute, params, samplers| RootSignatureKey { device: device.as_raw() as usize, compute, params, samplers };
         let groot = cached_root_signature(&device, key(false, gp, gs)).expect("graphics root signature");
@@ -5017,12 +5022,26 @@ void main(float4 pos : SV_Position) {
                 (b, at.cast())
             }
         };
-        let (groups, lanes, slots) = (3u32, 4u32, 3u32);
-        let (count, size) = crate::meshsplit::plan([groups, 1, 1], slots).unwrap();
-        let (indices, indices_at) = shared(size);
+        let (lanes, slots) = (4u32, 3u32);
+        let mut segment = crate::meshsplit::Segment::default();
         let (hits, hits_at) = shared(256);
         // SAFETY: within the mapped 256 bytes.
         unsafe { std::ptr::write_bytes(hits_at, 0, 64) };
+        // SAFETY: a live buffer.
+        let hits_gpu = unsafe { hits.GetGPUVirtualAddress() };
+        let ids = [groot.root.as_raw() as usize, gfx.as_raw() as usize, croot.root.as_raw() as usize, cs.as_raw() as usize];
+        let users = [[lanes, slots, 0], [lanes, slots, 2]];
+        for (x, user) in [(2u32, &users[0]), (1, &users[1])] {
+            let (count, bytes) = crate::meshsplit::plan([x, 1, 1], slots).unwrap();
+            let args = [
+                Some(crate::meshsplit::Mirror::Constants(user)),
+                Some(crate::meshsplit::Mirror::Constants(&[1])),
+                Some(crate::meshsplit::Mirror::Uav(hits_gpu)),
+            ];
+            segment.push(1, ids, (1, 1), (x, count, bytes), args.into_iter());
+        }
+        assert_eq!(segment.bytes, 512);
+        let (indices, indices_at) = shared(segment.bytes);
 
         // SAFETY: plain creation of a direct queue, allocator, list and fence.
         let (queue, alloc, list, fence): (ID3D12CommandQueue, ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12Fence) = unsafe {
@@ -5033,28 +5052,15 @@ void main(float4 pos : SV_Position) {
             let list = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
             (queue, alloc, list, device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap())
         };
-        let user = [lanes, slots];
         // SAFETY: an open list; live pipelines, root signatures and buffers.
         unsafe {
-            // As `crate::draw` binds the split's graphics pipeline.
-            list.SetGraphicsRootSignature(&groot.root);
-            list.SetPipelineState(&gfx);
-            list.SetGraphicsRoot32BitConstants(0, 2, user.as_ptr().cast(), 0);
-            list.SetGraphicsRoot32BitConstant(1, 1, 0);
-            list.SetGraphicsRootUnorderedAccessView(2, hits.GetGPUVirtualAddress());
             list.RSSetViewports(&[D3D12_VIEWPORT { Width: 64.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() }]);
             list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 64, bottom: 16 }]);
             let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
-            crate::meshsplit::record(
-                &list,
-                &croot.root,
-                &cs,
-                &gfx,
-                [crate::meshsplit::Mirror::Constants(&user)].into_iter(),
-                1,
-                (groups, count, indices.GetGPUVirtualAddress()),
-                || crate::barriers::record_wait(&list7, crate::barriers::Wait::SplitAfter),
-            );
+            let objects = |_| crate::meshsplit::Objects { cs_root: &croot.root, cs: &cs, gfx_root: &groot.root, gfx: &gfx };
+            crate::meshsplit::execute(&list, &segment, objects, indices.GetGPUVirtualAddress(), || {
+                crate::barriers::record_wait(&list7, crate::barriers::Wait::SplitAfter)
+            });
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             queue.Signal(&fence, 1).unwrap();
@@ -5064,15 +5070,16 @@ void main(float4 pos : SV_Position) {
         }
         drop(alloc);
         // SAFETY: the mapped buffers, the GPU done with them.
-        let (written, counted) = unsafe {
-            (std::slice::from_raw_parts(indices_at, count as usize).to_vec(), std::slice::from_raw_parts(hits_at, 4).to_vec())
+        let (first, second, counted) = unsafe {
+            (
+                std::slice::from_raw_parts(indices_at, 18).to_vec(),
+                std::slice::from_raw_parts(indices_at.add(64), 9).to_vec(),
+                std::slice::from_raw_parts(hits_at, 4).to_vec(),
+            )
         };
-        let mut expect = Vec::new();
-        for g in 0..groups {
-            let b = g * lanes;
-            expect.extend([b, b + 1, b + 2, b + 2, b + 1, b + 3, b, b, b]);
-        }
-        assert_eq!(written, expect, "the index program's writes");
+        let quad = |b: u32| [b, b + 1, b + 2, b + 2, b + 1, b + 3, b, b, b];
+        assert_eq!(first, [quad(0), quad(lanes)].concat(), "the first index program's writes");
+        assert_eq!(second, quad(0).to_vec(), "the second index program's writes, at its own place");
         assert_eq!(counted, vec![256, 256, 256, 0], "pixels drawn a column");
     }
 }

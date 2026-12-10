@@ -2642,6 +2642,13 @@ struct Sent {
     capturing: bool,
     staged: StagedDraw,
     batch: DrawBatch,
+    /// Split mesh dispatches not yet recorded (`crate::meshsplit::Segment`),
+    /// and the mesh pipelines of its entries.
+    split: crate::meshsplit::Segment,
+    split_pipelines: Vec<crate::meshsplit::Held>,
+    /// A split mesh dispatch's own bind is running: it joins the segment
+    /// rather than recording it.
+    split_binding: bool,
 }
 
 impl Sent {
@@ -2661,6 +2668,9 @@ impl Sent {
         self.capturing = false;
         self.staged.clear();
         self.batch.clear();
+        self.split.clear();
+        self.split_pipelines.clear();
+        self.split_binding = false;
     }
 
     #[inline]
@@ -3368,6 +3378,9 @@ impl State {
     /// Flushes any buffered consecutive `DispatchMesh`/`Dispatch` batch onto `list`.
     #[inline]
     pub(crate) fn flush_batch(&mut self, list: &HostList) {
+        if !self.sent.split.is_empty() {
+            self.flush_split(list);
+        }
         if self.sent.has_batch() {
             self.sent.flush_batch(list);
         }
@@ -4678,6 +4691,10 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        // Anything but a split mesh dispatch records the split ones before it.
+        if !self.sent.split_binding && !self.sent.split.is_empty() {
+            self.flush_split(list);
+        }
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
@@ -6582,11 +6599,15 @@ impl State {
     }
 
     /// A mesh dispatch of `x` groups through a pipeline with a vertex split
-    /// (`crate::meshsplit`, `LARP_MESH_AS_VS`), drawn as the split's index
-    /// dispatch and indexed draw: what became of it, or None when it runs
-    /// as a mesh dispatch (nothing of it recorded but, when the root
-    /// arguments of the mesh program are not known on the list, the split's
-    /// graphics binding, which the mesh pipeline's binding replaces).
+    /// (`crate::meshsplit`, `LARP_MESH_AS_VS`): bound as the split's
+    /// graphics pipeline and kept, with the root arguments the bind left, in
+    /// the list's open segment of split dispatches, which is recorded
+    /// (`Self::flush_split`) before anything else is recorded into the list
+    /// or as the segment rule says (`crate::meshsplit::boundary`). What
+    /// became of it, or None when it runs as a mesh dispatch (nothing of it
+    /// recorded but, when the root arguments of the mesh program are not
+    /// known on the list, the split's graphics binding, which the mesh
+    /// pipeline's binding replaces).
     fn dispatch_mesh_split(&mut self, list: &HostList, x: u32) -> Option<Prepare> {
         if !crate::perf_flags::mesh_as_vs() || list.is_compute() || self.quad_mask.is_some() {
             return None;
@@ -6606,8 +6627,27 @@ impl State {
                 return None;
             }
         };
-        self.flush_batch(list);
-        if !self.bind(list, &split.gfx, false) || !self.input_buffers(list, split.gfx.slots, false) {
+        let rule = crate::meshsplit::boundary(crate::meshsplit::DrawFacts {
+            other_list: self.sent.split.list_id != list.id(),
+            heaps_change: self.host_heaps != self.heaps,
+            pass_state_left: list.pass_state_left(),
+            queries_open: list.queries().open(),
+            stores: split.gfx.stages.iter().any(|s| s.translated().stores || s.translated().stores_images),
+            diagnostics: cfg!(feature = "diagnostics"),
+            segment_draws: self.sent.split.entries.len(),
+            segment_bytes: self.sent.split.bytes,
+            bytes,
+        });
+        if rule != crate::meshsplit::Boundary::Defer && !self.sent.split.is_empty() {
+            self.flush_split(list);
+        }
+        if self.sent.has_batch() {
+            self.sent.flush_batch(list);
+        }
+        self.sent.split_binding = true;
+        let bound = self.bind(list, &split.gfx, false) && self.input_buffers(list, split.gfx.slots, false);
+        self.sent.split_binding = false;
+        if !bound {
             return Some(Prepare::Dropped);
         }
         self.targets_used(list);
@@ -6623,48 +6663,104 @@ impl State {
             crate::meshsplit::fell_back(crate::meshsplit::Fallback::Unknown);
             return None;
         }
-        let Some((buffer, offset)) = list.split_index_place(bytes) else {
-            crate::meshsplit::fell_back(crate::meshsplit::Fallback::NoPlace);
-            return None;
+        let args = (0..split.params as usize).map(|i| {
+            let h = had.get(i)?;
+            Some(match h.kind {
+                0 => return None,
+                k if k == Arg::Constants as u8 => crate::meshsplit::Mirror::Constants(&h.words),
+                k if k == Arg::Srv as u8 || k == Arg::RtasSrv as u8 => crate::meshsplit::Mirror::Srv(h.value),
+                k if k == Arg::Cbv as u8 => crate::meshsplit::Mirror::Cbv(h.value),
+                k if k == Arg::Uav as u8 => crate::meshsplit::Mirror::Uav(h.value),
+                _ => crate::meshsplit::Mirror::Table(h.value),
+            })
+        });
+        let ids = [
+            split.gfx.root.as_raw() as usize,
+            split.gfx.pso.as_raw() as usize,
+            split.cs_root.as_raw() as usize,
+            split.cs.as_raw() as usize,
+        ];
+        self.sent.split.push(list.id(), ids, (split.mirrored, split.out_param), (x, count, bytes), args);
+        self.sent.split_pipelines.push(crate::meshsplit::Held(p.clone()));
+        if rule == crate::meshsplit::Boundary::Alone {
+            self.flush_split(list);
+        }
+        Some(Prepare::Ready)
+    }
+
+    /// Records the open segment of split mesh dispatches
+    /// (`crate::meshsplit::Segment::plan`): their index programs into one
+    /// place of the list's, one barrier, their draws in order. Without a
+    /// place, each runs as the mesh dispatch it was (the mesh pipeline takes
+    /// the same root arguments in the same places).
+    fn flush_split(&mut self, list: &HostList) {
+        use crate::meshsplit::Saved;
+        let segment = std::mem::take(&mut self.sent.split);
+        let pipelines = std::mem::take(&mut self.sent.split_pipelines);
+        if segment.is_empty() {
+            return;
+        }
+        if segment.list_id != list.id() {
+            once!("mesh as vs: split dispatches of another host list dropped");
+            return;
+        }
+        let l = &list.list;
+        // SAFETY (every call below): an open direct list; the pipelines and
+        // root signatures of the segment's splits, kept by `pipelines` and
+        // the list; root arguments the graphics bind point had for these
+        // root signatures' parameters; the index place is the list's.
+        let set = |compute: bool, param: u32, arg: Saved| unsafe { crate::meshsplit::set_arg(l, &segment, compute, param, arg) };
+        let split_of = |e: usize| pipelines[e].0.mesh_split.as_deref().expect("a split pipeline");
+        let Some((buffer, offset)) = list.split_index_place(segment.bytes) else {
+            for (e, entry) in segment.entries.iter().enumerate() {
+                crate::meshsplit::fell_back(crate::meshsplit::Fallback::NoPlace);
+                let p = &pipelines[e].0;
+                // SAFETY: as above; the mesh pipeline's root signature has
+                // the split's graphics parameters in the same places.
+                unsafe {
+                    l.SetGraphicsRootSignature(&p.root);
+                    l.SetPipelineState(&p.pso);
+                }
+                for (param, &arg) in segment.saved[entry.args.clone()].iter().enumerate() {
+                    set(false, param as u32, arg);
+                }
+                // SAFETY: as above.
+                unsafe { list.list7.DispatchMesh(entry.x, 1, 1) };
+                self.keep_unk(list, p.pso.as_raw() as usize, p.pso_unk.as_ref());
+                self.keep_unk(list, p.root.as_raw() as usize, p.root_unk.as_ref());
+            }
+            list.note_gpu_work();
+            self.host_roots[0] = 0;
+            self.host_pipeline = 0;
+            return;
         };
         // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + offset;
+        let base = unsafe { buffer.GetGPUVirtualAddress() } + offset;
         if crate::perf_flags::opt_barriers() {
             crate::barriers::wait(list, crate::barriers::Wait::SplitBefore);
         }
-        let args = had.iter().take(split.mirrored as usize).map(|h| match h.kind {
-            k if k == Arg::Constants as u8 => crate::meshsplit::Mirror::Constants(&h.words),
-            k if k == Arg::Srv as u8 || k == Arg::RtasSrv as u8 => crate::meshsplit::Mirror::Srv(h.value),
-            k if k == Arg::Cbv as u8 => crate::meshsplit::Mirror::Cbv(h.value),
-            k if k == Arg::Uav as u8 => crate::meshsplit::Mirror::Uav(h.value),
-            _ => crate::meshsplit::Mirror::Table(h.value),
-        });
-        // SAFETY: an open direct list whose graphics bind point has the
-        // split's graphics pipeline and arguments (bound above); the split's
-        // compute root signature's parameters `0..mirrored` are the graphics
-        // ones' (`crate::pipeline::host::split_root_keys`); the index place
-        // is the list's.
+        let objects = |e: usize| {
+            let split = split_of(e);
+            crate::meshsplit::Objects { cs_root: &split.cs_root, cs: &split.cs, gfx_root: &split.gfx.root, gfx: &split.gfx.pso }
+        };
+        // SAFETY: as above.
         unsafe {
-            crate::meshsplit::record(
-                &list.list,
-                &split.cs_root,
-                &split.cs,
-                &split.gfx.pso,
-                args,
-                split.out_param,
-                (x, count, gpu),
-                || {
-                    list.note_gpu_work();
-                    crate::barriers::wait(list, crate::barriers::Wait::SplitAfter);
-                },
-            );
+            crate::meshsplit::execute(l, &segment, objects, base, || {
+                list.note_gpu_work();
+                crate::barriers::wait(list, crate::barriers::Wait::SplitAfter);
+            });
         }
         list.note_gpu_work();
-        self.keep_unk(list, split.cs.as_raw() as usize, split.cs_unk.as_ref());
-        self.keep_unk(list, split.cs_root.as_raw() as usize, split.cs_root_unk.as_ref());
+        for p in &pipelines {
+            let split = p.0.mesh_split.as_deref().expect("a split pipeline");
+            self.keep_unk(list, split.cs.as_raw() as usize, split.cs_unk.as_ref());
+            self.keep_unk(list, split.cs_root.as_raw() as usize, split.cs_root_unk.as_ref());
+            crate::meshsplit::drawn();
+        }
+        // The graphics bind point ends as the last dispatch's bind left it
+        // (its root signature, pipeline and arguments): what `host_roots`
+        // and `sent` say.
         self.after_split(list);
-        crate::meshsplit::drawn();
-        Some(Prepare::Ready)
     }
 
     /// What a split mesh dispatch changed on the list put back as the
