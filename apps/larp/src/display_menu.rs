@@ -80,7 +80,7 @@ struct ItemSpec {
     max_choice: i32,
     last_label_state: AtomicU64,
     /// Pre-formatted `"<Label>: <Value>"` strings indexed by choice (`0` = Default).
-    /// Non-empty for `WidgetKind::Stepper`; looked up dynamically in `hook_text_lookup`.
+    /// Non-empty for `WidgetKind::Stepper`; looked up dynamically in `resolve_text`.
     value_labels: Vec<CString>,
 }
 
@@ -93,7 +93,6 @@ struct HookState {
 
 static STATE: OnceLock<HookState> = OnceLock::new();
 static ORIG_LOAD_CATEGORY: AtomicUsize = AtomicUsize::new(0);
-static ORIG_TEXT_LOOKUP: AtomicUsize = AtomicUsize::new(0);
 
 static VTABLES_INIT: AtomicBool = AtomicBool::new(false);
 static mut CUSTOM_TOGGLE_MAIN_VT: [usize; 10] = [0; 10];
@@ -102,7 +101,6 @@ static mut CUSTOM_INT_MAIN_VT: [usize; 10] = [0; 10];
 static mut CUSTOM_INT_INNER_VT: [usize; 2] = [0; 2];
 
 type LoadCategoryFn = unsafe extern "C" fn(*mut c_void, *const u32);
-type TextLookupFn = unsafe extern "C" fn(*mut c_void, u32, u8) -> *const c_char;
 type FindOrCreateGroupFn = unsafe extern "C" fn(*mut c_void, *const [u32; 2]) -> *mut c_void;
 type CountVisibleRowsFn = unsafe extern "C" fn(*mut c_void, *mut u32) -> u32;
 type SetRowCountFn = unsafe extern "C" fn(*mut c_void, u32);
@@ -277,24 +275,19 @@ pub fn install(blake3_hex: &str, base: usize) {
         return;
     }
 
-    // Install text lookup detour first; if its prologue does not match, refuse
-    // cleanly before touching `LoadCategory`.
-    let tl = &meta.text_lookup;
+    // The shared text lookup hook first (`native_text`); if its prologue
+    // does not match, refuse cleanly before touching `LoadCategory`.
     // SAFETY: `meta` belongs to this exact build hash, mapped at `base`, and no
     // title thread runs yet; `larp_loader::detour` verifies the prologue bytes.
-    if let Err(e) = unsafe {
-        larp_loader::detour(
-            base + tl.rva,
-            tl.entry,
-            tl.rip_relative,
-            hook_text_lookup as *const () as usize,
-            &ORIG_TEXT_LOOKUP,
-        )
-    } {
+    if let Err(e) = unsafe { crate::native_text::install(base, &meta.text_lookup) } {
         tracing::warn!(
             "display_menu: text lookup at title+{:#x} refused ({e}); native Display group disabled",
-            tl.rva
+            meta.text_lookup.rva
         );
+        return;
+    }
+    if !crate::native_text::register(SYNTH_HASH_BASE, SYNTH_HASH_END, resolve_text) {
+        tracing::warn!("display_menu: its text range is taken; native Display group disabled");
         return;
     }
 
@@ -354,6 +347,7 @@ fn lookup_synthetic_text(
     texts.get(&hash).map(|c| c.as_ptr())
 }
 
+#[cfg(test)]
 /// Dispatches a `CTextDatabase::Lookup` call: only hashes inside
 /// `SYNTH_HASH_BASE..SYNTH_HASH_END` that exist in our catalog are answered
 /// synthetically; every other hash (including native hashes `>= SYNTH_HASH_END`)
@@ -371,29 +365,10 @@ fn dispatch_text_lookup(
     orig()
 }
 
-unsafe extern "C" fn hook_text_lookup(ctx: *mut c_void, hash: u32, flag: u8) -> *const c_char {
-    let call_orig = || {
-        let orig = ORIG_TEXT_LOOKUP.load(Ordering::Acquire);
-        if orig != 0 {
-            // SAFETY: trampoline produced by `larp_loader::detour` for this exact signature.
-            let f: TextLookupFn = unsafe { std::mem::transmute(orig) };
-            unsafe { f(ctx, hash, flag) }
-        } else {
-            std::ptr::null()
-        }
-    };
-    if (SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&hash) {
-        if let Some(st) = STATE.get() {
-            return dispatch_text_lookup(
-                &st.texts,
-                &st.items,
-                hash,
-                larp_hle::settings::get_setting_choice,
-                call_orig,
-            );
-        }
-    }
-    call_orig()
+/// Our text for a hash of `SYNTH_HASH_BASE..SYNTH_HASH_END`, for `native_text`.
+fn resolve_text(hash: u32) -> Option<*const c_char> {
+    let st = STATE.get()?;
+    lookup_synthetic_text(&st.texts, &st.items, hash, larp_hle::settings::get_setting_choice)
 }
 
 unsafe extern "C" fn custom_noop_init(_this: *mut c_void) {}
@@ -948,7 +923,6 @@ mod tests {
         );
         assert!(STATE.get().is_none());
         assert_eq!(ORIG_LOAD_CATEGORY.load(Ordering::Acquire), 0);
-        assert_eq!(ORIG_TEXT_LOOKUP.load(Ordering::Acquire), 0);
     }
 
     #[test]
