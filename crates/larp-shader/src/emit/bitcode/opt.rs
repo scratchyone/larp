@@ -224,6 +224,11 @@ pub const MESH_COUNTS: u32 = 67_108_864;
 /// paths, and a page fault noted again under the same condition is noted
 /// once.
 pub const PAGES: u32 = 134_217_728;
+/// [`FINITE_MUL`] facts beyond arithmetic: a depth comparison's result
+/// (`sampleCmp*`, channel 0) is in `[0.0, 1.0]` and never NaN, and
+/// `max(x, +0.0)` with its signed-zero fixup maps NaN, `-0.0` and `+0.0` in
+/// `x` to `+0.0`.
+pub const FINITE_SRC: u32 = 1_073_741_824;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD
@@ -248,7 +253,8 @@ pub const MODULE: u32 = DEAD
     | MS_PS_UNIFORM
     | WIDEN_LOADS
     | MESH_COUNTS
-    | PAGES;
+    | PAGES
+    | FINITE_SRC;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
 
@@ -838,6 +844,7 @@ impl Module {
                     ms_ps_hot,
                     cs_hot,
                     mesh_pso_opt,
+                    passes & FINITE_SRC != 0,
                 ) {
                     break;
                 }
@@ -879,6 +886,7 @@ impl Module {
                     true,
                     cs_hot,
                     mesh_pso_opt,
+                    passes & FINITE_SRC != 0,
                 )
             {
                 if passes & DEAD != 0 {
@@ -8596,6 +8604,7 @@ impl Module {
         ms_ps_hot: bool,
         cs_hot: bool,
         mesh_pso_opt: bool,
+        finite_src: bool,
     ) -> bool {
         if self.blocks.is_empty() {
             return false;
@@ -9236,6 +9245,23 @@ impl Module {
                 let ty = self.insts[i as usize].ty;
                 if is_float_ty(self, ty) {
                     let bnd = match &self.insts[i as usize].op {
+                        // A depth comparison's result: each texel compares to 0.0 or
+                        // 1.0 and filtering weighs them, so `[0.0, 1.0]` and never NaN
+                        // (whatever the texels, the reference or the view hold). Only
+                        // the first channel is the comparison's.
+                        Op::Extract(agg, 0)
+                            if finite_src
+                                && let V::Inst(ci) = *agg
+                                && let Op::Call(cf, _) = self.insts[ci as usize].op
+                                && self.funcs[cf as usize].name.starts_with("dx.op.sampleCmp") =>
+                        {
+                            FBound {
+                                lo: 0.0,
+                                hi: 1.0,
+                                no_nan: true,
+                                no_neg_zero: false,
+                            }
+                        }
                         Op::Cast(Cast::Bitcast, x) if ms_ps_hot => {
                             if self.int_bits(self.type_of(*x)) == Some(32)
                                 && (self.known_zeros(*x, 32, 4) & 0x8000_0000) != 0
@@ -9810,8 +9836,64 @@ impl Module {
             }
             false
         };
+        // With `finite_src`, `max(x, +0.0)` with its signed-zero fixup,
+        // `select(x == 0.0, +0.0, FMax(x, +0.0))`, is `+0.0` for `x` NaN (`FMax`
+        // gives the other operand), `-0.0` and `+0.0` alike. The comparison and
+        // the `FMax` of such a pair, when that select is all that reads them,
+        // map NaN, `-0.0` and `+0.0` in `x` identically.
+        let mut zero_clamp_only = vec![false; if finite_src { n_insts } else { 0 }];
+        if finite_src {
+            let fmax_pos_zero_of = |m: &Self, v: V| -> Option<V> {
+                let V::Inst(fi) = v else { return None };
+                let Op::Call(f, ref args) = m.insts[fi as usize].op else { return None };
+                if args.len() != 3
+                    || m.funcs[f as usize].name != "dx.op.binary.f32"
+                    || m.int_k(args[0]) != Some((32, 35))
+                {
+                    return None;
+                }
+                if m.float_bits_k(args[2]) == Some(0) {
+                    Some(args[1])
+                } else if m.float_bits_k(args[1]) == Some(0) {
+                    Some(args[2])
+                } else {
+                    None
+                }
+            };
+            let mut uses = vec![0u32; n_insts];
+            let mut clamp_uses = vec![0u32; n_insts];
+            for b in 0..self.blocks.len() {
+                for &j in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                    for_each_operand(&self.insts[j as usize].op, |v| {
+                        if let V::Inst(x) = v {
+                            uses[x as usize] += 1;
+                        }
+                    });
+                    if let Op::Select(c, t, f) = self.insts[j as usize].op
+                        && self.float_bits_k(t) == Some(0)
+                        && let Some(x) = fmax_pos_zero_of(self, f)
+                        && oeq_zero_of(self, c) == Some(x)
+                        && let (V::Inst(ci), V::Inst(fi)) = (c, f)
+                        && c != f
+                    {
+                        clamp_uses[ci as usize] += 1;
+                        clamp_uses[fi as usize] += 1;
+                    }
+                }
+                if let Some(Term::CondBr(V::Inst(x), _, _)) = self.blocks[b].term {
+                    uses[x as usize] += 1;
+                }
+            }
+            for x in 0..n_insts {
+                zero_clamp_only[x] = clamp_uses[x] > 0 && clamp_uses[x] == uses[x];
+            }
+        }
+        let zero_clamp_only = &zero_clamp_only;
         let use_is_nz_insensitive = |m: &Self, target: u32, user: u32, nz: &[bool], users_map: &[Vec<u32>]| -> (bool, bool) {
             let op = &m.insts[user as usize].op;
+            if finite_src && zero_clamp_only[user as usize] {
+                return (true, true);
+            }
             match op {
                 Op::Phi(_) => (false, bit_alg && nz[user as usize]),
                 // Float comparisons treat -0.0 and +0.0 identically.
@@ -12782,6 +12864,196 @@ mod finite_mul_tests {
         // subnormal (< f32::MIN_POSITIVE) so `oeq(subnorm, 0)` MUST stay.
         assert_eq!(count_selects(&m), 1);
     }
+
+    /// Channel `ch` of a `sampleCmpLevelZero` (opcode 65) of a view made up
+    /// by `tag`.
+    fn emit_sample_cmp(m: &mut Module, b: usize, f32t: Ty, i32t: Ty, tag: u32, ch: u32) -> V {
+        let ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let ft = m.func_ty(ret, vec![i32t, i32t, f32t, f32t, f32t]);
+        let fid = m.function("dx.op.sampleCmpLevelZero.f32", ft, Some(Attr::ReadOnly), false);
+        let op = m.i32(65);
+        let view = m.i32(tag);
+        let u = emit_unknown_f32(m, b, f32t, "coord");
+        let r = emit_unknown_f32(m, b, f32t, "reference");
+        let call = m.call(b, fid, vec![op, view, u, u, r]);
+        m.extract(b, call, ch)
+    }
+
+    /// One of ±0.0, 1.0, -2.0, ±Inf, NaN and the least denormal, picked by a
+    /// made-up read `name`: to the analysis as unknown as any read.
+    fn emit_special_f32(m: &mut Module, b: usize, i32t: Ty, name: &str) -> V {
+        const SPECIAL: [u32; 8] = [
+            0x0000_0000,
+            0x8000_0000,
+            0x3F80_0000,
+            0xC000_0000,
+            0x7F80_0000,
+            0xFF80_0000,
+            0x7FC0_0000,
+            0x0000_0001,
+        ];
+        let ft = m.func_ty(i32t, vec![]);
+        let fid = m.function(name, ft, Some(Attr::ReadOnly), false);
+        let r = m.call(b, fid, vec![]);
+        let seven = m.i32(7);
+        let k = m.bin(b, Bin::And, r, seven);
+        let mut v = m.f32(SPECIAL[0]);
+        for (j, &bits) in SPECIAL.iter().enumerate().skip(1) {
+            let kj = m.i32(j as u32);
+            let c = m.cmp(b, pred::EQ, k, kj);
+            let x = m.f32(bits);
+            v = m.select(b, c, x, v);
+        }
+        v
+    }
+
+    fn emit_fmax(m: &mut Module, b: usize, f32t: Ty, i32t: Ty, x: V, y: V) -> V {
+        let ft = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let fid = m.function("dx.op.binary.f32", ft, Some(Attr::ReadNone), false);
+        let op = m.i32(35);
+        m.call(b, fid, vec![op, x, y])
+    }
+
+    fn count_ors(m: &Module) -> usize {
+        m.blocks
+            .iter()
+            .flat_map(|blk| &blk.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Or, ..)))
+            .count()
+    }
+
+    /// `legacy(x, y)` read only by `max(·, +0.0)` with `lower.rs`'s signed-zero
+    /// fixup (`select(v == 0, +0.0, FMax(v, +0.0))`); `escape` also hands the
+    /// `FMax` to a sink.
+    fn max_zero_idiom(escape: bool, k_bits: u32) -> Module {
+        let (mut m, b, f32t, i32t) = mk_module();
+        let u0 = emit_special_f32(&mut m, b, i32t, "u0");
+        let u1 = emit_special_f32(&mut m, b, i32t, "u1");
+        let x = emit_legacy_mul(&mut m, b, u0, u1);
+        let k = m.f32(k_bits);
+        let zero = m.f32(0);
+        let mx = emit_fmax(&mut m, b, f32t, i32t, x, k);
+        let z = m.cmp(b, pred::OEQ, x, zero);
+        let r = m.select(b, z, zero, mx);
+        emit_sink(&mut m, b, f32t, r);
+        if escape {
+            emit_sink(&mut m, b, f32t, mx);
+        }
+        m
+    }
+
+    /// Runs `m` before and after `passes` over 512 made-up inputs (with
+    /// [`emit_special_f32`] operands every pair of specials comes up) and
+    /// asserts every run has the same effects.
+    fn assert_bit_exact(m: &mut Module, passes: u32) {
+        let before: Vec<_> = (0..512).map(|s| super::super::interp::run(m, s, 10_000)).collect();
+        m.optimise(passes);
+        for (seed, exp) in before.iter().enumerate() {
+            let got = super::super::interp::run(m, seed as u64, 10_000);
+            assert!(got.finished && exp.effects == got.effects, "not bit-exact for seed {seed}");
+        }
+    }
+
+    #[test]
+    fn special_operands_catch_a_dropped_guard() {
+        // The operands `assert_bit_exact` draws do hit `0 * Inf`, `0 * NaN`
+        // and `-0.0`: dropping a needed guard by hand shows up.
+        let (mut m, b, f32t, i32t) = mk_module();
+        let u0 = emit_special_f32(&mut m, b, i32t, "u0");
+        let u1 = emit_special_f32(&mut m, b, i32t, "u1");
+        let x = emit_legacy_mul(&mut m, b, u0, u1);
+        emit_sink(&mut m, b, f32t, x);
+        let runs = |m: &Module| -> Vec<_> {
+            (0..512).map(|s| super::super::interp::run(m, s, 10_000).effects).collect()
+        };
+        let before = runs(&m);
+        let V::Inst(sel) = x else { unreachable!() };
+        let Op::Select(_, _, mul) = m.insts[sel as usize].op else { unreachable!() };
+        let f = m.bool(false);
+        m.insts[sel as usize].op = Op::Select(f, mul, mul);
+        let after = runs(&m);
+        let differ = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+        assert!(differ > 0, "no run tells the plain product from the legacy one");
+    }
+
+    #[test]
+    fn finite_src_drops_guard_for_two_depth_comparisons() {
+        for (passes, guards) in [(DEAD | FOLD | FINITE_MUL, 1), (DEAD | FOLD | FINITE_MUL | FINITE_SRC, 0)] {
+            let (mut m, b, f32t, i32t) = mk_module();
+            let a = emit_sample_cmp(&mut m, b, f32t, i32t, 1, 0);
+            let c = emit_sample_cmp(&mut m, b, f32t, i32t, 2, 0);
+            let prod = emit_legacy_mul(&mut m, b, a, c);
+            let one = m.f32(1.0f32.to_bits());
+            let sum = m.bin(b, Bin::Add, prod, one); // -0.0 + 1.0 == +0.0 + 1.0
+            emit_sink(&mut m, b, f32t, sum);
+            m.optimise(passes);
+            assert_eq!(count_selects(&m), guards, "passes {passes:#x}: two results in [0, 1], never NaN");
+        }
+    }
+
+    #[test]
+    fn finite_src_keeps_guard_for_other_channels_of_a_depth_comparison() {
+        // Only channel 0 is the comparison's: the others are not bounded.
+        let (mut m, b, f32t, i32t) = mk_module();
+        let a = emit_sample_cmp(&mut m, b, f32t, i32t, 1, 1);
+        let c = emit_sample_cmp(&mut m, b, f32t, i32t, 2, 2);
+        let prod = emit_legacy_mul(&mut m, b, a, c);
+        let one = m.f32(1.0f32.to_bits());
+        let sum = m.bin(b, Bin::Add, prod, one);
+        emit_sink(&mut m, b, f32t, sum);
+        m.optimise(DEAD | FOLD | FINITE_MUL | FINITE_SRC);
+        assert_eq!(count_selects(&m), 1);
+        assert_eq!(count_ors(&m), 1, "both channels may be Inf or NaN: the full guard stays");
+    }
+
+    #[test]
+    fn finite_src_keeps_guard_on_a_depth_comparison_times_a_possible_inf() {
+        // `cmp == 0` with `u == Inf` is `+0.0` under the legacy rule and NaN
+        // as a plain product: that side's guard must stay.
+        let (mut m, b, f32t, i32t) = mk_module();
+        let a = emit_sample_cmp(&mut m, b, f32t, i32t, 1, 0);
+        let u = emit_unknown_f32(&mut m, b, f32t, "u");
+        let prod = emit_legacy_mul(&mut m, b, a, u);
+        let one = m.f32(1.0f32.to_bits());
+        let sum = m.bin(b, Bin::Add, prod, one);
+        emit_sink(&mut m, b, f32t, sum);
+        m.optimise(DEAD | FOLD | FINITE_MUL | FINITE_SRC);
+        assert_eq!(count_selects(&m), 1);
+        assert_eq!(count_ors(&m), 0, "narrowed to `cmp == 0` only (the comparison is finite)");
+        let keeps_cmp_check = m.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
+            matches!(m.insts[i as usize].op, Op::Cmp(pred::OEQ, x, _) if x == a)
+        });
+        assert!(keeps_cmp_check, "the guard on the comparison's side must stay");
+    }
+
+    #[test]
+    fn finite_src_drops_guard_read_only_by_max_zero_with_fixup() {
+        let mut m = max_zero_idiom(false, 0);
+        assert_bit_exact(&mut m, DEAD | FOLD | FINITE_MUL | FINITE_SRC);
+        assert_eq!(count_ors(&m), 0, "NaN, -0.0 and +0.0 all give +0.0 through max(x, +0.0) + fixup");
+        let guards = m.blocks.iter().flat_map(|blk| &blk.body).filter(|&&i| {
+            matches!(m.insts[i as usize].op, Op::Select(_, _, V::Inst(f))
+                if matches!(m.insts[f as usize].op, Op::Bin(Bin::Mul, ..)))
+        });
+        assert_eq!(guards.count(), 0, "the product is read as it is");
+
+        let mut m = max_zero_idiom(false, 0);
+        m.optimise(DEAD | FOLD | FINITE_MUL);
+        assert_eq!(count_ors(&m), 1, "without FINITE_SRC the guard stays");
+    }
+
+    #[test]
+    fn finite_src_keeps_guard_when_max_zero_escapes_or_bound_is_neg_zero() {
+        // The FMax itself is read elsewhere: a NaN product would reach it as
+        // `+0.0`, fine, but `-0.0` vs `+0.0` is not; the guard stays.
+        let mut m = max_zero_idiom(true, 0);
+        assert_bit_exact(&mut m, DEAD | FOLD | FINITE_MUL | FINITE_SRC);
+        assert_eq!(count_ors(&m), 1);
+        // `max(x, -0.0)` gives -0.0 for a NaN product where the guard gave +0.0.
+        let mut m = max_zero_idiom(false, 0x8000_0000);
+        assert_bit_exact(&mut m, DEAD | FOLD | FINITE_MUL | FINITE_SRC);
+        assert_eq!(count_ors(&m), 1);
+    }
 }
 
 #[cfg(test)]
@@ -13710,7 +13982,7 @@ mod cfg_tests {
         m.call(b, sink, vec![res]);
         m.terminate(b, Term::Ret);
 
-        assert!(m.simplify_legacy_mul(true, true, false, false, false, false));
+        assert!(m.simplify_legacy_mul(true, true, false, false, false, false, false));
         m.drop_dead_insts();
         let sel_count = m.blocks[0]
             .body
