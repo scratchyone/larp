@@ -815,3 +815,151 @@ mod through {
         }
     }
 }
+
+/// `tiled_mips`' runs on a reserved texture: mip 0's tiles bound in three
+/// runs of the D3D12 shape onto consecutive heap tiles, filled and read
+/// back whole.
+#[test]
+fn tile_runs_bind_a_reserved_mip() {
+    use larp_rhi::{
+        BufferLayout, Format, HeapDesc, HeapUse, Layout, MemKind, Placement, SubRange, TexRegion,
+        TextureBarrier, TextureDesc, TextureUsage,
+    };
+    use larp_rhi_tex::tiles;
+    let dev = match VkDevice::new(&Options {
+        resource_slots: 4096,
+        sampler_slots: 64,
+        ..Default::default()
+    }) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("no Vulkan device ({e}): skipped");
+            return;
+        }
+    };
+    let h = Harness::new(dev).unwrap();
+    let desc = TextureDesc {
+        mips: 3,
+        ..TextureDesc::d2(Format::Rgba8Unorm, 600, 300, TextureUsage::SAMPLED)
+    };
+    let Some(shape) = h.dev.texture_tiles(&desc) else {
+        eprintln!("no reserved textures: skipped");
+        return;
+    };
+    let t = tiles::Tiling::new(&desc, shape);
+    let [w, hh, d] = t.tiles(0).unwrap();
+    let total = w * hh * d;
+    let heap = h
+        .dev
+        .create_heap(&HeapDesc {
+            size: u64::from(total) * shape.tile_bytes,
+            mem: MemKind::Device,
+            usage: HeapUse::Textures,
+        })
+        .unwrap();
+    let tex = h.dev.create_texture(&desc, Placement::Reserved).unwrap();
+    // Three runs: from tile 0, a ragged middle, the rest.
+    let cuts = [0, (w + 1).min(total), (2 * w + w / 2).min(total), total];
+    let mut binds = Vec::new();
+    for c in cuts.windows(2) {
+        binds.extend(tiles::run(
+            &t,
+            0,
+            0,
+            c[0],
+            c[1] - c[0],
+            Some((&heap, u64::from(c[0]) * shape.tile_bytes)),
+        ));
+    }
+    // The heap's bytes, seen through a buffer placed over them: filled with a
+    // sentinel first, so a tile no run binds stays the sentinel (lavapipe
+    // lands writes to unbound tiles somewhere, so the texture alone can't
+    // tell).
+    let heap_bytes = u64::from(total) * shape.tile_bytes;
+    let view = h
+        .dev
+        .create_buffer(
+            &larp_rhi::BufferDesc {
+                size: heap_bytes,
+                usage: BufferUsage::COPY_SRC | BufferUsage::COPY_DST,
+                mem: MemKind::Device,
+            },
+            Placement::Placed(&heap, 0),
+        )
+        .ok();
+    if let Some(v) = &view {
+        let fill = h.upload(&vec![0x5au8; heap_bytes as usize]).unwrap();
+        h.run(QueueKind::Graphics, |l| {
+            l.copy_buffer(&fill, 0, v, 0, heap_bytes)
+        })
+        .unwrap();
+    }
+    let tl = h.dev.create_timeline(0).unwrap();
+    h.dev
+        .bind_sparse_texture(QueueKind::Graphics, &tex, &binds, &[], &[], &[(&tl, 1)])
+        .unwrap();
+    assert!(h.dev.wait_timeline(&tl, 1, 10_000).unwrap());
+    let pitch = (600 * 4u32).div_ceil(256) * 256;
+    let mut r = Rng(77);
+    let data: Vec<u8> = (0..pitch * 300).map(|_| r.next() as u8).collect();
+    let up = h.upload(&data).unwrap();
+    let rb = h.readback(u64::from(pitch * 300)).unwrap();
+    let tb = |from, to| TextureBarrier {
+        sync_before: Stage::ALL,
+        sync_after: Stage::ALL,
+        access_before: Access::COMMON,
+        access_after: Access::COMMON,
+        layout_before: from,
+        layout_after: to,
+        texture: &tex,
+        range: SubRange {
+            mip: 0,
+            mips: 1,
+            layer: 0,
+            layers: 1,
+        },
+        discard: from == Layout::Undefined,
+    };
+    let lay = BufferLayout {
+        offset: 0,
+        row_pitch: pitch,
+        rows: 300,
+    };
+    h.run(QueueKind::Graphics, |l| {
+        l.barriers(&[], &[], &[tb(Layout::Undefined, Layout::CopyDest)]);
+        l.copy_buffer_to_texture(&up, lay, &tex, TexRegion::whole(&desc, 0, 0));
+        l.barriers(&[], &[], &[tb(Layout::CopyDest, Layout::CopySource)]);
+        l.copy_texture_to_buffer(&tex, TexRegion::whole(&desc, 0, 0), &rb, lay);
+    })
+    .unwrap();
+    let got = h.read(&rb, (pitch * 300) as usize);
+    for y in 0..300usize {
+        let o = y * pitch as usize;
+        assert!(
+            got[o..o + 2400] == data[o..o + 2400],
+            "row {y} differs ({} binds, tiles {w}x{hh})",
+            binds.len()
+        );
+    }
+    if let Some(v) = &view {
+        let hb = h.readback(heap_bytes).unwrap();
+        h.run(QueueKind::Graphics, |l| {
+            l.copy_buffer(v, 0, &hb, 0, heap_bytes)
+        })
+        .unwrap();
+        let mem = h.read(&hb, heap_bytes as usize);
+        for (i, tile) in mem.chunks(shape.tile_bytes as usize).enumerate() {
+            assert!(
+                tile.iter().any(|&b| b != 0x5a),
+                "heap tile {i} never written: no run bound it"
+            );
+        }
+    } else {
+        eprintln!("no buffer over a texture heap: heap check skipped");
+    }
+    eprintln!(
+        "{} binds over {total} tiles of {:?}",
+        binds.len(),
+        shape.tile
+    );
+}

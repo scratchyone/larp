@@ -17,6 +17,7 @@
 use larp_rhi::{CommandList, ComputeDesc, Device, ShaderCode};
 
 pub mod through;
+pub mod tiles;
 
 /// The SPIR-V of `larp-gpu/src/gpu_detile.hlsl` with buffer-address bindings.
 pub const DETILE_SPIRV: &[u8] = include_bytes!("../shaders/detile.spv");
