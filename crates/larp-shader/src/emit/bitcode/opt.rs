@@ -82,6 +82,7 @@ use std::hash::{Hash, Hasher};
 
 mod guarded_facts;
 mod mesh_pso;
+mod msps;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -179,6 +180,20 @@ pub const CS_HOT: u32 = 2_097_152;
 /// `legacy_mul` constant-factor guard narrowing, and dominator-tree late
 /// sinking.
 pub const MESH_PSO_OPT: u32 = 4_194_304;
+/// Mesh + Pixel register pressure: after every other pass, cheap integer
+/// values (adds, shifts, masks, clamps), pixel inputs and thread indices a
+/// dominating block made for uses in later blocks are made again at those
+/// uses when at most one of the leaves they are made of is not already live
+/// there, so no program point holds more values than before
+/// (`msps::remat_cheap_values`).
+pub const MS_PS_REMAT: u32 = 8_388_608;
+/// Mesh + Pixel lane reads of uniform values: `waveReadLaneFirst`,
+/// `waveReadLaneAt`, `quadReadLaneAt` and `quadOp` of a value every lane
+/// (helper lanes included) computes the same (constants, constant buffers,
+/// the group, and reads of views nothing in the draw writes at such places)
+/// are that value ([`Module::eliminate_uniform_wave_reads`] in its graphics
+/// form).
+pub const MS_PS_UNIFORM: u32 = 16_777_216;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD
@@ -198,7 +213,9 @@ pub const MODULE: u32 = DEAD
     | GUARDED_FUSE
     | MS_PS_HOT
     | CS_HOT
-    | MESH_PSO_OPT;
+    | MESH_PSO_OPT
+    | MS_PS_REMAT
+    | MS_PS_UNIFORM;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
 
@@ -757,7 +774,13 @@ impl Module {
                 self.merge(passes);
             }
         }
-        if self.is_compute && cs_hot && self.eliminate_uniform_wave_reads() {
+        if ((self.is_compute && cs_hot)
+            || (self.is_mesh_or_pixel && passes & MS_PS_UNIFORM != 0))
+            && self.eliminate_uniform_wave_reads(
+                self.is_mesh_or_pixel && !self.is_compute,
+                self.is_mesh_or_pixel && passes & MS_PS_UNIFORM != 0,
+            )
+        {
             if passes & DEAD != 0 {
                 self.drop_dead_insts();
             }
@@ -860,7 +883,13 @@ impl Module {
                 self.merge(passes);
             }
         }
-        if self.is_compute && cs_hot && self.eliminate_uniform_wave_reads() {
+        if ((self.is_compute && cs_hot)
+            || (self.is_mesh_or_pixel && passes & MS_PS_UNIFORM != 0))
+            && self.eliminate_uniform_wave_reads(
+                self.is_mesh_or_pixel && !self.is_compute,
+                self.is_mesh_or_pixel && passes & MS_PS_UNIFORM != 0,
+            )
+        {
             if passes & DEAD != 0 {
                 self.drop_dead_insts();
             }
@@ -923,6 +952,9 @@ impl Module {
             self.sink_dominator_tree(guarded_fuse, ms_ps_hot);
         } else if cs_hot {
             self.sink_single_branch();
+        }
+        if self.is_mesh_or_pixel && passes & MS_PS_REMAT != 0 && self.remat_cheap_values() {
+            self.drop_dead_insts();
         }
     }
 
@@ -8136,17 +8168,41 @@ impl Module {
 
     /// [`CS_HOT`]: eliminates `dx.op.waveReadLaneFirst` calls whose operand is
     /// provably identical across every active lane at the call site.
-    fn eliminate_uniform_wave_reads(&mut self) -> bool {
+    ///
+    /// `graphics` ([`MS_PS_UNIFORM`]): a pixel program, whose waves may hold
+    /// helper lanes (which take no part in wave operations) and lanes of
+    /// several primitives. Only a value every lane computes the same
+    /// wherever it runs (`Uniform::Global`) is folded, and then also as the
+    /// operand of `waveReadLaneAt`, `quadReadLaneAt` and `quadOp` (a quad
+    /// read of a lane that does not run gives an undefined value, of which
+    /// that value is one). Reads of textures at such places are such values
+    /// too when nothing in the program writes a buffer or texture.
+    ///
+    /// `group` ([`MS_PS_UNIFORM`]): `groupId` reads (by their overloaded
+    /// name) are uniform as well (a mesh program's wave runs lanes of one
+    /// group).
+    fn eliminate_uniform_wave_reads(&mut self, graphics: bool, group: bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let has_wrlf = self
-            .funcs
-            .iter()
-            .any(|f| f.name.starts_with("dx.op.waveReadLaneFirst"));
+        let has_wrlf = self.funcs.iter().any(|f| {
+            f.name.starts_with("dx.op.waveReadLaneFirst")
+                || (graphics
+                    && (f.name.starts_with("dx.op.waveReadLaneAt")
+                        || f.name.starts_with("dx.op.quadReadLaneAt")
+                        || f.name.starts_with("dx.op.quadOp")))
+        });
         if !has_wrlf {
             return false;
         }
+        let textures_fixed = graphics
+            && !self.funcs.iter().any(|f| {
+                let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                name.starts_with("textureStore")
+                    || name.starts_with("bufferStore")
+                    || name.starts_with("rawBufferStore")
+                    || name.starts_with("atomic")
+            });
 
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Uniform {
@@ -8273,7 +8329,11 @@ impl Module {
                     Op::Call(f, args) => {
                         let fname = self.funcs[*f as usize].name.as_str();
                         let short = fname.strip_prefix("dx.op.").unwrap_or(fname);
-                        if short == "groupId" || short == "waveGetLaneCount" {
+                        // (A wave of a mesh program runs lanes of one group.)
+                        if short == "groupId"
+                            || short == "waveGetLaneCount"
+                            || (group && short == "groupId.i32")
+                        {
                             Uniform::Global
                         } else if short.starts_with("waveReadLaneFirst") && args.len() == 2 {
                             let src = args[1];
@@ -8281,7 +8341,7 @@ impl Module {
                             let can_fold = self.type_of(src) == self.insts[id as usize].ty
                                 && match su {
                                     Uniform::Global => true,
-                                    Uniform::Wave(db) => wave_valid_at(db, b),
+                                    Uniform::Wave(db) => !graphics && wave_valid_at(db, b),
                                     Uniform::None => false,
                                 };
                             if can_fold {
@@ -8290,6 +8350,18 @@ impl Module {
                             } else {
                                 Uniform::Wave(b)
                             }
+                        } else if graphics
+                            && (short.starts_with("waveReadLaneAt")
+                                || short.starts_with("quadReadLaneAt")
+                                || short.starts_with("quadOp"))
+                            && args.len() == 3
+                            && self.type_of(args[1]) == self.insts[id as usize].ty
+                            && val_u(self, &uniform, args[1]) == Uniform::Global
+                        {
+                            repl.insert(id, args[1]);
+                            Uniform::Global
+                        } else if graphics && (short.starts_with("quad") || short.starts_with("wave")) {
+                            Uniform::None
                         } else if short.starts_with("waveActive") {
                             Uniform::Wave(b)
                         } else if short.starts_with("waveReadLaneAt") && args.len() == 3 {
@@ -8358,10 +8430,10 @@ impl Module {
                             && args.len() >= 3
                             && self.is_readonly_srv(args[1])
                         {
-                            if combine_slice(self, &uniform, &args[1..], true) != Uniform::None {
-                                Uniform::Wave(b)
-                            } else {
-                                Uniform::None
+                            match combine_slice(self, &uniform, &args[1..], true) {
+                                Uniform::Global if textures_fixed => Uniform::Global,
+                                Uniform::None => Uniform::None,
+                                _ => Uniform::Wave(b),
                             }
                         } else {
                             Uniform::None

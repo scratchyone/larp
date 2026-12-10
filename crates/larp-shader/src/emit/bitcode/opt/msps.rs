@@ -1,0 +1,408 @@
+//! [`MS_PS_REMAT`](super::MS_PS_REMAT): register pressure of mesh and pixel
+//! programs.
+//!
+//! [`HOIST`](super::HOIST) makes a value several blocks compute once, in the
+//! block above them all, and `sink_dominator_tree` can move it down only as
+//! far as the nearest block above all its uses. Address arithmetic of the
+//! title's buffers (a base plus a constant, a clamp, a shift) then stays live
+//! from that block to its last use, one register per value, though the
+//! values it is made of are live there anyway.
+//!
+//! `remat_cheap_values` makes such a value again in each later block that
+//! uses it, before the first use there, when that block is in no loop the
+//! value's block is not in and at most one of the value's operands is not
+//! live into it. Every use outside the value's own block is moved or none
+//! is, so wherever the value was live outside its block, at most one operand
+//! is live in its place: no program point holds more values than before.
+//! Clones are made one level at a time (an operand made again in the same
+//! round waits for the next), with liveness computed afresh each round.
+
+use super::super::{Bin, Cast, Inst, Module, Op, Term, TypeDef, V, for_each_operand};
+use super::successors;
+
+/// Rounds of [`Module::remat_cheap_values`].
+const ROUNDS: usize = 6;
+/// Most blocks a value is made again in.
+const MAX_BLOCKS: usize = 4;
+/// Most instructions made again for one value at one block.
+const MAX_TREE: usize = 4;
+
+/// A set of instruction ids.
+#[derive(Clone, PartialEq, Eq)]
+struct Bits(Vec<u64>);
+
+impl Bits {
+    fn new(n: usize) -> Self {
+        Bits(vec![0; n.div_ceil(64)])
+    }
+    fn get(&self, i: u32) -> bool {
+        self.0[i as usize / 64] >> (i % 64) & 1 != 0
+    }
+    fn set(&mut self, i: u32) {
+        self.0[i as usize / 64] |= 1 << (i % 64);
+    }
+    fn union(&mut self, o: &Bits) {
+        for (a, b) in self.0.iter_mut().zip(&o.0) {
+            *a |= *b;
+        }
+    }
+}
+
+impl Module {
+    /// Whether instruction `id` is cheap integer arithmetic that may be made
+    /// again anywhere its operands are: no effect, no fault, one ALU op.
+    fn is_cheap_remat(&self, id: u32) -> bool {
+        let inst = &self.insts[id as usize];
+        let int32 = matches!(
+            self.types.get(inst.ty.0 as usize),
+            Some(TypeDef::Int(16 | 32))
+        );
+        match &inst.op {
+            Op::Bin(op, _, _) => {
+                int32
+                    && matches!(
+                        op,
+                        Bin::Add
+                            | Bin::Sub
+                            | Bin::Mul
+                            | Bin::Shl
+                            | Bin::LShr
+                            | Bin::AShr
+                            | Bin::And
+                            | Bin::Or
+                            | Bin::Xor
+                    )
+            }
+            Op::Cast(Cast::Bitcast, _) => {
+                matches!(
+                    self.types.get(inst.ty.0 as usize),
+                    Some(TypeDef::Int(32) | TypeDef::Float)
+                )
+            }
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                // IMax, IMin, UMax, UMin; Ibfe, Ubfe.
+                // A pixel input or the group's thread index: no operand
+                // that is not a constant, the same wherever it is read.
+                if matches!(
+                    name,
+                    "dx.op.loadInput.f32"
+                        | "dx.op.loadInput.i32"
+                        | "dx.op.flattenedThreadIdInGroup.i32"
+                ) || name.starts_with("dx.op.threadIdInGroup.")
+                {
+                    return args.iter().all(|a| matches!(a, V::Const(_)));
+                }
+                int32
+                    && match name {
+                        "dx.op.binary.i32" => matches!(self.int_k(args[0]), Some((32, 37..=40))),
+                        "dx.op.tertiary.i32" => matches!(self.int_k(args[0]), Some((32, 51 | 52))),
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    /// [`MS_PS_REMAT`](super::MS_PS_REMAT): see the module notes.
+    pub(super) fn remat_cheap_values(&mut self) -> bool {
+        if self.blocks.len() <= 1 {
+            return false;
+        }
+        let mut any = false;
+        for _ in 0..ROUNDS {
+            if !self.remat_round() {
+                break;
+            }
+            any = true;
+        }
+        any
+    }
+
+    fn remat_round(&mut self) -> bool {
+        let n = self.blocks.len();
+        let (_, _, hdr_loops, order, _) = self.natural_loops();
+        let mut enclosing: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (hdr, members) in hdr_loops.iter().enumerate() {
+            for &m in members {
+                enclosing[m].push(hdr);
+            }
+        }
+        let mut reached = vec![false; n];
+        for &b in &order {
+            reached[b] = true;
+        }
+        let n_insts = self.insts.len();
+        let mut placed = vec![usize::MAX; n_insts];
+        for &b in &order {
+            for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                placed[id as usize] = b;
+            }
+        }
+
+        // SSA liveness at block entries and exits.
+        let mut upward = vec![Bits::new(n_insts); n];
+        let mut defined = vec![Bits::new(n_insts); n];
+        // (successor's phi incoming from `b`) values, live out of `b`.
+        let mut phi_out = vec![Bits::new(n_insts); n];
+        for &b in &order {
+            for &p in &self.blocks[b].phis {
+                defined[b].set(p);
+                if let Op::Phi(inc) = &self.insts[p as usize].op {
+                    for &(v, from) in inc {
+                        if let V::Inst(u) = v
+                            && from < n
+                        {
+                            phi_out[from].set(u);
+                        }
+                    }
+                }
+            }
+            for &id in &self.blocks[b].body {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v
+                        && placed[u as usize] != b
+                    {
+                        upward[b].set(u);
+                    }
+                });
+                defined[b].set(id);
+            }
+            if let Some(Term::CondBr(V::Inst(c), _, _)) = self.blocks[b].term
+                && placed[c as usize] != b
+            {
+                upward[b].set(c);
+            }
+        }
+        let mut live_in = vec![Bits::new(n_insts); n];
+        let mut live_out = vec![Bits::new(n_insts); n];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in order.iter().rev() {
+                let mut out = phi_out[b].clone();
+                for &s in successors(self.blocks[b].term).iter() {
+                    out.union(&live_in[s]);
+                }
+                let mut inn = out.clone();
+                for (w, d) in inn.0.iter_mut().zip(&defined[b].0) {
+                    *w &= !*d;
+                }
+                inn.union(&upward[b]);
+                if out != live_out[b] || inn != live_in[b] {
+                    live_out[b] = out;
+                    live_in[b] = inn;
+                    changed = true;
+                }
+            }
+        }
+
+        // Use sites: (block, user instruction or None for a phi incoming
+        // from that block).
+        let mut uses: Vec<Vec<(usize, Option<u32>)>> = vec![Vec::new(); n_insts];
+        for &b in &order {
+            for &p in &self.blocks[b].phis {
+                if let Op::Phi(inc) = &self.insts[p as usize].op {
+                    for &(v, from) in inc {
+                        if let V::Inst(u) = v {
+                            uses[u as usize].push((from, None));
+                        }
+                    }
+                }
+            }
+            for &id in &self.blocks[b].body {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize].push((b, Some(id)));
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), _, _)) = self.blocks[b].term {
+                uses[c as usize].push((b, None));
+            }
+        }
+        let sub_loops = |inner: usize, outer: usize| -> bool {
+            enclosing[inner]
+                .iter()
+                .all(|h| enclosing[outer].binary_search(h).is_ok())
+        };
+
+        // Values made again this round (`moved`: their uses are no longer
+        // as `uses` lists them) and their trees' leaves (`read`: live in more
+        // places than liveness says, never fewer). A moved value is no
+        // other tree's leaf, and neither is made again, until liveness is
+        // computed afresh.
+        let mut moved = Bits::new(n_insts);
+        let mut read = Bits::new(n_insts);
+        // (value, block, clone placed before this user or at the end).
+        let mut plans: Vec<(u32, usize, Option<u32>, Vec<u32>)> = Vec::new();
+        for &d in order.iter().rev() {
+            for &v in self.blocks[d].body.iter().rev() {
+                if moved.get(v) || read.get(v) || !self.is_cheap_remat(v) {
+                    continue;
+                }
+                let mut blocks: Vec<usize> = Vec::new();
+                let mut ok = true;
+                for &(ub, _) in &uses[v as usize] {
+                    if ub == d || blocks.contains(&ub) {
+                        continue;
+                    }
+                    if ub >= n || !reached[ub] {
+                        ok = false;
+                        break;
+                    }
+                    blocks.push(ub);
+                }
+                if !ok || blocks.is_empty() || blocks.len() > MAX_BLOCKS {
+                    continue;
+                }
+                // A use as a phi's incoming value from `d` itself is a use in
+                // `d` (live out of it), kept.
+                // The tree made again: `v` and the cheap operands only it
+                // reads (they die where it is made), operands first; its
+                // leaves are the other operands.
+                let mut tree: Vec<u32> = vec![v];
+                let mut k = 0;
+                while k < tree.len() && tree.len() < MAX_TREE {
+                    let node = tree[k];
+                    k += 1;
+                    let mut inner: Vec<u32> = Vec::new();
+                    for_each_operand(&self.insts[node as usize].op, |o| {
+                        if let V::Inst(u) = o
+                            && !tree.contains(&u)
+                            && !inner.contains(&u)
+                            && placed[u as usize] == d
+                            && self.is_cheap_remat(u)
+                            && uses[u as usize]
+                                .iter()
+                                .all(|&(_, w)| w.is_some_and(|w| w == node))
+                        {
+                            inner.push(u);
+                        }
+                    });
+                    for u in inner {
+                        if tree.len() < MAX_TREE {
+                            tree.push(u);
+                        }
+                    }
+                }
+                let mut operands: Vec<u32> = Vec::new();
+                for &node in &tree {
+                    for_each_operand(&self.insts[node as usize].op, |o| {
+                        if let V::Inst(u) = o
+                            && !tree.contains(&u)
+                            && !operands.contains(&u)
+                        {
+                            operands.push(u);
+                        }
+                    });
+                }
+                if tree.iter().any(|&t| moved.get(t) || read.get(t))
+                    || operands.iter().any(|&o| moved.get(o))
+                {
+                    continue;
+                }
+                // Every block's clone point, and the operands not live at
+                // any of them: at most one, the same for every block (the
+                // paths from `d` to two blocks may share their start).
+                let mut points: Vec<(usize, Option<u32>)> = Vec::with_capacity(blocks.len());
+                let mut extended: Option<u32> = None;
+                let mut fits = true;
+                for &ub in &blocks {
+                    if !sub_loops(ub, d) {
+                        fits = false;
+                        break;
+                    }
+                    let body = &self.blocks[ub].body;
+                    let at = body
+                        .iter()
+                        .position(|&id| uses[v as usize].contains(&(ub, Some(id))));
+                    for &o in &operands {
+                        let live_at = live_out[ub].get(o)
+                            || at.is_some_and(|k| {
+                                body[k..].iter().any(|&id| {
+                                    let mut reads = false;
+                                    for_each_operand(&self.insts[id as usize].op, |x| {
+                                        reads |= x == V::Inst(o)
+                                    });
+                                    reads
+                                })
+                            })
+                            || matches!(self.blocks[ub].term, Some(Term::CondBr(c, _, _)) if c == V::Inst(o));
+                        if !live_at {
+                            match extended {
+                                None => extended = Some(o),
+                                Some(e) if e == o => {}
+                                Some(_) => fits = false,
+                            }
+                        }
+                    }
+                    points.push((ub, at.map(|k| body[k])));
+                }
+                if !fits {
+                    continue;
+                }
+                for &t in &tree {
+                    moved.set(t);
+                }
+                for &o in &operands {
+                    read.set(o);
+                }
+                tree.reverse();
+                for (ub, first) in points {
+                    plans.push((v, ub, first, tree.clone()));
+                }
+            }
+        }
+        if plans.is_empty() {
+            return false;
+        }
+        for (v, ub, first, tree) in plans {
+            let at = first
+                .and_then(|f| self.blocks[ub].body.iter().position(|&id| id == f))
+                .unwrap_or(self.blocks[ub].body.len());
+            let mut made: Vec<(u32, u32)> = Vec::with_capacity(tree.len());
+            for (j, &node) in tree.iter().enumerate() {
+                let id = self.insts.len() as u32;
+                let mut op = self.insts[node as usize].op.clone();
+                super::map_operands(&mut op, |x| match x {
+                    V::Inst(u) => made.iter().find(|m| m.0 == u).map_or(x, |m| V::Inst(m.1)),
+                    _ => x,
+                });
+                self.insts.push(Inst {
+                    ty: self.insts[node as usize].ty,
+                    op,
+                });
+                self.blocks[ub].body.insert(at + j, id);
+                made.push((node, id));
+            }
+            let clone = made.last().expect("the tree's root").1;
+            let swap = |x: V| if x == V::Inst(v) { V::Inst(clone) } else { x };
+            let at = at + tree.len() - 1;
+            for k in at + 1..self.blocks[ub].body.len() {
+                let id = self.blocks[ub].body[k];
+                super::map_operands(&mut self.insts[id as usize].op, swap);
+            }
+            if let Some(Term::CondBr(c, t, f)) = self.blocks[ub].term {
+                self.blocks[ub].term = Some(Term::CondBr(swap(c), t, f));
+            }
+            for s in successors(self.blocks[ub].term)
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+            {
+                for k in 0..self.blocks[s].phis.len() {
+                    let p = self.blocks[s].phis[k];
+                    if let Op::Phi(inc) = &mut self.insts[p as usize].op {
+                        for x in inc.iter_mut() {
+                            if x.1 == ub {
+                                x.0 = swap(x.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
