@@ -3269,7 +3269,8 @@ impl State {
     /// memory those do not name: reads of title memory by address, stores
     /// through addresses, tables read through lists, views picked by a root
     /// constant or from the heap, structures, a view that does not resolve,
-    /// stores with no unordered-access view to make them through.
+    /// stores with no unordered-access view to make them through, views it
+    /// indexes in the heap through the stride table (`SLOT_STRIDES`).
     fn dispatch_access(&self, p: &HostPipeline) -> crate::render_graph::Access {
         use crate::render_graph::Access;
         let roots = &self.compute;
@@ -3277,9 +3278,11 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
+            // Heap-indexed views (`SLOT_STRIDES`) have no `used` entry.
             if t.stores_by_address
                 || plan.memory
                 || plan.lists
+                || t.host.root_srvs.contains(&larp_shader::emit::SLOT_STRIDES)
                 || plan.structures
                 || stage.walks_listed
                 || stage.heap_structures
