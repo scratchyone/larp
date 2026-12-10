@@ -183,6 +183,8 @@ struct L<'a> {
     loop_exit: HashMap<usize, (Var, Vec<Value>)>,
     /// Scalar phis at divergent joins: the variable each edge sets to its way's rank.
     wave_phis: HashMap<Value, Var>,
+    /// The guard of the instruction being lifted.
+    cur_guard: Option<V>,
     /// The DPP permutation of the VALU instruction being lifted (its src0).
     dpp: Option<LaneShuffle>,
     /// Masks whose lane bit is being made ([`Self::mask_bit`]), against cycles.
@@ -230,6 +232,7 @@ impl<'a> L<'a> {
             sdwa: None,
             in_mask: HashSet::new(),
             dpp: None,
+            cur_guard: None,
             wave_phis: HashMap::new(),
             loop_count: HashMap::new(),
             loop_exit: HashMap::new(),
@@ -665,10 +668,31 @@ impl<'a> L<'a> {
                     return Err("an operand narrower than its use");
                 }
                 let mut vs = Vec::with_capacity(need);
-                for r in regs.into_iter().take(need) {
-                    if is_exec(r) {
-                        return Err("EXEC read as data");
+                let regs: Vec<Reg> = regs.into_iter().take(need).collect();
+                if regs.iter().any(|&r| is_exec(r)) {
+                    // EXEC as a number: the lanes running here (under the guard)
+                    if !regs.iter().all(|&r| is_exec(r)) {
+                        return Err("EXEC read as data with other registers");
                     }
+                    let b = match self.cur_guard {
+                        Some(g) => g,
+                        None => self.k1(true),
+                    };
+                    let wty = if self.wave64 { Ty::I64 } else { Ty::I32 };
+                    let m = self.emit(Op::Ballot, wty, vec![b]);
+                    let m = if self.wave64 { m } else { self.emit(Op::Ext { signed: false }, Ty::I64, vec![m]) };
+                    let x = match (regs.len(), regs[0]) {
+                        (2, _) => m,
+                        (_, Reg::S(c)) if c == EXEC => self.emit(Op::Trunc, Ty::I32, vec![m]),
+                        _ => {
+                            let k = self.k64(32);
+                            let h = self.emit(Op::LShr, Ty::I64, vec![m, k]);
+                            self.emit(Op::Trunc, Ty::I32, vec![h])
+                        }
+                    };
+                    return Ok(self.cast(x, ty));
+                }
+                for r in regs {
                     vs.push(inst.read(r).ok_or("an unread operand")?);
                 }
                 self.dwords_as(&vs, ty)
@@ -991,7 +1015,12 @@ impl<'a> L<'a> {
             let mark = self.code.len();
             let outs = self.out.len();
             let r = match guard {
-                Some(g) => self.boolean(g).and_then(|g| self.one(inst, Some(g))),
+                Some(g) => self.boolean(g).and_then(|g| {
+                    self.cur_guard = Some(g);
+                    let r = self.one(inst, Some(g));
+                    self.cur_guard = None;
+                    r
+                }),
                 None => self.one(inst, None),
             };
             match r {
@@ -2067,6 +2096,34 @@ impl<'a> L<'a> {
                 let r = clamp(self, r);
                 self.write_half(inst, v, r, guard)
             }
+            "v_lshrrev_b16" | "v_lshlrev_b16" | "v_ashrrev_i16" | "v_add_nc_u16" | "v_sub_nc_u16" | "v_subrev_nc_u16"
+            | "v_mul_lo_u16" | "v_min_u16" | "v_max_u16" | "v_min_i16" | "v_max_i16" | "v_add_u16" | "v_sub_u16" => {
+                if v.clamp {
+                    return Err("a clamped 16-bit integer op");
+                }
+                let i16 = Ty::I16;
+                let a = self.half_src(inst, v, 0, sel(0), false, i16)?;
+                let b = self.half_src(inst, v, 1, sel(1), false, i16)?;
+                let shift = |l: &mut Self, x: V, by: V, op: Op| {
+                    let m = l.konst(i16, vec![15]);
+                    let by = l.emit(Op::And, i16, vec![by, m]);
+                    l.emit(op, i16, vec![x, by])
+                };
+                let r = match name {
+                    "v_lshrrev_b16" => shift(self, b, a, Op::LShr),
+                    "v_lshlrev_b16" => shift(self, b, a, Op::Shl),
+                    "v_ashrrev_i16" => shift(self, b, a, Op::AShr),
+                    "v_add_nc_u16" | "v_add_u16" => self.emit(Op::IAdd, i16, vec![a, b]),
+                    "v_sub_nc_u16" | "v_sub_u16" => self.emit(Op::ISub, i16, vec![a, b]),
+                    "v_subrev_nc_u16" => self.emit(Op::ISub, i16, vec![b, a]),
+                    "v_mul_lo_u16" => self.emit(Op::IMul { hi: false, signed: false }, i16, vec![a, b]),
+                    "v_min_u16" => self.emit(Op::IMin { signed: false }, i16, vec![a, b]),
+                    "v_max_u16" => self.emit(Op::IMax { signed: false }, i16, vec![a, b]),
+                    "v_min_i16" => self.emit(Op::IMin { signed: true }, i16, vec![a, b]),
+                    _ => self.emit(Op::IMax { signed: true }, i16, vec![a, b]),
+                };
+                self.write_half(inst, v, r, guard)
+            }
             "v_pack_b32_f16" => {
                 let (a, b) = (hf!(0), hf!(1));
                 let r = self.emit(Op::Vector, Ty::v(Scalar::F16, 2), vec![a, b]);
@@ -2210,7 +2267,8 @@ impl<'a> L<'a> {
         if name.starts_with("v_interp_") {
             return self.interp16(inst, name, v, guard);
         }
-        if v.omod != 0 && !(name.ends_with("_f32") || name.ends_with("_f64")) || v.omod != 0 && name.starts_with("v_cvt_pk") {
+        let float_result = name.ends_with("_f32") || name.ends_with("_f64") || name.starts_with("v_cvt_f32_") || name.starts_with("v_cvt_f64_");
+        if v.omod != 0 && !float_result || v.omod != 0 && name.starts_with("v_cvt_pk") {
             return Err("an output modifier");
         }
         if name.starts_with("v_fma_mix") {
@@ -3067,7 +3125,10 @@ fn data_reads(p: &Program, st: &Structured) -> HashSet<Value> {
 
 /// A non-packed 16-bit VALU op (or a conversion with a 16-bit side).
 fn is_half(name: &str) -> bool {
-    !name.starts_with("v_pk_") && !name.starts_with("v_cmp") && (name.ends_with("_f16") || matches!(name, "v_cvt_f32_f16" | "v_cvt_f16_f32" | "v_pack_b32_f16"))
+    !name.starts_with("v_pk_")
+        && !name.starts_with("v_cmp")
+        && (name.ends_with("_f16") || name.ends_with("_b16") || name.ends_with("_u16") || name.ends_with("_i16")
+            || matches!(name, "v_cvt_f32_f16" | "v_cvt_f16_f32" | "v_pack_b32_f16"))
 }
 
 fn float_cc(c: &str) -> Option<Cc> {
