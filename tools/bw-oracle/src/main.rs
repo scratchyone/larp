@@ -337,9 +337,16 @@ fn run(rep: &mut String) -> Result<()> {
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let mut g = Gpu { device, queue, alloc, list, fence, fence_value: 0 };
 
-        f16_test(&mut g, rep, o4.Native16BitShaderOpsSupported.as_bool())?;
-        minmax_test(&mut g, rep)?;
-        fmt_test(&mut g, rep)?;
+        // Cheapest first; each test reports its own failure and the rest still run.
+        if let Err(e) = minmax_test(&mut g, rep) {
+            writeln!(rep, "minmax ERROR: {e:?}").unwrap();
+        }
+        if let Err(e) = fmt_test(&mut g, rep) {
+            writeln!(rep, "fmt ERROR: {e:?}").unwrap();
+        }
+        if let Err(e) = f16_test(&mut g, rep, o4.Native16BitShaderOpsSupported.as_bool()) {
+            writeln!(rep, "f16 ERROR: {e:?} (device removed reason: {:?})", g.device.GetDeviceRemovedReason()).unwrap();
+        }
     }
     writeln!(rep, "total {:.2} s", t0.elapsed().as_secs_f64()).unwrap();
     Ok(())
