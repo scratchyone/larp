@@ -4,7 +4,7 @@
 //! execution tests and hardware-oracle notes (gfx1030-gfx1036, and gfx1010 for the
 //! gfx10.1-only mad forms), then the RDNA2 guide's pseudocode (min/max/med3, class),
 //! then LLVM AMDGPU. The NaN, default-NaN and tininess choices live in
-//! [`fp::Policy`]; the choice of fused or split legacy mad is [`MAD_LEGACY`].
+//! [`fp::Policy`] (`fma_tiny` per op where measured); the choice of fused or split legacy mad is [`MAD_LEGACY`].
 //!
 //! The gfx10.1 opcodes (v_mad_f32, v_mac_f32, v_madak_f32, v_mad_legacy_f32) are not
 //! in the RDNA2 guide. The console's compiler emits them, so its GPU decodes them;
@@ -286,10 +286,11 @@ pub fn v_mul_f16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
 /// f16 fma flushes a result whose 11-bit rounding with an unbounded exponent is
 /// tiny: −(2^-14 − 2^-25), which rounds to −2^-14 in the format, gives −0 with f16
 /// outputs flushed (AnyPS5 `F16FmaDenormalModes`, RDNA2), unlike f32 fma which keeps
-/// such a result. Unbounded and before-rounding tininess agree on every measured row.
+/// such a result ([`fp::Tiny::InFormat`]). Unbounded (after-rounding) and before-rounding
+/// tininess agree on every measured row; after-rounding is the choice here.
 pub fn v_fma_f16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let c = ctl16(&i.mode);
-    let c = Ctl { policy: fp::Policy { tiny: fp::Tiny::Unbounded, ..c.policy }, ..c };
+    let c = Ctl { policy: fp::Policy { fma_tiny: fp::Tiny::AfterRounding, ..c.policy }, ..c };
     d16(i, fp::fma(F16, &i.src[0], &i.src[1], &i.src[2], &c))
 }
 pub fn v_min_f16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
