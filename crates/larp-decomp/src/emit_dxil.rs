@@ -145,6 +145,9 @@ pub struct EmitStats {
     pub insts: usize,
     pub blocks: usize,
     pub rules: BTreeSet<Rule>,
+    /// ISA-semantic ops emitted in the emitter's own form because the environment had
+    /// no reference lowering for them (T4: these need the rule proofs).
+    pub native_isa_semantic: usize,
     /// Whether the code uses wave or quad ops (the container's feature flags must then
     /// declare them; see [`emit`]).
     pub wave_ops: bool,
@@ -609,6 +612,16 @@ impl<'b, 'm> Emitter<'b, 'm> {
     }
 
     fn op(&mut self, i: &Inst, a: &[Vec<Val>], env: &mut dyn Env) -> Result<Vec<Val>> {
+        // ISA-semantic ops: the reference's own lowering first (exactly what lower.rs
+        // does), the emitter's form only where the environment has none. T2 rewrites
+        // the ones its facts discharge into plain ops (`FMul`, `FMax { ieee: true }`, ...).
+        if reference_first(&i.op) {
+            if let Ok(v) = env.emit(self, i, a) {
+                self.rule(Rule::EnvOp);
+                return Ok(v);
+            }
+            self.stats.native_isa_semantic += 1;
+        }
         let s = i.ty.scalar;
         let n = usize::from(i.ty.lanes.max(1));
         let need = |k: usize| -> Result<()> {
@@ -1340,6 +1353,37 @@ impl<'b, 'm> Emitter<'b, 'm> {
         }
         Ok(out)
     }
+}
+
+/// Ops whose ISA meaning the emitter's native form is not proven to match in every
+/// case (signed zeros, NaN, denormals, rounding of non-bit-defined functions): emitted
+/// through the environment (the reference's lowering) when it can.
+fn reference_first(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::FMin { ieee: false }
+            | Op::FMax { ieee: false }
+            | Op::FMed3 { .. }
+            | Op::Clamp
+            | Op::FCvt { .. }
+            | Op::FToI { .. }
+            | Op::IToF { .. }
+            | Op::FRound(_)
+            | Op::Frac
+            | Op::Rcp
+            | Op::Rsq
+            | Op::Sqrt
+            | Op::Exp2
+            | Op::Log2
+            | Op::Sin
+            | Op::Cos
+            | Op::MulLegacy
+            | Op::MadLegacy { .. }
+            | Op::FMad
+            | Op::Fma
+            | Op::Bfe { .. }
+            | Op::FirstBit { .. }
+    )
 }
 
 /// Whether the emitter hands `op` to the [`Env`].
