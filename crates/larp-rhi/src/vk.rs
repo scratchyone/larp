@@ -1579,6 +1579,14 @@ impl CommandList<VkDevice> for List {
             }
             return;
         }
+        if (3..=6).contains(&dbg) {
+            let k = (dbg - 3) as usize;
+            unsafe {
+                i.db.cmd_bind_descriptor_buffers(self.cmd, &infos);
+                i.db.cmd_set_descriptor_buffer_offsets(self.cmd, vk::PipelineBindPoint::COMPUTE, i.layout, k as u32, &indices[k..k + 1], &offsets[k..k + 1]);
+            }
+            return;
+        }
         if dbg == 2 {
             unsafe {
                 i.db.cmd_bind_descriptor_buffers(self.cmd, &infos);
