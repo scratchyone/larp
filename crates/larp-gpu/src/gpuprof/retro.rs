@@ -50,6 +50,11 @@ pub(crate) struct Record {
     pub(crate) prep_us: u32,
     /// Waiting for the card: settles and synchronous submissions.
     pub(crate) wait_us: u32,
+    /// The title's own waits for its fences (`apps/larp` `hooks.rs`
+    /// fence wait detour) that did not find the value reached at once:
+    /// time the title's thread stood still for the card outside ours.
+    pub(crate) title_wait_us: u32,
+    pub(crate) title_waits: u16,
     /// Settles, by reason.
     pub(crate) settles: [u16; WHYS],
     pub(crate) submissions: u16,
@@ -78,6 +83,8 @@ impl Record {
         total_us: 0,
         prep_us: 0,
         wait_us: 0,
+        title_wait_us: 0,
+        title_waits: 0,
         settles: [0; WHYS],
         submissions: 0,
         lists: 0,
@@ -121,6 +128,8 @@ impl Record {
 
 static PREP_US: AtomicU64 = AtomicU64::new(0);
 static WAIT_US: AtomicU64 = AtomicU64::new(0);
+static TITLE_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static TITLE_WAITS: AtomicU32 = AtomicU32::new(0);
 static SETTLES: [AtomicU32; WHYS] = [const { AtomicU32::new(0) }; WHYS];
 static SUBMISSIONS: AtomicU32 = AtomicU32::new(0);
 static LISTS: AtomicU32 = AtomicU32::new(0);
@@ -140,6 +149,13 @@ pub(crate) fn prepared(us: u64) {
 #[inline(always)]
 pub(crate) fn waited(us: u64) {
     WAIT_US.fetch_add(us, Relaxed);
+}
+
+/// One wait of the title's own for its fence that took `us`.
+#[inline(always)]
+pub(crate) fn title_fence_waited(us: u64) {
+    TITLE_WAIT_US.fetch_add(us, Relaxed);
+    TITLE_WAITS.fetch_add(1, Relaxed);
 }
 
 /// A settle for `why` that waited `us`.
@@ -249,6 +265,8 @@ impl Ring {
             total_us: total.map_or(0, |d| us32(d.as_micros() as u64)),
             prep_us: us32(PREP_US.swap(0, Relaxed)),
             wait_us: us32(WAIT_US.swap(0, Relaxed)),
+            title_wait_us: us32(TITLE_WAIT_US.swap(0, Relaxed)),
+            title_waits: u16_of(u64::from(TITLE_WAITS.swap(0, Relaxed))),
             settles: std::array::from_fn(|i| u16_of(u64::from(SETTLES[i].swap(0, Relaxed)))),
             submissions: u16_of(u64::from(submissions)),
             lists: u16_of(u64::from(LISTS.swap(0, Relaxed))),
@@ -398,7 +416,7 @@ pub(crate) fn render(s: &Snapshot) -> String {
             .collect();
         let _ = writeln!(
             o,
-            "   CPU prep {:.1} ms, GPU wait {:.1} ms; settles {}{}",
+            "   CPU prep {:.1} ms, GPU wait {:.1} ms; settles {}{}; title fence waits {} ({:.1} ms)",
             ms(r.prep_us),
             ms(r.wait_us),
             r.settle_count(),
@@ -407,6 +425,8 @@ pub(crate) fn render(s: &Snapshot) -> String {
             } else {
                 format!(" ({})", reasons.join(", "))
             },
+            r.title_waits,
+            ms(r.title_wait_us),
         );
         let (gap_at, gap) = r.longest_gap();
         let _ = writeln!(
@@ -573,6 +593,23 @@ mod tests {
             "rolling_upgrade: 12 swapped in, 0 pending; .plib flush: active; VRAM 9812 MB card"
         ));
         assert_eq!(text.lines().filter(|l| l.starts_with('#')).count(), WORST);
+    }
+
+    #[test]
+    fn a_spike_says_how_long_the_title_waited_for_its_own_fences() {
+        let mut ring = ring_of([33, 33, 33, 33]);
+        let mut spike = record(9, ring.iter().last().unwrap().at_us + 62_700, 63);
+        spike.prep_us = 10_300;
+        spike.title_wait_us = 18_200;
+        spike.title_waits = 3;
+        ring.push(spike);
+        let text = render(&ring.snapshot(spike.at_us + 1_000_000));
+        assert!(
+            text.contains("CPU prep 10.3 ms, GPU wait 0.0 ms; settles 0; title fence waits 3 (18.2 ms)"),
+            "{text}"
+        );
+        let calm = ring.iter().next().copied().unwrap();
+        assert_eq!((calm.title_waits, calm.title_wait_us), (0, 0));
     }
 
     #[test]

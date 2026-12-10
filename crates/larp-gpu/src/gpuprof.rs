@@ -96,6 +96,14 @@ pub(crate) fn keep_retro(snapshot: retro::Snapshot) {
     lock().retro = Some(snapshot);
 }
 
+/// The title's own wait for one of its fences (the fence wait detour in
+/// `apps/larp`) took `us`: kept with the frame for the retrospective, so a
+/// spike says whether the title's thread stood still for the card.
+#[inline]
+pub fn title_fence_waited(us: u64) {
+    retro::title_fence_waited(us);
+}
+
 /// Asks for the next frame to be captured (the key). Ignored while a
 /// capture is still being read back.
 pub fn arm() {
