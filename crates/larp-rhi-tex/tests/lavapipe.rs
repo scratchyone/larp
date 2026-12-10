@@ -635,10 +635,10 @@ mod through {
         for (a, b) in &plan.parts {
             for z in 0..a.depth as u64 {
                 for y in 0..a.rows as u64 {
-                    let (oa, ob) = (
-                        a.offset + (z * a.rows as u64 + y) * a.row_pitch as u64,
-                        b.offset + (z * b.rows as u64 + y) * b.row_pitch as u64,
-                    );
+                    // Read back at the source's footprints too (`through::Plan`).
+                    let _ = b;
+                    let (oa, ob) = (a.offset + (z * a.rows as u64 + y) * a.row_pitch as u64, 0);
+                    let ob = ob + oa;
                     assert_eq!(
                         &got[ob as usize..(ob + a.row_bytes) as usize],
                         &bytes[oa as usize..(oa + a.row_bytes) as usize],
