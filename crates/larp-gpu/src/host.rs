@@ -3876,6 +3876,8 @@ pub(crate) struct HostList {
     /// Its timestamps of the card's clock, for the profiler's zones
     /// (`crate::cardzones`).
     pub(crate) zones: crate::cardzones::OnList,
+    /// Its commands for the frame tape (`crate::tape`).
+    pub(crate) tape: crate::tape::OnList,
     /// Global barriers recorded since the last GPU work command on this list,
     /// for back-to-back redundant barrier elision (`LARP_OPT_BARRIERS`).
     had_barriers: std::sync::atomic::AtomicBool,
@@ -8738,6 +8740,7 @@ impl Host {
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
+                tape: crate::tape::OnList::default(),
                 had_barriers: std::sync::atomic::AtomicBool::new(false),
                 last_globals: Mutex::default(),
                 notes: Mutex::default(),
@@ -11352,6 +11355,7 @@ impl Host {
                         crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
                         read_backs(flight.lists[i].host());
                         crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
+                        crate::tape::landed(flight.lists[i].host(), flight.queue);
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                     if let Some(card) = flight.card {
@@ -11588,6 +11592,17 @@ impl Host {
         unsafe {
             self.queues[queue].GetClockCalibration(&mut card, &mut ours).ok()?;
             Some((card, self.queues[queue].GetTimestampFrequency().ok()?))
+        }
+    }
+
+    /// Queue `queue`'s clock and ours (the performance counter) read
+    /// together, and the queue's clock rate: for the frame tape's timestamps.
+    pub(crate) fn queue_calibration(&self, queue: usize) -> Option<(u64, u64, u64)> {
+        let (mut card, mut ours) = (0, 0);
+        // SAFETY: plain queries of our queue.
+        unsafe {
+            self.queues.get(queue)?.GetClockCalibration(&mut card, &mut ours).ok()?;
+            Some((card, ours, self.queues[queue].GetTimestampFrequency().ok()?))
         }
     }
 
@@ -13493,6 +13508,7 @@ impl HostList {
         self.deferred().at_close.run(true);
         // After everything else the list records.
         self.own_back();
+        crate::tape::close(self);
         crate::cardzones::close(self);
         let open = self.pix_depth.swap(0, Ordering::Relaxed);
         for _ in 0..open {
@@ -13636,6 +13652,7 @@ impl HostList {
     /// list's last submission finished.
     fn clear(&self) {
         self._alive.used();
+        crate::tape::reset(self);
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
@@ -16721,6 +16738,7 @@ impl Meter {
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         crate::gpuprof::frame();
+        crate::tape::present();
         crate::shader_reload::frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
@@ -22140,6 +22158,7 @@ pub(crate) mod pix_test_support {
             _alive: Counted::new(),
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
+            tape: crate::tape::OnList::default(),
             notes: Mutex::default(),
             pix_depth: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]

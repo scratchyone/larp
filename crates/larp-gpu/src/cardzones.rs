@@ -131,7 +131,7 @@ pub(crate) fn times() -> bool {
 /// one-frame capture (`crate::gpuprof`).
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times() || crate::gpuprof::active()
+    larp_tracy::ON || times() || crate::gpuprof::active() || crate::tape::on()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -163,6 +163,8 @@ pub(crate) fn frame() {
 }
 
 thread_local! {
+    /// A list of the layer's own is begun for the frame tape ([`layer`]).
+    static TAPED_LAYER: Cell<bool> = const { Cell::new(false) };
     /// What the title is recording on this thread ([`title_records`]).
     static SCOPE: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
@@ -176,7 +178,7 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
 }
 
 /// The timestamps of a list and where they are read.
-struct Stamps {
+pub(crate) struct Stamps {
     heap: ID3D12QueryHeap,
     /// Room for the heap's timestamps twice: a close reads them back into
     /// the first half, and a close that measures the read-back
@@ -186,6 +188,39 @@ struct Stamps {
     at: *const u64,
     /// The heap's timestamps: the bytes of half of `back`, over 8.
     count: u32,
+}
+
+// SAFETY: the pointer is into a mapped buffer the struct owns.
+unsafe impl Send for Stamps {}
+
+impl Stamps {
+    /// A heap of `count` timestamps and their read-back buffer, for a list
+    /// of the frame tape's (`crate::tape`).
+    pub(crate) fn new(count: u32) -> Option<Stamps> {
+        stamps(count)
+    }
+
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// Timestamp `i` into the open `list`.
+    pub(crate) fn stamp(&self, list: &ID3D12GraphicsCommandList, i: u32) {
+        // SAFETY: an open list and the heap, at a slot inside it.
+        unsafe { list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, i.min(self.count - 1)) };
+    }
+
+    /// The first `count` timestamps into the read-back buffer.
+    pub(crate) fn resolve(&self, list: &ID3D12GraphicsCommandList, count: u32) {
+        // SAFETY: an open list, the heap and its read-back buffer.
+        unsafe { list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count.min(self.count), &self.back, 0) };
+    }
+
+    /// Timestamp `i` as the list's run left it (after its resolve ran).
+    pub(crate) fn read(&self, i: u32) -> Option<u64> {
+        // SAFETY: inside the mapped buffer; the list that resolved into it ran.
+        (i < self.count).then(|| unsafe { self.at.add(i as usize).read_volatile() })
+    }
 }
 
 /// A place in a list where its work became another kind.
@@ -367,6 +402,9 @@ pub(crate) fn captured(list: &HostList, name: &'static str) {
 /// [`mark`] for work of the layer's own, by its name.
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
+    if crate::tape::on() && name.starts_with("layer:") {
+        crate::tape::layer(list, name);
+    }
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
 }
 
@@ -391,7 +429,7 @@ fn marked(
             if m.capture.take().is_some() {
                 zones.capturing.store(false, Ordering::Relaxed);
             }
-            m.on = times() || larp_tracy::connected();
+            m.on = times() || larp_tracy::connected() || (crate::tape::on() && TAPED_LAYER.get());
             if m.on && m.stamps.is_none() {
                 m.stamps = stamps(limit() as u32 + 2);
                 m.on = m.stamps.is_some();
@@ -525,7 +563,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected() || crate::gpuprof::recording()) {
+    if !on() || !(times() || larp_tracy::connected() || crate::gpuprof::recording() || crate::tape::on()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -545,7 +583,9 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
     layer.sent = Sending::default();
     layer.name = name;
+    TAPED_LAYER.set(true);
     marked(list, &layer.zones, key(name), None, Cow::Borrowed(name), || None);
+    TAPED_LAYER.set(false);
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -896,6 +936,9 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending, what: &'static str) {
         // into; the run is over.
         unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) }
     };
+    if what != "title" && m.closed > 0 {
+        crate::tape::layer_landed(queue, what, t[0], t[m.closed - 1]);
+    }
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that

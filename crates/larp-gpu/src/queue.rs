@@ -836,6 +836,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        if crate::tape::on() {
+            let host_lists: Vec<_> = lists.iter().flat_map(|&l| crate::list::host_lists_of(l)).collect();
+            crate::tape::submitted(if this.is_null() { u32::MAX } else { queue(this).kind }, &host_lists);
+        }
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
@@ -1066,6 +1070,9 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
+    if crate::tape::on() {
+        crate::tape::fence("signal", if this.is_null() { u32::MAX } else { queue(this).kind }, fence as usize, value);
+    }
     crate::framewaits::signalled(fence as usize, value);
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
@@ -1092,6 +1099,9 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    if crate::tape::on() {
+        crate::tape::fence("wait", if this.is_null() { u32::MAX } else { queue(this).kind }, fence as usize, value);
+    }
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
