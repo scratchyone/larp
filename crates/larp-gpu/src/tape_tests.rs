@@ -268,7 +268,9 @@ fn a_recorded_list_goes_onto_the_tape_when_it_lands() {
     submitted(2, &[&list]);
     assert!(list.tape.has.load(Relaxed), "kept until it lands");
     landed(&list, crate::queues::COMPUTE);
-    assert!(!list.tape.has.load(Relaxed), "given up once its lines are made");
+    assert!(list.tape.has.load(Relaxed), "kept until its reset: the title may submit it again");
+    crate::tape::reset(&list);
+    assert!(!list.tape.has.load(Relaxed), "given up at its reset");
     let lines = tape.lines();
     let seq = lines[0].1.0;
     let at = |i: u32| format!("\"f\":100,\"l\":{id},\"i\":{i},\"q\":\"compute\",\"seq\":{seq}");
