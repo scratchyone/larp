@@ -500,6 +500,13 @@ pub enum DescriptorHeapKind {
     /// Images and buffer views, one slot each.
     Resource,
     Sampler,
+    /// The title's view heap mirrored for translated programs (V1-abi v2 §3a/§6,
+    /// Vulkan only): one set, an array per image class (bindings 0-9; +16
+    /// unsigned, +32 signed integer views) and samplers (binding 10), all
+    /// indexed by title slot. A view is written into every array it may be
+    /// read through. Static samplers are per pipeline
+    /// ([`Device::create_title_compute_pipeline`]).
+    Title,
 }
 
 /// What a descriptor slot shows. The bindless shader interface is fixed
@@ -1080,6 +1087,14 @@ pub trait Device: Sized + Send + Sync + 'static {
         let _ = (buffer, residency);
     }
     fn wait_idle(&self) -> Result<()>;
+
+    /// A compute pipeline over the title layout ([`DescriptorHeapKind::Title`],
+    /// V1-abi v2): set 0 the title heap, set 1 the program's static samplers
+    /// (embedded, binding 0, in order), push data [`PUSH_BYTES`]. Vulkan only.
+    fn create_title_compute_pipeline(&self, desc: &ComputeDesc<'_>, static_samplers: &[SamplerDesc]) -> Result<Self::Pipeline> {
+        let _ = (desc, static_samplers);
+        anyhow::bail!("{}: no title layout", self.backend())
+    }
 }
 
 /// Recording into one command list.
@@ -1151,6 +1166,12 @@ pub trait CommandList<D: Device>: Send {
 
     fn begin_marker(&mut self, text: &str);
     fn end_marker(&mut self);
+
+    /// Binds a [`DescriptorHeapKind::Title`] heap for title pipelines.
+    fn set_title_heap(&mut self, heap: &D::DescriptorHeap) {
+        let _ = heap;
+        panic!("this backend has no title layout");
+    }
 }
 
 /// Runtime backend choice (`LARP_BACKEND`).

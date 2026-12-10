@@ -857,6 +857,8 @@ impl Device for D3d12Device {
             Type: match kind {
                 DescriptorHeapKind::Resource => D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 DescriptorHeapKind::Sampler => D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                // larp-gpu's own D3D12 title path serves translated programs on D3D12.
+                DescriptorHeapKind::Title => bail!("d3d12: no title layout"),
             },
             NumDescriptors: slots,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
@@ -937,6 +939,7 @@ impl Device for D3d12Device {
                     DescriptorHeapKind::Sampler => {
                         self.write_descriptor(heap, slot, View::Sampler(SamplerDesc { filter: Filter::Point, address: AddressMode::Clamp }))
                     }
+                    DescriptorHeapKind::Title => unreachable!(),
                 },
             }
         }

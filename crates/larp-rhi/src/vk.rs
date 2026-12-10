@@ -16,6 +16,7 @@ use ash::vk;
 use crate::*;
 
 mod accel;
+mod title;
 pub use accel::{Accel, Probe};
 
 
@@ -33,6 +34,8 @@ pub struct Options {
     /// covers them all: drivers may read the whole binding range.
     pub resource_slots: u32,
     pub sampler_slots: u32,
+    /// View and sampler slots of the title layout (V1-abi): 0 for none.
+    pub title_slots: (u32, u32),
 }
 
 struct QueueSlot {
@@ -68,6 +71,8 @@ pub(crate) struct Inner {
     /// Slots per binding of the set layouts (resource, sampler).
     slots: [u32; 2],
     shader_stages: vk::ShaderStageFlags,
+    /// The title layout, when the device was asked for one.
+    title: Option<title::Title>,
     /// What an empty slot holds, per set: a null descriptor (a point/clamp sampler for samplers).
     null_descriptors: [Vec<u8>; 4],
     /// Where each set's binding 0 starts in the set (sampled, storage image, storage buffer, sampler).
@@ -323,6 +328,9 @@ pub struct Pipeline {
     inner: Arc<Inner>,
     raw: vk::Pipeline,
     point: vk::PipelineBindPoint,
+    /// A title pipeline's own layout and its embedded static samplers' set
+    /// (set 1), bound with the pipeline.
+    owned: Option<(vk::PipelineLayout, vk::DescriptorSetLayout)>,
     /// The topology a graphics pipeline was made for: set on bind while the
     /// list has had no `set_primitive` (the topology is dynamic state).
     topology: vk::PrimitiveTopology,
@@ -330,7 +338,13 @@ pub struct Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
-        unsafe { self.inner.device.destroy_pipeline(self.raw, None) }
+        unsafe {
+            self.inner.device.destroy_pipeline(self.raw, None);
+            if let Some((layout, set)) = self.owned.take() {
+                self.inner.device.destroy_pipeline_layout(layout, None);
+                self.inner.device.destroy_descriptor_set_layout(set, None);
+            }
+        }
     }
 }
 
@@ -1235,6 +1249,7 @@ impl VkDevice {
             vrs_tile: vrs_caps.map_or(0, |v| v.tile),
             calibrated: calibrated_fns,
             null_descriptors: Default::default(),
+            title: None,
         });
         let null_descriptors = {
             let i = &inner;
@@ -1256,6 +1271,10 @@ impl VkDevice {
         };
         let mut inner = inner;
         Arc::get_mut(&mut inner).expect("fresh").null_descriptors = null_descriptors;
+        if options.title_slots.0 > 0 {
+            let t = title::Title::new(&inner, options.title_slots, &props.limits)?;
+            Arc::get_mut(&mut inner).expect("fresh").title = Some(t);
+        }
         Ok(VkDevice { inner, caps })
     }
 
@@ -1423,6 +1442,9 @@ impl Device for VkDevice {
 
     fn create_descriptor_heap(&self, kind: DescriptorHeapKind, slots: u32) -> Result<DescriptorHeap> {
         let i = &self.inner;
+        if kind == DescriptorHeapKind::Title {
+            return title::create_heap(self, slots);
+        }
         let cap = i.slots[if kind == DescriptorHeapKind::Resource { 0 } else { 1 }];
         if slots > cap {
             bail!("{slots} {kind:?} slots asked, the device was made with {cap}");
@@ -1442,6 +1464,7 @@ impl Device for VkDevice {
                 let size = unsafe { i.db.get_descriptor_set_layout_size(i.set_layouts[3]) };
                 ([0; 3], align(size), vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT)
             }
+            DescriptorHeapKind::Title => unreachable!(),
         };
         let info = vk::BufferCreateInfo::default()
             .size(size.max(256))
@@ -1466,6 +1489,7 @@ impl Device for VkDevice {
                 }
             }
             DescriptorHeapKind::Sampler => fill(0, 3, &i.null_descriptors[3]),
+            DescriptorHeapKind::Title => unreachable!(),
         }
         let address = unsafe { i.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw)) };
         let buffer = Buffer {
@@ -1480,6 +1504,9 @@ impl Device for VkDevice {
     }
 
     fn write_descriptor(&self, heap: &DescriptorHeap, slot: u32, view: View<'_, Self>) {
+        if heap.kind == DescriptorHeapKind::Title {
+            return title::write(self, heap, slot, view);
+        }
         assert!(slot < heap.slots, "slot {slot} of {}", heap.slots);
         let i = &self.inner;
         // Region `r` of the heap holds set `set`'s binding 0, an array of `size`-byte descriptors.
@@ -1532,6 +1559,7 @@ impl Device for VkDevice {
                     }
                 }
                 DescriptorHeapKind::Sampler => at(0, 3).copy_from_slice(&i.null_descriptors[3]),
+                DescriptorHeapKind::Title => unreachable!(),
             },
         }
     }
@@ -1559,7 +1587,7 @@ impl Device for VkDevice {
         let r = unsafe { i.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) };
         unsafe { i.device.destroy_shader_module(module, None) };
         let raw = r.map_err(|(_, e)| anyhow!("vkCreateComputePipelines({}): {e:?}", desc.label))?[0];
-        Ok(Pipeline { inner: i.clone(), raw, point: vk::PipelineBindPoint::COMPUTE, topology: vk::PrimitiveTopology::TRIANGLE_LIST })
+        Ok(Pipeline { inner: i.clone(), owned: None, raw, point: vk::PipelineBindPoint::COMPUTE, topology: vk::PrimitiveTopology::TRIANGLE_LIST })
     }
 
     fn create_graphics_pipeline(&self, desc: &GraphicsDesc<'_>) -> Result<Pipeline> {
@@ -1665,7 +1693,7 @@ impl Device for VkDevice {
             }
         }
         let raw = r.map_err(|(_, e)| anyhow!("vkCreateGraphicsPipelines({}): {e:?}", desc.label))?[0];
-        Ok(Pipeline { inner: i.clone(), raw, point: vk::PipelineBindPoint::GRAPHICS, topology: topo })
+        Ok(Pipeline { inner: i.clone(), owned: None, raw, point: vk::PipelineBindPoint::GRAPHICS, topology: topo })
     }
 
     fn create_timeline(&self, initial: u64) -> Result<Timeline> {
@@ -1940,6 +1968,10 @@ impl Device for VkDevice {
         }
     }
 
+    fn create_title_compute_pipeline(&self, desc: &ComputeDesc<'_>, static_samplers: &[SamplerDesc]) -> Result<Pipeline> {
+        title::compute(self, desc, static_samplers)
+    }
+
     fn wait_idle(&self) -> Result<()> {
         // Hold every queue's lock: vkDeviceWaitIdle needs them all.
         let locks: Vec<_> = self.inner.queues.iter().map(|q| q.lock.lock().unwrap()).collect();
@@ -2193,6 +2225,10 @@ impl CommandList<VkDevice> for List {
         };
     }
 
+    fn set_title_heap(&mut self, heap: &DescriptorHeap) {
+        title::bind_heap(self, heap);
+    }
+
     fn set_descriptor_heaps(&mut self, resources: &DescriptorHeap, samplers: &DescriptorHeap) {
         let i = &self.inner;
         let infos = [
@@ -2217,6 +2253,9 @@ impl CommandList<VkDevice> for List {
     fn set_pipeline(&mut self, p: &Pipeline) {
         self.point = p.point;
         unsafe { self.inner.device.cmd_bind_pipeline(self.cmd, p.point, p.raw) };
+        if let Some((layout, _)) = p.owned {
+            title::bind_static_samplers(self, p.point, layout);
+        }
         if p.point == vk::PipelineBindPoint::GRAPHICS && !self.primitive_set {
             unsafe { self.inner.device.cmd_set_primitive_topology(self.cmd, p.topology) };
         }

@@ -182,7 +182,7 @@ wire_enum!(QueueKind { Graphics, Compute, Copy });
 wire_enum!(MemKind { Device, Upload, Readback, Shared, GpuUpload });
 wire_enum!(HeapUse { Buffers, Textures, RenderTargets });
 wire_enum!(TextureDim { D2, D3, D1 });
-wire_enum!(DescriptorHeapKind { Resource, Sampler });
+wire_enum!(DescriptorHeapKind { Resource, Sampler, Title });
 wire_enum!(Filter { Point, Linear });
 wire_enum!(AddressMode { Wrap, Clamp, Mirror });
 wire_enum!(Topology { TriangleList, TriangleStrip, LineList, PointList });
@@ -509,6 +509,8 @@ ops! {
     EndMarker { list: u32 },
     ClearTexture { list: u32, view: ViewRec, layout: Layout, value: ClearValue, rects: Vec<Rect> },
     ResolveTexture { list: u32, src: ViewRec, dst: ViewRec, mode: ResolveMode, rect: Option<Rect> },
+    CreateTitleCompute { id: u32, code: u32, subgroup: Option<u32>, static_samplers: Vec<SamplerDesc> },
+    SetTitleHeap { list: u32, heap: u32 },
 }
 
 // ------------------------------------------------------------ recorder ----
@@ -870,6 +872,13 @@ impl<D: Device> Device for Recorder<D> {
         self.sink.push(Op::BufferResidency { buffer: buffer.id, residency });
         self.inner.set_buffer_residency(&buffer.inner, residency)
     }
+    fn create_title_compute_pipeline(&self, desc: &ComputeDesc<'_>, static_samplers: &[SamplerDesc]) -> Result<Self::Pipeline> {
+        let p = self.inner.create_title_compute_pipeline(desc, static_samplers)?;
+        let code = self.sink.blob(desc.code);
+        let id = self.sink.id();
+        self.sink.push(Op::CreateTitleCompute { id, code, subgroup: desc.subgroup, static_samplers: static_samplers.to_vec() });
+        Ok(self.rec(id, p))
+    }
     fn wait_idle(&self) -> Result<()> {
         self.inner.wait_idle()?;
         self.sink.push(Op::WaitIdle {});
@@ -1161,6 +1170,10 @@ impl<D: Device> CommandList<Recorder<D>> for RecList<D> {
     fn end_marker(&mut self) {
         self.sink.push(Op::EndMarker { list: self.id });
         self.inner.end_marker()
+    }
+    fn set_title_heap(&mut self, heap: &Rec<D::DescriptorHeap>) {
+        self.sink.push(Op::SetTitleHeap { list: self.id, heap: heap.id });
+        self.inner.set_title_heap(&heap.inner)
     }
     fn clear_texture(&mut self, view: TextureView<'_, Recorder<D>>, layout: Layout, value: ClearValue, rects: &[Rect]) {
         self.sink.push(Op::ClearTexture { list: self.id, view: view_rec(&view), layout, value, rects: rects.to_vec() });
@@ -1582,6 +1595,14 @@ fn step<D: Device>(dev: &D, o: &mut Objects<D>, op: Op, report: &mut Report) -> 
         })?,
         Op::ClearTexture { list, view, layout, value, rects } => with_list(o, list, |o, l| {
             l.clear_texture(o.view(&view)?, layout, value, &rects);
+            Ok(())
+        })?,
+        Op::CreateTitleCompute { id, code, subgroup, static_samplers } => {
+            let p = dev.create_title_compute_pipeline(&ComputeDesc { code: o.blob(code)?, subgroup, label: "tape" }, &static_samplers)?;
+            o.0.insert(id, Obj::Pipeline(p));
+        }
+        Op::SetTitleHeap { list, heap } => with_list(o, list, |o, l| {
+            l.set_title_heap(o.descriptors(heap)?);
             Ok(())
         })?,
         Op::ResolveTexture { list, src, dst, mode, rect } => with_list(o, list, |o, l| {
