@@ -276,7 +276,7 @@ impl Graph {
     fn prove_guards(&self, pairs: &[(u32, u32)], timeout_ms: u64) -> Result<usize, String> {
         use std::fmt::Write as _;
         let width = |t: u32| -> Option<u32> {
-            let s = self.tys.iter().find(|(_, &k)| k == t).map(|(s, _)| s.as_str())?;
+            let s = self.tys.iter().find(|e| *e.1 == t).map(|e| e.0.as_str())?;
             match s {
                 "Float" => Some(32),
                 "Half" => Some(16),
@@ -284,7 +284,7 @@ impl Graph {
                 _ => s.strip_prefix("Int(").and_then(|r| r.strip_suffix(')')).and_then(|n| n.parse().ok()),
             }
         };
-        let float = |t: u32| matches!(self.tys.iter().find(|(_, &k)| k == t).map(|(s, _)| s.as_str()), Some("Float" | "Half"));
+        let float = |t: u32| matches!(self.tys.iter().find(|e| *e.1 == t).map(|e| e.0.as_str()), Some("Float" | "Half"));
         let atom_of: HashMap<u32, u32> = self.atoms.iter().map(|(&n, &v)| (v, n)).collect();
         // BDD nodes under the pairs, children first
         let mut order = Vec::new();
