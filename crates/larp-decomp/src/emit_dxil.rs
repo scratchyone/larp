@@ -327,7 +327,8 @@ impl<'b, 'm> Emitter<'b, 'm> {
     /// else `x ^ true`.
     pub fn not1(&mut self, v: Val) -> Result<Val> {
         if let Val::Inst(i) = v {
-            match self.insts[i as usize].op {
+            let op = self.insts[i as usize].op.clone();
+            match op {
                 OpDef::Cmp(p, a, b) if p <= 15 => return self.cmp(15 - p, a, b),
                 OpDef::Cmp(p, a, b) if (32..=41).contains(&p) => {
                     let q = match p {
