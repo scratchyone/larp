@@ -522,6 +522,7 @@ RANGE_SUM = [
     ("smsp__inst_executed", "inst_executed"),
     ("sm__inst_executed", "inst_executed"),
     ("dram__bytes", "vram_bytes"),
+    ("sm__inst_executed_pipe_uniform", "inst_uniform"),
 ]
 
 
@@ -659,6 +660,12 @@ def aggregate(cap: Capture, att: Optional[List[Attributed]]) -> List[Row]:
         if r is None:
             r = rows[s.key] = Row(key=s.key, kind=stage_of(s.kind) if s.programs else (s.category or "other"), programs=s.programs)
         ms = s.ms
+        # Under the range profiler each range ran isolated (wait-for-idle);
+        # its own duration is the one its percentages are of.
+        dur = s.counters.get("gpu__time_duration.sum")
+        if dur:
+            ms = dur / 1e6
+            r.notes.append("ms from gpu__time_duration (isolated range)") if "ms from gpu__time_duration (isolated range)" not in r.notes else None
         r.calls += s.calls
         r.stretches += 1
         r.ms += ms

@@ -147,7 +147,9 @@ class EndToEnd(unittest.TestCase):
             d = json.load(open(gp))
             for st in d["runs"][0]["stretches"]:
                 if st["programs"][0][1] == "bbbbbbbbbbbbbbbb":
-                    st["counters"] = {"sm__throughput.avg.pct_of_peak_sustained_elapsed": 20.0, "lts__throughput.avg.pct_of_peak_sustained_elapsed": 85.0, "sm__warps_active.avg.pct_of_peak_sustained_active": 40.0, "gr__cycles_active.avg.pct_of_peak_sustained_elapsed": 99.0}
+                    st["counters"] = {"sm__throughput.avg.pct_of_peak_sustained_elapsed": 20.0, "lts__throughput.avg.pct_of_peak_sustained_elapsed": 85.0, "sm__warps_active.avg.pct_of_peak_sustained_active": 40.0, "gr__cycles_active.avg.pct_of_peak_sustained_elapsed": 99.0, "gpu__time_duration.sum": 1_200_000.0}
+                elif st["programs"][0][1] == "ffffffffffffffff":
+                    st["counters"] = None
                 else:
                     st["counters"] = {"sm__throughput.avg.pct_of_peak_sustained_elapsed": 10.0}
             with open(gp, "w") as f:
@@ -157,7 +159,8 @@ class EndToEnd(unittest.TestCase):
             self.assertIsNone(res["alignment"])
             b = {r["key"]: r for r in res["rows"]}["cs bbbbbbbbbbbbbbbb"]
             self.assertEqual(b["limiter"], "L2 throughput")
-            self.assertAlmostEqual(b["hw_sol_ms"], 0.85, places=6)
+            self.assertAlmostEqual(b["ms"], 1.2, places=6)  # isolated range duration
+            self.assertAlmostEqual(b["hw_sol_ms"], 1.02, places=6)
 
     def test_timing_only_without_counters(self):
         with tempfile.TemporaryDirectory() as tmp:
