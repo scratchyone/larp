@@ -897,7 +897,8 @@ fn run_ei(kit: &mut Kit, shape: &Shape, frames: usize, ts: &Lists) -> Row {
 /// Bundles: each list's commands pre-recorded once into a bundle (only valid
 /// for segments whose parameters repeat bit for bit: a bundle bakes root
 /// arguments, and ExecuteIndirect in a bundle may not change them). Per
-/// frame: the prologue and one ExecuteBundle per list. Also reports what
+/// frame: the prologue, the list's dispatches direct, one ExecuteBundle
+/// for its draws. Also reports what
 /// recording the bundles cost (the compile cost of a segment).
 fn run_bundle(kit: &mut Kit, shape: &Shape, frames: usize, ts: &Lists) -> (Row, Row) {
     let ls = lists(kit, shape.lists, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -913,11 +914,13 @@ fn run_bundle(kit: &mut Kit, shape: &Shape, frames: usize, ts: &Lists) -> (Row, 
         unsafe {
             for (i, b) in bs.lists.iter().enumerate() {
                 bs.allocs[i].Reset().unwrap();
-                b.Reset(&bs.allocs[i], None).unwrap();
+                // (A bundle may only change to pipelines whose render target
+                // setup matches its initial one: every graphics pipeline here.)
+                b.Reset(&bs.allocs[i], &kit.psos[0]).unwrap();
                 b.SetDescriptorHeaps(&[Some(kit.heap.clone())]);
                 b.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 b.IASetIndexBuffer(Some(&kit.ib_view));
-                bcalls += kit.play(b, &frame[i]);
+                bcalls += kit.play(b, graphics_part(&frame[i]));
                 b.Close().unwrap();
             }
         }
@@ -933,6 +936,7 @@ fn run_bundle(kit: &mut Kit, shape: &Shape, frames: usize, ts: &Lists) -> (Row, 
                 ls.allocs[i].Reset().unwrap();
                 l.Reset(&ls.allocs[i], None).unwrap();
                 kit.prologue(l);
+                n += kit.play(l, compute_part(&frame[i]));
                 l.ExecuteBundle(&bs.lists[i]);
                 n += 1;
                 l.Close().unwrap();
@@ -951,6 +955,17 @@ fn run_bundle(kit: &mut Kit, shape: &Shape, frames: usize, ts: &Lists) -> (Row, 
         Row { mode: "bundle", record_ns_per_draw: median(rec), submit_ns_per_draw: median(sub), host_calls_per_draw: calls as f64 / draws, gpu_ms: median(gpu) },
         Row { mode: "bundle_compile", record_ns_per_draw: median(brec), submit_ns_per_draw: 0.0, host_calls_per_draw: bcalls as f64 / draws, gpu_ms: 0.0 },
     )
+}
+
+/// A list's compute prefix (its dispatches, recorded before its draws).
+fn compute_part(cmds: &[Cmd]) -> &[Cmd] {
+    &cmds[..cmds.iter().position(|c| matches!(c, Cmd::Pso(_) | Cmd::MPso(_))).unwrap_or(cmds.len())]
+}
+
+/// The rest: its draws, what a bundle holds (bundles replay graphics work
+/// under one render target setup).
+fn graphics_part(cmds: &[Cmd]) -> &[Cmd] {
+    &cmds[compute_part(cmds).len()..]
 }
 
 /// A recorded frame re-submitted as is (the limit: zero recording).
