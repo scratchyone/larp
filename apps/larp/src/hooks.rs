@@ -2634,10 +2634,11 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
 }
 
 /// What `LARP_TIME_STEP` asks for: the measured frame time as the title's
-/// step (`measured`, the default) or the title's own, floored at one frame
-/// of its frame-rate cap (`stock`).
+/// step (`measured`) or the title's own, floored at one frame of its
+/// frame-rate cap (`stock`, the default until a 40/60 fps A/B verifies
+/// `measured`).
 fn time_step_measured(value: Option<&std::ffi::OsStr>) -> bool {
-    larp_core::switch::word_in("LARP_TIME_STEP", value, &["measured", "stock"]) != Some("stock")
+    larp_core::switch::word_in("LARP_TIME_STEP", value, &["measured", "stock"]) == Some("measured")
 }
 
 /// Steps the title's world by the measured frame time at any frame rate
@@ -2647,12 +2648,16 @@ fn time_step_measured(value: Option<&std::ffi::OsStr>) -> bool {
 /// any cap above what the card holds, 40, 60 or uncapped) no longer steps
 /// the cap's whole period, and the world, its animations and its physics
 /// keep to real time and to their dialogue audio (larpcity/larp#1992). The
-/// title's 1/15 s cap on a step stays. `LARP_TIME_STEP=stock` keeps the
-/// title's step. Both loads, or neither: one alone leaves the camera and
-/// the world on different clocks. Call before the title runs.
+/// title's 1/15 s cap on a step stays. Only with `LARP_TIME_STEP=measured`;
+/// unset or `stock` keeps the title's step. Both loads, or neither: one
+/// alone leaves the camera and the world on different clocks. Call before
+/// the title runs.
 pub fn time_step(blake3_hex: &str, base: usize) {
     if !time_step_measured(std::env::var_os("LARP_TIME_STEP").as_deref()) {
-        tracing::info!("hook: time step: the title's own, at least one frame of its frame-rate cap (LARP_TIME_STEP=stock)");
+        tracing::info!(
+            "hook: time step: the title's own, at least one frame of its frame-rate cap \
+             (LARP_TIME_STEP=stock, the default; LARP_TIME_STEP=measured steps by the measured frame time)"
+        );
         return;
     }
     let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.time_step) else {
@@ -2693,7 +2698,7 @@ pub fn time_step(blake3_hex: &str, base: usize) {
     }
     tracing::info!(
         "hook: time step: the measured frame time from 1/3000 s to 1/15 s, real time at any frame rate from 15 up \
-         (LARP_TIME_STEP=stock: the title's, at least one frame of its cap)"
+         (LARP_TIME_STEP=measured; unset or stock: the title's, at least one frame of its cap)"
     );
 }
 
@@ -2838,15 +2843,15 @@ mod time_step_tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn the_measured_step_is_the_default_and_stock_keeps_the_titles() {
-        assert!(time_step_measured(None));
-        assert!(time_step_measured(Some(OsStr::new(""))));
+    fn the_stock_step_is_the_default_and_measured_is_opt_in() {
+        assert!(!time_step_measured(None));
+        assert!(!time_step_measured(Some(OsStr::new(""))));
         assert!(time_step_measured(Some(OsStr::new("measured"))));
         assert!(time_step_measured(Some(OsStr::new("Measured "))));
         assert!(!time_step_measured(Some(OsStr::new("stock"))));
         assert!(!time_step_measured(Some(OsStr::new("STOCK"))));
         // Anything else: a warning, and the default.
-        assert!(time_step_measured(Some(OsStr::new("fast"))));
+        assert!(!time_step_measured(Some(OsStr::new("fast"))));
     }
 }
 
