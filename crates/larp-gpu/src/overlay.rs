@@ -18,7 +18,6 @@
 
 mod font;
 pub mod perf;
-mod painted;
 pub mod panels;
 
 use std::sync::Mutex;
@@ -240,11 +239,6 @@ pub fn show_painted(painter: Painter) {
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
-}
-
-/// Shows in the corner, from the next present on, the picture `painter` paints.
-pub(crate) fn show_painted_in_corner(painter: Painter) {
-    put_content(Place::Corner, Content::Painted(painter));
 }
 
 /// Shows `panel` in a top corner, drawn as `style` asks, from the next
