@@ -502,7 +502,7 @@ pub fn node_of(cs: &[u8]) -> R<Vec<u8>> {
     }
     let props = n.node(&props);
     let node_entry = n.node(&[Some(main), Some(name), None, None, Some(props)]);
-    let NewMd { constants: new_constants, records: mds, .. } = n;
+    let NewMd { constants: new_constants, records: mut mds, .. } = n;
     let k = new_constants.len() as u64;
     let renamed: [(&str, Vec<u64>); 4] = [
         ("dx.version", vec![version]),

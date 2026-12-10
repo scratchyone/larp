@@ -4,7 +4,7 @@
 //! and the two outputs compared bit for bit, and with a CPU model.
 //!
 //! The programs are synthetic console compute programs
-//! (`crates/larp-wgnode/tests/programs.rs`) translated by larp's translator;
+//! (`crates/larp-wgnode/tests/support/programs.rs`) translated by larp's translator;
 //! the nodes are made from the same containers (`larp_wgnode::node_of`),
 //! bound exactly as the dispatches are: each
 //! program's root signature serves as the local root signature of its
@@ -24,7 +24,7 @@
 
 use larp_shader as ls;
 
-#[path = "../../../crates/larp-wgnode/tests/programs.rs"]
+#[path = "../../../crates/larp-wgnode/tests/support/programs.rs"]
 #[allow(dead_code)]
 mod programs;
 

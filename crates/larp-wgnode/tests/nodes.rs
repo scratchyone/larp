@@ -7,7 +7,7 @@
 
 use larp_shader as ls;
 
-#[path = "programs.rs"]
+#[path = "support/programs.rs"]
 #[allow(dead_code)]
 mod programs;
 
