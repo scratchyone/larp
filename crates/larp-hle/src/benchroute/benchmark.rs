@@ -397,9 +397,17 @@ pub(super) fn stopped(why: &str) {
         larp_core::i18n::text("bench.results.title"),
         &larp_core::i18n::format("bench.results.failed", &[&why]),
     );
-    // The world's time and weather as they were, as far as can be.
+    // The player where it stood, and the world's time and weather as they
+    // were, as far as can be (each call may fail as the route did).
     let saved = SAVED.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(s) = saved {
+        if let Ok(me) = player()
+            && me.valid()
+        {
+            let _ = teleport(me, s.at.0, s.at.1, s.at.2);
+            let _ = call(SET_ENTITY_HEADING, &[me.0[0], me.0[1], f(s.heading)]);
+            let _ = call(SET_ENTITY_INVINCIBLE, &[me.0[0], me.0[1], flag(false)]);
+        }
         let _ = give_back(&s);
     }
     end("stopped");
