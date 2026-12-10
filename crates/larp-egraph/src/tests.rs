@@ -11,7 +11,7 @@ fn run(s: &str, facts: &[(u32, Fact)]) -> (usize, usize) {
 
 #[test]
 fn rules_parse() {
-    let n = rules::rules(&rules::Tiers { nan_canonical: true, ieee_denorm: true }).len();
+    let n = rules::rules(&rules::Tiers { nan_canonical: true, ieee_denorm: true, contraction: true }).len();
     assert!(n > 200, "{n}");
     assert!(rules::spec_jsonl(&rules::Tiers::default()).lines().count() > 200);
 }
@@ -45,6 +45,13 @@ fn legacy_guard_with_facts() {
 
 #[test]
 fn sign_fixup() {
+    let run = |s: &str, f: &[(u32, Fact)]| {
+        let mut cfg = Config::default();
+        cfg.tiers.contraction = true;
+        let d = dag_from_sexp(s);
+        let (out, rep) = optimize(&d, &f.iter().copied().collect(), &cfg);
+        (rep.before_ops, out.map_or(rep.before_ops, |o| o.op_count()))
+    };
     let g = "(select:f32 (fcmp.oeq:i1 (uitofp:f32 %0:i32) #0:f32) #0:f32 (uitofp:f32 %0:i32))";
     assert_eq!(run(g, &[]), (4, 1));
     // a value that may be -0 keeps its fix-up
@@ -83,6 +90,11 @@ fn smt_validates() {
 fn summed_guards_share_one_guard() {
     // legacy(a0, b) + legacy(a1, b): the b == 0 test moves out of both terms
     let g = "(fadd:f32 (select:f32 (or:i1 (fcmp.oeq:i1 %0:f32 #0:f32) (fcmp.oeq:i1 %2:f32 #0:f32)) #0:f32 (fmul:f32 %0:f32 %2:f32)) (select:f32 (or:i1 (fcmp.oeq:i1 %1:f32 #0:f32) (fcmp.oeq:i1 %2:f32 #0:f32)) #0:f32 (fmul:f32 %1:f32 %2:f32)))";
-    let (before, after) = run(g, &[]);
-    assert!(after < before, "{before} -> {after}");
+    let d = dag_from_sexp(g);
+    let mut cfg = Config::default();
+    cfg.tiers.contraction = true;
+    let (out, rep) = optimize(&d, &HashMap::new(), &cfg);
+    assert!(out.is_some_and(|o| o.op_count() < rep.before_ops));
+    // off by default: it changes which value feeds the fadd
+    assert_eq!(run(g, &[]).1, run(g, &[]).0 - 1);
 }

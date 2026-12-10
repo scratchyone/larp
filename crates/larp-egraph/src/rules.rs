@@ -19,11 +19,17 @@ pub struct Tiers {
     /// Identities that would drop an operation on a value the target might
     /// flush (x - 0 -> x and the like).
     pub ieee_denorm: bool,
+    /// Float rewrites that change which value feeds a float add or multiply
+    /// (an fmul becoming or ceasing to be an add's operand): exact in DXIL,
+    /// but NVIDIA's driver may contract fmul+fadd into an FMA regardless of
+    /// flags (lower.rs notes it applies fast-math folds), which would make
+    /// them change bits. Off until the driver's contraction is pinned down.
+    pub contraction: bool,
 }
 
 impl Default for Tiers {
     fn default() -> Self {
-        Tiers { nan_canonical: false, ieee_denorm: false }
+        Tiers { nan_canonical: false, ieee_denorm: false, contraction: false }
     }
 }
 
@@ -226,8 +232,8 @@ pub fn specs(t: &Tiers) -> Vec<Spec> {
         b.r(&format!("sel.hoist.{op}.r"), ints, &format!("(select:{{t}} ?c ({op}:{{t}} ?x ?a) ({op}:{{t}} ?x ?b))"), &format!("({op}:{{t}} ?x (select:{{t}} ?c ?a ?b))"), &[], "base");
     }
     for op in ["fadd", "fsub", "fmul"] {
-        b.r(&format!("sel.hoist.{op}.l"), floats, &format!("(select:{{t}} ?c ({op}:{{t}} ?a ?x) ({op}:{{t}} ?b ?x))"), &format!("({op}:{{t}} (select:{{t}} ?c ?a ?b) ?x)"), &[], "base");
-        b.r(&format!("sel.hoist.{op}.r"), floats, &format!("(select:{{t}} ?c ({op}:{{t}} ?x ?a) ({op}:{{t}} ?x ?b))"), &format!("({op}:{{t}} ?x (select:{{t}} ?c ?a ?b))"), &[], "base");
+        b.r(&format!("sel.hoist.{op}.l"), floats, &format!("(select:{{t}} ?c ({op}:{{t}} ?a ?x) ({op}:{{t}} ?b ?x))"), &format!("({op}:{{t}} (select:{{t}} ?c ?a ?b) ?x)"), &[], "contraction");
+        b.r(&format!("sel.hoist.{op}.r"), floats, &format!("(select:{{t}} ?c ({op}:{{t}} ?x ?a) ({op}:{{t}} ?x ?b))"), &format!("({op}:{{t}} ?x (select:{{t}} ?c ?a ?b))"), &[], "contraction");
     }
     // an operation of two selects on one condition is a select of the operation
     // (with constant arms the arm folds: legacy-multiply guards summed share one guard)
@@ -236,8 +242,8 @@ pub fn specs(t: &Tiers) -> Vec<Spec> {
         b.r(&format!("op.sel.sel.else.{op}"), ints, &format!("({op}:{{t}} (select:{{t}} ?c ?a ?b) (select:{{t}} ?c ?d ?e))"), &format!("(select:{{t}} ?c ({op}:{{t}} ?a ?d) ({op}:{{t}} ?b ?e))"), &[Const("?b"), Const("?e")], "base");
     }
     for op in ["fadd", "fsub", "fmul"] {
-        b.r(&format!("op.sel.sel.{op}"), floats, &format!("({op}:{{t}} (select:{{t}} ?c ?a ?b) (select:{{t}} ?c ?d ?e))"), &format!("(select:{{t}} ?c ({op}:{{t}} ?a ?d) ({op}:{{t}} ?b ?e))"), &[Const("?a"), Const("?d")], "base");
-        b.r(&format!("op.sel.sel.else.{op}"), floats, &format!("({op}:{{t}} (select:{{t}} ?c ?a ?b) (select:{{t}} ?c ?d ?e))"), &format!("(select:{{t}} ?c ({op}:{{t}} ?a ?d) ({op}:{{t}} ?b ?e))"), &[Const("?b"), Const("?e")], "base");
+        b.r(&format!("op.sel.sel.{op}"), floats, &format!("({op}:{{t}} (select:{{t}} ?c ?a ?b) (select:{{t}} ?c ?d ?e))"), &format!("(select:{{t}} ?c ({op}:{{t}} ?a ?d) ({op}:{{t}} ?b ?e))"), &[Const("?a"), Const("?d")], "contraction");
+        b.r(&format!("op.sel.sel.else.{op}"), floats, &format!("({op}:{{t}} (select:{{t}} ?c ?a ?b) (select:{{t}} ?c ?d ?e))"), &format!("(select:{{t}} ?c ({op}:{{t}} ?a ?d) ({op}:{{t}} ?b ?e))"), &[Const("?b"), Const("?e")], "contraction");
     }
 
     let tys8 = [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::F16, Ty::F32, Ty::F64];
@@ -276,23 +282,30 @@ pub fn specs(t: &Tiers) -> Vec<Spec> {
             &format!("(select:{{t}} (fcmp.oeq:i1 ?a {z}) {z} ?a)"),
             "?a",
             &[Facts("?a", Fact::NOTNEGZ.or(Fact::NODENORM))],
-            "base",
+            // the fix-up's operand may be an fmul that would then feed an add directly
+            "contraction",
         );
     }
 
     // floats
-    b.both("fadd.twice", floats, "(fadd:{t} ?a ?a)", "(fmul:{t} ?a #2:{t})", &[], "pending-const");
+    // a + a <-> a * 2: fails when fadd and fmul flush denormals differently, and is contraction-sensitive
+    if t.contraction {
+        b.both("fadd.twice", floats, "(fadd:{t} ?a ?a)", "(fmul:{t} ?a #2:{t})", &[], "pending-const");
+    }
     if t.nan_canonical {
         b.r("fadd.comm", floats, "(fadd:{t} ?a ?b)", "(fadd:{t} ?b ?a)", &[], "nan_canonical");
         b.r("fmul.comm", floats, "(fmul:{t} ?a ?b)", "(fmul:{t} ?b ?a)", &[], "nan_canonical");
     }
     if t.ieee_denorm {
-        b.r("fsub.zero", floats, "(fsub:{t} ?a #0:{t})", "?a", &[], "ieee_denorm");
+        b.r("fsub.zero", floats, "(fsub:{t} ?a #0:{t})", "?a", &[Facts("?a", Fact::NOTNAN)], "ieee_denorm");
     }
     // `fadd.twice` needs the constant 2.0 per type, which the template can't
     // spell: it is filled in below and the placeholder dropped.
     let mut out: Vec<Spec> = Vec::new();
     for s in b.out {
+        if s.tier == "contraction" && !t.contraction {
+            continue;
+        }
         if s.tier == "pending-const" {
             let two = match s.ty {
                 Ty::F16 => 0x4000u64,
@@ -301,7 +314,7 @@ pub fn specs(t: &Tiers) -> Vec<Spec> {
                 _ => continue,
             };
             let fix = |x: &str| x.replace(&format!("#2:{}", s.ty.name()), &format!("#{two:x}:{}", s.ty.name()));
-            out.push(Spec { lhs: fix(&s.lhs), rhs: fix(&s.rhs), tier: "base", ..s });
+            out.push(Spec { lhs: fix(&s.lhs), rhs: fix(&s.rhs), tier: "contraction", ..s });
         } else {
             out.push(s);
         }
@@ -380,8 +393,8 @@ pub fn rules(t: &Tiers) -> Vec<Rewrite<L, An>> {
 /// `cond`, `tier`, in the prover's s-expression vocabulary.
 pub fn spec_jsonl(t: &Tiers) -> String {
     let mut s = String::new();
-    for (k, r) in specs(&Tiers { nan_canonical: true, ieee_denorm: true }).into_iter().enumerate() {
-        if (r.tier == "nan_canonical" && !t.nan_canonical) || (r.tier == "ieee_denorm" && !t.ieee_denorm) {
+    for (k, r) in specs(&Tiers { nan_canonical: true, ieee_denorm: true, contraction: true }).into_iter().enumerate() {
+        if (r.tier == "nan_canonical" && !t.nan_canonical) || (r.tier == "ieee_denorm" && !t.ieee_denorm) || (r.tier == "contraction" && !t.contraction) {
             continue;
         }
         let conds: Vec<String> = r
