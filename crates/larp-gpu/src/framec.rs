@@ -21,6 +21,7 @@ use crate::render_graph::sched::{Counts, LevelSink, Window};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 /// Past this many held dispatches, the window is recorded.
 const MOST_HELD: usize = 4096;
