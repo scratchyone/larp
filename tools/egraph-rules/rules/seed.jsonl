@@ -1,0 +1,18 @@
+{"id":"int.shl.shl","ty":"i32","lhs":"(shl (shl ?a ?k1) ?k2)","rhs":"(shl ?a (add ?k1 ?k2))","cond":["(const ?k1)","(const ?k2)","(ult (add ?k1 ?k2) 32)"]}
+{"id":"int.shl.shl.nocond","ty":"i32","lhs":"(shl (shl ?a ?k1) ?k2)","rhs":"(shl ?a (add ?k1 ?k2))","cond":["(const ?k1)","(const ?k2)"]}
+{"id":"int.select.eq0","ty":["i32","i16"],"lhs":"(select (icmp.eq ?a 0) 0 ?a)","rhs":"?a"}
+{"id":"int.zext.trunc","ty":"i32","lhs":"(zext.i32 (trunc.i16 ?a))","rhs":"(and ?a 0xffff)"}
+{"id":"int.ubfe.const","ty":"i32","lhs":"(dx.ubfe 8 8 ?x)","rhs":"(and (lshr ?x 8) 255)"}
+{"id":"int.ubfe.lshr","ty":"i32","lhs":"(dx.ubfe ?w ?o ?x)","rhs":"(and (lshr ?x ?o) (sub (shl 1 ?w) 1))","cond":["(range ?w 1 31)","(range ?o 0 31)","(ult (add ?w ?o) 32)"]}
+{"id":"f.fmul.comm","ty":["f32","f16"],"lhs":"(fmul ?a ?b)","rhs":"(fmul ?b ?a)"}
+{"id":"f.fadd.negzero","ty":"f32","lhs":"(fadd ?x -0.0)","rhs":"?x","cond":["(notnan ?x)"]}
+{"id":"f.fmin.idem","ty":"f32","lhs":"(dx.fmin ?x ?x)","rhs":"?x"}
+{"id":"f.fmad.comm","ty":"f32","lhs":"(dx.fmad ?a ?b ?c)","rhs":"(dx.fmad ?b ?a ?c)"}
+{"id":"f.fmad.same","ty":"f32","vars":{"?k":"i32"},"lhs":"(dx.fmad ?a (select (icmp.eq ?k 0) ?b ?b) ?c)","rhs":"(dx.fmad ?a ?b ?c)"}
+{"id":"f.sat.sat","ty":"f32","lhs":"(dx.saturate (dx.saturate ?x))","rhs":"(dx.saturate ?x)"}
+{"id":"f.fabs.fabs","ty":"f32","lhs":"(dx.fabs (dx.fabs ?x))","rhs":"(dx.fabs ?x)"}
+{"id":"f.oeq.self","ty":"i1","lhs":"(fcmp.oeq ?a ?a)","rhs":"(fcmp.ord ?a ?a)","vars":{"?a":"f32"}}
+{"id":"f.cvt.roundtrip","ty":"i32","lhs":"(fptosi.i32 (sitofp.f32 ?a))","rhs":"?a","cond":["(srange ?a -16777216 16777216)"]}
+{"id":"legacy.guard.finite_nonneg","ty":"f32","lhs":"(select (or (fcmp.oeq ?a 0.0) (fcmp.oeq ?b 0.0)) 0.0 (fmul ?a ?b))","rhs":"(fmul ?a ?b)","cond":["(finite ?a)","(finite ?b)","(not_negzero ?a)","(not_negzero ?b)","(nonneg ?a)","(nonneg ?b)"]}
+{"id":"legacy.guard.addzero","ty":"f32","lhs":"(select (or (fcmp.oeq ?a 0.0) (fcmp.oeq ?b 0.0)) 0.0 (fmul ?a ?b))","rhs":"(fadd (fmul ?a ?b) 0.0)","cond":["(finite ?a)","(finite ?b)"]}
+{"id":"legacy.guard.nonzero_b","ty":"f32","lhs":"(select (or (fcmp.oeq ?a 0.0) (fcmp.oeq ?b 0.0)) 0.0 (fmul ?a ?b))","rhs":"(select (fcmp.oeq ?a 0.0) 0.0 (fmul ?a ?b))","cond":["(nonzero ?b)"]}

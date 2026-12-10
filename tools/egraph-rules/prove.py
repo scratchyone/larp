@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Bit-exact prover for e-graph rewrite rules (DXIL level).
+
+usage: prove.py rules.jsonl [-o rules-proven.jsonl] [--timeout ms] [--only id,...]
+                            [--envs preserve/one,ftz/one,...] [--exhaustive N]
+
+A rule is PROVEN when, for every type it claims and every environment
+(denorm preserve|ftz|perop  x  NaN one|payload), z3 shows
+    conds hold and are not poison, lhs is not poison
+      ==>  rhs is not poison and bits(lhs) == bits(rhs)
+is valid (negation unsat). Bits are compared exactly (-0.0 != +0.0, NaN
+payloads compared bit for bit; in nan-one mode arithmetic NaNs are one
+unknown pattern, in nan-payload mode an unknown function of opcode+inputs).
+"""
+import argparse
+import hashlib
+import json
+import struct
+import sys
+import time
+import os
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import z3
+from rules import load_rules, typed_rule, rule_types, RuleError, width, is_float
+from sem_z3 import Env, Eval
+
+ENVS = [("preserve", "one"), ("ftz", "one"), ("perop", "one"),
+        ("preserve", "payload"), ("ftz", "payload"), ("perop", "payload")]
+# what T4 (HOME-2994) requires for a Layer-A "proven": both global denorm modes,
+# NaN-as-one-value for arithmetic results (payload passthrough is exact in both).
+REQUIRED = {("preserve", "one"), ("ftz", "one")}
+
+
+def fmt_val(ty, v):
+    if v is None:
+        return None
+    s = {"bits": "0x%0*x" % ((width(ty) + 3) // 4, v), "ty": ty}
+    if ty == "f32":
+        s["f"] = repr(struct.unpack("<f", struct.pack("<I", v))[0])
+    elif ty == "f16":
+        import numpy as np
+        s["f"] = repr(float(np.array([v], dtype=np.uint16).view(np.float16)[0]))
+    elif width(ty) > 1 and v >= 1 << (width(ty) - 1):
+        s["s"] = v - (1 << width(ty))
+    return s
+
+
+def mval(m, e):
+    r = m.eval(e, model_completion=True)
+    if z3.is_bv_value(r):
+        return r.as_long()
+    if z3.is_true(r):
+        return True
+    if z3.is_false(r):
+        return False
+    return str(r)
+
+
+def check_one(rule, ty, denorm, nan, timeout_ms):
+    vt, lhs, rhs, conds = typed_rule(rule, ty)
+    env = Env(denorm, nan)
+    vb = {v: z3.BitVec("v" + v[1:], width(t)) for v, t in vt.items()}
+    ev = Eval(env, vb)
+    lb, lp = ev.ev(lhs)
+    rb, rp = ev.ev(rhs)
+    cs = []
+    for c in conds:
+        cb, cp = ev.ev(c)
+        cs.append(z3.And(cb == 1, z3.Not(cp)))
+    pre = z3.And(*(cs + env.side)) if (cs or env.side) else z3.BoolVal(True)
+    s = z3.SolverFor("QF_BVFP") if True else z3.Solver()
+    s.set("timeout", timeout_ms)
+    s.add(pre, z3.Not(lp), z3.Or(rp, lb != rb))
+    smt = s.to_smt2()
+    qhash = hashlib.sha256(smt.encode()).hexdigest()
+    t0 = time.time()
+    r = s.check()
+    dt = time.time() - t0
+    out = {"env": "%s/nan-%s" % (denorm, nan), "secs": round(dt, 3), "query_sha256": qhash,
+           "types": vt, "root": lhs.ty}
+    if r == z3.unsat:
+        out["result"] = "unsat"
+        # side info: is the precondition satisfiable, can lhs be poison?
+        s2 = z3.SolverFor("QF_BVFP")
+        s2.set("timeout", timeout_ms)
+        s2.add(pre)
+        v = s2.check()
+        out["vacuous"] = (v == z3.unsat)
+        s2.add(lp)
+        out["lhs_may_be_poison"] = (s2.check() != z3.unsat)
+    elif r == z3.sat:
+        m = s.model()
+        out["result"] = "sat"
+        cex = {v: fmt_val(vt[v], mval(m, b)) for v, b in vb.items()}
+        out["cex"] = cex
+        out["lhs"] = fmt_val(lhs.ty, mval(m, lb))
+        out["rhs"] = fmt_val(lhs.ty, mval(m, rb))
+        out["rhs_poison"] = mval(m, rp)
+        envc = {}
+        for k, c in env.consts.items():
+            val = mval(m, c)
+            envc[k] = val if not isinstance(val, int) or isinstance(val, bool) else hex(val)
+        if envc:
+            out["env_choice"] = envc
+    else:
+        out["result"] = "unknown"
+        out["reason"] = s.reason_unknown()
+    return out
+
+
+def prove_rule(rule, envs, timeout_ms):
+    res = {"id": rule.get("id"), "lhs": rule["lhs"], "rhs": rule["rhs"],
+           "cond": rule.get("cond", []), "ty": rule.get("ty"), "checks": []}
+    try:
+        for ty in rule_types(rule):
+            for d, n in envs:
+                c = check_one(rule, ty, d, n, timeout_ms)
+                res["checks"].append(c)
+    except (RuleError, z3.Z3Exception) as e:
+        res["verdict"] = "error"
+        res["error"] = str(e)
+        return res
+    ok = {tuple(c["env"].split("/nan-")) for c in res["checks"] if c["result"] == "unsat"}
+    bad = [c for c in res["checks"] if c["result"] == "sat"]
+    unk = [c for c in res["checks"] if c["result"] == "unknown"]
+    ntys = len(rule_types(rule))
+    per_env = {}
+    for c in res["checks"]:
+        per_env.setdefault(c["env"], []).append(c["result"])
+    proven_envs = sorted(e for e, rs in per_env.items() if all(r == "unsat" for r in rs) and len(rs) == ntys)
+    res["proven_envs"] = proven_envs
+    res["failed_envs"] = sorted({c["env"] for c in bad})
+    res["timeout_envs"] = sorted({c["env"] for c in unk})
+    need = {"%s/nan-%s" % e for e in REQUIRED if e in envs}
+    allenv = {"%s/nan-%s" % e for e in envs}
+    if any(c.get("vacuous") for c in res["checks"]):
+        res["vacuous"] = True
+    if set(proven_envs) >= allenv:
+        res["verdict"] = "proven"
+    elif need and set(proven_envs) >= need:
+        res["verdict"] = "proven-required"  # T4's bar; fails some stricter env
+    elif bad:
+        res["verdict"] = "counterexample"
+    else:
+        res["verdict"] = "timeout"
+    res["nan_payload_exact"] = all(("%s/nan-payload" % d) in proven_envs for d, n in envs if n == "payload") \
+        if any(n == "payload" for _, n in envs) else None
+    res["lhs_may_be_poison"] = any(c.get("lhs_may_be_poison") for c in res["checks"])
+    res["solver"] = "z3 " + z3.get_version_string()
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("rules")
+    ap.add_argument("-o", "--out")
+    ap.add_argument("--timeout", type=int, default=60000)
+    ap.add_argument("--only")
+    ap.add_argument("--envs")
+    ap.add_argument("--exhaustive", type=int, default=0,
+                    help="also check exhaustively (numpy) when total input bits <= N")
+    ap.add_argument("-q", action="store_true")
+    a = ap.parse_args()
+    envs = ENVS
+    if a.envs:
+        envs = [tuple(e.split("/")) for e in a.envs.split(",")]
+    rules = load_rules(a.rules)
+    if a.only:
+        keep = set(a.only.split(","))
+        rules = [r for r in rules if r.get("id") in keep]
+    outf = open(a.out, "w") if a.out else None
+    summary = {}
+    for r in rules:
+        t0 = time.time()
+        res = prove_rule(r, envs, a.timeout)
+        if a.exhaustive and res["verdict"] != "error":
+            import exhaust
+            res["exhaustive"] = exhaust.check_rule(r, a.exhaustive)
+        res["secs"] = round(time.time() - t0, 2)
+        summary[res["verdict"]] = summary.get(res["verdict"], 0) + 1
+        line = json.dumps(res)
+        if outf:
+            outf.write(line + "\n")
+            outf.flush()
+        if not a.q:
+            msg = "%-40s %-16s %5.1fs" % (res["id"], res["verdict"], res["secs"])
+            if res["verdict"] not in ("proven", "error"):
+                msg += "  failed=" + ",".join(res["failed_envs"]) if res["failed_envs"] else ""
+                for c in res["checks"]:
+                    if c["result"] == "sat":
+                        msg += "\n    %s cex %s lhs=%s rhs=%s" % (
+                            c["env"], {k: (v["bits"], v.get("f")) for k, v in c["cex"].items()},
+                            c["lhs"]["bits"], c["rhs"]["bits"] + (" (rhs poison)" if c.get("rhs_poison") else ""))
+                        break
+            if res["verdict"] == "error":
+                msg += "  " + res["error"]
+            if "exhaustive" in res:
+                msg += "  exhaustive=" + json.dumps(res["exhaustive"])
+            print(msg, flush=True)
+    print(json.dumps(summary), file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
