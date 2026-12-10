@@ -1779,7 +1779,9 @@ extern "system" fn w_list_60(this: This, dst: u64, src: u64, len: u64, flags: u3
     let mut r = Rec::new(1, 60);
     r.p(this);
     r.v(dst);
+    super::mem::address_used(dst);
     r.v(src);
+    super::mem::address_used(src);
     r.v(len);
     r.v(flags);
     let ret = f(this, dst, src, len, flags);
@@ -1809,6 +1811,7 @@ extern "system" fn w_list_69(this: This, address: u64, value: u32, flush: u32, f
     let mut r = Rec::new(1, 69);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(value);
     r.v(flush);
     r.v(flags);
@@ -1825,6 +1828,7 @@ extern "system" fn w_list_70(this: This, address: u64, value: u64, flush: u32, f
     let mut r = Rec::new(1, 70);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(value);
     r.v(flush);
     r.v(flags);
@@ -1841,6 +1845,7 @@ extern "system" fn w_list_71(this: This, address: u64, comparison: u32, referenc
     let mut r = Rec::new(1, 71);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(comparison);
     r.v(reference);
     r.v(mask);
@@ -1858,6 +1863,7 @@ extern "system" fn w_list_72(this: This, address: u64, comparison: u32, referenc
     let mut r = Rec::new(1, 72);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(comparison);
     r.v(reference);
     r.v(flags);
@@ -2875,7 +2881,9 @@ extern "system" fn w_newer_list_62(this: This, dst: u64, src: u64, len: u64, fla
     let mut r = Rec::new(2, 62);
     r.p(this);
     r.v(dst);
+    super::mem::address_used(dst);
     r.v(src);
+    super::mem::address_used(src);
     r.v(len);
     r.v(flags);
     let ret = f(this, dst, src, len, flags);
@@ -2905,6 +2913,7 @@ extern "system" fn w_newer_list_71(this: This, address: u64, value: u32, flush: 
     let mut r = Rec::new(2, 71);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(value);
     r.v(flush);
     r.v(flags);
@@ -2921,6 +2930,7 @@ extern "system" fn w_newer_list_72(this: This, address: u64, value: u64, flush: 
     let mut r = Rec::new(2, 72);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(value);
     r.v(flush);
     r.v(flags);
@@ -2937,6 +2947,7 @@ extern "system" fn w_newer_list_73(this: This, address: u64, comparison: u32, re
     let mut r = Rec::new(2, 73);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(comparison);
     r.v(reference);
     r.v(mask);
@@ -2954,6 +2965,7 @@ extern "system" fn w_newer_list_74(this: This, address: u64, comparison: u32, re
     let mut r = Rec::new(2, 74);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(comparison);
     r.v(reference);
     r.v(flags);

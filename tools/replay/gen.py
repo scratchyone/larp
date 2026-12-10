@@ -228,6 +228,7 @@ def emit(out):
         for a, b, e in args:
             if e == 'a':
                 w(f'    r.v({a});\n')
+                w(f'    super::mem::address_used({a});\n')
             elif e == 'v':
                 if b in ('p', 'mp', 'This'):
                     w(f'    r.p({a});\n')
