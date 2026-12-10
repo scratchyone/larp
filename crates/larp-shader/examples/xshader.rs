@@ -463,6 +463,7 @@ struct Row {
     loops_const_trip: usize,
     ins_in_loops: usize,
     ins_in_uniform_loops: usize,
+    ins_in_const_loops: usize,
     cond_branches: usize,
     spec_branches: usize,
     spec_min: usize,
@@ -656,6 +657,7 @@ fn analyse(i: usize, c: &[u8]) -> (Row, Option<Vec<u64>>, Option<Vec<u64>>) {
     }
     let mut in_loop = vec![false; n];
     let mut in_uloop = vec![false; n];
+    let mut in_kloop = vec![false; n];
     for &(tail, head) in &back {
         let mut body: HashSet<usize> = HashSet::from([head]);
         let mut w = vec![tail];
@@ -737,6 +739,9 @@ fn analyse(i: usize, c: &[u8]) -> (Row, Option<Vec<u64>>, Option<Vec<u64>>) {
         }
         if konst {
             row.loops_const_trip += 1;
+            for &b in &body {
+                in_kloop[b] = true;
+            }
         }
         for &b in &body {
             in_loop[b] = true;
@@ -746,6 +751,7 @@ fn analyse(i: usize, c: &[u8]) -> (Row, Option<Vec<u64>>, Option<Vec<u64>>) {
         }
     }
     row.ins_in_loops = (0..n).filter(|&b| in_loop[b]).map(|b| p.blocks[b].insts.len()).sum();
+    row.ins_in_const_loops = (0..n).filter(|&b| in_kloop[b]).map(|b| p.blocks[b].insts.len()).sum();
     row.ins_in_uniform_loops = (0..n).filter(|&b| in_uloop[b]).map(|b| p.blocks[b].insts.len()).sum();
     let back_heads: HashSet<(usize, usize)> = back.iter().copied().collect();
     for b in 0..n {
@@ -1074,16 +1080,16 @@ fn main() {
     eprintln!("interface {:.1} s ({} first stages paired)", t0.elapsed().as_secs_f64(), results.len());
 
     let mut f = std::fs::File::create(out.join("shaders.csv")).unwrap();
-    writeln!(f, "i,stage,wave64,ins,valu,valu_uniform,valu_uniform_arith,guarded_uniform,guarded_divergent,loops,loops_scalar_exit,loops_uniform_mask_exit,loops_divergent,loops_const_trip,ins_in_loops,ins_in_uniform_loops,cond_branches,spec_branches,spec_min,spec_max,spec_guarded,spec_keys,live_all,param_channels,dup_exact_of,win_shared,win_shared_opcode,in_pipelines,pairs,depth_only_pairs,dead_channels_union,dead_ins_union,dead_ins_pairs_sum,live_all_hi,dead_ins_union_hi,err").unwrap();
+    writeln!(f, "i,stage,wave64,ins,valu,valu_uniform,valu_uniform_arith,guarded_uniform,guarded_divergent,loops,loops_scalar_exit,loops_uniform_mask_exit,loops_divergent,loops_const_trip,ins_in_loops,ins_in_uniform_loops,cond_branches,spec_branches,spec_min,spec_max,spec_guarded,spec_keys,live_all,param_channels,dup_exact_of,win_shared,win_shared_opcode,in_pipelines,pairs,depth_only_pairs,dead_channels_union,dead_ins_union,dead_ins_pairs_sum,live_all_hi,dead_ins_union_hi,ins_in_const_loops,err").unwrap();
     for (r, _, _) in &rows {
         writeln!(
             f,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.i, r.stage, u8::from(r.wave64), r.ins, r.valu, r.valu_uniform, r.valu_uniform_arith, r.guarded_uniform, r.guarded_divergent,
             r.loops, r.loops_scalar_exit, r.loops_uniform_mask_exit, r.loops_divergent, r.loops_const_trip, r.ins_in_loops, r.ins_in_uniform_loops,
             r.cond_branches, r.spec_branches, r.spec_min, r.spec_max, r.spec_guarded, r.spec_keys, r.live_all, r.exports_param_channels,
             r.dup_exact_of.map_or(String::new(), |x| x.to_string()), r.win_shared, r.win_shared_opcode,
-            u8::from(paired_any.contains(&r.i)), r.pairs, r.depth_only_pairs, r.dead_channels_union, r.dead_ins_union, r.dead_ins_pairs_sum, r.live_all_hi, r.dead_ins_union_hi, r.err
+            u8::from(paired_any.contains(&r.i)), r.pairs, r.depth_only_pairs, r.dead_channels_union, r.dead_ins_union, r.dead_ins_pairs_sum, r.live_all_hi, r.dead_ins_union_hi, r.ins_in_const_loops, r.err
         )
         .unwrap();
     }
