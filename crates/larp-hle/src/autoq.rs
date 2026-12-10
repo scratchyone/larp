@@ -210,6 +210,7 @@ pub fn tick(player: impl Fn(&str) -> Option<f64>, menu_open: bool) -> Vec<Give> 
                 knob: step.knob,
                 value: step.value,
             });
+            capture_move();
         }
     }
     if s.since_line >= 300 && s.probe.is_none() {
@@ -227,6 +228,17 @@ pub fn tick(player: impl Fn(&str) -> Option<f64>, menu_open: bool) -> Vec<Give> 
     }
     set_status(status_of(s));
     gives
+}
+
+/// With `LARP_CAPTURE=<folder>`, a move captures the frames after it (the
+/// capture's `now` file; `LARP_CAPTURE_FRAMES` of them): the transition as
+/// a sequence, to see whether it shows.
+fn capture_move() {
+    if let Ok(folder) = std::env::var("LARP_CAPTURE")
+        && !folder.trim().is_empty()
+    {
+        let _ = std::fs::write(std::path::Path::new(folder.trim()).join("now"), b"");
+    }
 }
 
 /// The render scale the player's `upscaler_mode` asks (0.5 by default).
@@ -328,8 +340,8 @@ mod probe {
     /// side of a switch is held, switches each step, frames after a switch
     /// whose longest is its hitch.
     const SETTLE: u32 = 600;
-    const HOLD: u32 = 150;
-    const SWITCHES: u32 = 4;
+    const HOLD: u32 = 90;
+    const SWITCHES: u32 = 2;
     const HITCH_WINDOW: u32 = 30;
 
     pub(super) struct Probe {
