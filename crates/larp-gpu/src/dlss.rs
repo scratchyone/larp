@@ -163,6 +163,9 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
+    if PHOTO_OWN.load(Relaxed) {
+        return OWN;
+    }
     match ASKED_UPSCALER.load(Relaxed) {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
@@ -172,6 +175,25 @@ fn asked_upscaler() -> u32 {
 
 fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+}
+
+/// A supersampled photo is being taken (`larp_hle`'s screenshots): the
+/// title's own upscaler is asked for in place of the settings' choice, for
+/// it alone resolves a render size above the output size.
+static PHOTO_OWN: AtomicBool = AtomicBool::new(false);
+
+/// Frame resets the title has run (from [`resetting`]).
+static RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// While `on`, the title's own upscaler is asked for whatever the settings
+/// ask (a supersampled photo); taken at the title's next frame reset.
+pub fn photo_own(on: bool) {
+    PHOTO_OWN.store(on, Relaxed);
+}
+
+/// The number of frame resets the title has run so far.
+pub fn resets() -> u64 {
+    RESETS.load(Relaxed)
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
@@ -306,6 +328,7 @@ pub(crate) fn on() -> bool {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    RESETS.fetch_add(1, Relaxed);
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);

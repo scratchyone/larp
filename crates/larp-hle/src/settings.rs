@@ -26,7 +26,7 @@ mod share;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -1282,6 +1282,8 @@ pub unsafe fn asking(manager: usize) {
     lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
+    // SAFETY: the caller's.
+    unsafe { photo_scaling_give(manager) };
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -1349,6 +1351,87 @@ pub unsafe fn asking(manager: usize) {
         }
     );
     drop(copy);
+}
+
+/// The title's scaling mode a photo asks for ([`photo_scaling`]): a mode,
+/// [`PHOTO_RESTORE`], or [`PHOTO_NONE`] when nothing waits.
+static PHOTO_WANT: AtomicI32 = AtomicI32::new(PHOTO_NONE);
+/// The mode the title had before a photo's, while a photo's holds.
+static PHOTO_BEFORE: AtomicI32 = AtomicI32::new(PHOTO_NONE);
+/// Changes of the scaling mode for photos the manager has taken.
+static PHOTO_GIVEN: AtomicU32 = AtomicU32::new(0);
+const PHOTO_NONE: i32 = -1;
+const PHOTO_RESTORE: i32 = -2;
+
+/// For a supersampled photo (`modules::screenshots`): `Some(mode)` gives the
+/// title's render-scale mode `mode` (`advancedGraphics.scalingMode`; 11 to
+/// 15 render above the output size) at the next frame, `None` gives back
+/// the mode it had. Not saved: the settings file and the menu keep theirs.
+/// A field of the title's restart list, so the title takes it at a frame
+/// reset it asks for itself.
+pub fn photo_scaling(mode: Option<i32>) {
+    PHOTO_WANT.store(mode.unwrap_or(PHOTO_RESTORE), Ordering::Release);
+}
+
+/// How many photo scaling changes the title's manager has taken.
+pub fn photo_scalings_given() -> u32 {
+    PHOTO_GIVEN.load(Ordering::Acquire)
+}
+
+/// [`asking`]'s part for [`photo_scaling`]: the change goes to the manager's
+/// set in a copy of its current block, unless it holds a block of its own.
+///
+/// # Safety
+/// As [`asking`].
+unsafe fn photo_scaling_give(manager: usize) {
+    if PHOTO_WANT.load(Ordering::Acquire) == PHOTO_NONE {
+        return;
+    }
+    let Some(m) = state().as_ref().and_then(|s| s.manager) else { return };
+    let Some(Target::Field { at, kind }) = SETTINGS.iter().find(|s| s.key == "scaling_mode").map(|s| s.target) else {
+        return;
+    };
+    // SAFETY: the manager's flag bytes (the caller; offsets of the table).
+    let busy = unsafe {
+        ((manager + m.pending_flag_at) as *const u8).read() != 0
+            || ((manager + m.restart_flag_at) as *const u8).read() != 0
+    };
+    if busy {
+        return;
+    }
+    let want = PHOTO_WANT.swap(PHOTO_NONE, Ordering::AcqRel);
+    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+    let block = copy.as_mut_ptr().cast::<u8>();
+    // SAFETY: the manager's current block, BLOCK_SIZE bytes, into our copy.
+    let had = unsafe {
+        std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE);
+        read(block, at, kind) as i32
+    };
+    let mode = match want {
+        PHOTO_RESTORE => match PHOTO_BEFORE.swap(PHOTO_NONE, Ordering::AcqRel) {
+            PHOTO_NONE => return,
+            before => before,
+        },
+        mode => {
+            let _ = PHOTO_BEFORE.compare_exchange(PHOTO_NONE, had, Ordering::AcqRel, Ordering::Acquire);
+            mode
+        }
+    };
+    if mode == had {
+        PHOTO_GIVEN.fetch_add(1, Ordering::AcqRel);
+        return;
+    }
+    // SAFETY: our copy; the manager's set as in [`asking`].
+    let changed = unsafe {
+        write(block, at, kind, f64::from(mode));
+        let vtable = *(manager as *const usize);
+        let set: extern "system" fn(usize, usize) -> u8 =
+            std::mem::transmute(*((vtable + m.set_slot) as *const usize));
+        set(manager, block as usize)
+    };
+    drop(copy);
+    PHOTO_GIVEN.fetch_add(1, Ordering::AcqRel);
+    tracing::info!(from = had, to = mode, took = changed & 1 != 0, "photo: the title's scaling mode given for a photo");
 }
 
 /// Resolves the legacy UI surface size (`+0x63C/+0x640`) for sub-4K outputs.

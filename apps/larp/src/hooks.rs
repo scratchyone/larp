@@ -2091,6 +2091,7 @@ pub fn frame_reset_for_hud(base: usize, mode: &larp_game::hooks::UpscalerMode) -
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, reset_sizes as *const () as usize, &RESET_SIZES) } {
         Ok(()) => {
             larp_hle::dlss::reset_hooked(base + mode.reset_request);
+            RENDER_SIZE_AT.store(base + mode.render_size_at, Ordering::Release);
             true
         }
         Err(e) => {
@@ -2110,8 +2111,18 @@ extern "system" fn reset_sizes() {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
     let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
-    original()
+    original();
+    let at = RENDER_SIZE_AT.load(Ordering::Acquire);
+    if at != 0 {
+        // SAFETY: the title's two u32 render-size globals, which the call
+        // above has just written (the table's offset in this image).
+        let (w, h) = unsafe { ((at as *const u32).read_volatile(), ((at + 4) as *const u32).read_volatile()) };
+        tracing::info!(width = w, height = h, "frame reset: the title's render size");
+    }
 }
+
+/// Where the title's render size lives in this image (0 where not known).
+static RENDER_SIZE_AT: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_upscaler_fsr_render_size`: the function itself, then
 /// a render size of ours over its results. On a device that is not a
@@ -2204,6 +2215,7 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
             match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &RESET_SIZES) } {
                 Ok(()) => {
                     larp_hle::dlss::reset_hooked(base + mode.reset_request);
+                    RENDER_SIZE_AT.store(base + mode.render_size_at, Ordering::Release);
                     tracing::debug!(
                         "hook: frame_reset_cb_output_render_size at title+{:#x} (LARP_UPSCALER): the settings' \
                          upscaler and render size taken at the title's frame reset",

@@ -46,9 +46,12 @@ struct State {
     asked: Option<u64>,
     /// Finished tickets, newest last (a few kept).
     done: Vec<(u64, Result<Arc<Shot>, String>)>,
+    /// Tickets whose frame has been read back (still encoding, or done),
+    /// newest last (a few kept).
+    read: Vec<u64>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { last: 0, asked: None, done: Vec::new() });
+static STATE: Mutex<State> = Mutex::new(State { last: 0, asked: None, done: Vec::new(), read: Vec::new() });
 static READY: Condvar = Condvar::new();
 /// [`State::asked`] is set, for the present to look at without the lock.
 static ASKED: AtomicBool = AtomicBool::new(false);
@@ -114,6 +117,36 @@ pub fn on_presenting_thread() -> bool {
 fn current_thread() -> u32 {
     // SAFETY: no preconditions.
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+/// Waits up to `timeout` for the frame of `ticket` to be read back (or
+/// for the shot to have failed): from then on what the screen shows no
+/// longer matters to it. False if it was not within `timeout`.
+pub fn wait_read(ticket: u64, timeout: Duration) -> bool {
+    let until = Instant::now() + timeout;
+    let mut s = state();
+    loop {
+        if s.read.contains(&ticket) || s.done.iter().any(|(t, _)| *t == ticket) {
+            return true;
+        }
+        if ticket == 0 || ticket > s.last {
+            return false;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        s = READY.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+fn mark_read(ticket: u64) {
+    let mut s = state();
+    s.read.push(ticket);
+    let extra = s.read.len().saturating_sub(KEPT);
+    s.read.drain(..extra);
+    drop(s);
+    READY.notify_all();
 }
 
 fn finish(ticket: u64, result: Result<Shot, String>) {
@@ -219,6 +252,7 @@ impl Claim {
             buffer.Unmap(0, None);
             rows
         };
+        mark_read(ticket);
         let format = f.Format.0 as u32;
         let paper_white = if color_space == SPACE_SDR { 0.0 } else { crate::hdr::paper_white() };
         let encode = move || {

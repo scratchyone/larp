@@ -7,7 +7,9 @@
 //! `...CloseScreenshotStream` give the file's bytes back to the title (the
 //! title keeps a copy in its own gallery that way).
 //!
-//! The call answers at once and the shot is saved after it; an HDR frame
+//! The call answers once the frame is read back and the shot is encoded
+//! and saved after it (with `LARP_PHOTO_SUPERSAMPLE`, the frame is first
+//! drawn above the output size by the title's own scaling modes); an HDR frame
 //! is also saved as it was shown, as `<stem>.jxr` and `<stem>.hdr.png`
 //! beside the SDR `<stem>.png` (the title is told of the SDR file only).
 //! A note at the top of the picture says when a shot is saved.
@@ -213,24 +215,100 @@ fn write_result(result: &mut TakeScreenshotResult, id: &str) {
     result.available_formats = FORMAT_SDR;
 }
 
-/// `XAppCaptureTakeScreenshot(user, result)`. Answers at once with the id
-/// the shot will have: the next frame presented is read back, encoded and
-/// saved after the call returns (on the thread that presents, a wait here
-/// would be for a present that cannot come; elsewhere it would only hold
-/// the title's "saving" for the encode), and a stream opened on the id
-/// waits for the file. A note at the top says when it is saved.
+/// `LARP_PHOTO_SUPERSAMPLE`: render a photo's frame above the output size
+/// with the title's own scaling modes 11 to 15 (`5/4`, `3/2`, `7/4`, `2`,
+/// `5/2`), resolved to the output by its own temporal upscaler; off when
+/// unset. The mode for a value, and the ratio it names.
+pub fn supersample_mode(value: Option<&str>) -> Option<(i32, &'static str)> {
+    let v = value?.trim().trim_end_matches(['x', 'X']).replace(' ', "");
+    [(11, "5/4"), (12, "3/2"), (13, "7/4"), (14, "2"), (15, "5/2")]
+        .into_iter()
+        .find(|(_, ratio)| *ratio == v || (*ratio == "2" && (v == "2/1" || v == "2.0")) || (*ratio == "3/2" && v == "1.5"))
+}
+
+fn supersample() -> Option<(i32, &'static str)> {
+    static MODE: std::sync::OnceLock<Option<(i32, &'static str)>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = supersample_mode(std::env::var("LARP_PHOTO_SUPERSAMPLE").ok().as_deref());
+        if let Some((mode, ratio)) = mode {
+            tracing::info!(mode, ratio, "photo: shots are supersampled (LARP_PHOTO_SUPERSAMPLE)");
+        }
+        mode
+    })
+}
+
+/// Frames the title draws at a photo's render size before its shot: its
+/// temporal upscaler gathers them (the world stands still in Photo Mode).
+const SETTLE_FRAMES: u64 = 30;
+
+fn wait_until(timeout: Duration, done: impl Fn() -> bool) -> bool {
+    let until = Instant::now() + timeout;
+    while !done() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    true
+}
+
+/// A photo's frame at `mode`: the title's scaling mode and its own upscaler
+/// asked for, its frame reset waited for (it makes every render-size
+/// target again), then [`SETTLE_FRAMES`] frames. Blocks the calling thread
+/// (not the one that presents) for that long.
+fn supersample_begin(mode: i32, ratio: &str) {
+    let started = Instant::now();
+    let resets = larp_gpu::dlss::resets();
+    let given = crate::settings::photo_scalings_given();
+    crate::settings::photo_scaling(Some(mode));
+    let taken = wait_until(Duration::from_secs(2), || crate::settings::photo_scalings_given() != given);
+    larp_gpu::dlss::photo_own(true);
+    let reset = taken && wait_until(Duration::from_secs(5), || larp_gpu::dlss::resets() != resets);
+    let from = larp_gpu::frame::current();
+    let settled = wait_until(Duration::from_secs(5), || larp_gpu::frame::current() >= from + SETTLE_FRAMES);
+    tracing::info!(
+        mode,
+        ratio,
+        taken,
+        reset,
+        settled,
+        frames = larp_gpu::frame::current() - from,
+        ms = started.elapsed().as_millis() as u64,
+        "photo: supersampled frame asked for"
+    );
+}
+
+/// The title's scaling mode and upscaler given back after a supersampled
+/// photo; the title takes them at its next frame reset.
+fn supersample_end() {
+    crate::settings::photo_scaling(None);
+    larp_gpu::dlss::photo_own(false);
+    tracing::info!("photo: scaling mode and upscaler given back");
+}
+
+/// `XAppCaptureTakeScreenshot(user, result)`. Answers once the next frame
+/// presented has been read back, with the id the shot will have; it is
+/// encoded and saved after the call returns, and a stream opened on the id
+/// waits for the file. Called on the thread that presents (where a wait
+/// would be for a present that cannot come) it answers at once. With
+/// `LARP_PHOTO_SUPERSAMPLE` the frame is first drawn above the output size
+/// ([`supersample_begin`]). A note at the top says when it is saved.
 extern "system" fn take_screenshot(_: *const Object, _user: *const c_void, result: *mut TakeScreenshotResult) -> HRESULT {
     // SAFETY: the title passes room for the result, or null.
     let Some(result) = (unsafe { result.as_mut() }) else {
         return E_INVALIDARG;
     };
     let folder = folder();
-    let ticket = larp_gpu::screenshot::request();
     if let Err(error) = std::fs::create_dir_all(&folder) {
         tracing::warn!(%error, folder = %folder.display(), "screenshot: no folder for it");
-        larp_gpu::screenshot::cancel(ticket);
         return E_FAIL;
     }
+    let presenting = larp_gpu::screenshot::on_presenting_thread();
+    let supersampled = if presenting { None } else { supersample() };
+    if let Some((mode, ratio)) = supersampled {
+        supersample_begin(mode, ratio);
+    }
+    let ticket = larp_gpu::screenshot::request();
     // Chosen and held under one lock: a second shot asked for before the
     // first is saved gets a name of its own.
     let id = {
@@ -239,6 +317,18 @@ extern "system" fn take_screenshot(_: *const Object, _user: *const c_void, resul
         saving.push(id.clone());
         id
     };
+    if !presenting {
+        let read = larp_gpu::screenshot::wait_read(ticket, TAKING);
+        if supersampled.is_some() {
+            supersample_end();
+        }
+        if !read {
+            tracing::warn!("screenshot: no frame was read back in time");
+            larp_gpu::screenshot::cancel(ticket);
+            saving().retain(|saving| *saving != id);
+            return E_FAIL;
+        }
+    }
     write_result(result, &id);
     let later = {
         let id = id.clone();
@@ -255,6 +345,7 @@ extern "system" fn take_screenshot(_: *const Object, _user: *const c_void, resul
                         width = shot.width,
                         height = shot.height,
                         hdr = shot.hdr,
+                        supersampled = supersampled.map_or("", |(_, ratio)| ratio),
                         bytes = shot.png.len(),
                         hdr_files = shot.jxr.is_some() as u8 + shot.hdr_png.is_some() as u8,
                         "screenshot: saved"
@@ -581,6 +672,19 @@ mod tests {
         assert_eq!(folder_name("A: B/C?*.", 1), "A BC");
         assert_eq!(folder_name("", 0x1234), "00001234");
         assert_eq!(folder_name("  ", 0), "Title");
+    }
+
+    #[test]
+    fn supersample_ratios_name_the_titles_modes() {
+        assert_eq!(supersample_mode(None), None);
+        assert_eq!(supersample_mode(Some("")), None);
+        assert_eq!(supersample_mode(Some("off")), None);
+        assert_eq!(supersample_mode(Some("5/4")), Some((11, "5/4")));
+        assert_eq!(supersample_mode(Some("1.5")), Some((12, "3/2")));
+        assert_eq!(supersample_mode(Some("2x")), Some((14, "2")));
+        assert_eq!(supersample_mode(Some(" 2/1 ")), Some((14, "2")));
+        assert_eq!(supersample_mode(Some("5/2")), Some((15, "5/2")));
+        assert_eq!(supersample_mode(Some("3")), None);
     }
 
     #[test]
