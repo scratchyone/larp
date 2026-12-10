@@ -206,9 +206,14 @@ pub(crate) enum Part {
     AsyncPush,
     AsyncDrain,
     Sender,
+    ExecBehind,
+    ExecSend,
+    CardSent,
+    Prelude,
+    ListBookkeeping,
 }
 
-const PARTS: [&str; 20] = [
+const PARTS: [&str; 25] = [
     "pieces take",
     "owned take",
     "heap take",
@@ -229,6 +234,11 @@ const PARTS: [&str; 20] = [
     "copy sender push",
     "wait for the copy sender",
     "copy sender (its thread)",
+    "execute: behind copies",
+    "execute: ExecuteCommandLists+signals",
+    "execute: card clock",
+    "prelude lists",
+    "list bookkeeping",
 ];
 
 /// Microseconds and entries of each of [`PARTS`] since the last [`parts_line`].
