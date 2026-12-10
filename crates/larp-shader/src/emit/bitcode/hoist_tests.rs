@@ -4,8 +4,10 @@
 //! guarded stores, branches, loops), and on translations already made
 //! (`LARP_LL_DIR`, ignored by default).
 
-use super::interp::{check_dominance, run};
-use super::opt::{CFG, HOIST, LIVE_RANGE, MODULE, MS_PS_REMAT, MS_PS_UNIFORM};
+use super::interp::{Record, check_dominance, name_hash, run, run_group, run_lane};
+use super::opt::{
+    CFG, HOIST, LANE_READ_FOLDS, LIVE_RANGE, LaneReadFold, MODULE, MS_PS_REMAT, MS_PS_UNIFORM,
+};
 use super::{Attr, Bin, Module, Term, Ty, V, pred};
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_TABLES};
 
@@ -461,7 +463,10 @@ fn view_reads_stay_in_their_branch() {
 /// Translations already made, from `dxc -dumpbin` (`LARP_LL_DIR`: `.ll`
 /// files, each next to its `.dxil` in `LARP_DXIL_DIR`); writes per shader
 /// the instruction and list-read counts without and with [`HOIST`] and the
-/// containers made with it to `LARP_LL_OUT`.
+/// containers made with it to `LARP_LL_OUT`. A translation whose one-lane
+/// runs differ only by what one lane cannot show (lane reads folded, group
+/// barriers dropped) is checked across lanes and threads instead
+/// ([`explain`]) and counted as `explained: ...`; any other difference fails.
 #[test]
 #[ignore]
 fn translations_compute_the_same() {
@@ -521,7 +526,7 @@ fn translations_compute_the_same() {
             m.is_mesh_or_pixel = stage("ms") || stage("ps");
         }
         base.optimise(passes & !base_off);
-        new.optimise(passes);
+        let folds = optimise_noting_lane_read_folds(&mut new, passes);
         let (ib, tb) = count(&base);
         let (ih, th) = count(&new);
         let mut status = String::from("ok");
@@ -543,12 +548,18 @@ fn translations_compute_the_same() {
                     None
                 };
                 if let Some(e) = differs {
-                    status = format!("seed {s} differs {e}").replace(',', ";");
+                    let threads = group_threads(&text);
+                    status =
+                        match explain(&original, &new, &folds, seeds, passes & CFG != 0, threads) {
+                            Some(why) => format!("explained: {why}"),
+                            None => format!("seed {s} differs {e}"),
+                        }
+                        .replace(',', ";");
                     break;
                 }
             }
         }
-        if status != "ok" {
+        if status != "ok" && !status.starts_with("explained: ") {
             bad += 1;
         }
         if let Some(dd) = &dxil_dir {
@@ -568,6 +579,175 @@ fn translations_compute_the_same() {
     }
     std::fs::write(std::path::Path::new(&out).join("counts.csv"), csv).unwrap();
     assert_eq!(bad, 0, "see counts.csv");
+}
+
+/// `m` cleaned up under `passes`, with every lane-read fold the clean-up
+/// made on the way ([`LaneReadFold`]).
+fn optimise_noting_lane_read_folds(m: &mut Module, passes: u64) -> Vec<LaneReadFold> {
+    LANE_READ_FOLDS.with(|f| *f.borrow_mut() = Some(Vec::new()));
+    m.optimise(passes);
+    LANE_READ_FOLDS.with(|f| f.borrow_mut().take().unwrap_or_default())
+}
+
+/// The threads of one group of a compute or mesh program
+/// (`NumThreads=(x,y,z)` in the `dxc -dumpbin` text), at most 256.
+fn group_threads(text: &str) -> Option<u32> {
+    let rest = text.split("; NumThreads=(").nth(1)?;
+    let dims = rest.split(')').next()?;
+    let n = dims
+        .split(',')
+        .map(|d| d.trim().parse::<u32>().ok())
+        .try_fold(1u32, |n, d| Some(n.saturating_mul(d?)))?;
+    (n > 0).then_some(n.min(256))
+}
+
+/// The lanes [`run_lane`] runs a fold's module as.
+const LANES: [u64; 10] = [0, 1, 2, 3, 5, 8, 13, 16, 21, 31];
+
+/// Why a module the one-lane runs ([`run`]) tell from the original computes
+/// the same after all, or `None`. The interpreter runs one thread: it makes
+/// up a lane read's result from its operand, and a group barrier is an
+/// effect of the thread. So two changes the clean-up makes are differences
+/// to it:
+/// - a lane read of a value every lane holds the same replaced by that
+///   value ([`LaneReadFold`]): each fold's operand must be the same in
+///   every lane of [`LANES`], for every seed ([`lanes_disagree`]);
+/// - a group barrier dropped: the runs must differ in barriers alone, and
+///   the program run as a group of `threads` threads ([`run_group`]) must
+///   leave each thread's effects and the memory as they were
+///   ([`groups_differ`]).
+///
+/// The clean-up is cut at each fold: from the original to the first
+/// fold's module before it, from its module after it to the next one's
+/// before it, and so on to `new`; each piece must compute the same, the
+/// barriers aside.
+fn explain(
+    original: &Module,
+    new: &Module,
+    folds: &[LaneReadFold],
+    seeds: u64,
+    cfg: bool,
+    threads: Option<u32>,
+) -> Option<String> {
+    let mut ends = vec![original];
+    for f in folds {
+        ends.push(&f.before);
+        ends.push(&f.after);
+    }
+    ends.push(new);
+    let mut barriers = 0;
+    for piece in ends.chunks(2) {
+        let (x, y) = (piece[0], piece[1]);
+        let (mut differ, mut beyond_barriers) = (false, false);
+        for s in 0..seeds {
+            let (a, b) = (run(x, s, 3000), run(y, s, 3000));
+            if !runs_agree(&a, &b, cfg) {
+                differ = true;
+                beyond_barriers |= !runs_agree(&without_barriers(&a), &without_barriers(&b), cfg);
+            }
+        }
+        if beyond_barriers {
+            return None;
+        }
+        if differ {
+            if groups_differ(x, y, seeds, threads?).is_some() {
+                return None;
+            }
+            barriers += 1;
+        }
+    }
+    for f in folds {
+        if lanes_disagree(f, seeds).is_some() {
+            return None;
+        }
+    }
+    let folded: usize = folds.iter().map(|f| f.folded.len()).sum();
+    let mut why = Vec::new();
+    if folded > 0 {
+        why.push(format!(
+            "{folded} lane reads folded; their operands agree on {} lanes",
+            LANES.len()
+        ));
+    }
+    if barriers > 0 {
+        why.push(format!(
+            "group barriers dropped; {}-thread group runs agree",
+            threads.unwrap_or(0)
+        ));
+    }
+    (!why.is_empty()).then(|| why.join("; "))
+}
+
+/// Whether two one-lane runs agree, as the translations are compared
+/// (with [`CFG`], [`super::cfg_tests::same_effects`]).
+fn runs_agree(x: &Record, y: &Record, cfg: bool) -> bool {
+    if cfg {
+        super::cfg_tests::same_effects(x, y).is_ok()
+    } else {
+        x.effects == y.effects && x.blocks == y.blocks && x.finished == y.finished
+    }
+}
+
+/// `r` without its group barriers.
+fn without_barriers(r: &Record) -> Record {
+    let barrier = name_hash("barrier");
+    let mut r = r.clone();
+    r.effects.retain(|e| e.0 != barrier);
+    r
+}
+
+/// Where `x` and `y`, each run as one group of `threads` threads
+/// ([`run_group`]), differ in a thread's effects (its barriers aside) or in
+/// the memory they leave; a group that does not finish, or whose threads
+/// meet different barriers, differs.
+fn groups_differ(x: &Module, y: &Module, seeds: u64, threads: u32) -> Option<String> {
+    let group = |m: &Module, s: u64| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_group(m, s, threads, 400_000, !0)
+        }))
+        .ok()
+        .filter(|rs| rs.iter().all(|r| r.finished))
+    };
+    for s in 0..seeds {
+        let (Some(a), Some(b)) = (group(x, s), group(y, s)) else {
+            return Some(format!("seed {s}: a group does not finish"));
+        };
+        if let Some(t) = a
+            .iter()
+            .zip(&b)
+            .position(|(p, q)| without_barriers(p).effects != without_barriers(q).effects)
+        {
+            return Some(format!("seed {s}: thread {t} differs"));
+        }
+    }
+    None
+}
+
+/// Where a fold's operand differs between two lanes of [`LANES`]
+/// ([`run_lane`], over `fold.before`), comparing the times each call ran in
+/// both.
+fn lanes_disagree(fold: &LaneReadFold, seeds: u64) -> Option<String> {
+    for s in 0..seeds {
+        let runs: Vec<_> = LANES
+            .iter()
+            .map(|&l| run_lane(&fold.before, s, 3000, l, &fold.folded))
+            .collect();
+        for &id in &fold.folded {
+            let of = |r: &Vec<(u32, Vec<u64>)>| -> Vec<Vec<u64>> {
+                r.iter()
+                    .filter(|o| o.0 == id)
+                    .map(|o| o.1.clone())
+                    .collect()
+            };
+            let first = of(&runs[0]);
+            for (k, r) in runs.iter().enumerate().skip(1) {
+                if of(r).iter().zip(&first).any(|(p, q)| p != q) {
+                    return Some(format!("seed {s}: %{id} differs in lane {}", LANES[k]));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Container `c` with its program's bitcode replaced by `bitcode`.
@@ -690,4 +870,130 @@ fn dump(m: &Module) -> String {
         out += &format!("  {:?}\n", blk.term);
     }
     out
+}
+
+/// A group program that swaps through group memory: each thread stores its
+/// index in its slot, reads its neighbour's slot and stores what it read in
+/// its own; barriers before the stores, between the store and the read,
+/// and between the read and the second store, each kept where `keep` says.
+fn neighbour_swap(keep: [bool; 3]) -> Module {
+    let barrier = |k: bool| {
+        if k {
+            "  call void @dx.op.barrier(i32 80, i32 9)\n"
+        } else {
+            ""
+        }
+    };
+    let text = format!(
+        r#"@lds = external addrspace(3) global [64 x i32], align 4
+
+define void @main() {{
+  %1 = call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)
+{}  %2 = getelementptr [64 x i32], [64 x i32] addrspace(3)* @lds, i32 0, i32 %1
+  store i32 %1, i32 addrspace(3)* %2, align 4
+{}  %3 = add i32 %1, 1
+  %4 = and i32 %3, 63
+  %5 = getelementptr [64 x i32], [64 x i32] addrspace(3)* @lds, i32 0, i32 %4
+  %6 = load i32, i32 addrspace(3)* %5, align 4
+{}  store i32 %6, i32 addrspace(3)* %2, align 4
+  ret void
+}}
+
+declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) #0
+declare void @dx.op.barrier(i32, i32) #1
+
+attributes #0 = {{ nounwind readnone }}
+attributes #1 = {{ nounwind noduplicate }}
+"#,
+        barrier(keep[0]),
+        barrier(keep[1]),
+        barrier(keep[2])
+    );
+    super::ll::read(&text).unwrap()
+}
+
+/// [`explain`]: a dropped group barrier is explained where it orders
+/// nothing (before the program's first access of group memory), and not
+/// where it orders a store before another thread's read of the place, or
+/// a read before another thread's store to it.
+#[test]
+fn dropped_barriers_are_explained_only_where_they_order_nothing() {
+    let all = neighbour_swap([true; 3]);
+    let explain_drop = |keep| explain(&all, &neighbour_swap(keep), &[], 8, true, Some(64));
+    assert_eq!(
+        explain_drop([false, true, true]).as_deref(),
+        Some("group barriers dropped; 64-thread group runs agree")
+    );
+    assert_eq!(
+        explain_drop([true, false, true]),
+        None,
+        "a store, then other threads read it"
+    );
+    assert_eq!(
+        explain_drop([true, true, false]),
+        None,
+        "a read, then other threads store there"
+    );
+    // one lane cannot tell any of these apart
+    for keep in [
+        [false, true, true],
+        [true, false, true],
+        [true, true, false],
+    ] {
+        let (a, b) = (run(&all, 0, 100), run(&neighbour_swap(keep), 0, 100));
+        assert!(!runs_agree(&a, &b, true));
+        assert!(runs_agree(
+            &without_barriers(&a),
+            &without_barriers(&b),
+            true
+        ));
+    }
+}
+
+/// [`lanes_disagree`]: a fold of a lane read of the lane's own index is
+/// caught; folds of a constant and of a wave-wide result are not.
+#[test]
+fn lane_read_folds_of_a_lanes_own_value_are_caught() {
+    let m = super::ll::read(
+        r#"define void @main() {
+  %1 = call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)
+  %2 = add i32 %1, 0
+  %3 = call i32 @dx.op.waveReadLaneFirst.i32(i32 118, i32 %2)
+  %4 = add i32 3, 4
+  %5 = call i32 @dx.op.waveReadLaneFirst.i32(i32 118, i32 %4)
+  %6 = call i32 @dx.op.waveActiveOp.i32(i32 119, i32 %1, i8 0, i8 0)
+  %7 = call i32 @dx.op.waveReadLaneFirst.i32(i32 118, i32 %6)
+  ret void
+}
+
+declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) #0
+declare i32 @dx.op.waveReadLaneFirst.i32(i32, i32) #1
+declare i32 @dx.op.waveActiveOp.i32(i32, i32, i8, i8) #1
+
+attributes #0 = { nounwind readnone }
+attributes #1 = { nounwind }
+"#,
+    )
+    .unwrap();
+    let reads: Vec<u32> = m.blocks[0]
+        .body
+        .iter()
+        .copied()
+        .filter(|&i| {
+            matches!(&m.insts[i as usize].op, super::Op::Call(f, _)
+            if m.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst"))
+        })
+        .collect();
+    assert_eq!(reads.len(), 3);
+    let check = |id: u32| {
+        let fold = LaneReadFold {
+            before: m.clone(),
+            after: m.clone(),
+            folded: vec![id],
+        };
+        lanes_disagree(&fold, 8)
+    };
+    assert!(check(reads[0]).is_some(), "the lane's own index");
+    assert_eq!(check(reads[1]), None, "a constant");
+    assert_eq!(check(reads[2]), None, "a wave-wide result");
 }

@@ -206,6 +206,12 @@ struct Machine<'a> {
     narrow: u64,
     /// The thread's index in its group, when it runs with others ([`run_group`]).
     thread: Option<u64>,
+    /// [`run_lane`]: the lane, the lane reads that stand for their operand,
+    /// the operands they were passed, and how often each wave-wide call ran.
+    lane: Option<u64>,
+    folded: Vec<u32>,
+    operands: Vec<(u32, Vec<u64>)>,
+    wave_calls: HashMap<u32, u64>,
     /// Where the thread is: its block, the block it came from, and the next
     /// instruction of the block (0: the block is yet to be entered).
     b: usize,
@@ -722,6 +728,24 @@ impl Machine<'_> {
         } else {
             name_hash(&short)
         };
+        if let Some(lane) = self.lane {
+            if self.folded.contains(&self.at) {
+                let mut x = Vec::new();
+                self.get(args[1]).flat(&mut x);
+                self.operands.push((self.at, x));
+                return self.get(args[1]);
+            }
+            if WAVE_WIDE.iter().any(|w| short.starts_with(w)) {
+                let n = self.wave_calls.entry(self.at).or_insert(0);
+                *n += 1;
+                let x = hash_all(nh, &[u64::from(self.at), *n]);
+                return self.shaped(ty, x);
+            }
+            if LANE_VARYING.iter().any(|w| short.starts_with(w)) {
+                let x = hash_all(nh ^ lane.wrapping_add(1), &a);
+                return self.shaped(ty, x);
+            }
+        }
         if short == "annotateHandle" {
             return self.get(args[1]);
         }
@@ -1002,6 +1026,70 @@ fn run_with(m: &Module, seed: u64, limit: usize, narrow: u64, thread: Option<Thr
     finish(mach.rec, mem)
 }
 
+/// The calls whose result is one lane's own ([`run_lane`]): its ids,
+/// inputs and place in its quad or among the lanes before it.
+const LANE_VARYING: &[&str] = &[
+    "loadInput",
+    "threadId",
+    "flattenedThreadIdInGroup",
+    "waveGetLaneIndex",
+    "primitiveID",
+    "sampleIndex",
+    "coverage",
+    "innerCoverage",
+    "isHelperLane",
+    "evalSnapped",
+    "evalSampleIndex",
+    "evalCentroid",
+    "attributeAtVertex",
+    "barycentrics",
+    "viewID",
+    "waveIsFirstLane",
+    "wavePrefix",
+    "waveMultiPrefix",
+    "waveMatch",
+    "quadReadLaneAt",
+    "quadOp",
+    "quadVote",
+    "outputControlPointID",
+    "gsInstanceID",
+    "domainLocation",
+    "loadOutputControlPoint",
+    "loadPatchConstant",
+];
+
+/// The calls every lane of the wave gets the same result of ([`run_lane`]).
+const WAVE_WIDE: &[&str] = &[
+    "waveActive",
+    "waveAnyTrue",
+    "waveAllTrue",
+    "waveAllEqual",
+    "waveReadLaneFirst",
+    "waveReadLaneAt",
+];
+
+/// Runs `m`'s `main` as lane `lane` of a wave, for checking that the lane
+/// reads `folded` (instruction ids) are passed what every lane holds the
+/// same: the calls in [`LANE_VARYING`] make up a result of the lane as
+/// well as their arguments, the calls in [`WAVE_WIDE`] one of the call and
+/// how often it ran (the same in every lane), and each call in `folded`
+/// gives its operand (so that a fold that depends on another is checked
+/// against it). The operand each call in `folded` was passed, by call,
+/// in order.
+pub(crate) fn run_lane(
+    m: &Module,
+    seed: u64,
+    limit: usize,
+    lane: u64,
+    folded: &[u32],
+) -> Vec<(u32, Vec<u64>)> {
+    let mut mach = Machine::new(m, seed, !0, None);
+    mach.lane = Some(lane);
+    mach.folded = folded.to_vec();
+    mach.run(limit);
+    mach.operands
+}
+
 /// Runs `m`'s `main` as the `threads` threads of one group: the same inputs
 /// and memory (`seed`), each its own index in the group
 /// (`flattenedThreadIdInGroup`, `threadIdInGroup`'s x), one memory for all.
@@ -1073,6 +1161,10 @@ impl<'a> Machine<'a> {
             effects: m.funcs.iter().map(effect).collect(),
             thread,
             coarse_thread: None,
+            lane: None,
+            folded: Vec::new(),
+            operands: Vec::new(),
+            wave_calls: HashMap::new(),
             b: 0,
             from: usize::MAX,
             k: 0,

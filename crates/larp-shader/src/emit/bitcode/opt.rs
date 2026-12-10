@@ -755,6 +755,25 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     }
 }
 
+/// One change [`Module::eliminate_uniform_wave_reads`] made: the module
+/// before it and after it, and the lane reads it replaced by their operand
+/// (instruction ids of `before`). The interpreter runs one lane and makes up
+/// a lane read's result from its operand, so it cannot tell such a fold
+/// from a miscompile; `hoist_tests` checks each fold across lanes instead.
+#[cfg(test)]
+pub(super) struct LaneReadFold {
+    pub before: Module,
+    pub after: Module,
+    pub folded: Vec<u32>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While `Some`, every [`LaneReadFold`] made on this thread is pushed here.
+    pub(super) static LANE_READ_FOLDS: std::cell::RefCell<Option<Vec<LaneReadFold>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// What a call does besides returning its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Effect {
@@ -8337,6 +8356,10 @@ impl Module {
         if self.blocks.is_empty() {
             return false;
         }
+        #[cfg(test)]
+        let before = LANE_READ_FOLDS
+            .with(|f| f.borrow().is_some())
+            .then(|| self.clone());
         let has_wrlf = self.funcs.iter().any(|f| {
             f.name.starts_with("dx.op.waveReadLaneFirst")
                 || (graphics
@@ -8632,6 +8655,21 @@ impl Module {
                 blk.term = Some(Term::CondBr(resolve(c), t, f));
             }
             blk.body.retain(|id| !repl.contains_key(id));
+        }
+        #[cfg(test)]
+        if let Some(before) = before {
+            let mut folded: Vec<u32> = repl.keys().copied().collect();
+            folded.sort_unstable();
+            let after = self.clone();
+            LANE_READ_FOLDS.with(|f| {
+                if let Some(list) = f.borrow_mut().as_mut() {
+                    list.push(LaneReadFold {
+                        before,
+                        after,
+                        folded,
+                    });
+                }
+            });
         }
         true
     }
