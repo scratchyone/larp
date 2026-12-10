@@ -282,3 +282,98 @@ need `VK_KHR_pipeline_executable_properties` on the card (Stage 1 follow-up).
 - **Unverified on hardware:** everything that needs the card — sparse residency
   strictness, placed maps, descriptor heap support, NVIDIA register counts. None
   of the SPIR-V has run on a GPU yet.
+
+## 7. Stage 2 results (SPIR-V size, coverage, the card probe)
+
+Branch `moonshot/vulkan-stage2-ssa-probe`, on Stage 1's `4b3bb16`. It changes
+nothing in `larp-shader`. Measured on the same corpus with the same tool
+(`spirv_corpus`, now with `SPIRV_VAL` validating every module as it is made).
+
+### 7.1 Coverage and validation
+
+| | Stage 1 | Stage 2 |
+| --- | ---: | ---: |
+| Wave32 compute programs translated | 802 | **1,388 of 1,531 (91%)** |
+| Passing `spirv-val --target-env vulkan1.3` | 802 / 802 | **1,388 / 1,388** |
+
+What closed the gap:
+- **Descriptors joined at a block entry** (the same T# loaded on each path in,
+  then a phi): 314 programs. The slot is joined with the descriptor.
+- **`s_getpc_b64`**: 154. Scalar loads of the code's constant table fold to
+  constants. Any other use reads the program's code address from a new push
+  constant.
+- **16-bit integer VALU, 64-bit shifts, `v_swap_b32`, `v_cvt_pk_u8_f32`.**
+- **a16/d16 image accesses.**
+
+The remaining 143 wave32 programs, by first blocker:
+- a joined lane mask read as data: 50
+- `image_bvh*_intersect_ray`: 47
+- an image descriptor built in registers: 10
+- `s_setpc_b64`, VOP3 operand selection, compares of a type not yet lowered,
+  and scalar f16 VALU (`v_fma_f16`): 9 + 9 + 7 + 3
+- 8 more
+
+Stage 1 also had a bug, now fixed: an image's heap slot was computed from the
+`s_load` base without the instruction's immediate offset. So every T# loaded with a
+non-zero immediate offset indexed the wrong slot. `spirv-val` cannot see this.
+
+### 7.2 Size against the DXIL path
+
+The same 802 programs as section 5.2. SPIR-V function instructions, helper
+functions included:
+
+| | Stage 1 | Stage 2 |
+| --- | ---: | ---: |
+| Total over the 802 | 72.0 M | **39.9 M** |
+| Median ratio to DXIL, as emitted | 7.0 | **3.9** |
+| Median ratio to DXIL, after `spirv-opt -O` (sample) | 4.4 | see report HOME-2938 |
+
+What changed:
+- **SSA across blocks.** Values that cross blocks, and the per-block reached
+  flags, are `OpPhi`s at each structured merge and loop header that changes them.
+  There are no function variables, and no load/select/store per edge.
+- **Typed buffers per format.**
+  - `tbuffer` and descriptors made of constants are lowered for their one
+    format: one vector load, then static shifts and one conversion per channel.
+  - Formats read at run time take a uniform branch for 32-bit-channel formats
+    (the words as they are). Everything else goes through one shared decoder
+    function (`typed_unpack`) and one shared encoder function (`typed_pack`),
+    each emitted once per module. DST_SEL is two dynamic vector extracts.
+- **Constant folding, identities, and value numbering** of pure instructions.
+  These are scoped to the structured `if` they are made in, so every reuse is
+  dominated. Bitcasts are made once per value and never for constants.
+  `v_mul_legacy` tests only the operands that can be zero.
+
+### 7.3 Contract changes for the host
+
+- **Push constants**: `va_base` at 0, view heap at 8, sampler heap at 16, the
+  program's code address at 24 (what `s_getpc_b64` reads), user SGPRs from 32.
+- **Image arrays**: views of integer title formats are read and written through
+  unsigned and signed image arrays. The T# FORMAT field (dword 1, bits 20-28)
+  picks the array at run time, and each choice is its own branch, so only the
+  array holding the view is touched. The bindings are the float class's binding
+  plus 16 (unsigned) or plus 32 (signed). The host writes each view into the
+  array of its format's type, at the same slot.
+- **Float controls**: the entry point declares the console's FLOAT_MODE 0xC0:
+  - `DenormFlushToZero` 32
+  - `DenormPreserve` 16
+  - `RoundingModeRTE` 16/32
+
+  Each one is dropped when the device lacks the property
+  (`larp_spirv::Options`). Every MODE write in the corpus keeps that mode
+  (rounding to nearest), so the writes are exact as no-ops. A write that would
+  change rounding or denormals is refused. The other `s_setreg` targets in the
+  corpus are `FLAT_SCRATCH_LO/HI`, which have no effect without scratch.
+
+### 7.4 The card probe
+
+`apps/vk-blackwell-probe` makes every translated program into a pipeline on
+the device, with `requiredSubgroupSize` 32 and statistics capture, and records
+the driver's statistics. It does the same for today's DXIL of the same
+container, converted by dxil-spirv (vkd3d-proton's converter) on the same
+device. That gives the side-by-side register and occupancy comparison section
+5.3 asked for. It also checks the driver features this RFC depends on, with
+live sparse-bind and placed-map tests. It has run end to end on lavapipe, both
+natively and as the Windows build under Wine. It has not run on the RTX 5070 Ti
+yet.
+
