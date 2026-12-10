@@ -1,0 +1,15 @@
+[package]
+name = "larp-rhi-rt"
+description = "P7 of the Vulkan backend: larp-gpu rt.rs's host DXR calls (prebuild, build, update, post-build compacted size, clone and compacting copies) on larp-rhi's acceleration structures, with structures named by address as DXR names them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-rhi = { path = "../larp-rhi" }
+anyhow.workspace = true
+
+[lints]
+workspace = true
