@@ -184,6 +184,35 @@ impl Graph {
         }
         format!(" : {} vs {}", show(ka), show(kb))
     }
+    /// The atoms one guard depends on and the other does not (for reasons).
+    fn support_diff(&self, a: u32, b: u32) -> String {
+        let sup = |f: u32| {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut st = vec![f];
+            let mut vars = std::collections::BTreeSet::new();
+            while let Some(x) = st.pop() {
+                if x <= T || !seen.insert(x) {
+                    continue;
+                }
+                let (v, lo, hi) = self.bdd.nodes[x as usize];
+                vars.insert(v);
+                st.push(lo);
+                st.push(hi);
+            }
+            vars
+        };
+        let (sa, sb) = (sup(a), sup(b));
+        let name = |v: &u32| {
+            let n = self.atoms.iter().find(|(_, x)| *x == v).map(|(n, _)| *n).unwrap_or(0);
+            match &self.defs[n as usize] {
+                Key::Op(o, _, xs) => format!("{o}/{}", xs.len()),
+                _ => "?".into(),
+            }
+        };
+        let only_a: Vec<String> = sa.difference(&sb).map(name).collect();
+        let only_b: Vec<String> = sb.difference(&sa).map(name).collect();
+        format!(" (vars {} vs {}; only ref [{}] only cand [{}])", sa.len(), sb.len(), only_a.join(" "), only_b.join(" "))
+    }
     fn fresh(&mut self) -> Result<u32, String> {
         self.fresh += 1;
         self.node(Key::Fresh(self.fresh))
@@ -258,6 +287,7 @@ struct Side<'a> {
     lanes: Vec<(String, Vec<u32>)>,
     count: Option<u32>,
     discards: bool,
+    undefs: HashMap<u32, u32>,
 }
 
 fn is_i1(m: &Module, t: super::Ty) -> bool {
@@ -485,9 +515,29 @@ impl Side<'_> {
             Op::Call(f, args) => {
                 let func = &m.funcs[*f as usize];
                 let short = func.name.strip_prefix("dx.op.").unwrap_or(&func.name);
+                let undef = |x: V| matches!(x, V::Const(c) if matches!(m.consts[c as usize].1, Const::Undef));
                 let mut a = Vec::with_capacity(args.len());
                 for &x in args {
-                    a.push(self.get(g, x)?);
+                    a.push(if undef(x) { u32::MAX } else { self.get(g, x)? });
+                }
+                // An undef argument is named by where it is used: the callee,
+                // the argument and the other arguments, and how many such uses
+                // came before. A candidate's uses so named are distinct (each
+                // its own free value); a reference may give each of its undefs
+                // any value, so it takes the value of the candidate's use of
+                // the same name. Equal names are then equal values.
+                for j in 0..a.len() {
+                    if a[j] == u32::MAX {
+                        let ty = self.ty(g, m.consts[match args[j] { V::Const(c) => c as usize, _ => 0 }].0);
+                        let mut key: Vec<u32> = a.iter().map(|&x| if x == u32::MAX { u32::MAX - 1 } else { x }).collect();
+                        key.push(j as u32);
+                        let name = format!("undef {} {ty}", func.name);
+                        let base = g.node(Key::Op(name.clone(), ty, key))?;
+                        let n = self.undefs.entry(base).or_insert(0);
+                        *n += 1;
+                        let k = *n;
+                        a[j] = g.node(Key::Op(format!("{name}#{k}"), ty, vec![base]))?;
+                    }
                 }
                 if short == "annotateHandle" {
                     return a.get(1).copied().ok_or_else(|| "annotateHandle without a handle".into());
@@ -595,6 +645,7 @@ fn run(g: &mut Graph, m: &Module) -> Result<(Vec<Ev>, Vec<(String, Vec<u32>)>), 
         events: Vec::new(),
         lanes: Vec::new(),
         count: None,
+        undefs: HashMap::new(),
         discards: m.funcs.iter().any(|f| f.name.starts_with("dx.op.discard")),
     };
     let mut edge: HashMap<(usize, usize), u32> = HashMap::new();
@@ -673,7 +724,7 @@ pub(crate) fn replay(reference: &Module, candidate: &Module) -> Result<Replayed,
             return Err(format!("effect {k}: {} against {}", a.what, b.what));
         }
         if a.guard != b.guard {
-            return Err(format!("effect {k} ({}): guards differ", a.what));
+            return Err(format!("effect {k} ({}): guards differ{}", a.what, g.support_diff(a.guard, b.guard)));
         }
         if a.args != b.args {
             let j = a.args.iter().zip(&b.args).take_while(|(x, y)| x == y).count();
