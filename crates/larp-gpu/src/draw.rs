@@ -3507,6 +3507,8 @@ impl State {
     /// The frame tape: the bound render targets and depth, as title resources.
     pub(crate) fn tape_targets(&self) -> (Vec<usize>, Option<usize>) {
         (self.targets.clone(), (self.depth != 0).then_some(self.depth))
+    }
+
     /// `LARP_INCR`: the key of a dispatch of compute pipeline `p` on
     /// `grid` with the root arguments set now: the pipeline (by its
     /// serial), the grid, every root argument, and every descriptor its
