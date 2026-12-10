@@ -33,6 +33,24 @@ A run:
    weather and the wanted-level cap back. Enter / A or Esc / B (or F10) closes
    the results; the game gets no input while they show.
 
+## Playlists, scene files and pictures
+
+- `LARP_BENCHMARK=a,b,c` runs the routes one after another in the same
+  session: each run as above (results, files, the player put back), then
+  the next one after a second. The log says `benchmark: playlist: <route>
+  next (<k> of <n>)` and, after the last, `benchmark: playlist done (<n>
+  runs)`. A cancelled or stopped run ends the playlist. Only the first run
+  counts as started with the game; the others say so in their files.
+- With `LARP_BENCH_SCENE_FILE=<ini>` and no `LARP_BENCH_ROUTE`, the names
+  may be the file's scenes (a scene named like a built-in takes its place),
+  so any scene of the route's format can be measured. With
+  `LARP_BENCH_ROUTE` set, the file is a lapping route's, as before.
+- `LARP_BENCHMARK_SHOTS=12,40` with `LARP_CAPTURE=<folder>` saves the
+  frame at 12 s and at 40 s of every flight (`frame-<n>.png`), logged as
+  `benchmark: <route>: shot <i> at <s> s of the flight` with the presented
+  frame. The flight's clock is the wall's, so a shot is at the same place
+  within a frame or two of motion; compare shots with a tolerance.
+
 ## What it measures
 
 Each of the game's frames at larp's present (not frame generation's extra
