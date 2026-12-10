@@ -395,7 +395,7 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
-fn display_choice(target: Target, text: &str) -> String {
+pub fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
@@ -900,6 +900,46 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
 /// scale's hold in it) runs every frame.
 pub fn live() -> bool {
     LIVE.load(Ordering::Relaxed)
+}
+
+/// Number of selectable values for `key` (`0` = default, `1..=choices.len()`
+/// = explicit choices), or `None` if `key` is unknown.
+pub fn setting_choice_count(key: &str) -> Option<usize> {
+    let def = SETTINGS.iter().find(|s| s.key == key)?;
+    Some(def.choices.len() + 1)
+}
+
+/// Current selected choice index for `key` (`0` = default, `1..=len` = explicit
+/// choice), or `None` if settings are not loaded or `key` is unknown.
+pub fn get_setting_choice(key: &str) -> Option<usize> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    let opt = s.opts.iter().find(|o| o.def.key == key)?;
+    Some(match opt.wanted {
+        None => 0,
+        Some(i) => i + 1,
+    })
+}
+
+/// Applies and persists a choice index (`0` = default, `1..=len` = explicit
+/// choice) for `key` through the existing `settings.ini` persistence and live
+/// apply path. Returns `false` if `key` is unknown, settings are not loaded,
+/// or `idx` is out of range.
+pub fn set_setting_choice(key: &str, idx: usize) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    let Some(pos) = s.opts.iter().position(|o| o.def.key == key) else {
+        return false;
+    };
+    let max_idx = s.opts[pos].def.choices.len();
+    if idx > max_idx {
+        return false;
+    }
+    let pick = if idx == 0 { None } else { Some(idx - 1) };
+    menu::change(s, pos, pick);
+    true
 }
 
 /// Where the title keeps its world LOD scale, in the image
@@ -1438,8 +1478,11 @@ mod tests {
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
     /// the title's value is read first. The only test of this module that
     /// sets [`super::STATE`].
+    static STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn taa_at_default_leaves_the_titles_value_untouched() {
+        let _test_guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let taa = SETTINGS
             .iter()
             .find(|s| s.key == "taa")
@@ -1519,6 +1562,72 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    #[test]
+    fn setting_choice_round_trips_and_persists_to_file() {
+        let _test_guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "larp-settings-choice-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.ini");
+        let _ = std::fs::remove_file(&path);
+
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.key == "motion_blur")
+            .expect("motion_blur exists");
+        assert_eq!(super::setting_choice_count("motion_blur"), Some(def.choices.len() + 1));
+        assert_eq!(super::setting_choice_count("no_such_setting"), None);
+
+        *state() = Some(State {
+            path: path.clone(),
+            file: file::File::parse(""),
+            opts: vec![Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            }],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        });
+
+        assert_eq!(super::get_setting_choice("motion_blur"), Some(0));
+        // Index 1 = "off", index 2 = "on", index 3 = out of range.
+        assert!(super::set_setting_choice("motion_blur", 1));
+        assert_eq!(super::get_setting_choice("motion_blur"), Some(1));
+        assert!(!super::set_setting_choice("motion_blur", def.choices.len() + 1));
+        assert_eq!(super::get_setting_choice("motion_blur"), Some(1));
+
+        // Verify persisted on disk and reloads to the same value.
+        let disk = std::fs::read_to_string(&path).expect("settings.ini written");
+        let parsed = file::File::parse(&disk);
+        let val = parsed
+            .entries()
+            .find(|e| e.key == "motion_blur")
+            .map(|e| e.value);
+        assert_eq!(val, Some("off"));
+
+        // Reset back to default (0) and confirm persistence updates.
+        assert!(super::set_setting_choice("motion_blur", 0));
+        assert_eq!(super::get_setting_choice("motion_blur"), Some(0));
+        let disk2 = std::fs::read_to_string(&path).expect("settings.ini rewritten");
+        let parsed2 = file::File::parse(&disk2);
+        let val2 = parsed2
+            .entries()
+            .find(|e| e.key == "motion_blur")
+            .map(|e| e.value);
+        assert_eq!(val2, Some("default"));
+
+        let _ = state().take();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
