@@ -957,8 +957,13 @@ impl<'f> SpirvEmitter<'f> {
                             let m = a[1][0];
                             self.class_test(x0, fs, m)?
                         }
-                        Cc::O => self.i(o::ORDERED, b, &[el(0, e), el(1, e)])?,
-                        Cc::Uo => self.i(o::UNORDERED, b, &[el(0, e), el(1, e)])?,
+                        Cc::O | Cc::Uo => {
+                            // OpOrdered/OpUnordered are Kernel-only: IsNan.
+                            let na = self.i(156, b, &[el(0, e)])?;
+                            let nb = self.i(156, b, &[el(1, e)])?;
+                            let un = self.i(o::LOGICAL_OR, b, &[na, nb])?;
+                            if *cc == Cc::O { self.i(o::LOGICAL_NOT, b, &[un])? } else { un }
+                        }
                         _ => {
                             let code = fcmp(*cc).ok_or_else(|| EmitError::Unsupported(format!("fcmp {cc:?}")))?;
                             self.i(code, b, &[el(0, e), el(1, e)])?
@@ -2568,7 +2573,7 @@ impl<'f> SpirvEmitter<'f> {
             let lo = self.m.constant(f, (-2_147_483_648.0f32).to_bits());
             let over = self.i(o::F_ORD_GREATER_THAN_EQUAL, b, &[x, hi])?;
             let under = self.i(o::F_ORD_LESS_THAN, b, &[x, lo])?;
-            let nan = self.i(o::UNORDERED, b, &[x, x])?;
+            let nan = self.i(156, b, &[x])?;
             let (max, min, zero) = (self.k32(i32::MAX as u32), self.k32(i32::MIN as u32), self.k32(0));
             let r = self.sel(u, over, max, r)?;
             let r = self.sel(u, under, min, r)?;
