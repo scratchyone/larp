@@ -243,6 +243,13 @@ impl Wave<S> {
 pub trait Ext<B: Bv> {
     /// `None`: not this handler's instruction.
     fn exec(&mut self, w: &mut Wave<B>, inst: &Instruction, f: &Fields) -> Option<Result<(), Unsupported>>;
+    /// The interpolation data of attribute `index`, channel `chan`, for lane `l`:
+    /// the dwords `[P0, P10, P20]` (P10 = P1 − P0, P20 = P2 − P0) the interpolation
+    /// instructions read from LDS. `None`: no attribute data.
+    fn attr(&mut self, w: &Wave<B>, index: u8, chan: u8, l: u32) -> Option<[B; 3]> {
+        let _ = (w, index, chan, l);
+        None
+    }
 }
 
 /// No handler: every non-ALU instruction is unsupported.
@@ -274,6 +281,7 @@ pub fn step_ext<B: Reading>(w: &mut Wave<B>, inst: &Instruction, ext: &mut dyn E
         Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => {
             return salu(w, inst, name, here, next, &f);
         }
+        _ if name.starts_with("v_interp_") => crate::valu::interp(w, inst, name, &f, ext),
         Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p => {
             crate::valu::valu(w, inst, name, &f)
         }
@@ -481,7 +489,7 @@ fn salu<B: Reading>(
             let off = (imm >> 6 & 0x1f) as u32;
             let size = (imm >> 11 & 0x1f) as u32 + 1;
             let val = scalar_src(w, &src[0], 32, LitKind::Unsigned)?;
-            let m = (bv::mask(size.min(32 - off)) << off) as u128;
+            let m = bv::mask(size.min(32 - off)) << off;
             let old = w.hwreg(id);
             let new = old.andi(!m & 0xffff_ffff).or(&val.shli(off).andi(m));
             if id == HW_REG_MODE {
@@ -559,7 +567,7 @@ fn salu<B: Reading>(
     let mut vals: Vec<B> = Vec::with_capacity(op.src.len());
     let read = |w: &Wave<B>, o: &Operand, t: ops::Ty| scalar_src(w, o, t.width(), kind);
     let dst_old = |w: &Wave<B>, t: ops::Ty| -> Result<B, Unsupported> {
-        Ok(w.s_n(d.unwrap(), t.width() / 32)?)
+        w.s_n(d.unwrap(), t.width() / 32)
     };
     let mut it = src.iter();
     for (i, &t) in op.src.iter().enumerate() {
@@ -642,7 +650,7 @@ pub fn run_ext(
             Some(i) => i.clone(),
             None => {
                 let off = pc.wrapping_sub(base);
-                if off >= code.len() as u64 || off % 4 != 0 {
+                if off >= code.len() as u64 || !off.is_multiple_of(4) {
                     return Err(RunError::Decode { pc, why: "pc outside the code".into() });
                 }
                 let list = gfx10::decode(&code[off as usize..]).map_err(|e| RunError::Decode { pc, why: e.to_string() })?;

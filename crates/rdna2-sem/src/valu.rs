@@ -24,15 +24,19 @@ use crate::wave::{self, LitKind, Reading, Unsupported, Wave, code, find_op, inli
 /// What a DPP16 source lane that EXEC masks off reads when FI is 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DppInactive {
-    /// Zero (ISA guide §13.3.9 "FI: 0 = read zero for any inactive lanes", LLVM
-    /// `fi:0` "fetch zero").
+    /// Zero: what the ISA guide's text says (§13.3.9 "FI: 0 = read zero for any
+    /// inactive lanes"), and LLVM's `fi:0` "fetch zero".
     Zero,
     /// Like an out-of-range lane: 0 with bound_ctrl, else the lane is not written.
     Invalid,
 }
 
-/// The DPP16 rule in force (see the crate report for its evidence).
-pub const DPP16_INACTIVE: DppInactive = DppInactive::Zero;
+/// The DPP16 rule in force: [`DppInactive::Invalid`], against the guide's text,
+/// because RDNA2 hardware does that: AnyPS5's `Dpp16InactiveSource` and
+/// `Dpp16RowShareXmask` vectors (gfx1036, wave32 and wave64) keep the old value
+/// where bound_ctrl is 0 and the source lane is masked off. DPP8 (no bound_ctrl)
+/// reads 0 there, as its vectors show.
+pub const DPP16_INACTIVE: DppInactive = DppInactive::Invalid;
 
 fn fmt_of(t: Ty) -> Option<Fmt> {
     match t {
@@ -208,6 +212,7 @@ fn half<B: Bv>(x: &B, hi: bool) -> B {
 }
 
 /// The value op source `i` of type `t` reads in lane `l`, after every input modifier.
+#[allow(clippy::too_many_arguments)]
 fn source<B: Reading>(
     w: &Wave<B>,
     it: &Inst,
@@ -544,10 +549,11 @@ fn generic<B: Reading>(w: &mut Wave<B>, it: &Inst, exec: &B) -> Result<(), Unsup
         if compare {
             if cmpx {
                 w.set_exec(&m);
-                if let Some(Operand::Scalar { code: c, .. }) = v.dst {
-                    if c != code::EXEC && c != code::NULL {
-                        w.set_mask(sreg(&v.dst)?, &m)?;
-                    }
+                if let Some(Operand::Scalar { code: c, .. }) = v.dst
+                    && c != code::EXEC
+                    && c != code::NULL
+                {
+                    w.set_mask(sreg(&v.dst)?, &m)?;
                 }
             } else {
                 w.set_mask(sreg(&v.dst)?, &m)?;
@@ -660,6 +666,83 @@ fn sdwa_dst<B: Bv>(x: &B, old: &B, s: &Sdwa) -> Result<B, Unsupported> {
         r = a.concat(&r);
     }
     Ok(r)
+}
+
+/// The interpolation instructions (HOME-3026's operand shapes), with P0/P10/P20
+/// from [`wave::Ext::attr`]:
+/// `v_interp_p1_f32` [I, P0, P10], `v_interp_p2_f32` [J, D, P20],
+/// `v_interp_mov_f32` [P0 | P10 | P20], `v_interp_p1ll_f16` [I, P0.h, P10.h] → F32,
+/// `v_interp_p2_f16` [J, P20.h, S2] → F16 (`.h`: the f16 half the attribute
+/// operand's `high` bit names).
+pub(crate) fn interp<B: Reading>(
+    w: &mut Wave<B>,
+    inst: &Instruction,
+    name: &str,
+    f: &Fields,
+    ext: &mut dyn wave::Ext<B>,
+) -> Result<(), Unsupported> {
+    let Some(op) = find_op(name) else { return unsupported(name) };
+    let lanes = w.lanes;
+    let exec = w.exec();
+    let (dst, attr, v) = match f {
+        Fields::Vintrp { dst, attr, .. } => (Some(*dst), *attr, None),
+        Fields::Valu(v) => (v.dst, v.src[0], Some(v)),
+        _ => return unsupported(format!("{name} fields")),
+    };
+    let Operand::Attr { index, chan, high } = attr else { return unsupported(format!("{name}: attribute operand")) };
+    if let Some(v) = v
+        && (v.neg != 0 || v.abs != 0 || v.omod != 0)
+    {
+        return unsupported(format!("{name} with source or output modifiers"));
+    }
+    let (r, _) = vreg(&dst)?;
+    let mut new = Vec::new();
+    for l in 0..lanes {
+        let Some(p) = ext.attr(w, index, chan, l) else { return unsupported(format!("{name}: no attribute data")) };
+        let h = |x: &B| half(x, high);
+        let vreg_at = |o: &Operand| -> Result<B, Unsupported> {
+            match o {
+                Operand::Vector { reg, .. } => w.v(*reg as usize, l),
+                _ => wave::scalar_src(w, o, 32, LitKind::Float),
+            }
+        };
+        let src: Vec<B> = match (f, name) {
+            (Fields::Vintrp { src, .. }, "v_interp_p1_f32") => vec![vreg_at(src)?, p[0].clone(), p[1].clone()],
+            (Fields::Vintrp { src, .. }, "v_interp_p2_f32") => vec![vreg_at(src)?, w.v(r, l)?, p[2].clone()],
+            (Fields::Vintrp { src: Operand::Const(k), .. }, "v_interp_mov_f32") => match k {
+                0 => vec![p[1].clone()],
+                1 => vec![p[2].clone()],
+                2 => vec![p[0].clone()],
+                _ => return unsupported(format!("{name} parameter {k}")),
+            },
+            (Fields::Valu(v), "v_interp_p1ll_f16") => vec![vreg_at(&v.src[1])?, h(&p[0]), h(&p[1])],
+            (Fields::Valu(v), "v_interp_p2_f16") => vec![vreg_at(&v.src[1])?, h(&p[2]), vreg_at(&v.src[2])?],
+            _ => return unsupported(name),
+        };
+        if src.len() != op.src.len() {
+            return unsupported(format!("{name}: {} sources for {}", src.len(), op.src.len()));
+        }
+        let mut x = (B::lane_fn(op))(&LaneIn { mode: w.mode.clone(), src }).d.unwrap();
+        if let Some(v) = v
+            && v.clamp
+            && let Some(fm) = op.dst.and_then(fmt_of)
+        {
+            x = out_mods(&w.mode, name, fm, x, 0, true);
+        }
+        let old = w.v(r, l)?;
+        let x = if x.width() == 16 {
+            if inst.encoding == Encoding::Vop3 && v.is_some_and(|v| v.opsel >> 3 & 1 == 1) {
+                x.concat(&old.extract(15, 0))
+            } else {
+                old.extract(31, 16).concat(&x)
+            }
+        } else {
+            x
+        };
+        new.push(dwords(&x));
+    }
+    let en: Vec<B> = (0..lanes).map(|l| exec.bit(l)).collect();
+    write_lanes(w, r, &new, &en)
 }
 
 /// `ds_swizzle_b32` (§12.13.1): the source lane for lane `i` under `offset`.

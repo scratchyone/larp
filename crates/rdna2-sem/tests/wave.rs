@@ -562,6 +562,13 @@ fn dpp_fetch_inactive() {
         assert_eq!(w.vu(2, 1), 0, "lane 1 is off");
         assert_eq!(w.vu(2, 2), 3 * 3 + 7);
     }
+    // without bound_ctrl, a masked-off source lane leaves the destination alone
+    let mut w = wave(32);
+    fill(&mut w, 2, 0xdead);
+    set_exec(&mut w, !0b10u64);
+    run(&mut w, &[vop2(V_ADD_NC_U32, 2, 0xfa, 31), dpp16(0xb1, 1, 0xf, 0xf, false, false)]);
+    assert_eq!(w.vu(2, 0), 0xdead);
+    assert_eq!(w.vu(2, 3), 2 * 3 + 7);
 }
 
 #[test]
