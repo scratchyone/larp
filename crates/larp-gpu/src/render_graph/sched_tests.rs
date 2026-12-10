@@ -77,12 +77,13 @@ fn schedule_seen(program: &[Op], seen: impl Fn(usize, &Access) -> Access) -> (Ve
 
 fn check_schedule(program: &[Op]) -> (Vec<Out>, sched::Counts) {
     let (out, counts) = schedule(program);
-    check_out(program, &out);
+    check_out(program, &out, true);
     (out, counts)
 }
 
-/// Checks 1 to 4 of the recorded commands `out` against `program`.
-fn check_out(program: &[Op], out: &[Out]) {
+/// Checks 1 to 4 of the recorded commands `out` against `program` (4, the
+/// count of barrier calls, only with `calls`).
+fn check_out(program: &[Op], out: &[Out], check_calls: bool) {
     let out = out.to_vec();
     let at = |i: usize| {
         let found: Vec<usize> = out
@@ -147,7 +148,7 @@ fn check_out(program: &[Op], out: &[Out]) {
         assert!(ids.binary_search(id).is_ok(), "barrier {id} not recorded: {program:?} -> {out:?}");
     }
     let calls = out.iter().filter(|o| matches!(o, Out::Barrier(_))).count();
-    if !racy(program) {
+    if !racy(program) && check_calls {
         assert!(calls <= want.len(), "{calls} barrier calls for {}: {program:?} -> {out:?}", want.len());
     }
 }
@@ -184,13 +185,14 @@ fn a_descriptor_rewritten_after_the_spans_makes_a_fence() {
         let program = numbered(program);
         let stale = |i: usize| stale_spans.iter().find(|s| s.0 == i).map(|s| s.1.clone());
         let (out, _) = schedule_seen(&program, |i, a| if stale(i).is_some() { Access::unknown() } else { a.clone() });
-        check_out(&program, &out);
+        // (A fence may cost barrier calls the title did not make: 4 is not checked.)
+        check_out(&program, &out, false);
         if !racy(&program) {
             equivalent(&program, &out, 3, &mut rng);
             checked += 1;
         }
         let (trusted, _) = schedule_seen(&program, |i, a| stale(i).unwrap_or_else(|| a.clone()));
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check_out(&program, &trusted))).is_err() {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check_out(&program, &trusted, false))).is_err() {
             wrong_if_trusted += 1;
         }
     }
