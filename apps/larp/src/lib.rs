@@ -198,14 +198,14 @@ enum Command {
         /// The packed capture's folder (default: `<dir>-packed`).
         #[arg(long)]
         out: Option<PathBuf>,
-        /// zstd level.
-        #[arg(long, default_value_t = 3)]
+        /// zstd level (the recorder packs at 3).
+        #[arg(long, default_value_t = 9)]
         level: i32,
         /// Compressing threads.
         #[arg(long, default_value_t = 4)]
         threads: usize,
         /// The page shadow both sides keep, in MiB (the player holds as much).
-        #[arg(long, default_value_t = 1024)]
+        #[arg(long, default_value_t = 256)]
         cache_mb: u64,
         /// Skip unpacking it again to check.
         #[arg(long)]

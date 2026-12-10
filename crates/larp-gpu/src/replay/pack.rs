@@ -67,7 +67,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { level: 3, threads: 4, block: 32 << 20, cache: (1u64 << 30) / CELL as u64 }
+        Options { level: 3, threads: 4, block: 32 << 20, cache: (256u64 << 20) / CELL as u64 }
     }
 }
 
