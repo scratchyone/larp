@@ -89,6 +89,11 @@ fn put_bytes(at: u64, rd: &mut Rd<'_>) {
 }
 
 fn rec(side: Side) -> Option<Rec> {
+    // The front end sets the layer up before the title runs (the heap
+    // feed's hooks, the pieces' range, the structure builder's hooks):
+    // a capture starts at the first of those too, not only at the first
+    // reservation or the device.
+    super::init();
     if !super::capturing() {
         return None;
     }
