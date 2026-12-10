@@ -365,12 +365,14 @@ impl Splitter {
     }
 
     /// Whether the list records into a span now.
+    #[cfg(test)]
     pub(crate) fn in_span(&self) -> bool {
         matches!(self.phase, Phase::Span(_))
     }
 
     /// Whether a span recorded in this list may still be running beside
     /// it (a span or its unjoined run).
+    #[cfg(test)]
     pub(crate) fn unjoined(&self) -> bool {
         !matches!(self.phase, Phase::Direct)
     }
