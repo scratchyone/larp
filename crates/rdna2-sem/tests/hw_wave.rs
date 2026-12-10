@@ -6,9 +6,10 @@
 //! IntegerSourceModifiers, Dpp16Operands, DppReversedSource1, F32ResultClamp, Dx10Clamp,
 //! F32OutputModifier),
 //! whose expectation tables that project pins as measured on RDNA2 (gfx1036). They
-//! carry that project's test programs, so they are not kept in this repository:
-//! `tools/anyps5_wave.py <AnyPS5 checkout> <file>` writes them, and this test reads
-//! the file named by `RDNA2_SEM_HW_WAVE` (skipped when unset). Each program runs
+//! are GPL-2.0-only and carry that project's test programs, so they are not kept in
+//! this repository: `tools/anyps5_wave.py <AnyPS5 checkout> <dir>/anyps5_wave.txt`
+//! writes them, and this test reads `anyps5_wave.txt` from the directory named by
+//! `RDNA2_SEM_HW_DATA` (skipped when unset), like the other hardware-data tests. Each program runs
 //! with the lane id in `v0` and the input and output buffer descriptors in `s[0:7]`,
 //! as those tests dispatch it; a minimal buffer model below serves its loads and
 //! stores.
@@ -117,11 +118,12 @@ fn hex(s: &str) -> Vec<u32> {
 
 #[test]
 fn anyps5_wave_vectors() {
-    let Ok(path) = std::env::var("RDNA2_SEM_HW_WAVE") else {
-        eprintln!("RDNA2_SEM_HW_WAVE unset: skipped");
+    let Ok(dir) = std::env::var("RDNA2_SEM_HW_DATA") else {
+        eprintln!("RDNA2_SEM_HW_DATA unset: skipped");
         return;
     };
-    let text = std::fs::read_to_string(path).unwrap();
+    let path = std::path::Path::new(&dir).join("anyps5_wave.txt");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let mut total = (0usize, 0usize);
     let mut skipped = 0;
     for block in text.split("END\n").filter(|b| !b.trim().is_empty()) {

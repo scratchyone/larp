@@ -5,7 +5,8 @@ GPL-2.0) from a local checkout into the line format tests/hw_wave.rs reads.
 AnyPS5 pins these tests' expectation tables as measured on RDNA2 (gfx1036,
 docs/dev/HW_ORACLE.md and docs/dev/debt/*). The output holds their programs,
 inputs and measured results; it is test data kept out of this repository (see
-tests/hw_wave.rs). Usage: anyps5_wave.py <AnyPS5 checkout> <out.txt>
+tests/hw_wave.rs, which reads $RDNA2_SEM_HW_DATA/anyps5_wave.txt).
+Usage: anyps5_wave.py <AnyPS5 checkout> <out.txt>
 """
 import os, re, sys
 
