@@ -505,7 +505,7 @@ impl Emit<'_> {
             return Ok(());
         }
         if matches!(name, "s_setreg_imm32_b32" | "s_setreg_b32") {
-            let h = u32::from(imm.ok_or("a hardware register write")? as u16);
+            let h = u32::from(imm.ok_or("a hardware register write")?);
             let (id, off, size) = (h & 0x3F, h >> 6 & 0x1F, (h >> 11 & 0x1F) + 1);
             return match id {
                 // FLAT_SCRATCH_LO/HI: the scratch base, for scratch this translation refuses.

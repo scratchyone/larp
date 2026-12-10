@@ -1,0 +1,442 @@
+//! vk-blackwell-probe: what a Vulkan driver offers larp's flat-memory Vulkan path
+//! (`docs/vulkan-unified-memory-rfc.md`), and what NVIDIA's compiler makes of the
+//! translated compute programs.
+//!
+//! ```text
+//! vk-blackwell-probe [--corpus <created-shaders.bin>] [--out <dir>] [--device <n>]
+//!                    [--limit <n>] [--only <i,j,..>] [--caps-only] [--ir]
+//! ```
+//!
+//! 1. Driver: version, the extensions, features and limits the RFC relies on
+//!    (`VK_EXT_descriptor_heap`, `VK_EXT_map_memory_placed`, sparse residency, buffer device
+//!    address, `requiredSubgroupSize` 32, float controls, compute derivatives, pipeline
+//!    statistics) and the tensor-core queries (`VK_KHR_cooperative_matrix` shapes and
+//!    component types, NVIDIA's flexible dimensions and cooperative vectors), plus live
+//!    checks: a sparse device-address buffer's page size and a page bound into it, and a
+//!    ReBAR allocation mapped at an address of the probe's choosing.
+//! 2. Pipelines: every wave32 compute program in larp's `created-shaders.bin` (the console
+//!    code larp keeps on this machine; default `C:\larp\cache\pipelines\created-shaders.bin`)
+//!    translated by `larp-spirv` here, made into a pipeline with `requiredSubgroupSize` 32,
+//!    and the driver's statistics read back: registers, spills, shared memory, and a
+//!    theoretical occupancy from them, beside the console's own VGPR count and the DXIL
+//!    translation's size.
+//!
+//! Writes `<out>/report.md` (caps and summary) and `<out>/pipelines.tsv` (one row per
+//! program: corpus index, console and host numbers, every statistic). Nothing leaves the
+//! machine; no shader code is written unless `--ir` asks for the driver's internal
+//! representations (`<out>/ir/<index>.txt`).
+
+mod caps;
+mod compile;
+mod raw;
+
+use larp_shader::native::StageIo;
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+struct Args {
+    corpus: PathBuf,
+    out: PathBuf,
+    device: Option<usize>,
+    limit: usize,
+    only: Option<Vec<usize>>,
+    caps_only: bool,
+    ir: bool,
+}
+
+fn args() -> Result<Args, String> {
+    let mut a = Args {
+        corpus: PathBuf::from(r"C:\larp\cache\pipelines\created-shaders.bin"),
+        out: PathBuf::from("vk-probe-out"),
+        device: None,
+        limit: usize::MAX,
+        only: None,
+        caps_only: false,
+        ir: false,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(x) = it.next() {
+        let mut val = || it.next().ok_or(format!("{x} needs a value"));
+        match x.as_str() {
+            "--corpus" => a.corpus = PathBuf::from(val()?),
+            "--out" => a.out = PathBuf::from(val()?),
+            "--device" => a.device = Some(val()?.parse().map_err(|_| "--device: a number")?),
+            "--limit" => a.limit = val()?.parse().map_err(|_| "--limit: a number")?,
+            "--only" => {
+                a.only = Some(
+                    val()?
+                        .split(',')
+                        .filter_map(|s| s.trim().parse().ok())
+                        .collect(),
+                )
+            }
+            "--caps-only" => a.caps_only = true,
+            "--ir" => a.ir = true,
+            "-h" | "--help" => {
+                println!(
+                    "vk-blackwell-probe [--corpus <created-shaders.bin>] [--out <dir>] [--device <n>] [--limit <n>] [--only <i,j,..>] [--caps-only] [--ir]"
+                );
+                std::process::exit(0);
+            }
+            _ => return Err(format!("unknown argument {x}")),
+        }
+    }
+    Ok(a)
+}
+
+fn main() {
+    let a = match args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = run(&a) {
+        eprintln!("vk-blackwell-probe: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// One program's row.
+struct Row {
+    index: usize,
+    threads: u32,
+    console_vgprs: u16,
+    lds: u32,
+    gfx10: usize,
+    spirv_words: usize,
+    dxil_bytes: Option<usize>,
+    result: Result<compile::Compiled, String>,
+}
+
+fn run(a: &Args) -> Result<(), String> {
+    std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
+    let started = std::time::Instant::now();
+    let mut r = String::new();
+    writeln!(r, "# vk-blackwell-probe report\n").ok();
+    writeln!(r, "probe build: larp-spirv {}\n", env!("CARGO_PKG_VERSION")).ok();
+    let probe = caps::probe(a.device, &mut r)?;
+    print!("{r}");
+    let report = a.out.join("report.md");
+    let save =
+        |r: &String| std::fs::write(&report, r).map_err(|e| format!("{}: {e}", report.display()));
+    save(&r)?;
+    if a.caps_only {
+        caps::all_extensions(&probe, &mut r);
+        return save(&r);
+    }
+
+    let bytes = std::fs::read(&a.corpus).map_err(|e| format!("{}: {e}", a.corpus.display()))?;
+    if !bytes.starts_with(b"VICPSHD1") {
+        return Err(format!("{}: not a created-shaders.bin", a.corpus.display()));
+    }
+    // A Vulkan host runs console waves of 32 in subgroups of 32. The DXIL translation beside
+    // it uses windy's D3D12 host settings (NVIDIA, wave32, native 16-bit, f16 RTZ in hardware).
+    larp_shader::emit::set_host_max_wave(32);
+    larp_shader::emit::set_host_nvidia(probe.nvidia);
+    larp_shader::emit::set_host_hw_f16_rtz(true);
+    larp_shader::emit::set_host_native16(true);
+    let mut containers = Vec::new();
+    let mut o = 8;
+    while o + 4 <= bytes.len() {
+        let n = u32::from_le_bytes(bytes[o..o + 4].try_into().expect("4 bytes")) as usize;
+        if o + 4 + n > bytes.len() {
+            break;
+        }
+        containers.push(&bytes[o + 4..o + 4 + n]);
+        o += 4 + n;
+    }
+    let ir_dir = a.out.join("ir");
+    if a.ir {
+        std::fs::create_dir_all(&ir_dir).map_err(|e| e.to_string())?;
+    }
+    let mut rows = Vec::new();
+    let mut refused: std::collections::BTreeMap<String, usize> = Default::default();
+    let (mut wave32, mut wave64) = (0usize, 0usize);
+    for (index, c) in containers.iter().enumerate() {
+        if a.only.as_ref().is_some_and(|o| !o.contains(&index)) {
+            continue;
+        }
+        if rows.len() >= a.limit {
+            break;
+        }
+        let Ok(parsed) = larp_shader::Container::parse(c) else {
+            continue;
+        };
+        let Some(dxil) = parsed.part(larp_shader::FourCC::DXIL) else {
+            continue;
+        };
+        let Ok(programs) = larp_shader::native_programs(dxil.data) else {
+            continue;
+        };
+        let Some(native) = programs
+            .into_iter()
+            .find(|p| p.stage == larp_shader::HwStage::Cs)
+        else {
+            continue;
+        };
+        if native.wave64 {
+            wave64 += 1;
+            continue;
+        }
+        wave32 += 1;
+        let StageIo::Cs(cs) = &native.io else {
+            continue;
+        };
+        let spirv = std::panic::catch_unwind(|| {
+            larp_spirv::compute_program_with(&native, &probe.float_controls)
+        });
+        let s = match spirv {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                let why = match e {
+                    larp_shader::ShaderError::Unsupported { what, .. } => what.to_string(),
+                    other => other.to_string(),
+                };
+                *refused.entry(why).or_default() += 1;
+                continue;
+            }
+            Err(_) => {
+                *refused.entry("translator panic".into()).or_default() += 1;
+                continue;
+            }
+        };
+        let dxil_bytes = std::panic::catch_unwind(|| larp_shader::emit::translate(c))
+            .ok()
+            .and_then(|r| r.ok())
+            .map(|h| h.dxil.len());
+        let push = 32 + 4 * u32::from(s.user_sgprs.max(1));
+        let result = if push > probe.max_push_constants {
+            Err(format!("{push} bytes of push constants"))
+        } else {
+            compile::compile(
+                &probe,
+                &s.words,
+                s.local_size,
+                push,
+                s.static_samplers.len(),
+                a.ir,
+            )
+        };
+        if let Ok(c) = &result
+            && a.ir
+            && !c.ir.is_empty()
+        {
+            let mut t = String::new();
+            for (name, text) in &c.ir {
+                writeln!(t, "==== {name}\n{text}").ok();
+            }
+            std::fs::write(ir_dir.join(format!("{index}.txt")), t).ok();
+        }
+        let row = Row {
+            index,
+            threads: s.local_size.iter().product(),
+            console_vgprs: native.vgprs,
+            lds: cs.lds_bytes(),
+            gfx10: s.stats.gfx10_insts,
+            spirv_words: s.words.len(),
+            dxil_bytes,
+            result,
+        };
+        let done = rows.len() + 1;
+        if done % 50 == 0 {
+            eprintln!(
+                "{done} pipelines ({:.0} s)",
+                started.elapsed().as_secs_f64()
+            );
+        }
+        rows.push(row);
+    }
+
+    // ---- per-program table ---------------------------------------------
+    let mut names: Vec<String> = Vec::new();
+    for row in &rows {
+        if let Ok(c) = &row.result {
+            for s in &c.stats {
+                if !names.contains(&s.name) {
+                    names.push(s.name.clone());
+                }
+            }
+        }
+    }
+    let sm = compile::BLACKWELL_CONSUMER;
+    let mut tsv = String::from(
+        "index\tthreads\tconsole_vgprs\tlds_bytes\tgfx10_insts\tspirv_words\tdxil_bytes\tresult\tcompile_ms\tfull_subgroups\tnv_registers\tnv_spill_bytes\tnv_shared_bytes\toccupancy_warps\toccupancy_pct\toccupancy_limit\tconsole_proxy_warps",
+    );
+    for n in &names {
+        write!(tsv, "\t{}", n.replace(['\t', '\n'], " ")).ok();
+    }
+    tsv.push('\n');
+    struct Sum {
+        regs: Vec<f64>,
+        occ: Vec<f64>,
+        console_occ: Vec<f64>,
+        spilled: usize,
+        ms: f64,
+        failed: Vec<(usize, String)>,
+    }
+    let mut sum = Sum {
+        regs: Vec::new(),
+        occ: Vec::new(),
+        console_occ: Vec::new(),
+        spilled: 0,
+        ms: 0.0,
+        failed: Vec::new(),
+    };
+    for row in &rows {
+        // The console's VGPRs per lane as NVIDIA registers: the proxy HOME-2919 used.
+        let (console_warps, _) =
+            compile::occupancy(sm, row.threads, u32::from(row.console_vgprs), row.lds);
+        write!(
+            tsv,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            row.index,
+            row.threads,
+            row.console_vgprs,
+            row.lds,
+            row.gfx10,
+            row.spirv_words,
+            row.dxil_bytes.map_or("-".to_string(), |b| b.to_string())
+        )
+        .ok();
+        match &row.result {
+            Ok(c) => {
+                let regs = compile::find(&c.stats, &["register"], &["spill"]);
+                let spill = compile::find(&c.stats, &["spill"], &[])
+                    .or_else(|| compile::find(&c.stats, &["local", "memory"], &[]));
+                let shared =
+                    compile::find(&c.stats, &["shared"], &[]).map_or(row.lds, |x| x as u32);
+                let occ = regs.map(|r| compile::occupancy(sm, row.threads, r as u32, shared));
+                write!(
+                    tsv,
+                    "\tok\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    c.ms,
+                    c.full_subgroups as u8,
+                    regs.map_or("-".into(), |x| format!("{x}")),
+                    spill.map_or("-".into(), |x| format!("{x}")),
+                    shared,
+                    occ.map_or("-".into(), |o| o.0.to_string()),
+                    occ.map_or("-".into(), |o| format!(
+                        "{:.1}",
+                        100.0 * f64::from(o.0) / f64::from(sm.max_warps)
+                    )),
+                    occ.map_or("-", |o| o.1),
+                    console_warps
+                )
+                .ok();
+                for n in &names {
+                    match c.stats.iter().find(|s| &s.name == n) {
+                        Some(s) => write!(tsv, "\t{}", s.value).ok(),
+                        None => write!(tsv, "\t-").ok(),
+                    };
+                }
+                sum.ms += c.ms;
+                if let Some(x) = regs {
+                    sum.regs.push(x);
+                }
+                if let Some(o) = occ {
+                    sum.occ.push(f64::from(o.0) / f64::from(sm.max_warps));
+                }
+                sum.console_occ
+                    .push(f64::from(console_warps) / f64::from(sm.max_warps));
+                if spill.is_some_and(|s| s > 0.0) {
+                    sum.spilled += 1;
+                }
+            }
+            Err(e) => {
+                write!(tsv, "\tfailed: {}", e.replace(['\t', '\n'], " ")).ok();
+                sum.failed.push((row.index, e.clone()));
+            }
+        }
+        tsv.push('\n');
+    }
+    let tsv_path = a.out.join("pipelines.tsv");
+    std::fs::write(&tsv_path, &tsv).map_err(|e| format!("{}: {e}", tsv_path.display()))?;
+
+    // ---- summary ---------------------------------------------------------
+    let q = |v: &mut Vec<f64>, f: f64| -> String {
+        if v.is_empty() {
+            return "-".into();
+        }
+        v.sort_by(f64::total_cmp);
+        format!("{:.2}", v[((v.len() - 1) as f64 * f) as usize])
+    };
+    writeln!(r, "## Pipelines").ok();
+    writeln!(
+        r,
+        "corpus: {} ({} containers; {wave32} wave32 compute programs, {wave64} wave64 not translated)",
+        a.corpus.display(),
+        containers.len()
+    )
+    .ok();
+    let ok = rows.iter().filter(|x| x.result.is_ok()).count();
+    writeln!(
+        r,
+        "translated: {} of {wave32}; pipelines made: {ok}; failed: {}",
+        rows.len(),
+        sum.failed.len()
+    )
+    .ok();
+    writeln!(
+        r,
+        "float controls asked for: {:?}; requiredSubgroupSize 32: {}; statistics: {}",
+        probe.float_controls, probe.subgroup32, probe.stats
+    )
+    .ok();
+    writeln!(r, "total compile time: {:.1} s", sum.ms / 1e3).ok();
+    writeln!(
+        r,
+        "NVIDIA registers per lane: median {}, p90 {}, max {}",
+        q(&mut sum.regs, 0.5),
+        q(&mut sum.regs, 0.9),
+        q(&mut sum.regs, 1.0)
+    )
+    .ok();
+    writeln!(r, "programs with spills: {}", sum.spilled).ok();
+    writeln!(
+        r,
+        "theoretical occupancy (of {} warps per SM): median {}, p10 {}; console-VGPR proxy for the same programs: median {}, p10 {}",
+        sm.max_warps,
+        q(&mut sum.occ, 0.5),
+        q(&mut sum.occ, 0.1),
+        q(&mut sum.console_occ, 0.5),
+        q(&mut sum.console_occ, 0.1)
+    )
+    .ok();
+    writeln!(r, "SM limits assumed for occupancy: {sm:?}").ok();
+    if !refused.is_empty() {
+        writeln!(r, "not translated (first reason each):").ok();
+        let mut v: Vec<_> = refused.into_iter().collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.1));
+        for (why, n) in v {
+            writeln!(r, "  {n:5} {why}").ok();
+        }
+    }
+    if !sum.failed.is_empty() {
+        writeln!(r, "pipeline failures (first 20):").ok();
+        for (i, e) in sum.failed.iter().take(20) {
+            writeln!(r, "  {i}: {e}").ok();
+        }
+    }
+    writeln!(
+        r,
+        "statistics the driver reports: {}",
+        if names.is_empty() {
+            "(none)".to_string()
+        } else {
+            names.join(", ")
+        }
+    )
+    .ok();
+    writeln!(r, "wall time: {:.1} s\n", started.elapsed().as_secs_f64()).ok();
+    caps::all_extensions(&probe, &mut r);
+    save(&r)?;
+    println!("wrote {} and {}", report.display(), tsv_path.display());
+    // SAFETY: nothing made on the device is alive any more.
+    unsafe {
+        probe.device.destroy_device(None);
+        probe.instance.destroy_instance(None);
+    }
+    Ok(())
+}

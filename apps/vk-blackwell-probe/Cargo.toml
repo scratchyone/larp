@@ -1,0 +1,23 @@
+[package]
+name = "vk-blackwell-probe"
+description = "Standalone Vulkan probe: driver support for the flat-memory Vulkan path, and NVIDIA register/spill/occupancy statistics of the translated compute programs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vk-blackwell-probe"
+path = "src/main.rs"
+
+[dependencies]
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "std", "debug"] }
+larp-shader.workspace = true
+larp-spirv = { path = "../../crates/larp-spirv" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Memory"] }
+
+[lints]
+workspace = true
