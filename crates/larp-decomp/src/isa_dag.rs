@@ -58,7 +58,7 @@ const FLOAT_OPS: &[&str] = &[
 ];
 
 const INT_OPS: &[&str] = &[
-    "v_and_b32", "v_or_b32", "v_xor_b32", "v_lshlrev_b32", "v_lshrrev_b32", "v_ashrrev_i32", "v_add_nc_u32",
+    "v_mov_b32", "v_and_b32", "v_or_b32", "v_xor_b32", "v_lshlrev_b32", "v_lshrrev_b32", "v_ashrrev_i32", "v_add_nc_u32",
     "v_add_u32", "v_mul_u32_u24", "v_mad_u32_u24", "v_mul_lo_u32", "v_bfe_u32", "v_bfi_b32", "v_lshl_or_b32",
     "v_and_or_b32", "v_lshl_add_u32", "v_or3_b32", "v_cvt_u32_f32", "v_readfirstlane_b32", "v_cndmask_b32",
     "s_mov_b32", "s_movk_i32", "s_and_b32", "s_or_b32", "s_xor_b32", "s_lshl_b32", "s_lshr_b32", "s_add_u32",
@@ -294,6 +294,29 @@ impl B<'_> {
                 if !INT_OPS.contains(&name) || v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
                     return None;
                 }
+                if matches!(name, "v_mov_b32" | "v_readfirstlane_b32") && v.abs == 0 && v.neg == 0 && !v.clamp && v.omod == 0 {
+                    // a copy: the same value (both views); readfirstlane of it is uniform
+                    let r = match v.src.first().copied() {
+                        Some(Operand::Vector { reg, dwords: 1 }) => Some(Reg::V(reg)),
+                        Some(Operand::Scalar { code, dwords: 1 }) if code != NULL => Some(Reg::S(code)),
+                        _ => None,
+                    };
+                    if let Some(r) = r {
+                        let src = inst.read(r)?;
+                        let (n, f) = match self.prim.get(&src) {
+                            Some(&x) => x,
+                            None => (self.ival(src), false),
+                        };
+                        self.prim.insert(dst, (n, f));
+                        if let Some(&x) = self.fview.get(&src) {
+                            self.fview.insert(dst, x);
+                        }
+                        if let Some(&x) = self.iview.get(&src) {
+                            self.iview.insert(dst, x);
+                        }
+                        return Some(());
+                    }
+                }
                 if name == "v_cvt_u32_f32" {
                     let x = self.operand_f(inst, v.src.first()?)?;
                     let r = self.ir(Op::FToI { signed: false }, Scalar::I32, vec![x], uni);
@@ -336,6 +359,24 @@ impl B<'_> {
                     Some(Operand::Scalar { code, dwords: 1 }) => inst.write(Reg::S(*code))?,
                     _ => return None,
                 };
+                if name == "s_mov_b32"
+                    && let Some(Operand::Scalar { code, dwords: 1 }) = src.first()
+                    && *code != NULL
+                    && let Some(sv) = inst.read(Reg::S(*code))
+                {
+                    let x = match self.prim.get(&sv) {
+                        Some(&x) => x,
+                        None => (self.ival(sv), false),
+                    };
+                    self.prim.insert(dst, x);
+                    if let Some(&y) = self.fview.get(&sv) {
+                        self.fview.insert(dst, y);
+                    }
+                    if let Some(&y) = self.iview.get(&sv) {
+                        self.iview.insert(dst, y);
+                    }
+                    return Some(());
+                }
                 let r = if name == "s_movk_i32" {
                     self.d.konst(Scalar::I32, u64::from(imm.unwrap_or(0) as i16 as i32 as u32))
                 } else {
