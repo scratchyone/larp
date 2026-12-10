@@ -49,6 +49,9 @@ pub struct Replayed {
     pub guards: usize,
     /// Effect arguments written differently, proven equal as regions.
     pub regions: usize,
+    /// Rewrite sites proven equal as regions (the candidate's then stands
+    /// for the reference's).
+    pub sites: usize,
     /// Solver queries that took.
     pub queries: usize,
 }
@@ -190,6 +193,82 @@ impl Graph {
         }
         format!(" : {} vs {}", show(ka), show(kb))
     }
+    /// Where two nodes first differ in structure, walking every differing
+    /// operand: the rewrite sites (reference node, candidate node).
+    fn sites(&self, a: u32, b: u32, out: &mut Vec<(u32, u32)>, seen: &mut std::collections::HashSet<(u32, u32)>, depth: u32) {
+        if a == b || !seen.insert((a, b)) {
+            return;
+        }
+        let (ka, kb) = (&self.defs[a as usize], &self.defs[b as usize]);
+        if depth > 0 {
+            match (ka, kb) {
+                (Key::Op(o, t, xs), Key::Op(p, u, ys)) if o == p && t == u && xs.len() == ys.len() => {
+                    for (&x, &y) in xs.iter().zip(ys) {
+                        self.sites(x, y, out, seen, depth - 1);
+                    }
+                    return;
+                }
+                (Key::Mux(xs), Key::Mux(ys)) if xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| x.1 == y.1) => {
+                    for (x, y) in xs.iter().zip(ys) {
+                        self.sites(x.0, y.0, out, seen, depth - 1);
+                    }
+                    return;
+                }
+                (Key::Bool(x), Key::Bool(y)) => {
+                    let (x, y) = (*x, *y);
+                    let before = out.len();
+                    self.atom_sites(x, y, out, seen, depth - 1);
+                    if out.len() > before {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push((a, b));
+    }
+
+    fn support(&self, f: u32) -> std::collections::BTreeSet<u32> {
+        let mut seen = std::collections::HashSet::new();
+        let mut st = vec![f];
+        let mut vars = std::collections::BTreeSet::new();
+        while let Some(x) = st.pop() {
+            if x <= T || !seen.insert(x) {
+                continue;
+            }
+            let (v, lo, hi) = self.bdd.nodes[x as usize];
+            vars.insert(v);
+            st.push(lo);
+            st.push(hi);
+        }
+        vars
+    }
+
+    /// Sites under two boolean functions: each atom only one side has is
+    /// paired with an atom of the same operation only the other has, the
+    /// one sharing most operands.
+    fn atom_sites(&self, x: u32, y: u32, out: &mut Vec<(u32, u32)>, seen: &mut std::collections::HashSet<(u32, u32)>, depth: u32) {
+        let (sx, sy) = (self.support(x), self.support(y));
+        let node_of: HashMap<u32, u32> = self.atoms.iter().map(|(&n, &v)| (v, n)).collect();
+        let only_y: Vec<u32> = sy.difference(&sx).filter_map(|v| node_of.get(v).copied()).collect();
+        for v in sx.difference(&sy) {
+            let Some(&na) = node_of.get(v) else { continue };
+            let Key::Op(o, t, xs) = &self.defs[na as usize] else { continue };
+            let best = only_y
+                .iter()
+                .filter_map(|&nb| match &self.defs[nb as usize] {
+                    Key::Op(p, u, ys) if p == o && u == t && ys.len() == xs.len() => {
+                        Some((xs.iter().zip(ys).filter(|(a, b)| a == b).count(), nb))
+                    }
+                    _ => None,
+                })
+                .max();
+            if let Some((_, nb)) = best {
+                self.sites(na, nb, out, seen, depth);
+            }
+        }
+    }
+
     /// The atoms one guard depends on and the other does not (for reasons).
     fn support_diff(&self, a: u32, b: u32) -> String {
         let sup = |f: u32| {
@@ -852,7 +931,7 @@ struct Trace {
     vals: HashMap<u32, u32>,
 }
 
-fn run(g: &mut Graph, m: &Module, expect: Option<&[Ev]>) -> Result<Trace, String> {
+fn run(g: &mut Graph, m: &Module, expect: Option<&[Ev]>, subst: &HashMap<u32, u32>) -> Result<Trace, String> {
     let order = topo(m)?;
     let mut s = Side {
         m,
@@ -895,10 +974,12 @@ fn run(g: &mut Graph, m: &Module, expect: Option<&[Ev]>) -> Result<Trace, String
             } else {
                 g.mux(entries)?
             };
+            let n = subst.get(&i).copied().unwrap_or(n);
             s.vals.insert(i, n);
         }
         for &i in &blk.body {
             let n = s.inst(g, i, reach)?;
+            let n = subst.get(&i).copied().unwrap_or(n);
             s.vals.insert(i, n);
         }
         let mut add = |to: usize, gd: u32, g: &mut Graph| -> Result<(), String> {
@@ -940,7 +1021,7 @@ fn operands(m: &Module, i: u32) -> Vec<V> {
 /// The regions of arguments written differently: each root pair's
 /// instructions down to the first values the replay already showed equal
 /// (the same node on both sides), which become the leaves.
-fn regions(r: &Module, rt: &Trace, x: &Module, xt: &Trace) -> Result<Vec<super::smt::Region>, String> {
+fn regions(r: &Module, rt: &Trace, x: &Module, xt: &Trace, roots: &[(V, V)]) -> Result<Vec<super::smt::Region>, String> {
     let rep = |vals: &HashMap<u32, u32>| -> HashMap<u32, u32> {
         let mut out: HashMap<u32, u32> = HashMap::new();
         for (&i, &n) in vals {
@@ -951,7 +1032,7 @@ fn regions(r: &Module, rt: &Trace, x: &Module, xt: &Trace) -> Result<Vec<super::
     };
     let (rep_r, rep_x) = (rep(&rt.vals), rep(&xt.vals));
     let mut out = Vec::new();
-    for &(a, b) in &xt.regions {
+    for &(a, b) in roots {
         let (V::Inst(p), V::Inst(q)) = (a, b) else { return Err("an argument written differently is a constant".into()) };
         let mut leaves = std::collections::BTreeSet::new();
         for (m, root, vals, other, side) in [(r, p, &rt.vals, &rep_x, 0), (x, q, &xt.vals, &rep_r, 1)] {
@@ -984,53 +1065,125 @@ fn regions(r: &Module, rt: &Trace, x: &Module, xt: &Trace) -> Result<Vec<super::
 /// make the same effect trace for every input, `Err` with the first
 /// difference or what is outside the replay.
 pub(crate) fn replay(reference: &Module, candidate: &Module, timeout_ms: u64) -> Result<Replayed, String> {
-    let mut g = Graph { keys: HashMap::new(), defs: Vec::new(), bdd: Bdd::new(), atoms: HashMap::new(), tys: HashMap::new(), fresh: 0 };
-    let rt = run(&mut g, reference, None).map_err(|e| format!("reference: {e}"))?;
-    let xt = run(&mut g, candidate, Some(&rt.events)).map_err(|e| format!("candidate: {e}"))?;
-    let (re, rl, xe, xl, obligations) = (&rt.events, &rt.lanes, &xt.events, &xt.lanes, &xt.guards);
-    if rl != xl {
-        let k = rl.iter().zip(xl.iter()).take_while(|(a, b)| a == b).count();
-        return Err(format!("wave operations differ at {k} ({} against {})", rl.len(), xl.len()));
-    }
-    for (k, (a, b)) in re.iter().zip(xe.iter()).enumerate() {
-        if a.what != b.what {
-            return Err(format!("effect {k}: {} against {}", a.what, b.what));
+    // candidate instruction -> reference instruction, each pair proven equal
+    // as a region before it is used
+    let mut subst: HashMap<u32, u32> = HashMap::new();
+    let mut queries = 0;
+    let mut sites_proven = 0;
+    for round in 0..=MAX_ROUNDS {
+        let mut g = Graph { keys: HashMap::new(), defs: Vec::new(), bdd: Bdd::new(), atoms: HashMap::new(), tys: HashMap::new(), fresh: 0 };
+        let rt = run(&mut g, reference, None, &HashMap::new()).map_err(|e| format!("reference: {e}"))?;
+        let by_node: HashMap<u32, u32> = subst.iter().filter_map(|(&q, &p)| rt.vals.get(&p).map(|&n| (q, n))).collect();
+        let xt = run(&mut g, candidate, Some(&rt.events), &by_node).map_err(|e| format!("candidate: {e}"))?;
+        let (re, rl, xe, xl, obligations) = (&rt.events, &rt.lanes, &xt.events, &xt.lanes, &xt.guards);
+        if rl != xl {
+            let k = rl.iter().zip(xl.iter()).take_while(|(a, b)| a == b).count();
+            return Err(format!("wave operations differ at {k} ({} against {})", rl.len(), xl.len()));
         }
-        if a.guard != b.guard {
-            return Err(format!("effect {k} ({}): guards differ{}", a.what, g.support_diff(a.guard, b.guard)));
-        }
-        if a.args != b.args {
-            let j = a.args.iter().zip(&b.args).take_while(|(x, y)| x == y).count();
-            return Err(format!("effect {k} ({}): argument {j} differs{}", a.what, g.diverge(a.args[j], b.args[j], 12)));
-        }
-    }
-    if re.len() != xe.len() {
-        return Err(format!("{} effects against {}", re.len(), xe.len()));
-    }
-    let mut out = Replayed {
-        effects: re.len(),
-        nodes: g.defs.len(),
-        bdd_nodes: g.bdd.nodes.len(),
-        guards: obligations.len(),
-        regions: xt.regions.len(),
-        queries: 0,
-    };
-    if !obligations.is_empty() {
-        out.queries = g.prove_guards(obligations, timeout_ms)?;
-    }
-    if !xt.regions.is_empty() {
-        let regions = regions(reference, &rt, candidate, &xt)?;
-        for den in super::smt::DENORMS {
-            let q = super::smt::region_query_aligned(reference, candidate, &regions, den).map_err(|e| format!("regions: {e}"))?;
-            out.queries += 1;
-            match super::smt::solve(&q, timeout_ms) {
-                super::smt::Smt::Equal => {}
-                other => return Err(format!("arguments written differently not proven equal ({den:?}): {other:?}")),
+        for (k, (a, b)) in re.iter().zip(xe.iter()).enumerate() {
+            if a.what != b.what {
+                return Err(format!("effect {k}: {} against {}", a.what, b.what));
+            }
+            if a.guard != b.guard {
+                return Err(format!("effect {k} ({}): guards differ{}", a.what, g.support_diff(a.guard, b.guard)));
+            }
+            if a.args != b.args {
+                let j = a.args.iter().zip(&b.args).take_while(|(x, y)| x == y).count();
+                return Err(format!("effect {k} ({}): argument {j} differs{}", a.what, g.diverge(a.args[j], b.args[j], 12)));
             }
         }
+        if re.len() != xe.len() {
+            return Err(format!("{} effects against {}", re.len(), xe.len()));
+        }
+        let mut out = Replayed {
+            effects: re.len(),
+            nodes: g.defs.len(),
+            bdd_nodes: g.bdd.nodes.len(),
+            guards: obligations.len(),
+            regions: xt.regions.len(),
+            sites: sites_proven,
+            queries,
+        };
+        if obligations.is_empty() && xt.regions.is_empty() {
+            return Ok(out);
+        }
+        // Rewrite sites under what still differs: proven as regions, then the
+        // candidate's site stands for the reference's and the replay reruns.
+        if round < MAX_ROUNDS {
+            let mut found = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for &(gr, gx) in obligations {
+                g.atom_sites(gr, gx, &mut found, &mut seen, 64);
+            }
+            for &(a, b) in &xt.regions {
+                let (V::Inst(p), V::Inst(q)) = (a, b) else { continue };
+                if let (Some(&na), Some(&nb)) = (rt.vals.get(&p), xt.vals.get(&q)) {
+                    g.sites(na, nb, &mut found, &mut seen, 64);
+                }
+            }
+            let rep = |vals: &HashMap<u32, u32>| -> HashMap<u32, u32> {
+                let mut out: HashMap<u32, u32> = HashMap::new();
+                for (&i, &n) in vals {
+                    let e = out.entry(n).or_insert(i);
+                    *e = (*e).min(i);
+                }
+                out
+            };
+            let (rep_r, rep_x) = (rep(&rt.vals), rep(&xt.vals));
+            let roots: Vec<(V, V)> = found
+                .iter()
+                .filter_map(|&(na, nb)| Some((rep_r.get(&na).copied()?, rep_x.get(&nb).copied()?)))
+                .filter(|(_, q)| !subst.contains_key(q))
+                .map(|(p, q)| (V::Inst(p), V::Inst(q)))
+                .collect();
+            if !roots.is_empty()
+                && let Ok(regions) = regions(reference, &rt, candidate, &xt, &roots)
+            {
+                let mut ok = true;
+                for den in super::smt::DENORMS {
+                    let Ok(q) = super::smt::region_query_aligned(reference, candidate, &regions, den) else {
+                        ok = false;
+                        break;
+                    };
+                    queries += 1;
+                    if super::smt::solve(&q, timeout_ms) != super::smt::Smt::Equal {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    for (p, q) in roots {
+                        if let (V::Inst(p), V::Inst(q)) = (p, q) {
+                            subst.insert(q, p);
+                            sites_proven += 1;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        // no (provable) sites: what differs is proven as it stands
+        if !obligations.is_empty() {
+            out.queries += g.prove_guards(obligations, timeout_ms)?;
+        }
+        if !xt.regions.is_empty() {
+            let regions = regions(reference, &rt, candidate, &xt, &xt.regions)?;
+            for den in super::smt::DENORMS {
+                let q = super::smt::region_query_aligned(reference, candidate, &regions, den).map_err(|e| format!("regions: {e}"))?;
+                out.queries += 1;
+                match super::smt::solve(&q, timeout_ms) {
+                    super::smt::Smt::Equal => {}
+                    other => return Err(format!("arguments written differently not proven equal ({den:?}): {other:?}")),
+                }
+            }
+        }
+        return Ok(out);
     }
-    Ok(out)
+    unreachable!()
 }
+
+/// Rounds of rewrite sites a replay proves before it gives up on them.
+const MAX_ROUNDS: usize = 6;
 
 #[cfg(feature = "decomp")]
 impl super::check_bridge::Kept {

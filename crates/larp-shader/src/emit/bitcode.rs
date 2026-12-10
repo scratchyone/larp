@@ -28,6 +28,8 @@ pub(crate) mod ll;
 #[cfg(test)]
 mod check_tests;
 #[cfg(test)]
+mod cert_tests;
+#[cfg(test)]
 mod cfg_tests;
 #[cfg(test)]
 mod hoist_tests;
