@@ -468,11 +468,9 @@ pub struct HashSink {
 
 impl Sink for HashSink {
     fn put(&mut self, key: &Key, meta: &[u8], bytes: &[u8]) -> anyhow::Result<()> {
-        let previous = self.hashes.insert(
-            *key,
-            (bytes.len() as u64, *blake3::hash(bytes).as_bytes(), *blake3::hash(meta).as_bytes()),
-        );
-        anyhow::ensure!(previous.is_none(), "card oracle: two pieces under one key {key:?}");
+        anyhow::ensure!(!self.hashes.contains_key(key), "card oracle: two pieces under one key {key:?}");
+        self.hashes
+            .insert(*key, (bytes.len() as u64, *blake3::hash(bytes).as_bytes(), *blake3::hash(meta).as_bytes()));
         Ok(())
     }
 }
