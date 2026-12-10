@@ -719,3 +719,90 @@ fn axioms_text_instantiates_every_application() {
     let all = trans::axioms_forall_text();
     assert_eq!(all.matches("(assert (forall").count(), 14);
 }
+
+// ---------------------------------------------------------------------------
+// Proofs through the external solver (skipped without one), using the axioms.
+
+fn solver_ok() -> bool {
+    let s = std::env::var("RDNA2_SEM_SOLVER").unwrap_or_else(|_| "bitwuzla".into());
+    let p = s.split_whitespace().next().unwrap().to_string();
+    std::process::Command::new(p).arg("--version").output().is_ok()
+}
+
+/// The axioms of every transcendental application inside `t`, as assumptions.
+fn axiom_terms(t: &S) -> Vec<S> {
+    use rdna2_sem::bv::Node;
+    let mut out = Vec::new();
+    let mut stack = vec![t.clone()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(t) = stack.pop() {
+        if !seen.insert(t.clone()) {
+            continue;
+        }
+        match t.node() {
+            Node::Var(_) | Node::Lit(_) => {}
+            Node::Bin(_, a, b) | Node::Cmp(_, a, b) | Node::Concat(a, b) => stack.extend([a.clone(), b.clone()]),
+            Node::Not(a) | Node::Extract(_, _, a) => stack.push(a.clone()),
+            Node::Ite(c, a, b) => stack.extend([c.clone(), a.clone(), b.clone()]),
+            Node::Uf(n, args) => {
+                stack.extend(args.iter().cloned());
+                out.extend(trans::axioms(n, &args[0], &t).into_iter().map(|(_, a)| a));
+            }
+        }
+    }
+    out
+}
+
+fn lane_s(name: &str, mode: &S, x: &S) -> S {
+    (ops::find(name).unwrap().s)(&LaneIn { mode: mode.clone(), src: vec![x.clone()] }).d.unwrap()
+}
+
+#[test]
+fn prove_with_axioms() {
+    use rdna2_sem::bv::Bv;
+    use rdna2_sem::fp;
+    use rdna2_sem::prove::{Verdict, equiv};
+    if !solver_ok() {
+        eprintln!("no solver: skipped");
+        return;
+    }
+    bv::reset_terms();
+    let mode = S::var("mode", 32);
+    let x = S::var("x", 32);
+    // v_sqrt_f32 of a non-negative number is never a NaN.
+    let r = lane_s("v_sqrt_f32", &mode, &x);
+    let mut assume = axiom_terms(&r);
+    assume.push(fp::sign(F32, &x).not());
+    assume.push(fp::is_nan(F32, &x).not());
+    assert_eq!(equiv(&fp::is_nan(F32, &r), &S::f(), &assume), Verdict::Proven, "sqrt not NaN");
+    // ... and without the axioms the solver cannot know it.
+    let bare = vec![fp::sign(F32, &x).not(), fp::is_nan(F32, &x).not()];
+    assert!(matches!(equiv(&fp::is_nan(F32, &r), &S::f(), &bare), Verdict::Differs(_)));
+    // |v_sin_f32(x)| <= 1 for every finite x and MODE.
+    let s = lane_s("v_sin_f32", &mode, &x);
+    let mut assume = axiom_terms(&s);
+    assume.push(fp::abs(F32, &x).ult(&S::lit(32, F32.inf())));
+    let c = rdna2_sem::fp::Ctl::<S>::ieee();
+    let (lt, eq, _) = fp::compare(F32, &fp::abs(F32, &s), &S::lit(32, 0x3f80_0000), &c);
+    assert_eq!(equiv(&lt.bor(&eq), &S::t(), &assume), Verdict::Proven, "|sin| <= 1");
+    // v_exp_f32 of an integer k in [0, 100] is exactly 2^k.
+    let k = S::var("k", 32);
+    let xk = fp::from_int(F32, &k, false, &c);
+    let e = lane_s("v_exp_f32", &mode, &xk);
+    let mut assume = axiom_terms(&e);
+    assume.push(k.ule(&S::lit(32, 100)));
+    let want = k.addi(127).shli(23);
+    assert_eq!(equiv(&e, &want, &assume), Verdict::Proven, "exp2(k) = 2^k");
+    // v_rcp_f32(2x) = v_rcp_f32(x) / 2 while both are normal: the measured
+    // exponent structure (with the axiom keeping the mantissa function in (1/2, 1]).
+    let r1 = lane_s("v_rcp_f32", &mode, &x);
+    let x2 = x.addi(1 << 23);
+    let r2 = lane_s("v_rcp_f32", &mode, &x2);
+    let mut assume = axiom_terms(&r1);
+    assume.extend([
+        fp::sign(F32, &x).not(),
+        x.uge(&S::lit(32, 0x0080_0000)),
+        x.ult(&S::lit(32, 0x7e00_0000)),
+    ]);
+    assert_eq!(equiv(&r2, &r1.subi(1 << 23), &assume), Verdict::Proven, "rcp(2x) = rcp(x)/2");
+}
