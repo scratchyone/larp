@@ -13,7 +13,8 @@
     {
       "name": "cndmask-2095",
       "library": "C:\\larp\\scratch\\oracle\\library",  // every sub-folder holding calls.bin is a capture
-      "captures": [],                                    // optional: capture folders instead of / besides it
+      "captures": [],                                    // optional: capture folders (or {"path","frames","env","trim"})
+      "golden": "C:\\larp\\scratch\\oracle\\golden",      // optional: the base plays' cache (default <library>\.golden)
       "stub": "C:\\larp\\bin-unified\\larp.exe",
       "tier": "fix",                                     // exact | perceptual | fix (see oracle.py)
       "frames": "",                                      // optional --frames for every capture
@@ -28,7 +29,8 @@
       "maps": true,               // heatmaps beside the verdict (game-derived: stays on windy)
       "out": "C:\\larp\\scratch\\oracle\\runs"
     }
-  A capture folder may hold oracle.json with its own "frames", "env" and "trim" (LARP_REPLAY_TRIM=1).
+  A capture's own "frames", "env" and "trim" (LARP_REPLAY_TRIM=1) come from its "captures" entry, else
+  from oracle.json in its folder.
 
   Per capture: the base plays twice (determinism) unless the golden cache already holds those two
   plays for this base DLL + env + frames (<library>\.golden\<capture>\<key>); the candidate plays
@@ -68,16 +70,21 @@ $maps = [bool](Get-Field $m 'maps' $true)
 if ($tier -notin @('exact', 'perceptual', 'fix')) { Fail "tier is exact, perceptual or fix, not '$tier'" }
 if (-not $stub -or -not (Test-Path -LiteralPath $stub -PathType Leaf)) { Fail "stub larp.exe '$stub' not found" }
 $captures = @()
+$capCfg = @{}
 if ($library) {
     if (-not (Test-Path -LiteralPath $library -PathType Container)) { Fail "library '$library' not found" }
     $captures += @(Get-ChildItem -LiteralPath $library -Directory | Where-Object { $_.Name -ne '.golden' -and (Test-Path -LiteralPath (Join-Path $_.FullName 'calls.bin')) } | ForEach-Object { $_.FullName })
 }
 foreach ($c in @(Get-Field $m 'captures' @())) {
+    $cfgEntry = $null
+    if ($c -isnot [string]) { $cfgEntry = $c; $c = [string](Get-Field $c 'path' '') }
     $c = ([string]$c).TrimEnd('\', '/')
     if (-not (Test-Path -LiteralPath (Join-Path $c 'calls.bin') -PathType Leaf)) { Fail "capture '$c' has no calls.bin" }
     $captures += $c
+    if ($cfgEntry) { $capCfg[$c] = $cfgEntry }
 }
 $captures = @($captures | Sort-Object -Unique)
+$goldenRoot = [string](Get-Field $m 'golden' '')
 if ($captures.Count -eq 0) { Fail 'no captures (library sub-folders with calls.bin, or "captures")' }
 $why = Test-Stop
 if ($why) { Fail $why }
@@ -161,7 +168,8 @@ foreach ($capture in $captures) {
     New-Item -ItemType Directory -Force -Path $cout | Out-Null
     $cm = $null
     $cfg = Join-Path $capture 'oracle.json'
-    if (Test-Path -LiteralPath $cfg) { $cm = Get-Content -LiteralPath $cfg -Raw | ConvertFrom-Json }
+    if ($capCfg.ContainsKey($capture)) { $cm = $capCfg[$capture] }
+    elseif (Test-Path -LiteralPath $cfg) { $cm = Get-Content -LiteralPath $cfg -Raw | ConvertFrom-Json }
     $frames = [string](Get-Field $cm 'frames' $framesAll)
     $capEnv = Get-EnvMap (Get-Field $cm 'env' $null)
     if ([bool](Get-Field $cm 'trim' $false)) { $capEnv['LARP_REPLAY_TRIM'] = '1' }
@@ -172,7 +180,9 @@ foreach ($capture in $captures) {
     $pairs = @($builds['base'].env.GetEnumerator()) + @($capEnv.GetEnumerator()) | ForEach-Object { "$($_.Key)=$($_.Value)" }
     $keyText = $builds['base'].dll_sha256 + '|' + ($pairs -join ';') + '|' + $frames
     $key = ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($keyText))) -replace '-', '').Substring(0, 16).ToLowerInvariant()
-    $gold = Join-Path (Join-Path (Join-Path (Split-Path -Parent $capture) '.golden') $cname) $key
+    $groot = $goldenRoot
+    if (-not $groot) { $groot = Join-Path (Split-Path -Parent $capture) '.golden' }
+    $gold = Join-Path (Join-Path $groot $cname) $key
     $g1, $g2 = (Join-Path $gold 'r1'), (Join-Path $gold 'r2')
     if ((Test-Path -LiteralPath (Join-Path $gold 'done')) -and (Test-Path -LiteralPath $g1) -and (Test-Path -LiteralPath $g2)) {
         Write-Host "golden ${cname}: kept ($gold)"

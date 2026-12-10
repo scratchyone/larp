@@ -125,7 +125,13 @@ class OraclePs(unittest.TestCase):
         self.assertEqual(sorted({pl["build"] for pl in runs["plays"]}), ["candidate"])
 
     def test_the_same_build_is_exact(self):
-        p, out = self.run_oracle(cand="base")
+        cap = os.path.join(self.root, "elsewhere", "capC")
+        os.makedirs(cap)
+        open(os.path.join(cap, "calls.bin"), "w").close()
+        gold = os.path.join(self.root, "gold")
+        p, out = self.run_oracle(cand="base", captures=[{"path": cap, "frames": "0:3"}], golden=gold)
+        self.assertTrue(os.path.isdir(os.path.join(gold, "capC")), p.stdout)
+        self.assertIn("capC", open(os.path.join(out, "summary.md")).read())
         last = p.stdout.strip().splitlines()[-1]
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertTrue(last.startswith("DONE ") and "EXACT" in last, last)
