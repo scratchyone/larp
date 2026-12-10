@@ -10074,13 +10074,13 @@ impl Module {
                         // Cross-lane value reads forward the exact float bits.
                         ("dx.op.waveReadLaneAt.f32", Some(117))
                         | ("dx.op.waveReadLaneFirst.f32", Some(118))
-                            if guarded_fuse && args.len() >= 2 =>
+                            if bit_alg && guarded_fuse && args.len() >= 2 =>
                         {
                             (false, args[1] == V::Inst(target) && nz[user as usize])
                         }
                         ("dx.op.quadReadLaneAt.f32", Some(122))
                         | ("dx.op.quadOp.f32", Some(123))
-                            if mesh_pso_opt && args.len() >= 2 =>
+                            if bit_alg && mesh_pso_opt && args.len() >= 2 =>
                         {
                             (false, args[1] == V::Inst(target) && nz[user as usize])
                         }
