@@ -138,7 +138,7 @@ fn anyps5_wave_vectors() {
         match wave::run_ext(&mut w, &bytes, 0x4000, 100_000, &mut mem) {
             Ok(_) => {}
             // an opcode of a family not merged into this tree yet
-            Err(wave::RunError::Unsupported { why, .. }) if wave::find_op(&why.0).is_none() && why.0.starts_with("v_") || why.0.starts_with("s_") && wave::find_op(&why.0).is_none() => {
+            Err(wave::RunError::Unsupported { why, .. }) if wave::find_op(&why.0).is_none() && (why.0.starts_with("v_") || why.0.starts_with("s_")) => {
                 println!("{label}: skipped, {} not registered", why.0);
                 skipped += 1;
                 continue;
