@@ -404,10 +404,25 @@ static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure and the refusal count at its last step.
 static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
 
+/// Whether the streaming pressure steps at all (`LARP_STREAM_PRESSURE=1`,
+/// opt-in): off, its level stays 0 and streamed textures keep the title's
+/// own choice (or the player's texture detail).
+fn pressure_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_STREAM_PRESSURE");
+        tracing::info!(on, "streaming pressure (LARP_STREAM_PRESSURE, opt-in)");
+        on
+    })
+}
+
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
-/// nothing.
+/// nothing, and nothing steps unless [`pressure_on`].
 pub(crate) fn pressure_tick(frame: u64) {
+    if !pressure_on() {
+        return;
+    }
     let last = PRESSURE_FRAME.load(Relaxed);
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
