@@ -107,17 +107,26 @@ impl Module {
         }
     }
 
-    /// [`MS_PS_REMAT`](super::MS_PS_REMAT): see the module notes.
+    /// [`MS_PS_REMAT`](super::MS_PS_REMAT): see the module notes. Where a
+    /// value made again still lives in its own block beside a leaf kept live
+    /// for it, the rounds can hold one more value at a point than before:
+    /// the module is then left as it was.
     pub(super) fn remat_cheap_values(&mut self) -> bool {
         if self.blocks.len() <= 1 {
             return false;
         }
+        let before = self.clone();
+        let peak = self.max_live_values();
         let mut any = false;
         for _ in 0..ROUNDS {
             if !self.remat_round() {
                 break;
             }
             any = true;
+        }
+        if any && self.max_live_values() > peak {
+            *self = before;
+            return false;
         }
         any
     }
@@ -429,6 +438,12 @@ impl Module {
     /// at any point of the program.
     #[cfg(test)]
     pub(crate) fn max_live_for_tests(&self) -> usize {
+        self.max_live_values()
+    }
+
+    /// The most values (of integer and float types but `i1`) live at once
+    /// at any point of the program.
+    fn max_live_values(&self) -> usize {
         let (_, _, _, order, _) = self.natural_loops();
         let mut placed = vec![usize::MAX; self.insts.len()];
         for &b in &order {
