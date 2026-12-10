@@ -65,6 +65,21 @@ add("lmul_selop_bad", 2, "return U(A * select(or(A == 0.0f, B == 0.0f), 0.0f, B)
 add("lmul_noguard_bad", 2, "return U(A * B);", G, control=True,
     note="CONTROL: the plain product (0*inf = NaN, -0 results)")
 
+# legacy multiply by a constant (HOME-3147, LARP_LMUL_KFMA): larp's clean-up leaves
+# select(a == 0, +0, a*k) for a normal constant k; for |k| >= 1 the claim is that
+# mad(a, k, +0) and a*k + 0 are the same function, fused or not (proof: rdna2-sem
+# examples/lmul_kfma.rs). k = 0.5 is the |k| < 1 case, where only a fused mad is exact.
+for kn, kv in [("2", "2.0f"), ("m3", "-3.0f"), ("1p5", "1.5f"), ("big", "65536.0f"), ("h", "0.5f")]:
+    G = f"legacy_mul_k{kn}"
+    add(f"lmulk{kn}_larp", 1, f"float m = A * {kv}; return U(select(A == 0.0f, 0.0f, m));", G,
+        note=f"larp after clean-up, k = {kv}")
+    add(f"lmulk{kn}_mad", 1, f"return U(mad(A, {kv}, 0.0f));", G,
+        note="dx.op.FMad(a, k, +0): the LARP_LMUL_KFMA form")
+    add(f"lmulk{kn}_add", 1, f"return U(A * {kv} + 0.0f);", G,
+        note="unfused a*k + 0 (inexact for |k| < 1 on a flushing host)" if kn == "h" else "unfused a*k + 0")
+    add(f"lmulk{kn}_plain_bad", 1, f"return U(A * {kv});", G, control=True,
+        note="CONTROL: the plain product (-0 for a = -0)")
+
 # legacy mad: larp lowers v_mad_legacy / v_mac_legacy as legacy_mul then fadd
 G = "legacy_mad"
 add("lmad_larp", 3, "float m = A * B; float l = select(or(A == 0.0f, B == 0.0f), 0.0f, m); return U(l + C);", G,
