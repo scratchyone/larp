@@ -142,7 +142,7 @@ fn alu_program() -> Function {
     let half = b.kf(0.5);
     let m = b.op(Op::MulLegacy, Ty::F32, &[f, half]);
     let n = b.op(Op::FNeg, Ty::F32, &[m]);
-    let med = b.op(Op::FMed3 { ieee: true }, Ty::F32, &[n, half, f]);
+    let med = b.op(Op::FMad, Ty::F32, &[n, half, f]);
     let r = b.op(Op::FRound(Round::Down), Ty::F32, &[med]);
     let i = b.op(Op::FToI { signed: true }, Ty::I32, &[r]);
     let v = b.f.new_var(Ty::I32, VarKind::Flag);
@@ -263,6 +263,7 @@ fn midir_passes_run_on_the_emitted_body() {
     let c = reference_container();
     let reference = larp_shader::emit::translate(&c).unwrap();
     for mode in [larp_midir::Mode::Size, larp_midir::Mode::Auto] {
+        // (no reference lowering here: NoEnv; ISA ops use their exact native forms)
         let cand = candidate_alu(&c, alu_program(), At::AfterCleanUp, Some(mode)).expect("candidate");
         assert_eq!(cand.opt_refused, None, "{mode:?}");
         assert_eq!(cand.verified, Ok(()), "{mode:?}");

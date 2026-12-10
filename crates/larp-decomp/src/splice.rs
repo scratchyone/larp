@@ -262,6 +262,11 @@ impl SpliceEnv {
                 return Err(EmitError::Env(format!("{} without an origin", op_name(&inst.op))));
             }
             let calls = self.effects_of((inst.origin.block, inst.origin.inst));
+            // A message or fence the reference lowered to nothing (`s_sendmsg` of a done or
+            // dealloc message, a cache invalidate): nothing here either.
+            if calls.is_empty() && matches!(inst.op, Op::Message { .. } | Op::Fence(_)) {
+                return Ok(Vec::new());
+            }
             if calls.is_empty() {
                 return Err(EmitError::Env(format!("{}: no reference effect", op_name(&inst.op))));
             }
