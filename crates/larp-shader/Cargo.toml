@@ -42,6 +42,8 @@ diagnostics = []
 # (`emit::decomp_bridge`: a plain-data copy of the lowered module and a way to put
 # rewritten code back, only while a hook is installed). Off: no change.
 decomp = []
+# larp-midir's name for the same door (`emit::midir_bridge`).
+midir = ["decomp"]
 
 [lints]
 workspace = true

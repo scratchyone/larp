@@ -488,3 +488,15 @@ pub(crate) fn after(m: &mut Module) -> bool {
         }
     })
 }
+
+/// A pass over the cleaned-up module behind a bridge: whether it changed
+/// the module. It leaves the module whole either way.
+pub type Pass = fn(&mut Bridge<'_>) -> bool;
+
+static PRESSURE: std::sync::OnceLock<Pass> = std::sync::OnceLock::new();
+
+/// Registers the pass larp-midir's `install` names (kept for its API; nothing in the
+/// translation runs it on this branch).
+pub fn register_pressure(pass: Pass) {
+    let _ = PRESSURE.set(pass);
+}

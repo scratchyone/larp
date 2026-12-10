@@ -1,0 +1,17 @@
+[package]
+name = "larp-midir"
+description = "A NIR-style mid-level structured vector IR between larp-shader's lowering and its DXIL / SPIR-V outputs (research prototype)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-shader = { workspace = true, features = ["midir"] }
+
+[dev-dependencies]
+blake3.workspace = true
+
+[lints]
+workspace = true
