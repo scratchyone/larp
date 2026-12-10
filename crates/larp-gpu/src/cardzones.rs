@@ -610,7 +610,7 @@ impl OwnerLanded {
                 return;
             }
         }
-        marked(list, &self.zones, key(name), None, Cow::Borrowed(name));
+        marked(list, &self.zones, key(name), None, Cow::Borrowed(name), || None);
     }
 
     /// Before work of another kind is recorded into `list`: a mark under
@@ -633,7 +633,7 @@ impl OwnerLanded {
             FULL.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        marked(list, &self.zones, key, None, Cow::Borrowed(name));
+        marked(list, &self.zones, key, None, Cow::Borrowed(name), || None);
     }
 
     /// Before `list` is closed and sent to the graphics queue, behind
@@ -662,7 +662,7 @@ impl OwnerLanded {
         if !times() {
             return;
         }
-        landed_on(crate::queues::GRAPHICS, &self.zones, self.sent);
+        landed_on(crate::queues::GRAPHICS, &self.zones, self.sent, "frame generation");
         self.zones.reset();
     }
 }

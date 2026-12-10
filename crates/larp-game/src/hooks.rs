@@ -1273,31 +1273,6 @@ pub struct SpatialAudioInit {
     pub force_stereo_rva: usize,
 }
 
-/// The title's spatial audio endpoint initializer (`title+0x1E7_F580` on
-/// 1.0.2.1), called from `aud_engine_init_devices_q` (`title+0x43A_EA20`)
-/// with the selected `IMMDevice*`.
-///
-/// Inside `0x1E7_F580`, the title runs:
-/// 1. `IMMDevice::Activate(IID_ISpatialAudioClient)`
-/// 2. `ISpatialAudioClient::GetSupportedAudioObjectFormatEnumerator`
-/// 3. `IAudioFormatEnumerator::GetCount`
-/// 4. `ISpatialAudioClient::IsAudioObjectFormatSupported`
-/// 5. `ISpatialAudioClient::ActivateSpatialAudioStream`
-///
-/// When `*force_stereo` (`title+0x9AE_A534`, `u8`, read at `0x1E7_F739` and
-/// `0x1E7_F760`) is non-zero, the initializer forces stereo format selection.
-/// Detoured by `larp_hle::spatial_fallback` to diagnose COM failures and fall
-/// back to a working spatial endpoint while [`AudioMixUnlock`] remains the
-/// last-resort deadlock guard if no endpoint supports spatial audio.
-#[derive(Debug, Clone, Copy)]
-pub struct SpatialAudioInit {
-    /// `aud_spatial_init_q(this, device, headphones, device_changed, config) -> u32`
-    /// (`rcx`, `rdx`, `r8d`, `r9d`, `[rsp+0x28]`; returns 1 on success, 0 on failure).
-    pub init: Function,
-    /// Offset in the image of the title's `u8` force-stereo flag.
-    pub force_stereo_rva: usize,
-}
-
 /// The title's fence wait and its default comparison helper.
 #[derive(Debug, Clone, Copy)]
 pub struct FenceWait {

@@ -3278,7 +3278,7 @@ fn create() -> windows::core::Result<Host> {
     unsafe {
         // The debug layer under its switch, in every build: a fault that
         // shows only at a release build's frame times is looked for there.
-        let debug = parse_opt_in_flag(std::env::var_os("LARP_D3D12_DEBUG").as_deref());
+        let debug = d3d12_debug_on();
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -3297,7 +3297,7 @@ fn create() -> windows::core::Result<Host> {
             // descriptor heap indices and the like become messages naming
             // the command instead of page faults. Without state tracking
             // (directly indexed textures are not transitioned).
-            if parse_opt_in_flag(std::env::var_os("LARP_D3D12_GBV").as_deref())
+            if d3d12_gbv_on()
                 && let Some(l) = &layer
             {
                 if let Ok(d1) = l.cast::<ID3D12Debug1>() {
@@ -4344,26 +4344,9 @@ fn record_twin_copy(
 /// without, the program of each of the title's draws and dispatches
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
-/// Parses an opt-in boolean environment variable (default off): unset, empty,
-/// or `0` / `off` / `false` / `no` (ASCII case-insensitive, trimmed) is off;
-/// any other value (such as `1`, `on`, `true`, `yes`) is on.
-pub(crate) fn parse_opt_in_flag(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| match v.to_str() {
-        Some(s) => {
-            let t = s.trim();
-            !t.is_empty()
-                && !t.eq_ignore_ascii_case("0")
-                && !t.eq_ignore_ascii_case("off")
-                && !t.eq_ignore_ascii_case("false")
-                && !t.eq_ignore_ascii_case("no")
-        }
-        None => true,
-    })
-}
-
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_opt_in_flag(std::env::var_os("LARP_D3D12_DRED").as_deref()))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DRED"))
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -4388,7 +4371,7 @@ static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// with `LARP_D3D12_DRED` on). Read once per run.
 fn timing_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_opt_in_flag(std::env::var_os("LARP_GPU_TIMING").as_deref()))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_GPU_TIMING"))
 }
 
 /// [`timing_on`] for the other modules.
@@ -4447,11 +4430,7 @@ fn aftermath_wanted() -> bool {
 
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        dred_on()
-            || aftermath_wanted()
-            || parse_opt_in_flag(std::env::var_os("LARP_NAME_OBJECTS").as_deref())
-    })
+    *ON.get_or_init(|| dred_on() || aftermath_wanted() || larp_core::switch::on("LARP_NAME_OBJECTS"))
 }
 
 /// Names a host object for such a report ([`names_on`]).
@@ -12275,7 +12254,7 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 crate::allocators::skipped_untouched();
                 crate::cardzones::discard(list);
-                crate::hudless::submitted(list.take_hudless());
+                crate::hudless::submitted(list.take_hudless(), this_submission);
             } else {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
@@ -18533,17 +18512,6 @@ mod execute_own_retirement_tests {
     }
 
     #[test]
-    fn opt_in_flag_treats_zero_off_false_no_and_empty_as_disabled() {
-        use std::ffi::OsStr;
-        for off in [None, Some(""), Some("  "), Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("No")] {
-            assert!(!parse_opt_in_flag(off.map(OsStr::new)), "{off:?} should be off");
-        }
-        for on in ["1", " 1 ", "on", "ON", "true", "yes", "force"] {
-            assert!(parse_opt_in_flag(Some(OsStr::new(on))), "{on:?} should be on");
-        }
-    }
-
-    #[test]
     fn late_most_defaults_to_640_and_clamps_overrides() {
         use crate::perf_flags::parse_late_most;
         assert_eq!(parse_late_most(None), 640);
@@ -21279,6 +21247,10 @@ pub(crate) mod pix_test_support {
         let host_list = HostList {
             list,
             list7,
+            allocator_kind: crate::allocators::DIRECT,
+            direct_deferred: Mutex::default(),
+            had_barriers: std::sync::atomic::AtomicBool::new(false),
+            last_globals: Mutex::default(),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),

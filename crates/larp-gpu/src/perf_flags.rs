@@ -175,7 +175,7 @@ pub(crate) fn opt_state_elision() -> bool {
 pub(crate) fn opt_draw_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::host::parse_opt_in_flag(std::env::var_os("LARP_OPT_DRAW_BATCH").as_deref());
+        let on = larp_core::switch::on("LARP_OPT_DRAW_BATCH");
         tracing::info!(
             on,
             "perf: coalesce consecutive same-PSO DispatchMesh/Dispatch via ExecuteIndirect (LARP_OPT_DRAW_BATCH, opt-in: device removal with it on)"

@@ -57,7 +57,6 @@
 //! The table holds offsets in the program's code and small constants read from it, as
 //! [`crate::emit`]'s rules by hash do; the comments say in words what the code does.
 
-use crate::gfx10::{Encoding, Instruction};
 use crate::ir::{EXEC, Inst, Program, Reg};
 use crate::gfx10::{Encoding, Instruction, Words};
 

@@ -131,7 +131,7 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
-        let described = graphics.as_deref().map(GraphicsState::describe);
+        let described = graphics.as_deref().map(|g| g.describe().to_owned());
         Self::new_described(shaders, graphics, described.as_deref().unwrap_or(""))
     }
 
@@ -1618,10 +1618,7 @@ pub(crate) fn feed_watchdog_at(at: usize) {
 /// says nothing the watchdog should judge.
 fn feeds_always() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        crate::host::parse_opt_in_flag(std::env::var_os("LARP_D3D12_DEBUG").as_deref())
-            && crate::host::parse_opt_in_flag(std::env::var_os("LARP_D3D12_GBV").as_deref())
-    })
+    *ON.get_or_init(crate::host::d3d12_gbv_on)
 }
 
 /// Title threads waiting in [`wait_for`] now.

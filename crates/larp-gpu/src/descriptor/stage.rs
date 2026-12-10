@@ -2304,9 +2304,6 @@ pub(crate) fn sweep() {
     if !retired.is_empty() {
         retire_all(retired);
     }
-    if !retired.is_empty() {
-        retire_all(retired);
-    }
     // Threads that make views of per-frame memory no more: their sets end.
     sweep_mines(frame);
 }

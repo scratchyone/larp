@@ -390,7 +390,7 @@ fn commit(
     let manifest = manifest(name, display, &names);
     stage_kept(
         &staged, blobs, manifest.len(),
-        |from, to| std::fs::hard_link(from, to), storage::disk_free,
+        |from, to| std::fs::hard_link(from, to), |dir| storage::disk_free(dir).unwrap_or(u64::MAX),
     )?;
     for (i, (_, source)) in blobs.iter().enumerate() {
         if let Source::Data(data) = source {
