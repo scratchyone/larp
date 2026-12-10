@@ -410,7 +410,10 @@ pub fn run(o: &Opts, arm: &Arm) -> Result<Run, String> {
             rep.put("reflex_set_options", Json::from(abi::result_name(sl::reflex_options(f, abi::REFLEX_LOW_LATENCY, o.frame_limit_us))));
         }
         if arm.fg {
-            let mut opt = abi::DlssgOptions::new(abi::DLSSG_ON);
+            let mut opt = abi::DlssgOptions::new(if arm.dynamic_fps > 0.0 { abi::DLSSG_DYNAMIC } else { abi::DLSSG_ON });
+            opt.dynamic_target_frame_rate = arm.dynamic_fps;
+            opt.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+            opt.enable_user_interface_recomposition = abi::TRUE;
             opt.num_back_buffers = 4;
             opt.mvec_depth_width = rw;
             opt.mvec_depth_height = rh;
@@ -429,6 +432,7 @@ pub fn run(o: &Opts, arm: &Arm) -> Result<Run, String> {
             rep.put("dlssg_vram_estimate_mb", Json::from(stt.estimated_vram_usage_in_bytes as f64 / 1048576.0));
             rep.put("dlssg_vsync_support_available", Json::from(stt.is_vsync_support_available != 0));
             rep.put("dlssg_max_generated", Json::from(stt.num_frames_to_generate_max));
+            rep.put("dlssg_dynamic_mfg_supported", Json::from(stt.is_dynamic_mfg_supported != 0));
         }
     }
 

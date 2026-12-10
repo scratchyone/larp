@@ -70,8 +70,13 @@ fn main() {
     say!("sl-vk-probe: sl {} dlss {} out {} frames {frames} load {load_ms} ms", o.sl_dir.display(), o.dlss_dir.display(), o.out_dir.display());
 
     use vkapp::{Arm, Upscaler};
+    let dyn_fps: f32 = get("--dynamic-fps").and_then(|v| v.parse().ok()).unwrap_or(120.0);
+    let dynamic = |(n, mut a): (&'static str, Arm), fps: f32| {
+        a.dynamic_fps = fps;
+        (n, a)
+    };
     let arm = |name: &'static str, up: Upscaler, fg: bool, qm: u32, reflex: bool| {
-        (name, Arm { upscaler: up, fg, queue_mode: qm, reflex, frames, load_ms, readback_frame: 64.min(frames - 1), hdr: true })
+        (name, Arm { upscaler: up, fg, queue_mode: qm, reflex, frames, load_ms, readback_frame: 64.min(frames - 1), hdr: true, dynamic_fps: 0.0 })
     };
     // Ordered so the cheapest questions answer first; every arm runs in its own
     // device/instance/slInit (Streamline allows one init per process, so each
@@ -84,6 +89,8 @@ fn main() {
         arm("vk_rr_fg_block", Upscaler::Rr, true, sl::QUEUE_BLOCK_PRESENTING, true),
         arm("vk_rr_fg_noblock", Upscaler::Rr, true, sl::QUEUE_BLOCK_NONE, true),
         arm("d3d12_rr_fg", Upscaler::Rr, true, 0, true),
+        dynamic(arm("vk_rr_fg_dynamic", Upscaler::Rr, true, sl::QUEUE_BLOCK_NONE, true), dyn_fps),
+        dynamic(arm("d3d12_rr_fg_dynamic", Upscaler::Rr, true, 0, true), dyn_fps),
         arm("vk_reflex_only", Upscaler::None, false, 0, true),
         arm("vk_plain", Upscaler::None, false, 0, false),
         arm("d3d12_plain", Upscaler::None, false, 0, false),
