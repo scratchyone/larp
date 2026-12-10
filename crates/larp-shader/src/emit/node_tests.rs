@@ -13,15 +13,18 @@ mod programs;
 
 use programs::Kind;
 
-fn cases() -> Vec<(String, Kind, [u32; 3])> {
+fn cases() -> Vec<(String, Kind, [u32; 3], bool)> {
     let mut out = Vec::new();
     for (kind, name) in [(Kind::Plain, "plain"), (Kind::Lds, "lds"), (Kind::Wave, "wave")] {
         for threads in [[64, 1, 1], [8, 8, 1], [4, 4, 4], [1, 1, 1], [32, 1, 1], [256, 1, 1]] {
-            if kind == Kind::Lds && threads == [1, 1, 1] {
-                continue;
+            for wave64 in [false, true] {
+                if (kind == Kind::Lds && threads == [1, 1, 1]) || (wave64 && threads[0] < 64) {
+                    continue;
+                }
+                let [x, y, z] = threads;
+                let w = if wave64 { "_w64" } else { "" };
+                out.push((format!("{name}_{x}x{y}x{z}{w}"), kind, threads, wave64));
             }
-            let [x, y, z] = threads;
-            out.push((format!("{name}_{x}x{y}x{z}"), kind, threads));
         }
     }
     out
@@ -35,8 +38,8 @@ fn part<'a>(container: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
 #[test]
 fn every_compute_program_has_a_node() {
     let out = std::env::var_os("LARP_NODE_OUT").map(std::path::PathBuf::from);
-    for (name, kind, threads) in cases() {
-        let (shader, node) = programs::translate(&programs::program(kind, threads));
+    for (name, kind, threads, wave64) in cases() {
+        let (shader, node) = programs::translate(&programs::program(kind, threads, wave64));
         let node = node.unwrap_or_else(|| panic!("{name}: no node"));
         assert!(part(&shader.dxil, b"PSV0").is_some(), "{name}: the compute container");
         assert!(part(&node, b"PSV0").is_none(), "{name}: a library has no PSV0");
@@ -60,7 +63,7 @@ fn every_compute_program_has_a_node() {
 
 #[test]
 fn nodes_are_written_only_on_request() {
-    let native = programs::program(Kind::Plain, [64, 1, 1]);
+    let native = programs::program(Kind::Plain, [64, 1, 1], false);
     let ((), none) = ls::emit::node::capture(|| ());
     assert!(none.is_empty());
     let (shader, node) = programs::translate(&native);
