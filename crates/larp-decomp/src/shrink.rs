@@ -714,10 +714,14 @@ pub fn if_convert(br: &mut Bridge<'_>) -> usize {
         }
         let body = std::mem::take(&mut blocks[a].body);
         blocks[p].body.extend(body);
+        let undef = |v: Val| matches!(v, Val::Const(c) if matches!(s.consts.get(c as usize), Some((_, ConstDef::Undef))));
         for (ph, va, vp) in sels {
             let ty = insts[ph as usize].ty;
-            let v = if va == vp {
+            // an undefined way takes the other's value (a refinement; DXIL rejects reading undef)
+            let v = if va == vp || undef(vp) {
                 va
+            } else if undef(va) {
+                vp
             } else {
                 insts.push(InstDef { ty, op: if a_is_true { OpDef::Select(c, va, vp) } else { OpDef::Select(c, vp, va) } });
                 let id = insts.len() as u32 - 1;
