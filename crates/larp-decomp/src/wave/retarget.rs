@@ -84,7 +84,7 @@ pub fn retarget(f: &Function, shared_lds: bool) -> Result<Retargeted, &'static s
                 Op::BitCount if i.args.iter().any(|a| cross.get(a).is_some_and(|x| x.any)) => c.count = true,
                 Op::ReadFirstLane if i.args.first().is_some_and(|&a| varying(f, a)) => c.other = true,
                 Op::ReadFirstLane => {}
-                Op::ReadLane | Op::WriteLane | Op::MbCnt | Op::FirstActiveLane => c.other = true,
+                Op::ReadLane | Op::WriteLane | Op::LaneId | Op::FirstActiveLane => c.other = true,
                 Op::Lanes(s) if half_local(s) => half_reads += usize::from(round == 0),
                 Op::Lanes(_) => c.other = true,
                 Op::Derivative { .. } | Op::QuadAny => half_reads += usize::from(round == 0),
@@ -179,7 +179,7 @@ fn sinks(
                         return Err("a cross-half value reaches an effect");
                     }
                     match &i.op {
-                        Op::Atomic { op, ret: false, space }
+                        Op::Atomic { op, ret: false, space, .. }
                             if !matches!(space, Space::Lds)
                                 && matches!(
                                     op,
