@@ -265,7 +265,7 @@
         "setting.alpha_transmission.label": "Light through thin surfaces",
         "setting.async_compute_enabled.about": "Lets the title run work on its asynchronous compute queue.",
         "setting.async_compute_enabled.label": "Asynchronous compute",
-        "setting.bvh_quality.about": "Quality of the ray-tracing structures.",
+        "setting.bvh_quality.about": "Quality of the ray-tracing structures; ultra+ (4) is a level above ultra the title's own code takes.",
         "setting.bvh_quality.label": "Ray-tracing structure quality",
         "setting.damage_models_enabled.about": "Damage models of vehicles and objects.",
         "setting.damage_models_enabled.label": "Damage models",
