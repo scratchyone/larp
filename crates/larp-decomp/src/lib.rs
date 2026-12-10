@@ -6,8 +6,10 @@
 //! `opt`, `emit_dxil`, `check`, `wave`).
 
 pub mod dump;
+pub mod eval;
 pub mod ir;
 pub mod lift;
+pub mod structurize;
 pub mod wave;
 
 pub use ir::{Function, Inst, Op, Origin, Region, Scalar, Ty, Uniformity, V, Var};

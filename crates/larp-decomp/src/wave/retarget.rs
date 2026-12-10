@@ -84,7 +84,12 @@ pub fn retarget(f: &Function, shared_lds: bool) -> Result<Retargeted, &'static s
                 Op::BitCount if i.args.iter().any(|a| cross.get(a).is_some_and(|x| x.any)) => c.count = true,
                 Op::ReadFirstLane if i.args.first().is_some_and(|&a| varying(f, a)) => c.other = true,
                 Op::ReadFirstLane => {}
-                Op::ReadLane | Op::WriteLane | Op::MbCnt | Op::FirstActiveLane => c.other = true,
+                Op::ReadLane | Op::WriteLane | Op::FirstActiveLane | Op::ReadFirstWhere => c.other = true,
+                Op::WaveMax => c.count = true,
+                // the console lane (0..64) is 32·half + the host lane: not rewritten here
+                Op::LaneId => return Err("a console lane id (needs the half's number)"),
+                Op::DppWrites(s) if half_local(s) => {}
+                Op::DppWrites(_) => c.other = true,
                 Op::Lanes(s) if half_local(s) => half_reads += usize::from(round == 0),
                 Op::Lanes(_) => c.other = true,
                 Op::Derivative { .. } | Op::QuadAny => half_reads += usize::from(round == 0),
@@ -179,7 +184,7 @@ fn sinks(
                         return Err("a cross-half value reaches an effect");
                     }
                     match &i.op {
-                        Op::Atomic { op, ret: false, space }
+                        Op::Atomic { op, ret: false, space, .. }
                             if !matches!(space, Space::Lds)
                                 && matches!(
                                     op,
@@ -240,7 +245,7 @@ fn sinks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{Cc, Origin, SysVal};
+    use crate::ir::{Cc, Origin};
 
     struct B {
         f: Function,
@@ -255,12 +260,12 @@ mod tests {
             (Inst { op, ty, dst, args: args.to_vec(), origin: Origin::NONE }, dst.unwrap_or(V(u32::MAX)))
         }
         fn store(&mut self, addr: V, data: V) -> Inst {
-            let op = Op::Store { space: Space::Global, format: None, glc: false, slc: false, dlc: false };
+            let op = Op::Store { space: Space::Global, name: "global_store_dword", addr: crate::ir::Addr::default(), format: None, glc: false, slc: false, dlc: false };
             self.inst(op, Ty::VOID, &[addr, data], Uniformity::Uniform).0
         }
         /// lane id, constant 5, lane < 5
         fn lane_lt5(&mut self) -> (Vec<Inst>, V, V) {
-            let (id, idv) = self.inst(Op::SysVal(SysVal::LaneId), Ty::I32, &[], Uniformity::Varying);
+            let (id, idv) = self.inst(Op::SysVal(crate::ir::SysVal::Input { reg: larp_shader::ir::Reg::V(0) }), Ty::I32, &[], Uniformity::Varying);
             let (k, kv) = self.inst(Op::Const(vec![5]), Ty::I32, &[], Uniformity::Uniform);
             let (x, xv) = self.inst(Op::ICmp(Cc::ULt), Ty::I1, &[idv, kv], Uniformity::Varying);
             (vec![id, k, x], idv, xv)
@@ -271,7 +276,7 @@ mod tests {
     #[test]
     fn lane_independent_is_plain_wave32() {
         let mut b = B::new();
-        let (id, idv) = b.inst(Op::SysVal(SysVal::LaneId), Ty::I32, &[], Uniformity::Varying);
+        let (id, idv) = b.inst(Op::SysVal(crate::ir::SysVal::Input { reg: larp_shader::ir::Reg::V(0) }), Ty::I32, &[], Uniformity::Varying);
         let s = b.store(idv, idv);
         b.f.body = vec![Region::Block(vec![id, s])];
         let r = retarget(&b.f, false).expect("retarget");
@@ -283,7 +288,7 @@ mod tests {
     #[test]
     fn dpp_row_is_half_local() {
         let mut b = B::new();
-        let (id, idv) = b.inst(Op::SysVal(SysVal::LaneId), Ty::I32, &[], Uniformity::Varying);
+        let (id, idv) = b.inst(Op::SysVal(crate::ir::SysVal::Input { reg: larp_shader::ir::Reg::V(0) }), Ty::I32, &[], Uniformity::Varying);
         let dpp = LaneShuffle::Dpp { ctrl: 0x111, row_mask: 0xF, bank_mask: 0xF, bound_ctrl: true, fi: false };
         let (sh, shv) = b.inst(Op::Lanes(dpp), Ty::I32, &[idv, idv], Uniformity::Varying);
         let s = b.store(idv, shv);
@@ -296,7 +301,7 @@ mod tests {
     #[test]
     fn permute_push_is_refused() {
         let mut b = B::new();
-        let (id, idv) = b.inst(Op::SysVal(SysVal::LaneId), Ty::I32, &[], Uniformity::Varying);
+        let (id, idv) = b.inst(Op::SysVal(crate::ir::SysVal::Input { reg: larp_shader::ir::Reg::V(0) }), Ty::I32, &[], Uniformity::Varying);
         let (sh, shv) = b.inst(Op::Lanes(LaneShuffle::Permute { backward: false }), Ty::I32, &[idv, idv], Uniformity::Varying);
         let s = b.store(idv, shv);
         b.f.body = vec![Region::Block(vec![id, sh, s])];
@@ -344,7 +349,7 @@ mod tests {
         let mut b = B::new();
         let (c, cv) = b.inst(Op::ActiveCount, Ty::I32, &[], Uniformity::Uniform);
         let (a, av) = b.inst(Op::Const(vec![0]), Ty::I32, &[], Uniformity::Uniform);
-        let op = Op::Atomic { space: Space::Global, op: AtomicOp::Add, ret: false };
+        let op = Op::Atomic { space: Space::Global, name: "global_atomic_add", addr: crate::ir::Addr::default(), op: AtomicOp::Add, ret: false };
         let (at, _) = b.inst(op, Ty::VOID, &[av, cv], Uniformity::Uniform);
         b.f.body = vec![Region::Block(vec![c, a, at])];
         let r = retarget(&b.f, false).expect("retarget");
@@ -357,7 +362,7 @@ mod tests {
         let mut b = B::new();
         let (c, cv) = b.inst(Op::ActiveCount, Ty::F32, &[], Uniformity::Uniform);
         let (a, av) = b.inst(Op::Const(vec![0]), Ty::I32, &[], Uniformity::Uniform);
-        let op = Op::Atomic { space: Space::Global, op: AtomicOp::Add, ret: false };
+        let op = Op::Atomic { space: Space::Global, name: "global_atomic_add", addr: crate::ir::Addr::default(), op: AtomicOp::Add, ret: false };
         let (at, _) = b.inst(op, Ty::VOID, &[av, cv], Uniformity::Uniform);
         b.f.body = vec![Region::Block(vec![c, a, at])];
         assert!(retarget(&b.f, false).is_err());
@@ -378,7 +383,7 @@ mod tests {
     #[test]
     fn lane_reads() {
         let mut b = B::new();
-        let (id, idv) = b.inst(Op::SysVal(SysVal::LaneId), Ty::I32, &[], Uniformity::Varying);
+        let (id, idv) = b.inst(Op::SysVal(crate::ir::SysVal::Input { reg: larp_shader::ir::Reg::V(0) }), Ty::I32, &[], Uniformity::Varying);
         let (k, kv) = b.inst(Op::Const(vec![40]), Ty::I32, &[], Uniformity::Uniform);
         let (rl, rlv) = b.inst(Op::ReadLane, Ty::I32, &[idv, kv], Uniformity::Uniform);
         let s = b.store(kv, rlv);
@@ -398,13 +403,23 @@ mod tests {
     #[test]
     fn shared_lds_is_refused() {
         let mut b = B::new();
-        let (id, idv) = b.inst(Op::SysVal(SysVal::LaneId), Ty::I32, &[], Uniformity::Varying);
-        let op = Op::Load { space: Space::Lds, format: None, glc: false, slc: false, dlc: false };
+        let (id, idv) = b.inst(Op::SysVal(crate::ir::SysVal::Input { reg: larp_shader::ir::Reg::V(0) }), Ty::I32, &[], Uniformity::Varying);
+        let op = Op::Load { space: Space::Lds, name: "ds_read_b32", addr: crate::ir::Addr::default(), format: None, glc: false, slc: false, dlc: false };
         let (ld, ldv) = b.inst(op, Ty::I32, &[idv], Uniformity::Varying);
         let s = b.store(idv, ldv);
         b.f.body = vec![Region::Block(vec![id, ld, s])];
         assert!(retarget(&b.f, true).is_err());
         assert!(retarget(&b.f, false).is_ok());
+    }
+
+    /// The console lane id is refused (its 0..64 range needs the half's number).
+    #[test]
+    fn lane_id_is_refused() {
+        let mut b = B::new();
+        let (id, idv) = b.inst(Op::LaneId, Ty::I32, &[], Uniformity::Varying);
+        let s = b.store(idv, idv);
+        b.f.body = vec![Region::Block(vec![id, s])];
+        assert!(retarget(&b.f, false).is_err());
     }
 
     /// A ballot becomes 32 bits.

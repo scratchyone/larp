@@ -10,5 +10,9 @@ publish.workspace = true
 [dependencies]
 larp-shader = { workspace = true, features = ["decomp"] }
 
+[dev-dependencies]
+# The ISA reference interpreter the lift is tested against (synthetic programs only).
+rdna2-sem = { path = "../rdna2-sem" }
+
 [lints]
 workspace = true
