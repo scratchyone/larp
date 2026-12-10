@@ -1063,10 +1063,33 @@ impl Module {
                         self.failed = Some("a first-lane read of memory");
                         return v;
                     }
-                    // (one where the read is always passed the first thread made too)
-                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, _, d) if !here && m.int_value(d).is_none_or(|k| k == 0) => {
-                        self.failed = Some("a first-lane read of a division made again");
-                        return v;
+                    // An integer division the first thread may not have made
+                    // (one where the read is always passed it made too, and a
+                    // float division is defined everywhere): made total, its
+                    // value the same wherever the program's own is defined (by
+                    // 0: 1; signed, by -1: the negation, which overflows as the
+                    // program's would not be made).
+                    Op::Bin(op @ (Bin::UDiv | Bin::SDiv | Bin::URem), a, d)
+                        if !here
+                            && m.int_value(d).is_none_or(|k| k == 0 || k == -1)
+                            && matches!(m.types[ty.0 as usize], super::super::TypeDef::Int(_)) =>
+                    {
+                        let (a, d) = (self.value(m, a), self.value(m, d));
+                        let zero = m.int_const(ty, 0);
+                        let one = m.int_const(ty, 1);
+                        let is0 = m.cmp(b, pred::EQ, d, zero);
+                        if op == Bin::SDiv {
+                            let minus = m.int_const(ty, -1);
+                            let is_m1 = m.cmp(b, pred::EQ, d, minus);
+                            let bad = m.bin(b, Bin::Or, is0, is_m1);
+                            let safe = m.select(b, bad, one, d);
+                            let q = m.bin(b, Bin::SDiv, a, safe);
+                            let neg = m.bin(b, Bin::Sub, zero, a);
+                            m.select(b, is_m1, neg, q)
+                        } else {
+                            let safe = m.select(b, is0, one, d);
+                            m.bin(b, op, a, safe)
+                        }
                     }
                     mut op => {
                         let mut ops = Vec::new();
