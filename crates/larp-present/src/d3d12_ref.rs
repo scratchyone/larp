@@ -111,9 +111,9 @@ impl Gpu {
             } else {
                 factory.EnumAdapters1(0)?
             };
-            let mut ad = DXGI_ADAPTER_DESC1::default();
-            adapter.GetDesc1(&mut ad)?;
-            let name = String::from_utf16_lossy(&ad.Description).trim_end_matches('\0').to_string();
+            let ad: DXGI_ADAPTER_DESC1 = adapter.GetDesc1()?;
+            let len = ad.Description.iter().position(|&c| c == 0).unwrap_or(ad.Description.len());
+            let name = String::from_utf16_lossy(&ad.Description[..len]);
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
             let device = device.context("no device")?;
