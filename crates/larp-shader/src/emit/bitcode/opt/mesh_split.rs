@@ -164,6 +164,12 @@ impl Module {
                         if args.len() != 5 {
                             return Err("an emitIndices of another form");
                         }
+                        // The thread that fills a slot degenerate is the one
+                        // that emits to it (its stores are ordered, another
+                        // thread's are not).
+                        if !self.own_slot(&roles, args[1], lanes) {
+                            return Err("a primitive emitted by another thread");
+                        }
                         emits.push((b, i));
                     }
                 }
@@ -880,6 +886,22 @@ impl Module {
             return Err("a first-lane read of a join of the thread's index");
         }
         Ok(first)
+    }
+
+    /// Whether primitive index `p` is a slot the thread itself fills: its
+    /// index in the group, plus a multiple of `lanes`.
+    fn own_slot(&self, roles: &[Role], p: V, lanes: u32) -> bool {
+        if self.is_flat(roles, p) {
+            return true;
+        }
+        let V::Inst(i) = p else { return false };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Add, a, b) => {
+                let k = |v: V| self.int_value(v).is_some_and(|k| k >= 0 && k % i64::from(lanes) == 0);
+                (self.is_flat(roles, a) && k(b)) || (self.is_flat(roles, b) && k(a))
+            }
+            _ => false,
+        }
     }
 
     /// Whether instruction `i` reads nothing but its operands (no memory, no

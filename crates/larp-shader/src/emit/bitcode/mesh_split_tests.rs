@@ -35,6 +35,8 @@ struct Shape {
     /// value of the thread's lane within its wave (not alike in the wave: the
     /// vertex program takes it at the wave's first thread).
     lane_first: bool,
+    /// Thread `l` emits primitive `l ^ 7` (each slot by one thread, not its own).
+    prim_xor: bool,
 }
 
 /// A mesh program shaped as the lowering makes the console's meshlet
@@ -264,7 +266,13 @@ fn template(s: Shape) -> (Module, MeshCounts) {
         corners.push(x);
     }
     let sel: Vec<V> = corners.iter().map(|&x| m.select(prim, culled, z, x)).collect();
-    m.call(prim, f_indices, vec![k169, flat, sel[0], sel[1], sel[2]]);
+    let slot = if s.prim_xor {
+        let k7 = m.i32(7);
+        m.bin(prim, Bin::Xor, flat, k7)
+    } else {
+        flat
+    };
+    m.call(prim, f_indices, vec![k169, slot, sel[0], sel[1], sel[2]]);
     if s.prim_out {
         let (k172, k2) = (m.i32(172), m.i32(2));
         m.call(prim, f_pi, vec![k172, k2, z, c0, flat, flat]);
@@ -571,6 +579,8 @@ fn programs_that_do_not_split_are_refused_with_why() {
     assert_eq!(other.0, Some("a vertex written by another thread"));
     let prim = refused(Shape { prim_out: true, ..Shape::default() });
     assert_eq!(prim, (Some("a per-primitive output"), Some("a per-primitive output")));
+    let xor = refused(Shape { prim_xor: true, ..Shape::default() });
+    assert_eq!(xor.1, Some("a primitive emitted by another thread"));
     let uav = refused(Shape { uav: true, ..Shape::default() });
     assert_eq!(
         uav,
