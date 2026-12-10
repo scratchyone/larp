@@ -118,6 +118,11 @@ pub(crate) struct Stretch {
     pub(crate) fallback: Vec<(String, u32)>,
     /// The work recorded under the mark (`super::export::Work`).
     pub(crate) work: super::export::Work,
+    /// Counters captures (`super::nvperf`): the range pushed for the mark.
+    pub(crate) range: Option<String>,
+    /// Counters captures: the range's values by metric (`None`: no range
+    /// was decoded for it).
+    pub(crate) counters: Option<Vec<(String, f64)>>,
 }
 
 impl Stretch {
@@ -162,6 +167,8 @@ pub(crate) struct Capture {
     /// Host pipelines made or swapped in from the retrospective's start to
     /// the captured frame's end.
     pub(crate) window: Option<super::provenance::Changes>,
+    /// How the counters were taken, when they were asked for (`super::nvperf`).
+    pub(crate) counters: Option<super::nvperf::Meta>,
 }
 
 pub(crate) const QUEUES: [&str; 2] = ["direct", "compute"];

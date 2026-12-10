@@ -200,6 +200,8 @@ struct Mark {
     fallback: Vec<(String, u32)>,
     /// For the capture: the work recorded under it.
     work: crate::gpuprof::export::Work,
+    /// For a counters capture: the range pushed at it (`crate::gpuprof::nvperf`).
+    range: Option<String>,
 }
 
 #[derive(Default)]
@@ -219,6 +221,9 @@ struct Marks {
     /// The recording is captured (`crate::gpuprof`): its timestamps are
     /// the capture's heap's, not `stamps`.
     capture: Option<crate::gpuprof::Slots>,
+    /// A counters range is open on the list (popped at the next mark or
+    /// the close).
+    ranged: bool,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -253,7 +258,7 @@ impl OnList {
         let mut m = self.marks();
         m.marks.clear();
         m.capture = None;
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        (m.on, m.closed, m.probed, m.ranged) = (false, 0, false, false);
     }
 }
 
@@ -446,12 +451,22 @@ fn marked(
         return;
     }
     let at = m.marks.len() as u32;
+    let m = &mut *m;
     if let Some(slots) = &mut m.capture {
         // Room for this mark's timestamp and the close's behind it.
         if !slots.current() || !slots.room(at + 1) {
             return;
         }
+        // The ranges sit inside the timestamps: pop, stamp, push.
+        if m.ranged {
+            crate::gpuprof::nvperf::pop(list);
+            m.ranged = false;
+        }
         slots.stamp(list, at);
+        let range = crate::gpuprof::nvperf::counting().then(|| format!("L{}.{at} {name}", slots.list));
+        if let Some(range) = &range {
+            m.ranged = crate::gpuprof::nvperf::push(list, range);
+        }
         let calls = zones.calls.swap(0, Ordering::Relaxed);
         if let Some(last) = m.marks.last_mut() {
             last.calls += calls;
@@ -463,6 +478,7 @@ fn marked(
             info: info().map(Box::new),
             fallback: Vec::new(),
             work: Default::default(),
+            range,
         });
         return;
     }
@@ -474,7 +490,7 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name, calls: 0, info: None, fallback: Vec::new(), work: Default::default() });
+    m.marks.push(Mark { scope, name, calls: 0, info: None, fallback: Vec::new(), work: Default::default(), range: None });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -492,6 +508,10 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
         return;
+    }
+    if m.ranged {
+        crate::gpuprof::nvperf::pop(list);
+        m.ranged = false;
     }
     if let Some(slots) = &m.capture {
         if slots.current() {
@@ -937,6 +957,8 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending, what: &'static str) {
                     end: captured[k + 1],
                     fallback: std::mem::take(&mut mark.fallback),
                     work: mark.work,
+                    range: mark.range.take(),
+                    counters: None,
                 }
             })
             .collect();

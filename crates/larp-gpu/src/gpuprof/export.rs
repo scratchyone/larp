@@ -360,8 +360,16 @@ impl Taken {
 ///    category, pass, programs: [[tag, hash]], calls, start, end,
 ///    generation: "new-gen"|"fallback-old-gen"|null, fallback: [[programs, calls]],
 ///    work: {dispatches, groups, threads, threads_unknown, draws, vertices,
-///      indices, instances, mesh_dispatches, mesh_groups, indirect, indirect_max}}]}]}
+///      indices, instances, mesh_dispatches, mesh_groups, indirect, indirect_max},
+///    range, counters: {metric: value} | null  (counters captures only)}]}]}
 /// ```
+///
+/// A counters capture (`LARP_GPU_PROFILE_COUNTERS=1`, `super::nvperf`) also
+/// has, before `runs`, `counters_meta: {status, sdk_version, chip, metrics,
+/// metrics_left_out: [[metric, why]], passes, queue, isolation:
+/// "range-profiler", ranges_pushed, ranges_decoded, ranges_dropped,
+/// stretches_with_counters, note}`, and each stretch its `range` name and
+/// `counters`; without it neither key is written.
 ///
 /// `queue` is the host queue (0 direct, 1 async compute); `start` and `end`
 /// are the queue's raw card ticks (`hz` a second).
@@ -417,9 +425,13 @@ pub(crate) fn render(c: &report::Capture, t: &Taken) -> String {
     }
     let _ = write!(
         o,
-        "],\"lists_missing\":{},\"marks_dropped\":{},\"stamps_used\":{},\"stamps_cap\":{},\"runs\":[",
+        "],\"lists_missing\":{},\"marks_dropped\":{},\"stamps_used\":{},\"stamps_cap\":{},",
         c.lists_missing, c.marks_dropped, c.stamps_used, c.stamps_cap
     );
+    if let Some(meta) = &c.counters {
+        counters_meta(&mut o, meta);
+    }
+    o.push_str("\"runs\":[");
     for (i, run) in c.runs.iter().enumerate() {
         if i > 0 {
             o.push(',');
@@ -434,7 +446,7 @@ pub(crate) fn render(c: &report::Capture, t: &Taken) -> String {
             if j > 0 {
                 o.push(',');
             }
-            stretch(&mut o, s);
+            stretch(&mut o, s, c.counters.is_some());
         }
         o.push_str("]}");
     }
@@ -442,7 +454,7 @@ pub(crate) fn render(c: &report::Capture, t: &Taken) -> String {
     o
 }
 
-fn stretch(o: &mut String, s: &report::Stretch) {
+fn stretch(o: &mut String, s: &report::Stretch, counters: bool) {
     let kind = match s.kind {
         Some(Kind::Vertex) => "\"vertex\"",
         Some(Kind::Mesh) => "\"mesh\"",
@@ -484,7 +496,65 @@ fn stretch(o: &mut String, s: &report::Stretch) {
         }
         let _ = write!(o, "\"{name}\":{n}");
     }
-    o.push_str("}}");
+    o.push('}');
+    if counters {
+        let _ = write!(o, ",\"range\":{},\"counters\":", s.range.as_deref().map_or("null".to_owned(), string));
+        match &s.counters {
+            Some(values) => {
+                o.push('{');
+                for (i, (metric, v)) in values.iter().enumerate() {
+                    if i > 0 {
+                        o.push(',');
+                    }
+                    let _ = write!(o, "{}:{}", string(metric), number(*v));
+                }
+                o.push('}');
+            }
+            None => o.push_str("null"),
+        }
+    }
+    o.push('}');
+}
+
+/// `v` as a JSON number (`null` when not finite).
+fn number(v: f64) -> String {
+    if v.is_finite() { format!("{v}") } else { "null".to_owned() }
+}
+
+/// The capture's `counters_meta` (`super::nvperf`).
+fn counters_meta(o: &mut String, m: &super::nvperf::Meta) {
+    let opt = |s: &Option<String>| s.as_deref().map_or("null".to_owned(), string);
+    let _ = write!(
+        o,
+        "\"counters_meta\":{{\"status\":{},\"sdk_version\":{},\"chip\":{},\"metrics\":[",
+        string(&m.status),
+        opt(&m.sdk_version),
+        opt(&m.chip)
+    );
+    for (i, metric) in m.metrics.iter().enumerate() {
+        if i > 0 {
+            o.push(',');
+        }
+        o.push_str(&string(metric));
+    }
+    o.push_str("],\"metrics_left_out\":[");
+    for (i, (metric, why)) in m.left_out.iter().enumerate() {
+        if i > 0 {
+            o.push(',');
+        }
+        let _ = write!(o, "[{},{}]", string(metric), string(why));
+    }
+    let _ = write!(
+        o,
+        "],\"passes\":{},\"queue\":{},\"isolation\":\"range-profiler\",\"ranges_pushed\":{},\"ranges_decoded\":{},\"ranges_dropped\":{},\"stretches_with_counters\":{},\"note\":{}}},",
+        m.passes,
+        string(m.queue),
+        m.ranges_pushed,
+        m.ranges_decoded,
+        m.ranges_dropped,
+        m.stretches_with_counters,
+        string(super::nvperf::NOTE)
+    );
 }
 
 /// A category's name in the JSON.

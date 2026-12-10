@@ -9,6 +9,8 @@ enum Json {
     Bool(bool),
     /// Integers are kept exact: raw card ticks do not fit an f64.
     Int(u64),
+    /// A number with a fraction, sign or exponent (counter values).
+    Num(f64),
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
@@ -42,6 +44,14 @@ impl Json {
         }
     }
 
+    fn num(&self) -> f64 {
+        match self {
+            Json::Num(n) => *n,
+            Json::Int(n) => *n as f64,
+            v => panic!("not a number: {v:?}"),
+        }
+    }
+
     fn str(&self) -> &str {
         match self {
             Json::Str(s) => s,
@@ -57,7 +67,7 @@ impl Json {
     }
 }
 
-/// A strict parser of the subset [`render`] writes (no floats).
+/// A strict parser of the subset [`render`] writes.
 struct Parser<'a> {
     s: &'a [u8],
     at: usize,
@@ -153,17 +163,19 @@ impl Parser<'_> {
                     }
                 }
             }
-            b'0'..=b'9' => {
+            b'0'..=b'9' | b'-' => {
                 let from = self.at;
-                while self.at < self.s.len() && self.s[self.at].is_ascii_digit() {
+                while self.at < self.s.len()
+                    && matches!(self.s[self.at], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                {
                     self.at += 1;
                 }
-                Json::Int(
-                    std::str::from_utf8(&self.s[from..self.at])
-                        .unwrap()
-                        .parse()
-                        .unwrap(),
-                )
+                let text = std::str::from_utf8(&self.s[from..self.at]).unwrap();
+                if text.bytes().all(|b| b.is_ascii_digit()) {
+                    Json::Int(text.parse().unwrap())
+                } else {
+                    Json::Num(text.parse().expect("a JSON number"))
+                }
             }
             b => panic!("unexpected {}", b as char),
         }
@@ -319,6 +331,7 @@ fn synthetic() -> (Capture, Taken) {
         stamps_cap: 4096,
         retro: None,
         window: None,
+        counters: None,
     };
     let taken = Taken {
         trigger: Some(Trigger {
@@ -568,4 +581,104 @@ fn gpuprof_export_utc_is_iso_8601() {
         "2026-12-10T18:30:00.123456Z"
     );
     assert_eq!(string("a\"b\\c\n\u{1}é"), "\"a\\\"b\\\\c\\n\\u0001é\"");
+}
+
+#[test]
+fn gpuprof_export_json_with_counters_has_counters_and_meta() {
+    use crate::gpuprof::nvperf::{self, Meta};
+    let (mut capture, taken) = synthetic();
+    // Ranges as the marks name them; the second title stretch had none
+    // decoded, the present bracket never had one.
+    capture.runs[0].stretches[0].range = Some("L0.0 vs 0011aabb + ps 2233ccdd".to_owned());
+    capture.runs[0].stretches[1].range = Some("L0.1 cs 44556677".to_owned());
+    let meta = Meta {
+        status: "ok".to_owned(),
+        sdk_version: Some("2026.4.0 (d3d12 profiler api 0.1.0)".to_owned()),
+        chip: Some("GB203".to_owned()),
+        metrics: vec![
+            "gpu__time_duration.sum".to_owned(),
+            "sm__throughput.avg.pct_of_peak_sustained_elapsed".to_owned(),
+            "sm__inst_executed.sum".to_owned(),
+        ],
+        left_out: vec![("prop__throughput.avg.pct_of_peak_sustained_elapsed".to_owned(), "would need 2 passes".to_owned())],
+        passes: 1,
+        queue: "direct",
+        ranges_pushed: 2,
+        ..Meta::default()
+    };
+    let ranges = vec![("L0.0 vs 0011aabb + ps 2233ccdd".to_owned(), vec![81_920.0, 37.25, f64::NAN])];
+    nvperf::join(&mut capture, meta, ranges);
+    let text = render(&capture, &taken);
+    let json = Parser::parse(&text);
+    assert_eq!(
+        json.keys(),
+        [
+            "schema",
+            "frame",
+            "wall_utc",
+            "clock",
+            "trigger",
+            "hz",
+            "calibration",
+            "lists_missing",
+            "marks_dropped",
+            "stamps_used",
+            "stamps_cap",
+            "counters_meta",
+            "runs"
+        ]
+    );
+    let meta = json.get("counters_meta");
+    assert_eq!(
+        meta.keys(),
+        [
+            "status",
+            "sdk_version",
+            "chip",
+            "metrics",
+            "metrics_left_out",
+            "passes",
+            "queue",
+            "isolation",
+            "ranges_pushed",
+            "ranges_decoded",
+            "ranges_dropped",
+            "stretches_with_counters",
+            "note"
+        ]
+    );
+    assert_eq!(meta.get("status").str(), "ok");
+    assert_eq!(meta.get("chip").str(), "GB203");
+    assert_eq!(meta.get("metrics").arr().len(), 3);
+    assert_eq!(meta.get("metrics_left_out").arr()[0].arr()[1].str(), "would need 2 passes");
+    assert_eq!(meta.get("passes").int(), 1);
+    assert_eq!(meta.get("queue").str(), "direct");
+    assert_eq!(meta.get("isolation").str(), "range-profiler");
+    assert_eq!(meta.get("ranges_pushed").int(), 2);
+    assert_eq!(meta.get("ranges_decoded").int(), 1);
+    assert_eq!(meta.get("stretches_with_counters").int(), 1);
+    assert!(meta.get("note").str().contains("serializes"));
+
+    let runs = json.get("runs").arr();
+    let first = &runs[0].get("stretches").arr()[0];
+    assert_eq!(*first.keys().last().unwrap(), "counters");
+    assert_eq!(first.get("range").str(), "L0.0 vs 0011aabb + ps 2233ccdd");
+    let c = first.get("counters");
+    assert_eq!(
+        c.keys(),
+        ["gpu__time_duration.sum", "sm__throughput.avg.pct_of_peak_sustained_elapsed", "sm__inst_executed.sum"]
+    );
+    assert_eq!(c.get("gpu__time_duration.sum").num(), 81_920.0);
+    assert_eq!(c.get("sm__throughput.avg.pct_of_peak_sustained_elapsed").num(), 37.25);
+    assert_eq!(c.get("sm__inst_executed.sum"), &Json::Null);
+    let second = &runs[0].get("stretches").arr()[1];
+    assert_eq!(second.get("range").str(), "L0.1 cs 44556677");
+    assert_eq!(second.get("counters"), &Json::Null);
+    for run in runs {
+        for s in run.get("stretches").arr() {
+            assert!(s.get("start").int() <= s.get("end").int());
+            s.get("range");
+            s.get("counters");
+        }
+    }
 }

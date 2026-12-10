@@ -8499,6 +8499,11 @@ fn hand_back(back: &[Declared]) {
 }
 
 impl Host {
+    /// Host queue `queue` (`crate::queues::GRAPHICS` or `COMPUTE`).
+    pub(crate) fn host_queue(&self, queue: usize) -> &ID3D12CommandQueue {
+        &self.queues[queue]
+    }
+
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {

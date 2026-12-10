@@ -30,6 +30,7 @@
 //! check) and a present reads one flag ([`frame`]).
 
 pub(crate) mod export;
+pub(crate) mod nvperf;
 pub(crate) mod provenance;
 pub(crate) mod report;
 pub(crate) mod retro;
@@ -72,6 +73,8 @@ static NEXT: AtomicU32 = AtomicU32::new(0);
 static OPEN: AtomicU64 = AtomicU64::new(0);
 /// Marks no timestamp was left for.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Captured lists so far: each one's number names its ranges (`nvperf`).
+static LISTS: AtomicU32 = AtomicU32::new(0);
 
 /// Whether marks are taken for a capture (from its start until it is read).
 #[inline(always)]
@@ -226,6 +229,8 @@ fn new_pool() -> Option<Pool> {
 #[derive(Default)]
 pub(crate) struct Slots {
     generation: u64,
+    /// The list's number in the capture.
+    pub(crate) list: u32,
     chunks: Vec<u32>,
     landed: bool,
 }
@@ -236,6 +241,7 @@ impl Slots {
         OPEN.fetch_add(1, Relaxed);
         Slots {
             generation: GENERATION.load(Relaxed),
+            list: LISTS.fetch_add(1, Relaxed),
             chunks: Vec::new(),
             landed: false,
         }
@@ -404,6 +410,7 @@ pub(crate) fn around<R>(
     }
     let mut slots = Slots {
         generation: GENERATION.load(Relaxed),
+        list: u32::MAX,
         chunks: Vec::new(),
         landed: true,
     };
@@ -569,27 +576,40 @@ fn turn(frame: u64) {
             let now = crate::host::now_us();
             state.recorded_us = (now, now);
             state.taken = Some(export::Taken::start(state.trigger.take()));
+            LISTS.store(0, Relaxed);
+            if nvperf::wanted() {
+                nvperf::begin();
+            }
             ACTIVE.store(true, Relaxed);
             RECORDING.store(true, Relaxed);
         }
         Phase::Idle => {}
         Phase::Recording => {
             RECORDING.store(false, Relaxed);
+            nvperf::end_pass();
             state.recorded_us.1 = crate::host::now_us();
             state.phase = Phase::Settling;
         }
         Phase::Settling => {
             state.presents += 1;
             let open = OPEN.load(Relaxed);
-            if (state.presents >= SETTLE && open == 0) || state.presents >= GIVE_UP {
+            let ready = state.presents >= SETTLE && open == 0 && nvperf::settled();
+            if ready || state.presents >= GIVE_UP {
+                if !ready {
+                    nvperf::give_up();
+                }
                 ACTIVE.store(false, Relaxed);
                 state.phase = Phase::Idle;
-                let capture = finish(&mut state, open);
+                let mut capture = finish(&mut state, open);
+                let counters = nvperf::take();
                 let mut taken = state.taken.take().unwrap_or_default();
                 taken.finish();
                 std::thread::Builder::new()
                     .name("larp gpu_profile".into())
-                    .spawn(move || write(&capture, &taken))
+                    .spawn(move || {
+                        nvperf::attach(&mut capture, counters);
+                        write(&capture, &taken)
+                    })
                     .ok();
             }
         }
@@ -640,6 +660,7 @@ fn finish(state: &mut State, open: u64) -> report::Capture {
         stamps_used: NEXT.load(Relaxed).min(STAMPS),
         stamps_cap: STAMPS,
         retro: state.retro.take(),
+        counters: None,
     }
 }
 
