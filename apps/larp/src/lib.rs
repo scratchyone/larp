@@ -204,6 +204,14 @@ enum Command {
         /// that differ from it (`micro.pack`).
         #[arg(long)]
         micro_base: Option<PathBuf>,
+        /// A folder of replacements (laid out as the replacement folder):
+        /// each selected call whose pipeline runs one of its programs also
+        /// runs with it (B), made and taken back in this process.
+        #[arg(long)]
+        micro_variant: Option<PathBuf>,
+        /// `time` with a variant: A and B in turn, this many runs at a time.
+        #[arg(long, default_value_t = 50)]
+        micro_block: u32,
     },
     /// Compare micro-bench outputs (`larp replay --micro`): a `pre` output
     /// then `run` outputs (what each wrote, and whether all left the same
@@ -361,8 +369,22 @@ fn run_cli_code() -> Result<i32> {
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
-        Command::Replay { dir, frames, repeat, out, repeat_index, micro, micro_arm, micro_reps, micro_base } => {
-            let micro = micro.map(|m| replay::micro_plan(&m, &micro_arm, micro_reps, micro_base)).transpose()?;
+        Command::Replay {
+            dir,
+            frames,
+            repeat,
+            out,
+            repeat_index,
+            micro,
+            micro_arm,
+            micro_reps,
+            micro_base,
+            micro_variant,
+            micro_block,
+        } => {
+            let micro = micro
+                .map(|m| replay::micro_plan(&m, &micro_arm, micro_reps, micro_base, micro_variant, micro_block))
+                .transpose()?;
             return replay::run(&dir, frames, repeat, out, repeat_index, micro);
         }
         Command::ReplayMicroDiff { dirs, out } => return replay::micro_diff(&dirs, out),

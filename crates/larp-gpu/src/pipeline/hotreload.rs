@@ -58,17 +58,29 @@ static ONE: Mutex<()> = Mutex::new(());
 pub(crate) fn reload() -> Result<Outcome, String> {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let scan = shader_replace::rescan()?;
-    let mut out = Outcome { errors: scan.errors, ..Outcome::default() };
-    if scan.changes.is_empty() {
-        return Ok(out);
-    }
     let all: Vec<&Change> = scan.changes.iter().collect();
+    Ok(put_in_use(&all, scan.errors))
+}
+
+/// Puts `changes` in use as a reload does (made elsewhere than the folder:
+/// the replay micro-bench's variants, `crate::replay::micro`, and their
+/// undoing).
+pub(crate) fn put_changes(changes: &[&Change]) -> Outcome {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    put_in_use(changes, Vec::new())
+}
+
+fn put_in_use(all: &[&Change], errors: Vec<String>) -> Outcome {
+    let mut out = Outcome { errors, ..Outcome::default() };
+    if all.is_empty() {
+        return out;
+    }
     let of = |s: &Shader| all.iter().position(|c| c.hash == s.hash && c.stage == s.stage);
 
     // The programs translated already: made again below, with the replacements in use then.
     let shaders = super::shaders_where(|s| s.was_translated() && of(s).is_some());
     let had: Vec<bool> = shaders.iter().map(|s| s.translated().is_some()).collect();
-    shader_replace::commit(&all, false);
+    shader_replace::commit(all, false);
     let mut failed: HashSet<usize> = HashSet::new();
     for (s, had) in shaders.iter().zip(had) {
         let at = of(s).expect("picked by it");
@@ -138,7 +150,7 @@ pub(crate) fn reload() -> Result<Outcome, String> {
             ChangeKind::Removed => out.removed += 1,
         }
     }
-    Ok(out)
+    out
 }
 
 /// What becomes of a pipeline made with a program a reload changed.

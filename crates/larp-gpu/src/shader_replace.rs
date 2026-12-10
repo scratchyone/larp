@@ -1593,6 +1593,38 @@ pub(crate) fn rescan() -> Result<Rescan, String> {
     Ok(rescan)
 }
 
+/// The replacements another folder `dir` holds (laid out as the folder,
+/// with its variant folders), each as the change from what is in use now
+/// to it; nothing is put in use ([`commit`]). For the replay micro-bench's
+/// variants (`crate::replay::micro`): a replacement the folder does not
+/// hold is no change.
+pub(crate) fn changes_from(dir: &Path) -> Result<Rescan, String> {
+    let mut refusals = Vec::new();
+    let read = compact(read(dir, &mut refusals)?);
+    let now = current();
+    let before: HashMap<Key, &'static File> =
+        now.files.iter().filter(|(k, _)| read.contains_key(k)).map(|(k, f)| (*k, *f)).collect();
+    Ok(diff(&before, read, &refusals, &[]))
+}
+
+impl Change {
+    /// The change that takes this one back.
+    pub(crate) fn undo(&self) -> Change {
+        Change {
+            hash: self.hash.clone(),
+            stage: self.stage,
+            kind: match self.kind {
+                ChangeKind::Added => ChangeKind::Removed,
+                ChangeKind::Removed => ChangeKind::Added,
+                ChangeKind::Modified => ChangeKind::Modified,
+            },
+            key: self.key,
+            before: self.after,
+            after: self.before,
+        }
+    }
+}
+
 /// The replacement (hash and stage) a file of the folder or of a variant
 /// folder is for, by its name, whatever its suffix.
 fn key_of(path: &Path) -> Option<Key> {

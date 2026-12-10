@@ -237,8 +237,19 @@ fn starts(arg: &[u16], s: &str) -> bool {
 /// global one), `--frames`, `--repeat` and `--out` take a value, as the
 /// next argument or after `=`.
 pub fn peek_replay_dir(line: &[u16], out: &mut [u16]) -> Option<usize> {
-    const TAKES_VALUE: [&str; 9] =
-        ["--lang", "--frames", "--repeat", "--out", "--repeat-index", "--micro", "--micro-arm", "--micro-reps", "--micro-base"];
+    const TAKES_VALUE: [&str; 11] = [
+        "--lang",
+        "--frames",
+        "--repeat",
+        "--out",
+        "--repeat-index",
+        "--micro",
+        "--micro-arm",
+        "--micro-reps",
+        "--micro-base",
+        "--micro-variant",
+        "--micro-block",
+    ];
     let mut at = 0;
     next_arg(line, &mut at, out)?;
     let mut in_replay = false;

@@ -19,7 +19,14 @@ use larp_gpu::replay::{micro, oracle, png, timing};
 const MICRO_LIST_FRAMES: u64 = 5;
 
 /// The micro-bench's plan from `larp replay --micro ...`.
-pub(crate) fn micro_plan(selectors: &str, arm: &str, reps: u32, base: Option<PathBuf>) -> Result<micro::Plan> {
+pub(crate) fn micro_plan(
+    selectors: &str,
+    arm: &str,
+    reps: u32,
+    base: Option<PathBuf>,
+    variant: Option<PathBuf>,
+    block: u32,
+) -> Result<micro::Plan> {
     let arm = micro::Arm::parse(arm).ok_or_else(|| anyhow::anyhow!("replay: --micro-arm is time, pre or run (or --micro list), not {arm:?}"))?;
     let (arm, selectors) = if selectors.trim() == "list" { (micro::Arm::List, Vec::new()) } else { (arm, micro::parse_selectors(selectors)?) };
     anyhow::ensure!(arm != micro::Arm::List || selectors.is_empty(), "replay: the list arm is written --micro list");
@@ -31,7 +38,11 @@ pub(crate) fn micro_plan(selectors: &str, arm: &str, reps: u32, base: Option<Pat
     if let Some(b) = &base {
         anyhow::ensure!(b.join("micro-oracle.tsv").is_file(), "replay: {} has no micro-oracle.tsv (a pre arm's output)", b.display());
     }
-    Ok(micro::Plan { selectors, arm, reps, base })
+    if let Some(v) = &variant {
+        anyhow::ensure!(v.is_dir(), "replay: --micro-variant {} is not a folder", v.display());
+        anyhow::ensure!(arm != micro::Arm::Pre, "replay: a pre arm runs no call: no variant");
+    }
+    Ok(micro::Plan { selectors, arm, reps, base, variant, block })
 }
 
 /// `larp replay-micro-diff`: a pre output then run outputs, or time outputs.

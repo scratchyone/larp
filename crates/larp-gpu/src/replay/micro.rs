@@ -40,9 +40,16 @@
 //! - `list`: no call is touched; `calls.tsv` lists every call of the frames
 //!   played (frame, index, kind, programs, arguments, queue), to pick from.
 //!
-//! A shader to swap in is `LARP_SHADER_REPLACE` (`crate::shader_replace`),
-//! as for any run: the arms of an A/B are processes. `larp
-//! replay-micro-diff` compares outputs ([`compare`], [`timing_compare`]).
+//! A shader to swap in (`--micro-variant <folder>`, laid out as the
+//! replacement folder, `crate::shader_replace`): at a selected call whose
+//! pipeline runs one of the folder's programs, its pipeline is made again
+//! with the folder's replacements (`crate::pipeline::hotreload`), which are
+//! then taken back, so the rest of the frame runs as before. The variant's
+//! pipeline must have the bound root signature (a replacement binds a part
+//! of the translation's interface, so it does). In `time` the call runs A
+//! and B in turn, in blocks of `--micro-block`, `--micro-reps` each: one
+//! replay times every selector and its variant. In `run` the call runs B.
+//! `larp replay-micro-diff` compares outputs ([`compare`], [`timing_compare`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -201,6 +208,12 @@ pub struct Plan {
     pub reps: u32,
     /// A `pre` arm's output: `micro.pack` holds the pieces that differ from it.
     pub base: Option<PathBuf>,
+    /// A folder of replacements laid out as the replacement folder
+    /// (`crate::shader_replace`): the variant (B) of each selected call whose
+    /// pipeline runs one of its programs, made in this process.
+    pub variant: Option<PathBuf>,
+    /// `time` with a variant: repeats in blocks of this many, A and B in turn.
+    pub block: u32,
 }
 
 impl Plan {
@@ -483,6 +496,10 @@ struct Hit {
     selector: usize,
     call: Call,
     stamps: Option<(ID3D12QueryHeap, ID3D12Resource, u32)>,
+    /// With a variant: which repeat ran B (`time`), or that the call ran B
+    /// (`run`); the variant's programs.
+    b_slots: Vec<bool>,
+    variant: Option<String>,
     note: String,
 }
 
@@ -494,6 +511,9 @@ struct Active {
     /// The list to cut (the run's object), once every selector is met in a
     /// `pre` or `run` arm.
     cut: Option<u64>,
+    /// The variant folder's changes, read at the first selected call (the
+    /// replacements are open by then), or why they could not be.
+    variant: Option<Result<Vec<crate::shader_replace::Change>, String>>,
 }
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
@@ -519,7 +539,7 @@ pub fn start(plan: Plan, out: &Path) -> anyhow::Result<()> {
         None
     };
     let matcher = Matcher::new(plan.selectors.clone());
-    *active() = Some(Active { plan, matcher, calls, hits: Vec::new(), cut: None });
+    *active() = Some(Active { plan, matcher, calls, hits: Vec::new(), cut: None, variant: None });
     ON.store(true, Ordering::Relaxed);
     Ok(())
 }
@@ -645,13 +665,30 @@ fn at_call(list: &HostList, pipeline: usize, kind: Kind, args: [u32; 5], emit: &
         "replay micro: the selected call"
     );
     let mut note = String::new();
+    let variant = variant_for(a, pipeline, &call, &mut note);
+    let (pso_a, pso_b, variant_name) = match &variant {
+        Some((pa, pb, name)) => (Some(pa.clone()), Some(pb.clone()), Some(name.clone())),
+        None => (None, None, None),
+    };
+    if let Some(b) = &pso_b {
+        list.keep(b);
+    }
+    let set = |pso: &Option<ID3D12PipelineState>| {
+        if let Some(pso) = pso {
+            // SAFETY: an open list; the variant's pipeline has the bound root signature.
+            unsafe { list.list.SetPipelineState(pso) };
+        }
+    };
+    let mut b_slots = Vec::new();
     let stamps = match a.plan.arm {
         Arm::Time => {
-            let n = a.plan.reps + 3;
+            let runs = if pso_b.is_some() { 2 * a.plan.reps } else { a.plan.reps };
+            let n = runs + 3;
             match stamp_heap(n) {
                 Some((heap, back)) => {
                     let l = &list.list;
                     let ts = D3D12_QUERY_TYPE_TIMESTAMP;
+                    let block = a.plan.block.max(1);
                     // SAFETY: an open list with the call's state set; our heap and read-back buffer.
                     unsafe {
                         l.EndQuery(&heap, ts, 0);
@@ -659,10 +696,20 @@ fn at_call(list: &HostList, pipeline: usize, kind: Kind, args: [u32; 5], emit: &
                         l.EndQuery(&heap, ts, 1);
                         l.ResourceBarrier(&[uav_all()]);
                         l.EndQuery(&heap, ts, 2);
-                        for i in 0..a.plan.reps {
+                        let mut on_b = false;
+                        for i in 0..runs {
+                            let want_b = pso_b.is_some() && (i / block) % 2 == 1;
+                            if want_b != on_b {
+                                set(if want_b { &pso_b } else { &pso_a });
+                                on_b = want_b;
+                            }
+                            b_slots.push(want_b);
                             emit();
                             l.ResourceBarrier(&[uav_all()]);
                             l.EndQuery(&heap, ts, 3 + i);
+                        }
+                        if on_b {
+                            set(&pso_a);
                         }
                         l.ResolveQueryData(&heap, ts, 0, n, &back, 0);
                     }
@@ -679,7 +726,12 @@ fn at_call(list: &HostList, pipeline: usize, kind: Kind, args: [u32; 5], emit: &
         }
         Arm::Pre | Arm::Run => {
             if a.plan.arm == Arm::Run {
+                set(&pso_b);
                 emit();
+                if pso_b.is_some() {
+                    set(&pso_a);
+                    b_slots.push(true);
+                }
             }
             match stamp_heap(1) {
                 Some((heap, back)) => {
@@ -700,10 +752,70 @@ fn at_call(list: &HostList, pipeline: usize, kind: Kind, args: [u32; 5], emit: &
         }
         Arm::List => None,
     };
-    a.hits.push(Hit { selector, call: call.clone(), stamps, note });
+    a.hits.push(Hit { selector, call: call.clone(), stamps, b_slots, variant: variant_name, note });
     if a.matcher.all_met() && matches!(a.plan.arm, Arm::Pre | Arm::Run) {
         a.cut = Some(list_run);
     }
+}
+
+/// The call's variant: its pipeline made with the variant folder's
+/// replacements for its programs, then those taken back, so the frame's
+/// later work runs as before. (A's pipeline state, B's, the programs.)
+/// `None`, with why in `note`, when there is no variant folder, none of its
+/// replacements is for the call's programs, or B cannot be put on the bound
+/// root signature.
+fn variant_for(
+    a: &mut Active,
+    pipeline: usize,
+    call: &Call,
+    note: &mut String,
+) -> Option<(ID3D12PipelineState, ID3D12PipelineState, String)> {
+    use crate::pipeline::hotreload;
+    let dir = a.plan.variant.clone()?;
+    let changes = a.variant.get_or_insert_with(|| {
+        crate::shader_replace::changes_from(&dir).map(|scan| {
+            for e in &scan.errors {
+                tracing::warn!(error = %e, "replay micro: a variant file is refused");
+            }
+            scan.changes
+        })
+    });
+    let changes = match changes {
+        Ok(c) => c,
+        Err(why) => {
+            *note = format!("variant folder not read: {why}");
+            return None;
+        }
+    };
+    let ours: Vec<&crate::shader_replace::Change> =
+        changes.iter().filter(|c| call.programs.iter().any(|(_, h)| *h == c.hash)).collect();
+    if ours.is_empty() {
+        *note = "no variant for its programs".into();
+        return None;
+    }
+    let name = ours.iter().map(|c| format!("{}.{}", c.hash, c.stage)).collect::<Vec<_>>().join("+");
+    let pa = crate::pipeline::host_pipeline(pipeline as crate::object::This)?;
+    let put = hotreload::put_changes(&ours);
+    let pb = crate::pipeline::host_pipeline(pipeline as crate::object::This);
+    let undo: Vec<crate::shader_replace::Change> = ours.iter().map(|c| c.undo()).collect();
+    let back = hotreload::put_changes(&undo.iter().collect::<Vec<_>>());
+    if !back.errors.is_empty() {
+        tracing::warn!(errors = ?back.errors, "replay micro: taking the variant back reported errors");
+    }
+    let Some(pb) = pb else {
+        *note = format!("variant {name}: no pipeline made ({})", put.errors.join("; "));
+        return None;
+    };
+    if pb.pso.as_raw() == pa.pso.as_raw() {
+        *note = format!("variant {name}: not put in use ({})", put.errors.join("; "));
+        return None;
+    }
+    if pb.root.as_raw() != pa.root.as_raw() {
+        *note = format!("variant {name}: its root signature is not the bound one; not run");
+        return None;
+    }
+    tracing::info!(variant = %name, pipelines = put.pipelines, "replay micro: the variant's pipeline made");
+    Some((pa.pso.clone(), pb.pso.clone(), name))
 }
 
 fn uav_all() -> D3D12_RESOURCE_BARRIER {
@@ -799,7 +911,8 @@ pub fn finish(out: &Path) -> anyhow::Result<Summary> {
     host.replay_drain();
     let mut summary = Summary { ok: true, ..Default::default() };
     let arm = a.plan.arm;
-    let mut samples = String::from("selector\trep\tus\n");
+    let mut samples = String::from("selector\tarm\trep\tus\n");
+    let mut variant_rows = Vec::new();
     for hit in &a.hits {
         let selector = a.plan.selectors[hit.selector].text();
         let mut row = Row { selector: selector.clone(), arm: arm.name().into(), call: Some(hit.call.clone()), note: hit.note.clone(), ..Default::default() };
@@ -809,11 +922,22 @@ pub fn finish(out: &Path) -> anyhow::Result<Summary> {
                 Some(stamps) if stamps.iter().any(|s| *s != 0) => {
                     if arm == Arm::Time {
                         let (first, reps) = samples_of(&stamps, hz);
+                        let is_b = |i: usize| hit.b_slots.get(i).copied().unwrap_or(false);
                         for (i, us) in reps.iter().enumerate() {
-                            let _ = writeln!(samples, "{selector}\t{i}\t{us:.3}");
+                            let _ = writeln!(samples, "{selector}\t{}\t{i}\t{us:.3}", if is_b(i) { "B" } else { "A" });
                         }
-                        row.stats = stats(&reps);
+                        let (a_us, b_us): (Vec<(usize, f64)>, Vec<(usize, f64)>) = reps.iter().copied().enumerate().partition(|(i, _)| !is_b(*i));
+                        row.stats = stats(&a_us.iter().map(|x| x.1).collect::<Vec<_>>());
                         row.in_frame_us = first;
+                        if let Some(v) = &hit.variant {
+                            variant_rows.push(Row {
+                                selector: selector.clone(),
+                                arm: format!("time-variant:{v}"),
+                                call: Some(hit.call.clone()),
+                                stats: stats(&b_us.iter().map(|x| x.1).collect::<Vec<_>>()),
+                                ..Default::default()
+                            });
+                        }
                     }
                 }
                 _ => {
@@ -822,8 +946,12 @@ pub fn finish(out: &Path) -> anyhow::Result<Summary> {
                 }
             }
         }
+        if arm == Arm::Run && let Some(v) = &hit.variant {
+            row.arm = format!("run-variant:{v}");
+        }
         summary.rows.push(row);
     }
+    summary.rows.extend(variant_rows);
     for s in a.matcher.unmet() {
         summary.ok = false;
         summary.rows.push(Row { selector: s.text(), arm: arm.name().into(), note: "not reached in the frames played".into(), ..Default::default() });
@@ -887,6 +1015,12 @@ pub fn finish(out: &Path) -> anyhow::Result<Summary> {
                 r.stats.n,
                 r.in_frame_us.map_or("-".into(), |x| format!("{x:.2} µs"))
             );
+        }
+        if r.arm.starts_with("time-variant")
+            && let Some(a_row) = summary.rows.iter().find(|x| x.selector == r.selector && x.arm == "time")
+            && a_row.stats.median > 0.0
+        {
+            let _ = write!(summary.text, "; {:+.2}% against A", (r.stats.median - a_row.stats.median) * 100.0 / a_row.stats.median);
         }
         if !r.note.is_empty() {
             let _ = write!(summary.text, " ({})", r.note);
@@ -1002,15 +1136,15 @@ pub fn timing_compare(runs: &[PathBuf]) -> anyhow::Result<String> {
     }
     for (sel, rows) in &by {
         let _ = writeln!(t, "\n{sel}  {}", rows.first().and_then(|r| r.1.call.as_ref()).map_or(String::new(), Call::programs_text));
-        let first = rows.iter().find(|r| r.0 == 0).map(|r| r.1.stats.median);
+        let first = rows.iter().find(|r| r.0 == 0 && r.1.arm == "time").map(|r| r.1.stats.median);
         for (i, row) in rows {
             let s = &row.stats;
-            let delta = first.filter(|f| *f > 0.0 && *i != 0).map_or(String::new(), |f| format!("  {:+.2}%", (s.median - f) * 100.0 / f));
+            let delta = first.filter(|f| *f > 0.0 && (*i != 0 || row.arm != "time")).map_or(String::new(), |f| format!("  {:+.2}%", (s.median - f) * 100.0 / f));
             let spread = if s.median > 0.0 { (s.p90 - s.p10) * 100.0 / s.median } else { f64::NAN };
             let _ = writeln!(
                 t,
-                "  [{i}] median {:>9.3} µs  p10 {:>9.3}  p90 {:>9.3}  (p90-p10 {spread:.1}% of median, n {}){delta}",
-                s.median, s.p10, s.p90, s.n
+                "  [{i}] {:<12} median {:>9.3} µs  p10 {:>9.3}  p90 {:>9.3}  (p90-p10 {spread:.1}% of median, n {}){delta}",
+                row.arm, s.median, s.p10, s.p90, s.n
             );
         }
     }
