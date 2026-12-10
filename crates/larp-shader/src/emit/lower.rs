@@ -13248,7 +13248,7 @@ impl<'a> Lower<'a> {
         }
         let mut guard = self.guard(b, i)?;
         if let Some(d) = v.dpp {
-            let (x, enable) = self.dpp(inst, d)?;
+            let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
                 (Some(g), Some(e)) => Some(self.s.m.bin(self.cur, Bin::And, g, e)),
                 (g, e) => g.or(e),
@@ -13271,8 +13271,8 @@ impl<'a> Lower<'a> {
     }
 
     /// DPP: src0 as read from another lane, and which lanes write their
-    /// result (none: all).
-    fn dpp(&mut self, inst: &Inst, dpp: Dpp) -> Result<(V, Option<V>), Why> {
+    /// result (none: all). `guard`: the lanes of EXEC among those here (none: all of them).
+    fn dpp(&mut self, inst: &Inst, dpp: Dpp, guard: Option<V>) -> Result<(V, Option<V>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -13312,7 +13312,16 @@ impl<'a> Lower<'a> {
                 let pick = self.s.m.bin(c, Bin::LShr, sel, sh);
                 let pick = self.s.m.bin(c, Bin::And, pick, seven);
                 let base = self.s.m.bin(c, Bin::And, lane, not7);
-                (self.s.m.bin(c, Bin::Or, base, pick), None, None, false)
+                let src = self.s.m.bin(c, Bin::Or, base, pick);
+                // DPP8 with FI clear reads 0 from a source lane outside EXEC (measured on
+                // RDNA2); DPP16's rule is below.
+                let fi = matches!(dpp, Dpp::Lanes { fi: true, .. });
+                if !fi && !self.s.pixel && self.s.mesh.is_none() {
+                    let active = self.lane_in_exec(src, guard);
+                    (src, Some(active), None, true)
+                } else {
+                    (src, None, None, false)
+                }
             }
             Dpp::Row {
                 ctrl,
@@ -13368,6 +13377,26 @@ impl<'a> Lower<'a> {
                     _ => return Err("a DPP lane pattern"),
                 };
                 let masks = (row_mask != 0xF || bank_mask != 0xF).then_some((row_mask, bank_mask));
+                // DPP16 with FI clear: a source lane outside EXEC is not a valid source, as
+                // one outside the row is (measured on RDNA2: no write, or 0 with
+                // `bound_ctrl`; the ISA guide's "reads 0" is not what the hardware does). The
+                // host's `WaveReadLaneAt` of an inactive lane is undefined, so a value read
+                // from such a lane is never used.
+                // The source lane's EXEC bit is its bit of a ballot of this lane's: the host
+                // lanes here are those that reached the instruction, and `guard` is EXEC among
+                // them. Pixel and mesh programs are left as they were: their host lanes are
+                // not the console's (helper lanes, mesh threads), so a host ballot is not
+                // the console's EXEC there.
+                let fi = matches!(dpp, Dpp::Row { fi: true, .. });
+                let inside = if !fi && !self.s.pixel && self.s.mesh.is_none() {
+                    let active = self.lane_in_exec(src, guard);
+                    Some(match inside {
+                        Some(i) => self.s.m.bin(c, Bin::And, i, active),
+                        None => active,
+                    })
+                } else {
+                    inside
+                };
                 (src, inside, masks, bound_ctrl)
             }
         };
@@ -13407,6 +13436,28 @@ impl<'a> Lower<'a> {
             });
         }
         Ok((r, enable))
+    }
+
+    /// Whether host lane `lane` of this wave runs here and is in EXEC (`guard` among the lanes
+    /// here; none: all of them): its bit of a ballot of `guard`.
+    fn lane_in_exec(&mut self, lane: V, guard: Option<V>) -> V {
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let g = guard.unwrap_or_else(|| self.s.m.bool(true));
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
+        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
+        let k31 = self.s.m.i32(31);
+        let k32 = self.s.m.i32(32);
+        let upper = self.s.m.cmp(c, pred::IUGE, lane, k32);
+        let word = self.s.m.select(c, upper, hi, lo);
+        let at = self.s.m.bin(c, Bin::And, lane, k31);
+        let bit = self.s.m.bin(c, Bin::LShr, word, at);
+        let one = self.s.m.i32(1);
+        let bit = self.s.m.bin(c, Bin::And, bit, one);
+        let z = self.s.m.i32(0);
+        self.s.m.cmp(c, pred::NE, bit, z)
     }
 
     fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
@@ -19439,6 +19490,55 @@ mod int_image_load_tests {
         assert_eq!(k, CORRECTION, "ceil(x * rcp(y) + k): {madak} vs {madak_plain}");
     }
 
+    /// `v_mov_b32_dpp v0, v1 row_shr:1` with `bound_ctrl` and `fi` as given.
+    const fn dpp16_row_shr1(bound_ctrl: bool, fi: bool) -> [u32; 2] {
+        let ext = 0xF << 28 | 0xF << 24 | (bound_ctrl as u32) << 19 | (fi as u32) << 18;
+        [vop1(0x001, 0, 0xFA), ext | 0x111 << 8 | 1]
+    }
+
+    /// `v_mov_b32 v0, v1 dpp8:[1,0,3,2,5,4,7,6]` (`fi` as given).
+    const fn dpp8_swap_pairs(fi: bool) -> [u32; 2] {
+        let sel = 1 | 3 << 6 | 2 << 9 | 5 << 12 | 4 << 15 | 7 << 18 | 6 << 21; // lane 1 picks 0
+        [vop1(0x001, 0, if fi { 0xEA } else { 0xE9 }), sel << 8 | 1]
+    }
+
+    fn ballots(dxil: &[u8]) -> bool {
+        let names = dxil_names(dxil);
+        names.iter().any(|n| n == "dx.op.waveActiveBallot")
+    }
+
+    #[test]
+    fn dpp_without_fi_takes_nothing_from_a_source_lane_outside_exec() {
+        // With FI clear, RDNA2 treats a DPP16 source lane outside EXEC as it does one
+        // outside the row (no write, or 0 with bound_ctrl), and DPP8 reads 0 from it. The
+        // host's lane read of an inactive lane is undefined, so the source lane's EXEC bit
+        // (a ballot of the lanes here) decides the value. With FI set the lane is read as
+        // any other, and no ballot is taken.
+        for bc in [false, true] {
+            let fi0 = emit_image_load_cs(&dpp16_row_shr1(bc, false));
+            assert!(ballots(&fi0), "DPP16 fi=0 bound_ctrl={bc}: no ballot");
+            let fi1 = emit_image_load_cs(&dpp16_row_shr1(bc, true));
+            assert!(!ballots(&fi1), "DPP16 fi=1 bound_ctrl={bc}: a ballot");
+        }
+        let fi0 = emit_image_load_cs(&dpp8_swap_pairs(false));
+        assert!(ballots(&fi0), "DPP8 fi=0: no ballot");
+        let fi1 = emit_image_load_cs(&dpp8_swap_pairs(true));
+        assert!(!ballots(&fi1), "DPP8 fi=1: a ballot");
+    }
+
+    #[test]
+    fn pixel_dpp_without_fi_keeps_its_quad_read() {
+        // A pixel program's host lanes are not the console's (the host leaves helper lanes
+        // out of wave operations; the console has them in EXEC), so a host ballot is not
+        // the console's EXEC there: its quad permutation stays a plain quad read.
+        // v_mbcnt_lo_u32_b32 v4, -1, 0; v_mov_b32_dpp v4, v4 quad_perm:[1,0,3,2]
+        // row_mask:0x5 (fi and bound_ctrl clear)
+        let mut words = vop3(0x365, 4, 193, 128, 128).to_vec();
+        words.extend_from_slice(&[vop1(0x001, 4, 0xFA), 0x5 << 28 | 0xF << 24 | 0xB1 << 8 | 4]);
+        let ps = emit_v4_ps(false, &words);
+        assert!(!ballots(&ps), "pixel DPP16 fi=0: a ballot");
+    }
+
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
     /// ([`dxil_records`]).
     fn dxil_names(dxil: &[u8]) -> Vec<String> {
@@ -19475,7 +19575,6 @@ mod int_image_load_tests {
     /// is how the number of a lane of a 64-lane wave is taken.
     fn emit_lane_number_ps(wave64: bool, lo: bool, hi: bool) -> Vec<u8> {
         // (v_mbcnt_lo_u32_b32 v4, -1, 0;) (v_mbcnt_hi_u32_b32 v4, -1, 0 or v4;)
-        // v_cvt_f32_u32 v4, v4; exp mrt0 v4, v4, v4, v4 done vm
         let mut words = Vec::new();
         if lo {
             words.extend_from_slice(&vop3(0x365, 4, 193, 128, 128));
@@ -19483,6 +19582,14 @@ mod int_image_load_tests {
         if hi {
             words.extend_from_slice(&vop3(0x366, 4, 193, if lo { 256 + 4 } else { 128 }, 128));
         }
+        emit_v4_ps(wave64, &words)
+    }
+
+    /// A pixel program that runs `body` and writes v4 (as a float from an unsigned integer)
+    /// to its target.
+    fn emit_v4_ps(wave64: bool, body: &[u32]) -> Vec<u8> {
+        // body; v_cvt_f32_u32 v4, v4; exp mrt0 v4, v4, v4, v4 done vm
+        let mut words = body.to_vec();
         words.extend_from_slice(&[vop1(0x006, 4, 256 + 4), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
         let native = NativeProgram {
             stage: HwStage::Ps,
