@@ -353,6 +353,11 @@ fn frame_lock() -> Option<f32> {
     })
 }
 
+/// With a frame lock: the game and presented frame are logged every this
+/// many game frames, to match captured frames (numbered by presents) to
+/// the flight's frames.
+const FRAME_MARK: i64 = 300;
+
 /// The route in force, set once at install.
 static ROUTE: std::sync::OnceLock<Route> = std::sync::OnceLock::new();
 
@@ -1308,6 +1313,17 @@ impl Flight {
             ] {
                 call(n, &[f(0.0)])?;
             }
+        }
+        if frame_lock().is_some()
+            && (frame - self.start_frame) / FRAME_MARK
+                != (self.last_frame - self.start_frame) / FRAME_MARK
+        {
+            tracing::info!(
+                game_frame = frame,
+                presented_frame = larp_gpu::queue::presented(),
+                "bench route: {}: frame mark",
+                scene.name
+            );
         }
         self.last = now;
         self.last_frame = frame;
