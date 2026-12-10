@@ -805,6 +805,58 @@ impl Function {
         walk(self, &self.body, &mut Vec::new(), &mut defined)
     }
 
+    /// Instructions that survive dead-code removal: those with an effect, the conditions
+    /// of regions, and everything they use (through variables), transitively. A size
+    /// measure of what the lift says the shader computes; constants, bitcasts and other
+    /// free ops included.
+    pub fn live_insts(&self) -> usize {
+        let insts = self.insts();
+        let mut def: std::collections::HashMap<V, usize> = std::collections::HashMap::new();
+        let mut sets: std::collections::HashMap<Var, Vec<usize>> = std::collections::HashMap::new();
+        for (k, i) in insts.iter().enumerate() {
+            if let Some(d) = i.dst {
+                def.insert(d, k);
+            }
+            if let Op::VarSet(v) = i.op {
+                sets.entry(v).or_default().push(k);
+            }
+        }
+        let mut live = vec![false; insts.len()];
+        let mut work: Vec<usize> = Vec::new();
+        for (k, i) in insts.iter().enumerate() {
+            if i.op.has_effect() && !matches!(i.op, Op::VarSet(_)) {
+                work.push(k);
+            }
+        }
+        fn conds(rs: &[Region], out: &mut Vec<V>) {
+            for r in rs {
+                match r {
+                    Region::If { cond, then, els } => {
+                        out.push(*cond);
+                        conds(then, out);
+                        conds(els, out);
+                    }
+                    Region::Loop(b) => conds(b, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut cs = Vec::new();
+        conds(&self.body, &mut cs);
+        work.extend(cs.iter().filter_map(|c| def.get(c).copied()));
+        while let Some(k) = work.pop() {
+            if std::mem::replace(&mut live[k], true) {
+                continue;
+            }
+            let i = insts[k];
+            work.extend(i.args.iter().filter_map(|a| def.get(a).copied()));
+            if let Op::VarGet(v) = i.op {
+                work.extend(sets.get(&v).into_iter().flatten().copied());
+            }
+        }
+        live.iter().filter(|&&x| x).count()
+    }
+
     /// Number of [`Op::Machine`] instructions (0 = fully lifted).
     pub fn machine_ops(&self) -> usize {
         self.insts().iter().filter(|i| matches!(i.op, Op::Machine(_))).count()
