@@ -96,11 +96,15 @@ pub struct Policy {
     /// When the replay cannot show the candidate equal, run the differential
     /// before the solver, so a candidate a run already refutes costs no query.
     pub diff_first: bool,
+    /// Tier B' (DESIGN.md 1.2): the whole-module query's per-reading limit
+    /// when the replay could not show the candidate equal (bounded: what the
+    /// replay cannot log rarely proves past it, and a timeout only costs).
+    pub fallback_smt_ms: u64,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Policy { ship_tested: false, smt_ms: 20_000, plan: Plan::default(), replay_smt_ms: 5_000, diff_first: true }
+        Policy { ship_tested: false, smt_ms: 20_000, plan: Plan::default(), replay_smt_ms: 5_000, diff_first: true, fallback_smt_ms: 5_000 }
     }
 }
 
@@ -274,7 +278,8 @@ pub fn validate(e: &Evidence<'_>, policy: &Policy) -> Report {
                     return report;
                 }
             }
-            prove_whole(e, policy, &mut report);
+            let bounded = Policy { smt_ms: policy.smt_ms.min(policy.fallback_smt_ms), ..*policy };
+            prove_whole(e, &bounded, &mut report);
         }
     }
     report.ms_smt = t.elapsed().as_secs_f64() * 1e3 - report.ms_diff;
