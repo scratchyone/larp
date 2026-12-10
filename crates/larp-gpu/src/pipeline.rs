@@ -946,6 +946,7 @@ pub(crate) fn bench_stage(stage: &'static str, hash: &str, param: u32, host: lar
         translated: OnceLock::from(Some(translated)),
         quad: OnceLock::new(),
         cuts: Mutex::new(HashMap::new()),
+        splits: Mutex::new(HashMap::new()),
         legacy_host: OnceLock::new(),
         legacy_quad_host: OnceLock::new(),
         legacy_translated: OnceLock::new(),
