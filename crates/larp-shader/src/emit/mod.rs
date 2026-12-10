@@ -97,6 +97,7 @@
 //!   It binds nothing.
 
 mod alike;
+pub mod attrib;
 #[cfg(feature = "decomp")]
 pub mod bitcode;
 #[cfg(not(feature = "decomp"))]

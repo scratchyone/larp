@@ -44,6 +44,8 @@ diagnostics = []
 decomp = []
 # larp-midir's name for the same door (`emit::midir_bridge`).
 midir = ["decomp"]
+# DXIL-origin attribution tags (`emit::attrib`), for measurement builds only.
+attrib = []
 
 [lints]
 workspace = true

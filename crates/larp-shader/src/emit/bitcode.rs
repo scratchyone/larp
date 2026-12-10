@@ -369,6 +369,10 @@ pub(crate) struct Module {
     pub(crate) is_compute: bool,
     /// True when lowering a mesh or pixel shader.
     pub(crate) is_mesh_or_pixel: bool,
+    #[cfg(feature = "attrib")]
+    pub(crate) tags: Vec<u32>,
+    #[cfg(feature = "attrib")]
+    pub(crate) invariant_sigs: Vec<i64>,
 }
 
 impl Module {
@@ -778,6 +782,11 @@ impl Module {
         self.insts.push(Inst { ty, op });
         #[cfg(feature = "decomp")]
         bridge::note_origin(i);
+        #[cfg(feature = "attrib")]
+        {
+            self.tags.resize(i as usize, super::attrib::UNTAGGED);
+            self.tags.push(super::attrib::tag());
+        }
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -822,6 +831,11 @@ impl Module {
             ty,
             op: Op::Phi(Vec::new()),
         });
+        #[cfg(feature = "attrib")]
+        {
+            self.tags.resize(i as usize, super::attrib::UNTAGGED);
+            self.tags.push(super::attrib::tag());
+        }
         self.blocks[block].phis.push(i);
         V::Inst(i)
     }
@@ -1105,6 +1119,100 @@ impl Module {
         (rpo, preds, idom)
     }
 
+    #[cfg(feature = "attrib")]
+    fn record_attribution(&self, layout: &[usize], live: &[bool]) {
+        let mut counts: FxHashMap<(u32, String), u32> = FxHashMap::default();
+        for &b in layout {
+            let blk = &self.blocks[b];
+            for &i in blk.phis.iter().filter(|&&i| live[i as usize]).chain(&blk.body) {
+                let inst = &self.insts[i as usize];
+                let kind = match &inst.op {
+                    Op::Bin(o, ..) => format!("bin.{o:?}"),
+                    Op::Cast(c, v) => {
+                        let from = &self.types[self.type_of(*v).0 as usize];
+                        let to = &self.types[inst.ty.0 as usize];
+                        format!("cast.{c:?}.{from:?}>{to:?}")
+                    }
+                    Op::Cmp(..) => "cmp".into(),
+                    Op::Select(..) => "select".into(),
+                    Op::Extract(..) => "extractvalue".into(),
+                    Op::Call(f, _) => self.funcs[*f as usize].name.clone(),
+                    Op::Phi(_) => "phi".into(),
+                    Op::Gep(..) => "gep".into(),
+                    Op::Load(_) => "load".into(),
+                    Op::Store(..) => "store".into(),
+                    Op::AtomicRmw(..) => "atomicrmw".into(),
+                    Op::CmpXchg(..) => "cmpxchg".into(),
+                };
+                let mut tag = self.tags.get(i as usize).copied().unwrap_or(super::attrib::UNTAGGED);
+                if tag != super::attrib::UNTAGGED && tag & 0xFF == 0 {
+                    let role = match &inst.op {
+                        Op::Cast(Cast::Bitcast, _) => Some(super::attrib::Role::Bitcast),
+                        Op::Phi(_) => Some(super::attrib::Role::Join),
+                        _ => None,
+                    };
+                    if let Some(r) = role {
+                        tag = (tag & !0xFF) | r as u32;
+                    }
+                }
+                *counts.entry((tag, kind)).or_default() += 1;
+            }
+            let t = match blk.term {
+                Some(Term::Ret) => "ret",
+                Some(Term::CondBr(..)) => "br.cond",
+                _ => "br",
+            };
+            *counts.entry((u32::MAX, t.into())).or_default() += 1;
+        }
+        // The data slice behind the invariant outputs' stores (control dependences not followed).
+        let mut seen = vec![false; self.insts.len()];
+        let mut stack: Vec<u32> = Vec::new();
+        for &b in layout {
+            for &i in &self.blocks[b].body {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize].name.starts_with("dx.op.store")
+                    && self.funcs[*f as usize].name.contains("Output")
+                    && args.get(1).and_then(|&a| self.int_value(a)).is_some_and(|id| self.invariant_sigs.contains(&id))
+                {
+                    stack.push(i);
+                }
+            }
+        }
+        let mut slice = [0u64; 256];
+        while let Some(i) = stack.pop() {
+            if std::mem::replace(&mut seen[i as usize], true) {
+                continue;
+            }
+            let tag = self.tags.get(i as usize).copied().unwrap_or(super::attrib::UNTAGGED);
+            slice[if tag == super::attrib::UNTAGGED { 255 } else { (tag & 0xFF) as usize }] += 1;
+            let mut push = |v: &V| {
+                if let V::Inst(j) = v {
+                    stack.push(*j);
+                }
+            };
+            match &self.insts[i as usize].op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+                    push(a);
+                    push(b);
+                }
+                Op::Cast(_, a) | Op::Extract(a, _) | Op::Load(a) => push(a),
+                Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
+                    push(a);
+                    push(b);
+                    push(c);
+                }
+                Op::Call(_, args) => args.iter().for_each(&mut push),
+                Op::Phi(inc) => inc.iter().for_each(|(v, _)| push(v)),
+                Op::Gep(_, a, idx) => {
+                    push(a);
+                    idx.iter().for_each(&mut push);
+                }
+            }
+        }
+        super::attrib::record_slice(slice);
+        super::attrib::record(counts.into_iter().map(|((t, k), n)| (t, k, n)).collect());
+    }
+
     pub fn write(&self) -> Vec<u8> {
         self.write_with(false)
     }
@@ -1334,6 +1442,8 @@ impl Module {
         for (n, &b) in layout.iter().enumerate() {
             pos[b] = n as u64;
         }
+        #[cfg(feature = "attrib")]
+        self.record_attribution(&layout, &live);
         // Branch targets and phi blocks through folded latches.
         let target = |t: usize| fold[t].map_or(pos[t], |(_, h)| pos[h]);
         let from = |b: usize| fold[b].map_or(pos[b], |(p, _)| pos[p]);
