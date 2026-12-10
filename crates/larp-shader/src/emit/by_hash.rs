@@ -522,14 +522,26 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let h = hash(&c);
     let program = super::translated_program(&c).ok();
     let r = rules(&c);
-    rules_digest(
+    let digest = rules_digest(
         h,
         program.as_ref(),
         r,
         super::host_uses_wave32(),
         #[cfg(test)]
         None,
-    )
+    );
+    // A program the machine's tuning table translates with its own knobs keys its own entry.
+    match super::tune::tuned(h) {
+        Some(k) => {
+            let mut hash = blake3::Hasher::new();
+            hash.update(&digest);
+            hash.update(b"larp-tune");
+            hash.update(&k.opt.unwrap_or(0).to_le_bytes());
+            hash.update(&k.host_float.unwrap_or(0).to_le_bytes());
+            *hash.finalize().as_bytes()
+        }
+        None => digest,
+    }
 }
 
 fn rules_digest(

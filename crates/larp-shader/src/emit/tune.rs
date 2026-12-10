@@ -159,6 +159,48 @@ pub fn with_features<E>(
     (r, found)
 }
 
+/// The machine's own tuning table (`LARP_TUNE_TABLE=<file>`), made on this machine by
+/// larp-tune from this machine's programs and measurements: lines of
+/// `<program hash, 16 hex digits> <opt bits, 0x hex> <host float bits>`; `#` starts a comment.
+/// Empty when the switch is unset or the file unreadable: then nothing changes.
+fn table() -> &'static std::collections::HashMap<u64, Knobs> {
+    static TABLE: std::sync::OnceLock<std::collections::HashMap<u64, Knobs>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::env::var_os("LARP_TUNE_TABLE")
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| parse_table(&text))
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn parse_table(text: &str) -> std::collections::HashMap<u64, Knobs> {
+    text.lines()
+        .filter_map(|line| {
+            let mut w = line.split('#').next()?.split_whitespace();
+            let hash = u64::from_str_radix(w.next()?, 16).ok()?;
+            let opt = u32::from_str_radix(w.next()?.strip_prefix("0x")?, 16).ok()?;
+            let host_float = w.next().map_or(Some(0), |v| v.parse().ok())?;
+            Some((hash, Knobs { opt: Some(opt), host_float: Some(host_float) }))
+        })
+        .collect()
+}
+
+/// The table's knobs for the program with `hash`, unless knobs are already set on this thread.
+pub(crate) fn tuned(hash: u64) -> Option<Knobs> {
+    if current() != Knobs::default() {
+        return None;
+    }
+    table().get(&hash).copied()
+}
+
+/// Runs `f` (a translation of the program with `hash`) under the table's knobs for it.
+pub(crate) fn applied<R>(hash: u64, f: impl FnOnce() -> R) -> R {
+    match tuned(hash) {
+        Some(k) => with_knobs(k, f),
+        None => f(),
+    }
+}
+
 /// FNV-1a (64-bit) as 16 hex digits.
 pub(crate) fn fnv16(bytes: &[u8]) -> String {
     let h = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
@@ -184,6 +226,14 @@ mod tests {
         let r = std::panic::catch_unwind(|| with_knobs(k, || panic!("x")));
         assert!(r.is_err());
         assert_eq!(current(), Knobs::default());
+    }
+
+    #[test]
+    fn table_lines() {
+        let t = parse_table("# made by larp-tune\n6d7fe7745ab9c6d8 0x1ffbfff 2\nbad line\n00000000000000ff 0x3\n");
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[&0x6d7f_e774_5ab9_c6d8], Knobs { opt: Some(0x1ff_bfff), host_float: Some(2) });
+        assert_eq!(t[&0xff], Knobs { opt: Some(3), host_float: Some(0) });
     }
 
     #[test]
