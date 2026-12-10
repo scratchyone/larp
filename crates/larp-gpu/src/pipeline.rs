@@ -1001,6 +1001,15 @@ pub(crate) fn under_pipeline(
     None
 }
 
+/// `LARP_DEPTH_REUSE`: the depth, stencil and colour state of a title
+/// graphics pipeline (`GraphicsState::depth_reuse_fixed`); none for compute.
+pub(crate) fn depth_reuse_fixed(this: This) -> Option<crate::depthreuse::Fixed> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).host.graphics.as_deref().map(host::GraphicsState::depth_reuse_fixed)
+}
+
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()

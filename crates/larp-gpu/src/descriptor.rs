@@ -410,6 +410,15 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    /// `LARP_DEPTH_REUSE`: the view as one number (its texture and its
+    /// description), the same for the same view.
+    pub(crate) fn view_key(&self) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.resource as usize, self.described, self.desc).hash(&mut h);
+        h.finish() as usize
+    }
+
     /// The view description in the host's type (the same layout).
     pub(crate) fn desc(
         &self,
@@ -489,7 +498,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),

@@ -1023,7 +1023,10 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         // SAFETY: the title passes one of our lists.
         let state = unsafe { &(*this.cast::<List>()).state };
-        state.lock().unwrap_or_else(|e| e.into_inner()).flush_kept(host);
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        s.flush_kept(host);
+        s.depth_reuse_end(host);
+        drop(s);
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
@@ -2026,7 +2029,9 @@ fn clear_dsv_untaped(
         list.list
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
     };
-    list.note_gpu_work();
+    list.note_gpu_work();    if crate::depthreuse::on() {
+        with_state(this, |list, s| s.depth_cleared(list, &record, flags, depth, stencil, rects.is_some()));
+    }
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
@@ -2907,6 +2912,7 @@ fn execute_indirect_untaped(
                 crate::draw::Prepare::Ready => {
                     ran = true;
                     if kind != DISPATCH {
+                        s.depth_note(list, true, crate::draw::Shape::Indirect);
                         s.queried(list, true);
                     }
                 }

@@ -117,6 +117,7 @@ pub mod reflex;
 pub mod regions;
 mod render_graph;
 mod tape;
+mod depthreuse;
 mod residency;
 pub mod resource;
 pub mod root;
