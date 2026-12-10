@@ -11470,6 +11470,8 @@ impl Host {
                         read_backs(flight.lists[i].host());
                         crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
                         crate::tape::landed(flight.lists[i].host(), flight.queue);
+                        #[cfg(feature = "diagnostics")]
+                        crate::tune::landed(flight.lists[i].host());
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                     if let Some(card) = flight.card {
@@ -13905,6 +13907,8 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         crate::tape::reset(self);
+        #[cfg(feature = "diagnostics")]
+        crate::tune::landed(self);
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
@@ -14162,6 +14166,19 @@ impl HostList {
             }
         }
         layout
+    }
+
+    /// Diagnostics (the timing lane, `crate::tune`): this list's barrier
+    /// entries of `copy` so far, in recording order (range, layout).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn layout_entries(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Vec<([u32; 6], u32)> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(held, _, _)| std::sync::Arc::ptr_eq(held, copy))
+            .map(|&(_, sub, layout)| (sub, layout))
+            .collect()
     }
 
     pub(crate) fn layout_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
@@ -17000,6 +17017,8 @@ impl Meter {
         crate::cardzones::frame();
         crate::gpuprof::frame();
         crate::tape::present();
+        #[cfg(feature = "diagnostics")]
+        crate::tune::present();
         crate::shader_reload::frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {

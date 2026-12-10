@@ -1585,6 +1585,17 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
 }
 
+/// Diagnostics (the timing lane, `crate::tune`): one `Barrier` call of the
+/// layer's own global and texture barriers on `list`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn record_layer(list: &HostList, globals: &[Global], textures: &[Texture]) {
+    if globals.is_empty() && textures.is_empty() {
+        return;
+    }
+    list.noted_barrier();
+    record(&list.list7, globals, textures);
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {

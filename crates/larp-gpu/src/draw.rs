@@ -6351,6 +6351,19 @@ impl State {
         }
         self.observe_rr_dispatch(p);
         #[cfg(feature = "diagnostics")]
+        if crate::tune::on() {
+            crate::tune::dispatch(
+                list,
+                crate::tune::Dispatch {
+                    groups: [x, y, z],
+                    cmd: self.tape_cmd("dispatch", crate::tape::Shape::Grid([x, y, z]), true),
+                    uavs: uav_views(p, &self.compute),
+                    split: matches!(p.group_base, Some(_) if x > crate::indirect::PART),
+                    p,
+                },
+            );
+        }
+        #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
             crate::list::note_dispatch_x(all(asked), all([x, y, z]));
@@ -12186,6 +12199,7 @@ mod command_bench {
             quad_stage: false,
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            pointwise: std::sync::OnceLock::new(),
         })
     }
 
@@ -12459,6 +12473,31 @@ fn uav_textures(p: &HostPipeline, roots: &[Root]) -> Vec<usize> {
                 && !out.contains(&r)
             {
                 out.push(r);
+            }
+        }
+    }
+    out
+}
+
+/// Diagnostics (the timing lane, `crate::tune`): the unordered access
+/// views of textures `p`'s tables name with `roots`: the title texture and
+/// the view's description.
+#[cfg(feature = "diagnostics")]
+fn uav_views(p: &HostPipeline, roots: &[Root]) -> Vec<(usize, Option<[u32; 10]>)> {
+    let mut out: Vec<(usize, Option<[u32; 10]>)> = Vec::new();
+    for stage in &p.stages {
+        for u in &stage.translated().used {
+            if !matches!((u.root, u.kind), (RootType::Table, ResourceType::Uav)) {
+                continue;
+            }
+            let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                continue;
+            };
+            if let Some(View::Unordered(r, _, desc)) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                && crate::resource::buffer_bytes(r as This).is_none()
+                && !out.contains(&(r, desc))
+            {
+                out.push((r, desc));
             }
         }
     }

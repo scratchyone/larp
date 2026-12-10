@@ -569,6 +569,19 @@ pub(crate) fn begin(list: &HostList, kind: &'static str, targets: Option<(&[usiz
     Begin { id: t.id, slot: if timed() { slot } else { None } }
 }
 
+/// Where the command being recorded into `list` now goes on the tape
+/// (list, index), if the tape records the list: for lines of other
+/// diagnostics that join the tape's (`crate::tune`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn place(list: &HostList) -> Option<(u64, u32)> {
+    if !on() || !list.tape.has.load(Relaxed) {
+        return None;
+    }
+    let g = list.tape.tape();
+    let t = g.as_ref().filter(|t| t.id == list.id())?;
+    Some((t.id, t.cmds.len() as u32))
+}
+
 /// After the command `begin` began was recorded, on `list` (the list now:
 /// another one if the title's list was cut meanwhile).
 pub(crate) fn end(list: &HostList, begin: Begin, mut cmd: Cmd) {

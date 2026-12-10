@@ -116,6 +116,8 @@ pub mod reflex;
 pub mod regions;
 mod render_graph;
 mod tape;
+#[cfg(feature = "diagnostics")]
+mod tune;
 mod residency;
 pub mod resource;
 pub mod root;

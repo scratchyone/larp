@@ -934,6 +934,7 @@ pub(crate) fn bench_stage(stage: &'static str, hash: &str, param: u32, host: lar
         legacy_quad_translated: OnceLock::new(),
         base_tag: std::sync::atomic::AtomicU64::new(0),
         reloaded: Mutex::new(Vec::new()),
+        table_reach: OnceLock::new(),
     });
     host::Stage {
         shader,

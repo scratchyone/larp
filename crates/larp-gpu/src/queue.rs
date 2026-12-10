@@ -840,6 +840,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             let host_lists: Vec<_> = lists.iter().flat_map(|&l| crate::list::host_lists_of(l)).collect();
             crate::tape::submitted(if this.is_null() { u32::MAX } else { queue(this).kind }, &host_lists);
         }
+        #[cfg(feature = "diagnostics")]
+        if crate::tune::on() {
+            let host_lists: Vec<_> = lists.iter().flat_map(|&l| crate::list::host_lists_of(l)).collect();
+            crate::tune::submitted(&host_lists);
+        }
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
