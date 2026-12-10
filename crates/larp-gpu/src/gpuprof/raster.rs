@@ -150,6 +150,10 @@ struct Row<'a> {
     pass: Option<&'a str>,
     programs: String,
     pixels: Option<u64>,
+    /// Depth tests in it, in order of first use (`<`, `<=`, `>`, ... by
+    /// D3D12 comparison func number; a pass that flips direction clears
+    /// the card's coarse depth culling).
+    funcs: Vec<u32>,
 }
 
 fn ms(ticks: u64, hz: u64) -> f64 {
@@ -195,6 +199,11 @@ pub(crate) fn render(o: &mut String, c: &Capture, top: usize) {
             row.calls += u64::from(s.calls);
             row.stats.add(&st);
             row.raster = row.raster.or(s.raster.as_deref());
+            if let Some(d) = s.raster.as_deref().and_then(|r| Depth::parse(&r.state)).filter(|d| d.test)
+                && !row.funcs.contains(&d.func)
+            {
+                row.funcs.push(d.func);
+            }
             row.pass = row.pass.or(Some(pass));
             row.pixels = row.pixels.or_else(|| pixels(pass));
             if row.programs.is_empty() {
@@ -229,8 +238,8 @@ pub(crate) fn render(o: &mut String, c: &Capture, top: usize) {
     let _ = writeln!(o, "-- Raster: top {top} passes by GPU ms (overdraw = pixel invocations / target pixels) --");
     let _ = writeln!(
         o,
-        "{:>3} {:>9} {:>6} {:>10} {:>9} {:>10} {:>10}  pass",
-        "#", "total ms", "draws", "M px inv", "overdraw", "M prims", "M ms-prim"
+        "{:>3} {:>9} {:>6} {:>10} {:>9} {:>10} {:>10} {:<10}  pass",
+        "#", "total ms", "draws", "M px inv", "overdraw", "M prims", "M ms-prim", "z funcs"
     );
     let mut ps: Vec<_> = passes.into_values().collect();
     ps.sort_by(|a, b| b.ms.total_cmp(&a.ms));
@@ -239,9 +248,14 @@ pub(crate) fn render(o: &mut String, c: &Capture, top: usize) {
             || "-".to_owned(),
             |p| format!("{:.2}", r.stats.ps_invocations as f64 / p as f64),
         );
+        let funcs = if r.funcs.is_empty() {
+            "-".to_owned()
+        } else {
+            r.funcs.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+        };
         let _ = writeln!(
             o,
-            "{:>3} {:>9.3} {:>6} {:>10.3} {:>9} {:>10.3} {:>10.3}  {}",
+            "{:>3} {:>9.3} {:>6} {:>10.3} {:>9} {:>10.3} {:>10.3} {:<10}  {}",
             i + 1,
             r.ms,
             r.calls,
@@ -249,6 +263,7 @@ pub(crate) fn render(o: &mut String, c: &Capture, top: usize) {
             over,
             m(r.stats.c_primitives),
             m(r.stats.ms_primitives),
+            funcs,
             cut(r.pass.unwrap_or("-"), 60)
         );
     }
@@ -367,6 +382,8 @@ mod tests {
         assert!(o.contains("early: forced"), "{o}");
         // 25k invocations on a 10k-pixel target.
         assert!(o.contains("     2.50 "), "{o}");
+        // Both draws test with func 4 (less-equal).
+        assert!(o.contains(" 4          draws 100x100"), "{o}");
         // 1 ms over 20k invocations.
         assert!(o.contains("   50.00 "), "{o}");
     }
