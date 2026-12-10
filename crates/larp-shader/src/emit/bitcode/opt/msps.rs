@@ -8,14 +8,17 @@
 //! from that block to its last use, one register per value, though the
 //! values it is made of are live there anyway.
 //!
-//! `remat_cheap_values` makes such a value again in each later block that
-//! uses it, before the first use there, when that block is in no loop the
-//! value's block is not in and at most one of the value's operands is not
-//! live into it. Every use outside the value's own block is moved or none
-//! is, so wherever the value was live outside its block, at most one operand
-//! is live in its place: no program point holds more values than before.
-//! Clones are made one level at a time (an operand made again in the same
-//! round waits for the next), with liveness computed afresh each round.
+//! `remat_cheap_values` makes such a value again (with the chain of cheap
+//! values only it reads) in each later block that uses it, before the first
+//! use there, when that block is in no loop the value's block is not in, no
+//! phi takes the value from its own block, and every leaf of the chain is
+//! live at the new place but at most one (and then in one block only).
+//! Every use outside the value's own block is moved or none is, so the value
+//! dies in its block, and wherever it was live after it, its copy or that one
+//! leaf is live in its place: no program point holds more values than
+//! before. Values are made again one level at a time (a value whose leaf was
+//! made again waits for the next round), with liveness computed afresh each
+//! round.
 
 use super::super::{Bin, Cast, Inst, Module, Op, Term, TypeDef, V, for_each_operand};
 use super::successors;
@@ -252,7 +255,14 @@ impl Module {
                 }
                 let mut blocks: Vec<usize> = Vec::new();
                 let mut ok = true;
-                for &(ub, _) in &uses[v as usize] {
+                for &(ub, user) in &uses[v as usize] {
+                    // A phi's incoming value from `d` itself (a loop's
+                    // back edge) keeps `v` live out of `d`: its operands
+                    // would be live there as well.
+                    if ub == d && user.is_none() {
+                        ok = false;
+                        break;
+                    }
                     if ub == d || blocks.contains(&ub) {
                         continue;
                     }
@@ -265,8 +275,6 @@ impl Module {
                 if !ok || blocks.is_empty() || blocks.len() > MAX_BLOCKS {
                     continue;
                 }
-                // A use as a phi's incoming value from `d` itself is a use in
-                // `d` (live out of it), kept.
                 // The chain made again: `v` and, at each link, one cheap
                 // operand only that link reads (it dies where it is made);
                 // its leaves are the other operands.
@@ -311,9 +319,8 @@ impl Module {
                 {
                     continue;
                 }
-                // Every block's clone point, and the operands not live at
-                // any of them: at most one, the same for every block (the
-                // paths from `d` to two blocks may share their start).
+                // Every block's clone point, and the leaves not live at any
+                // of them: at most one.
                 let mut points: Vec<(usize, Option<u32>)> = Vec::with_capacity(blocks.len());
                 let mut extended: Option<u32> = None;
                 let mut fits = true;
@@ -348,7 +355,10 @@ impl Module {
                     }
                     points.push((ub, at.map(|k| body[k])));
                 }
-                if !fits {
+                // With a leaf live longer, made again in one block only: in
+                // two, one block's copy and the leaf the other needs later
+                // could be live at once where `v` alone was.
+                if !fits || (extended.is_some() && points.len() > 1) {
                     continue;
                 }
                 for &t in &tree {
