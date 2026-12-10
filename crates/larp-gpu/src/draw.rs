@@ -12001,6 +12001,8 @@ mod command_bench {
         /// What [`record`] leaves out (the breakdown): 0 nothing, 1 the
         /// draws, 2 every call into the state.
         static PART: Cell<u8> = const { Cell::new(0) };
+        /// Draws per pipeline bind in [`record`] (the breakdown varies it).
+        static RUN: Cell<usize> = const { Cell::new(4) };
         /// Host calls on this thread by kind (the first word a call folds).
         static KINDS: [Cell<u64>; 32] = const { [const { Cell::new(0) }; 32] };
     }
@@ -12398,8 +12400,9 @@ mod command_bench {
         // material now and then, the per-draw constants every draw.
         let base = rng.below(w.graphics.len() as u64) as usize;
         let mut draw = [0u32; DRAW_WORDS];
+        let run = RUN.with(Cell::get);
         for d in 0..draws {
-            if d % 4 == 0 {
+            if d % run == 0 {
                 let p = w.graphics[(base + rng.below(24) as usize) % w.graphics.len()];
                 with(&mut |s| s.set_pipeline(p));
             }
@@ -12604,15 +12607,17 @@ mod command_bench {
     fn command_stream_breakdown() {
         let w = workload(512, 128, 200);
         let reps = std::env::var("LARP_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
-        for round in 0..3 {
+        for (round, run) in [(0, 4), (1, 4), (2, 1), (3, 2), (4, 8), (5, 50)] {
+            RUN.with(|r| r.set(run));
             for (name, part, jit) in [("harness", 2, false), ("state calls", 1, false), ("all", 0, false), ("all, compiled binds", 0, true)] {
                 PART.with(|p| p.set(part));
                 super::JIT_TEST.with(|j| j.set(Some(jit)));
                 let (best, median, fp, calls) = measure(&w, 1, 50, 0, reps);
-                println!("BENCH breakdown round {round} {name}: {best:.1} ns/draw best, {median:.1} median; stream {fp:016x}, {calls} host calls");
+                println!("BENCH breakdown round {round} run {run} {name}: {best:.1} ns/draw best, {median:.1} median; stream {fp:016x}, {calls} host calls");
             }
         }
         PART.with(|p| p.set(0));
+        RUN.with(|r| r.set(4));
         super::JIT_TEST.with(|j| j.set(None));
     }
 
