@@ -28,6 +28,8 @@ struct Row {
     i: usize,
     stage: String,
     container: usize,
+    code_bytes: usize,
+    machine: usize,
     console: usize,
     dxil_ins: u64,
     dxil_bytes: usize,
@@ -37,7 +39,7 @@ struct Row {
     ops: HashMap<&'static str, u32>,
 }
 
-fn console(c: &[u8]) -> Result<(String, usize, HashMap<&'static str, u32>), String> {
+fn console(c: &[u8]) -> Result<(String, usize, usize, usize, HashMap<&'static str, u32>), String> {
     let c = larp_shader::Container::parse(c).map_err(|e| e.to_string())?;
     let part = c.part(FourCC::DXIL).ok_or("no DXIL part")?;
     let native = larp_shader::native_programs(part.data)
@@ -46,6 +48,8 @@ fn console(c: &[u8]) -> Result<(String, usize, HashMap<&'static str, u32>), Stri
         .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))
         .ok_or("no vs/ps/cs/ms program")?;
     let stage = format!("{:?}", native.stage);
+    let code = native.patched_code();
+    let machine = larp_shader::gfx10::decode(&code).map_err(|e| e.to_string())?.len();
     let p = larp_shader::spill::build(&native).map_err(|e| e.to_string())?;
     let mut ops = HashMap::new();
     let mut n = 0;
@@ -55,7 +59,7 @@ fn console(c: &[u8]) -> Result<(String, usize, HashMap<&'static str, u32>), Stri
             n += 1;
         }
     }
-    Ok((stage, n, ops))
+    Ok((stage, code.len(), machine, n, ops))
 }
 
 fn main() {
@@ -104,9 +108,9 @@ fn main() {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&i) = pick.get(k) else { break };
                     let c = cs[i];
-                    let (mut stage, console_n, ops) = match console(c) {
+                    let (mut stage, code_bytes, machine, console_n, ops) = match console(c) {
                         Ok(x) => x,
-                        Err(e) => (String::new(), 0, HashMap::from([("<undecodable>", 0)])).tap(|_| eprintln!("{i}: {e}")),
+                        Err(e) => (String::new(), 0, 0, 0, HashMap::from([("<undecodable>", 0)])).tap(|_| eprintln!("{i}: {e}")),
                     };
                     #[cfg(feature = "attrib")]
                     let _ = larp_shader::emit::attrib::take();
@@ -144,6 +148,8 @@ fn main() {
                         i,
                         stage,
                         container: c.len(),
+                        code_bytes,
+                        machine,
                         console: console_n,
                         dxil_ins,
                         dxil_bytes,
@@ -160,14 +166,16 @@ fn main() {
     let mut rows = rows.into_inner().unwrap();
     rows.sort_by_key(|r| r.i);
     let mut f = std::fs::File::create(out.join("shaders.csv")).unwrap();
-    writeln!(f, "i,stage,container_bytes,console_ins,dxil_ins,dxil_bytes,translate_ms,cost_proxy,error").unwrap();
+    writeln!(f, "i,stage,container_bytes,code_bytes,machine_ins,ir_ins,dxil_ins,dxil_bytes,translate_ms,cost_proxy,error").unwrap();
     for r in &rows {
         writeln!(
             f,
-            "{},{},{},{},{},{},{:.2},{:.0},{}",
+            "{},{},{},{},{},{},{},{},{:.2},{:.0},{}",
             r.i,
             r.stage,
             r.container,
+            r.code_bytes,
+            r.machine,
             r.console,
             r.dxil_ins,
             r.dxil_bytes,
