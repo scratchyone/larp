@@ -351,7 +351,7 @@ pub fn run(
 /// the title starts), else the cache's `pipelines`. A folder asked for that
 /// is inside the source tree or cannot be made is said once, and the
 /// cache's is used.
-fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
+pub(crate) fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
     use larp_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
     let setting = larp_hle::settings::layer_value(settings, "pipeline_cache_dir");
     let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
@@ -384,7 +384,7 @@ fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::
 /// trimmed, as `LARP_PRELOAD` is: cmd's `set LARP_KEEP_GRAPHICS_PIPELINES=1 && ...`
 /// leaves `1 `, which was read as off with no word. Any value but `0` or `1` is
 /// still off, and is now said.
-fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
+pub(crate) fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
     let Some(value) = env else {
         return setting == Some("on");
     };

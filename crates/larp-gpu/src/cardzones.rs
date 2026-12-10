@@ -883,6 +883,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending, what: &'static str) {
                     calls: mark.calls,
                     start: captured[k],
                     end: captured[k + 1],
+                    scope: mark.scope,
                 }
             })
             .collect();

@@ -26,6 +26,30 @@ pub struct Shot {
     pub png: Vec<u8>,
 }
 
+/// A frame as read back, before any conversion: kept while a capture
+/// plays (`larp replay`), for the perceptual verifier's input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Raw {
+    /// The swap chain's DXGI format (its number).
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub row_pitch: u32,
+    /// The swap chain's colour space ([`SPACE_SDR`], [`SPACE_SCRGB`],
+    /// [`SPACE_HDR10`]).
+    pub color_space: i32,
+    pub bytes: Vec<u8>,
+}
+
+/// The last frame read back while a capture plays, by its ticket.
+static RAW: Mutex<Option<(u64, Raw)>> = Mutex::new(None);
+
+/// The raw frame of `ticket` (while a capture plays), taken.
+pub fn take_raw(ticket: u64) -> Option<Raw> {
+    let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
+    if raw.as_ref().is_some_and(|(t, _)| *t == ticket) { raw.take().map(|(_, r)| r) } else { None }
+}
+
 /// A shot asked for, taken or failed.
 #[derive(Default)]
 struct State {
@@ -176,6 +200,10 @@ impl Claim {
             rows
         };
         let format = f.Format.0 as u32;
+        if crate::replay::replaying() {
+            let raw = Raw { format, width, height, row_pitch: pitch as u32, color_space, bytes: rows.clone() };
+            *RAW.lock().unwrap_or_else(|e| e.into_inner()) = Some((ticket, raw));
+        }
         let paper_white = if color_space == SPACE_SDR { 0.0 } else { crate::hdr::paper_white() };
         let encode = move || {
             let started = Instant::now();

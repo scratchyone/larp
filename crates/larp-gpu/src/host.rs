@@ -11637,6 +11637,26 @@ impl Host {
         }
     }
 
+    /// The replay lab (`crate::replay::card`): waits until every flight has
+    /// landed and both host queues have run everything sent to them, under
+    /// the submission lock, so nothing is sent meanwhile.
+    pub(crate) fn replay_drain(&self) {
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        self.settle(&mut submitted, crate::queues::WHY_SETUP);
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            let value = submitted[queue];
+            // SAFETY: our fence and event; the event is the submission
+            // lock's, which is held.
+            unsafe {
+                if self.fences[queue].GetCompletedValue() < value
+                    && self.fences[queue].SetEventOnCompletion(value, self.event).is_ok()
+                {
+                    wait_card(self.event, "the replay lab's drain");
+                }
+            }
+        }
+    }
+
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
@@ -19894,8 +19914,11 @@ impl Host {
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
+            // While a capture plays the window stays hidden: no display mode.
             let display_mode = std::env::var("LARP_DISPLAY_MODE")
                 .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
+                .ok()
+                .filter(|_| !crate::replay::replaying())
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
@@ -21404,13 +21427,21 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        // While a capture plays (`larp replay`) the window is never shown:
+        // made hidden, off the screens, and nothing shows it later. The
+        // swap chain presents into it all the same.
+        let (style, ex, at) = if crate::replay::replaying() {
+            (WS_OVERLAPPEDWINDOW, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, -32000)
+        } else {
+            (WS_OVERLAPPEDWINDOW | WS_VISIBLE, WINDOW_EX_STYLE(0), CW_USEDEFAULT)
+        };
         CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            ex,
             CLASS,
             w!("larp"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            style,
+            at,
+            at,
             rect.right - rect.left,
             rect.bottom - rect.top,
             None,

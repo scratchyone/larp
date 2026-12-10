@@ -18,6 +18,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod replay;
 mod run;
 mod shader;
 mod startup_report;
@@ -165,6 +166,40 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Play a capture of the title's frames (the frame-replay lab) with no
+    /// title and no window shown, writing the oracle, the pictures and the
+    /// card's time per list and pass. The run's addresses (the capture's
+    /// `ranges.tsv`) are reserved before anything else of the process.
+    Replay {
+        /// The capture's folder.
+        dir: PathBuf,
+        /// The window's frames to play: `first:end` (end not played) or one.
+        #[arg(long, value_name = "A:B", value_parser = replay::parse_frames)]
+        frames: Option<(u64, u64)>,
+        /// How many times to play them (timing every time; the oracle and
+        /// pictures the first time).
+        #[arg(long, default_value_t = 1)]
+        repeat: u32,
+        /// Where the output goes (default: `<dir>/out`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Which repeat this process plays (set when it runs itself again).
+        #[arg(long, default_value_t = 0, hide = true)]
+        repeat_index: u32,
+    },
+    /// Compare two replay outputs, or one and a capture's `golden/`: hashes
+    /// per frame and key, pictures pixel by pixel, card time per pass.
+    /// Exits 0 when every hash and picture is equal, 2 when not.
+    ReplayDiff {
+        a: PathBuf,
+        b: PathBuf,
+        /// Where the report and difference pictures go (default: `<b>/diff`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Passes shown in the timing table.
+        #[arg(long, default_value_t = 40)]
+        top: usize,
+    },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
@@ -246,6 +281,10 @@ pub fn run_cli() -> Result<()> {
 }
 
 fn run_cli_code() -> Result<i32> {
+    // `larp replay <dir>`: the run's addresses, before anything of ours
+    // can take one (it allocates nothing on the heap).
+    #[cfg(windows)]
+    larp_gpu::replay::ranges::reserve_from_command_line();
     agility::choose();
     if std::env::var_os("LARP_BLOB_COMPILER").is_some() {
         larp_hle::run_blob_compiler();
@@ -294,6 +333,10 @@ fn run_cli_code() -> Result<i32> {
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
+        Command::Replay { dir, frames, repeat, out, repeat_index } => {
+            return replay::run(&dir, frames, repeat, out, repeat_index);
+        }
+        Command::ReplayDiff { a, b, out, top } => return replay::diff(&a, &b, out, top),
         Command::Run {
             exe,
             unimplemented,
