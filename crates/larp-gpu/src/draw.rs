@@ -4848,6 +4848,8 @@ impl State {
         self.vrs_bound_host = bound;
         if altered {
             // GPU tile downsample altered descriptor heap, compute root signature, and PSO.
+            // It writes the layer's shading-rate image alone (`crate::incr`).
+            crate::incr::wrote(list, Some(Vec::new()));
             list.note_gpu_work();
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
@@ -9248,6 +9250,8 @@ impl State {
                 crate::hudless::INTERFACE_REST,
             )]);
         }
+        // Into the layer's own target (`crate::incr`: no title byte).
+        crate::incr::wrote(list, Some(Vec::new()));
         list.note_gpu_work();
         list.keep(&variant.pso);
         self.targets_viewed(list);
@@ -9395,6 +9399,7 @@ impl State {
         }
         // SAFETY: as above, with our target set.
         crate::query::outside(list, || unsafe { list.list.DrawInstanced(count, instances, from, first_instance) });
+        crate::incr::wrote(list, Some(Vec::new()));
         list.note_gpu_work();
         // SAFETY: an open list; back to the ring's resting state.
         unsafe {
