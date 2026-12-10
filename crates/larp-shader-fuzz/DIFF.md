@@ -64,19 +64,29 @@ flowchart LR
 lavapipe reports compute subgroups of `LP_NATIVE_VECTOR_WIDTH / 32` lanes (8 with AVX2), so a
 translation that declares `WaveSize(32)` is refused. With `LP_NATIVE_VECTOR_WIDTH=1024` it reports
 32 lanes, but llvmpipe still compiles compute shaders 16 lanes wide (`lp_state_cs.c` caps
-`cs_type.length` at 16): lanes 16–31 of every wave silently run nothing. The patch lifts that cap
-(and the texture-function caps) to 64 and `LP_MAX_VECTOR_WIDTH` to 1024 (exactly 32 lanes).
-Measured dead ends: `LP_MAX_VECTOR_WIDTH` 2048 segfaults lavapipe on about half of the generated
-programs (even ones that run at 8 lanes), and raising `LP_MIN_VECTOR_ALIGN` breaks texel fetches.
-So waves of 64 do not run; the host wave is 32, as on NVIDIA.
+`cs_type.length` at 16): lanes 16–31 of every wave silently run nothing. The patch:
+- lifts the 16-lane caps (compute, texture and size functions) to 64;
+- raises `LP_MAX_VECTOR_WIDTH` to 1024 (32 lanes);
+- fixes a stack overflow at 32 lanes: `lp_build_pack` (`lp_bld_nir_soa.c`) writes `2 * length`
+  shuffle entries into an array of `LP_MAX_VECTOR_WIDTH / 32` (found with a debug build's stack
+  protector; it crashed about 40% of generated programs, and may have corrupted results of others
+  without crashing; that part is unverified).
+
+Measured dead ends (2026-12-10): `LP_MAX_VECTOR_WIDTH` 2048 still crashes some generated programs
+(cause not found), and raising `LP_MIN_VECTOR_ALIGN` breaks texel fetches. Waves of 64 do not
+run; the host wave is 32, as on NVIDIA. An ASan build of lavapipe does not run under Wine.
 
 Known-answer checks of the executor (synthetic, `tools/check_*.py`):
 - `check_wave32.py` on `tools/demo/wave.s`: readfirstlane, ballot + popcount, DPP `row_shr:1`
   and `quad_perm`, `ds_swizzle` SWAP16, `mbcnt_lo`, readlane, over 64-thread groups (two waves of
   32), 4 seeds: 3108/3108 lane results right with the patch; 1990 wrong with stock lavapipe at
   1024 bits (lanes 16–31 never ran).
-- `check_typed_image.py` on `tools/demo/typed_image.s`: typed buffer loads and 2D image loads,
-  1344/1344 right.
+- `check_typed_image.py` on `tools/demo/typed_image.s`: typed buffer loads and 2D image loads.
+  1344/1344 right at 8 lanes (stock and patched lavapipe) and with an earlier 2048-wide build;
+  **with the shipped 1024 build at 32 lanes the R32G32B32A32 image loads come back with texels
+  permuted inside 4x4 blocks (836/1344 wrong)**. Both translations get the same permutation, so
+  old-vs-new comparisons stay valid, but an absolute (console-oracle) comparison of image reads is
+  not, until this is fixed. Typed buffer loads are right.
 
 ## Use
 
@@ -125,7 +135,7 @@ each writable buffer; `exec --oracle DIR` then compares both translations agains
 
 Old = `stage2-v21.3-shaders-v2` (5d1486d3), new = the same plus one patch to `emit/lower.rs`:
 
-| mutation | what it breaks | expected | result (demo corpus, 7 programs, 4 seeds) |
+| mutation | what it breaks | expected | result (hand-written demo corpus, 7 programs, 4 seeds) |
 |---|---|---|---|
 | `legacy-mul-plain` | `v_mul_legacy_f32` as a plain multiply (no 0·x = +0 rule) | caught | caught: `alu_float`, old `00000000` new `80000000` (−0), 16 words |
 | `max-zero-sign` | sign of a zero result of `v_max/v_min` swapped | caught | caught: `alu_float` (1 word) and `f16` (8 words) |
@@ -133,8 +143,28 @@ Old = `stage2-v21.3-shaders-v2` (5d1486d3), new = the same plus one patch to `em
 
 All three runs: interfaces equal, dxv clean on both sides.
 
+The same three mutations on 1000 programs from the generator (`fuzz-gen`, generic profile,
+`FUZZ_STAGE=cs`, seeds 5000-5999, ops stage2 refuses avoided; 474 translate), 4 seeds, shipped
+lavapipe build:
+
+| run | DXIL differs | same | DIFFERS (non-NaN) | racy | pso-failed |
+|---|---|---|---|---|---|
+| identity (old = new, same DXIL) | 0 | 351 | 0 | 45 | 78 |
+| `legacy-mul-plain` | 333 | 293 | 60 (56) | 43 | 78 |
+| `max-zero-sign` | 457 | 292 | 60 (54) | 44 | 78 |
+| `legacy-mul-fabs-equivalent` | 342 | 350 | 5 (2) | 41 | 78 |
+
+So the equivalent rewrite is flagged on 5 of 396 executed programs (2 with `--nan-equal`): the
+residual false-positive rate on generated programs is about 0.5-1%, not yet explained. `racy`
+(a translation that differs from itself over two runs of one pipeline) is about 11% of executed
+programs and is excluded, not blamed. `pso-failed` is vkd3d-proton's `CreateComputePipelineState`
+refusing the translation (same on both sides). 526 of 1000 do not translate with stage2 at all.
+
 ## Not covered yet
 
+- Throughput (4-vCPU boat box, 4 Wine processes): 6.7-10 corpus programs/s end to end, about
+  3.5 executed programs/s (each: 2 translations x 4 seeds x 2 runs); translation about 400/s;
+  each side's build about 45 s.
 - Pixel, vertex and mesh programs are translated, interface-compared, dxv-checked and counted,
   but not executed (exec says `pso-failed`).
 - Heap samplers are all point/clamp; title memory by address (`t254`) is empty, so such reads
