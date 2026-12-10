@@ -1037,7 +1037,7 @@ impl Shader {
             base.cut_outputs(inputs);
         }
         let mut vs = base.clone();
-        vs.m.mesh_vertex_program(lanes)?;
+        vs.m.mesh_vertex_program(lanes, if super::host_uses_wave32() { 32 } else { 64 })?;
         vs.mesh = None;
         vs.threads = None;
         vs.pixel = false;

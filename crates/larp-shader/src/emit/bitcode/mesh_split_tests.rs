@@ -31,6 +31,9 @@ struct Shape {
     /// the vertex count read from the first lane (a value every lane holds
     /// alike), and a primitive's dword too (one no vertex needs).
     console_order: bool,
+    /// (With `console_order`.) The vertex count's first-lane read is of a
+    /// value of the thread's lane within its wave (not alike in the wave).
+    lane_first: bool,
 }
 
 /// A mesh program shaped as the lowering makes the console's meshlet
@@ -166,7 +169,20 @@ fn template(s: Shape) -> (Module, MeshCounts) {
     let k118 = k(&mut m, 118);
     if s.console_order {
         m.terminate(top, Term::Br(pcheck));
-        let first_v = m.call(vtop, f_wave_i, vec![k118, nv]);
+        // a value of the half of the console's wave the thread is in (alike in
+        // a host wave of 32), or of its lane (not alike)
+        let k63 = m.i32(63);
+        let (k32, k5, k3c) = (m.i32(32), m.i32(5), m.i32(3));
+        let lane = m.bin(vtop, Bin::And, flat, k63);
+        let part = if s.lane_first {
+            m.bin(vtop, Bin::And, flat, k1)
+        } else {
+            let high = m.cmp(vtop, pred::IUGE, lane, k32);
+            m.select(vtop, high, k5, k3c)
+        };
+        let sent = m.bin(vtop, Bin::Add, nv, part);
+        let first_v = m.call(vtop, f_wave_i, vec![k118, sent]);
+        let first_v = m.bin(vtop, Bin::Sub, first_v, part);
         let lane_v = m.cmp(vtop, pred::IULT, flat, first_v);
         m.terminate(vtop, Term::CondBr(lane_v, vert, out));
     } else {
@@ -442,7 +458,7 @@ fn check_split_as(
     let mut cs = ms.clone();
     cs.mesh_index_program(LANES, MAX_PRIMS).expect("index program");
     let mut vs = ms.clone();
-    vs.mesh_vertex_program(LANES).expect("vertex program");
+    vs.mesh_vertex_program(LANES, 32).expect("vertex program");
     for (m, compute) in [(&mut cs, true), (&mut vs, false)] {
         check_dominance(m).expect("dominance");
         if passes != 0 {
@@ -493,7 +509,7 @@ fn a_program_in_the_consoles_order_splits_the_same() {
     }
     // the vertex program keeps no primitive work and no lane reads
     let mut vs = ms.clone();
-    vs.mesh_vertex_program(LANES).unwrap();
+    vs.mesh_vertex_program(LANES, 32).unwrap();
     let names: Vec<&str> = vs
         .blocks
         .iter()
@@ -522,7 +538,7 @@ fn programs_that_do_not_split_are_refused_with_why() {
         let mut vs = ms.clone();
         let mut cs = ms.clone();
         (
-            vs.mesh_vertex_program(LANES).err(),
+            vs.mesh_vertex_program(LANES, 32).err(),
             cs.mesh_index_program(LANES, MAX_PRIMS).err(),
         )
     };
@@ -535,6 +551,11 @@ fn programs_that_do_not_split_are_refused_with_why() {
     assert_eq!(other.0, Some("a vertex written by another thread"));
     let prim = refused(Shape { prim_out: true, ..Shape::default() });
     assert_eq!(prim, (Some("a per-primitive output"), Some("a per-primitive output")));
+    let lane = refused(Shape { console_order: true, lane_first: true, ..Shape::default() });
+    assert_eq!(
+        lane.0,
+        Some("the vertex part reads the first lane of a value not shown alike in the group")
+    );
     let uav = refused(Shape { uav: true, ..Shape::default() });
     assert_eq!(
         uav,

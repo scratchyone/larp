@@ -303,7 +303,9 @@ impl Module {
 
     /// The vertex program of a mesh program of `lanes` threads (in x): see
     /// the module notes. Its one input is `SV_VertexID` (input element 0).
-    pub(crate) fn mesh_vertex_program(&mut self, lanes: u32) -> Result<(), &'static str> {
+    /// `wave`: the lanes of a host wave, which runs a run of `wave` threads of
+    /// the group aligned to `wave` (a first-lane read gives the value of such a run).
+    pub(crate) fn mesh_vertex_program(&mut self, lanes: u32, wave: u32) -> Result<(), &'static str> {
         self.split_common()?;
         if lanes == 0 {
             return Err("no threads");
@@ -356,7 +358,12 @@ impl Module {
                 _ => None,
             })
             .collect();
-        let alike = self.group_uniform(&firsts.iter().map(|f| f.1).collect::<Vec<_>>());
+        let mut alike = self.group_uniform(&firsts.iter().map(|f| f.1).collect::<Vec<_>>());
+        for (k, &(_, x)) in firsts.iter().enumerate() {
+            if !alike[k] {
+                alike[k] = self.alike_in_waves(x, &roles, lanes, wave);
+            }
+        }
         let first_of: std::collections::HashMap<u32, V> = firsts
             .iter()
             .zip(&alike)
@@ -571,6 +578,205 @@ impl Module {
             self.insts[i as usize].op = Op::Call(f_out, vec![k5, args[1], args[2], args[3], args[4]]);
         }
         Ok(())
+    }
+
+    /// Whether every thread of an aligned run of `wave` threads of the group
+    /// computes `x` the same: `x` is made, by operations that read no memory
+    /// and no other lane, of values every thread of the group computes alike
+    /// and of values of the thread's index alone that are the same for every
+    /// thread of such a run (each of those checked for every index below
+    /// `lanes`). A first-lane read of such a value in such a run is the value.
+    fn alike_in_waves(&self, x: V, roles: &[Role], lanes: u32, wave: u32) -> bool {
+        if wave == 0 || !wave.is_power_of_two() {
+            return false;
+        }
+        // The values `x` is made of, up to those of the group or of the index alone.
+        let mut nodes: Vec<u32> = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut stack = vec![x];
+        while let Some(v) = stack.pop() {
+            let V::Inst(i) = v else { continue };
+            if !seen.insert(i) || nodes.len() > 4096 {
+                continue;
+            }
+            nodes.push(i);
+            if self.is_flat(roles, v) {
+                continue;
+            }
+            for_each_operand(&self.insts[i as usize].op, |o| stack.push(o));
+        }
+        let group = self.group_uniform(&nodes.iter().map(|&i| V::Inst(i)).collect::<Vec<_>>());
+        let of_group: HashSet<u32> = nodes.iter().zip(&group).filter(|x| *x.1).map(|x| *x.0).collect();
+        // Of the index alone: made of constants and the index.
+        let mut memo: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+        fn of_index(m: &Module, roles: &[Role], v: V, memo: &mut std::collections::HashMap<u32, bool>, depth: u32) -> bool {
+            match v {
+                V::Const(_) => true,
+                V::Inst(i) => {
+                    if let Some(&b) = memo.get(&i) {
+                        return b;
+                    }
+                    if depth > 512 {
+                        return false;
+                    }
+                    memo.insert(i, false);
+                    let b = m.is_flat(roles, v)
+                        || (m.lane_free_op(i) && {
+                            let mut all = true;
+                            for_each_operand(&m.insts[i as usize].op, |o| {
+                                all &= matches!(o, V::Func(_)) || of_index(m, roles, o, memo, depth + 1)
+                            });
+                            all
+                        });
+                    memo.insert(i, b);
+                    b
+                }
+                _ => false,
+            }
+        }
+        // Check the way from `x` down to group and index values.
+        let mut stack = vec![x];
+        let mut done: HashSet<u32> = HashSet::new();
+        while let Some(v) = stack.pop() {
+            let V::Inst(i) = v else { continue };
+            if !done.insert(i) || of_group.contains(&i) {
+                continue;
+            }
+            if of_index(self, roles, v, &mut memo, 0) {
+                // the same in every run of `wave` threads, for every index
+                let same = (0..lanes).all(|t| {
+                    let first = t & !(wave - 1);
+                    match (self.eval_at(v, t, roles), self.eval_at(v, first, roles)) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => false,
+                    }
+                });
+                if !same {
+                    return false;
+                }
+                continue;
+            }
+            if !self.lane_free_op(i) {
+                return false;
+            }
+            for_each_operand(&self.insts[i as usize].op, |o| stack.push(o));
+        }
+        true
+    }
+
+    /// Whether instruction `i` reads nothing but its operands (no memory, no
+    /// other lane, no join of branches).
+    fn lane_free_op(&self, i: u32) -> bool {
+        match &self.insts[i as usize].op {
+            Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Select(..) | Op::Extract(..) => true,
+            Op::Call(f, _) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let s = name.strip_prefix("dx.op.").unwrap_or(name);
+                self.funcs[*f as usize].attr == Some(Attr::ReadNone)
+                    && ["unary.", "unaryBits.", "binary.", "tertiary.", "quaternary."].iter().any(|p| s.starts_with(p))
+            }
+            _ => false,
+        }
+    }
+
+    /// The integer value of `v` (made of constants and the thread's index) at index `t`.
+    fn eval_at(&self, v: V, t: u32, roles: &[Role]) -> Option<u64> {
+        let bits = |m: &Module, v: V| match m.types[m.type_of(v).0 as usize] {
+            super::super::TypeDef::Int(b) => Some(b),
+            _ => None,
+        };
+        let mask = |b: u32| if b >= 64 { !0u64 } else { (1u64 << b) - 1 };
+        let sx = |x: u64, b: u32| if b >= 64 { x as i64 } else { ((x << (64 - b)) as i64) >> (64 - b) };
+        match v {
+            V::Const(_) => Some(self.int_value(v)? as u64 & mask(bits(self, v)?)),
+            V::Inst(i) => {
+                if self.is_flat(roles, v) {
+                    return Some(u64::from(t));
+                }
+                let b = bits(self, v)?;
+                let r = match &self.insts[i as usize].op {
+                    Op::Bin(op, x, y) => {
+                        let (x, y) = (self.eval_at(*x, t, roles)?, self.eval_at(*y, t, roles)?);
+                        match op {
+                            Bin::Add => x.wrapping_add(y),
+                            Bin::Sub => x.wrapping_sub(y),
+                            Bin::Mul => x.wrapping_mul(y),
+                            Bin::UDiv => x.checked_div(y)?,
+                            Bin::URem => x.checked_rem(y)?,
+                            Bin::SDiv => (sx(x, b).checked_div(sx(y, b))?) as u64,
+                            Bin::Shl => {
+                                if y >= u64::from(b) { return None }
+                                x << y
+                            }
+                            Bin::LShr => {
+                                if y >= u64::from(b) { return None }
+                                x >> y
+                            }
+                            Bin::AShr => {
+                                if y >= u64::from(b) { return None }
+                                (sx(x, b) >> y) as u64
+                            }
+                            Bin::And => x & y,
+                            Bin::Or => x | y,
+                            Bin::Xor => x ^ y,
+                        }
+                    }
+                    Op::Cmp(p, x, y) => {
+                        let ob = bits(self, *x)?;
+                        let (x, y) = (self.eval_at(*x, t, roles)?, self.eval_at(*y, t, roles)?);
+                        let (a, c) = (sx(x, ob), sx(y, ob));
+                        u64::from(match *p {
+                            pred::EQ => x == y,
+                            pred::NE => x != y,
+                            pred::IUGT => x > y,
+                            pred::IUGE => x >= y,
+                            pred::IULT => x < y,
+                            pred::IULE => x <= y,
+                            pred::SGT => a > c,
+                            pred::SGE => a >= c,
+                            pred::SLT => a < c,
+                            pred::SLE => a <= c,
+                            _ => return None,
+                        })
+                    }
+                    Op::Select(c, x, y) => {
+                        if self.eval_at(*c, t, roles)? & 1 != 0 { self.eval_at(*x, t, roles)? } else { self.eval_at(*y, t, roles)? }
+                    }
+                    Op::Cast(op, x) => {
+                        let ob = bits(self, *x)?;
+                        let x = self.eval_at(*x, t, roles)?;
+                        match op {
+                            super::super::Cast::ZExt | super::super::Cast::Trunc => x,
+                            super::super::Cast::SExt => sx(x, ob) as u64,
+                            _ => return None,
+                        }
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        let s = name.strip_prefix("dx.op.").unwrap_or(name);
+                        let code = self.int_value(*args.first()?)?;
+                        let a = |k: usize| self.eval_at(*args.get(k)?, t, roles);
+                        let sb = |x: u64| sx(x, b);
+                        match (s.split('.').next()?, code) {
+                            ("unaryBits", 31) => u64::from((a(1)? & mask(b)).count_ones()),
+                            ("unaryBits", 32) => {
+                                let x = a(1)? & mask(b);
+                                if x == 0 { mask(b) } else { u64::from(x.trailing_zeros()) }
+                            }
+                            ("unary", 30) => u64::from((a(1)? as u32).reverse_bits()),
+                            ("binary", 37) => sb(a(1)?).max(sb(a(2)?)) as u64,
+                            ("binary", 38) => sb(a(1)?).min(sb(a(2)?)) as u64,
+                            ("binary", 39) => a(1)?.max(a(2)?),
+                            ("binary", 40) => a(1)?.min(a(2)?),
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                };
+                Some(r & mask(b))
+            }
+            _ => None,
+        }
     }
 
     /// The immediate postdominator of each reached block (`None`: the
