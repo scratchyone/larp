@@ -1067,16 +1067,52 @@ impl Module {
     /// [`MESH_PSO_OPT`]'s last passes (`compiler::manager`).
     pub(super) fn narrow_raw_load_masks_and_sink(&mut self, guarded_fuse: bool, ms_ps_hot: bool) {
         self.narrow_raw_load_masks();
-        // A value moved down to its uses can keep the values it is made
-        // of live in its place, more of them than it was: the move is
-        // undone where the program's peak rises.
+        self.sink_unless_the_peak_rises(guarded_fuse, ms_ps_hot, false);
+    }
+
+    /// `sink_dominator_tree` (with `pressure`, only where a move keeps no
+    /// more values live). A value moved down to its uses can keep the
+    /// values it is made of live in its place, more of them than it was:
+    /// the move is undone where the program's peak rises.
+    fn sink_unless_the_peak_rises(&mut self, guarded_fuse: bool, ms_ps_hot: bool, pressure: bool) {
         let bodies: Vec<Vec<u32>> = self.blocks.iter().map(|b| b.body.clone()).collect();
         let peak = self.peak_registers();
-        if self.sink_dominator_tree(guarded_fuse, ms_ps_hot) && self.peak_registers() > peak {
+        if self.sink_dominator_tree(guarded_fuse, ms_ps_hot, pressure) && self.peak_registers() > peak {
             for (b, body) in self.blocks.iter_mut().zip(bodies) {
                 b.body = body;
             }
         }
+    }
+
+    /// [`MESH_PSO_OPT`]'s last passes with [`LIVE_RANGE`] on, and the steps
+    /// after them ([`MS_PS_REMAT`], [`GUARD_REGIONS`], [`LIVE_RANGE`]) run
+    /// twice: once sinking as far as the uses go, once sinking only where
+    /// a move keeps no more values live. The run that leaves the lower
+    /// register peak is kept, the far one on a tie (`compiler::manager`).
+    pub(super) fn pressure_tail(&mut self, passes: u64, guarded_fuse: bool, ms_ps_hot: bool) {
+        self.narrow_raw_load_masks();
+        let saved = (self.insts.clone(), self.blocks.clone());
+        self.sink_and_tail(passes, guarded_fuse, ms_ps_hot, false);
+        let far = self.register_peak();
+        let far_module = (
+            std::mem::replace(&mut self.insts, saved.0),
+            std::mem::replace(&mut self.blocks, saved.1),
+        );
+        self.sink_and_tail(passes, guarded_fuse, ms_ps_hot, true);
+        if self.register_peak() >= far {
+            (self.insts, self.blocks) = far_module;
+        }
+    }
+
+    fn sink_and_tail(&mut self, passes: u64, guarded_fuse: bool, ms_ps_hot: bool, pressure: bool) {
+        self.sink_unless_the_peak_rises(guarded_fuse, ms_ps_hot, pressure);
+        if self.is_mesh_or_pixel && passes & MS_PS_REMAT != 0 {
+            self.remat_and_drop_dead();
+        }
+        if passes & GUARD_REGIONS != 0 {
+            self.guard_regions();
+        }
+        self.shorten_live_ranges();
     }
 
     /// Per function: what a call of it does.

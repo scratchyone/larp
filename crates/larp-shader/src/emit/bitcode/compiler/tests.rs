@@ -599,6 +599,6 @@ fn the_standard_pipeline_verifies_on_the_bundled_modules() {
     let names: Vec<_> = report.ran.iter().map(|r| r.0).collect();
     assert_eq!(
         names,
-        ["front", "barrier-fences", "wave-barriers", "dead", "mesh-pso-tail", "live-range"]
+        ["front", "barrier-fences", "wave-barriers", "dead", "pressure-tail"]
     );
 }

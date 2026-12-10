@@ -107,6 +107,21 @@ fn mesh_pso_tail(m: &mut Module, _: &mut AnalysisCache, passes: u64) -> Outcome 
     Outcome::LEGACY
 }
 
+/// [`MESH_PSO_OPT`]'s last passes with [`LIVE_RANGE`]: the tail from
+/// [`mesh_pso_tail`] through [`live_range`], once sinking as far as the
+/// uses go and once only where a move keeps no more values live, the run
+/// with the lower register peak kept. The steps it runs are off after it.
+fn pressure_tail(m: &mut Module, _: &mut AnalysisCache, passes: u64) -> Outcome {
+    m.pressure_tail(passes, passes & GUARDED_FUSE != 0, passes & MS_PS_HOT != 0);
+    Outcome::LEGACY
+}
+
+/// Whether [`pressure_tail`] runs in place of the steps from
+/// [`mesh_pso_tail`] through [`live_range`].
+fn pressure_tail_on(p: u64) -> bool {
+    p & MESH_PSO_OPT != 0 && p & LIVE_RANGE != 0
+}
+
 /// [`CS_HOT`] without [`MESH_PSO_OPT`]: pure values only one side of a
 /// branch reads move into that side.
 fn cs_sink(m: &mut Module, cache: &mut AnalysisCache, _: u64) -> Outcome {
@@ -171,8 +186,14 @@ pub(crate) const STANDARD: &[Step] = &[
     Step {
         name: "mesh-pso-tail",
         switches: MESH_PSO_OPT | GUARDED_FUSE | MS_PS_HOT | HOIST,
-        enabled: |_, p| p & MESH_PSO_OPT != 0,
+        enabled: |_, p| p & MESH_PSO_OPT != 0 && !pressure_tail_on(p),
         run: mesh_pso_tail,
+    },
+    Step {
+        name: "pressure-tail",
+        switches: MESH_PSO_OPT | LIVE_RANGE | GUARDED_FUSE | MS_PS_HOT | MS_PS_REMAT | GUARD_REGIONS,
+        enabled: |_, p| pressure_tail_on(p),
+        run: pressure_tail,
     },
     Step {
         name: "cs-sink",
@@ -183,19 +204,19 @@ pub(crate) const STANDARD: &[Step] = &[
     Step {
         name: "ms-ps-remat",
         switches: MS_PS_REMAT,
-        enabled: |m, p| m.is_mesh_or_pixel && p & MS_PS_REMAT != 0,
+        enabled: |m, p| m.is_mesh_or_pixel && p & MS_PS_REMAT != 0 && !pressure_tail_on(p),
         run: remat,
     },
     Step {
         name: "guard-regions",
         switches: GUARD_REGIONS,
-        enabled: |_, p| p & GUARD_REGIONS != 0,
+        enabled: |_, p| p & GUARD_REGIONS != 0 && !pressure_tail_on(p),
         run: guard_regions,
     },
     Step {
         name: "live-range",
         switches: LIVE_RANGE,
-        enabled: |_, p| p & LIVE_RANGE != 0,
+        enabled: |_, p| p & LIVE_RANGE != 0 && !pressure_tail_on(p),
         run: live_range,
     },
 ];

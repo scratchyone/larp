@@ -1161,7 +1161,17 @@ impl Module {
     /// This slashes SSA live ranges across basic blocks and loops (directly
     /// cutting NVIDIA `CreatePipelineState` register-allocator cost) and skips
     /// execution on untaken branches.
-    pub(super) fn sink_dominator_tree(&mut self, pure_lane_id: bool, pure_helper_lane: bool) -> bool {
+    ///
+    /// With `pressure` ([`LIVE_RANGE`](super::LIVE_RANGE)) a value moves only
+    /// when the operands it would keep live longer (those not live into the
+    /// block it moves to, and not moved there with it) weigh no more than it
+    /// does: a value of three operands that die where it is made stays.
+    pub(super) fn sink_dominator_tree(
+        &mut self,
+        pure_lane_id: bool,
+        pure_helper_lane: bool,
+        pressure: bool,
+    ) -> bool {
         let n = self.blocks.len();
         if n <= 1 {
             return false;
@@ -1247,6 +1257,12 @@ impl Module {
             }
         }
 
+        let live_in = if pressure {
+            self.liveness(&order, &placed).0
+        } else {
+            Vec::new()
+        };
+
         // Bottom-up walk in reverse RPO and reverse body order (every non-Phi user
         // is processed before its operands, so chains sink together and reversing
         // `sunk_to[dest]` preserves strict def-before-use topological order).
@@ -1314,7 +1330,23 @@ impl Module {
                 while dest != cur && dest != usize::MAX && !loops_subset(dest, cur) {
                     dest = idom[dest];
                 }
-                if dest != cur && dest != usize::MAX && depth[dest] > depth[cur] {
+                let lengthens = |m: &Self| -> bool {
+                    let mut cost = 0;
+                    for_each_operand(&m.insts[id as usize].op, |v| {
+                        if let V::Inst(u) = v
+                            && !live_in[dest].get(u)
+                            && placed[u as usize] != dest
+                        {
+                            cost += m.value_weight(u);
+                        }
+                    });
+                    cost > m.value_weight(id)
+                };
+                if dest != cur
+                    && dest != usize::MAX
+                    && depth[dest] > depth[cur]
+                    && !(pressure && lengthens(self))
+                {
                     placed[id as usize] = dest;
                     sunk_to[dest].push(id);
                     changed = true;
