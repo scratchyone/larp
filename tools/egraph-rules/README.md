@@ -44,12 +44,12 @@ python3 synth.py ...              # Ruler-style rule synthesis (see synth.py --h
 
 | axis | values |
 |---|---|
-| f32 denormals | `preserve`; `ftz` (every f32 arithmetic op flushes denormal inputs and outputs to same-sign zero); `perop` (each opcode independently may flush inputs and, separately, outputs) |
+| f32 denormals | `preserve`; `ftz` (every f32 arithmetic op flushes denormal inputs and outputs to same-sign zero, tininess detected BEFORE rounding, as measured on NVIDIA D3D12 by HOME-3011); `ftz_post` (same, tininess after rounding); `perop` (each opcode independently may flush inputs and, separately, outputs) |
 | NaN | `one` (every arithmetic NaN is one unknown bit pattern per type); `payload` (an arithmetic NaN's bits are an unknown function of opcode and input bits) |
 
 f16 denormals are never flushed (DXIL keeps fp16 denormals). larp's DXIL declares no `fp32-denorm-mode`,
-so the driver may do either; `REQUIRED` = preserve+ftz with NaN-one (T4's Layer-A bar).
+so the driver may do either; `REQUIRED` = preserve+ftz+ftz_post with NaN-one (T4's Layer-A bar); `NVIDIA` = ftz with NaN-one (measured: FTZ, NaN results 0x7fffffff).
 
-Verdicts: `proven` (all 6 envs), `proven-required` (preserve+ftz, NaN-one; fails a stricter env, see
-`failed_envs`), `counterexample` (concrete bits per failing env in `checks[].cex`), `timeout`, `error`.
+Verdicts: `proven` (all 8 envs), `proven-required` (REQUIRED; fails a stricter env, see
+`failed_envs`), `proven-nvidia` (NVIDIA only), `counterexample` (concrete bits per failing env in `checks[].cex`), `timeout`, `error`.
 `nan_payload_exact` says whether the payload envs hold too.
