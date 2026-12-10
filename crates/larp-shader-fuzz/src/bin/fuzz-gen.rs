@@ -126,5 +126,5 @@ fn main() {
         let census = shape::read_census(&std::fs::read_to_string(path).expect("census"));
         print!("{}", shape::compare(&census, &rows, &format!("{stage:?}")));
     }
-    std::fs::write(format!("{}", out.map_or("suite.profile".to_string(), |d| format!("{d}/suite.profile"))), suite.to_text()).ok();
+    std::fs::write(format!("{}", out.map_or("suite.profile".to_string(), |d| format!("{}.suite.profile", d.trim_end_matches('/')))), suite.to_text()).ok();
 }
