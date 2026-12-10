@@ -102,6 +102,10 @@ static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
 /// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
 static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 const DEFAULT_WALK_SCALE: f32 = 0.4;
+/// `wheel_radial_panels` / `LARP_WHEEL_RADIAL_PANELS`: when enabled, scrolling
+/// the mouse wheel while the radial wheel is open steps panels (LB / RB)
+/// instead of sending D-pad Left / Right (#5304).
+static WHEEL_RADIAL_PANELS: AtomicBool = AtomicBool::new(false);
 /// Vehicle camera auto-center mode (`vehicle_auto_center` / `LARP_VEHICLE_AUTO_CENTER`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -641,8 +645,8 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "reload",
         aliases: &["b"],
-        label: "Crouch / Back (B)",
-        about: "Default game layout: crouch on foot and go back in menus.",
+        label: "Reload / Crouch / Back (B)",
+        about: "Default game layout: reload, crouch on foot, and go back in menus (Classic PC binds this to Ctrl; R is puzzle drag).",
         default_text: "R",
     },
     ControlMeta {
@@ -763,6 +767,34 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         label: "Mouse -> Right stick",
         about: "Hold under LARP_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse (minigames).",
         default_text: "Alt",
+    },
+    ControlMeta {
+        key: "right_stick_up",
+        aliases: &["rightstickup"],
+        label: "Right Stick Up",
+        about: "Right stick up while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "I",
+    },
+    ControlMeta {
+        key: "right_stick_down",
+        aliases: &["rightstickdown"],
+        label: "Right Stick Down",
+        about: "Right stick down while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "K",
+    },
+    ControlMeta {
+        key: "right_stick_left",
+        aliases: &["rightstickleft"],
+        label: "Right Stick Left",
+        about: "Right stick left while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "J",
+    },
+    ControlMeta {
+        key: "right_stick_right",
+        aliases: &["rightstickright"],
+        label: "Right Stick Right",
+        about: "Right stick right while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "L",
     },
     ControlMeta {
         key: "walk",
@@ -948,6 +980,11 @@ struct Bindings {
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
+    /// Keyboard fallback for the right stick (default I/K/J/L).
+    right_stick_up: Vec<u8>,
+    right_stick_down: Vec<u8>,
+    right_stick_left: Vec<u8>,
+    right_stick_right: Vec<u8>,
     /// Held: walk (the left stick shortened to `walk_scale`). None unless
     /// `walk` in controls.ini or `LARP_WALK_KEY` names keys.
     walk_vks: Vec<u8>,
@@ -1383,6 +1420,10 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_right: key_list(custom, &["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
+        right_stick_up: key_list(custom, &["rightstickup", "right_stick_up"], b'I'),
+        right_stick_down: key_list(custom, &["rightstickdown", "right_stick_down"], b'K'),
+        right_stick_left: key_list(custom, &["rightstickleft", "right_stick_left"], b'J'),
+        right_stick_right: key_list(custom, &["rightstickright", "right_stick_right"], b'L'),
         walk_vks: walk_keys(custom),
         horn_vks: optional_keys(&["horn"]),
         radio_vks: optional_keys(&["radio_wheel"]),
@@ -1594,6 +1635,12 @@ fn store() -> &'static Mutex<LiveStore> {
             .get("flight_mouse")
             .map(|v| on_off(v))
             .unwrap_or_else(|| std::env::var("LARP_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
+        let wheel_radial_panels = custom
+            .get("wheel_radial_panels")
+            .map(|v| on_off(v))
+            .unwrap_or_else(|| {
+                std::env::var("LARP_WHEEL_RADIAL_PANELS").is_ok_and(|v| on_off(v.trim()))
+            });
         let drag_range = custom
             .get("stick_drag_range")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1602,6 +1649,7 @@ fn store() -> &'static Mutex<LiveStore> {
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
+        WHEEL_RADIAL_PANELS.store(wheel_radial_panels, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
@@ -2334,8 +2382,8 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
 
 /// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
 /// or the defaults), first choice first: what the key-cap prompts show
-/// (`larp_game::prompts::use_bound_keys`). The right stick's directions are
-/// the mouse and are left out, so their prompts keep the stick's picture.
+/// (`larp_game::prompts::use_bound_keys`). Right-stick directions include the
+/// keyboard fallback as well as mouse look.
 pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     let cfg = load_config();
     bound_keys_of(&cfg)
@@ -2375,6 +2423,16 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || cfg.left_trigger_vk == vk
+            || cfg.right_trigger_vk == vk
+            || [
+                &cfg.right_stick_up,
+                &cfg.right_stick_down,
+                &cfg.right_stick_left,
+                &cfg.right_stick_right,
+            ]
+            .iter()
+            .any(|vks| vks.contains(&vk))
     };
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
         if mouse_claimed(vk) {
@@ -2405,6 +2463,10 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
         (C::LeftStickRight, cfg.move_right.clone()),
+        (C::RightStickUp, cfg.right_stick_up.clone()),
+        (C::RightStickDown, cfg.right_stick_down.clone()),
+        (C::RightStickLeft, cfg.right_stick_left.clone()),
+        (C::RightStickRight, cfg.right_stick_right.clone()),
     ]
 }
 
@@ -3729,6 +3791,14 @@ fn eval_buttons(
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || [
+                &cfg.right_stick_up,
+                &cfg.right_stick_down,
+                &cfg.right_stick_left,
+                &cfg.right_stick_right,
+            ]
+            .iter()
+            .any(|vks| vks.contains(&vk))
             || (in_vehicle
                 && (cfg.horn_vks.contains(&vk)
                     || cfg.radio_vks.contains(&vk)
@@ -3775,14 +3845,19 @@ fn apply_driving_overrides(
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
-    if cinematic {
-        *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
-        *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
-    } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
-        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
-            *buttons |= RIGHT_SHOULDER;
+    // While the radial wheel is open, leave the on-foot LT / RT triggers
+    // (RMB / LMB) intact for cycling items inside a slot without letting W / S
+    // latch the triggers or LMB fire RB.
+    if !radial_wheel_active {
+        if cinematic {
+            *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
+            *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
+        } else {
+            *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
+            *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
+            if (mb & MB_LEFT) != 0 {
+                *buttons |= RIGHT_SHOULDER;
+            }
         }
     }
     *left_y = on(0x10) - on(0x11);
@@ -3937,19 +4012,36 @@ fn trigger_for_seat(
     }
 }
 
-/// Keyboard arrow-style fallback for the right stick (`I/J/K/L`), normalized
-/// to the unit circle. While flying, any of `I/J/K/L` claimed by a pilot-seat
-/// flight bind (e.g. `flight_pitch_down = I`) is excluded so aircraft controls
-/// do not spin the camera.
-fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f32, f32) {
-    let axis = |vk: u8| -> f32 {
-        if !(flying && flight.claims(vk)) && key_held(keys, vk) {
+/// Keyboard fallback for the right stick (default `I/J/K/L`, rebindable in
+/// F10), normalized to the unit circle, used while the mouse is idle. Mouse
+/// buttons count too, like every other binding. While flying, any key claimed
+/// by a pilot-seat flight bind (e.g. `flight_pitch_down = I`) is excluded so
+/// aircraft controls do not spin the camera.
+fn keyboard_right_stick(cfg: &Bindings, keys: &[KeyState], mb: u32, flying: bool) -> (f32, f32) {
+    let axis = |vks: &[u8]| -> f32 {
+        if vks.iter().any(|&vk| !(flying && cfg.flight.claims(vk)) && bound_vk_held(keys, mb, vk)) {
             1.0
         } else {
             0.0
         }
     };
-    normalize_unit_circle(axis(b'L') - axis(b'J'), axis(b'I') - axis(b'K'))
+    normalize_unit_circle(
+        axis(&cfg.right_stick_right) - axis(&cfg.right_stick_left),
+        axis(&cfg.right_stick_up) - axis(&cfg.right_stick_down),
+    )
+}
+
+/// Maps accumulated mouse-wheel notches to pad buttons: D-pad Left/Right by
+/// default, or LB/RB (`LEFT_SHOULDER`/`RIGHT_SHOULDER`) while the radial wheel
+/// is open when `wheel_radial_panels` / `LARP_WHEEL_RADIAL_PANELS` is enabled (#5304).
+fn wheel_scroll_buttons(wheel: i32, wheel_open: bool, radial_panels: bool) -> u32 {
+    if wheel > 0 {
+        if wheel_open && radial_panels { LEFT_SHOULDER } else { LEFT }
+    } else if wheel < 0 {
+        if wheel_open && radial_panels { RIGHT_SHOULDER } else { RIGHT }
+    } else {
+        0
+    }
 }
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
@@ -4016,11 +4108,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
-        buttons |= LEFT;
-    } else if wheel < 0 {
-        buttons |= RIGHT;
-    }
+    buttons |= wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
@@ -4122,10 +4210,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         smooth_mouse_stick(dx, dy, sens, invert_y)
     };
 
-    // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
-    // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
+    // Keyboard fallback for right stick (I/J/K/L by default), normalized to a
+    // unit circle so diagonal minigame sweeps do not exceed full stick deflection.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = ijkl_right_stick(keys, flying, &cfg.flight);
+        (rx, ry) = keyboard_right_stick(&cfg, keys, mb, flying);
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -4151,10 +4239,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 }
 
 #[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    tests::MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     #[cfg(windows)]
@@ -4587,6 +4680,10 @@ mod tests {
             move_right: vec![b'D'],
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
+            right_stick_up: vec![b'I'],
+            right_stick_down: vec![b'K'],
+            right_stick_left: vec![b'J'],
+            right_stick_right: vec![b'L'],
             walk_vks: Vec::new(),
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
@@ -4624,8 +4721,10 @@ mod tests {
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
-        // The mouse is the right stick: no keys, so its prompts stay a stick.
-        assert!(keys_of(&bound, C::RightStickUp).is_empty());
+        assert_eq!(keys_of(&bound, C::RightStickUp), vec![b'I']);
+        assert_eq!(keys_of(&bound, C::RightStickDown), vec![b'K']);
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![b'J']);
+        assert_eq!(keys_of(&bound, C::RightStickRight), vec![b'L']);
     }
 
     #[test]
@@ -4729,6 +4828,20 @@ mod tests {
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        // `right_stick_left = Mouse4`: Mouse4 moves the right stick only, and
+        // no longer also presses the LB fallback (the weapon wheel).
+        let b = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"));
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false), RIGHT_SHOULDER);
+        // The prompts agree: Mouse4 shows on the right-stick row, not on LB.
+        use larp_core::pad::PadControl as C;
+        let bound = bound_keys_of(&b);
+        assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![0x05]);
+        assert!(keys_of(&bound, C::RightShoulder).contains(&0x06));
+        // `rt = Mouse4`: the trigger claims Mouse4, so the LB prompt drops it too.
+        let b = build_bindings(&parse_ini_text("rt = Mouse4\n"));
+        assert!(!keys_of(&bound_keys_of(&b), C::LeftShoulder).contains(&0x05));
     }
 
     #[test]
@@ -4784,6 +4897,65 @@ mod tests {
     }
 
     #[test]
+    fn driving_radial_wheel_keeps_mouse_triggers_without_ws_latching() {
+        let cfg = default_bindings();
+
+        // While driving with the radial wheel open, on-foot mouse triggers
+        // (RMB -> LT, LMB -> RT) stay intact for cycling items in a slot,
+        // and LMB must not fire RB.
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 1.0, 0.0, 0.0);
+        apply_driving_overrides(
+            &cfg,
+            &[],
+            MB_RIGHT,
+            true,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!((buttons, lt, rt), (0, 1.0, 0.0));
+
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 1.0, 0.0);
+        apply_driving_overrides(
+            &cfg,
+            &[],
+            MB_LEFT,
+            true,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!((buttons, lt, rt), (0, 0.0, 1.0));
+
+        // Holding W / S while the radial wheel is open must not latch RT / LT
+        // (which would otherwise block fresh LMB / RMB clicks or cycle items).
+        let ws = [ks(b'W'), ks(b'S')];
+        for cinematic in [false, true] {
+            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+            apply_driving_overrides(
+                &cfg,
+                &ws,
+                0,
+                true,
+                cinematic,
+                &mut buttons,
+                &mut lt,
+                &mut rt,
+                &mut ly,
+            );
+            assert_eq!(
+                (buttons, lt, rt),
+                (0, 0.0, 0.0),
+                "W/S must not drive LT/RT while radial wheel is open (cinematic={cinematic})"
+            );
+        }
+    }
+
+    #[test]
     fn driving_preserves_gas_brake_and_motorcycle_lean() {
         let cfg = default_bindings();
         let keys = [ks(b'W'), ks(0xA0)];
@@ -4826,6 +4998,25 @@ mod tests {
         assert_eq!(AutoCenterMode::parse("invalid"), None);
 
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
+
+        let defaults = build_bindings(&HashMap::new());
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'I')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'K')], 0, false), (0.0, -1.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'J')], 0, false), (-1.0, 0.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'L')], 0, false), (1.0, 0.0));
+        let (x, y) = keyboard_right_stick(&defaults, &[ks(b'I'), ks(b'L')], 0, false);
+        assert!((x.hypot(y) - 1.0).abs() < 1e-5);
+
+        let custom = build_bindings(&parse_ini_text(
+            "right_stick_up = U\nright_stick_down = N\nright_stick_left = H\nright_stick_right = K\n",
+        ));
+        assert_eq!(keyboard_right_stick(&custom, &[ks(b'U')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&custom, &[ks(b'K')], 0, false), (1.0, 0.0));
+
+        // A mouse button bound to a direction moves the stick like a key.
+        let mouse = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"));
+        assert_eq!(keyboard_right_stick(&mouse, &[], MB_X1, false), (-1.0, 0.0));
+        assert_eq!(keyboard_right_stick(&mouse, &[], 0, false), (0.0, 0.0));
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
     }
@@ -4985,7 +5176,7 @@ mod tests {
         for vk in [0x65, b'K'] {
             let held = [ks(b'W'), ks(vk)];
             assert_eq!(fly(&b, &held, 0), (0, 0.0, 1.0, 0.0, -1.0));
-            assert_eq!(ijkl_right_stick(&held, true, &b.flight), (0.0, 0.0));
+            assert_eq!(keyboard_right_stick(&b, &held, 0, true), (0.0, 0.0));
         }
         // Helicopter: climb and pitch forward together, without mouse input.
         assert_eq!(fly(&b, &[ks(b'W'), ks(b'I')], 0), (0, 0.0, 1.0, 0.0, 1.0));
@@ -6094,11 +6285,27 @@ mod tests {
         assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight), 1.0);
 
         // I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
-        assert_eq!(ijkl_right_stick(&[ks(b'I')], false, &cfg.flight), (0.0, 1.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'J')], 0, true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'K')], 0, true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'L')], 0, true), (0.0, 0.0));
+    }
+
+    #[test]
+    fn wheel_scroll_steps_radial_panels_when_enabled_and_wheel_open() {
+        // Default off: always D-pad Left / Right regardless of wheel_open.
+        assert_eq!(wheel_scroll_buttons(1, false, false), LEFT);
+        assert_eq!(wheel_scroll_buttons(-1, false, false), RIGHT);
+        assert_eq!(wheel_scroll_buttons(1, true, false), LEFT);
+        assert_eq!(wheel_scroll_buttons(-1, true, false), RIGHT);
+        assert_eq!(wheel_scroll_buttons(0, true, true), 0);
+
+        // Enabled: D-pad outside radial wheel, LB/RB while radial wheel is open.
+        assert_eq!(wheel_scroll_buttons(1, false, true), LEFT);
+        assert_eq!(wheel_scroll_buttons(-1, false, true), RIGHT);
+        assert_eq!(wheel_scroll_buttons(1, true, true), LEFT_SHOULDER);
+        assert_eq!(wheel_scroll_buttons(-1, true, true), RIGHT_SHOULDER);
     }
 
     #[test]
