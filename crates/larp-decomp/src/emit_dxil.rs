@@ -322,6 +322,41 @@ impl<'b, 'm> Emitter<'b, 'm> {
         self.push(ty, OpDef::Cmp(pred, a, b))
     }
 
+    /// The negation of an i1: a compare made here inverted (its unordered/ordered
+    /// complement for floats, exact for every input, NaN included), `x` for `x ^ true`,
+    /// else `x ^ true`.
+    pub fn not1(&mut self, v: Val) -> Result<Val> {
+        if let Val::Inst(i) = v {
+            match self.insts[i as usize].op {
+                OpDef::Cmp(p, a, b) if p <= 15 => return self.cmp(15 - p, a, b),
+                OpDef::Cmp(p, a, b) if (32..=41).contains(&p) => {
+                    let q = match p {
+                        32 => 33,
+                        33 => 32,
+                        34 => 37,
+                        37 => 34,
+                        35 => 36,
+                        36 => 35,
+                        38 => 41,
+                        41 => 38,
+                        39 => 40,
+                        _ => 39,
+                    };
+                    return self.cmp(q, a, b);
+                }
+                OpDef::Bin(12, x, y) if self.br.const_int(y).is_some_and(|k| k & 1 == 1) && self.type_of_val(x) == self.type_of_val(v) => {
+                    return Ok(x);
+                }
+                _ => {}
+            }
+        }
+        if let Some(k) = self.br.const_int(v) {
+            return Ok(self.konst(Scalar::I1, u64::from(k & 1 == 0)));
+        }
+        let m = self.konst(Scalar::I1, 1);
+        self.bin(12, v, m)
+    }
+
     pub fn select(&mut self, c: Val, a: Val, b: Val) -> Result<Val> {
         let ty = self.type_of_val(a);
         self.push(ty, OpDef::Select(c, a, b))
@@ -854,6 +889,8 @@ impl<'b, 'm> Emitter<'b, 'm> {
                     if neg {
                         let z = me.konst(s, 0);
                         me.bin(1, z, el(0, e))
+                    } else if s == Scalar::I1 {
+                        me.not1(el(0, e))
                     } else {
                         let m = me.konst(s, u64::MAX);
                         me.bin(12, el(0, e), m)
@@ -866,13 +903,9 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 each!(|me: &mut Self, e| {
                     let m = me.konst(s, u64::MAX);
                     match i.op {
-                        Op::AndNot => {
-                            let nb = me.bin(12, el(1, e), m)?;
-                            me.bin(10, el(0, e), nb)
-                        }
-                        Op::OrNot => {
-                            let nb = me.bin(12, el(1, e), m)?;
-                            me.bin(11, el(0, e), nb)
+                        Op::AndNot | Op::OrNot => {
+                            let nb = if s == Scalar::I1 { me.not1(el(1, e))? } else { me.bin(12, el(1, e), m)? };
+                            me.bin(if matches!(i.op, Op::AndNot) { 10 } else { 11 }, el(0, e), nb)
                         }
                         Op::Nand => {
                             let x = me.bin(10, el(0, e), el(1, e))?;
