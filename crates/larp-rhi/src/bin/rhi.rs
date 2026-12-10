@@ -168,6 +168,19 @@ fn main() {
             Ok(d) => accel(d),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
+        ("probe-mutable", _) => match larp_rhi::vk::VkDevice::new(&Default::default()) {
+            Ok(d) => {
+                let mut bad = 0;
+                for n in [65_536u32, 1_000_000, 1 << 20, 2_000_000] {
+                    match d.probe_mutable(n) {
+                        Ok((size, per)) => println!("mutable {n:>9} ok   layout {size} bytes, {per} bytes each"),
+                        Err(e) => { bad += 1; println!("mutable {n:>9} FAIL {e:#}") }
+                    }
+                }
+                bad
+            }
+            Err(e) => { println!("device FAIL {e:#}"); 2 }
+        },
         ("bench", _) => { larp_rhi::bench::main(backend, &args[3..]); 0 }
         _ => { eprintln!("usage: rhi conform|bench [vulkan|d3d12] [filter]"); 2 }
     };

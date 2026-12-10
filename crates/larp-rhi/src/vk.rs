@@ -1016,6 +1016,17 @@ impl VkDevice {
             .collect();
 
         let mut want_exts: Vec<CString> = vec![ash::ext::descriptor_buffer::NAME.to_owned(), ash::ext::robustness2::NAME.to_owned()];
+        // VK_EXT_mutable_descriptor_type: V1-abi §11's DXIL-path heap mirror.
+        let mutable = has(ash::ext::mutable_descriptor_type::NAME) && {
+            let mut fm = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut fm);
+            unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
+            fm.mutable_descriptor_type == vk::TRUE
+        };
+        if mutable {
+            want_exts.push(ash::ext::mutable_descriptor_type::NAME.to_owned());
+        }
+        let mut emut = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
         if mesh {
             want_exts.push(ash::ext::mesh_shader::NAME.to_owned());
         }
@@ -1083,6 +1094,7 @@ impl VkDevice {
             .push_next(&mut edb)
             .push_next(&mut er2);
         let dinfo = if mesh { dinfo.push_next(&mut ems) } else { dinfo };
+        let dinfo = if mutable { dinfo.push_next(&mut emut) } else { dinfo };
         let dinfo = if ray_query { dinfo.push_next(&mut eas).push_next(&mut erq) } else { dinfo };
         let dinfo = if gpl { dinfo.push_next(&mut egpl) } else { dinfo };
         let dinfo = if vrs { dinfo.push_next(&mut efsr) } else { dinfo };
@@ -1458,6 +1470,36 @@ impl VkDevice {
             self.inner.zero_buffer(raw, desc.size)?;
         }
         Ok(Buffer { inner: self.inner.clone(), raw, own, mapped, address, desc: *desc })
+    }
+
+    /// V1-abi §11's question: can a DESCRIPTOR_BUFFER set layout hold one
+    /// MUTABLE_EXT binding of `count` descriptors over every view kind (and how
+    /// big is one)? Returns (layout bytes, bytes per descriptor).
+    pub fn probe_mutable(&self, count: u32) -> Result<(u64, u64)> {
+        let i = &self.inner;
+        let types = [
+            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorType::STORAGE_IMAGE,
+            vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+            vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+            vk::DescriptorType::UNIFORM_BUFFER,
+            vk::DescriptorType::STORAGE_BUFFER,
+        ];
+        let lists = [vk::MutableDescriptorTypeListEXT::default().descriptor_types(&types)];
+        let mut mut_info = vk::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&lists);
+        let binding = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::MUTABLE_EXT)
+            .descriptor_count(count)
+            .stage_flags(i.shader_stages)];
+        let info = vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT)
+            .bindings(&binding)
+            .push_next(&mut mut_info);
+        let set = unsafe { i.device.create_descriptor_set_layout(&info, None) }.context("MUTABLE_EXT set layout")?;
+        let size = unsafe { i.db.get_descriptor_set_layout_size(set) };
+        unsafe { i.device.destroy_descriptor_set_layout(set, None) };
+        Ok((size, size / count.max(1) as u64))
     }
 
     pub fn native(&self) -> Native {
