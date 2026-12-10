@@ -57,6 +57,19 @@ use super::{Bin, Cast, Const, Module, Op, Term, TypeDef, V};
 /// Instructions of both modules together above which no query is built.
 pub const MAX_TERMS: usize = 400_000;
 
+/// Spec axioms on driver-defined ops (T2b, HOME-3081), each off unless named in
+/// `LARP_T2_AXIOMS` (comma list; `uf` names every one). With an axiom on, the UF standing
+/// for the op is constrained as the cited spec line says, here and in the interpreter's
+/// strict runs alike ([`super::interp`]), and T2's facts (`larp_decomp::facts`) may rely
+/// on it. Names: `zpair`, `fmad`, `sqrt`, `rsq`, `exp`, `trig`, `frc`.
+pub fn axiom(name: &str) -> bool {
+    static A: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let on = A.get_or_init(|| {
+        std::env::var("LARP_T2_AXIOMS").unwrap_or_default().split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+    });
+    on.iter().any(|x| x == name || (x == "uf" && name != "zpair"))
+}
+
 /// How float arithmetic reads and writes f32 denormals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Denorm {
@@ -306,7 +319,7 @@ impl Enc<'_> {
         // two sides stay syntactically equal; NaN is replaced just below
         let b = format!("(fp.to_ieee_bv {rn})");
         let raw = format!("(ite (fp.isNaN {rn}) {} {b})", bv(canon_nan(w), w));
-        let rounded = ["(fp.add RNE ", "(fp.sub RNE ", "(fp.mul RNE "];
+        let rounded = ["(fp.add RNE ", "(fp.sub RNE ", "(fp.mul RNE ", "(fp.fma RNE "];
         if w == 32 && self.den == Denorm::FlushBeforeRounding && rounded.iter().any(|p| r.starts_with(p)) {
             let rtz = self.def_fp(r.replacen(" RNE ", " RTZ ", 1), e, s);
             let tiny = format!("(fp.lt (fp.abs {rtz}) ((_ to_fp 8 24) #x00800000))");
@@ -457,6 +470,61 @@ impl Enc<'_> {
         })
     }
 
+    /// The spec axiom ([`axiom`]) constraining `u`, the UF result of driver-defined
+    /// f32 `dx.op` `short` with arguments `a` (opcode first), if one is on.
+    fn axiom_on(&mut self, short: &str, a: &[(String, u32)], u: &str) -> Result<Option<String>, String> {
+        let Some(op) = a.first().and_then(|(o, _)| o.strip_prefix("(_ bv")).and_then(|r| r.split(' ').next()).and_then(|n| n.parse::<u64>().ok())
+        else {
+            return Ok(None);
+        };
+        let arg = |k: usize| a.get(k).map(|v| v.0.clone()).ok_or("missing operand".to_string());
+        let x = |e: &Self| -> Result<String, String> { e.fp(&arg(1)?, 32) };
+        let uf = format!("((_ to_fp 8 24) {u})");
+        let sign_clear = format!("(= ((_ extract 31 31) {u}) #b0)");
+        let not_nan = format!("(not (fp.isNaN {uf}))");
+        Ok(match (short, op) {
+            // D3D11.3 22.10.21 sqrt: "+0 → +0, +denorm → +0, +F → +F, +inf → +inf"
+            ("unary.f32", 24) if axiom("sqrt") => {
+                let x = x(self)?;
+                Some(format!("(=> (and (not (fp.isNaN {x})) (not (fp.isNegative {x}))) (and {sign_clear} {not_nan}))"))
+            }
+            // D3D11.3 22.10.19 rsq: "+0 → +inf, +denorm → +inf, +F → +F, +inf → +0"
+            ("unary.f32", 25) if axiom("rsq") => {
+                let x = x(self)?;
+                Some(format!("(=> (and (not (fp.isNaN {x})) (not (fp.isNegative {x}))) (and {sign_clear} {not_nan}))"))
+            }
+            // D3D11.3 22.10.6 exp: "-inf → 0, -F → +F, ±denorm/±0 → 1, +F → +F, +inf → +inf"
+            ("unary.f32", 21) if axiom("exp") => {
+                let x = x(self)?;
+                Some(format!("(=> (not (fp.isNaN {x})) (and {sign_clear} {not_nan}))"))
+            }
+            // D3D11.3 22.10.20 sincos: "-F → [-1 to +1], ±denorm/±0 → ±0 (sin) / +1 (cos), +F → [-1 to +1]"
+            ("unary.f32", 12 | 13) if axiom("trig") => {
+                let x = x(self)?;
+                let one = "((_ to_fp 8 24) #x3f800000)";
+                Some(format!("(=> (not (or (fp.isNaN {x}) (fp.isInfinite {x}))) (and {not_nan} (fp.leq (fp.abs {uf}) {one})))"))
+            }
+            // D3D11.3 22.10.7 frc: "-F → [+0 to 1), ±denorm/±0 → +0, +F → [+0 to 1)"; [+0, 1]
+            // here: f32 x − round_ni(x) for a tiny negative x rounds to 1.0
+            ("unary.f32", 22) if axiom("frc") => {
+                let x = x(self)?;
+                let one = "((_ to_fp 8 24) #x3f800000)";
+                Some(format!("(=> (not (or (fp.isNaN {x}) (fp.isInfinite {x}))) (and {sign_clear} {not_nan} (fp.leq {uf} {one})))"))
+            }
+            // DXIL.rst FMad: "This operation is not fused for \"precise\" operations.
+            // FMad(a,b,c) = a * b + c" (larp sets no fast-math flags: fused or not)
+            ("tertiary.f32", 46) if axiom("fmad") => {
+                let (p, q, r) = (self.fp(&arg(1)?, 32)?, self.fp(&arg(2)?, 32)?, self.fp(&arg(3)?, 32)?);
+                let fused = self.bits_of(format!("(fp.fma RNE {p} {q} {r})"), 32)?;
+                let m = self.bits_of(format!("(fp.mul RNE {p} {q})"), 32)?;
+                let mf = self.fp(&m, 32)?;
+                let unfused = self.bits_of(format!("(fp.add RNE {mf} {r})"), 32)?;
+                Some(format!("(or (= {u} {fused}) (= {u} {unfused}))"))
+            }
+            _ => None,
+        })
+    }
+
     /// A `dx.op` DXIL defines to the bit, or `None`.
     fn arithmetic(&mut self, short: &str, a: &[(String, u32)], w: u32) -> Result<Option<String>, String> {
         let Some((op, _)) = a.first() else { return Ok(None) };
@@ -509,6 +577,14 @@ impl Enc<'_> {
                 let o = if op == 35 { "fp.max" } else { "fp.min" };
                 let pair = format!("(and (fp.isZero {p}) (fp.isZero {q}) (not (= (fp.isNegative {p}) (fp.isNegative {q}))))");
                 let free = self.uf(&format!("dx.{short}.{op}.zeros"), &a[1..3], w);
+                if axiom("zpair") {
+                    // DXIL.rst FMax/FMin: "F | a or b" (denorms "flushed (sign preserved)
+                    // before comparison, however the result written to dest may or may not
+                    // be denorm flushed"): one of the two operands, as read or flushed.
+                    let (x1, x2) = (x(1)?, x(2)?);
+                    let (f1, f2) = (self.den_bits(&x1, w), self.den_bits(&x2, w));
+                    let _ = writeln!(self.out, "(assert (or (= {free} {x1}) (= {free} {x2}) (= {free} {f1}) (= {free} {f2})))");
+                }
                 let r = self.bits_of(format!("({o} {p} {q})"), w)?;
                 format!("(ite {pair} {free} {r})")
             }
@@ -545,11 +621,18 @@ impl Enc<'_> {
                     a.push((self.count.clone(), 32));
                 }
                 let mut k = 0;
-                self.shape(ty, &mut |e, w| {
+                let v = self.shape(ty, &mut |e, w| {
                     k += 1;
                     let r = e.uf(&format!("{name}#{k}"), &a, w);
                     e.def(r, w)
-                })
+                })?;
+                if class == Effect::Pure
+                    && let Val::S(u, 32) = &v
+                    && let Some(ax) = self.axiom_on(&short, &a, u)?
+                {
+                    let _ = writeln!(self.out, "(assert {ax})");
+                }
+                Ok(v)
             }
             Effect::Lanes => {
                 if !block_always {
