@@ -1455,6 +1455,13 @@ pub(crate) fn told() -> u64 {
     RESERVED.load(Relaxed)
 }
 
+/// Every reservation: base, bytes, allocation type, XMem flags and
+/// protection as the title passed them (the frame tape's `meta.json`).
+pub(crate) fn all() -> Vec<(usize, usize, u32, u64, u32)> {
+    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    regions.iter().map(|r| (r.base, r.len, r.kind, r.flags, r.protect)).collect()
+}
+
 /// The reservations made with these XMem flags, as (base, bytes).
 pub(crate) fn with_flags(flags: u64) -> Vec<(usize, usize)> {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());

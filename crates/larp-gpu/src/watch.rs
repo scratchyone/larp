@@ -2074,9 +2074,39 @@ pub(crate) mod calls {
     }
 }
 
+/// For the frame tape (`crate::tape`): the asking now, and the memory of
+/// the pages the journal found written by askings after `asked`, as
+/// spans of whole pages, joined where they touch. Reads the journal only:
+/// nothing is asked of the kernel and no page's state changes, so what
+/// the copies of title memory are told stays as it was.
+pub(crate) fn written_since(asked: u64) -> (u64, Vec<(u64, u64)>) {
+    let j = journal_read();
+    (j.asked, page_spans(j.written.iter().filter(|&(_, &w)| w > asked).map(|(&p, _)| p)))
+}
+
+/// Pages in order as spans of their bytes, joined where they touch.
+fn page_spans(pages: impl Iterator<Item = usize>) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for page in pages {
+        let (s, e) = ((page * PAGE) as u64, ((page + 1) * PAGE) as u64);
+        match out.last_mut() {
+            Some(last) if last.1 == s => last.1 = e,
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_pages_become_spans_joined_where_they_touch() {
+        let p = PAGE as u64;
+        assert_eq!(page_spans([3usize, 4, 5, 9].into_iter()), vec![(3 * p, 6 * p), (9 * p, 10 * p)]);
+        assert!(page_spans(std::iter::empty()).is_empty());
+    }
 
     fn empty_guards() -> Guards {
         Guards {

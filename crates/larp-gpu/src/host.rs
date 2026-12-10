@@ -3914,6 +3914,8 @@ pub(crate) struct HostList {
     /// Its timestamps of the card's clock, for the profiler's zones
     /// (`crate::cardzones`).
     pub(crate) zones: crate::cardzones::OnList,
+    /// Its commands for the frame tape (`crate::tape`).
+    pub(crate) tape: crate::tape::OnList,
     /// Global barriers recorded since the last GPU work command on this list,
     /// for back-to-back redundant barrier elision (`LARP_OPT_BARRIERS`).
     had_barriers: std::sync::atomic::AtomicBool,
@@ -8111,6 +8113,10 @@ fn relay_worker() {
 /// are not done with here (each flight's are, afterwards).
 fn relay_hand_back(back: &[Declared]) {
     let _zone = larp_tracy::zone!("relay: hand back what shaders wrote");
+    if crate::tape::on() {
+        let spans: Vec<(u64, u64)> = back.iter().flat_map(|(_, d)| d.iter().map(|&(from, to)| (from as u64, to as u64))).collect();
+        crate::tape::liveout("copyback", &spans);
+    }
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
         if shadow.carded() {
@@ -8510,6 +8516,16 @@ fn read_backs(list: &HostList) {
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
     }
+    if crate::tape::on() {
+        let spans: Vec<(u64, u64)> = list
+            .deferred()
+            .backs
+            .iter()
+            .filter(|b| b.2[1] > 0)
+            .map(|(_, at, [row, rows, pitch])| (*at as u64, (*at + (rows - 1) * pitch + row) as u64))
+            .collect();
+        crate::tape::liveout("readback", &spans);
+    }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -8531,6 +8547,10 @@ fn read_backs(list: &HostList) {
 /// into title memory, and the ranges are done with.
 fn hand_back(back: &[Declared]) {
     let _zone = larp_tracy::zone!("hand back what shaders wrote");
+    if crate::tape::on() {
+        let spans: Vec<(u64, u64)> = back.iter().flat_map(|(_, d)| d.iter().map(|&(from, to)| (from as u64, to as u64))).collect();
+        crate::tape::liveout("copyback", &spans);
+    }
     // Every range first (the pieces that differ, found on several threads),
     // then the merges, in order. Each byte compared once: the world
     // declares dozens of views of its 174 MB heap that overlap almost
@@ -8829,6 +8849,7 @@ impl Host {
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
+                tape: crate::tape::OnList::default(),
                 had_barriers: std::sync::atomic::AtomicBool::new(false),
                 last_globals: Mutex::default(),
                 notes: Mutex::default(),
@@ -11448,6 +11469,7 @@ impl Host {
                         crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
                         read_backs(flight.lists[i].host());
                         crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
+                        crate::tape::landed(flight.lists[i].host(), flight.queue);
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                     if let Some(card) = flight.card {
@@ -11702,6 +11724,17 @@ impl Host {
         // SAFETY: a plain query of our queue.
         unsafe { self.queues[queue].GetClockCalibration(&mut card, &mut cpu).ok()? };
         Some((card, cpu))
+    }
+
+    /// Queue `queue`'s clock and ours (the performance counter) read
+    /// together, and the queue's clock rate: for the frame tape's timestamps.
+    pub(crate) fn queue_calibration_rate(&self, queue: usize) -> Option<(u64, u64, u64)> {
+        let (mut card, mut ours) = (0, 0);
+        // SAFETY: plain queries of our queue.
+        unsafe {
+            self.queues.get(queue)?.GetClockCalibration(&mut card, &mut ours).ok()?;
+            Some((card, ours, self.queues[queue].GetTimestampFrequency().ok()?))
+        }
     }
 
     /// Records a PIX `SetMarker` onto the host command queue for `kind`.
@@ -13720,6 +13753,7 @@ impl HostList {
         self.deferred().at_close.run(true);
         // After everything else the list records.
         self.own_back();
+        crate::tape::close(self);
         crate::cardzones::close(self);
         let open = self.pix_depth.swap(0, Ordering::Relaxed);
         for _ in 0..open {
@@ -13870,6 +13904,7 @@ impl HostList {
     /// list's last submission finished.
     fn clear(&self) {
         self._alive.used();
+        crate::tape::reset(self);
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
@@ -16964,6 +16999,7 @@ impl Meter {
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         crate::gpuprof::frame();
+        crate::tape::present();
         crate::shader_reload::frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
@@ -22472,6 +22508,7 @@ pub(crate) mod pix_test_support {
             _alive: Counted::new(),
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
+            tape: crate::tape::OnList::default(),
             notes: Mutex::default(),
             pix_depth: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]

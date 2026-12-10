@@ -2558,6 +2558,13 @@ pub(crate) fn texture_span(this: This) -> Option<(u64, u64)> {
     Some((at as u64, footprint(&desc)?.size))
 }
 
+/// A texture's width, height, depth or slices, and format, as the title
+/// made it (the frame tape, `crate::tape`).
+pub(crate) fn dims(this: This) -> Option<(u64, u32, u32, u32)> {
+    let (_, d) = texture_memory(this)?;
+    Some((d.width, d.height, u32::from(d.depth_or_array_size), d.format))
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {

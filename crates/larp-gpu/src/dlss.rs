@@ -1344,6 +1344,9 @@ static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
+/// The frame tape (`crate::tape`): the index and count of the title's last
+/// jitter offset query, as `index << 32 | count`.
+static LAST_PHASE: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics: the pre-exposure passed since the last report, least and
 /// most, and how many were not finite.
 #[cfg(feature = "diagnostics")]
@@ -1555,6 +1558,9 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
                 return FFX_PARAMETER;
             }
             let i = index.rem_euclid(count) + 1;
+            if crate::tape::on() {
+                LAST_PHASE.store((u64::from(index as u32) << 32) | u64::from(count as u32), Relaxed);
+            }
             // SAFETY: the title's out pointers.
             unsafe {
                 x.write(halton(i, 2) - 0.5);
@@ -2010,6 +2016,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let reactive = resource(0xD8);
     let reactive_state: u32 = read(desc, 0x100);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    if crate::tape::on() {
+        let phase = LAST_PHASE.load(Relaxed);
+        crate::tape::jitter(jitter[0], jitter[1], (phase >> 32) as u32 as i32, phase as u32 as i32);
+    }
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
