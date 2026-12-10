@@ -2392,6 +2392,9 @@ impl<'f> SpirvEmitter<'f> {
     fn memory(&mut self, i: &Inst, a: &[Vec<Id>]) -> Result<Vec<Id>> {
         self.rule(Rule::EnvOp);
         let (space, name, addr) = match &i.op {
+            Op::Load { space: Space::Buffer, name, format: Some(fmt), .. } if name.starts_with("tbuffer_load_format_") => {
+                return self.tbuffer_load(i, a, *fmt);
+            }
             Op::Load { space, name, addr, format: None, .. }
             | Op::Store { space, name, addr, format: None, .. }
             | Op::Atomic { space, name, addr, .. } => (*space, *name, *addr),
@@ -3561,5 +3564,285 @@ impl SpirvEmitter<'_> {
             out.push(self.k32(0));
         }
         Ok(out)
+    }
+}
+
+// ---- typed buffer loads (tbuffer, format in the instruction) -----------------------------
+
+/// GFX10 buffer format → (channel widths, numeric: 0 unorm, 1 snorm, 2 uscaled, 3 sscaled,
+/// 4 uint, 5 sint, 6 float), as lower.rs `buffer_format`.
+fn tbuffer_format(f: u8) -> Option<(&'static [u32], u32)> {
+    const NORM: &[u32] = &[0, 1, 2, 3, 4, 5];
+    const ALL: &[u32] = &[0, 1, 2, 3, 4, 5, 6];
+    const WIDE: &[u32] = &[4, 5, 6];
+    const FAM: [(&[u32], &[u32]); 14] = [
+        (&[8], NORM),
+        (&[16], ALL),
+        (&[8, 8], NORM),
+        (&[32], WIDE),
+        (&[16, 16], ALL),
+        (&[11, 11, 10], ALL),
+        (&[10, 11, 11], ALL),
+        (&[2, 10, 10, 10], NORM),
+        (&[10, 10, 10, 2], NORM),
+        (&[8, 8, 8, 8], NORM),
+        (&[32, 32], WIDE),
+        (&[16, 16, 16, 16], ALL),
+        (&[32, 32, 32], WIDE),
+        (&[32, 32, 32, 32], WIDE),
+    ];
+    let mut k = usize::from(f).checked_sub(1)?;
+    for (bits, ns) in FAM {
+        if k < ns.len() {
+            return Some((bits, ns[k]));
+        }
+        k -= ns.len();
+    }
+    None
+}
+
+impl SpirvEmitter<'_> {
+    /// lower.rs `exact_norm`: the bits of the float nearest `a / (2^w - 1)` (w ≤ 16), in
+    /// integers only.
+    fn exact_norm(&mut self, a: Id, w: u32) -> Result<Id> {
+        let (u, b) = (self.t.u32_, self.t.bool_);
+        let d = (1u64 << w) - 1;
+        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
+        let k = |me: &mut Self, v: u64| me.k32(v as u32);
+        let (one, zero, dv, k8) = (k(self, 1), k(self, 0), k(self, d), k(self, 8));
+        let kv = k(self, kk);
+        let mut q = self.i(o::I_MUL, u, &[a, kv])?;
+        let mut rem = a;
+        if r != 1 {
+            let rv = k(self, r);
+            let t = self.i(o::I_MUL, u, &[a, rv])?;
+            let more = self.i(134, u, &[t, dv])?;
+            q = self.i(o::I_ADD, u, &[q, more])?;
+            rem = self.i(137, u, &[t, dv])?;
+        }
+        let mut bias = k(self, 127 + 23 - 32);
+        if kk < 1 << 24 {
+            let t = self.i(o::SHIFT_LEFT_LOGICAL, u, &[rem, k8])?;
+            let more = self.i(134, u, &[t, dv])?;
+            let rest = self.i(137, u, &[t, dv])?;
+            let wide = self.i(o::SHIFT_LEFT_LOGICAL, u, &[q, k8])?;
+            let wide = self.i(o::BITWISE_OR, u, &[wide, more])?;
+            let limit = k(self, 1 << 24);
+            let small = self.i(o::U_LESS_THAN, b, &[q, limit])?;
+            q = self.sel(u, small, wide, q)?;
+            rem = self.sel(u, small, rest, rem)?;
+            let b40 = k(self, 127 + 23 - 40);
+            bias = self.sel(u, small, b40, bias)?;
+        }
+        let mut shift = one;
+        for bit in 25..32 {
+            let at = k(self, 1 << bit);
+            let ge = self.i(o::U_GREATER_THAN_EQUAL, b, &[q, at])?;
+            let add = self.sel(u, ge, one, zero)?;
+            shift = self.i(o::I_ADD, u, &[shift, add])?;
+        }
+        let mant = self.i(o::SHIFT_RIGHT_LOGICAL, u, &[q, shift])?;
+        let below = self.i(o::I_SUB, u, &[shift, one])?;
+        let half = self.i(o::SHIFT_RIGHT_LOGICAL, u, &[q, below])?;
+        let half = self.i(o::BITWISE_AND, u, &[half, one])?;
+        let low = self.i(o::SHIFT_LEFT_LOGICAL, u, &[one, below])?;
+        let low = self.i(o::I_SUB, u, &[low, one])?;
+        let low = self.i(o::BITWISE_AND, u, &[q, low])?;
+        let rest = self.i(o::BITWISE_OR, u, &[low, rem])?;
+        let sticky = self.i(o::I_NOT_EQUAL, b, &[rest, zero])?;
+        let odd = self.i(o::BITWISE_AND, u, &[mant, one])?;
+        let tie = self.sel(u, sticky, one, odd)?;
+        let up = self.i(o::BITWISE_AND, u, &[half, tie])?;
+        let mant = self.i(o::I_ADD, u, &[mant, up])?;
+        let k24 = k(self, 24);
+        let carry = self.i(o::SHIFT_RIGHT_LOGICAL, u, &[mant, k24])?;
+        let mant = self.i(o::SHIFT_RIGHT_LOGICAL, u, &[mant, carry])?;
+        let e = self.i(o::I_ADD, u, &[bias, shift])?;
+        let e = self.i(o::I_ADD, u, &[e, carry])?;
+        let k23 = k(self, 23);
+        let e = self.i(o::SHIFT_LEFT_LOGICAL, u, &[e, k23])?;
+        let fr = k(self, 0x7F_FFFF);
+        let m = self.i(o::BITWISE_AND, u, &[mant, fr])?;
+        let bits = self.i(o::BITWISE_OR, u, &[e, m])?;
+        let is_zero = self.i(o::I_EQUAL, b, &[a, zero])?;
+        self.sel(u, is_zero, zero, bits)
+    }
+
+    /// `tbuffer_load_format_*`: the element at the buffer address, decoded from the
+    /// instruction's format exactly as lower.rs `format_load` does (DST_SEL taken as the
+    /// identity, as there; channels past the format read 0, 0, 0, 1). Out of range (raw: the
+    /// byte offset at or past num_records; structured: the index) reads zero words.
+    fn tbuffer_load(&mut self, i: &Inst, a: &[Vec<Id>], fmt: u8) -> Result<Vec<Id>> {
+        self.rule(Rule::EnvOp);
+        let Op::Load { addr, name, .. } = &i.op else { unreachable!() };
+        let (bits, numeric) = tbuffer_format(fmt).ok_or_else(|| EmitError::Env(format!("buffer format {fmt}")))?;
+        let channels = match name.rsplit('_').next() {
+            Some("x") => 1u32,
+            Some("xy") => 2,
+            Some("xyz") => 3,
+            Some("xyzw") => 4,
+            _ => return Err(EmitError::Env(name.to_string())),
+        };
+        let total: u32 = bits.iter().sum();
+        if total > 32 && total % 32 != 0 {
+            return Err(EmitError::Env("odd typed element".into()));
+        }
+        let (u, b, f) = (self.t.u32_, self.t.bool_, self.t.f32_);
+        let (base, stride, num) = self.vsharp(&a[0])?;
+        let z = self.k32(0);
+        let raw = self.i(o::I_EQUAL, b, &[stride, z])?;
+        let imm = self.k32(addr.offset as u32);
+        let mut k = 1;
+        let index = if addr.idxen {
+            k += 1;
+            Some(a[1][0])
+        } else {
+            None
+        };
+        let voff = if addr.offen {
+            k += 1;
+            a[k - 1][0]
+        } else {
+            z
+        };
+        let so = a[k][0];
+        let o0 = self.i(o::I_ADD, u, &[voff, so])?;
+        let off = self.i(o::I_ADD, u, &[o0, imm])?;
+        let inside = self.i(o::U_LESS_THAN, b, &[off, num])?;
+        let (total_off, ok) = match index {
+            Some(ix) => {
+                let e = self.i(o::I_MUL, u, &[ix, stride])?;
+                let e64 = self.zext64(e)?;
+                let o64 = self.zext64(off)?;
+                let ixok = self.i(o::U_LESS_THAN, b, &[ix, num])?;
+                (self.add64(e64, o64)?, self.sel(b, raw, inside, ixok)?)
+            }
+            None => (self.zext64(off)?, inside),
+        };
+        let at = self.add64(base, total_off)?;
+        let words: Vec<Id> = if total < 32 {
+            let m3 = self.k64(!3);
+            let al = self.i(o::BITWISE_AND, self.t.u64_, &[at, m3])?;
+            let w = self.cond_value(ok, u, |me| me.load_dword(al))?;
+            let k3 = self.k32(3);
+            let byte = self.i(o::BITWISE_AND, u, &[off, k3])?;
+            let sh = self.i(o::SHIFT_LEFT_LOGICAL, u, &[byte, k3])?;
+            vec![self.i(o::SHIFT_RIGHT_LOGICAL, u, &[w, sh])?]
+        } else {
+            let mut ws = Vec::new();
+            for kk in 0..total / 32 {
+                let ak = if kk == 0 {
+                    at
+                } else {
+                    let d = self.k64(4 * u64::from(kk));
+                    self.add64(at, d)?
+                };
+                ws.push(self.cond_value(ok, u, |me| me.load_dword(ak))?);
+            }
+            ws
+        };
+        let mut out = Vec::new();
+        let mut pos = 0u32;
+        for &w in bits {
+            let word = words[(pos / 32) as usize];
+            let field = if w == 32 {
+                word
+            } else {
+                let sh = self.k32(pos % 32);
+                let t = self.i(o::SHIFT_RIGHT_LOGICAL, u, &[word, sh])?;
+                let m = self.k32((1u32 << w) - 1);
+                self.i(o::BITWISE_AND, u, &[t, m])?
+            };
+            pos += w;
+            let signed = |me: &mut Self| -> Result<Id> {
+                if w == 32 {
+                    return Ok(field);
+                }
+                let kk = me.k32(32 - w);
+                let t = me.i(o::SHIFT_LEFT_LOGICAL, u, &[field, kk])?;
+                me.i(o::SHIFT_RIGHT_ARITHMETIC, u, &[t, kk])
+            };
+            let x = match numeric {
+                0 => {
+                    let top = (1u64 << w) - 1;
+                    let q = if w <= 16 {
+                        self.exact_norm(field, w)?
+                    } else {
+                        let fl = self.i(o::CONVERT_U_TO_F, f, &[field])?;
+                        let max = self.m.constant(f, (top as f32).to_bits());
+                        let q = self.farith(o::F_DIV, f, fl, max)?;
+                        self.i(o::BITCAST, u, &[q])?
+                    };
+                    let high = self.k32(top as u32);
+                    let one = self.k32(1.0f32.to_bits());
+                    let at_top = self.i(o::I_EQUAL, b, &[field, high])?;
+                    self.sel(u, at_top, one, q)?
+                }
+                1 => {
+                    let sv = signed(self)?;
+                    let top = (1u32 << (w - 1)) - 1;
+                    let q = if w <= 17 {
+                        let (zero, sign) = (self.k32(0), self.k32(0x8000_0000));
+                        let neg = self.i(o::S_LESS_THAN, b, &[sv, zero])?;
+                        let minus = self.i(o::I_SUB, u, &[zero, sv])?;
+                        let mg = self.sel(u, neg, minus, sv)?;
+                        let q = self.exact_norm(mg, w - 1)?;
+                        let sg = self.sel(u, neg, sign, zero)?;
+                        self.i(o::BITWISE_OR, u, &[q, sg])?
+                    } else {
+                        let fl = self.i(o::CONVERT_S_TO_F, f, &[sv])?;
+                        let max = self.m.constant(f, (top as f32).to_bits());
+                        let q = self.farith(o::F_DIV, f, fl, max)?;
+                        self.i(o::BITCAST, u, &[q])?
+                    };
+                    let high = self.k32(top);
+                    let one = self.k32(1.0f32.to_bits());
+                    let at_top = self.i(o::S_GREATER_THAN_EQUAL, b, &[sv, high])?;
+                    let q = self.sel(u, at_top, one, q)?;
+                    let low = self.k32(top.wrapping_neg());
+                    let m1 = self.k32((-1.0f32).to_bits());
+                    let at_bottom = self.i(o::S_LESS_THAN_EQUAL, b, &[sv, low])?;
+                    self.sel(u, at_bottom, m1, q)?
+                }
+                2 => {
+                    let fl = self.i(o::CONVERT_U_TO_F, f, &[field])?;
+                    self.i(o::BITCAST, u, &[fl])?
+                }
+                3 => {
+                    let sv = signed(self)?;
+                    let fl = self.i(o::CONVERT_S_TO_F, f, &[sv])?;
+                    self.i(o::BITCAST, u, &[fl])?
+                }
+                4 => field,
+                5 => signed(self)?,
+                _ if w == 32 => field,
+                _ => {
+                    // 16/11/10-bit floats as f16 bits (11/10: shifted into place), widened
+                    // exactly (legacyF16ToF32 / UnpackHalf2x16).
+                    let h = if w == 16 {
+                        field
+                    } else {
+                        let sh = self.k32(15 - w);
+                        self.i(o::SHIFT_LEFT_LOGICAL, u, &[field, sh])?
+                    };
+                    let v2 = self.m.type_vector(f, 2);
+                    let p = self.ext(v2, 62, &[h])?;
+                    let x = self.i(o::COMPOSITE_EXTRACT, f, &[p, 0])?;
+                    self.i(o::BITCAST, u, &[x])?
+                }
+            };
+            out.push(x);
+        }
+        let one = if matches!(numeric, 4 | 5) { 1 } else { 1.0f32.to_bits() };
+        for kk in out.len() as u32..channels {
+            out.push(self.k32(if kk == 3 { one } else { 0 }));
+        }
+        out.truncate(channels as usize);
+        let s = i.ty.scalar;
+        let mut res = Vec::new();
+        for w in out {
+            res.push(self.from_u32(w, s)?);
+        }
+        Ok(res)
     }
 }
