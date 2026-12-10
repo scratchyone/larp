@@ -97,7 +97,7 @@ impl Category {
 }
 
 /// The time between two timestamps of a list: what was marked there.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Stretch {
     /// The mark's name (a pipeline's programs, or the work's name).
     pub(crate) name: String,
@@ -111,6 +111,11 @@ pub(crate) struct Stretch {
     pub(crate) calls: u32,
     pub(crate) start: u64,
     pub(crate) end: u64,
+    /// The translator generation of the pipeline it was marked for.
+    pub(crate) generation: Option<super::provenance::Generation>,
+    /// Of `calls`: those through a fallback (old-gen) pipeline, by its
+    /// programs (the mark's own, or another's recorded under it).
+    pub(crate) fallback: Vec<(String, u32)>,
 }
 
 impl Stretch {
@@ -152,6 +157,9 @@ pub(crate) struct Capture {
     pub(crate) stamps_cap: u32,
     /// The frames before the key, headed first in the text.
     pub(crate) retro: Option<super::retro::Snapshot>,
+    /// Host pipelines made or swapped in from the retrospective's start to
+    /// the captured frame's end.
+    pub(crate) window: Option<super::provenance::Changes>,
 }
 
 pub(crate) const QUEUES: [&str; 2] = ["direct", "compute"];
@@ -248,7 +256,7 @@ fn run_edge_label(run: &Run, last: bool) -> String {
     }
 }
 
-fn programs_text(programs: &[(&'static str, String)]) -> String {
+pub(crate) fn programs_text(programs: &[(&'static str, String)]) -> String {
     programs
         .iter()
         .map(|(stage, hash)| format!("{stage} {hash}"))
@@ -475,6 +483,7 @@ pub(crate) fn render(c: &Capture) -> String {
          timestamps {} of {}; marks dropped (heap full) {}; lists not read back {}",
         total, s.draws, s.dispatches, c.stamps_used, c.stamps_cap, c.marks_dropped, c.lists_missing
     );
+    o.push_str(&super::provenance::Summary::of(c).render());
     let _ = writeln!(o);
     let _ = writeln!(o, "-- Breakdown by category --");
     let _ = writeln!(
@@ -666,6 +675,7 @@ mod tests {
             calls,
             start,
             end,
+            ..Default::default()
         }
     }
 
@@ -678,6 +688,7 @@ mod tests {
             calls,
             start,
             end,
+            ..Default::default()
         }
     }
 
@@ -690,6 +701,7 @@ mod tests {
             calls: 1,
             start,
             end,
+            ..Default::default()
         }
     }
 
