@@ -75,8 +75,9 @@ const RUNTIME_ONLY: [&str; 21] = [
     "LARP_SUBRENDER_WORKERS",
 ];
 /// Nor do those with these prefixes (the bench routes move the player and
-/// the clock, never a pipeline).
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_BENCH_"];
+/// the clock, never a pipeline; the fed heap's switches change how its bytes
+/// reach the card, never a pipeline).
+const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_BENCH_", "LARP_FEED_"];
 /// Nor do these folders and files, which say where larp keeps or finds
 /// things outside the title's pipelines: its data, the blobs' folder (which
 /// is in the identity as the folder itself), captures, the input script,
