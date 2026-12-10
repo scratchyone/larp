@@ -1,0 +1,10 @@
+; sign_dead propagation, floor/ceil/trunc/rndne (exact IEEE roundToIntegral) and fneg.
+(declare-const z Float32)
+(define-fun zsame ((x Float32) (y Float32)) Bool (or (= x y) (and (fp.isZero x) (fp.isZero y))))
+(assert (not (=> (fp.isZero z)
+  (and (zsame (fp.roundToIntegral RTN pz) (fp.roundToIntegral RTN z))
+       (zsame (fp.roundToIntegral RTP pz) (fp.roundToIntegral RTP z))
+       (zsame (fp.roundToIntegral RTZ pz) (fp.roundToIntegral RTZ z))
+       (zsame (fp.roundToIntegral RNE pz) (fp.roundToIntegral RNE z))
+       (zsame (fp.neg pz) (fp.neg z))))))
+(check-sat)

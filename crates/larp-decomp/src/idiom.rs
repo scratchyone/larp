@@ -131,18 +131,63 @@ fn sign_insensitive_use(dag: &ExprDag, facts: &FactTable, user: NodeId, v: NodeI
         Op::FAdd if pos.len() == 1 => !other(1 - pos[0]).zeroish_neg(),
         Op::FSub if pos == [0] => !other(1).zeroish_pos(),
         Op::FSub if pos == [1] => !other(0).zeroish_neg(),
-        Op::FToI { .. } | Op::Exp2 | Op::Cos => true,
+        // exact ops that map ±0 alike (approximate ops are uninterpreted: never)
+        Op::FToI { .. } | Op::FAbs => true,
         _ => false,
+    }
+}
+
+/// Whether `user` maps ±0 in `v` to results that differ at most in the sign of a zero
+/// (so `v`'s zero sign is dead if `user`'s is).
+fn sign_propagating_use(dag: &ExprDag, facts: &FactTable, user: NodeId, v: NodeId) -> bool {
+    let u = dag.node(user);
+    let other_finite = |k: usize| facts.get(u.args[k]).f().finite();
+    match &u.op {
+        NodeOp::Phi => true,
+        NodeOp::Input(_) => false,
+        NodeOp::Ir(op) => match op {
+            Op::FNeg | Op::FAdd | Op::FSub | Op::FMax { .. } | Op::FMin { .. } | Op::FRound(_) => true,
+            Op::Select => u.args[0] != v,
+            Op::FMul => u.args.iter().enumerate().all(|(k, &a)| a != v || other_finite(1 - k)),
+            Op::FMad | Op::Fma => u.args.iter().enumerate().all(|(k, &a)| a != v || (k < 2 && other_finite(1 - k))),
+            _ => false,
+        },
+    }
+}
+
+/// The F32 values whose sign of zero no observation can tell (greatest fixpoint over
+/// users): every use is sign-insensitive, or sign-propagating into such a value.
+pub fn sign_dead(dag: &ExprDag, facts: &FactTable) -> Vec<bool> {
+    let users = dag.users();
+    let roots = dag.is_root();
+    let mut dead: Vec<bool> = (0..dag.nodes.len())
+        .map(|i| dag.nodes[i].ty == Scalar::F32 && !roots[i] && !users[i].is_empty())
+        .collect();
+    loop {
+        let mut changed = false;
+        for i in 0..dag.nodes.len() {
+            if !dead[i] {
+                continue;
+            }
+            let v = NodeId(i as u32);
+            let ok = users[i].iter().all(|&u| {
+                sign_insensitive_use(dag, facts, u, v) || (dead[u.ix()] && sign_propagating_use(dag, facts, u, v))
+            });
+            if !ok {
+                dead[i] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            return dead;
+        }
     }
 }
 
 /// Finds every rewrite the facts allow, one per node (the best-saving one).
 pub fn find(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
-    let users = dag.users();
-    let roots = dag.is_root();
-    let insensitive = |n: NodeId| -> bool {
-        !roots[n.ix()] && !users[n.ix()].is_empty() && users[n.ix()].iter().all(|&u| sign_insensitive_use(dag, facts, u, n))
-    };
+    let dead = sign_dead(dag, facts);
+    let insensitive = |n: NodeId| -> bool { dead[n.ix()] };
     let mut out = Vec::new();
     for (i, node) in dag.nodes.iter().enumerate() {
         let id = NodeId(i as u32);
