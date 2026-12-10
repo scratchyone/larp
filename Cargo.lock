@@ -170,6 +170,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "decomp-census"
+version = "0.1.0"
+dependencies = [
+ "larp-decomp",
+ "larp-shader",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -248,6 +256,7 @@ dependencies = [
 name = "larp-decomp"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "larp-midir",
  "larp-shader",
  "rdna2-sem",
@@ -508,6 +517,7 @@ dependencies = [
 name = "rdna2-sem"
 version = "0.1.0"
 dependencies = [
+ "larp-shader",
  "rustc_apfloat",
 ]
 

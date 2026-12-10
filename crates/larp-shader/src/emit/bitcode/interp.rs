@@ -881,6 +881,11 @@ impl Machine<'_> {
             Effect::Pure => self.shaped(ty, h0(&a)),
             Effect::Lanes => {
                 self.rec.lanes.push((self.at, a.clone()));
+                if self.sem.strict {
+                    // each cross-lane read its own function (HOME-3120)
+                    let k = self.rec.lanes.len() as u64;
+                    return self.shaped(ty, hash_all(nh ^ salt ^ k.wrapping_mul(0x9e37), &a));
+                }
                 self.shaped(ty, h0(&a))
             }
             Effect::Reads => {

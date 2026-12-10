@@ -554,3 +554,84 @@ fn implicit_derivative_samples_must_not_move_under_a_branch() {
     assert!(matches!(prove(&r, &c, Denorm::Preserve, 20_000), Smt::Unsupported(_)));
     assert_eq!(prove(&r, &r.clone(), Denorm::Preserve, 20_000), Smt::Equal);
 }
+
+// ---- HOME-3120 adversarial probes: each asserts the SOUND outcome ----
+
+fn smt_all(r: &Module, x: &Module) -> Vec<Smt> {
+    both(r, x)
+}
+
+/// Two wave reads whose arguments happen to be equal in THIS lane are not one
+/// value: waveReadLaneFirst(x) and waveReadLaneFirst(y) read lane 0's x and y.
+#[test]
+fn probe_wave_reads_are_not_functions_of_own_args() {
+    let mk = |cand: bool| {
+        let mut k = kit();
+        let wty = k.m.func_ty(k.f32t, vec![k.i32t, k.f32t]);
+        let rlf = k.m.function("dx.op.waveReadLaneFirst.f32", wty, Some(Attr::NoUnwind), false);
+        let b = k.m.new_block();
+        let (x, y) = (k.load(b, 0), k.load(b, 1));
+        let op = k.m.i32(118);
+        let a = k.m.call(b, rlf, vec![op, x]);
+        let c = k.m.call(b, rlf, vec![op, y]);
+        let out = if cand {
+            c
+        } else {
+            let xi = k.m.cast(b, super::Cast::Bitcast, x, k.i32t);
+            let yi = k.m.cast(b, super::Cast::Bitcast, y, k.i32t);
+            let same = k.m.cmp(b, pred::EQ, xi, yi);
+            k.m.select(b, same, a, c)
+        };
+        k.store(b, 0, out);
+        k.m.terminate(b, Term::Ret);
+        k.m
+    };
+    let got = smt_all(&mk(false), &mk(true));
+    eprintln!("PROBE wave: {got:?} diff {:?}", differential(&mk(false), &mk(true), Plan::default()));
+    assert!(got.iter().all(|s| *s != Smt::Equal), "wave hole: {got:?}");
+}
+
+/// An implicit-derivative sample moved under a branch the reference does not have.
+#[test]
+fn probe_sample_moved_under_branch() {
+    let mk = |cand: bool| {
+        let mut k = kit();
+        let sty = k.m.func_ty(k.f32t, vec![k.i32t, k.f32t]);
+        let sample = k.m.function("dx.op.sample.f32", sty, Some(Attr::ReadOnly), false);
+        let e = k.m.new_block();
+        let t = k.m.new_block();
+        let j = k.m.new_block();
+        let (x, y) = (k.load(e, 0), k.load(e, 1));
+        let op = k.m.i32(60);
+        let s = if cand { None } else { Some(k.m.call(e, sample, vec![op, x])) };
+        let zero = k.m.f32(0);
+        let c = k.m.cmp(e, pred::OGT, y, zero);
+        k.m.terminate(e, Term::CondBr(c, t, j));
+        let s = s.unwrap_or_else(|| k.m.call(t, sample, vec![op, x]));
+        k.store(t, 0, s);
+        k.m.terminate(t, Term::Br(j));
+        k.m.terminate(j, Term::Ret);
+        k.m
+    };
+    let got = smt_all(&mk(false), &mk(true));
+    eprintln!("PROBE sample: {got:?} diff {:?}", differential(&mk(false), &mk(true), Plan::default()));
+    assert!(got.iter().all(|s| *s != Smt::Equal), "sample hole: {got:?}");
+}
+
+/// `br c, B, B`: both edges reach B; the encoding must not lose one.
+#[test]
+fn probe_condbr_to_one_block() {
+    let r = straight(|_, _, x, _, _| x);
+    let mut k = kit();
+    let e = k.m.new_block();
+    let bb = k.m.new_block();
+    let x = k.load(e, 0);
+    k.store(e, 0, x);
+    let t = k.m.bool(true);
+    k.m.terminate(e, Term::CondBr(t, bb, bb));
+    k.store(bb, 1, x);
+    k.m.terminate(bb, Term::Ret);
+    let got = smt_all(&r, &k.m);
+    eprintln!("PROBE condbr: {got:?} diff {:?}", differential(&r, &k.m, Plan::default()));
+    assert!(got.iter().all(|s| *s != Smt::Equal), "condbr hole: {got:?}");
+}

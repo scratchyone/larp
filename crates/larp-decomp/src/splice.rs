@@ -71,7 +71,7 @@ impl SpliceEnv {
             origins,
             reference: values.into_iter().map(|(k, v, b)| (k, (v, b))).collect(),
             holds,
-            pieces: f.map.values.iter().map(|(&ir, p)| ((p.value.0, p.elem), ir)).collect(),
+            pieces: f.map.results.iter().chain(&f.map.values).map(|(&ir, p)| ((p.value.0, p.elem), ir)).collect(),
             piece_of: f.map.values.iter().map(|(&ir, p)| (ir, (p.value, p.elem))).collect(),
             masks: f.map.masks.iter().map(|(&ir, v)| (v.0, ir)).collect(),
             mask_of: f.map.masks.iter().map(|(&ir, v)| (ir, *v)).collect(),
@@ -261,7 +261,22 @@ impl SpliceEnv {
             if inst.origin.is_none() {
                 return Err(EmitError::Env(format!("{} without an origin", op_name(&inst.op))));
             }
-            let calls = self.effects_of((inst.origin.block, inst.origin.inst));
+            let mut calls = self.effects_of((inst.origin.block, inst.origin.inst));
+            // A kill the lift placed at another instruction (an export's): only the
+            // reference's discards made there are its own; none → the native discard.
+            if matches!(inst.op, Op::Kill) {
+                calls.retain(|&c| {
+                    matches!(&self.snap.insts[c as usize].op, OpDef::Call(f, _) if self.snap.funcs[*f as usize].name == "dx.op.discard")
+                });
+                if calls.is_empty() {
+                    return Err(EmitError::Env("no reference discard here".into()));
+                }
+            }
+            // A message or fence the reference lowered to nothing (`s_sendmsg` of a done or
+            // dealloc message, a cache invalidate): nothing here either.
+            if calls.is_empty() && matches!(inst.op, Op::Message { .. } | Op::Fence(_)) {
+                return Ok(Vec::new());
+            }
             if calls.is_empty() {
                 return Err(EmitError::Env(format!("{}: no reference effect", op_name(&inst.op))));
             }

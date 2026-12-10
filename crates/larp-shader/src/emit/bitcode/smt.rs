@@ -525,9 +525,6 @@ impl Enc<'_> {
             let v = self.get(x)?;
             self.flat(&v, &mut a);
         }
-        if short == "annotateHandle" {
-            return self.get(args[1]);
-        }
         let class = if short == "waveGetLaneIndex" || short == "waveGetLaneCount" {
             Effect::Pure
         } else {
@@ -542,6 +539,13 @@ impl Enc<'_> {
                 return Err(format!("{} quad-dependent {short} in a block not every path runs", self.tag));
             }
             self.lanes.push(LaneOp { what: name.clone(), args: a.iter().map(|(t, w)| Val::S(t.clone(), *w)).collect() });
+        }
+        // what another lane gives is not a function of this lane's arguments:
+        // each cross-lane op is its own function, named by its place in the
+        // (matched) sequence (HOME-3120)
+        let mut a = a;
+        if class == Effect::Lanes || quad_dependent(self.m, f, args) {
+            a.push((bv(self.lanes.len() as u64 + u64::from(class == Effect::Lanes), 32), 32));
         }
         match class {
             Effect::Pure | Effect::Reads => {
@@ -565,7 +569,7 @@ impl Enc<'_> {
                 if !block_always {
                     return Err(format!("{} wave operation {short} in a block not every path runs", self.tag));
                 }
-                self.lanes.push(LaneOp { what: name.clone(), args: a.iter().map(|(t, w)| Val::S(t.clone(), *w)).collect() });
+                self.lanes.push(LaneOp { what: name.clone(), args: a[..a.len() - 1].iter().map(|(t, w)| Val::S(t.clone(), *w)).collect() });
                 let mut k = 0;
                 self.shape(ty, &mut |e, w| {
                     k += 1;
@@ -731,10 +735,14 @@ fn encode(e: &mut Enc) -> Result<(), String> {
             Some(Term::CondBr(c, t, f)) => {
                 let c = e.get(c)?;
                 let c = c.s()?.0.to_string();
-                let gt = e.bdef(format!("(and {r} (= {c} #b1))"));
-                let gf = e.bdef(format!("(and {r} (= {c} #b0))"));
-                e.edge.insert((b, t), gt);
-                e.edge.insert((b, f), gf);
+                if t == f {
+                    e.edge.insert((b, t), r.clone());
+                } else {
+                    let gt = e.bdef(format!("(and {r} (= {c} #b1))"));
+                    let gf = e.bdef(format!("(and {r} (= {c} #b0))"));
+                    e.edge.insert((b, t), gt);
+                    e.edge.insert((b, f), gf);
+                }
             }
             _ => {}
         }
@@ -986,6 +994,11 @@ pub fn solve(q: &str, timeout_ms: u64) -> Smt {
         let _ = std::fs::write(format!("{dir}/{n:016x}.smt2"), q);
     }
     let prog = std::env::var("LARP_SMT").unwrap_or_else(|_| "z3".into());
+    // only a solver known by name answers for a proof (HOME-3120)
+    let base = std::path::Path::new(&prog).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !(base == "z3" || base.starts_with("bitwuzla") || base == "bzla.py") {
+        return Smt::Unknown(format!("solver {prog} is not z3 or bitwuzla"));
+    }
     let child = std::process::Command::new(&prog)
         .args(["-in", "-smt2", &format!("-t:{timeout_ms}"), "-memory:2048"])
         .stdin(std::process::Stdio::piped())
@@ -1025,8 +1038,9 @@ pub fn solve(q: &str, timeout_ms: u64) -> Smt {
     let text = reader.join().unwrap_or_default();
     let out = std::process::Output { status: child.wait().unwrap_or_else(|_| std::process::ExitStatus::default()), stdout: text.into_bytes(), stderr: Vec::new() };
     let text = String::from_utf8_lossy(&out.stdout);
+    let ok = out.status.success();
     match text.lines().next().unwrap_or("").trim() {
-        "unsat" => Smt::Equal,
+        "unsat" if ok && text.trim() == "unsat" => Smt::Equal,
         "sat" => Smt::Differ(text.chars().take(400).collect()),
         other => Smt::Unknown(format!("{other} {}", String::from_utf8_lossy(&out.stderr).chars().take(200).collect::<String>())),
     }

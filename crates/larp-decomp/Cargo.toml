@@ -13,6 +13,8 @@ larp-midir = { path = "../larp-midir" }
 
 [dev-dependencies]
 zlib-rs.workspace = true
+blake3.workspace = true
+# The ISA reference interpreter the lift is tested against (synthetic programs only).
 rdna2-sem = { path = "../rdna2-sem" }
 
 [lints]

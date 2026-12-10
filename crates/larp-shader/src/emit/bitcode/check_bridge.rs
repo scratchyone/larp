@@ -382,10 +382,18 @@ fn invariant_outputs(m: &Module) -> Vec<u64> {
 /// the same instructions, in the same order and with the same operands, for
 /// those values. Empty when the program writes none.
 pub(crate) fn invariant_slice(m: &Module) -> String {
+    invariant_slice_for(m, &invariant_outputs(m))
+}
+
+/// [`invariant_slice`] with the invariant output ids given (from the
+/// container's signature when the module has no signature metadata yet;
+/// `u64::MAX`: every output).
+pub(crate) fn invariant_slice_for(m: &Module, given: &[u64]) -> String {
     use super::{Op, Term, V};
     use std::collections::HashMap;
     use std::fmt::Write as _;
-    let ids = invariant_outputs(m);
+    let mut ids = invariant_outputs(m);
+    ids.extend_from_slice(given);
     let store = |name: &str| {
         name.starts_with("dx.op.storeOutput") || name.starts_with("dx.op.storeVertexOutput") || name.starts_with("dx.op.storePrimitiveOutput")
     };
@@ -395,7 +403,7 @@ pub(crate) fn invariant_slice(m: &Module) -> String {
         let inst = &m.insts[i as usize];
         if let Op::Call(f, args) = &inst.op
             && m.funcs.get(*f as usize).is_some_and(|f| store(&f.name))
-            && args.get(1).and_then(|&a| m.int_value(a)).is_some_and(|id| ids.contains(&(id as u64)))
+            && (ids.contains(&u64::MAX) || args.get(1).and_then(|&a| m.int_value(a)).is_some_and(|id| ids.contains(&(id as u64))))
         {
             roots.push(V::Inst(i));
         }
@@ -513,5 +521,9 @@ impl Kept {
     /// [`invariant_slice`] of the kept module.
     pub fn invariant_slice(&self) -> String {
         invariant_slice(&self.0)
+    }
+    /// [`invariant_slice_for`] of the kept module.
+    pub fn invariant_slice_for(&self, ids: &[u64]) -> String {
+        invariant_slice_for(&self.0, ids)
     }
 }

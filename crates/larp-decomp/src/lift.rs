@@ -116,6 +116,52 @@ pub fn lift(input: &LiftInput<'_>) -> Result<Lifted, LiftError> {
             })
             .collect(),
     };
+    let fixes = divergent_loops(p, st).map_err(|b| LiftError::Lanes(format!("b{b}: a scalar value out of a divergent loop")))?;
+    l.pixel = input.native.is_some_and(|n| n.stage == larp_shader::HwStage::Ps);
+    if l.pixel {
+        // which blocks every way into has already made its final (done) export, in reverse
+        // postorder as today's path decides it: a lane that ends elsewhere was killed
+        let done = |b: usize| p.blocks[b].insts.iter().any(|i| matches!(i.fields, Fields::Exp { done: true, .. }));
+        let mut post = Vec::new();
+        let mut seen = vec![false; n];
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(&mut (b, ref mut k)) = stack.last_mut() {
+            let ss: Vec<usize> = match st.exits[b] {
+                LaneExit::Jump(t) => vec![t],
+                LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+                _ => vec![],
+            };
+            if *k < ss.len() {
+                let x = ss[*k];
+                *k += 1;
+                if !seen[x] {
+                    seen[x] = true;
+                    stack.push((x, 0));
+                }
+            } else {
+                post.push(b);
+                stack.pop();
+            }
+        }
+        let mut exported = vec![false; n];
+        for &b in post.iter().rev() {
+            let preds: Vec<usize> = p.blocks[b].preds.iter().copied().filter(|&q| reached[q]).collect();
+            exported[b] = !preds.is_empty() && preds.iter().all(|&q| exported[q] || done(q));
+        }
+        l.exported = (0..n).map(|b| exported[b] || done(b)).collect();
+    }
+    l.classify_wave_phis();
+    for fx in fixes {
+        let cnt = l.f.new_var(Ty::I32, VarKind::Flag);
+        let z = l.k32(0);
+        l.entry.push(Inst { op: Op::VarSet(cnt), ty: Ty::VOID, dst: None, args: vec![z], origin: Origin::NONE });
+        l.loop_count.insert(fx.header, cnt);
+        for ph in &p.blocks[fx.exit].phis {
+            l.wave_phis.remove(&ph.value);
+        }
+        l.loop_exit.insert(fx.exit, (cnt, fx.values));
+    }
     l.entry_inputs();
     let (body, report) = structurize::structurize(&mut l, &cfg).map_err(|e| {
         if let Some(e) = e.strip_prefix("lanes: ") { LiftError::Lanes(e.to_string()) } else { LiftError::Unstructured(e) }
@@ -126,6 +172,7 @@ pub fn lift(input: &LiftInput<'_>) -> Result<Lifted, LiftError> {
     full.push(Region::Block(entry));
     full.extend(body);
     l.f.body = full;
+    l.f.mark_invariant();
     let mut stats = l.stats;
     stats.structure = report;
     let mut by: Vec<_> = l.machine_names.into_iter().collect();
@@ -164,6 +211,29 @@ struct L<'a> {
     /// Values some instruction or phi reads as data (not as a lane mask).
     data_reads: HashSet<Value>,
     casts: HashMap<(V, Ty), V>,
+    /// Divergent loops with escaping scalars (by header): the lane's iteration count.
+    loop_count: HashMap<usize, Var>,
+    /// Their exit blocks: the count and the escaping scalars, made the wave's there.
+    loop_exit: HashMap<usize, (Var, Vec<Value>)>,
+    /// Scalar phis at divergent joins: the variable each edge sets to its way's rank.
+    wave_phis: HashMap<Value, Var>,
+    /// A pixel program (kills follow today's path's whole-quad rule).
+    pixel: bool,
+    /// Pixel: per block, every way through it has made the final (done) export.
+    exported: Vec<bool>,
+    /// The index of the instruction being lifted in its block.
+    cur_inst: usize,
+    /// Per block, whether a quad's lanes are in it together.
+    quad_whole: Option<Vec<bool>>,
+    /// The block each value is written in, and the block being lifted.
+    def_block: HashMap<Value, usize>,
+    cur_block: usize,
+    /// The guard of the instruction being lifted.
+    cur_guard: Option<V>,
+    /// The DPP permutation of the VALU instruction being lifted (its src0).
+    dpp: Option<LaneShuffle>,
+    /// Masks whose lane bit is being made ([`Self::mask_bit`]), against cycles.
+    in_mask: HashSet<Value>,
     /// The SDWA fields of the VALU instruction being lifted.
     sdwa: Option<larp_shader::gfx10::Sdwa>,
     /// Halves of dwords read in this block: (dword, high) → i16.
@@ -205,6 +275,25 @@ impl<'a> L<'a> {
             vectors: HashMap::new(),
             halves: HashMap::new(),
             sdwa: None,
+            in_mask: HashSet::new(),
+            dpp: None,
+            cur_guard: None,
+            pixel: false,
+            exported: Vec::new(),
+            cur_inst: 0,
+            quad_whole: larp_shader::emit::decomp_quad_blocks(st),
+            def_block: p
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(b, blk)| {
+                    blk.phis.iter().map(|ph| ph.value).chain(blk.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1))).map(move |v| (v, b))
+                })
+                .collect(),
+            cur_block: 0,
+            wave_phis: HashMap::new(),
+            loop_count: HashMap::new(),
+            loop_exit: HashMap::new(),
             bools: HashMap::new(),
             consts: HashMap::new(),
             lane_id: None,
@@ -218,10 +307,10 @@ impl<'a> L<'a> {
 
     fn uniformity(&self, op: &Op, args: &[V]) -> Uniformity {
         match op {
-            Op::ReadFirstLane | Op::ReadLane | Op::Ballot | Op::WaveAny | Op::WaveAll | Op::Const(_) => {
+            Op::ReadFirstLane | Op::ReadLane | Op::Ballot | Op::WaveAny | Op::WaveAll | Op::WaveMax | Op::ReadFirstWhere | Op::Const(_) => {
                 Uniformity::Uniform
             }
-            Op::LaneId | Op::Lanes(_) | Op::Derivative { .. } | Op::Interp { .. } | Op::Undef | Op::Machine(_) => {
+            Op::LaneId | Op::IsHelper | Op::Lanes(_) | Op::DppWrites(_) | Op::Derivative { .. } | Op::Interp { .. } | Op::Undef | Op::Machine(_) => {
                 Uniformity::Varying
             }
             Op::VarGet(_) => Uniformity::Varying,
@@ -442,9 +531,30 @@ impl<'a> L<'a> {
                 let m = self.k64(c);
                 Ok(self.lane_bit_of(m))
             }
-            Atom::Quad(v) | Atom::QuadLive(v) => {
+            Atom::Quad(v) => {
                 let b = self.mask_bit(v)?;
                 Ok(self.emit(Op::QuadAny, Ty::I1, vec![b]))
+            }
+            // A kill's way on, as today's path has it: asked of the quad (some lane live,
+            // helpers not) only in the block that kills, where the quad is together; true
+            // everywhere else (a lane that got past the kill went on, and killed lanes of a
+            // quad with a live lane run on as helpers until their export discards them).
+            Atom::QuadLive(v) => {
+                let at_kill = self.pixel
+                    && self.def_block.get(&v) == Some(&self.cur_block)
+                    && self.quad_whole.as_ref().is_some_and(|w| w.get(self.cur_block).copied().unwrap_or(false));
+                let Some(&live) = self.st.masks.get(&v).filter(|_| at_kill) else {
+                    return Ok(self.k1(true));
+                };
+                if !self.in_mask.insert(v) {
+                    return Ok(self.k1(true));
+                }
+                let own = self.boolean(live);
+                self.in_mask.remove(&v);
+                let own = own?;
+                let helper = self.emit(Op::IsHelper, Ty::I1, vec![]);
+                let own = self.emit(Op::AndNot, Ty::I1, vec![own, helper]);
+                Ok(self.emit(Op::QuadAny, Ty::I1, vec![own]))
             }
         }
     }
@@ -455,9 +565,14 @@ impl<'a> L<'a> {
         if let Some(&b) = self.lanebit.get(&v) {
             return Ok(b);
         }
-        if let Some(&b) = self.st.masks.get(&v) {
-            return self.boolean(b);
+        if let Some(&b) = self.st.masks.get(&v)
+            && self.in_mask.insert(v)
+        {
+            let r = self.boolean(b);
+            self.in_mask.remove(&v);
+            return r;
         }
+        // (a mask whose lane boolean is made of whole-quad tests of itself: its data)
         let lo = self.dword_as(v, Ty::I32)?;
         let hi = match self.st.highs.iter().find(|&(_, &l)| l == v) {
             Some((&h, _)) => self.dword_as(h, Ty::I32)?,
@@ -632,10 +747,31 @@ impl<'a> L<'a> {
                     return Err("an operand narrower than its use");
                 }
                 let mut vs = Vec::with_capacity(need);
-                for r in regs.into_iter().take(need) {
-                    if is_exec(r) {
-                        return Err("EXEC read as data");
+                let regs: Vec<Reg> = regs.into_iter().take(need).collect();
+                if regs.iter().any(|&r| is_exec(r)) {
+                    // EXEC as a number: the lanes running here (under the guard)
+                    if !regs.iter().all(|&r| is_exec(r)) {
+                        return Err("EXEC read as data with other registers");
                     }
+                    let b = match self.cur_guard {
+                        Some(g) => g,
+                        None => self.k1(true),
+                    };
+                    let wty = if self.wave64 { Ty::I64 } else { Ty::I32 };
+                    let m = self.emit(Op::Ballot, wty, vec![b]);
+                    let m = if self.wave64 { m } else { self.emit(Op::Ext { signed: false }, Ty::I64, vec![m]) };
+                    let x = match (regs.len(), regs[0]) {
+                        (2, _) => m,
+                        (_, Reg::S(c)) if c == EXEC => self.emit(Op::Trunc, Ty::I32, vec![m]),
+                        _ => {
+                            let k = self.k64(32);
+                            let h = self.emit(Op::LShr, Ty::I64, vec![m, k]);
+                            self.emit(Op::Trunc, Ty::I32, vec![h])
+                        }
+                    };
+                    return Ok(self.cast(x, ty));
+                }
+                for r in regs {
                     vs.push(inst.read(r).ok_or("an unread operand")?);
                 }
                 self.dwords_as(&vs, ty)
@@ -651,6 +787,17 @@ impl<'a> L<'a> {
 
     fn src_k(&mut self, inst: &larp_shader::ir::Inst, srcs: &[Operand], k: usize, ty: Ty) -> Result<V, Why> {
         let op = srcs.get(k).ok_or("a missing operand")?;
+        if let Some(sh) = self.dpp
+            && k == 0
+        {
+            if ty.bits() != 32 {
+                return Err("DPP on a wide operand");
+            }
+            let x = self.src(inst, op, Ty::I32)?;
+            let z = self.k32(0);
+            let s = self.emit(Op::Lanes(sh), Ty::I32, vec![x, z]);
+            return Ok(self.cast(s, ty));
+        }
         if let Some(sd) = self.sdwa
             && k < 2
             && sd.src_sel[k] < 6
@@ -699,6 +846,9 @@ impl<'a> L<'a> {
         if ty.bits() != 32 * regs.len() as u32 {
             return Err("a result of another width than its registers");
         }
+        for (k, v) in values.iter().enumerate() {
+            self.f.map.results.insert(v.0, Piece { value: x, elem: k as u8 });
+        }
         match guard {
             Some(g) if regs.iter().any(|r| matches!(r, Reg::V(_))) => {
                 let n = regs.len() as u8;
@@ -730,6 +880,16 @@ impl<'a> L<'a> {
         if matches!(op, Operand::Scalar { code: 125, .. }) {
             return Ok(());
         }
+        let x = match (self.dpp, *op) {
+            (Some(sh), Operand::Vector { reg, dwords: 1 }) => {
+                let w = self.emit(Op::DppWrites(sh), Ty::I1, vec![]);
+                let old = inst.read(Reg::V(reg)).ok_or("an old value")?;
+                let old = self.dword_as(old, Ty::I32)?;
+                let x = self.cast(x, Ty::I32);
+                self.emit(Op::Select, Ty::I32, vec![w, x, old])
+            }
+            _ => x,
+        };
         let x = match self.sdwa {
             Some(sd) if sd.dst_sel < 6 => {
                 let Operand::Vector { reg, dwords: 1 } = *op else {
@@ -809,14 +969,85 @@ impl<'a> L<'a> {
         Ok(())
     }
 
+    /// Scalar phis lanes reach by different ways: each edge also records its way, so the
+    /// join can pick the wave's value ([`Op::ReadFirstWhere`]).
+    fn classify_wave_phis(&mut self) {
+        for b in 0..self.p.blocks.len() {
+            let block = &self.p.blocks[b];
+            for ph in &block.phis {
+                if !self.scalar_phi(ph) || ph.args.iter().all(|&a| a == ph.args[0]) {
+                    continue;
+                }
+                if block.preds.iter().any(|&p| self.divergent_edge(p, b)) {
+                    let ord = self.f.new_var(Ty::I32, VarKind::Flag);
+                    self.wave_phis.insert(ph.value, ord);
+                }
+            }
+        }
+    }
+
+    /// A phi of a wave (scalar) register that holds data (not EXEC, not a lane mask).
+    fn scalar_phi(&self, ph: &larp_shader::ir::Phi) -> bool {
+        !matches!(ph.reg, Reg::V(_))
+            && !is_exec(ph.reg)
+            && !self.st.masks.contains_key(&ph.value)
+            && !self.st.highs.contains_key(&ph.value)
+            && !self.nodata.contains(&ph.value)
+    }
+
+    /// Whether lanes that come along `from` -> `to` are set apart from the others that
+    /// reach `to` by a lane condition that is not the wave's (a non-uniform atom).
+    fn divergent_edge(&self, from: usize, to: usize) -> bool {
+        let uniform = |b: Bool| self.st.bools.support(b).into_iter().all(|a| matches!(a, Atom::Uniform(_) | Atom::Constant(0)));
+        let edge = match self.st.exits[from] {
+            LaneExit::Branch { when, .. } if !self.st.wide.contains(&from) => !uniform(when),
+            _ => false,
+        };
+        let reach = self.st.reach.get(from).copied().unwrap_or(Bool::TRUE);
+        let at = self.st.reach.get(to).copied().unwrap_or(Bool::TRUE);
+        edge || reach != at && !uniform(reach)
+    }
+
     // ---------------------------------------------------------------- instructions
 
     fn lift_block(&mut self, b: usize) -> Result<Option<V>, String> {
+        self.cur_block = b;
         self.casts.clear();
         self.vectors.clear();
         self.halves.clear();
         self.bools.clear();
         let block = &self.p.blocks[b];
+        // a divergent loop's header: one more iteration for the lanes here
+        if let Some(&cnt) = self.loop_count.get(&b) {
+            let g = self.inst(Op::VarGet(cnt), Ty::I32, vec![]);
+            let gv = g.dst.expect("a result");
+            self.code.push(g);
+            let one = self.k32(1);
+            let n = self.emit(Op::IAdd, Ty::I32, vec![gv, one]);
+            let set = self.inst(Op::VarSet(cnt), Ty::VOID, vec![n]);
+            self.code.push(set);
+        }
+        // its exit: the escaping scalars of the lanes that left last are the wave's
+        let fix = self.loop_exit.get(&b).cloned();
+        let last = match &fix {
+            Some((cnt, values)) => {
+                let g = self.inst(Op::VarGet(*cnt), Ty::I32, vec![]);
+                let gv = g.dst.expect("a result");
+                self.code.push(g);
+                let m = self.emit(Op::WaveMax, Ty::I32, vec![gv]);
+                let last = self.emit(Op::ICmp(Cc::Eq), Ty::I1, vec![gv, m]);
+                for &v in values {
+                    if let Ok(x) = self.dword(v) {
+                        let ty = self.f.ty(x);
+                        let w = self.emit(Op::ReadFirstWhere, ty, vec![last, x]);
+                        self.data.insert(v, w);
+                        self.wide.remove(&v);
+                    }
+                }
+                Some(last)
+            }
+            None => None,
+        };
         // phis
         for ph in &block.phis {
             if let Some(&var) = self.mask_vars.get(&ph.value).or(self.phi_vars.get(&ph.value)) {
@@ -838,16 +1069,43 @@ impl<'a> L<'a> {
                     if matches!(ph.reg, Reg::V(_)) { Uniformity::Varying } else { Uniformity::Uniform };
             }
             self.code.push(i);
+            let d = match self.wave_phis.get(&ph.value).copied() {
+                // a scalar through a divergent join: the wave's value is the one of the
+                // way it took last, the arriving way latest in the code
+                Some(ord) => {
+                    if let Some(dst) = Some(d) {
+                        self.f.values[dst.0 as usize].uniformity = Uniformity::Varying;
+                    }
+                    let o = self.inst(Op::VarGet(ord), Ty::I32, vec![]);
+                    let ov = o.dst.expect("a result");
+                    self.code.push(o);
+                    let last = self.emit(Op::WaveMax, Ty::I32, vec![ov]);
+                    let mine = self.emit(Op::ICmp(Cc::Eq), Ty::I1, vec![ov, last]);
+                    self.emit(Op::ReadFirstWhere, ty, vec![mine, d])
+                }
+                None => d,
+            };
+            let d = match last {
+                Some(last) if self.scalar_phi(ph) => self.emit(Op::ReadFirstWhere, ty, vec![last, d]),
+                _ => d,
+            };
             self.data.insert(ph.value, d);
             self.f.map.values.insert(ph.value.0, Piece { value: d, elem: 0 });
         }
         for (k, inst) in block.insts.iter().enumerate() {
             self.origin = Origin::new(b, k);
+            self.cur_inst = k;
             let guard = self.st.guards.get(b).and_then(|g| g.get(k)).copied().flatten();
             let mark = self.code.len();
             let outs = self.out.len();
+            let made = self.f.values.len();
             let r = match guard {
-                Some(g) => self.boolean(g).and_then(|g| self.one(inst, Some(g))),
+                Some(g) => self.boolean(g).and_then(|g| {
+                    self.cur_guard = Some(g);
+                    let r = self.one(inst, Some(g));
+                    self.cur_guard = None;
+                    r
+                }),
                 None => self.one(inst, None),
             };
             match r {
@@ -858,12 +1116,26 @@ impl<'a> L<'a> {
                     }
                     self.code.truncate(mark);
                     self.out.truncate(outs);
-                    self.casts.retain(|_, v| (v.0 as usize) < self.f.values.len());
+                    // forget what the failed attempt made: its code is gone
+                    let live = |v: &V| (v.0 as usize) < made;
+                    self.casts.retain(|_, v| live(v));
+                    self.vectors.retain(|_, v| live(v));
+                    self.halves.retain(|_, v| live(v));
+                    self.bools.retain(|_, v| live(v));
+                    self.lanebit.retain(|_, v| live(v));
+                    self.data.retain(|_, v| live(v));
+                    self.wide.retain(|_, (v, _)| live(v));
                     self.machine(inst, why);
                 }
             }
         }
         self.origin = Origin::new(b, block.insts.len());
+        if self.pixel && self.st.exits[b] == LaneExit::End && !self.exported.get(b).copied().unwrap_or(false) {
+            // a pixel lane that leaves without its final export was killed (today's path
+            // discards it here)
+            let t = self.k1(true);
+            self.effect(Op::Kill, vec![t]);
+        }
         let cond = match self.st.exits[b] {
             LaneExit::Branch { when, .. } => {
                 let w = self.boolean(when).map_err(|e| format!("lanes: b{b}: branch: {e}"))?;
@@ -961,7 +1233,7 @@ impl<'a> L<'a> {
                 self.write_op(inst, data, x, None)
             }
             Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, format, lds, tfe, cache } => {
-                if *lds || *tfe || name.contains("d16") || name.contains("_lds") {
+                if *lds || *tfe || name.contains("_lds") || name.contains("d16") && name.contains("atomic") {
                     return Err("a buffer op with lds/tfe/d16");
                 }
                 let desc = self.src(inst, rsrc, Ty::v(Scalar::I32, 4))?;
@@ -1040,30 +1312,21 @@ impl<'a> L<'a> {
                 }
                 match name {
                     "ds_swizzle_b32" => {
+                        // under a guard: inside `if (guard)`, so the lanes the swizzle sees
+                        // active are EXEC's
                         let x = self.src(inst, data.first().or(addr.as_ref()).ok_or("an operand")?, Ty::I32)?;
                         let old = self.old_dst(inst, dst.as_ref())?;
                         let pattern = u16::from(*offset0) | u16::from(*offset1) << 8;
-                        if guard.is_some() {
-                            return Err("a guarded cross-lane op");
-                        }
-                        let r = self.emit(Op::Lanes(LaneShuffle::Swizzle { pattern }), Ty::I32, vec![x, old]);
-                        self.write_op(inst, dst, r, None)
+                        self.effectful(inst, Op::Lanes(LaneShuffle::Swizzle { pattern }), vec![x, old], dst.as_ref(), guard)
                     }
                     "ds_permute_b32" | "ds_bpermute_b32" => {
-                        if guard.is_some() {
-                            return Err("a guarded cross-lane op");
-                        }
                         let a = self.src(inst, addr.as_ref().ok_or("an address")?, Ty::I32)?;
                         let x = self.src(inst, data.first().ok_or("data")?, Ty::I32)?;
                         let off = self.k32(u32::from(*offset0) | u32::from(*offset1) << 8);
                         let a = self.emit(Op::IAdd, Ty::I32, vec![a, off]);
                         let old = self.old_dst(inst, dst.as_ref())?;
-                        let r = self.emit(
-                            Op::Lanes(LaneShuffle::Permute { backward: name == "ds_bpermute_b32" }),
-                            Ty::I32,
-                            vec![x, a, old],
-                        );
-                        self.write_op(inst, dst, r, None)
+                        let op = Op::Lanes(LaneShuffle::Permute { backward: name == "ds_bpermute_b32" });
+                        self.effectful(inst, op, vec![x, a, old], dst.as_ref(), guard)
                     }
                     _ => {
                         let a = self.src(inst, addr.as_ref().ok_or("an address")?, Ty::I32)?;
@@ -1101,7 +1364,7 @@ impl<'a> L<'a> {
                 }
             }
             Fields::Image { data, addr, rsrc, sampler, dmask, dim, unorm, r128, a16, d16, tfe, lwe, cache } => {
-                if *d16 || *tfe || *lwe || *r128 {
+                if *tfe || *lwe || *r128 || *d16 && name.starts_with("image_atomic") {
                     return Err("an image op with d16/tfe/lwe/r128");
                 }
                 let rn = Self::regs(rsrc).len() as u8;
@@ -1142,7 +1405,12 @@ impl<'a> L<'a> {
                 } else {
                     return Err("an image op");
                 };
-                self.effectful(inst, op, args, Some(data), guard)
+                self.effectful(inst, op, args, Some(data), guard)?;
+                if *d16 && !name.starts_with("image_get") {
+                    let comps = if name.starts_with("image_gather4") { 4 } else { dmask.count_ones() as usize };
+                    self.d16_halves(inst, Some(data), comps, false)?;
+                }
+                Ok(())
             }
             Fields::Exp { target, src, compr, done, vm } => {
                 let mut args = Vec::new();
@@ -1160,6 +1428,22 @@ impl<'a> L<'a> {
                     }
                 }
                 let op = Op::Export { target: ExpTarget(*target), en, compr: *compr, done: *done, vm: *vm };
+                if self.pixel
+                    && let Some(g) = guard
+                {
+                    // the lanes outside a pixel's final export's EXEC are discarded (also at
+                    // an export before it under the same EXEC), as today's path does
+                    let (b, k) = (self.cur_block, self.cur_inst);
+                    let blk = &self.p.blocks[b];
+                    let same = self.st.guards[b][k];
+                    let later_done = (k + 1..blk.insts.len()).any(|j| {
+                        matches!(blk.insts[j].fields, Fields::Exp { done: true, .. }) && self.st.guards[b][j] == same
+                    });
+                    if *done || later_done {
+                        let off = self.emit(Op::Not, Ty::I1, vec![g]);
+                        self.effect(Op::Kill, vec![off]);
+                    }
+                }
                 self.effectful(inst, op, args, None, guard)
             }
             Fields::Vintrp { dst, src, attr } => {
@@ -1260,7 +1544,47 @@ impl<'a> L<'a> {
         if !name.contains("load") {
             return Err("a buffer op");
         }
-        self.effectful(inst, Op::Load { space, name, addr, format, glc, slc, dlc }, args, data.as_ref(), guard)
+        self.effectful(inst, Op::Load { space, name, addr, format, glc, slc, dlc }, args, data.as_ref(), guard)?;
+        if name.contains("d16") {
+            let comps = match name.rsplit('_').next() {
+                Some("x") => 1,
+                Some("xy") => 2,
+                Some("xyz") => 3,
+                Some("xyzw") => 4,
+                _ => return Err("a d16 load"),
+            };
+            self.d16_halves(inst, data.as_ref(), comps, name.contains("_hi_"))?;
+        }
+        Ok(())
+    }
+
+    /// After a d16 load of `comps` 16-bit components (two per dword, low first): a last
+    /// half-filled dword keeps its register's other half (`hi`: the components fill high
+    /// halves, one per dword, as `_d16_hi_` loads do).
+    fn d16_halves(&mut self, inst: &larp_shader::ir::Inst, data: Option<&Operand>, comps: usize, hi: bool) -> Result<(), Why> {
+        let regs = data.map(Self::regs).unwrap_or_default();
+        let (last, keep) = if hi {
+            if comps != 1 {
+                return Err("a d16_hi load of several components");
+            }
+            (0, 0xFFFFu32)
+        } else if comps % 2 == 1 {
+            (comps / 2, 0xFFFF_0000)
+        } else {
+            return Ok(());
+        };
+        let r = *regs.get(last).ok_or("a d16 destination")?;
+        let new = inst.write(r).ok_or("an unwritten destination")?;
+        let old = inst.read(r).ok_or("an old value")?;
+        let (newv, oldv) = (self.dword_as(new, Ty::I32)?, self.dword_as(old, Ty::I32)?);
+        let (k, nk) = (self.k32(keep), self.k32(!keep));
+        let a = self.emit(Op::And, Ty::I32, vec![oldv, k]);
+        let b = self.emit(Op::And, Ty::I32, vec![newv, nk]);
+        let m = self.emit(Op::Or, Ty::I32, vec![a, b]);
+        self.data.insert(new, m);
+        self.wide.remove(&new);
+        self.f.map.values.insert(new.0, Piece { value: m, elem: 0 });
+        Ok(())
     }
 
     /// An op with an effect (or a load), its result written to `dst`: at block level when
@@ -1295,6 +1619,7 @@ impl<'a> L<'a> {
         };
         // old values into variables, the op under the guard
         let mut vars = Vec::new();
+
         for &r in &regs {
             let old = inst.read(r).ok_or("a guarded write without its old value")?;
             let old = self.dword_as(old, Ty::I32)?;
@@ -1307,6 +1632,13 @@ impl<'a> L<'a> {
         let i = self.inst(op, ty, args);
         let d = i.dst;
         self.code.push(i);
+        if let Some(d) = d {
+            for (k, &r) in regs.iter().enumerate() {
+                if let Some(v) = inst.write(r) {
+                    self.f.map.results.insert(v.0, Piece { value: d, elem: k as u8 });
+                }
+            }
+        }
         if let Some(d) = d {
             for (k, &var) in vars.iter().enumerate() {
                 let e = if n == 1 { d } else { self.emit(Op::Extract(k as u8), Ty::I32, vec![d]) };
@@ -1887,6 +2219,34 @@ impl<'a> L<'a> {
                 let r = clamp(self, r);
                 self.write_half(inst, v, r, guard)
             }
+            "v_lshrrev_b16" | "v_lshlrev_b16" | "v_ashrrev_i16" | "v_add_nc_u16" | "v_sub_nc_u16" | "v_subrev_nc_u16"
+            | "v_mul_lo_u16" | "v_min_u16" | "v_max_u16" | "v_min_i16" | "v_max_i16" | "v_add_u16" | "v_sub_u16" => {
+                if v.clamp {
+                    return Err("a clamped 16-bit integer op");
+                }
+                let i16 = Ty::I16;
+                let a = self.half_src(inst, v, 0, sel(0), false, i16)?;
+                let b = self.half_src(inst, v, 1, sel(1), false, i16)?;
+                let shift = |l: &mut Self, x: V, by: V, op: Op| {
+                    let m = l.konst(i16, vec![15]);
+                    let by = l.emit(Op::And, i16, vec![by, m]);
+                    l.emit(op, i16, vec![x, by])
+                };
+                let r = match name {
+                    "v_lshrrev_b16" => shift(self, b, a, Op::LShr),
+                    "v_lshlrev_b16" => shift(self, b, a, Op::Shl),
+                    "v_ashrrev_i16" => shift(self, b, a, Op::AShr),
+                    "v_add_nc_u16" | "v_add_u16" => self.emit(Op::IAdd, i16, vec![a, b]),
+                    "v_sub_nc_u16" | "v_sub_u16" => self.emit(Op::ISub, i16, vec![a, b]),
+                    "v_subrev_nc_u16" => self.emit(Op::ISub, i16, vec![b, a]),
+                    "v_mul_lo_u16" => self.emit(Op::IMul { hi: false, signed: false }, i16, vec![a, b]),
+                    "v_min_u16" => self.emit(Op::IMin { signed: false }, i16, vec![a, b]),
+                    "v_max_u16" => self.emit(Op::IMax { signed: false }, i16, vec![a, b]),
+                    "v_min_i16" => self.emit(Op::IMin { signed: true }, i16, vec![a, b]),
+                    _ => self.emit(Op::IMax { signed: true }, i16, vec![a, b]),
+                };
+                self.write_half(inst, v, r, guard)
+            }
             "v_pack_b32_f16" => {
                 let (a, b) = (hf!(0), hf!(1));
                 let r = self.emit(Op::Vector, Ty::v(Scalar::F16, 2), vec![a, b]);
@@ -1939,6 +2299,47 @@ impl<'a> L<'a> {
         }
     }
 
+    /// The VOP3-encoded 16-bit interpolations: `p1ll`/`p1lv` give an f32, `p2` an f16
+    /// into half of its VGPR (op_sel bit 3). The attribute operand names the input and its
+    /// half; the other sources are the barycentric and the first step's value.
+    fn interp16(&mut self, inst: &larp_shader::ir::Inst, name: &'static str, v: &Valu, guard: Option<V>) -> Result<(), Why> {
+        let mut attr = None;
+        let mut args = Vec::new();
+        for (k, op) in v.src.iter().enumerate() {
+            match *op {
+                Operand::Attr { index, chan, high } => attr = Some((index, chan, high)),
+                _ => args.push(self.fsrc(inst, v, k, Ty::F32)?),
+            }
+        }
+        let (index, chan, high) = attr.ok_or("an interpolation without an attribute")?;
+        let mode: &'static str = match (name, high) {
+            ("v_interp_p1ll_f16", false) => "p1ll_f16",
+            ("v_interp_p1ll_f16", true) => "p1ll_f16_hi",
+            ("v_interp_p1lv_f16", false) => "p1lv_f16",
+            ("v_interp_p1lv_f16", true) => "p1lv_f16_hi",
+            ("v_interp_p2_f16", false) => "p2_f16",
+            ("v_interp_p2_f16", true) => "p2_f16_hi",
+            _ => return Err("an interpolation op"),
+        };
+        if name == "v_interp_p2_f16" {
+            let mut r = self.emit(Op::Interp { attr: index, chan, mode }, Ty::F32, args);
+            if v.omod != 0 {
+                let k = self.kf32([1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod & 3)]);
+                r = self.emit(Op::FMul, Ty::F32, vec![r, k]);
+            }
+            if v.clamp {
+                r = self.emit(Op::Clamp, Ty::F32, vec![r]);
+            }
+            let h = self.emit(Op::FCvt { round: Round::Nearest }, Ty::F16, vec![r]);
+            return self.write_half(inst, v, h, guard);
+        }
+        if v.omod != 0 || v.clamp {
+            return Err("an output modifier on an interpolation");
+        }
+        let r = self.emit(Op::Interp { attr: index, chan, mode }, Ty::F32, args);
+        self.write_op(inst, &v.dst, r, guard)
+    }
+
     /// VOP3P: two 16-bit lanes; source halves by op_sel (low lane) and op_sel_hi (high
     /// lane), negation by neg_lo/neg_hi.
     fn packed(&mut self, inst: &larp_shader::ir::Inst, name: &'static str, v: &Valu, guard: Option<V>) -> Result<(), Why> {
@@ -1986,13 +2387,17 @@ impl<'a> L<'a> {
     }
 
     fn valu_inner(&mut self, inst: &larp_shader::ir::Inst, name: &'static str, v: &Valu, guard: Option<V>) -> Result<(), Why> {
-        if v.omod != 0 && !(name.ends_with("_f32") || name.ends_with("_f64")) || v.omod != 0 && name.starts_with("v_cvt_pk") {
+        if name.starts_with("v_interp_") {
+            return self.interp16(inst, name, v, guard);
+        }
+        let float_result = name.ends_with("_f32") || name.ends_with("_f64") || name.starts_with("v_cvt_f32_") || name.starts_with("v_cvt_f64_");
+        if v.omod != 0 && !float_result || v.omod != 0 && name.starts_with("v_cvt_pk") {
             return Err("an output modifier");
         }
         if name.starts_with("v_fma_mix") {
             return self.fma_mix(inst, name, v, guard);
         }
-        if v.opsel != 0 && !name.starts_with("v_pk_") && !is_half(name) && !(name.starts_with("v_cmp") && name.contains("16")) {
+        if v.opsel != 0 && !name.starts_with("v_pk_") && !is_half(name) && !name.starts_with("v_permlane") && !(name.starts_with("v_cmp") && name.contains("16")) {
             return Err("op_sel");
         }
         if name.starts_with("v_pk_") {
@@ -2002,7 +2407,7 @@ impl<'a> L<'a> {
             return self.half(inst, name, v, guard);
         }
         if let Some(d) = v.dpp {
-            if name == "v_mov_b32" && v.neg == 0 && v.abs == 0 && guard.is_none() {
+            if name == "v_mov_b32" && v.neg == 0 && v.abs == 0 && !v.clamp {
                 let x = self.src_k(inst, &v.src, 0, Ty::I32)?;
                 let old = self.old_dst(inst, v.dst.as_ref())?;
                 let sh = match d {
@@ -2011,11 +2416,30 @@ impl<'a> L<'a> {
                     }
                     Dpp::Lanes { sel, fi } => LaneShuffle::Dpp8 { sel, fi },
                 };
-                let r = self.emit(Op::Lanes(sh), Ty::I32, vec![x, old]);
-                return self.write_op(inst, &v.dst, r, None);
+                // under a guard: inside `if (guard)`, so the active source lanes are EXEC's
+                return self.effectful(inst, Op::Lanes(sh), vec![x, old], v.dst.as_ref(), guard);
             }
-            return Err("DPP");
+            // an ALU op with DPP: src0 through the permutation (0 where it reads no lane),
+            // the write only where DPP lets the lane write (the old value elsewhere)
+            if guard.is_some() {
+                return Err("a guarded DPP op");
+            }
+            if !matches!(v.dst, Some(Operand::Vector { dwords: 1, .. })) {
+                return Err("DPP with a wide or scalar result");
+            }
+            let sh = match d {
+                Dpp::Row { ctrl, row_mask, bank_mask, bound_ctrl, fi } => LaneShuffle::Dpp { ctrl, row_mask, bank_mask, bound_ctrl, fi },
+                Dpp::Lanes { sel, fi } => LaneShuffle::Dpp8 { sel, fi },
+            };
+            self.dpp = Some(sh);
+            let r = self.valu_plain(inst, name, v, guard);
+            self.dpp = None;
+            return r;
         }
+        self.valu_plain(inst, name, v, guard)
+    }
+
+    fn valu_plain(&mut self, inst: &larp_shader::ir::Inst, name: &'static str, v: &Valu, guard: Option<V>) -> Result<(), Why> {
         let clamp = v.clamp;
         let f32 = Ty::F32;
         let i32 = Ty::I32;
@@ -2356,12 +2780,20 @@ impl<'a> L<'a> {
                 self.write_op(inst, &v.dst, r, guard)
             }
             "v_readfirstlane_b32" => {
-                if guard.is_some() {
-                    return Err("a guarded cross-lane op");
-                }
                 let a = self.src_k(inst, &v.src, 0, i32)?;
-                let r = self.emit(Op::ReadFirstLane, i32, vec![a]);
+                // under a guard, EXEC's first lane is the first that reaches here with it
+                let r = match guard {
+                    Some(g) => self.emit(Op::ReadFirstWhere, i32, vec![g, a]),
+                    None => self.emit(Op::ReadFirstLane, i32, vec![a]),
+                };
                 self.write_op(inst, &v.dst, r, None)
+            }
+            "v_permlane16_b32" | "v_permlanex16_b32" => {
+                let x = self.src_k(inst, &v.src, 0, i32)?;
+                let (s1, s2) = (self.src_k(inst, &v.src, 1, i32)?, self.src_k(inst, &v.src, 2, i32)?);
+                let old = self.old_dst(inst, v.dst.as_ref())?;
+                let sh = LaneShuffle::Permlane16 { x: name == "v_permlanex16_b32", fi: v.opsel & 1 != 0, bound_ctrl: v.opsel & 2 != 0 };
+                self.effectful(inst, Op::Lanes(sh), vec![x, s1, s2, old], v.dst.as_ref(), guard)
             }
             "v_readlane_b32" => {
                 let a = self.src_k(inst, &v.src, 0, i32)?;
@@ -2550,6 +2982,22 @@ impl Emit for L<'_> {
                 let ty = if ph.reg == Reg::Scc { Ty::I1 } else { Ty::I32 };
                 let var = *self.phi_vars.entry(ph.value).or_insert_with(|| self.f.new_var(ty, VarKind::Phi { block: to as u32 }));
                 let arg = ph.args[k];
+                // A scalar is the wave's: where lanes reach the join by different ways (not
+                // by uniform conditions), the console's wave ran the scalar code of every
+                // way some lane took, so a lane's own way does not give the value.
+                if self.scalar_phi(ph) && ph.args.iter().any(|&a| a != arg) && self.divergent_edge(from, to) {
+                    // a join the lift has not seen yet (a loop header's back edge): its
+                    // phis were classified when the header was lifted
+                    if !self.wave_phis.contains_key(&ph.value) {
+                        return Err(format!("lanes: b{to}: a scalar value through a divergent join"));
+                    }
+                }
+                if let Some(&ord) = self.wave_phis.get(&ph.value) {
+                    let rank = (self.p.blocks[from].offset as u32).wrapping_mul(1024).wrapping_add(from.min(1023) as u32);
+                    let k = self.k32(rank);
+                    let i = self.inst(Op::VarSet(ord), Ty::VOID, vec![k]);
+                    self.code.push(i);
+                }
                 match self.dword(arg) {
                     Ok(x) => {
                         let x = if ty == Ty::I1 {
@@ -2599,6 +3047,169 @@ impl Emit for L<'_> {
     }
 }
 
+/// A loop lanes leave at different iterations whose scalar (wave) values are read after
+/// it: on the console the wave computed them until the last lane left. With one exit
+/// block, reached only from the loop, and each escaping value made in a block every exit
+/// passes, the lanes that left last hold the wave's value ([`L::lift_block`] picks it
+/// there); anything else is refused.
+struct LoopFix {
+    header: usize,
+    exit: usize,
+    values: Vec<Value>,
+}
+
+fn divergent_loops(p: &Program, st: &Structured) -> Result<Vec<LoopFix>, usize> {
+    let n = p.blocks.len();
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            _ => vec![],
+        }
+    };
+    let mut preds = vec![Vec::new(); n];
+    for b in 0..n {
+        for s in succ(b) {
+            preds[s].push(b);
+        }
+    }
+    // back edges (to a block on the DFS stack) and a reverse postorder
+    let mut state = vec![0u8; n];
+    let mut back = Vec::new();
+    let mut post = Vec::new();
+    let mut stack = vec![(0usize, 0usize)];
+    state[0] = 1;
+    while let Some(&mut (b, ref mut k)) = stack.last_mut() {
+        let ss = succ(b);
+        if *k < ss.len() {
+            let x = ss[*k];
+            *k += 1;
+            match state[x] {
+                0 => {
+                    state[x] = 1;
+                    stack.push((x, 0));
+                }
+                1 => back.push((b, x)),
+                _ => {}
+            }
+        } else {
+            state[b] = 2;
+            post.push(b);
+            stack.pop();
+        }
+    }
+    let rpo: Vec<usize> = post.iter().rev().copied().collect();
+    let mut index = vec![usize::MAX; n];
+    for (k, &b) in rpo.iter().enumerate() {
+        index[b] = k;
+    }
+    let mut idom = vec![usize::MAX; n];
+    idom[0] = 0;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo.iter().skip(1) {
+            let mut new = usize::MAX;
+            for &q in &preds[b] {
+                if idom[q] == usize::MAX {
+                    continue;
+                }
+                new = if new == usize::MAX {
+                    q
+                } else {
+                    let (mut x, mut y) = (q, new);
+                    while x != y {
+                        while index[x] > index[y] {
+                            x = idom[x];
+                        }
+                        while index[y] > index[x] {
+                            y = idom[y];
+                        }
+                    }
+                    x
+                };
+            }
+            if new != usize::MAX && idom[b] != new {
+                idom[b] = new;
+                changed = true;
+            }
+        }
+    }
+    let dominates = |a: usize, mut b: usize| loop {
+        if a == b {
+            return true;
+        }
+        if b == 0 || idom[b] == usize::MAX {
+            return false;
+        }
+        b = idom[b];
+    };
+    let uniform = |b: Bool| st.bools.support(b).into_iter().all(|a| matches!(a, Atom::Uniform(_) | Atom::Constant(_)));
+    let scalar_reg = |r: Reg| !matches!(r, Reg::V(_)) && !is_exec(r);
+    let mut fixes = Vec::new();
+    for &(latch, h) in &back {
+        let mut body = vec![false; n];
+        body[h] = true;
+        let mut work = vec![latch];
+        while let Some(x) = work.pop() {
+            if std::mem::replace(&mut body[x], true) {
+                continue;
+            }
+            work.extend(preds[x].iter().copied());
+        }
+        let divergent = (0..n).filter(|&b| body[b]).any(|b| match st.exits[b] {
+            LaneExit::Branch { when, taken, not_taken } => {
+                (!body[taken] || !body[not_taken]) && !st.wide.contains(&b) && !uniform(when)
+            }
+            _ => false,
+        });
+        if !divergent {
+            continue;
+        }
+        // scalar values made in the loop: value -> block
+        let mut made: HashMap<Value, usize> = HashMap::new();
+        for b in (0..n).filter(|&b| body[b]) {
+            for ph in &p.blocks[b].phis {
+                if scalar_reg(ph.reg) {
+                    made.insert(ph.value, b);
+                }
+            }
+            for inst in &p.blocks[b].insts {
+                for &(r, v) in &inst.writes {
+                    if scalar_reg(r) && !st.masks.contains_key(&v) && !st.highs.contains_key(&v) {
+                        made.insert(v, b);
+                    }
+                }
+            }
+        }
+        let mut escaping: Vec<Value> = Vec::new();
+        for b in (0..n).filter(|&b| !body[b]) {
+            let blk = &p.blocks[b];
+            let phi_reads = blk.phis.iter().filter(|ph| !st.phi_masks.contains_key(&ph.value)).flat_map(|ph| ph.args.iter());
+            let inst_reads = blk.insts.iter().flat_map(|i| i.reads.iter().map(|r| &r.1));
+            for v in phi_reads.chain(inst_reads) {
+                if made.contains_key(v) && !escaping.contains(v) {
+                    escaping.push(*v);
+                }
+            }
+        }
+        if escaping.is_empty() {
+            continue;
+        }
+        let exits: Vec<(usize, usize)> =
+            (0..n).filter(|&b| body[b]).flat_map(|b| succ(b).into_iter().filter(|&t| !body[t]).map(move |t| (b, t))).collect();
+        let exit = exits[0].1;
+        let fixable = exits.iter().all(|&(_, t)| t == exit)
+            && preds[exit].iter().all(|&q| body[q])
+            && escaping.iter().all(|v| exits.iter().all(|&(src, _)| dominates(made[v], src)));
+        if !fixable {
+            return Err(h);
+        }
+        fixes.push(LoopFix { header: h, exit, values: escaping });
+    }
+    Ok(fixes)
+}
+
 /// Values read as data: by any instruction but the mask moves (which the lane form
 /// follows) and the lane-mask operands of `v_cndmask`/carry-ins, and by data phis.
 fn data_reads(p: &Program, st: &Structured) -> HashSet<Value> {
@@ -2637,7 +3248,10 @@ fn data_reads(p: &Program, st: &Structured) -> HashSet<Value> {
 
 /// A non-packed 16-bit VALU op (or a conversion with a 16-bit side).
 fn is_half(name: &str) -> bool {
-    !name.starts_with("v_pk_") && !name.starts_with("v_cmp") && (name.ends_with("_f16") || matches!(name, "v_cvt_f32_f16" | "v_cvt_f16_f32" | "v_pack_b32_f16"))
+    !name.starts_with("v_pk_")
+        && !name.starts_with("v_cmp")
+        && (name.ends_with("_f16") || name.ends_with("_b16") || name.ends_with("_u16") || name.ends_with("_i16")
+            || matches!(name, "v_cvt_f32_f16" | "v_cvt_f16_f32" | "v_pack_b32_f16"))
 }
 
 fn float_cc(c: &str) -> Option<Cc> {

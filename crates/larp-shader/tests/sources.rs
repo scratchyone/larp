@@ -76,6 +76,7 @@ const AUX: &[&str] = &[
     "emit/lower/table_cbv_tests.rs",
     "emit/lane_reach_tests.rs",
     "emit/lower/coarsen_tests.rs",
+    "emit/lower/memory_tests.rs",
     "emit/rect.rs",
     "emit/validator.rs",
     "ir/tests.rs",

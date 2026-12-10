@@ -116,6 +116,10 @@ pub enum Rule {
     BarrierOp,
     /// `Kill` / `Region::Discard` as `dx.op.discard(true)`.
     DiscardOp,
+    /// f32 `Fma` as `dx.op.tertiary(FMad)`, exactly as the reference lowers `v_fma_f32`.
+    FmaAsReference,
+    /// `QuadAny` as the OR of the lane bit read across X, Y and the diagonal of the quad.
+    QuadOp,
     /// Resolved by the [`Env`] (memory, descriptors, inputs, exports, system values).
     EnvOp,
 }
@@ -145,6 +149,8 @@ pub struct EmitStats {
     pub insts: usize,
     pub blocks: usize,
     pub rules: BTreeSet<Rule>,
+    /// Instructions emitted bare because T2's facts discharged them (`facts_native`).
+    pub discharged: usize,
     /// ISA-semantic ops emitted in the emitter's own form because the environment had
     /// no reference lowering for them (T4: these need the rule proofs).
     pub native_isa_semantic: usize,
@@ -544,10 +550,12 @@ impl<'b, 'm> Emitter<'b, 'm> {
             Region::Return => self.terminate(TermDef::Ret),
             Region::Discard => {
                 self.rule(Rule::DiscardOp);
+                // DXIL's discard does not end the lane: it goes on as a helper (its
+                // derivatives still serve its quad, its writes are dropped), as the
+                // reference's does; so the code goes on too.
                 let t = self.konst(Scalar::I1, 1);
                 let void = self.void_ty();
                 self.dx_op("discard", 2, void, 82, &[t])?;
-                self.terminate(TermDef::Ret);
             }
         }
         Ok(())
@@ -615,10 +623,22 @@ impl<'b, 'm> Emitter<'b, 'm> {
         // ISA-semantic ops: the reference's own lowering first (exactly what lower.rs
         // does), the emitter's form only where the environment has none. T2 rewrites
         // the ones its facts discharge into plain ops (`FMul`, `FMax { ieee: true }`, ...).
-        if reference_first(&i.op) {
-            if let Ok(v) = env.emit(self, i, a) {
-                self.rule(Rule::EnvOp);
-                return Ok(v);
+        // T2's discharged forms (`Function::facts_native`: min/max whose zero fixup or
+        // med3 whose NaN path its facts proved dead) are emitted bare.
+        let discharged = i.dst.is_some_and(|d| self.func().facts_native.contains(&d));
+        if reference_first(&i.op) && !discharged {
+            match env.emit(self, i, a) {
+                Ok(v) => {
+                    self.rule(Rule::EnvOp);
+                    return Ok(v);
+                }
+                // No native form proven equal to the reference's for these: signed zeros
+                // (min/max/med3), the reference's choice of function (rcp, rsq, sqrt, exp,
+                // log, sin, cos, fract), its barrier mode.
+                Err(e) if !native_exact(&i.op) => {
+                    return Err(EmitError::Unsupported(format!("{} ({e})", crate::splice::op_name(&i.op)).chars().take(90).collect()));
+                }
+                Err(_) => {}
             }
             self.stats.native_isa_semantic += 1;
         }
@@ -716,6 +736,7 @@ impl<'b, 'm> Emitter<'b, 'm> {
             Op::FMin { .. } | Op::FMax { .. } => {
                 need(2)?;
                 self.rule(Rule::FMinMaxOp);
+                self.stats.discharged += usize::from(discharged);
                 let code = if matches!(i.op, Op::FMax { .. }) { 35 } else { 36 };
                 each!(|me: &mut Self, e| me.binary_op(s, code, el(0, e), el(1, e)))
             }
@@ -1247,6 +1268,58 @@ impl<'b, 'm> Emitter<'b, 'm> {
                     }
                 })
             }
+            Op::Fma if s == Scalar::F32 => {
+                // The reference lowers v_fma_f32 (and fmaak/fmamk) as dx.op fmad; the same
+                // here keeps the two bit-identical (T1, lower.rs's shortcut).
+                need(3)?;
+                self.rule(Rule::FmaAsReference);
+                each!(|me: &mut Self, e| {
+                    let t = me.scalar_ty(s);
+                    me.dx_op("tertiary.f32", 1, t, 46, &[el(0, e), el(1, e), el(2, e)])
+                })
+            }
+            Op::BitCount if self.arg_scalar(i, 0) == Scalar::I64 => {
+                self.rule(Rule::BitsOp);
+                each!(|me: &mut Self, e| {
+                    let t32 = me.int_ty(32);
+                    let k = me.konst(Scalar::I64, 32);
+                    let lo = me.cast(0, el(0, e), t32)?;
+                    let h = me.bin(8, el(0, e), k)?;
+                    let hi = me.cast(0, h, t32)?;
+                    let a = me.dx_op("unaryBits.i32", 1, t32, 31, &[lo])?;
+                    let b = me.dx_op("unaryBits.i32", 1, t32, 31, &[hi])?;
+                    me.bin(0, a, b)
+                })
+            }
+            Op::IsHelper => {
+                // as today's path asks it (quad_live): dx.op.isHelperLane, read-only
+                self.stats.wave_ops = true;
+                let t1 = self.int_ty(1);
+                out.push(self.dx_op("isHelperLane.i1", 3, t1, 221, &[])?);
+            }
+            Op::QuadAny => {
+                need(1)?;
+                self.rule(Rule::QuadOp);
+                self.stats.wave_ops = true;
+                let t32 = self.int_ty(32);
+                let b = self.cast(1, a[0][0], t32)?;
+                let mut acc = b;
+                for dir in 0..3u8 {
+                    let d = self.i8k(dir);
+                    let x = self.dx_op("quadOp.i32", 2, t32, 123, &[b, d])?;
+                    acc = self.bin(11, acc, x)?;
+                }
+                let z = self.i32k(0);
+                out.push(self.cmp(33, acc, z)?);
+            }
+            Op::WaveMax if s == Scalar::I32 => {
+                need(1)?;
+                self.rule(Rule::WaveOp);
+                self.stats.wave_ops = true;
+                let t32 = self.int_ty(32);
+                let (op, sign) = (self.i8k(3), self.i8k(1));
+                out.push(self.dx_op("waveActiveOp.i32", 2, t32, 119, &[a[0][0], op, sign])?);
+            }
             // No native lowering here yet: the reference's own lowering of the instruction,
             // through the environment, or the shader falls back.
             other => match env.emit(self, i, a) {
@@ -1361,8 +1434,8 @@ impl<'b, 'm> Emitter<'b, 'm> {
 fn reference_first(op: &Op) -> bool {
     matches!(
         op,
-        Op::FMin { ieee: false }
-            | Op::FMax { ieee: false }
+        Op::FMin { .. }
+            | Op::FMax { .. }
             | Op::FMed3 { .. }
             | Op::Clamp
             | Op::FCvt { .. }
@@ -1383,6 +1456,30 @@ fn reference_first(op: &Op) -> bool {
             | Op::Fma
             | Op::Bfe { .. }
             | Op::FirstBit { .. }
+            | Op::Barrier
+            | Op::Kill
+    )
+}
+
+/// Of the [`reference_first`] ops, those whose native form here is exact against the ISA
+/// meaning the reference implements (used only when the reference's lowering cannot be
+/// spliced): conversions, rounding, saturating float→int, the legacy-mul guard, unfused
+/// mad, saturate (NaN → 0), bit-field ops, f32 fma as the reference's fmad.
+fn native_exact(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::FCvt { .. }
+            | Op::FToI { .. }
+            | Op::IToF { .. }
+            | Op::FRound(_)
+            | Op::MulLegacy
+            | Op::MadLegacy { fused: false }
+            | Op::FMad
+            | Op::Fma
+            | Op::Clamp
+            | Op::Bfe { .. }
+            | Op::FirstBit { .. }
+            | Op::Kill
     )
 }
 

@@ -57,6 +57,11 @@ pub enum CandidateError {
     Translate(ShaderError),
     /// The emitter refused (the shader falls back whole).
     Emit(EmitError),
+    /// The program writes a value other pipelines must reproduce bit for bit (a vertex or
+    /// mesh program's position, a pixel program's depth): until the invariant slice is
+    /// proven identical in DXIL to the reference's, such programs keep the reference
+    /// (Rachel's cross-pipeline invariance rule; z-fighting otherwise).
+    Invariant(&'static str),
     /// The hook never ran (the translation took a path without the bridge, e.g. a
     /// shader with no clean-up passes).
     NoBridge,
@@ -81,7 +86,16 @@ impl EmitHook {
             return;
         }
         let reference = br.reached_insts();
+        let diff = std::env::var_os("EMIT_DIFF").is_some();
+        let seeds = 0..4u64;
+        let ref_runs: Vec<_> = if diff { seeds.clone().map(|k| br.record(k, 200_000, u64::MAX)).collect() } else { Vec::new() };
         let f = std::mem::replace(&mut self.func, Function::new(false));
+        // A pixel program whose lanes the reference discards (EXEC kills it lowers as
+        // `discard`) but whose DIR has no kill would keep those pixels: fall back.
+        if reference_discards(br) && !has_kill(&f) {
+            *self.out.borrow_mut() = Some(Err(EmitError::Unsupported("the reference discards; the DIR has no kill".into())));
+            return;
+        }
         let opt = self.opt;
         let mut splice;
         let env: &mut dyn Env = match self.env.as_mut() {
@@ -93,6 +107,17 @@ impl EmitHook {
         };
         let r = emit(&f, br, env).map(|e| {
             let emitted = br.reached_insts();
+            if diff {
+                for (k, r) in seeds.clone().zip(&ref_runs) {
+                    let c = br.record(k, 200_000, u64::MAX);
+                    if c.effects != r.effects || c.finished != r.finished {
+                        let at = c.effects.iter().zip(&r.effects).position(|(a, b)| a != b).unwrap_or(c.effects.len().min(r.effects.len()));
+                        let msg = format!("emitted seed {k}: effects {} vs {} first differing #{at}: cand {:?} ref {:?}", c.effects.len(), r.effects.len(), c.effects.get(at), r.effects.get(at));
+                        LAST_DIFF.with(|d| *d.borrow_mut() = Some(msg));
+                        break;
+                    }
+                }
+            }
             let mut refused = None;
             if let Some(mode) = opt {
                 let snap = br.snapshot();
@@ -104,6 +129,17 @@ impl EmitHook {
                 }
                 if refused.is_some() {
                     br.replace_code(snap.insts, snap.blocks);
+                }
+            }
+            if diff {
+                for (k, r) in seeds.clone().zip(&ref_runs) {
+                    let c = br.record(k, 200_000, u64::MAX);
+                    if c.effects != r.effects || c.finished != r.finished {
+                        LAST_DIFF.with(|d| {
+                            d.borrow_mut().get_or_insert_with(|| format!("after midir seed {k}"));
+                        });
+                        break;
+                    }
                 }
             }
             let verified = br.verify();
@@ -126,6 +162,9 @@ impl Hook for EmitHook {
         }
         *self.final_insts.borrow_mut() = br.reached_insts();
         *self.kept.borrow_mut() = Some(larp_shader::emit::bitcode::check_bridge::Kept::of(br));
+        if std::env::var_os("EMIT_HIST").is_some() {
+            eprintln!("HIST cand {}", histogram(br));
+        }
     }
 }
 
@@ -147,6 +186,9 @@ pub fn candidate_spliced(container: &[u8], func: Function, opt: Opt) -> Result<C
 
 fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>) -> Result<Candidate, CandidateError> {
     let fin = hook.final_insts.clone();
+    if let Some(why) = invariant_outputs(container) {
+        return Err(CandidateError::Invariant(why));
+    }
     let kept = hook.kept.clone();
     let (r, _) = with_hook(Box::new(hook), || larp_shader::emit::translate(container));
     let shader = r.map_err(CandidateError::Translate)?;
@@ -204,12 +246,26 @@ pub fn interface_diff(reference: &HostShader, candidate: &HostShader) -> Vec<Str
     out
 }
 
+thread_local! {
+    static LAST_DIFF: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// With `EMIT_DIFF` set: the first interpreter difference (larp-shader's `interp`, four
+/// seeds) between the reference and the candidate of the last [`candidate`] on this
+/// thread, if any. Evidence only (the interpreter hashes `dx.op` calls); T4 decides.
+pub fn take_last_diff() -> Option<String> {
+    LAST_DIFF.with(|d| d.borrow_mut().take())
+}
+
 struct CountHook(Rc<RefCell<usize>>);
 
 impl Hook for CountHook {
     fn before_clean_up(&mut self, _: &mut Bridge<'_>) {}
     fn after_clean_up(&mut self, br: &mut Bridge<'_>) {
         *self.0.borrow_mut() = br.reached_insts();
+        if std::env::var_os("EMIT_HIST").is_some() {
+            eprintln!("HIST ref {}", histogram(br));
+        }
     }
 }
 
@@ -220,4 +276,67 @@ pub fn final_reference_insts(container: &[u8]) -> Result<(HostShader, usize), Sh
     let (r, _) = with_hook(Box::new(CountHook(n.clone())), || larp_shader::emit::translate(container));
     let k = *n.borrow();
     r.map(|s| (s, k))
+}
+
+/// Instruction kinds of `main` (LLVM op, or the callee's name), counted: for finding where
+/// a candidate differs from its reference in size. Diagnostics only.
+pub fn histogram(br: &Bridge<'_>) -> String {
+    use larp_shader::emit::decomp_bridge::OpDef;
+    let s = br.snapshot();
+    let mut h: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for b in &s.blocks {
+        for &i in b.phis.iter().chain(&b.body) {
+            let k = match &s.insts[i as usize].op {
+                OpDef::Bin(c, ..) => format!("bin{c}"),
+                OpDef::Cast(c, _) => format!("cast{c}"),
+                OpDef::Cmp(c, ..) => format!("cmp{c}"),
+                OpDef::Select(..) => "select".into(),
+                OpDef::Extract(..) => "extract".into(),
+                OpDef::Call(f, _) => s.funcs[*f as usize].name.clone(),
+                OpDef::Phi(_) => "phi".into(),
+                OpDef::Gep(..) => "gep".into(),
+                OpDef::Load(_) => "load".into(),
+                OpDef::Store(..) => "store".into(),
+                OpDef::AtomicRmw(..) => "rmw".into(),
+                OpDef::CmpXchg(..) => "cmpxchg".into(),
+            };
+            *h.entry(k).or_default() += 1;
+        }
+    }
+    h.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether `container`'s program writes cross-pipeline invariant values (see
+/// [`CandidateError::Invariant`]).
+pub fn invariant_outputs(container: &[u8]) -> Option<&'static str> {
+    let (native, _) = larp_shader::emit::decomp_input(container).ok()?;
+    match native.stage {
+        larp_shader::native::HwStage::Vs | larp_shader::native::HwStage::Ms => Some("a position export"),
+        larp_shader::native::HwStage::Ps => {
+            let c = Container::parse(container).ok()?;
+            let osg = c.parts.iter().find(|p| &p.fourcc.0 == b"OSG1")?;
+            osg.data.windows(8).any(|w| w == b"SV_Depth").then_some("a depth export")
+        }
+        _ => None,
+    }
+}
+
+fn reference_discards(br: &Bridge<'_>) -> bool {
+    use larp_shader::emit::decomp_bridge::OpDef;
+    let s = br.snapshot();
+    let discard = s.funcs.iter().position(|f| f.name == "dx.op.discard");
+    discard.is_some_and(|d| s.insts.iter().any(|i| matches!(&i.op, OpDef::Call(f, _) if *f as usize == d)))
+}
+
+fn has_kill(f: &Function) -> bool {
+    fn walk(rs: &[crate::ir::Region]) -> bool {
+        rs.iter().any(|r| match r {
+            crate::ir::Region::Block(is) => is.iter().any(|i| matches!(i.op, crate::ir::Op::Kill)),
+            crate::ir::Region::If { then, els, .. } => walk(then) || walk(els),
+            crate::ir::Region::Loop(b) => walk(b),
+            crate::ir::Region::Discard => true,
+            _ => false,
+        })
+    }
+    walk(&f.body)
 }

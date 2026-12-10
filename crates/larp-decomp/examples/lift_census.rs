@@ -20,6 +20,7 @@ struct Row {
     wave64: bool,
     isa: usize,
     dir: usize,
+    live: usize,
     machine: usize,
     result: String,
     names: Vec<(&'static str, usize)>,
@@ -47,12 +48,23 @@ fn one(c: &[u8]) -> Row {
             return row;
         }
     };
+    if std::env::var_os("LIFT_TIMES").is_some() {
+        eprintln!("structure {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+    let t = std::time::Instant::now();
     match lift(&LiftInput { program: &p, structured: &st, native: Some(&native), io: None, resources: None }) {
         Ok(l) => {
             row.ms = t.elapsed().as_secs_f64() * 1e3;
             row.dir = l.function.insts().len();
+            row.live = l.function.live_insts();
             row.machine = l.stats.machine_insts;
-            row.result = "ok".into();
+            if let Ok(dir) = std::env::var("LIFT_DUMP") {
+                let _ = std::fs::write(format!("{dir}/{}.dir", row.isa), l.function.to_string());
+            }
+            row.result = match l.function.verify() {
+                Ok(()) => "ok".into(),
+                Err(e) => format!("verify: {e}").replace([',', '\n'], ";"),
+            };
             row.names = l.stats.machine_by_name;
             row.reasons = l.stats.machine_by_reason;
         }
@@ -93,6 +105,11 @@ fn main() {
                     if i % every != 0 {
                         continue;
                     }
+                    if let Ok(only) = std::env::var("LIFT_ONLY")
+                        && !only.split(',').any(|x| x.parse::<usize>() == Ok(i))
+                    {
+                        continue;
+                    }
                     let t = std::time::Instant::now();
                     let r = std::panic::catch_unwind(|| one(c)).unwrap_or_else(|_| Row { result: "panic".into(), ..Row::default() });
                     let ms = t.elapsed().as_millis();
@@ -106,7 +123,7 @@ fn main() {
     });
     let mut rows = rows.into_inner().expect("rows");
     rows.sort_by_key(|r| r.0);
-    let mut csv = String::from("i,stage,wave64,isa_insts,dir_insts,machine_ops,lift_ms,result,top_machine\n");
+    let mut csv = String::from("i,stage,wave64,isa_insts,dir_insts,dir_live,machine_ops,lift_ms,result,top_machine\n");
     let mut per: HashMap<String, [usize; 5]> = HashMap::new();
     let mut names: HashMap<&'static str, (usize, usize)> = HashMap::new();
     let mut reasons: HashMap<&'static str, usize> = HashMap::new();
@@ -116,11 +133,12 @@ fn main() {
         let top: Vec<String> = r.names.iter().take(5).map(|(n, c)| format!("{n}:{c}")).collect();
         let _ = writeln!(
             csv,
-            "{i},{},{},{},{},{},{:.2},{},{}",
+            "{i},{},{},{},{},{},{},{:.2},{},{}",
             r.stage,
             u8::from(r.wave64),
             r.isa,
             r.dir,
+            r.live,
             r.machine,
             r.ms,
             r.result,
