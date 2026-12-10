@@ -26,7 +26,7 @@ const SYNTH_HASH_END: u32 = SYNTH_HASH_BASE + 0x0100;
 /// The PC tab's groups, in order: group `i`'s header is text hash
 /// `SYNTH_HASH_BASE + i`.
 const GROUPS: &[&str] = &[
-    "AUTO QUALITY",
+    "QUALITY",
     "UPSCALING",
     "FRAME GENERATION",
     "OUTPUT",
@@ -79,6 +79,7 @@ const fn step(key: &'static str, group: u8) -> DisplayEntry {
 /// title's own quality fields whose effect HOME-3013 read in the code.
 const DISPLAY_ENTRIES: &[DisplayEntry] = &[
     // HOME-3099's rows: shown once its `Setting`s are in the build.
+    step("graphics_preset", 0),
     step("auto_quality", 0),
     step("auto_quality_target", 0),
     step("upscaler", 1),
@@ -912,7 +913,7 @@ mod tests {
         larp_core::i18n::set_language(Some(prev));
         let present = DISPLAY_ENTRIES.iter().filter(|e| SETTINGS.iter().any(|s| s.key == e.key)).count();
         assert_eq!(items.len(), present);
-        assert!(present + 2 >= DISPLAY_ENTRIES.len(), "only the auto-quality rows may be absent");
+        assert!(present + 3 >= DISPLAY_ENTRIES.len(), "only the preset and auto-quality rows may be absent");
         assert!(texts.contains_key(&GROUP_HASH));
         for item in &items {
             let label = texts.get(&item.label_hash).expect("label registered");
