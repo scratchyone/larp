@@ -28,7 +28,7 @@ fn main() {
     for op in &ops {
         let forms = run::forms(op);
         if forms.is_empty() {
-            println!("| {} | - | 0 | | | | | | | | {} |", op.name, run::body(op, run::Form { e64: true, wave64: false, mods: Default::default() }).err().unwrap_or_default());
+            println!("| {} | - | 0 | | | | | | | | {} |", op.name, run::body(op, run::Form { salu: false, e64: true, wave64: false, mods: Default::default() }).err().unwrap_or_default());
             continue;
         }
         let cases = run::cases(op, random, seed);

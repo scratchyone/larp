@@ -99,3 +99,39 @@ pub fn native(code: &[u32], wave64: bool) -> NativeProgram {
 pub fn vsrc(k: usize) -> u16 {
     v(SRC[k])
 }
+
+/// Scalar operands: s[24:25], s[26:27], s[28:29] (low dword first), the SCC
+/// input bit in s30; the result in s[16:17].
+pub const SSRC: [u8; 3] = [24, 26, 28];
+pub const SDST: u8 = 16;
+
+/// The scalar program around `body`: the lane's record also read into SGPRs
+/// (the group has one thread, so the record is lane 0's), SCC set from the
+/// bit input; then `d` and SCC moved to VGPRs and stored like a vector result.
+pub fn scalar_program(body: &[u32], d_dwords: u8, scc: bool) -> Vec<u32> {
+    let mut w = prologue();
+    w.extend(enc::s_buffer_load_dwordx8(24, 8));
+    w.extend(enc::sopc(op("s_cmp_lg_u32"), s(30), ic(0)));
+    w.extend_from_slice(body);
+    let mov = op("v_mov_b32");
+    for k in 0..d_dwords {
+        w.extend(enc::vop1(mov, DST + k, s(SDST + k)));
+    }
+    if scc {
+        w.extend(enc::sop2(op("s_cselect_b32"), 18, ic(1), ic(0)));
+        w.extend(enc::vop1(mov, BIT_OUT, s(18)));
+    }
+    if scc {
+        w.extend(enc::mubuf_offen(BUFFER_STORE_DWORD, BIT_OUT, ADDR, 8, 40));
+    }
+    w.extend(epilogue(d_dwords, false));
+    w.push(enc::S_ENDPGM);
+    w
+}
+
+/// [`native`] with a group of `threads` threads.
+pub fn native_threads(code: &[u32], wave64: bool, threads: u32) -> NativeProgram {
+    let mut n = native(code, wave64);
+    n.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [threads, 1, 1] });
+    n
+}

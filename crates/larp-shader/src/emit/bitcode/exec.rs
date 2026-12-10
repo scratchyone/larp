@@ -913,6 +913,15 @@ impl Machine<'_> {
 
 }
 
+/// Whether a `dx.op` reads other lanes (as `bitcode::lane_dependent`, kept here
+/// so the executor builds against translators that predate it).
+fn lane_dependent(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("dx.op.") else { return false };
+    let class = rest.split('.').next().unwrap_or_default();
+    matches!(class, "sample" | "sampleBias" | "sampleCmp" | "sampleCmpBias" | "calculateLOD" | "derivCoarseX" | "derivCoarseY" | "derivFineX" | "derivFineY")
+        || (class.starts_with("wave") || class.starts_with("quad")) && !matches!(class, "waveGetLaneIndex" | "waveGetLaneCount")
+}
+
 /// Why a thread stopped early.
 fn step_thread(mach: &mut Machine, t: &mut Thread, limit: u64) -> Result<(), String> {
     let m = mach.m;
@@ -967,7 +976,7 @@ fn step_thread(mach: &mut Machine, t: &mut Thread, limit: u64) -> Result<(), Str
                 Op::Call(f, args) => {
                     let func = &m.funcs[*f as usize];
                     let name = func.name.clone();
-                    if super::lane_dependent(&name) {
+                    if lane_dependent(&name) {
                         return Err(format!("{name} reads other lanes (lanes are run one at a time here)"));
                     }
                     if !name.starts_with("dx.op.") {

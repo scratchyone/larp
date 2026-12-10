@@ -16,6 +16,8 @@ pub const TITLE_MODE: u32 = 0xC0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Form {
+    /// A scalar ALU op (one case per run).
+    pub salu: bool,
     /// The VOP3 encoding (else the short one).
     pub e64: bool,
     pub wave64: bool,
@@ -25,7 +27,7 @@ pub struct Form {
 impl Form {
     pub fn label(&self) -> String {
         let m = self.mods;
-        let mut s = format!("{} w{}", if self.e64 { "e64" } else { "e32" }, if self.wave64 { 64 } else { 32 });
+        let mut s = format!("{} w{}", if self.salu { "salu" } else if self.e64 { "e64" } else { "e32" }, if self.wave64 { 64 } else { 32 });
         for (n, v) in [("abs", m.abs), ("neg", m.neg), ("omod", m.omod), ("opsel", m.opsel)] {
             if v != 0 {
                 s += &format!(" {n}={v}");
@@ -55,7 +57,8 @@ pub const NV_GUESS: HostModel = HostModel {
 pub fn models() -> Vec<HostModel> {
     let mut v = Vec::new();
     for f32_denorm in [Denorm::Flush, Denorm::Preserve] {
-        for f16_denorm in [Denorm::Preserve, Denorm::Flush] {
+        // DXIL: f16 and f64 denormals are always kept (DXC wiki, Denorm Mode).
+        for f16_denorm in [Denorm::Preserve] {
             for nan in [NanRule::Canonical, NanRule::Propagate] {
                 for fmad_fused in [true, false] {
                     for zero_order in [ZeroOrder::Signed, ZeroOrder::First, ZeroOrder::Second] {
@@ -143,6 +146,18 @@ pub fn body(op: &Op, form: Form) -> Result<Vec<u32>, String> {
     let srcs = srcs.map(|s| if s == 0 { enc::ic(0) } else { s });
     let has_d = op.dst.is_some();
     let m = form.mods;
+    if form.salu {
+        let ssrc = |k: usize| u16::from(prog::SSRC[k]);
+        return match place.enc {
+            Encoding::Sop1 if n == 1 || (n == 2 && bit_src[1]) => Ok(enc::sop1(place.op, prog::SDST, ssrc(0))),
+            Encoding::Sop2 if n == 2 || (n == 3 && bit_src[2]) => Ok(enc::sop2(place.op, prog::SDST, ssrc(0), ssrc(1))),
+            Encoding::Sopc if n == 2 && !has_d => Ok(enc::sopc(place.op, ssrc(0), ssrc(1))),
+            _ => Err(format!("no scalar form generated for {:?} with {n} sources", place.enc)),
+        };
+    }
+    if matches!(place.enc, Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk) {
+        return Err("a scalar op".into());
+    }
     if form.e64 || matches!(place.enc, Encoding::Vop3 | Encoding::Vop3p) {
         if !form.e64 {
             return Err("only an e64 form".into());
@@ -181,8 +196,12 @@ pub fn body(op: &Op, form: Form) -> Result<Vec<u32>, String> {
 pub fn forms(op: &Op) -> Vec<Form> {
     let mut v = Vec::new();
     for wave64 in [false, true] {
+        let f = Form { salu: true, e64: false, wave64, mods: Mods::default() };
+        if body(op, f).is_ok() {
+            v.push(f);
+        }
         for e64 in [false, true] {
-            let f = Form { e64, wave64, mods: Mods { opsel_hi: 7, ..Mods::default() } };
+            let f = Form { salu: false, e64, wave64, mods: Mods { opsel_hi: 7, ..Mods::default() } };
             let f = if enc::places().get(op.name).is_some_and(|p| p.enc == Encoding::Vop3p) { f } else { Form { mods: Mods::default(), ..f } };
             if body(op, f).is_ok() {
                 v.push(f);
@@ -195,9 +214,13 @@ pub fn forms(op: &Op) -> Vec<Form> {
 pub fn translate(op: &Op, form: Form) -> Result<(Translated, Vec<String>), String> {
     let body = body(op, form)?;
     let d_dwords = op.dst.map_or(0, |t| if t.width() == 64 { 2 } else { 1 });
-    let code = prog::program(&body, d_dwords, op.sd);
+    let (code, threads) = if form.salu {
+        (prog::scalar_program(&body, d_dwords, op.sd), 1)
+    } else {
+        (prog::program(&body, d_dwords, op.sd), LANES)
+    };
     let sp3 = enc::check(&body, form.wave64)?;
-    let t = harness::translate(&prog::native(&code, form.wave64)).map_err(|e| format!("translate: {e}"))?;
+    let t = harness::translate(&prog::native_threads(&code, form.wave64, threads)).map_err(|e| format!("translate: {e}"))?;
     Ok((t, sp3))
 }
 
@@ -214,7 +237,18 @@ pub fn reference(op: &Op, src: &[u64], mode: u32) -> (Option<u64>, Option<u64>) 
 
 /// Runs a batch of up to [`LANES`] cases under `host`: per lane (`d`, `sd`), `None` where
 /// the lane did not finish (no marker).
-fn execute(t: &Translated, op: &Op, cases: &[Vec<u64>], host: &HostModel, rng_hi: u64, out: &mut Report) -> Result<Vec<Option<(u64, u64)>>, String> {
+fn execute(t: &Translated, op: &Op, salu: bool, cases: &[Vec<u64>], host: &HostModel, rng_hi: u64, out: &mut Report) -> Result<Vec<Option<(u64, u64)>>, String> {
+    if salu {
+        let mut v = Vec::with_capacity(cases.len());
+        for c in cases {
+            v.push(execute_n(t, op, std::slice::from_ref(c), 1, host, rng_hi, out)?[0]);
+        }
+        return Ok(v);
+    }
+    execute_n(t, op, cases, LANES, host, rng_hi, out)
+}
+
+fn execute_n(t: &Translated, op: &Op, cases: &[Vec<u64>], threads: u32, host: &HostModel, rng_hi: u64, out: &mut Report) -> Result<Vec<Option<(u64, u64)>>, String> {
     let mut data = vec![0u32; LANES as usize * RECORD_DWORDS];
     for (lane, case) in cases.iter().enumerate() {
         let r = &mut data[lane * RECORD_DWORDS..][..RECORD_DWORDS];
@@ -233,7 +267,7 @@ fn execute(t: &Translated, op: &Op, cases: &[Vec<u64>], host: &HostModel, rng_hi
         }
     }
     let mut buffers = vec![Buffer { key: ResKey::Heap(0), data }];
-    let lanes = Lanes { threads: [LANES, 1, 1], group: [0; 3], wave: 32 };
+    let lanes = Lanes { threads: [threads, 1, 1], group: [0; 3], wave: 32 };
     let o = t.run(&lanes, &mut buffers, host)?;
     for d in o.dx_ops {
         if !out.dx_ops.contains(&d) {
@@ -338,7 +372,7 @@ pub fn check(op: &Op, form: Form, cases: &[Vec<u64>], keep_examples: usize) -> R
     let mut hi = Rng::new(0x5151);
     for batch in cases.chunks(LANES as usize) {
         let noise = hi.next();
-        let got = match execute(&t, op, batch, &NV_GUESS, noise, &mut rep) {
+        let got = match execute(&t, op, form.salu, batch, &NV_GUESS, noise, &mut rep) {
             Ok(g) => g,
             Err(e) => {
                 rep.error = Some(format!("execute: {e}"));
@@ -347,7 +381,7 @@ pub fn check(op: &Op, form: Form, cases: &[Vec<u64>], keep_examples: usize) -> R
         };
         let want: Vec<_> = batch.iter().map(|c| reference(op, c, TITLE_MODE)).collect();
         let keep = HostModel { f32_denorm: Denorm::Preserve, ..NV_GUESS };
-        let kept = execute(&t, op, batch, &keep, noise, &mut Report::default()).ok();
+        let kept = execute(&t, op, form.salu, batch, &keep, noise, &mut Report::default()).ok();
         let mut pending: Vec<usize> = Vec::new();
         for (lane, g) in got.iter().enumerate() {
             rep.cases += 1;
@@ -388,7 +422,7 @@ pub fn check(op: &Op, form: Form, cases: &[Vec<u64>], keep_examples: usize) -> R
             if pending.iter().all(|&l| explained[l].is_some()) {
                 break;
             }
-            let Ok(g2) = execute(&t, op, batch, m, noise, &mut Report::default()) else { continue };
+            let Ok(g2) = execute(&t, op, form.salu, batch, m, noise, &mut Report::default()) else { continue };
             for &lane in &pending {
                 if explained[lane].is_some() {
                     continue;
