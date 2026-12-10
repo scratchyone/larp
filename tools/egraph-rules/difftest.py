@@ -34,7 +34,7 @@ def run(count, seed, per_term=16):
         ty = rng.choice(["f32", "f16", "i32", "i16", "i1", "f32", "i32"])
         t = random_term(rng, ty, vars_by_ty, rng.randint(1, 3))
         vals = {v: edge_values(vt, rng, per_term) for v, vt in vty.items()}
-        for denorm in ("preserve", "ftz"):
+        for denorm in ("preserve", "ftz", "ftz_post"):
             npenv = NpEnv(denorm, "one")
             try:
                 rb, rp = NpEval(npenv, vals).ev(t)

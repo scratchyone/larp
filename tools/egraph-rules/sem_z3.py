@@ -41,7 +41,7 @@ class Env:
     def flag(self, op, io):
         if self.denorm == "preserve":
             return z3.BoolVal(False)
-        if self.denorm == "ftz":
+        if self.denorm in ("ftz", "ftz_post"):
             return z3.BoolVal(True)
         key = "%s_%s" % (io, op)
         if key not in self.consts:
@@ -167,13 +167,20 @@ class Eval:
         quiet = 1 << (m - 1)
         return (raw & ~(expmask | quiet) & ((1 << w) - 1)) | expmask | quiet
 
-    def arith(self, op, ty, args_bits, fpres_fn):
-        """fp arithmetic: flush inputs, compute FP, encode NaN per model, flush output."""
+    def arith(self, op, ty, args_bits, fpres_fn, rtz_fn=None):
+        """fp arithmetic: flush inputs, compute FP, encode NaN per model, flush output.
+        denorm "ftz" detects tininess BEFORE rounding (measured on NVIDIA D3D12, HOME-3011):
+        a result whose exact value is below the least normal flushes even when it rounds up
+        to it; "ftz_post" flushes only results that are denormal after rounding."""
         daz = self.env.flag(op, "daz")
         ftz = self.env.flag(op, "ftz")
         fl = [flush(ty, a, daz) for a in args_bits]
-        r = fpres_fn(*[tofp(ty, a) for a in fl])
+        xs = [tofp(ty, a) for a in fl]
+        r = fpres_fn(*xs)
         bits = z3.If(z3.fpIsNaN(r), self.nan_result(op, ty, args_bits), z3.fpToIEEEBV(r))
+        if self.env.denorm == "ftz" and rtz_fn is not None and ty == "f32":
+            rz = rtz_fn(*xs)
+            bits = z3.If(z3.fpIsSubnormal(rz), signed_zero(ty, bits), bits)
         return flush(ty, bits, ftz)
 
     def ev(self, n):
@@ -232,7 +239,10 @@ class Eval:
             rm = z3.RNE()
             fn = {"fadd": lambda x, y: z3.fpAdd(rm, x, y), "fsub": lambda x, y: z3.fpSub(rm, x, y),
                   "fmul": lambda x, y: z3.fpMul(rm, x, y)}[op]
-            return self.arith(op, ty, b, fn), None
+            rz = z3.RTZ()
+            fz = {"fadd": lambda x, y: z3.fpAdd(rz, x, y), "fsub": lambda x, y: z3.fpSub(rz, x, y),
+                  "fmul": lambda x, y: z3.fpMul(rz, x, y)}[op]
+            return self.arith(op, ty, b, fn, fz), None
         if op == "fneg":
             # bitwise sign flip (LLVM fneg); larp's LLVM 3.7 DXIL has no fneg, so rules
             # should use (fsub -0.0 x), which is arithmetic.

@@ -17,7 +17,8 @@ def envs():
     return [NpEnv("preserve", "one"), NpEnv("ftz", "one"),
             NpEnv("preserve", "one", nan32=0x7FC00000, nan16=0x7E00, sat_negzero=True),
             NpEnv("ftz", "one", nan32=0xFFC00000, nan16=0xFE00),
-            NpEnv("preserve", "payload", seed=1), NpEnv("ftz", "payload", seed=2)]
+            NpEnv("preserve", "payload", seed=1), NpEnv("ftz", "payload", seed=2),
+            NpEnv("ftz_post", "one"), NpEnv("ftz", "one", nan32=0x7FFFFFFF)]
 
 
 def check_rule(rule, maxbits):

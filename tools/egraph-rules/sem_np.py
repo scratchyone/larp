@@ -49,7 +49,7 @@ class NpEnv:
 
     @property
     def ftz(self):
-        return self.denorm == "ftz"
+        return self.denorm in ("ftz", "ftz_post")
 
 
 def fparts(ty):
@@ -137,6 +137,11 @@ class NpEval:
             r = fn(*[to_f(ty, a) for a in fl])
         rb = from_f(ty, r)
         rb = np.where(is_nan(ty, rb), self.nan_result(op, ty, args), rb)
+        if self.env.denorm == "ftz" and ty == "f32" and op in ("fadd", "fsub", "fmul"):
+            with np.errstate(all="ignore"):
+                ex = fn(*[to_f(ty, a).astype(np.float64) for a in fl])  # exact for f32 +,-,* near tiny
+            tiny = (ex != 0) & (np.abs(ex) < 2.0 ** -126)
+            rb = np.where(tiny, rb & U64(1 << 31), rb)
         return flush(ty, rb, self.env.ftz)
 
     def ev(self, n):

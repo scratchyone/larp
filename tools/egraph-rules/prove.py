@@ -25,11 +25,15 @@ import z3
 from rules import load_rules, typed_rule, rule_types, RuleError, width, is_float, instances
 from sem_z3 import Env, Eval
 
-ENVS = [("preserve", "one"), ("ftz", "one"), ("perop", "one"),
-        ("preserve", "payload"), ("ftz", "payload"), ("perop", "payload")]
-# what T4 (HOME-2994) requires for a Layer-A "proven": both global denorm modes,
-# NaN-as-one-value for arithmetic results (payload passthrough is exact in both).
-REQUIRED = {("preserve", "one"), ("ftz", "one")}
+ENVS = [("preserve", "one"), ("ftz", "one"), ("ftz_post", "one"), ("perop", "one"),
+        ("preserve", "payload"), ("ftz", "payload"), ("ftz_post", "payload"), ("perop", "payload")]
+# what T4 (HOME-2994) requires for a Layer-A "proven": both global denorm modes (ftz in
+# both tininess flavours), NaN-as-one-value for arithmetic results (payload passthrough is
+# exact in both).
+REQUIRED = {("preserve", "one"), ("ftz", "one"), ("ftz_post", "one")}
+# the measured NVIDIA D3D12 target (HOME-3011, RTX 5070 Ti, driver 621.24): fp32 FTZ with
+# tininess before rounding, NaN results canonical (0x7fffffff)
+NVIDIA = {("ftz", "one")}
 
 
 def fmt_val(ty, v):
@@ -185,6 +189,8 @@ def prove_rule(rule, envs, timeout_ms):
         res["verdict"] = "proven"
     elif need and set(proven_envs) >= need:
         res["verdict"] = "proven-required"  # T4's bar; fails some stricter env
+    elif {"%s/nan-%s" % e for e in NVIDIA} <= set(proven_envs):
+        res["verdict"] = "proven-nvidia"  # holds on the measured target only
     elif bad:
         res["verdict"] = "counterexample"
     else:
