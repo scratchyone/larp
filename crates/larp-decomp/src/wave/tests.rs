@@ -216,3 +216,16 @@ fn lds_neighbour_is_shared() {
     let p = ir::build(&code, true, 8).expect("ir::build");
     assert!(!super::lds::private(&p, [128, 1, 1]));
 }
+
+/// The neighbour read with a console barrier between the write and the read: the barrier
+/// orders the halves on the host too, so LDS passes nothing between them within an epoch.
+#[test]
+fn lds_neighbour_after_barrier_is_private() {
+    const LDS_BARRIER: &[u32] = &[
+        0x34020082, 0xD8340000, 0x00000001, 0xBF8CC07F, 0xBF8A0000, 0xD8D80004, 0x02000001, 0xBF8CC07F, 0xE0701000,
+        0x80020200, 0xBF810000,
+    ];
+    let (c, v) = run(LDS_BARRIER, Info { group: 128, lds_bytes: 512, threads: [128, 1, 1] });
+    assert_eq!(c, Class::Independent);
+    assert_eq!(v, Verdict::Plain32);
+}

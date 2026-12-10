@@ -8,8 +8,10 @@
 //! different threads `t1 != t2` touch the same byte only if `|L(t1) - L(t2)|` is within the
 //! spread of the accesses' `[k, k + size)` ranges; the minimum `|L(t1) - L(t2)|` over the group
 //! is computed exactly by enumerating the group's thread ids (at most 1024). Barriers are not
-//! needed for the argument: no byte is shared at all. Anything else (unknown address forms,
-//! different `L` or `U`) is "not private".
+//! needed for the argument within an epoch: accesses that a console barrier separates on every
+//! path cannot race, since the host keeps every console barrier as a group barrier; an epoch
+//! with reads only passes nothing. Anything else (unknown address forms, different `L` or
+//! `U` within an epoch with a write) is "not private".
 
 use std::collections::HashMap;
 
@@ -102,9 +104,13 @@ pub fn why(p: &Program, threads: [u32; 3]) -> Result<(), String> {
             _ => {}
         }
     }
-    let mut accesses: Vec<(Aff, Vec<(i64, i64)>)> = Vec::new();
-    for block in &p.blocks {
-        for inst in &block.insts {
+    // The console barriers each access may have passed last (token 0: the program's start).
+    // Two accesses can race only if they share a token: a barrier between them on every path
+    // separates them, and the host keeps every console barrier.
+    let tokens = epochs(p);
+    let mut accesses: Vec<(Aff, Vec<(i64, i64)>, bool, Vec<usize>)> = Vec::new();
+    for (bi, block) in p.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
             let n = inst.name();
             let get = |op: &Operand, aff: &HashMap<Value, Aff>| -> Option<Aff> {
                 match *op {
@@ -122,6 +128,10 @@ pub fn why(p: &Program, threads: [u32; 3]) -> Result<(), String> {
                     let r = match (n, s.as_slice()) {
                         ("v_mov_b32", [a]) => *a,
                         ("v_add_nc_u32" | "v_add_u32" | "v_add_co_u32", [a, b, ..]) => a.zip(*b).and_then(|(a, b)| Aff::add(a, b)),
+                        ("v_subrev_nc_u32", [b, a]) => a.zip(b.and_then(|b| Aff::scale(b, -1))).and_then(|(a, b)| Aff::add(a, b)),
+                        ("v_add_lshl_u32", [a, b, k]) => konst(*k)
+                            .filter(|k| (0..31).contains(k))
+                            .and_then(|k| a.zip(*b).and_then(|(a, b)| Aff::add(a, b)).and_then(|s| Aff::scale(s, 1 << k))),
                         ("v_sub_nc_u32", [a, b]) => a.zip(b.and_then(|b| Aff::scale(b, -1))).and_then(|(a, b)| Aff::add(a, b)),
                         ("v_lshlrev_b32", [k, a]) => konst(*k).filter(|k| (0..31).contains(k)).and_then(|k| a.and_then(|a| Aff::scale(a, 1 << k))),
                         ("v_mul_lo_u32" | "v_mul_u32_u24" | "v_mul_i32_i24", [a, b]) => match (konst(*a), konst(*b)) {
@@ -167,33 +177,130 @@ pub fn why(p: &Program, threads: [u32; 3]) -> Result<(), String> {
                         return Err(format!("addr:{}", def.unwrap_or("phi/input")));
                     };
                     let Some(sh) = shape(n, *offset0, *offset1) else { return Err(format!("shape:{n}")) };
-                    accesses.push((a, sh));
+                    let writes = !(n.starts_with("ds_read") || n.starts_with("ds_load"));
+                    accesses.push((a, sh, writes, tokens[bi][ii].clone()));
                 }
                 _ => {}
             }
         }
     }
-    let Some(&(first, _)) = accesses.first() else { return Ok(()) };
-    if accesses.iter().any(|(a, _)| a.coef != first.coef) {
-        return Err("coef".into());
+    // groups of accesses that share a token (union-find over tokens)
+    let mut parent: Vec<usize> = (0..accesses.len()).collect();
+    fn find(p: &mut Vec<usize>, x: usize) -> usize {
+        let mut x = x;
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
     }
-    if accesses.iter().any(|(a, _)| a.base != first.base) {
-        return Err("base".into());
-    }
-    // byte span of [k + off, k + off + size) over all accesses
-    let lo = accesses.iter().flat_map(|(a, sh)| sh.iter().map(move |&(o, _)| a.k + o)).min().unwrap_or(0);
-    let hi = accesses.iter().flat_map(|(a, sh)| sh.iter().map(move |&(o, s)| a.k + o + s)).max().unwrap_or(0);
-    let span = hi - lo;
-    // smallest distance between two threads' L
-    let mut ls: Vec<i64> = Vec::new();
-    for z in 0..threads[2].max(1) {
-        for y in 0..threads[1].max(1) {
-            for x in 0..threads[0].max(1) {
-                ls.push(first.coef[0] * i64::from(x) + first.coef[1] * i64::from(y) + first.coef[2] * i64::from(z));
+    let mut by_token: HashMap<usize, usize> = HashMap::new();
+    for (i, (_, _, _, toks)) in accesses.iter().enumerate() {
+        for &t in toks {
+            if let Some(&j) = by_token.get(&t) {
+                let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+                parent[a] = b;
+            } else {
+                by_token.insert(t, i);
             }
         }
     }
-    ls.sort_unstable();
-    let min_gap = ls.windows(2).map(|w| w[1] - w[0]).min().unwrap_or(i64::MAX);
-    if min_gap >= span && min_gap > 0 { Ok(()) } else { Err(format!("gap {min_gap} span {span}")) }
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..accesses.len() {
+        let r = find(&mut parent, i);
+        groups.entry(r).or_default().push(i);
+    }
+    for members in groups.values() {
+        if !members.iter().any(|&i| accesses[i].2) {
+            continue; // reads only: nothing passes between lanes in this epoch
+        }
+        let first = accesses[members[0]].0;
+        if members.iter().any(|&i| accesses[i].0.coef != first.coef) {
+            return Err("coef".into());
+        }
+        if members.iter().any(|&i| accesses[i].0.base != first.base) {
+            return Err("base".into());
+        }
+        let mut ranges: Vec<(i64, i64)> = Vec::new();
+        for &m in members {
+            for &(o, sz) in &accesses[m].1 {
+                ranges.push((accesses[m].0.k + o, sz));
+            }
+        }
+        let lo = ranges.iter().map(|&(o, _)| o).min().unwrap_or(0);
+        let hi = ranges.iter().map(|&(o, s)| o + s).max().unwrap_or(0);
+        let span = hi - lo;
+        let mut ls: Vec<i64> = Vec::new();
+        for z in 0..threads[2].max(1) {
+            for y in 0..threads[1].max(1) {
+                for x in 0..threads[0].max(1) {
+                    ls.push(first.coef[0] * i64::from(x) + first.coef[1] * i64::from(y) + first.coef[2] * i64::from(z));
+                }
+            }
+        }
+        ls.sort_unstable();
+        let min_gap = ls.windows(2).map(|w| w[1] - w[0]).min().unwrap_or(i64::MAX);
+        if !(min_gap >= span && min_gap > 0) {
+            return Err(format!("gap {min_gap} span {span}"));
+        }
+    }
+    Ok(())
+}
+
+/// Per block and instruction: the barrier tokens that may be the last passed before it
+/// (0 = program start, `1 + n` = the n-th `s_barrier` site), to a fixpoint over the CFG.
+fn epochs(p: &Program) -> Vec<Vec<Vec<usize>>> {
+    let mut site: HashMap<(usize, usize), usize> = HashMap::new();
+    for (bi, b) in p.blocks.iter().enumerate() {
+        for (ii, inst) in b.insts.iter().enumerate() {
+            if inst.name() == "s_barrier" {
+                let n = site.len() + 1;
+                site.insert((bi, ii), n);
+            }
+        }
+    }
+    let n = p.blocks.len();
+    let mut entry: Vec<std::collections::BTreeSet<usize>> = vec![Default::default(); n];
+    if n > 0 {
+        entry[0].insert(0);
+    }
+    let out_of = |bi: usize, inp: &std::collections::BTreeSet<usize>| {
+        let mut cur = inp.clone();
+        for (ii, _) in p.blocks[bi].insts.iter().enumerate() {
+            if let Some(&t) = site.get(&(bi, ii)) {
+                cur = [t].into_iter().collect();
+            }
+        }
+        cur
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in 0..n {
+            let out = out_of(bi, &entry[bi]);
+            for s in super::classify::succs(&p.blocks[bi].exit) {
+                let before = entry[s].len();
+                entry[s].extend(out.iter().copied());
+                if entry[s].len() != before {
+                    changed = true;
+                }
+            }
+        }
+    }
+    (0..n)
+        .map(|bi| {
+            let mut cur = entry[bi].clone();
+            p.blocks[bi]
+                .insts
+                .iter()
+                .enumerate()
+                .map(|(ii, _)| {
+                    if let Some(&t) = site.get(&(bi, ii)) {
+                        cur = [t].into_iter().collect();
+                    }
+                    cur.iter().copied().collect()
+                })
+                .collect()
+        })
+        .collect()
 }
