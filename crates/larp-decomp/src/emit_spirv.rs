@@ -87,6 +87,8 @@ pub struct Reflect {
     pub demote: bool,
     /// Position is decorated `Invariant` (graphics stages).
     pub position_invariant: bool,
+    /// S# words of the samplers the program builds from constants: set 1 binding 0, in order.
+    pub static_samplers: Vec<[u32; 4]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -452,6 +454,13 @@ pub struct SpirvEmitter<'f> {
     memo: HashMap<(usize, Id, u8), Id>,
     lvn: HashMap<Vec<u32>, Id>,
     nc: HashSet<Id>,
+    /// Title address (u64 id) a ScalarGlobal load read from, by its result value.
+    load_addr: HashMap<u32, Id>,
+    /// Defining instruction of each value.
+    defs_of: HashMap<u32, &'f Inst>,
+    images: HashMap<(u32, u32, bool, u32, u32), (Id, Id)>,
+    samplers: HashMap<u32, (Id, Id)>,
+    static_samplers: Vec<[u32; 4]>,
 }
 
 impl<'f> SpirvEmitter<'f> {
@@ -1696,6 +1705,10 @@ impl<'f> SpirvEmitter<'f> {
                     Ok(acc.unwrap())
                 })
             }
+            Op::ImageLoad { .. } | Op::ImageStore { .. } | Op::Sample { .. } | Op::Gather { .. } => {
+                self.rule(Rule::EnvOp);
+                out = self.image(i, a)?;
+            }
             Op::Machine(m) => return Err(EmitError::Machine(m.name().unwrap_or("?").to_owned())),
             other => return Err(EmitError::Unsupported(crate::splice::op_name(other).chars().take(60).collect())),
         }
@@ -2199,6 +2212,11 @@ impl<'f> SpirvEmitter<'f> {
                     let p = self.title_ptr(at)?;
                     return self.atomic(i, p, a);
                 }
+                if space == Space::ScalarGlobal
+                    && let Some(d) = i.dst
+                {
+                    self.load_addr.insert(d.0, at);
+                }
                 let mut out = Vec::new();
                 for k in 0..n {
                     let ak = if k == 0 {
@@ -2622,6 +2640,11 @@ pub fn emit_compute(f: &Function, setup: ComputeSetup, opts: Options) -> Result<
         memo: HashMap::new(),
         lvn: HashMap::new(),
         nc: HashSet::new(),
+        load_addr: HashMap::new(),
+        defs_of: f.insts().into_iter().filter_map(|i| i.dst.map(|d| (d.0, i))).collect(),
+        images: HashMap::new(),
+        samplers: HashMap::new(),
+        static_samplers: Vec::new(),
         reflect: Reflect { int64: true, workgroup: setup.threads, push_bytes: 32 + 4 * u32::from(setup.user_sgprs), lds_bytes: setup.lds_bytes, ..Default::default() },
     };
     let entry = e.new_block();
@@ -2693,6 +2716,7 @@ pub fn emit_compute(f: &Function, setup: ComputeSetup, opts: Options) -> Result<
     let words = e.m.finish(&code.code);
     let counted = larp_spirv::builder::instructions(&words).map(|v| v.len()).unwrap_or(0);
     let _ = insts;
+    e.reflect.static_samplers = e.static_samplers.clone();
     let mut stats = e.stats;
     stats.blocks = e.blocks.len();
     stats.insts = function_insts(&words).unwrap_or(counted);
@@ -2716,4 +2740,483 @@ pub fn function_insts(words: &[u32]) -> Option<usize> {
     let all = larp_spirv::builder::instructions(words)?;
     let start = all.iter().position(|(op, _)| *op == o::FUNCTION)?;
     Some(all.len() - start)
+}
+
+// ---- images (V1-abi v3 §3c) --------------------------------------------------------------
+//
+// Set 0: binding 0 every sampled image, binding 1 every storage image (one aliased variable
+// per image type), binding 2 the samplers; set 1 binding 0 the static samplers (S# built from
+// constants), in `Reflect::static_samplers` order. A descriptor's slot is where the
+// program's scalar load read it, less the heap's title address (push +8 views, +16
+// samplers), >> 5 (views) or >> 4 (samplers). Shape from the instruction's dim (cube as its
+// six-layer 2D array, as larp-spirv); numeric type of fetches and stores from the T#'s
+// FORMAT (dword 1 bits 20-28) through GFX10's format table, as larp-spirv's `integer_view`.
+
+const IMG_SAMPLED_BINDING: u32 = 0;
+const IMG_STORAGE_BINDING: u32 = 1;
+const IMG_SAMPLER_BINDING: u32 = 2;
+
+/// GFX10 buffer/image formats 1..: numeric kind 4 = uint, 5 = sint (larp-spirv `typed.rs`).
+fn format_numeric() -> Vec<u32> {
+    const NORM: &[u32] = &[0, 1, 2, 3, 4, 5];
+    const ALL: &[u32] = &[0, 1, 2, 3, 4, 5, 6];
+    const WIDE: &[u32] = &[4, 5, 6];
+    let fams: [&[u32]; 14] = [NORM, ALL, NORM, WIDE, ALL, ALL, ALL, NORM, NORM, NORM, WIDE, ALL, WIDE, WIDE];
+    let mut v = vec![u32::MAX];
+    for f in fams {
+        v.extend_from_slice(f);
+    }
+    v
+}
+
+impl SpirvEmitter<'_> {
+    /// (load value, element) each element of `v` comes from, through extracts/vectors/shuffles.
+    fn elem_origin(&self, v: V, e: usize, depth: u32) -> Option<(u32, usize)> {
+        if depth > 16 {
+            return None;
+        }
+        let i = self.defs_of.get(&v.0)?;
+        match &i.op {
+            Op::Load { space: Space::ScalarGlobal, .. } => Some((v.0, e)),
+            Op::Extract(k) => self.elem_origin(i.args[0], usize::from(*k), depth + 1),
+            Op::Vector => {
+                let mut at = e;
+                for &a in &i.args {
+                    let n = usize::from(self.f.ty(a).lanes.max(1));
+                    if at < n {
+                        return self.elem_origin(a, at, depth + 1);
+                    }
+                    at -= n;
+                }
+                None
+            }
+            Op::Shuffle(idx) => {
+                let x = usize::from(*idx.get(e)?);
+                let mut at = x;
+                for &a in &i.args {
+                    let n = usize::from(self.f.ty(a).lanes.max(1));
+                    if at < n {
+                        return self.elem_origin(a, at, depth + 1);
+                    }
+                    at -= n;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The constant bits of element `e` of `v`, if it is one.
+    fn const_elem(&self, v: V, e: usize, depth: u32) -> Option<u32> {
+        if depth > 16 {
+            return None;
+        }
+        let i = self.defs_of.get(&v.0)?;
+        match &i.op {
+            Op::Const(b) => b.get(e).or(b.first()).map(|&x| x as u32),
+            Op::Extract(k) => self.const_elem(i.args[0], usize::from(*k), depth + 1),
+            Op::Vector => {
+                let mut at = e;
+                for &a in &i.args {
+                    let n = usize::from(self.f.ty(a).lanes.max(1));
+                    if at < n {
+                        return self.const_elem(a, at, depth + 1);
+                    }
+                    at -= n;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Heap slot of the descriptor value `v` (`dwords` long): its whole dword run must come
+    /// unedited from one scalar load. `member`: push-constant member of the heap (1 views,
+    /// 2 samplers), `shift`: log2 slot size.
+    fn desc_slot(&mut self, v: V, dwords: usize, member: u32, shift: u32) -> Result<Id> {
+        let (load, k) = self.elem_origin(v, 0, 0).ok_or_else(|| EmitError::Env("a descriptor built in registers".into()))?;
+        for d in 1..dwords {
+            if self.elem_origin(v, d, 0) != Some((load, k + d)) {
+                return Err(EmitError::Env("an edited descriptor".into()));
+            }
+        }
+        if self.esc.contains(&load) {
+            return Err(EmitError::Env("a descriptor load outside its construct".into()));
+        }
+        let at = *self.load_addr.get(&load).ok_or_else(|| EmitError::Env("a descriptor load not emitted".into()))?;
+        let u64_ = self.t.u64_;
+        let at = if k == 0 {
+            at
+        } else {
+            let d = self.k64(4 * k as u64);
+            self.add64(at, d)?
+        };
+        let (pu64, push) = (self.push_u64, self.push);
+        let m = self.k32(member);
+        let p = self.i(o::ACCESS_CHAIN, pu64, &[push, m])?;
+        let heap = self.i(o::LOAD, u64_, &[p])?;
+        let d = self.i(o::I_SUB, u64_, &[at, heap])?;
+        let sh = self.k32(shift);
+        let d = self.i(o::SHIFT_RIGHT_LOGICAL, u64_, &[d, sh])?;
+        let u = self.t.u32_;
+        self.i(o::U_CONVERT, u, &[d])
+    }
+
+    /// The aliased descriptor variable of an image type (made once) and the image type.
+    fn image_var(&mut self, dim: u32, arrayed: bool, storage: bool, num: u32) -> (Id, Id) {
+        let key = (dim, u32::from(storage), arrayed, num, 0);
+        if let Some(&x) = self.images.get(&key) {
+            return x;
+        }
+        let st = match num {
+            1 | 2 => self.t.u32_,
+            _ => self.t.f32_,
+        };
+        let st = if num == 2 { self.m.type_int(32, true) } else { st };
+        let img = self.m.type_image(st, dim, arrayed, if storage { 2 } else { 1 });
+        let arr = self.m.type_runtime_array(img);
+        let p = self.m.type_pointer(0, arr);
+        let var = self.m.global_variable(p, 0);
+        self.m.decorate(var, 34, &[0]);
+        self.m.decorate(var, 33, &[if storage { IMG_STORAGE_BINDING } else { IMG_SAMPLED_BINDING }]);
+        self.interface.push(var);
+        self.m.capability(5302); // RuntimeDescriptorArray
+        if dim == 0 {
+            self.m.capability(if storage { 44 } else { 43 }); // Image1D / Sampled1D
+        }
+        if storage {
+            self.m.capability(55);
+            self.m.capability(56);
+        }
+        self.images.insert(key, (var, img));
+        (var, img)
+    }
+
+    fn load_image(&mut self, dim: u32, arrayed: bool, storage: bool, num: u32, slot: Id, nonuniform: bool) -> Result<(Id, Id)> {
+        let (var, img) = self.image_var(dim, arrayed, storage, num);
+        let p = self.m.type_pointer(0, img);
+        let at = self.i(o::ACCESS_CHAIN, p, &[var, slot])?;
+        let x = self.i(o::LOAD, img, &[at])?;
+        if nonuniform {
+            self.m.capability(5301);
+            for id in [slot, at, x] {
+                self.m.decorate(id, 5300, &[]);
+            }
+        }
+        Ok((x, img))
+    }
+
+    fn sampler(&mut self, set: u32, binding: u32, slot: Id) -> Result<Id> {
+        let (var, sty) = match self.samplers.get(&(set << 8 | binding)) {
+            Some(&x) => x,
+            None => {
+                let sty = self.m.type_sampler();
+                let arr = self.m.type_runtime_array(sty);
+                let p = self.m.type_pointer(0, arr);
+                let var = self.m.global_variable(p, 0);
+                self.m.decorate(var, 34, &[set]);
+                self.m.decorate(var, 33, &[binding]);
+                self.interface.push(var);
+                self.m.capability(5302);
+                self.samplers.insert(set << 8 | binding, (var, sty));
+                (var, sty)
+            }
+        };
+        let p = self.m.type_pointer(0, sty);
+        let at = self.i(o::ACCESS_CHAIN, p, &[var, slot])?;
+        self.i(o::LOAD, sty, &[at])
+    }
+
+    /// (is uint, is sint) of the T#'s FORMAT (dword 1 bits 20-28).
+    fn view_numeric(&mut self, d1: Id) -> Result<(Id, Id)> {
+        let (u, b) = (self.t.u32_, self.t.bool_);
+        let tab = format_numeric();
+        let mut um = [0u32; 4];
+        let mut sm = [0u32; 4];
+        for (f, &n) in tab.iter().enumerate().take(128) {
+            if n == 4 {
+                um[f / 32] |= 1 << (f % 32);
+            }
+            if n == 5 {
+                sm[f / 32] |= 1 << (f % 32);
+            }
+        }
+        let k20 = self.k32(20);
+        let f0 = self.i(o::SHIFT_RIGHT_LOGICAL, u, &[d1, k20])?;
+        let m = self.k32(0x1FF);
+        let fmt = self.i(o::BITWISE_AND, u, &[f0, m])?;
+        let k128 = self.k32(128);
+        let listed = self.i(o::U_LESS_THAN, b, &[fmt, k128])?;
+        let m127 = self.k32(127);
+        let f7 = self.i(o::BITWISE_AND, u, &[fmt, m127])?;
+        let k5 = self.k32(5);
+        let w = self.i(o::SHIFT_RIGHT_LOGICAL, u, &[f7, k5])?;
+        let m31 = self.k32(31);
+        let bit = self.i(o::BITWISE_AND, u, &[f7, m31])?;
+        let v4 = self.t.v4u32;
+        let mut outs = Vec::new();
+        for mask in [um, sm] {
+            let parts: Vec<Id> = mask.iter().map(|&x| self.k32(x)).collect();
+            let c = self.m.constant_composite(v4, &parts);
+            let word = self.i(77, u, &[c, w])?;
+            let sh = self.i(o::SHIFT_RIGHT_LOGICAL, u, &[word, bit])?;
+            let one = self.k32(1);
+            let x = self.i(o::BITWISE_AND, u, &[sh, one])?;
+            let set = self.i(o::I_EQUAL, b, &[x, one])?;
+            outs.push(self.i(o::LOGICAL_AND, b, &[listed, set])?);
+        }
+        Ok((outs[0], outs[1]))
+    }
+
+    #[allow(dead_code)]
+    /// `c ? then() : els()` as a selection construct with a phi (each arm may add blocks).
+    fn branch_value(&mut self, c: Id, ty: Id, then: &mut dyn FnMut(&mut Self) -> Result<Id>, els: &mut dyn FnMut(&mut Self) -> Result<Id>) -> Result<Id> {
+        let (tb, eb, join) = (self.new_block(), self.new_block(), self.new_block());
+        let (tl, el, jl) = (self.blocks[tb].label, self.blocks[eb].label, self.blocks[join].label);
+        self.terminate(Some((o::SELECTION_MERGE, vec![jl, 0])), o::BRANCH_CONDITIONAL, &[c, tl, el]);
+        self.enter(tb);
+        let a = then(self)?;
+        let ae = self.blk()?;
+        self.terminate(None, o::BRANCH, &[jl]);
+        self.enter(eb);
+        let b = els(self)?;
+        let be = self.blk()?;
+        self.terminate(None, o::BRANCH, &[jl]);
+        self.enter(join);
+        let (al, bl) = (self.blocks[ae].label, self.blocks[be].label);
+        Ok(self.phi(join, ty, vec![(a, al), (b, bl)]))
+    }
+
+    /// The 3 numeric arms (float, uint, sint) by the view's format, joined as a v4u32.
+    fn by_numeric(&mut self, d1: Id, make: &mut dyn FnMut(&mut Self, u32) -> Result<Id>) -> Result<Id> {
+        let (isu, iss) = self.view_numeric(d1)?;
+        let v4 = self.t.v4u32;
+        // if isu { make(uint) } else { if iss { make(sint) } else { make(float) } }
+        let (ub, eb, join) = (self.new_block(), self.new_block(), self.new_block());
+        let (ul, el, jl) = (self.blocks[ub].label, self.blocks[eb].label, self.blocks[join].label);
+        self.terminate(Some((o::SELECTION_MERGE, vec![jl, 0])), o::BRANCH_CONDITIONAL, &[isu, ul, el]);
+        self.enter(ub);
+        let ru = make(self, 1)?;
+        let ue = self.blk()?;
+        self.terminate(None, o::BRANCH, &[jl]);
+        self.enter(eb);
+        let (sb, fb, j2) = (self.new_block(), self.new_block(), self.new_block());
+        let (sl, fl, j2l) = (self.blocks[sb].label, self.blocks[fb].label, self.blocks[j2].label);
+        self.terminate(Some((o::SELECTION_MERGE, vec![j2l, 0])), o::BRANCH_CONDITIONAL, &[iss, sl, fl]);
+        self.enter(sb);
+        let rs = make(self, 2)?;
+        let se = self.blk()?;
+        self.terminate(None, o::BRANCH, &[j2l]);
+        self.enter(fb);
+        let rf = make(self, 0)?;
+        let fe = self.blk()?;
+        self.terminate(None, o::BRANCH, &[j2l]);
+        self.enter(j2);
+        let (sel, fel) = (self.blocks[se].label, self.blocks[fe].label);
+        let r2 = self.phi(j2, v4, vec![(rs, sel), (rf, fel)]);
+        let e2 = self.blk()?;
+        self.terminate(None, o::BRANCH, &[jl]);
+        self.enter(join);
+        let (uel, e2l) = (self.blocks[ue].label, self.blocks[e2].label);
+        Ok(self.phi(join, v4, vec![(ru, uel), (r2, e2l)]))
+    }
+
+    fn image(&mut self, i: &Inst, a: &[Vec<Id>]) -> Result<Vec<Id>> {
+        let (info, kind) = match &i.op {
+            Op::ImageLoad { info, mip, .. } => (*info, if *mip { 1 } else { 0 }),
+            Op::ImageStore { info, mip, .. } => (*info, if *mip { 3 } else { 2 }),
+            Op::Sample { info, mode, .. } => {
+                if mode.bias || mode.derivs || mode.offset || mode.clamp || !(mode.lz || mode.lod) {
+                    return Err(EmitError::Unsupported("sample variant".into()));
+                }
+                (*info, 4)
+            }
+            Op::Gather { info, mode, .. } => {
+                if !mode.lz || mode.offset || mode.bias || mode.lod {
+                    return Err(EmitError::Unsupported("gather variant".into()));
+                }
+                (*info, 5)
+            }
+            _ => unreachable!(),
+        };
+        if info.a16 || info.d16 {
+            return Err(EmitError::Unsupported("a16/d16 image".into()));
+        }
+        let (coords, dim, arrayed) = match info.dim {
+            0 => (1usize, 0u32, false),
+            1 => (2, 1, false),
+            2 => (3, 2, false),
+            3 | 5 => (3, 1, true),
+            4 => (2, 0, true),
+            _ => return Err(EmitError::Unsupported("multisampled image".into())),
+        };
+        let sampling = kind >= 4;
+        if info.unorm && sampling {
+            return Err(EmitError::Unsupported("unnormalized coordinates".into()));
+        }
+        let (u, f) = (self.t.u32_, self.t.f32_);
+        let desc = i.args[0];
+        let nonuniform = self.f.values[desc.0 as usize].uniformity != crate::ir::Uniformity::Uniform;
+        let slot = self.desc_slot(desc, usize::from(self.f.ty(desc).lanes.max(1)), 1, 5)?;
+        let d1 = a[0][1];
+        // Address dwords, flattened.
+        let first = if sampling { 2 } else { 1 };
+        let end = if kind >= 2 && kind <= 3 { a.len() - 1 } else { a.len() };
+        let addr: Vec<Id> = a[first..end].iter().flatten().copied().collect();
+        let addr_s: Vec<Scalar> = i.args[first..end].iter().flat_map(|&v| std::iter::repeat_n(self.f.ty(v).scalar, usize::from(self.f.ty(v).lanes.max(1)))).collect();
+        let channels: Vec<usize> = (0..4).filter(|c| info.dmask >> c & 1 != 0).collect();
+        let lod_op = 0x2u32;
+        let vec_of = |me: &mut Self, xs: &[Id], st: Id| -> Result<Id> {
+            if xs.len() == 1 {
+                return Ok(xs[0]);
+            }
+            let vt = me.m.type_vector(st, xs.len() as u32);
+            me.i(80, vt, xs)
+        };
+        let to_u = |me: &mut Self, x: Id, s: Scalar| -> Result<Id> { if s == Scalar::I32 { Ok(x) } else { me.as_u32(x, s) } };
+        let to_f = |me: &mut Self, x: Id, s: Scalar| -> Result<Id> {
+            if s == Scalar::F32 { Ok(x) } else { me.i(o::BITCAST, me.t.f32_, &[x]) }
+        };
+        let need = coords + match kind {
+            1 | 3 => 1,
+            _ => 0,
+        };
+        if addr.len() < need {
+            return Err(EmitError::Malformed("image address too short".into()));
+        }
+        let v4 = self.t.v4u32;
+        let v4f = self.m.type_vector(f, 4);
+        let texel: Id = match kind {
+            0 | 1 => {
+                let mut cs = Vec::new();
+                for k in 0..coords {
+                    cs.push(to_u(self, addr[k], addr_s[k])?);
+                }
+                let c = vec_of(self, &cs, u)?;
+                let lod = if kind == 1 { to_u(self, addr[coords], addr_s[coords])? } else { self.k32(0) };
+                self.by_numeric(d1, &mut |me, num| {
+                    let (img, ity) = me.load_image(dim, arrayed, false, num, slot, nonuniform)?;
+                    let _ = ity;
+                    let rt = match num {
+                        2 => {
+                            let i32_ = me.m.type_int(32, true);
+                            me.m.type_vector(i32_, 4)
+                        }
+                        1 => me.t.v4u32,
+                        _ => v4f,
+                    };
+                    let r = me.i(95, rt, &[img, c, lod_op, lod])?;
+                    if num == 1 { Ok(r) } else { me.i(o::BITCAST, v4, &[r]) }
+                })?
+            }
+            2 | 3 => {
+                let mut cs = Vec::new();
+                for k in 0..coords {
+                    cs.push(to_u(self, addr[k], addr_s[k])?);
+                }
+                let c = vec_of(self, &cs, u)?;
+                let lod = if kind == 3 { Some(to_u(self, addr[coords], addr_s[coords])?) } else { None };
+                let data = a.last().unwrap().clone();
+                let ds = self.f.ty(*i.args.last().unwrap()).scalar;
+                let z = self.k32(0);
+                let mut t = [z; 4];
+                for (k, &ch) in channels.iter().enumerate() {
+                    t[ch] = to_u(self, *data.get(k).ok_or_else(|| EmitError::Malformed("store data".into()))?, ds)?;
+                }
+                let tv = self.i(80, v4, &t)?;
+                let _ = self.by_numeric(d1, &mut |me, num| {
+                    let (img, _) = me.load_image(dim, arrayed, true, num, slot, nonuniform)?;
+                    let tx = match num {
+                        1 => tv,
+                        2 => {
+                            let i32_ = me.m.type_int(32, true);
+                            let v4i = me.m.type_vector(i32_, 4);
+                            me.i(o::BITCAST, v4i, &[tv])?
+                        }
+                        _ => me.i(o::BITCAST, v4f, &[tv])?,
+                    };
+                    let mut ops = vec![img, c, tx];
+                    if let Some(l) = lod {
+                        ops.extend([lod_op, l]);
+                    }
+                    me.put(99, &ops)?;
+                    Ok(me.m.constant_null(v4))
+                })?;
+                return Ok(vec![]);
+            }
+            _ => {
+                let mode = match &i.op {
+                    Op::Sample { mode, .. } | Op::Gather { mode, .. } => *mode,
+                    _ => unreachable!(),
+                };
+                let cmp = mode.compare;
+                let at = usize::from(cmp);
+                if addr.len() < at + coords + usize::from(mode.lod) {
+                    return Err(EmitError::Malformed("sample address too short".into()));
+                }
+                let mut cs = Vec::new();
+                for k in 0..coords {
+                    cs.push(to_f(self, addr[at + k], addr_s[at + k])?);
+                }
+                let c = vec_of(self, &cs, f)?;
+                let dref = if cmp { Some(to_f(self, addr[0], addr_s[0])?) } else { None };
+                let lod = if mode.lod { to_f(self, addr[at + coords], addr_s[at + coords])? } else { self.m.constant(f, 0) };
+                // Sampler: static (constant S#) or from the sampler heap.
+                let sv = i.args[1];
+                let consts: Option<Vec<u32>> = (0..4).map(|e| self.const_elem(sv, e, 0)).collect();
+                let s = match consts {
+                    Some(w) => {
+                        let w = [w[0], w[1], w[2], w[3]];
+                        let k = match self.static_samplers.iter().position(|x| *x == w) {
+                            Some(k) => k,
+                            None => {
+                                self.static_samplers.push(w);
+                                self.static_samplers.len() - 1
+                            }
+                        } as u32;
+                        let kk = self.k32(k);
+                        self.sampler(1, 0, kk)?
+                    }
+                    None => {
+                        let ss = self.desc_slot(sv, 4, 2, 4)?;
+                        self.sampler(0, IMG_SAMPLER_BINDING, ss)?
+                    }
+                };
+                let (img, ity) = self.load_image(dim, arrayed, false, 0, slot, nonuniform)?;
+                let sit = self.m.type_sampled_image(ity);
+                let si = self.i(86, sit, &[img, s])?;
+                let r = if kind == 5 {
+                    match dref {
+                        None => {
+                            let comp = self.k32(channels.first().copied().unwrap_or(0) as u32);
+                            self.i(96, v4f, &[si, c, comp])?
+                        }
+                        Some(d) => self.i(97, v4f, &[si, c, d])?,
+                    }
+                } else {
+                    match dref {
+                        None => self.i(88, v4f, &[si, c, lod_op, lod])?,
+                        Some(d) => {
+                            let x = self.i(90, f, &[si, c, d, lod_op, lod])?;
+                            let z = self.m.constant(f, 0);
+                            let one = self.m.constant(f, 0x3f80_0000);
+                            self.i(80, v4f, &[x, z, z, one])?
+                        }
+                    }
+                };
+                self.i(o::BITCAST, v4, &[r])?
+            }
+        };
+        let picks: Vec<usize> = if kind == 5 { vec![0, 1, 2, 3] } else { channels };
+        let n = usize::from(i.ty.lanes.max(1));
+        let mut out = Vec::new();
+        for &c in picks.iter().take(n) {
+            let w = self.i(o::COMPOSITE_EXTRACT, u, &[texel, c as u32])?;
+            out.push(self.from_u32(w, i.ty.scalar)?);
+        }
+        while out.len() < n {
+            out.push(self.k32(0));
+        }
+        Ok(out)
+    }
 }
