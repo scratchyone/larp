@@ -93,6 +93,7 @@ pub(super) struct Scope {
     merge: Id,
     mark: usize,
     casts: usize,
+    cse: usize,
 }
 
 impl Key {
@@ -304,6 +305,13 @@ pub(super) struct Emit<'a> {
     cast_log: Vec<(Id, bool)>,
     /// 32-bit constants made: bits, and whether an f32.
     constant_bits: HashMap<Id, (u32, bool)>,
+    constant64_bits: HashMap<Id, u64>,
+    /// Pure instructions made where the emission stands, by (opcode, type, operands), and
+    /// the order they were made in, to forget those of a closed `if` (as `casts`).
+    cse: HashMap<(u16, Id, Vec<Id>), Id>,
+    cse_log: Vec<(u16, Id, Vec<Id>)>,
+    /// `LogicalNot` results: the value each negates.
+    not_of: HashMap<Id, Id>,
     /// Module variables beyond the fixed ones, for the entry point's interface.
     interface_extra: Vec<Id>,
     /// Per value a scalar load wrote: the load's first value and the dword's place in it.
@@ -606,6 +614,10 @@ impl<'a> Emit<'a> {
             casts: HashMap::new(),
             cast_log: Vec::new(),
             constant_bits: HashMap::new(),
+            constant64_bits: HashMap::new(),
+            cse: HashMap::new(),
+            cse_log: Vec::new(),
+            not_of: HashMap::new(),
             interface_extra: Vec::new(),
             origins,
             addr_needed,
@@ -745,6 +757,9 @@ impl<'a> Emit<'a> {
         self.body = Body::default();
         self.casts.clear();
         self.cast_log.clear();
+        self.cse.clear();
+        self.cse_log.clear();
+        self.not_of.clear();
         self.wanted.clear();
         self.vars.clear();
         self.ids.clear();
@@ -786,7 +801,9 @@ impl<'a> Emit<'a> {
         id
     }
     fn c_u64(&mut self, x: u64) -> Id {
-        self.m.constant64(self.t.u64_, x)
+        let id = self.m.constant64(self.t.u64_, x);
+        self.constant64_bits.insert(id, x);
+        id
     }
     fn c_f32(&mut self, x: f32) -> Id {
         let id = self.m.constant(self.t.f32_, x.to_bits());
@@ -802,18 +819,164 @@ impl<'a> Emit<'a> {
     }
 
     fn i(&mut self, opcode: u16, ty: Id, args: &[Id]) -> Id {
+        if let Some(x) = self.fold(opcode, ty, args) {
+            return x;
+        }
+        let pure = pure(opcode);
+        let key = (opcode, ty, args.to_vec());
+        if pure && let Some(&id) = self.cse.get(&key) {
+            return id;
+        }
         let id = self.m.id();
         let mut ops = vec![ty, id];
         ops.extend_from_slice(args);
         self.body.put(opcode, &ops);
+        if pure {
+            self.cse.insert(key.clone(), id);
+            self.cse_log.push(key);
+        }
         id
     }
     fn ext(&mut self, ty: Id, inst: u32, args: &[Id]) -> Id {
+        let mut k = vec![inst];
+        k.extend_from_slice(args);
+        let key = (op::EXT_INST, ty, k);
+        if let Some(&id) = self.cse.get(&key) {
+            return id;
+        }
         let id = self.m.id();
         let mut ops = vec![ty, id, self.glsl, inst];
         ops.extend_from_slice(args);
         self.body.put(op::EXT_INST, &ops);
+        self.cse.insert(key.clone(), id);
+        self.cse_log.push(key);
         id
+    }
+
+    /// `opcode` on `args` worked out here where its operands are constants, or where it
+    /// gives one of them back (`x + 0`, `x & ~0`, `false || x`, ...).
+    fn fold(&mut self, opcode: u16, ty: Id, args: &[Id]) -> Option<Id> {
+        let (t, f) = (self.c_bool(true), self.c_bool(false));
+        let k = |e: &Self, x: Id| e.constant_bits.get(&x).filter(|c| !c.1).map(|c| c.0);
+        let k64 = |e: &Self, x: Id| e.constant64_bits.get(&x).copied();
+        match (opcode, args) {
+            (op::LOGICAL_NOT, &[a]) => {
+                if a == t {
+                    return Some(f);
+                }
+                if a == f {
+                    return Some(t);
+                }
+                return self.not_of.get(&a).copied();
+            }
+            (op::LOGICAL_AND, &[a, b]) => {
+                return match (a, b) {
+                    _ if a == f || b == f => Some(f),
+                    _ if a == t => Some(b),
+                    _ if b == t || a == b => Some(a),
+                    _ => None,
+                };
+            }
+            (op::LOGICAL_OR, &[a, b]) => {
+                return match (a, b) {
+                    _ if a == t || b == t => Some(t),
+                    _ if a == f => Some(b),
+                    _ if b == f || a == b => Some(a),
+                    _ => None,
+                };
+            }
+            (op::SELECT, &[c, a, b]) => {
+                return match () {
+                    _ if c == t || a == b => Some(a),
+                    _ if c == f => Some(b),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+        if ty == self.t.u32_ {
+            if let &[a, b] = args {
+                let (ka, kb) = (k(self, a), k(self, b));
+                if let (Some(x), Some(y)) = (ka, kb) {
+                    let r = match opcode {
+                        op::I_ADD => x.wrapping_add(y),
+                        op::I_SUB => x.wrapping_sub(y),
+                        op::I_MUL => x.wrapping_mul(y),
+                        op::BITWISE_AND => x & y,
+                        op::BITWISE_OR => x | y,
+                        op::BITWISE_XOR => x ^ y,
+                        op::SHIFT_LEFT_LOGICAL if y < 32 => x << y,
+                        op::SHIFT_RIGHT_LOGICAL if y < 32 => x >> y,
+                        op::SHIFT_RIGHT_ARITHMETIC if y < 32 => ((x as i32) >> y) as u32,
+                        _ => return None,
+                    };
+                    return Some(self.c_u32(r));
+                }
+                return match (opcode, ka, kb) {
+                    (op::I_ADD | op::BITWISE_OR | op::BITWISE_XOR, Some(0), _) => Some(b),
+                    (
+                        op::I_ADD
+                        | op::I_SUB
+                        | op::BITWISE_OR
+                        | op::BITWISE_XOR
+                        | op::SHIFT_LEFT_LOGICAL
+                        | op::SHIFT_RIGHT_LOGICAL
+                        | op::SHIFT_RIGHT_ARITHMETIC,
+                        _,
+                        Some(0),
+                    ) => Some(a),
+                    (op::BITWISE_AND, Some(u32::MAX), _) | (op::I_MUL, Some(1), _) => Some(b),
+                    (op::BITWISE_AND, _, Some(u32::MAX)) | (op::I_MUL, _, Some(1)) => Some(a),
+                    (op::BITWISE_AND | op::I_MUL, Some(0), _)
+                    | (op::BITWISE_AND | op::I_MUL, _, Some(0)) => Some(self.c_u32(0)),
+                    _ => None,
+                };
+            }
+            if let (op::NOT, &[a]) = (opcode, args)
+                && let Some(x) = k(self, a)
+            {
+                return Some(self.c_u32(!x));
+            }
+            return None;
+        }
+        if ty == self.t.u64_ {
+            match (opcode, args) {
+                (op::U_CONVERT, &[a]) => return k(self, a).map(|x| self.c_u64(u64::from(x))),
+                (_, &[a, b]) => {
+                    let (ka, kb) = (k64(self, a), k64(self, b));
+                    if let (Some(x), Some(y)) = (ka, kb) {
+                        let r = match opcode {
+                            op::I_ADD => x.wrapping_add(y),
+                            op::BITWISE_AND => x & y,
+                            _ => return None,
+                        };
+                        return Some(self.c_u64(r));
+                    }
+                    return match (opcode, ka, kb) {
+                        (op::I_ADD, Some(0), _) | (op::BITWISE_AND, Some(u64::MAX), _) => Some(b),
+                        (op::I_ADD, _, Some(0)) | (op::BITWISE_AND, _, Some(u64::MAX)) => Some(a),
+                        _ => None,
+                    };
+                }
+                _ => return None,
+            }
+        }
+        if ty == self.t.bool_
+            && let &[a, b] = args
+            && let (Some(x), Some(y)) = (k(self, a), k(self, b))
+        {
+            let r = match opcode {
+                op::I_EQUAL => x == y,
+                op::I_NOT_EQUAL => x != y,
+                op::U_LESS_THAN => x < y,
+                op::U_GREATER_THAN => x > y,
+                op::U_LESS_THAN_EQUAL => x <= y,
+                op::U_GREATER_THAN_EQUAL => x >= y,
+                _ => return None,
+            };
+            return Some(self.c_bool(r));
+        }
+        None
     }
     fn u(&mut self, opcode: u16, a: Id, b: Id) -> Id {
         self.i(opcode, self.t.u32_, &[a, b])
@@ -828,7 +991,11 @@ impl<'a> Emit<'a> {
         self.i(op::SELECT, ty, &[c, a, b])
     }
     fn not(&mut self, a: Id) -> Id {
-        self.i(op::LOGICAL_NOT, self.t.bool_, &[a])
+        let r = self.i(op::LOGICAL_NOT, self.t.bool_, &[a]);
+        if self.not_of.get(&a) != Some(&r) {
+            self.not_of.insert(r, a);
+        }
+        r
     }
     fn and(&mut self, a: Id, b: Id) -> Id {
         self.i(op::LOGICAL_AND, self.t.bool_, &[a, b])
@@ -893,6 +1060,7 @@ impl<'a> Emit<'a> {
             merge,
             mark: self.ssa_log.len(),
             casts: self.cast_log.len(),
+            cse: self.cse_log.len(),
         }
     }
 
@@ -904,9 +1072,13 @@ impl<'a> Emit<'a> {
             merge,
             mark,
             casts,
+            cse,
         } = scope;
         for k in self.cast_log.split_off(casts) {
             self.casts.remove(&k);
+        }
+        for k in self.cse_log.split_off(cse) {
+            self.cse.remove(&k);
         }
         let inside = self.current_label;
         self.branch(merge);
@@ -940,6 +1112,8 @@ impl<'a> Emit<'a> {
         let saved_label = self.current_label;
         let saved_casts = std::mem::take(&mut self.casts);
         let saved_log = std::mem::take(&mut self.cast_log);
+        let saved_cse = std::mem::take(&mut self.cse);
+        let saved_cse_log = std::mem::take(&mut self.cse_log);
         let fn_ty = self.m.type_function(ret, params);
         let f = self.m.id();
         self.body.put(op::FUNCTION, &[ret, f, 0, fn_ty]);
@@ -960,6 +1134,8 @@ impl<'a> Emit<'a> {
         self.current_label = saved_label;
         self.casts = saved_casts;
         self.cast_log = saved_log;
+        self.cse = saved_cse;
+        self.cse_log = saved_cse_log;
         self.helpers.extend(words);
         f
     }
@@ -1530,6 +1706,21 @@ fn code_constants(
         loads.insert(inst.machine.offset, words);
     }
     loads
+}
+
+/// Instructions with no effect and no dependence on which lanes run them: one made where
+/// the emission stands serves every later use it dominates.
+fn pure(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        65 // OpAccessChain
+        | 77..=82 // vector and composite access
+        | 109..=124 // conversions, bitcasts
+        | 126..=153 // arithmetic
+        | 156..=157 // IsNan, IsInf
+        | 164..=191 // logic and comparisons
+        | 194..=205 // bits
+    )
 }
 
 fn self_offset(p: &Program, b: usize) -> usize {
