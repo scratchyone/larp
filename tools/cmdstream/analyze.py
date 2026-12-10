@@ -313,6 +313,22 @@ def main():
         w = sum(r[1] for r in rec_rows)
         print(f"  all: same shape {sum(r[2] for r in rec_rows) / max(w, 1):.1%}, bit-identical {sum(r[3] for r in rec_rows) / max(w, 1):.1%}")
 
+    # A ring of per-frame buffers repeats addresses every few frames: exact
+    # recurrence against 2 and 3 frames back too (what bundles kept per
+    # frame-in-flight slot could replay).
+    for lag in (2, 3):
+        if len(frames) <= lag:
+            continue
+        work = exact = 0
+        for i in range(lag, len(frames)):
+            values = collections.Counter(s[1] for s in frame_segs[frames[i - lag]])
+            for _, value, w, _ in frame_segs[frames[i]]:
+                work += w
+                if values[value] > 0:
+                    values[value] -= 1
+                    exact += w
+        print(f"  bit-identical to {lag} frames back: {exact / max(work, 1):.1%}")
+
     print("\nparameters that vary inside same-shape segments (changed / compared):")
     for cls in sorted(param_total, key=lambda c: -param_total[c]):
         print(f"  {cls:<22} {param_changed[cls] / param_total[cls]:6.1%} of {param_total[cls]}")
