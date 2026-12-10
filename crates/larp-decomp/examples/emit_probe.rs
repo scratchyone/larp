@@ -7,6 +7,8 @@
 //! Counts and reasons only: no code or data from the containers is printed.
 //!
 //! cargo run --release -p larp-decomp --example emit_probe -- <file> [--every 8] [--threads 8]
+//! `EMIT_PROBE_DUMP=<dir>` writes each emitted candidate and its reference (game-derived:
+//! keep on the private measurement box, delete after).
 
 use std::time::Instant;
 
@@ -63,6 +65,10 @@ fn row(i: usize, c: &[u8]) -> String {
     let ms_emit = t2.elapsed().as_secs_f64() * 1e3;
     match r {
         Ok(cand) => {
+            if let Ok(dir) = std::env::var("EMIT_PROBE_DUMP") {
+                let _ = std::fs::write(format!("{dir}/{i}.cand.dxil"), &cand.shader.dxil);
+                let _ = std::fs::write(format!("{dir}/{i}.ref.dxil"), &reference.dxil);
+            }
             let diff = interface_diff(&reference, &cand.shader).join(";");
             format!(
                 "{i}\t{stage}\t{ref_final}\tlifted\t{machine}\tok\t{}\t{}\t{ms_ref:.1}/{ms_lift:.1}/{ms_emit:.1}\t{}{}",
