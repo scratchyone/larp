@@ -314,6 +314,15 @@ fn is_stale_table_made(made: u64, generations: &[u32]) -> bool {
     generations.get(i as usize).is_some_and(|&current| current != generation)
 }
 
+/// [`is_stale_table_made`] against the sweep's snapshot, and the slot's
+/// view entry no longer at the generation the slot was made from:
+/// `current` is the entry's generation now (`None`: no such entry). A slot
+/// made from an entry handed out again after the snapshot shows a live
+/// view and is not stale.
+fn stale_at_sweep(made: u64, generations: &[u32], current: Option<u32>) -> bool {
+    is_stale_table_made(made, generations) && current != Some((made >> 32) as u32)
+}
+
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum By {
@@ -1772,6 +1781,15 @@ impl HostHeap {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) != made {
+                continue;
+            }
+            // The snapshot can be older than the slot's making: the sweep
+            // waits for the lists that were live at the snapshot, and in
+            // between the entry can be forgotten and handed out again with
+            // a newer generation, from which this slot was made. Under the
+            // slot's lock no making changes `made`, so the entry's
+            // generation now decides.
+            if !stale_at_sweep(made, generations, super::live_generation(made as u32)) {
                 continue;
             }
             let kind = self.view_null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed);
@@ -4511,6 +4529,25 @@ mod tests {
         assert!(!is_stale_table_made(pack(0, non_table_gen), &gens));
         let placed_gen = (2u32 << super::super::KIND_SHIFT) | 1;
         assert!(!is_stale_table_made(pack(1, placed_gen), &gens));
+    }
+
+    #[test]
+    fn a_slot_made_from_an_entry_handed_out_again_after_the_snapshot_is_not_stale() {
+        let pack = |i: u32, g: u32| u64::from(i) | (u64::from(g) << 32);
+        // The snapshot saw entry 1 at generation 3. The entry was forgotten
+        // and handed out again (generation 4) before the deferred sweep ran,
+        // and the slot was made from the new view.
+        let snapshot = [1u32, 3u32];
+        let made = pack(1, 4);
+        // The snapshot alone calls it stale.
+        assert!(is_stale_table_made(made, &snapshot));
+        // The entry's generation now is the slot's own: live, kept.
+        assert!(!stale_at_sweep(made, &snapshot, Some(4)));
+        // Forgotten again since (generation 5), or gone: stale.
+        assert!(stale_at_sweep(made, &snapshot, Some(5)));
+        assert!(stale_at_sweep(made, &snapshot, None));
+        // A slot made from the view the snapshot saw forgotten: stale.
+        assert!(stale_at_sweep(pack(1, 2), &snapshot, Some(3)));
     }
 
     #[test]
