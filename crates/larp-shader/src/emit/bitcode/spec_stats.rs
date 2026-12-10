@@ -131,6 +131,15 @@ impl Module {
                         id(1).filter(|x| prims.contains(x)).and(args.get(4).copied())
                     } else if name.starts_with("dx.op.discard") {
                         args.get(1).copied()
+                    } else if name.starts_with("dx.op.setMeshOutputCounts") || name.starts_with("dx.op.emitIndices") {
+                        // What a mesh program emits: every operand is in the slice.
+                        slice_blocks[b] = true;
+                        for &a in args.iter().skip(1) {
+                            if let V::Inst(j) = a {
+                                roots.push(j);
+                            }
+                        }
+                        None
                     } else {
                         None
                     };
@@ -474,7 +483,9 @@ impl Module {
                 let take = ((name.starts_with("dx.op.storeOutput") || name.starts_with("dx.op.storeVertexOutput"))
                     && k(1).is_some_and(|x| outs.contains(&x)))
                     || (name.starts_with("dx.op.storePrimitiveOutput") && k(1).is_some_and(|x| prims.contains(&x)))
-                    || name.starts_with("dx.op.discard");
+                    || name.starts_with("dx.op.discard")
+                    || name.starts_with("dx.op.setMeshOutputCounts")
+                    || name.starts_with("dx.op.emitIndices");
                 if take {
                     let a: Vec<u64> = args.iter().map(|&x| val(self, x, &mut memo)).collect();
                     roots.push(h((name.to_owned(), a)));
