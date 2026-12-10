@@ -2690,7 +2690,7 @@ fn host_inputs(
 fn fast_trace(top: bool, flags: u32) -> u32 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let mode = *MODE.get_or_init(|| {
-        let mode = match larp_core::switch::word("LARP_RT_FAST_TRACE", &["off", "0", "tlas", "all"]) {
+        let mode = match larp_core::switch::word("LARP_RT_FAST_TRACE", &["tlas", "all"]) {
             Some("tlas") => 1,
             Some("all") => 2,
             _ => 0,
