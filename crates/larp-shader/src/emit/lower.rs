@@ -663,6 +663,10 @@ struct Lower<'a> {
     mem_pick: Option<(usize, u32)>,
     /// The second page of an access that crosses one ([`Self::memory_group`]).
     mem_second: bool,
+    /// With `bitcode::opt::DESC_HOIST`: the block each scalar load was lowered into (at its
+    /// end, outside any [`Span`]), where the handles of the descriptors it loads are made
+    /// once for every use it dominates ([`Self::desc_block`]).
+    desc_at: HashMap<Site, usize>,
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
     alike: Option<super::alike::Alike>,
@@ -3649,6 +3653,7 @@ impl<'a> Lower<'a> {
             mem_lookups: HashMap::new(),
             mem_pick: None,
             mem_second: false,
+            desc_at: HashMap::new(),
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             lane_batch: HashMap::new(),
@@ -4400,6 +4405,12 @@ impl<'a> Lower<'a> {
             while i < p.blocks[b].insts.len() {
                 self.inst(b, i)?;
                 self.mem_lookups_at(b, Some(i));
+                if super::shader_opt() & super::bitcode::opt::DESC_HOIST != 0
+                    && self.span.is_none()
+                    && matches!(p.blocks[b].insts[i].fields, Fields::Smem { .. })
+                {
+                    self.desc_at.insert((b, i), self.cur);
+                }
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
@@ -10539,6 +10550,15 @@ impl<'a> Lower<'a> {
         Ok(self.s.heap_handle(self.cur, index, false, true, props))
     }
 
+    /// The block where what a descriptor the scalar load at `load` reads is made into a
+    /// handle (and the shift of its view): where the load was lowered, which every use of
+    /// what it loaded comes after (`bitcode::opt::DESC_HOIST`); else the current block.
+    /// Handles and heap indices are pure reads of the host's tables, so making them there
+    /// once instead of in each block that uses them gives each use the same values.
+    fn desc_block(&self, load: Site) -> usize {
+        self.desc_at.get(&load).copied().unwrap_or(self.cur)
+    }
+
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
@@ -10549,18 +10569,23 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
+                let here = self.cur;
+                self.cur = self.desc_block(*load);
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
+                    self.cur = here;
                     return Ok(h);
                 }
-                let index = self.heap_index(*load, *first, sampler)?;
-                let index = self.listed(src, index, sampler, props);
-                // A waterfall loop's load at the first lane's offset reads
-                // each lane's own entry (see `resource::Waterfall`).
-                let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle(self.cur, index, sampler, per_lane, props);
+                let made = (|| -> Result<V, Why> {
+                    let index = self.heap_index(*load, *first, sampler)?;
+                    let index = self.listed(src, index, sampler, props);
+                    // A waterfall loop's load at the first lane's offset reads
+                    // each lane's own entry (see `resource::Waterfall`).
+                    let per_lane = self.x.res.waterfall.loads.contains(load);
+                    Ok(self.s.heap_handle(self.cur, index, sampler, per_lane, props))
+                })();
+                self.cur = here;
+                let h = made?;
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -11212,12 +11237,16 @@ impl<'a> Lower<'a> {
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
+                let here = self.cur;
+                self.cur = self.desc_block(*load);
                 let key = (self.cur, *load, *first);
                 if let Some(&v) = self.shifts.get(&key) {
+                    self.cur = here;
                     return Ok(Some(v));
                 }
-                let index = self.heap_index(*load, *first, false)?;
-                let v = self.listed_shift(src, index);
+                let made = self.heap_index(*load, *first, false).map(|index| self.listed_shift(src, index));
+                self.cur = here;
+                let v = made?;
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }
