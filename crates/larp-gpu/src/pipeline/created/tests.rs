@@ -287,7 +287,7 @@ fn census_lists_each_creation_with_its_key_and_quad_variant() {
     std::fs::write(dir.0.join(FILE), &file).unwrap();
     let (listed, _) = parse(&file);
     let key = listed[0].key();
-    std::fs::write(dir.0.join(QUADS_FILE), format!("{}\n", super::super::make::quad_key(&key))).unwrap();
+    std::fs::write(dir.0.join(QUADS_FILE), format!("{key}\n")).unwrap();
     std::fs::write(dir.0.join(DRAWN_FILE), format!("{key}\n")).unwrap();
 
     let mut out = Vec::new();

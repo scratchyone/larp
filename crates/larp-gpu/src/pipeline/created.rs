@@ -1091,14 +1091,14 @@ pub(crate) fn read_listed(
 /// its graphics state, and which pipelines of its own larp can be asked for
 /// at a draw: its quad mask variant (by key, with whether its state is of the
 /// kind every one seen so far was, and whether a draw of an earlier run asked
-/// for it) and its "under" variant. Then a `#` line of totals, with the
+/// for it: `quad-pipelines.txt` names the base pipeline) and its "under" variant. Then a `#` line of totals, with the
 /// listed quad mask variants and drawn pipelines that name no creation.
 pub(crate) fn census(dir: &Path, out: &mut dyn Write) -> io::Result<()> {
     let list = std::fs::read(dir.join(FILE))?;
     let quads = try_read_key_file(dir, QUADS_FILE)?;
     let drawn = drawn_index(&read_or_empty(&dir.join(DRAWN_FILE))?).0;
     let mut states = GraphicsStates::default();
-    let (mut keys, mut quad_keys) = (HashSet::new(), HashSet::new());
+    let mut keys = HashSet::new();
     let mut written = Ok(());
     writeln!(
         out,
@@ -1120,8 +1120,7 @@ pub(crate) fn census(dir: &Path, out: &mut dyn Write) -> io::Result<()> {
         let row = match graphics.as_deref() {
             Some(g) => {
                 let quad = super::make::quad_key(&key);
-                let asked = quads.contains(&quad);
-                quad_keys.insert(quad.clone());
+                let asked = quads.contains(&key);
                 format!(
                     "{}\t{}\t{}\t{}\t{}\t{quad}\t{}\t{asked}\t{}",
                     &blake3::hash(described.as_bytes()).to_hex()[..16],
@@ -1142,7 +1141,7 @@ pub(crate) fn census(dir: &Path, out: &mut dyn Write) -> io::Result<()> {
         n += 1;
     });
     written?;
-    let quads_unlisted = quads.iter().filter(|q| !quad_keys.contains(*q)).count();
+    let quads_unlisted = quads.iter().filter(|q| !keys.contains(*q)).count();
     let drawn_unlisted = drawn.iter().filter(|d| !keys.contains(*d)).count();
     writeln!(
         out,
