@@ -1,0 +1,109 @@
+diff --git a/libs/vkd3d-shader/spirv.c b/libs/vkd3d-shader/spirv.c
+index 8d6cc44..7d4fbd4 100644
+--- a/libs/vkd3d-shader/spirv.c
++++ b/libs/vkd3d-shader/spirv.c
+@@ -6783,7 +6783,8 @@ static void spirv_compiler_emit_resource_declaration(struct spirv_compiler *comp
+         return;
+     }
+ 
+-    if (compiler->compile_info.ssbo_uavs && is_uav && resource_type == VKD3D_SHADER_RESOURCE_BUFFER)
++    /* larp-present: raw/structured SRV buffers are read-only storage buffers too. */
++    if (compiler->compile_info.ssbo_uavs && (is_uav || raw || structure_stride) && resource_type == VKD3D_SHADER_RESOURCE_BUFFER)
+     {
+         uint32_t array_type_id, struct_id;
+ 
+@@ -8901,6 +8902,23 @@ static uint32_t spirv_compiler_emit_raw_structured_addressing(
+         return offset_id;
+ }
+ 
++/* larp-present: a word of a storage buffer, also when the buffer is an element
++ * of a descriptor array (upstream's SSBO paths assumed a single descriptor). */
++static uint32_t larp_ssbo_access_chain(struct spirv_compiler *compiler, const struct vsir_operand *reg,
++        const struct vkd3d_symbol *resource_symbol, uint32_t ptr_type_id, uint32_t indices[2])
++{
++    struct vkd3d_spirv_builder *builder = &compiler->spirv_builder;
++    uint32_t chain[3];
++
++    if (!resource_symbol->descriptor_array)
++        return vkd3d_spirv_build_op_access_chain(builder, ptr_type_id, resource_symbol->id, indices, 2);
++    chain[0] = spirv_compiler_get_descriptor_index(compiler, reg, resource_symbol->descriptor_array,
++            resource_symbol->info.resource.binding_base_idx, VKD3D_SHADER_RESOURCE_BUFFER);
++    chain[1] = indices[0];
++    chain[2] = indices[1];
++    return vkd3d_spirv_build_op_access_chain(builder, ptr_type_id, resource_symbol->id, chain, 3);
++}
++
+ static void spirv_compiler_emit_ld_raw_structured_srv_uav(struct spirv_compiler *compiler,
+         const struct vsir_instruction *instruction)
+ {
+@@ -8920,7 +8938,7 @@ static void spirv_compiler_emit_ld_raw_structured_srv_uav(struct spirv_compiler
+ 
+     resource = &src[instruction->src_count - 1];
+ 
+-    if (resource->reg.type == VSIR_REGISTER_UAV)
++    if (resource->reg.type == VSIR_REGISTER_UAV || resource->reg.type == VSIR_REGISTER_RESOURCE)
+     {
+         resource_symbol = spirv_compiler_find_resource(compiler, &resource->reg);
+         storage_buffer_uav = spirv_compiler_use_storage_buffer(compiler, &resource_symbol->info.resource);
+@@ -8950,7 +8968,7 @@ static void spirv_compiler_emit_ld_raw_structured_srv_uav(struct spirv_compiler
+             indices[0] = spirv_compiler_get_constant_uint(compiler, 0);
+             indices[1] = coordinate_id;
+ 
+-            ptr_id = vkd3d_spirv_build_op_access_chain(builder, ptr_type_id, resource_symbol->id, indices, 2);
++            ptr_id = larp_ssbo_access_chain(compiler, &resource->reg, resource_symbol, ptr_type_id, indices);
+             constituents[j++] = vkd3d_spirv_build_op_load(builder, texel_type_id, ptr_id, SpvMemoryAccessMaskNone);
+         }
+     }
+@@ -9089,7 +9107,7 @@ static void spirv_compiler_emit_store_uav_raw_structured(struct spirv_compiler *
+             indices[0] = spirv_compiler_get_constant_uint(compiler, 0);
+             indices[1] = coordinate_id;
+ 
+-            ptr_id = vkd3d_spirv_build_op_access_chain(builder, ptr_type_id, resource_symbol->id, indices, 2);
++            ptr_id = larp_ssbo_access_chain(compiler, &dst->reg, resource_symbol, ptr_type_id, indices);
+             vkd3d_spirv_build_op_store(builder, ptr_id, data_id, SpvMemoryAccessMaskNone);
+         }
+     }
+@@ -9201,8 +9219,24 @@ static void spirv_compiler_emit_ld_uav_typed(struct spirv_compiler *compiler,
+         indices[0] = spirv_compiler_get_constant_uint(compiler, 0);
+         indices[1] = coordinate_id;
+ 
+-        ptr_id = vkd3d_spirv_build_op_access_chain(builder, ptr_type_id, resource_symbol->id, indices, 2);
++        ptr_id = larp_ssbo_access_chain(compiler, &src[1].reg, resource_symbol, ptr_type_id, indices);
+         val_id = vkd3d_spirv_build_op_load(builder, type_id, ptr_id, SpvMemoryAccessMaskNone);
++        {
++            /* larp-present: as an image read gives it (x, 0, 0, 1), so a swizzle can pick from it. */
++            uint32_t components[VKD3D_VEC4_SIZE];
++
++            components[0] = val_id;
++            components[1] = components[2] = spirv_compiler_get_constant_uint(compiler, 0);
++            components[3] = spirv_compiler_get_constant_uint(compiler, 1);
++            if (resource_symbol->info.resource.sampled_type == VSIR_DATA_F32)
++            {
++                components[1] = components[2] = spirv_compiler_get_constant_float(compiler, 0.0f);
++                components[3] = spirv_compiler_get_constant_float(compiler, 1.0f);
++            }
++            val_id = vkd3d_spirv_build_op_composite_construct(builder,
++                    spirv_get_type_id(compiler, resource_symbol->info.resource.sampled_type, VKD3D_VEC4_SIZE),
++                    components, VKD3D_VEC4_SIZE);
++        }
+ 
+         spirv_compiler_emit_store_dst_swizzled(compiler, dst, val_id,
+                 resource_symbol->info.resource.sampled_type, src[1].swizzle);
+@@ -9245,7 +9279,7 @@ static void spirv_compiler_emit_store_uav_typed(struct spirv_compiler *compiler,
+ 
+         val_id = spirv_compiler_emit_load_src_with_type(compiler, &src[1],
+                 VKD3DSP_WRITEMASK_0, resource_symbol->info.resource.sampled_type);
+-        ptr_id = vkd3d_spirv_build_op_access_chain(builder, ptr_type_id, resource_symbol->id, indices, 2);
++        ptr_id = larp_ssbo_access_chain(compiler, &dst->reg, resource_symbol, ptr_type_id, indices);
+         vkd3d_spirv_build_op_store(builder, ptr_id, val_id, SpvMemoryAccessMaskNone);
+     }
+     else
+@@ -9467,7 +9501,7 @@ static void spirv_compiler_emit_atomic_instruction(struct spirv_compiler *compil
+             ptr_type_id = vkd3d_spirv_get_op_type_pointer(builder, SpvStorageClassUniform, type_id);
+             operands[0] = spirv_compiler_get_constant_uint(compiler, 0);
+             operands[1] = coordinate_id;
+-            pointer_id = vkd3d_spirv_build_op_access_chain(builder, ptr_type_id, resource_symbol->id, operands, 2);
++            pointer_id = larp_ssbo_access_chain(compiler, &resource->reg, resource_symbol, ptr_type_id, operands);
+         }
+         else
+         {

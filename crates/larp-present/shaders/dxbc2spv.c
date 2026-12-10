@@ -1,7 +1,9 @@
 /* dxbc2spv <in.dxbc> <out.spv> <srvs> <uavs> <samplers> <push bytes>
  * FXC's DXBC for one of larp's own passes -> SPIR-V on larp-rhi's bindless
  * Vulkan layout (crates/larp-rhi/src/vk.rs), register k = heap slot k:
- *   t0..t<srvs-1>     set 0 binding 0 (sampled images), element k
+ *   t0..t<srvs-1>     set 0 binding 0 (sampled images), element k; raw or
+ *                     structured buffer SRVs set 2 binding 0 (read-only
+ *                     storage buffers; needs vkd3d-srv-ssbo.patch), element k
  *   u0..u<uavs-1>     set 1 binding 0 (storage images) or, for buffer UAVs,
  *                     set 2 binding 0 (storage buffers), element k
  *   s0..s<samplers-1> set 3 binding 0, element k
@@ -25,9 +27,12 @@ static void *slurp(const char *path, size_t *size) {
 int main(int argc, char **argv) {
     if (argc != 7) { fprintf(stderr, "usage: dxbc2spv in.dxbc out.spv srvs uavs samplers push_bytes\n"); return 2; }
     unsigned srvs = atoi(argv[3]), uavs = atoi(argv[4]), samplers = atoi(argv[5]), push_bytes = atoi(argv[6]);
-    struct vkd3d_shader_resource_binding bindings[4];
+    struct vkd3d_shader_resource_binding bindings[5];
     unsigned n = 0;
-    if (srvs) bindings[n++] = (struct vkd3d_shader_resource_binding){ VKD3D_SHADER_DESCRIPTOR_TYPE_SRV, 0, 0, VKD3D_SHADER_VISIBILITY_ALL, VKD3D_SHADER_BINDING_FLAG_IMAGE, { 0, 0, srvs } };
+    if (srvs) {
+        bindings[n++] = (struct vkd3d_shader_resource_binding){ VKD3D_SHADER_DESCRIPTOR_TYPE_SRV, 0, 0, VKD3D_SHADER_VISIBILITY_ALL, VKD3D_SHADER_BINDING_FLAG_IMAGE, { 0, 0, srvs } };
+        bindings[n++] = (struct vkd3d_shader_resource_binding){ VKD3D_SHADER_DESCRIPTOR_TYPE_SRV, 0, 0, VKD3D_SHADER_VISIBILITY_ALL, VKD3D_SHADER_BINDING_FLAG_BUFFER, { 2, 0, srvs } };
+    }
     if (uavs) {
         bindings[n++] = (struct vkd3d_shader_resource_binding){ VKD3D_SHADER_DESCRIPTOR_TYPE_UAV, 0, 0, VKD3D_SHADER_VISIBILITY_ALL, VKD3D_SHADER_BINDING_FLAG_IMAGE, { 1, 0, uavs } };
         bindings[n++] = (struct vkd3d_shader_resource_binding){ VKD3D_SHADER_DESCRIPTOR_TYPE_UAV, 0, 0, VKD3D_SHADER_VISIBILITY_ALL, VKD3D_SHADER_BINDING_FLAG_BUFFER, { 2, 0, uavs } };

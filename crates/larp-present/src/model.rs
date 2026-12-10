@@ -4,6 +4,8 @@
 //! exp2 and division are approximations); exactness between APIs is what the
 //! matched captures check.
 
+#![allow(clippy::excessive_precision)]
+
 use crate::conform::{Case, PlaneFormat, PlaneSpec, texels};
 
 fn f16_to_f32(h: u16) -> f32 {
@@ -33,6 +35,7 @@ pub fn fetch(p: &PlaneSpec, data: &[u8], x: u32, y: u32) -> [f32; 4] {
         }
         PlaneFormat::Rgba8 => [0, 1, 2, 3].map(|k| data[i + k] as f32 / 255.0),
         PlaneFormat::Bgra8 => [2, 1, 0, 3].map(|k| data[i + k] as f32 / 255.0),
+        PlaneFormat::R32Float => [f32::from_le_bytes(data[i..i + 4].try_into().unwrap()), 0.0, 0.0, 1.0],
         PlaneFormat::R16Float => [f16_to_f32(u16::from_le_bytes([data[i], data[i + 1]])), 0.0, 0.0, 1.0],
     }
 }

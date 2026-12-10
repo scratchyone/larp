@@ -25,6 +25,7 @@ pub enum PlaneFormat {
     Rgba8,
     Bgra8,
     R16Float,
+    R32Float,
 }
 
 impl PlaneFormat {
@@ -35,6 +36,7 @@ impl PlaneFormat {
             PlaneFormat::Rgba8 => Format::Rgba8Unorm,
             PlaneFormat::Bgra8 => Format::Bgra8Unorm,
             PlaneFormat::R16Float => Format::R16Float,
+            PlaneFormat::R32Float => Format::R32Float,
         }
     }
     pub fn dxgi(self) -> u32 {
@@ -44,11 +46,13 @@ impl PlaneFormat {
             PlaneFormat::Rgba8 => 28,
             PlaneFormat::Bgra8 => 87,
             PlaneFormat::R16Float => 54,
+            PlaneFormat::R32Float => 41,
         }
     }
     pub fn bytes(self) -> u32 {
         match self {
             PlaneFormat::Rgba16Float => 8,
+            PlaneFormat::R32Float => 4,
             PlaneFormat::R16Float => 2,
             _ => 4,
         }
@@ -70,6 +74,10 @@ pub enum Fill {
     /// One fp16 channel, the interface replay's `1 - alpha`: 0, 1, every
     /// 1/2048 step next to one, ramps, and some below 0, above 1 and NaN.
     UnderHalf { seed: u32 },
+    /// R32 depth: a slanted plane with steps (objects) and noise, in (0, 1).
+    Depth { seed: u32 },
+    /// fp16 motion vectors in pixels/size: a pan plus a moving block.
+    Motion { seed: u32, pan: [f32; 2] },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -142,7 +150,7 @@ pub fn texels(p: &PlaneSpec) -> Vec<u8> {
                         let r = hash(i * 4 + c + seed * 7919);
                         let h16 = if c == 3 {
                             f32_to_f16(1.0)
-                        } else if r % 7 == 0 {
+                        } else if r.is_multiple_of(7) {
                             SPECIAL[(r / 7 % SPECIAL.len() as u32) as usize]
                         } else {
                             let t = (x as f32 + 0.5) / w as f32 * 0.6 + (y as f32 + 0.5) / h as f32 * 0.4;
@@ -153,6 +161,21 @@ pub fn texels(p: &PlaneSpec) -> Vec<u8> {
                     }
                 }
                 Fill::Bytes { seed } => out.extend(hash(i + seed * 104_729).to_le_bytes()),
+                Fill::Depth { seed } => {
+                    let r = hash(i.wrapping_add(seed.wrapping_mul(49_979_687)));
+                    let block = (x / 16 + y / 12) % 3 == 0;
+                    let v = 0.2 + 0.6 * (y as f32 / h as f32) - if block { 0.15 } else { 0.0 } + (r & 0xff) as f32 / 65536.0;
+                    out.extend(v.to_le_bytes());
+                }
+                Fill::Motion { seed, pan } => {
+                    let r = hash(i.wrapping_add(seed.wrapping_mul(67_867_967)));
+                    let inside = x > w / 3 && x < w / 2 && y > h / 4 && y < h * 3 / 4;
+                    let (mx, my) = if inside { (pan[0] * -3.0, pan[1] + 0.02) } else { (pan[0], pan[1]) };
+                    let jitter = ((r & 0xff) as f32 - 127.5) / 255.0 * 0.001;
+                    for v in [mx + jitter, my - jitter, 0.0, 0.0] {
+                        out.extend(f32_to_f16(v).to_le_bytes());
+                    }
+                }
                 Fill::UnderHalf { seed } => {
                     let r = hash(i + seed * 32_452_843);
                     let v = match r % 11 {
@@ -270,9 +293,13 @@ pub(crate) fn tex_barrier<'a, D: Device>(t: &'a D::Texture, from: Layout, to: La
 }
 
 pub(crate) fn upload_plane<D: Device>(h: &Harness<D>, p: &PlaneSpec) -> Result<D::Texture> {
+    upload_bytes(h, p, &texels(p))
+}
+
+/// A texture of `p`'s format and size holding `data` (tightly packed rows).
+pub(crate) fn upload_bytes<D: Device>(h: &Harness<D>, p: &PlaneSpec, data: &[u8]) -> Result<D::Texture> {
     let desc = TextureDesc::d2(p.format.rhi(), p.width, p.height, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
     let t = h.dev.create_texture(&desc, larp_rhi::Placement::Committed)?;
-    let data = texels(p);
     let row = (p.width * p.format.bytes()) as usize;
     let pitch = aligned_row_pitch(p.format.rhi(), p.width) as usize;
     let mut staged = vec![0u8; pitch * p.height as usize];
@@ -301,7 +328,7 @@ impl<D: Device> Harness<D> {
         Ok(Self { dev, tl, next: std::cell::Cell::new(1) })
     }
 
-    fn upload(&self, bytes: &[u8]) -> Result<D::Buffer> {
+    pub(crate) fn upload(&self, bytes: &[u8]) -> Result<D::Buffer> {
         let b = self.dev.create_buffer(
             &BufferDesc { size: bytes.len().max(4) as u64, usage: BufferUsage::COPY_SRC, mem: MemKind::Upload },
             larp_rhi::Placement::Committed,
@@ -318,7 +345,7 @@ impl<D: Device> Harness<D> {
         l.end()?;
         let v = self.next.get();
         self.next.set(v + 1);
-        self.dev.submit(queue, &mut [&mut l], &[], &[(&self.tl, v)])?;
+        self.dev.submit(queue, &[&mut l], &[], &[(&self.tl, v)])?;
         anyhow::ensure!(self.dev.wait_timeline(&self.tl, v, 10_000)?, "GPU timeout");
         Ok(())
     }
@@ -362,7 +389,7 @@ pub fn capture<D: Device>(h: &Harness<D>, composer: &mut Composer<D>, case: &Cas
         // A known starting image under the composite (it loads, not clears).
         l.barriers(&[], &[], &[tex_barrier::<D>(&back, Layout::Undefined, Layout::RenderTarget)]);
         l.begin_render(&RenderDesc {
-            colors: &[RenderTarget { texture: &back, mip: 0, layer: 0, load: LoadOp::Clear([0.25, 0.5, 0.75, 1.0]), store: true }],
+            colors: &[RenderTarget { view: TextureView::target(&back, 0, 0), load: LoadOp::Clear([0.25, 0.5, 0.75, 1.0]), store: true }],
             depth: None,
             width: w,
             height: ht,
@@ -397,6 +424,9 @@ pub fn run_all<D: Device>(dev: D, ps: ShaderCode<'static>, filter: Option<&str>)
         out.push((case.name, capture(&h, &mut composer, &case)));
     }
     out.extend(crate::conform_ui::run_all(&h, filter));
+    out.extend(crate::conform_overlay::run_all(&h, filter));
+    out.extend(crate::conform_sharpen::run_all(&h, filter));
+    out.extend(crate::conform_mvfg::run_all(&h, filter));
     Ok(out)
 }
 
@@ -414,6 +444,9 @@ pub fn outputs() -> Vec<(&'static str, PlaneFormat)> {
         .into_iter()
         .map(|c| (c.name, c.out))
         .chain(crate::conform_ui::cases().into_iter().map(|c| (c.name, PlaneFormat::Rgba16Float)))
+        .chain(crate::conform_overlay::cases().into_iter().map(|c| (c.name, c.back.format)))
+        .chain(crate::conform_sharpen::cases().into_iter().map(|c| (c.name, c.picture.format)))
+        .chain(crate::conform_mvfg::cases().into_iter().map(|c| (c.name, c.format)))
         .collect()
 }
 
