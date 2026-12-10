@@ -72,7 +72,7 @@ fn main() {
         eprintln!("usage: decomp-census <created-shaders.bin> <out-dir> [dxil-dir]");
         std::process::exit(2);
     }
-    let bytes = std::fs::read(&a[1]).expect("read corpus");
+    let bytes: &'static [u8] = Box::leak(std::fs::read(&a[1]).expect("read corpus").into_boxed_slice());
     assert!(bytes.starts_with(b"VICPSHD1"), "not a created-shaders.bin");
     let mut o = 8;
     let mut cs = Vec::new();
@@ -88,24 +88,30 @@ fn main() {
     let (stride, offset): (usize, usize) = (env("CENSUS_STRIDE", 1), env("CENSUS_OFFSET", 0));
     let only: Option<Vec<usize>> =
         std::env::var("CENSUS_ONLY").ok().map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect());
-    let pick: Vec<usize> = (0..cs.len())
-        .filter(|&i| i % stride == offset && only.as_ref().is_none_or(|o| o.contains(&i)))
-        .collect();
+    let pick: &'static [usize] = Box::leak(
+        (0..cs.len())
+            .filter(|&i| i % stride == offset && only.as_ref().is_none_or(|o| o.contains(&i)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    let cs: &'static [&'static [u8]] = Box::leak(cs.into_boxed_slice());
+    let timeout = std::time::Duration::from_secs(env("CENSUS_TIMEOUT", 180u64));
     let threads = env("CENSUS_THREADS", std::thread::available_parallelism().map_or(1, |n| n.get()));
     let (wave, view, title) = (env("CENSUS_WAVE", 32u32), env("CENSUS_VIEW", 999_999u32), env("CENSUS_TITLE", 606_782u32));
     let (rtz, native16, nvidia) = (env("CENSUS_RTZ", 1u8) != 0, env("CENSUS_NATIVE16", 1u8) != 0, env("CENSUS_NVIDIA", 1u8) != 0);
     let out = std::path::PathBuf::from(&a[2]);
     std::fs::create_dir_all(&out).unwrap();
-    let dxil_dir = a.get(3).cloned();
+    let dxil_dir: &'static Option<String> = Box::leak(Box::new(a.get(3).cloned()));
     if let Some(d) = &dxil_dir {
         std::fs::create_dir_all(d).unwrap();
     }
-    let next = AtomicUsize::new(0);
-    let rows = Mutex::new(Vec::new());
+    let next: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+    let rows: &'static Mutex<Vec<Row>> = Box::leak(Box::new(Mutex::new(Vec::new())));
+    let inflight: &'static Mutex<HashMap<usize, (std::time::Instant, String)>> = Box::leak(Box::new(Mutex::new(HashMap::new())));
     let t0 = std::time::Instant::now();
-    std::thread::scope(|s| {
+    {
         for _ in 0..threads {
-            s.spawn(|| {
+            std::thread::spawn(move || {
                 larp_shader::emit::set_host_max_wave(wave);
                 larp_shader::emit::set_host_hw_f16_rtz(rtz);
                 larp_shader::emit::set_host_native16(native16);
@@ -116,6 +122,7 @@ fn main() {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&i) = pick.get(k) else { break };
                     let c = cs[i];
+                    inflight.lock().unwrap().insert(i, (std::time::Instant::now(), String::new()));
                     let (mut stage, code_bytes, machine, console_n, ops) = match console(c) {
                         Ok(x) => x,
                         Err(e) => (String::new(), 0, 0, 0, HashMap::from([("<undecodable>", 0)])).tap(|_| eprintln!("{i}: {e}")),
@@ -199,12 +206,45 @@ fn main() {
                         slice,
                         ops,
                     });
+                    inflight.lock().unwrap().remove(&i);
                 }
             });
         }
-    });
+        // Shaders that never finish (a hang in a pass) are written as unmeasured once
+        // every other one is done, and the process exits past them.
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let fl = inflight.lock().unwrap();
+            if next.load(Ordering::Relaxed) >= pick.len() && fl.values().all(|(t, _)| t.elapsed() > timeout) {
+                let mut rs = rows.lock().unwrap();
+                for (&i, (t, _)) in fl.iter() {
+                    if rs.iter().any(|r| r.i == i) {
+                        continue;
+                    }
+                    eprintln!("{i}: unmeasured, still running after {:.0} s", t.elapsed().as_secs_f64());
+                    rs.push(Row {
+                        i,
+                        stage: String::new(),
+                        code_bytes: 0,
+                        machine: 0,
+                        container: cs[i].len(),
+                        console: 0,
+                        dxil_ins: 0,
+                        dxil_bytes: 0,
+                        ms: t.elapsed().as_secs_f64() * 1e3,
+                        error: format!("timeout: unmeasured (still running after {} s)", timeout.as_secs()),
+                        attr: Vec::new(),
+                        lifted: if cfg!(feature = "decomp") { ",timeout,unmeasured,0,0,0,0,0,0,0,0,".into() } else { String::new() },
+                        slice: [0; 256],
+                        ops: HashMap::new(),
+                    });
+                }
+                break;
+            }
+        }
+    }
     let wall = t0.elapsed().as_secs_f64();
-    let mut rows = rows.into_inner().unwrap();
+    let mut rows = std::mem::take(&mut *rows.lock().unwrap());
     rows.sort_by_key(|r| r.i);
     let mut f = std::fs::File::create(out.join("shaders.csv")).unwrap();
     #[cfg(feature = "attrib")]
@@ -287,6 +327,7 @@ fn main() {
         }
     }
     eprintln!("{} of {} containers in {wall:.1} s on {threads} threads", rows.len(), cs.len());
+    std::process::exit(0);
 }
 
 trait Tap: Sized {
