@@ -20,6 +20,9 @@ pub mod bridge;
 pub mod smt;
 #[cfg(any(test, feature = "decomp"))]
 pub mod check_bridge;
+#[cfg(any(test, feature = "decomp"))]
+#[cfg_attr(not(feature = "decomp"), allow(dead_code))]
+pub mod cert;
 #[cfg(test)]
 pub(crate) mod ll;
 #[cfg(test)]

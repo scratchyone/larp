@@ -1,0 +1,667 @@
+//! Tier B (DESIGN.md 1.2): a candidate module checked against its
+//! reference by replay, without a whole-module solver query.
+//!
+//! Both modules' `main` are evaluated symbolically into one shared,
+//! hash-consed value graph, under the same semantics as [`super::smt`]:
+//! - Every instruction is a node of its operation and its operands' nodes,
+//!   so the same operation on equal operands is the same node on sight.
+//!   The only rewrites applied are exact identities: commutative operands
+//!   (integer and float `add`/`mul`, bit `and`/`or`/`xor`) are sorted, and
+//!   compares are swapped and negated into one canonical predicate.
+//! - Every `i1` is a reduced ordered BDD over atoms (the `i1` nodes that are
+//!   not boolean connectives: compares, calls, truncations). `and`, `or`,
+//!   `xor`, `select` and `icmp eq/ne` of `i1`s are exact BDD operations, so
+//!   branch conditions written differently but equal as boolean functions
+//!   are one node.
+//! - A block runs under the BDD of its in-edges; a phi and a non-`i1`
+//!   `select` are a multiplexer: the set of (value, guard) pairs, merged by
+//!   value and flattened. Two multiplexers are equal when their sets are.
+//!   Values are only observed where their block runs (SSA dominance), and
+//!   there exactly one in-edge (or one arm) holds, so equal sets are equal
+//!   values wherever either is read.
+//! - Calls without effect are functions of their arguments ([`effect`]);
+//!   memory reads, and the result of each effect, are functions of their
+//!   arguments and of the guards of the effects before them (the "how many
+//!   effects so far" of `smt`); wave operations are functions of their
+//!   arguments and must be the same sequence, in blocks that always run,
+//!   with no discard in the module.
+//! - Effects (stores, outputs, atomics, barriers, discards) form the trace:
+//!   the two modules must make the same effects, in the same order, with
+//!   the same arguments under the same guards.
+//!
+//! Nothing here depends on how f32 denormals are read (no arithmetic is
+//! interpreted), so one replay stands for all three readings of `smt`.
+//! Anything outside it (loops, undef operands that differ, a different
+//! trace) is `Err`: no proof, and the checker falls through to `smt`.
+
+use std::collections::{BTreeMap, HashMap};
+
+use super::opt::{Effect, effect};
+use super::{Const, Module, Op, Term, TypeDef, V};
+
+/// What a successful replay saw.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Replayed {
+    pub effects: usize,
+    pub nodes: usize,
+    pub bdd_nodes: usize,
+}
+
+const F: u32 = 0;
+const T: u32 = 1;
+const BDD_LIMIT: usize = 1 << 20;
+const NODE_LIMIT: usize = 4 << 20;
+
+struct Bdd {
+    nodes: Vec<(u32, u32, u32)>,
+    uniq: HashMap<(u32, u32, u32), u32>,
+    memo: HashMap<(u32, u32, u32), u32>,
+}
+
+impl Bdd {
+    fn new() -> Bdd {
+        Bdd { nodes: vec![(u32::MAX, 0, 0), (u32::MAX, 1, 1)], uniq: HashMap::new(), memo: HashMap::new() }
+    }
+    fn var(&self, f: u32) -> u32 {
+        self.nodes[f as usize].0
+    }
+    fn mk(&mut self, v: u32, lo: u32, hi: u32) -> Result<u32, String> {
+        if lo == hi {
+            return Ok(lo);
+        }
+        if let Some(&n) = self.uniq.get(&(v, lo, hi)) {
+            return Ok(n);
+        }
+        if self.nodes.len() >= BDD_LIMIT {
+            return Err("boolean conditions too large".into());
+        }
+        let n = self.nodes.len() as u32;
+        self.nodes.push((v, lo, hi));
+        self.uniq.insert((v, lo, hi), n);
+        Ok(n)
+    }
+    fn cof(&self, f: u32, v: u32) -> (u32, u32) {
+        let (fv, lo, hi) = self.nodes[f as usize];
+        if fv == v { (lo, hi) } else { (f, f) }
+    }
+    fn ite(&mut self, f: u32, g: u32, h: u32) -> Result<u32, String> {
+        if f == T {
+            return Ok(g);
+        }
+        if f == F {
+            return Ok(h);
+        }
+        if g == h {
+            return Ok(g);
+        }
+        if g == T && h == F {
+            return Ok(f);
+        }
+        if let Some(&r) = self.memo.get(&(f, g, h)) {
+            return Ok(r);
+        }
+        let v = self.var(f).min(self.var(g)).min(self.var(h));
+        let (f0, f1) = self.cof(f, v);
+        let (g0, g1) = self.cof(g, v);
+        let (h0, h1) = self.cof(h, v);
+        let lo = self.ite(f0, g0, h0)?;
+        let hi = self.ite(f1, g1, h1)?;
+        let r = self.mk(v, lo, hi)?;
+        self.memo.insert((f, g, h), r);
+        Ok(r)
+    }
+    fn and(&mut self, a: u32, b: u32) -> Result<u32, String> {
+        self.ite(a, b, F)
+    }
+    fn or(&mut self, a: u32, b: u32) -> Result<u32, String> {
+        self.ite(a, T, b)
+    }
+    fn not(&mut self, a: u32) -> Result<u32, String> {
+        self.ite(a, F, T)
+    }
+    fn xor(&mut self, a: u32, b: u32) -> Result<u32, String> {
+        let nb = self.not(b)?;
+        self.ite(a, nb, b)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Key {
+    Op(String, u32, Vec<u32>),
+    Bool(u32),
+    /// (value, guard) sorted by value, values distinct, guards nonzero.
+    Mux(Vec<(u32, u32)>),
+    Fresh(u32),
+}
+
+struct Graph {
+    keys: HashMap<Key, u32>,
+    defs: Vec<Key>,
+    bdd: Bdd,
+    atoms: HashMap<u32, u32>,
+    tys: HashMap<String, u32>,
+    fresh: u32,
+}
+
+impl Graph {
+    fn node(&mut self, k: Key) -> Result<u32, String> {
+        if let Some(&n) = self.keys.get(&k) {
+            return Ok(n);
+        }
+        if self.defs.len() >= NODE_LIMIT {
+            return Err("value graph too large".into());
+        }
+        let n = self.defs.len() as u32;
+        self.defs.push(k.clone());
+        self.keys.insert(k, n);
+        Ok(n)
+    }
+    fn fresh(&mut self) -> Result<u32, String> {
+        self.fresh += 1;
+        self.node(Key::Fresh(self.fresh))
+    }
+    fn boolean(&mut self, b: u32) -> Result<u32, String> {
+        self.node(Key::Bool(b))
+    }
+    /// The BDD of an `i1` node (an atom unless it is one already).
+    fn bdd_of(&mut self, n: u32) -> Result<u32, String> {
+        if let Key::Bool(b) = self.defs[n as usize] {
+            return Ok(b);
+        }
+        let next = self.atoms.len() as u32;
+        let v = *self.atoms.entry(n).or_insert(next);
+        self.bdd.mk(v, F, T)
+    }
+    fn atom(&mut self, n: u32) -> Result<u32, String> {
+        let b = self.bdd_of(n)?;
+        self.boolean(b)
+    }
+    fn mux(&mut self, entries: Vec<(u32, u32)>) -> Result<u32, String> {
+        let mut by: BTreeMap<u32, u32> = BTreeMap::new();
+        for (g, n) in entries {
+            if g == F {
+                continue;
+            }
+            let flat = match &self.defs[n as usize] {
+                Key::Mux(es) => es.clone(),
+                _ => vec![(n, T)],
+            };
+            for (v, g2) in flat {
+                let g = self.bdd.and(g, g2)?;
+                if g == F {
+                    continue;
+                }
+                let acc = by.get(&v).copied().unwrap_or(F);
+                let o = self.bdd.or(acc, g)?;
+                by.insert(v, o);
+            }
+        }
+        match by.len() {
+            0 => self.fresh(),
+            1 => Ok(*by.keys().next().unwrap()),
+            _ => self.node(Key::Mux(by.into_iter().collect())),
+        }
+    }
+}
+
+fn ty_key(m: &Module, t: super::Ty) -> String {
+    match &m.types[t.0 as usize] {
+        TypeDef::Ptr(p, s) => format!("ptr{s}({})", ty_key(m, *p)),
+        TypeDef::Struct(n, f) => {
+            format!("{{{}:{}}}", n.as_deref().unwrap_or(""), f.iter().map(|&f| ty_key(m, f)).collect::<Vec<_>>().join(","))
+        }
+        TypeDef::Array(n, e) => format!("[{n}x{}]", ty_key(m, *e)),
+        TypeDef::Func(r, a) => format!("fn({})->{}", a.iter().map(|&a| ty_key(m, a)).collect::<Vec<_>>().join(","), ty_key(m, *r)),
+        other => format!("{other:?}"),
+    }
+}
+
+struct Ev {
+    what: String,
+    args: Vec<u32>,
+    guard: u32,
+}
+
+struct Side<'a> {
+    m: &'a Module,
+    vals: HashMap<u32, u32>,
+    tys: HashMap<u32, u32>,
+    events: Vec<Ev>,
+    lanes: Vec<(String, Vec<u32>)>,
+    count: Option<u32>,
+    discards: bool,
+}
+
+fn is_i1(m: &Module, t: super::Ty) -> bool {
+    matches!(m.types[t.0 as usize], TypeDef::Int(1))
+}
+
+/// Canonical compare: operands ordered by node, predicate swapped to match,
+/// then the smaller of a predicate and its complement (with the negation
+/// returned).
+fn canon_cmp(p: u8, a: u32, b: u32) -> (u8, u32, u32, bool) {
+    use super::pred::*;
+    let swap = |p: u8| -> u8 {
+        match p {
+            OGT => OLT,
+            OLT => OGT,
+            OGE => OLE,
+            OLE => OGE,
+            UGT => ULT,
+            ULT => UGT,
+            UGE => ULE,
+            ULE => UGE,
+            IUGT => IULT,
+            IULT => IUGT,
+            IUGE => IULE,
+            IULE => IUGE,
+            SGT => SLT,
+            SLT => SGT,
+            SGE => SLE,
+            SLE => SGE,
+            p => p,
+        }
+    };
+    let (p, a, b) = if a > b { (swap(p), b, a) } else { (p, a, b) };
+    let not = |p: u8| -> u8 {
+        if p < 16 {
+            p ^ 15
+        } else {
+            match p {
+                EQ => NE,
+                NE => EQ,
+                IUGT => IULE,
+                IULE => IUGT,
+                IUGE => IULT,
+                IULT => IUGE,
+                SGT => SLE,
+                SLE => SGT,
+                SGE => SLT,
+                SLT => SGE,
+                p => p,
+            }
+        }
+    };
+    let q = not(p);
+    if q < p { (q, a, b, true) } else { (p, a, b, false) }
+}
+
+impl Side<'_> {
+    fn ty(&mut self, g: &mut Graph, t: super::Ty) -> u32 {
+        if let Some(&k) = self.tys.get(&t.0) {
+            return k;
+        }
+        let s = ty_key(self.m, t);
+        let next = g.tys.len() as u32;
+        let k = *g.tys.entry(s).or_insert(next);
+        self.tys.insert(t.0, k);
+        k
+    }
+
+    fn constant(&mut self, g: &mut Graph, c: u32) -> Result<u32, String> {
+        let (t, k) = self.m.consts[c as usize].clone();
+        if is_i1(self.m, t) {
+            return match k {
+                Const::Int(x) => g.boolean(if x & 1 != 0 { T } else { F }),
+                Const::Undef => g.fresh(),
+                _ => Err("i1 constant".into()),
+            };
+        }
+        let ty = self.ty(g, t);
+        match k {
+            Const::Int(x) => g.node(Key::Op(format!("int{x}"), ty, Vec::new())),
+            Const::Half(x) => g.node(Key::Op(format!("half{x}"), ty, Vec::new())),
+            Const::Float(x) => g.node(Key::Op(format!("float{x}"), ty, Vec::new())),
+            Const::Undef => g.fresh(),
+            Const::Aggregate(xs) => {
+                let mut a = Vec::new();
+                for x in xs {
+                    a.push(self.constant(g, x)?);
+                }
+                g.node(Key::Op("agg".into(), ty, a))
+            }
+        }
+    }
+
+    fn get(&mut self, g: &mut Graph, v: V) -> Result<u32, String> {
+        match v {
+            V::Inst(k) => self.vals.get(&k).copied().ok_or_else(|| format!("%{k} used before it is defined")),
+            V::Const(c) => self.constant(g, c),
+            V::Func(f) => g.node(Key::Op(format!("fn {}", self.m.funcs[f as usize].name), 0, Vec::new())),
+            V::Global(x) => g.node(Key::Op(format!("global {}", self.m.globals[x as usize].name), 0, Vec::new())),
+        }
+    }
+
+    fn count(&mut self, g: &mut Graph) -> Result<u32, String> {
+        if let Some(c) = self.count {
+            return Ok(c);
+        }
+        let mut gs = Vec::with_capacity(self.events.len());
+        for e in &self.events {
+            gs.push(g.boolean(e.guard)?);
+        }
+        let c = g.node(Key::Op("count".into(), 0, gs))?;
+        self.count = Some(c);
+        Ok(c)
+    }
+
+    fn effect(&mut self, g: &mut Graph, what: String, args: Vec<u32>, ty: u32, guard: u32) -> Result<u32, String> {
+        let c = self.count(g)?;
+        let mut a = args.clone();
+        a.push(c);
+        let r = g.node(Key::Op(format!("effect {what}"), ty, a))?;
+        if guard != F {
+            self.events.push(Ev { what, args, guard });
+            self.count = None;
+        }
+        Ok(r)
+    }
+
+    /// Whether `ptr` points into a constant table (read as a value, not memory).
+    fn table(&self, ptr: V) -> bool {
+        let V::Inst(k) = ptr else { return false };
+        match &self.m.insts[k as usize].op {
+            Op::Gep(_, V::Global(gl), _) => self.m.globals[*gl as usize].init.is_some(),
+            _ => false,
+        }
+    }
+
+    fn inst(&mut self, g: &mut Graph, i: u32, reach: u32) -> Result<u32, String> {
+        let m = self.m;
+        let inst = &m.insts[i as usize];
+        let i1 = is_i1(m, inst.ty);
+        let ty = self.ty(g, inst.ty);
+        let n = match &inst.op {
+            Op::Bin(op, a, b) => {
+                let (a, b) = (self.get(g, *a)?, self.get(g, *b)?);
+                if i1 {
+                    let (x, y) = (g.bdd_of(a)?, g.bdd_of(b)?);
+                    let r = match op {
+                        super::Bin::And => g.bdd.and(x, y)?,
+                        super::Bin::Or => g.bdd.or(x, y)?,
+                        super::Bin::Xor => g.bdd.xor(x, y)?,
+                        _ => {
+                            let n = g.node(Key::Op(format!("bin{op:?}"), ty, vec![a, b]))?;
+                            return g.atom(n);
+                        }
+                    };
+                    return g.boolean(r);
+                }
+                let (a, b) = match op {
+                    super::Bin::Add | super::Bin::Mul | super::Bin::And | super::Bin::Or | super::Bin::Xor if a > b => (b, a),
+                    _ => (a, b),
+                };
+                g.node(Key::Op(format!("bin{op:?}"), ty, vec![a, b]))?
+            }
+            Op::Cmp(p, a, b) => {
+                let opnd_i1 = match a {
+                    V::Inst(k) => is_i1(m, m.insts[*k as usize].ty),
+                    V::Const(k) => is_i1(m, m.consts[*k as usize].0),
+                    _ => false,
+                };
+                let (a, b) = (self.get(g, *a)?, self.get(g, *b)?);
+                if opnd_i1 && (*p == super::pred::EQ || *p == super::pred::NE) {
+                    let (x, y) = (g.bdd_of(a)?, g.bdd_of(b)?);
+                    let mut r = g.bdd.xor(x, y)?;
+                    if *p == super::pred::EQ {
+                        r = g.bdd.not(r)?;
+                    }
+                    return g.boolean(r);
+                }
+                let (p, a, b, neg) = canon_cmp(*p, a, b);
+                let n = g.node(Key::Op(format!("cmp{p}"), ty, vec![a, b]))?;
+                let mut r = g.bdd_of(n)?;
+                if neg {
+                    r = g.bdd.not(r)?;
+                }
+                return g.boolean(r);
+            }
+            Op::Select(c, a, b) => {
+                let c = self.get(g, *c)?;
+                let c = g.bdd_of(c)?;
+                let (a, b) = (self.get(g, *a)?, self.get(g, *b)?);
+                if i1 {
+                    let (x, y) = (g.bdd_of(a)?, g.bdd_of(b)?);
+                    let r = g.bdd.ite(c, x, y)?;
+                    return g.boolean(r);
+                }
+                let nc = g.bdd.not(c)?;
+                return g.mux(vec![(c, a), (nc, b)]);
+            }
+            Op::Cast(op, a) => {
+                let a = self.get(g, *a)?;
+                g.node(Key::Op(format!("cast{op:?}"), ty, vec![a]))?
+            }
+            Op::Extract(a, k) => {
+                let a = self.get(g, *a)?;
+                if let Key::Mux(es) = g.defs[a as usize].clone() {
+                    let mut out = Vec::new();
+                    for (v, gd) in es {
+                        let e = g.node(Key::Op(format!("extract{k}"), ty, vec![v]))?;
+                        let e = if i1 { g.atom(e)? } else { e };
+                        out.push((gd, e));
+                    }
+                    if i1 {
+                        let mut r = F;
+                        for (gd, e) in out {
+                            let b = g.bdd_of(e)?;
+                            let t = g.bdd.and(gd, b)?;
+                            r = g.bdd.or(r, t)?;
+                        }
+                        return g.boolean(r);
+                    }
+                    return g.mux(out);
+                }
+                g.node(Key::Op(format!("extract{k}"), ty, vec![a]))?
+            }
+            Op::Call(f, args) => {
+                let func = &m.funcs[*f as usize];
+                let short = func.name.strip_prefix("dx.op.").unwrap_or(&func.name);
+                let mut a = Vec::with_capacity(args.len());
+                for &x in args {
+                    a.push(self.get(g, x)?);
+                }
+                if short == "annotateHandle" {
+                    return a.get(1).copied().ok_or_else(|| "annotateHandle without a handle".into());
+                }
+                let class =
+                    if short == "waveGetLaneIndex" || short == "waveGetLaneCount" { Effect::Pure } else { effect(func) };
+                match class {
+                    Effect::Pure => g.node(Key::Op(format!("call {}", func.name), ty, a))?,
+                    Effect::Reads => {
+                        a.push(self.count(g)?);
+                        g.node(Key::Op(format!("read {}", func.name), ty, a))?
+                    }
+                    Effect::Lanes => {
+                        if self.discards {
+                            return Err("wave operation in a module that discards".into());
+                        }
+                        if reach != T {
+                            return Err(format!("wave operation {short} in a block not every input runs"));
+                        }
+                        self.lanes.push((func.name.clone(), a.clone()));
+                        g.node(Key::Op(format!("lanes {}", func.name), ty, a))?
+                    }
+                    Effect::Writes => self.effect(g, func.name.clone(), a, ty, reach)?,
+                }
+            }
+            Op::Gep(t, base, idx) => {
+                let st = self.ty(g, *t);
+                let mut a = vec![st, self.get(g, *base)?];
+                for &x in idx {
+                    a.push(self.get(g, x)?);
+                }
+                g.node(Key::Op("gep".into(), ty, a))?
+            }
+            Op::Load(ptr) => {
+                let p = self.get(g, *ptr)?;
+                if self.table(*ptr) {
+                    g.node(Key::Op("table.load".into(), ty, vec![p]))?
+                } else {
+                    let c = self.count(g)?;
+                    g.node(Key::Op("groupshared.load".into(), ty, vec![p, c]))?
+                }
+            }
+            Op::Store(ptr, v) => {
+                let a = vec![self.get(g, *ptr)?, self.get(g, *v)?];
+                self.effect(g, "groupshared.store".into(), a, ty, reach)?
+            }
+            Op::AtomicRmw(op, ptr, v) => {
+                let a = vec![self.get(g, *ptr)?, self.get(g, *v)?];
+                self.effect(g, format!("groupshared.atomic.{op:?}"), a, ty, reach)?
+            }
+            Op::CmpXchg(ptr, x, y) => {
+                let a = vec![self.get(g, *ptr)?, self.get(g, *x)?, self.get(g, *y)?];
+                self.effect(g, "groupshared.cmpxchg".into(), a, ty, reach)?
+            }
+            Op::Phi(_) => return Err("phi in a block body".into()),
+        };
+        if i1 { g.atom(n) } else { Ok(n) }
+    }
+}
+
+fn succs(m: &Module, b: usize) -> Vec<usize> {
+    match m.blocks[b].term {
+        Some(Term::Br(t)) => vec![t],
+        Some(Term::CondBr(_, t, f)) => vec![t, f],
+        _ => Vec::new(),
+    }
+}
+
+/// Blocks reachable from the entry in an order where every edge goes
+/// forward, or `Err` on a loop.
+fn topo(m: &Module) -> Result<Vec<usize>, String> {
+    let n = m.blocks.len();
+    let mut state = vec![0u8; n];
+    let mut post = Vec::new();
+    let mut stack = vec![(0usize, false)];
+    while let Some((b, done)) = stack.pop() {
+        if done {
+            state[b] = 2;
+            post.push(b);
+            continue;
+        }
+        if state[b] != 0 {
+            continue;
+        }
+        state[b] = 1;
+        stack.push((b, true));
+        for s in succs(m, b) {
+            match state[s] {
+                1 => return Err("loop".into()),
+                0 => stack.push((s, false)),
+                _ => {}
+            }
+        }
+    }
+    post.reverse();
+    Ok(post)
+}
+
+fn run(g: &mut Graph, m: &Module) -> Result<(Vec<Ev>, Vec<(String, Vec<u32>)>), String> {
+    let order = topo(m)?;
+    let mut s = Side {
+        m,
+        vals: HashMap::new(),
+        tys: HashMap::new(),
+        events: Vec::new(),
+        lanes: Vec::new(),
+        count: None,
+        discards: m.funcs.iter().any(|f| f.name.starts_with("dx.op.discard")),
+    };
+    let mut edge: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut into: HashMap<usize, u32> = HashMap::new();
+    for &b in &order {
+        let reach = if b == 0 { T } else { into.get(&b).copied().unwrap_or(F) };
+        let blk = &m.blocks[b];
+        for &i in &blk.phis {
+            let inst = &m.insts[i as usize];
+            let Op::Phi(inc) = &inst.op else { return Err("phi expected".into()) };
+            let mut entries = Vec::new();
+            for &(v, from) in inc {
+                let Some(&gd) = edge.get(&(from, b)) else { continue };
+                if gd == F {
+                    continue;
+                }
+                let n = s.get(g, v)?;
+                entries.push((gd, n));
+            }
+            let n = if is_i1(m, inst.ty) {
+                let mut r = F;
+                for (gd, n) in entries {
+                    let x = g.bdd_of(n)?;
+                    let t = g.bdd.and(gd, x)?;
+                    r = g.bdd.or(r, t)?;
+                }
+                g.boolean(r)?
+            } else {
+                g.mux(entries)?
+            };
+            s.vals.insert(i, n);
+        }
+        for &i in &blk.body {
+            let n = s.inst(g, i, reach)?;
+            s.vals.insert(i, n);
+        }
+        let mut add = |to: usize, gd: u32, g: &mut Graph| -> Result<(), String> {
+            let e = edge.get(&(b, to)).copied().unwrap_or(F);
+            let e = g.bdd.or(e, gd)?;
+            edge.insert((b, to), e);
+            let r = into.get(&to).copied().unwrap_or(F);
+            let r = g.bdd.or(r, gd)?;
+            into.insert(to, r);
+            Ok(())
+        };
+        match blk.term {
+            Some(Term::Br(t)) => add(t, reach, g)?,
+            Some(Term::CondBr(c, t, f)) => {
+                let c = s.get(g, c)?;
+                let c = g.bdd_of(c)?;
+                let gt = g.bdd.and(reach, c)?;
+                let nc = g.bdd.not(c)?;
+                let gf = g.bdd.and(reach, nc)?;
+                add(t, gt, g)?;
+                add(f, gf, g)?;
+            }
+            _ => {}
+        }
+    }
+    Ok((s.events, s.lanes))
+}
+
+/// Replays `candidate` against `reference` (module notes): `Ok` when both
+/// make the same effect trace for every input, `Err` with the first
+/// difference or what is outside the replay.
+pub(crate) fn replay(reference: &Module, candidate: &Module) -> Result<Replayed, String> {
+    let mut g = Graph { keys: HashMap::new(), defs: Vec::new(), bdd: Bdd::new(), atoms: HashMap::new(), tys: HashMap::new(), fresh: 0 };
+    let (re, rl) = run(&mut g, reference).map_err(|e| format!("reference: {e}"))?;
+    let (xe, xl) = run(&mut g, candidate).map_err(|e| format!("candidate: {e}"))?;
+    if rl != xl {
+        let k = rl.iter().zip(&xl).take_while(|(a, b)| a == b).count();
+        return Err(format!("wave operations differ at {k} ({} against {})", rl.len(), xl.len()));
+    }
+    for (k, (a, b)) in re.iter().zip(&xe).enumerate() {
+        if a.what != b.what {
+            return Err(format!("effect {k}: {} against {}", a.what, b.what));
+        }
+        if a.guard != b.guard {
+            return Err(format!("effect {k} ({}): guards differ", a.what));
+        }
+        if a.args != b.args {
+            let j = a.args.iter().zip(&b.args).take_while(|(x, y)| x == y).count();
+            return Err(format!("effect {k} ({}): argument {j} differs", a.what));
+        }
+    }
+    if re.len() != xe.len() {
+        return Err(format!("{} effects against {}", re.len(), xe.len()));
+    }
+    Ok(Replayed { effects: re.len(), nodes: g.defs.len(), bdd_nodes: g.bdd.nodes.len() })
+}
+
+#[cfg(feature = "decomp")]
+impl super::check_bridge::Kept {
+    /// [`replay`] of `candidate` against this module.
+    pub fn replay(&self, candidate: &super::check_bridge::Kept) -> Result<Replayed, String> {
+        replay(self.module(), candidate.module())
+    }
+}
