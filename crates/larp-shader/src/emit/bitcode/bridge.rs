@@ -458,18 +458,27 @@ pub fn with_hook<R>(hook: Box<dyn Hook>, f: impl FnOnce() -> R) -> (R, Box<dyn H
     (r, hook)
 }
 
-pub(crate) fn before(m: &mut Module) {
+/// Runs the installed hook's `before_clean_up`; whether a hook is installed (its code
+/// may have replaced the lowering's, so the declared features follow the code).
+pub(crate) fn before(m: &mut Module) -> bool {
     HOOK.with(|h| {
         if let Some(hook) = h.borrow_mut().as_mut() {
             hook.before_clean_up(&mut Bridge { m });
+            true
+        } else {
+            false
         }
-    });
+    })
 }
 
-pub(crate) fn after(m: &mut Module) {
+/// [`before`] for `after_clean_up`.
+pub(crate) fn after(m: &mut Module) -> bool {
     HOOK.with(|h| {
         if let Some(hook) = h.borrow_mut().as_mut() {
             hook.after_clean_up(&mut Bridge { m });
+            true
+        } else {
+            false
         }
-    });
+    })
 }

@@ -222,6 +222,7 @@ fn new_features_show_in_the_interface_diff() {
     let cand = candidate_alu(&c, b.finish(), At::AfterCleanUp).expect("candidate");
     assert_eq!(cand.verified, Ok(()));
     assert_eq!(interface_diff(&reference, &cand.shader), vec!["part SFI0 differs".to_owned()]);
+    dump("features", &cand.shader.dxil);
 }
 
 #[test]
