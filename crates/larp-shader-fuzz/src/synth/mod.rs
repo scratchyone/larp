@@ -831,8 +831,9 @@ impl<'w> Gen<'w> {
         if load && dim == 3 {
             return;
         }
-        // Gathers exist for 2D, cube and 2D-array images only (as in D3D).
-        if name.contains("gather") && !matches!(dim, 1 | 3 | 5) {
+        // Gathers exist for 2D, cube and 2D-array images only, and
+        // comparison sampling not for 3D (as in D3D).
+        if name.contains("gather") && !matches!(dim, 1 | 3 | 5) || name.contains("_c") && sampled && dim == 2 {
             return;
         }
         let coords: u16 = match dim {
