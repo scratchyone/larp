@@ -16,12 +16,11 @@
 //! send's work has finished ([`Sent`]).
 //!
 //! **What Vulkan changes.** `UpdateTileMappings` is ordered in its queue like
-//! any command list. `vkQueueBindSparse` is not: a sparse bind batch is
-//! ordered against command buffers only by semaphores, even on the same
-//! queue. So every send signals a timeline value ([`Sent::value`]), and
-//! every submission after it that may touch the buffers must wait on it.
-//! The layer's D3D12 path keeps its implicit queue order; the wait costs it
-//! nothing on the RHI's D3D12 backend either.
+//! any command list. `vkQueueBindSparse` by itself is not, so larp-rhi
+//! orders sparse binds on their queue through an order timeline (2c7f666a,
+//! HOME-3124 H2). Each send here still signals a
+//! timeline value ([`Sent::value`]) for submissions on other queues, or for a
+//! layer that wants the dependency spelled out; waiting on it is cheap.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -28,6 +28,7 @@ fn probe<D: Device>(dev: D) -> Result<()> {
         c.sparse_buffers, c.sparse_granule, c.sparse_textures, c.queues
     );
     println!("budget {:?}", dev.memory_budget());
+    println!("caps_sparse_unbound_zero {}", c.sparse_unbound_zero);
 
     for (name, dim, format, w, h, d, mips) in [
         (
@@ -93,6 +94,9 @@ fn probe<D: Device>(dev: D) -> Result<()> {
             depth_or_layers: d,
             mips,
             usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
+            samples: 1,
+            cube: false,
+            casts: larp_rhi::Casts::NONE,
         };
         println!("tiles {name} {:?}", dev.texture_tiles(&desc));
     }
