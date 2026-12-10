@@ -48,13 +48,17 @@ pub enum Fp32Denorm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     pub fp32_denorm: Fp32Denorm,
+    /// Flush f32 denormal inputs of the ops NVIDIA Vulkan does not flush but D3D12 does
+    /// (gate G5, windy 621.24: min/max/med3, abs, compares, floor/ceil/trunc, fract,
+    /// saturate). Arithmetic (add/mul/fma/div/sqrt/rcp/exp/log) already flushes there.
+    pub flush_denormal_inputs: bool,
     /// `DenormPreserve 16` and `RoundingModeRTE 16/32` (supported on the 5070 Ti).
     pub f16_preserve_rte: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { fp32_denorm: Fp32Denorm::Default, f16_preserve_rte: true }
+        Options { fp32_denorm: Fp32Denorm::Default, flush_denormal_inputs: true, f16_preserve_rte: true }
     }
 }
 
@@ -94,6 +98,8 @@ pub struct SpirvStats {
     /// Results decorated `NoContraction`.
     pub no_contraction: usize,
     pub subgroup_ops: usize,
+    /// f32 inputs flushed in shader code ([`Options::flush_denormal_inputs`]).
+    pub flushes: usize,
     /// Loads, stores and atomics through a title-memory pointer.
     pub pointer_accesses: usize,
     pub phis: usize,
@@ -436,6 +442,7 @@ pub struct SpirvEmitter<'f> {
     interface: Vec<Id>,
     pub stats: SpirvStats,
     reflect: Reflect,
+    opts: Options,
 }
 
 impl<'f> SpirvEmitter<'f> {
@@ -852,7 +859,10 @@ impl<'f> SpirvEmitter<'f> {
             }
             Op::FAbs => {
                 self.rule(Rule::FAbsOp);
-                each!(|me: &mut Self, e| me.ext(t, g::F_ABS, &[el(0, e)]))
+                each!(|me: &mut Self, e| {
+                    let x = me.ftz(el(0, e), s)?;
+                    me.ext(t, g::F_ABS, &[x])
+                })
             }
             Op::Clamp => {
                 // saturate: NaN → 0, as NClamp (NMax(NaN, 0) = 0).
@@ -862,22 +872,30 @@ impl<'f> SpirvEmitter<'f> {
                     Scalar::F32 => (self.konst(s, 0), self.konst(s, 0x3f80_0000)),
                     _ => return Err(EmitError::Unsupported("clamp f64".into())),
                 };
-                each!(|me: &mut Self, e| me.ext(t, g::N_CLAMP, &[el(0, e), z, one]))
+                each!(|me: &mut Self, e| {
+                    let x = me.ftz(el(0, e), s)?;
+                    me.ext(t, g::N_CLAMP, &[x, z, one])
+                })
             }
             Op::FMin { .. } | Op::FMax { .. } => {
                 // dx.op FMin/FMax are IEEE minNum/maxNum (a NaN operand gives the other): NMin/NMax.
                 need(2)?;
                 self.rule(Rule::FMinMaxOp);
                 let code = if matches!(i.op, Op::FMax { .. }) { g::N_MAX } else { g::N_MIN };
-                each!(|me: &mut Self, e| me.ext(t, code, &[el(0, e), el(1, e)]))
+                each!(|me: &mut Self, e| {
+                    let x = me.ftz(el(0, e), s)?;
+                    let y = me.ftz(el(1, e), s)?;
+                    me.ext(t, code, &[x, y])
+                })
             }
             Op::FMed3 { .. } => {
                 need(3)?;
                 self.rule(Rule::FMed3MinMax);
                 each!(|me: &mut Self, e| {
-                    let lo = me.ext(t, g::N_MIN, &[el(0, e), el(1, e)])?;
-                    let hi = me.ext(t, g::N_MAX, &[el(0, e), el(1, e)])?;
-                    let hc = me.ext(t, g::N_MIN, &[hi, el(2, e)])?;
+                    let (x, y, w) = (me.ftz(el(0, e), s)?, me.ftz(el(1, e), s)?, me.ftz(el(2, e), s)?);
+                    let lo = me.ext(t, g::N_MIN, &[x, y])?;
+                    let hi = me.ext(t, g::N_MAX, &[x, y])?;
+                    let hc = me.ext(t, g::N_MIN, &[hi, w])?;
                     me.ext(t, g::N_MAX, &[lo, hc])
                 })
             }
@@ -886,7 +904,10 @@ impl<'f> SpirvEmitter<'f> {
                 self.rule(Rule::FCmp);
                 let n_in = usize::from(self.arg_ty(i, 0).lanes.max(1));
                 let b = self.t.bool_;
+                let fs = self.arg_ty(i, 0).scalar;
                 for e in 0..n_in {
+                    let (x0, x1) = (self.ftz(el(0, e), fs)?, self.ftz(el(1, e), fs)?);
+                    let el = |k: usize, _e: usize| if k == 0 { x0 } else { x1 };
                     let v = match cc {
                         Cc::O => self.i(o::ORDERED, b, &[el(0, e), el(1, e)])?,
                         Cc::Uo => self.i(o::UNORDERED, b, &[el(0, e), el(1, e)])?,
@@ -923,7 +944,10 @@ impl<'f> SpirvEmitter<'f> {
                     Round::Up => g::CEIL,
                     Round::Zero => g::TRUNC,
                 };
-                each!(|me: &mut Self, e| me.ext(t, code, &[el(0, e)]))
+                each!(|me: &mut Self, e| {
+                    let x = if code == g::ROUND_EVEN { el(0, e) } else { me.ftz(el(0, e), s)? };
+                    me.ext(t, code, &[x])
+                })
             }
             Op::MulLegacy | Op::MadLegacy { fused: false } => {
                 self.rule(Rule::MulLegacyGuard);
@@ -932,8 +956,9 @@ impl<'f> SpirvEmitter<'f> {
                 let b = self.t.bool_;
                 each!(|me: &mut Self, e| {
                     let z = me.konst(s, 0);
-                    let za = me.i(o::F_ORD_EQUAL, b, &[el(0, e), z])?;
-                    let zb = me.i(o::F_ORD_EQUAL, b, &[el(1, e), z])?;
+                    let (xa, xb) = (me.ftz(el(0, e), s)?, me.ftz(el(1, e), s)?);
+                    let za = me.i(o::F_ORD_EQUAL, b, &[xa, z])?;
+                    let zb = me.i(o::F_ORD_EQUAL, b, &[xb, z])?;
                     let any = me.i(o::LOGICAL_OR, b, &[za, zb])?;
                     let p = me.farith(o::F_MUL, t, el(0, e), el(1, e))?;
                     let r = me.sel(t, any, z, p)?;
@@ -956,7 +981,10 @@ impl<'f> SpirvEmitter<'f> {
                     Op::Log2 => g::LOG2,
                     _ => g::FRACT,
                 };
-                each!(|me: &mut Self, e| me.ext(t, code, &[el(0, e)]))
+                each!(|me: &mut Self, e| {
+                    let x = if code == g::FRACT { me.ftz(el(0, e), s)? } else { el(0, e) };
+                    me.ext(t, code, &[x])
+                })
             }
             Op::Sin | Op::Cos => {
                 self.rule(Rule::FloatUf);
@@ -1767,6 +1795,24 @@ impl<'f> SpirvEmitter<'f> {
         Ok((src, ok, masks, bound))
     }
 
+    /// A denormal f32 to a zero of its sign (integer code: exponent field 0 → sign only).
+    fn ftz(&mut self, x: Id, s: Scalar) -> Result<Id> {
+        if s != Scalar::F32 || !self.opts.flush_denormal_inputs || self.opts.fp32_denorm == Fp32Denorm::FlushToZero {
+            return Ok(x);
+        }
+        self.stats.flushes += 1;
+        let (u, b, f) = (self.t.u32_, self.t.bool_, self.t.f32_);
+        let xb = self.i(o::BITCAST, u, &[x])?;
+        let em = self.k32(0x7F80_0000);
+        let e = self.i(o::BITWISE_AND, u, &[xb, em])?;
+        let z = self.k32(0);
+        let den = self.i(o::I_EQUAL, b, &[e, z])?;
+        let sm = self.k32(0x8000_0000);
+        let sg = self.i(o::BITWISE_AND, u, &[xb, sm])?;
+        let r = self.sel(u, den, sg, xb)?;
+        self.i(o::BITCAST, f, &[r])
+    }
+
     fn const_of(&self, v: V, e: usize) -> Option<u64> {
         // Constants are emitted on first use only through Op::Const; find its definition.
         self.f.insts().into_iter().find(|i| i.dst == Some(v)).and_then(|i| match &i.op {
@@ -2424,6 +2470,7 @@ pub fn emit_compute(f: &Function, setup: ComputeSetup, opts: Options) -> Result<
         va_base: None,
         interface,
         stats: SpirvStats::default(),
+        opts,
         reflect: Reflect { int64: true, workgroup: setup.threads, push_bytes: 32 + 4 * u32::from(setup.user_sgprs), lds_bytes: setup.lds_bytes, ..Default::default() },
     };
     let entry = e.new_block();
