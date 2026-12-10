@@ -326,8 +326,11 @@ impl B<'_> {
                 if name == "v_cndmask_b32" {
                     let (a, b) = (v.src.first()?, v.src.get(1)?);
                     let c = self.d.input(Scalar::I1, u32::MAX, false);
-                    let both_f = [a, b].iter().all(|o| match **o {
+                    // a float select when either side is a float value (constants and int-made
+                    // values take their float view: same bits, so the same select)
+                    let both_f = [a, b].iter().any(|o| match **o {
                         Operand::Vector { reg, dwords: 1 } => inst.read(Reg::V(reg)).is_some_and(|v| self.prim.get(&v).is_some_and(|x| x.1)),
+                        Operand::Scalar { code, dwords: 1 } if code != NULL => inst.read(Reg::S(code)).is_some_and(|v| self.prim.get(&v).is_some_and(|x| x.1)),
                         _ => false,
                     });
                     let r = if both_f {

@@ -203,13 +203,16 @@ fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>, Vec<String>), String> {
         count(&rws3, idiom::LM_NATIVE) + count(&rws3, idiom::LM_SIGN_SINK) + count(&rws3, idiom::LMAD_NATIVE),
         count(&rws3, idiom::LM_DROP_A) + count(&rws3, idiom::LM_DROP_B),
         count(&rws, idiom::MM_ZERO_CONST),
-        (0..dag.nodes.len())
-            .filter(|&i| {
-                let id = NodeId(i as u32);
-                idiom::zero_const_operand(&dag, &table, id).is_some()
-                    && !rws.iter().any(|r| r.node == id && matches!(r.rule, idiom::MM_NOFIX | idiom::MM_SIGN_SINK))
-            })
-            .count() as u64,
+        {
+            let mm: std::collections::HashSet<NodeId> =
+                rws.iter().filter(|r| matches!(r.rule, idiom::MM_NOFIX | idiom::MM_SIGN_SINK)).map(|r| r.node).collect();
+            (0..dag.nodes.len())
+                .filter(|&i| {
+                    let id = NodeId(i as u32);
+                    idiom::zero_const_operand(&dag, &table, id).is_some() && !mm.contains(&id)
+                })
+                .count() as u64
+        },
         is_op(&|o| matches!(o, Op::FMed3 { .. })),
         count(&rws, idiom::MED3_NONAN),
         lb,
