@@ -720,6 +720,75 @@ pub struct LodScale {
     pub metres: usize,
 }
 
+/// The title's frame timer (`+0x22264d0`, once a frame on its update
+/// thread): it takes the frame's real time from QueryPerformanceCounter and
+/// gives each of its time sets (game time, game time not paused, the
+/// camera's, ...) a step of `max(nominal, min(1/15 s, measured))` times the
+/// time scale (`+0x2226040`, and again for the camera's set). `nominal` is
+/// one frame at the frame rate the settings aim for (`+0x6849844`, 1 / the
+/// frame-rate cap, set at every settings apply; 1/30 in the file). Every
+/// frame shorter than that steps the whole nominal time anyway, so the
+/// world runs ahead of real time whenever frames come faster than the cap
+/// or unevenly around it (larpcity/larp#1992: the world and animations ahead
+/// of their dialogue audio). The timer's own minimum step (`+0x6847660`,
+/// 1/30 in the file, 1/3000 s once its init has run, before its first
+/// step) is the floor the timer uses without its nominal switch.
+///
+/// Each floor is one `vmovss xmmN, dword [rip + disp32]` (`C5 FA 10 modrm
+/// disp32`, 8 bytes) that reads the nominal frame time; aimed at the
+/// minimum step instead, the step is the measured frame time from 1/3000 s
+/// to the title's own 1/15 s cap, real time at any frame rate from 15 up.
+///
+/// The places are leonida's (`nite/leonida` 2694497e, `frame_step.h`,
+/// measured under VIctory on 1.0.2.1); the code here is ours.
+#[derive(Debug, Clone, Copy)]
+pub struct TimeStep {
+    /// The time sets' and the camera's floor loads: offset in the image and
+    /// the XMM register each loads.
+    pub floors: [(usize, u8); 2],
+    /// Offset in the image of the nominal frame time (a f32) they read.
+    pub nominal: usize,
+    /// Offset in the image of the timer's minimum step (a f32, 1/30 in the
+    /// file) they read once patched.
+    pub min_step: usize,
+}
+
+/// The length of `vmovss xmmN, dword [rip + disp32]`.
+pub const VMOVSS_RIP_LEN: usize = 8;
+
+/// `vmovss xmm<reg>, dword [rip + disp32]` at `at` reading `target` (both
+/// offsets in the image); `None` for a register above xmm7 (another
+/// encoding) or a distance a disp32 cannot hold.
+pub fn vmovss_rip(at: usize, reg: u8, target: usize) -> Option<[u8; VMOVSS_RIP_LEN]> {
+    if reg > 7 {
+        return None;
+    }
+    let disp = i32::try_from(target as i64 - (at + VMOVSS_RIP_LEN) as i64).ok()?;
+    let d = disp.to_le_bytes();
+    Some([0xC5, 0xFA, 0x10, 0x05 | (reg << 3), d[0], d[1], d[2], d[3]])
+}
+
+impl TimeStep {
+    /// Each floor load: its offset, its stock bytes (reading the nominal
+    /// frame time) and its bytes reading the minimum step instead.
+    pub fn patches(&self) -> Option<[(usize, [u8; VMOVSS_RIP_LEN], [u8; VMOVSS_RIP_LEN]); 2]> {
+        let one = |(rva, reg): (usize, u8)| Some((rva, vmovss_rip(rva, reg, self.nominal)?, vmovss_rip(rva, reg, self.min_step)?));
+        Some([one(self.floors[0])?, one(self.floors[1])?])
+    }
+
+    /// The minimum step's bytes in the file, before the timer's init.
+    pub fn min_step_stock(&self) -> [u8; 4] {
+        (1.0f32 / 30.0).to_le_bytes()
+    }
+}
+
+/// The title's step for a frame of `measured` seconds: at least `floor`
+/// (the nominal frame time stock, the minimum step patched), at most the
+/// 1/15 s cap.
+pub fn title_step(measured: f32, floor: f32) -> f32 {
+    floor.max((1.0f32 / 15.0).min(measured))
+}
+
 /// The streaming pager's entry points, which the layer's allocator
 /// (`larp_gpu::pager`) replaces whole: every call the rest of the title
 /// makes into the pager for memory, and the readback's destination, which
@@ -1364,6 +1433,8 @@ pub struct Hooks {
     /// the layer's `lod_scale` option holds (`apps/larp` `hooks.rs`
     /// `lod_scale`).
     pub lod_scale: Option<LodScale>,
+    /// The frame timer's step floors (`apps/larp` `hooks.rs` `time_step`).
+    pub time_step: Option<TimeStep>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -1844,6 +1915,13 @@ const HOOKS: &[Hooks] = &[Hooks {
     // +0x5c7c855) and the metres global it is made into. The latter is
     // never clobbered: the hold does not write it.
     lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
+    // The time sets' floor (`vmovss xmm4, [nominal]` in +0x2226040) and the
+    // camera's (`vmovss xmm1, [nominal]`, in the timer at +0x22264d0).
+    time_step: Some(TimeStep {
+        floors: [(0x222_605A, 4), (0x222_6854, 1)],
+        nominal: 0x684_9844,
+        min_step: 0x684_7660,
+    }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
@@ -2183,6 +2261,62 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn the_time_step_floors_load_the_nominal_frame_time_and_are_aimed_at_the_minimum_step() {
+        let t = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.time_step)
+            .expect("1.0.2.1 time step");
+        let [(sets, sets_stock, sets_new), (camera, camera_stock, camera_new)] = t.patches().expect("encodable");
+        // vmovss xmm4, [rip + 0x46237E2] at +0x222605a reads +0x6849844.
+        assert_eq!(sets, 0x222_605A);
+        assert_eq!(sets_stock, [0xC5, 0xFA, 0x10, 0x25, 0xE2, 0x37, 0x62, 0x04]);
+        assert_eq!(sets_new, [0xC5, 0xFA, 0x10, 0x25, 0xFE, 0x15, 0x62, 0x04]);
+        // vmovss xmm1, [rip + disp] at +0x2226854 reads +0x6849844.
+        assert_eq!(camera, 0x222_6854);
+        assert_eq!(camera_stock, [0xC5, 0xFA, 0x10, 0x0D, 0xE8, 0x2F, 0x62, 0x04]);
+        assert_eq!(camera_new, [0xC5, 0xFA, 0x10, 0x0D, 0x04, 0x0E, 0x62, 0x04]);
+        for (at, stock, new) in [(sets, sets_stock, sets_new), (camera, camera_stock, camera_new)] {
+            let target = |b: [u8; VMOVSS_RIP_LEN]| (at + VMOVSS_RIP_LEN) as i64 + i64::from(i32::from_le_bytes([b[4], b[5], b[6], b[7]]));
+            assert_eq!(target(stock), t.nominal as i64);
+            assert_eq!(target(new), t.min_step as i64);
+            assert_eq!(stock[..4].len() + 4, VMOVSS_RIP_LEN);
+        }
+        assert_eq!(t.min_step_stock(), [0x89, 0x88, 0x08, 0x3D]);
+        assert_eq!(vmovss_rip(0, 8, 0), None);
+    }
+
+    /// Game time over real time for frames of `times` seconds with the
+    /// title's step held to `floor` at least.
+    fn speed(times: &[f32], floor: f32) -> f32 {
+        times.iter().map(|&t| title_step(t, floor)).sum::<f32>() / times.iter().sum::<f32>()
+    }
+
+    #[test]
+    fn the_nominal_floor_runs_the_world_ahead_and_the_minimum_step_keeps_it_real() {
+        let min_step = 1.0 / 3000.0;
+        for (cap, fps) in [(30.0f32, 30.0f32), (40.0, 40.0), (60.0, 60.0), (240.0, 240.0)] {
+            // Frames as uneven as a frame clock that catches up on a late
+            // tick makes them: a late one, then a short one, about the rate.
+            let even = 1.0 / fps;
+            let times: Vec<f32> = (0..600).map(|i| if i % 2 == 0 { even * 1.4 } else { even * 0.6 }).collect();
+            let stock = speed(&times, 1.0 / cap);
+            let measured = speed(&times, min_step);
+            assert!(stock > 1.15, "cap {cap} at {fps} fps, stock: {stock}");
+            assert!((measured - 1.0).abs() < 1e-4, "cap {cap} at {fps} fps, measured: {measured}");
+            // Even frames at the cap are real time either way.
+            assert!((speed(&[even; 100], 1.0 / cap) - 1.0).abs() < 1e-4);
+        }
+        // A cap of 30 with the title at 60 (as the console's 30 fps floor
+        // with a doubled frame rate): twice real time stock.
+        assert!((speed(&[1.0 / 60.0; 120], 1.0 / 30.0) - 2.0).abs() < 1e-3);
+        assert!((speed(&[1.0 / 60.0; 120], min_step) - 1.0).abs() < 1e-4);
+        // A high cap (LARP_FRAME_RATE=240) the card does not reach floors
+        // nothing at 140 fps even stock.
+        assert!((speed(&[1.0 / 140.0; 140], 1.0 / 240.0) - 1.0).abs() < 1e-4);
+        // Below 15 fps the title's own 1/15 s cap stays.
+        assert!((speed(&[0.1; 10], min_step) - (1.0 / 15.0) / 0.1).abs() < 1e-4);
     }
 
     #[test]

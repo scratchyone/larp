@@ -258,6 +258,7 @@ pub fn run(
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::tint_lookup_exit(&hash, image.base());
+    crate::hooks::time_step(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
