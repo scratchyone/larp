@@ -946,9 +946,17 @@ impl<'f> SpirvEmitter<'f> {
                 let b = self.t.bool_;
                 let fs = self.arg_ty(i, 0).scalar;
                 for e in 0..n_in {
-                    let (x0, x1) = (self.ftz(el(0, e), fs)?, self.ftz(el(1, e), fs)?);
+                    let (x0, x1) = if *cc == Cc::Class {
+                        (el(0, e), el(1, e))
+                    } else {
+                        (self.ftz(el(0, e), fs)?, self.ftz(el(1, e), fs)?)
+                    };
                     let el = |k: usize, _e: usize| if k == 0 { x0 } else { x1 };
                     let v = match cc {
+                        Cc::Class => {
+                            let m = a[1][0];
+                            self.class_test(x0, fs, m)?
+                        }
                         Cc::O => self.i(o::ORDERED, b, &[el(0, e), el(1, e)])?,
                         Cc::Uo => self.i(o::UNORDERED, b, &[el(0, e), el(1, e)])?,
                         _ => {
@@ -1709,6 +1717,63 @@ impl<'f> SpirvEmitter<'f> {
                 self.rule(Rule::EnvOp);
                 out = self.image(i, a)?;
             }
+            Op::CubeId | Op::CubeSc | Op::CubeTc | Op::CubeMa if s == Scalar::F32 => {
+                // As lower.rs: major axis z when |z| >= |x| and |z| >= |y|, else y when
+                // |y| >= |x|, else x (compares and abs with D3D12's input flush, G5).
+                need(3)?;
+                self.rule(Rule::EnvOp);
+                let (b, f) = (self.t.bool_, self.t.f32_);
+                let (x, y, z) = (a[0][0], a[1][0], a[2][0]);
+                let ab = |me: &mut Self, v: Id| -> Result<Id> {
+                    let w = me.ftz(v, Scalar::F32)?;
+                    me.ext(f, g::F_ABS, &[w])
+                };
+                let (ax, ay, az) = (ab(self, x)?, ab(self, y)?, ab(self, z)?);
+                let zx = self.i(o::F_ORD_GREATER_THAN_EQUAL, b, &[az, ax])?;
+                let zy = self.i(o::F_ORD_GREATER_THAN_EQUAL, b, &[az, ay])?;
+                let zmaj = self.i(o::LOGICAL_AND, b, &[zx, zy])?;
+                let ymaj = self.i(o::F_ORD_GREATER_THAN_EQUAL, b, &[ay, ax])?;
+                let zero = self.m.constant(f, 0);
+                let neg = |me: &mut Self, v: Id| -> Result<Id> {
+                    let w = me.ftz(v, Scalar::F32)?;
+                    me.i(o::F_ORD_LESS_THAN, b, &[w, zero])
+                };
+                let minus = |me: &mut Self, v: Id| me.i(o::F_NEGATE, f, &[v]);
+                let pick = |me: &mut Self, zv: Id, yv: Id, xv: Id| -> Result<Id> {
+                    let t = me.sel(f, ymaj, yv, xv)?;
+                    me.sel(f, zmaj, zv, t)
+                };
+                let r = match i.op {
+                    Op::CubeId => {
+                        let k = |me: &mut Self, v: f32| me.m.constant(f, v.to_bits());
+                        let (nz, ny, nx) = (neg(self, z)?, neg(self, y)?, neg(self, x)?);
+                        let (f5, f4, f3, f2, f1, f0) = (k(self, 5.0), k(self, 4.0), k(self, 3.0), k(self, 2.0), k(self, 1.0), k(self, 0.0));
+                        let zf = self.sel(f, nz, f5, f4)?;
+                        let yf = self.sel(f, ny, f3, f2)?;
+                        let xf = self.sel(f, nx, f1, f0)?;
+                        pick(self, zf, yf, xf)?
+                    }
+                    Op::CubeSc => {
+                        let (nz, nx) = (neg(self, z)?, neg(self, x)?);
+                        let (mx, mz) = (minus(self, x)?, minus(self, z)?);
+                        let zf = self.sel(f, nz, mx, x)?;
+                        let xf = self.sel(f, nx, z, mz)?;
+                        pick(self, zf, x, xf)?
+                    }
+                    Op::CubeTc => {
+                        let ny = neg(self, y)?;
+                        let (my, mz) = (minus(self, y)?, minus(self, z)?);
+                        let yf = self.sel(f, ny, mz, z)?;
+                        pick(self, my, yf, my)?
+                    }
+                    _ => {
+                        let t = pick(self, z, y, x)?;
+                        let two = self.m.constant(f, 2.0f32.to_bits());
+                        self.farith(o::F_MUL, f, t, two)?
+                    }
+                };
+                out.push(r);
+            }
             Op::Machine(m) => return Err(EmitError::Machine(m.name().unwrap_or("?").to_owned())),
             other => return Err(EmitError::Unsupported(crate::splice::op_name(other).chars().take(60).collect())),
         }
@@ -1904,6 +1969,28 @@ impl<'f> SpirvEmitter<'f> {
                 let m31 = k(self, 31);
                 (self.i(o::BITWISE_AND, u, &[s0, m31])?, tr, false, false, None)
             }
+            L::Permlane16 { x, fi, bound_ctrl } => {
+                // Lane i of a row of 16 reads lane nibble (i & 15) of {s2, s1} (s1: lanes 0-7),
+                // from its own row or (x16) the other one.
+                if a.len() < 4 {
+                    return Err(EmitError::Malformed("permlane args".into()));
+                }
+                let m15 = k(self, 15);
+                let li = self.i(o::BITWISE_AND, u, &[lane, m15])?;
+                let k8 = k(self, 8);
+                let hi = self.i(o::U_GREATER_THAN_EQUAL, b, &[li, k8])?;
+                let sel = self.sel(u, hi, a[2][0], a[1][0])?;
+                let m7 = k(self, 7);
+                let l7 = self.i(o::BITWISE_AND, u, &[li, m7])?;
+                let k2 = k(self, 2);
+                let sh = self.i(o::SHIFT_LEFT_LOGICAL, u, &[l7, k2])?;
+                let n0 = self.i(o::SHIFT_RIGHT_LOGICAL, u, &[sel, sh])?;
+                let nib = self.i(o::BITWISE_AND, u, &[n0, m15])?;
+                let k16 = k(self, 16);
+                let row = self.i(o::BITWISE_AND, u, &[lane, k16])?;
+                let row = if x { self.i(o::BITWISE_XOR, u, &[row, k16])? } else { row };
+                (self.i(o::BITWISE_OR, u, &[row, nib])?, tr, fi, bound_ctrl, None)
+            }
             other => return Err(EmitError::Unsupported(format!("lanes {other:?}"))),
         };
         // Active source (EXEC): ballot of the running lanes.
@@ -1925,6 +2012,50 @@ impl<'f> SpirvEmitter<'f> {
         let m31 = k(self, 31);
         let src = self.i(o::BITWISE_AND, u, &[src, m31])?;
         Ok((src, ok, masks, bound))
+    }
+
+    /// `v_cmp_class_f32`: whether `x`'s class (on its raw bits) is in mask `m` (ISA bit
+    /// order: sNaN, qNaN, -inf, -normal, -denorm, -0, +0, +denorm, +normal, +inf).
+    fn class_test(&mut self, x: Id, s: Scalar, m: Id) -> Result<Id> {
+        if s != Scalar::F32 {
+            return Err(EmitError::Unsupported("class of non-f32".into()));
+        }
+        let (u, b) = (self.t.u32_, self.t.bool_);
+        let bits = self.i(o::BITCAST, u, &[x])?;
+        let k = |me: &mut Self, v: u32| me.k32(v);
+        let em = k(self, 0x7F80_0000);
+        let mm = k(self, 0x007F_FFFF);
+        let e = self.i(o::BITWISE_AND, u, &[bits, em])?;
+        let man = self.i(o::BITWISE_AND, u, &[bits, mm])?;
+        let z = k(self, 0);
+        let e_max = self.i(o::I_EQUAL, b, &[e, em])?;
+        let e_zero = self.i(o::I_EQUAL, b, &[e, z])?;
+        let m_zero = self.i(o::I_EQUAL, b, &[man, z])?;
+        let qb = k(self, 0x0040_0000);
+        let q = self.i(o::BITWISE_AND, u, &[bits, qb])?;
+        let quiet = self.i(o::I_NOT_EQUAL, b, &[q, z])?;
+        let k31 = k(self, 31);
+        let sign = self.i(o::SHIFT_RIGHT_LOGICAL, u, &[bits, k31])?;
+        let neg = self.i(o::I_NOT_EQUAL, b, &[sign, z])?;
+        // Class index for each case, negative and positive side.
+        let c = |me: &mut Self, ni: u32, pi: u32| -> Result<Id> {
+            let (a, bb) = (me.k32(ni), me.k32(pi));
+            me.sel(u, neg, a, bb)
+        };
+        let normal = c(self, 3, 8)?;
+        let zero_c = c(self, 5, 6)?;
+        let den_c = c(self, 4, 7)?;
+        let inf_c = c(self, 2, 9)?;
+        let (sn, qn) = (k(self, 0), k(self, 1));
+        let nan_c = self.sel(u, quiet, qn, sn)?;
+        let small = self.sel(u, m_zero, zero_c, den_c)?;
+        let big = self.sel(u, m_zero, inf_c, nan_c)?;
+        let idx = self.sel(u, e_zero, small, normal)?;
+        let idx = self.sel(u, e_max, big, idx)?;
+        let sh = self.i(o::SHIFT_RIGHT_LOGICAL, u, &[m, idx])?;
+        let one = k(self, 1);
+        let bit = self.i(o::BITWISE_AND, u, &[sh, one])?;
+        self.i(o::I_EQUAL, b, &[bit, one])
     }
 
     /// `x == 0` with D3D12's denormal flush: `|x| < FLT_MIN` for f32 (no flush needed).
