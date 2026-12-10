@@ -52,6 +52,10 @@ pub(crate) struct Inner {
     /// VK_EXT_mesh_shader, enabled when the card has it.
     mesh: Option<ash::ext::mesh_shader::Device>,
     mem_props: vk::PhysicalDeviceMemoryProperties,
+    /// VK_EXT_memory_budget enabled.
+    budget: bool,
+    /// VK_EXT_pageable_device_local_memory (with VK_EXT_memory_priority).
+    pageable: Option<ash::ext::pageable_device_local_memory::Device>,
     queues: [Arc<QueueSlot>; 3],
     set_layouts: [vk::DescriptorSetLayout; 4],
     layout: vk::PipelineLayout,
@@ -460,6 +464,21 @@ fn blend_op(b: BlendOp) -> vk::BlendOp {
 }
 
 impl Inner {
+    /// VK_EXT_pageable_device_local_memory priority for D3D12's tiers
+    /// (LOW 0x5000_0000, NORMAL 0x7800_0000, midpoint 0x9000_0000, HIGH
+    /// 0xA001_0000 out of the u32 range), so the order and spacing match.
+    fn set_priority(&self, memory: vk::DeviceMemory, residency: Residency) {
+        let Some(p) = &self.pageable else { return };
+        let v = match residency {
+            Residency::Low => 0x5000_0000u32,
+            Residency::Normal => 0x7800_0000,
+            Residency::Elevated => 0x9000_0000,
+            Residency::Critical => 0xA001_0000,
+        } as f32
+            / u32::MAX as f32;
+        unsafe { (p.fp().set_device_memory_priority_ext)(p.device(), memory, v) };
+    }
+
     fn memory_type(&self, bits: u32, mem: MemKind) -> Result<u32> {
         use vk::MemoryPropertyFlags as M;
         let wants: &[M] = match mem {
@@ -731,6 +750,22 @@ impl VkDevice {
             want_exts.push(ash::khr::ray_query::NAME.to_owned());
             want_exts.push(ash::khr::deferred_host_operations::NAME.to_owned());
         }
+        let budget = has(ash::ext::memory_budget::NAME);
+        if budget {
+            want_exts.push(ash::ext::memory_budget::NAME.to_owned());
+        }
+        let pageable = has(ash::ext::pageable_device_local_memory::NAME) && has(ash::ext::memory_priority::NAME) && {
+            let mut fp = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut fp);
+            unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
+            fp.pageable_device_local_memory == vk::TRUE
+        };
+        if pageable {
+            want_exts.push(ash::ext::memory_priority::NAME.to_owned());
+            want_exts.push(ash::ext::pageable_device_local_memory::NAME.to_owned());
+        }
+        let mut emp = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
+        let mut epg = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default().pageable_device_local_memory(true);
         let mut eas = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
         let mut erq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
         let dev_ext_ptrs: Vec<*const c_char> = want_exts.iter().map(|e| e.as_ptr()).collect();
@@ -744,6 +779,7 @@ impl VkDevice {
             .push_next(&mut er2);
         let dinfo = if mesh { dinfo.push_next(&mut ems) } else { dinfo };
         let dinfo = if ray_query { dinfo.push_next(&mut eas).push_next(&mut erq) } else { dinfo };
+        let dinfo = if pageable { dinfo.push_next(&mut emp).push_next(&mut epg) } else { dinfo };
         let device = unsafe { instance.create_device(pdev, &dinfo, None) }.context("vkCreateDevice")?;
         let accel = ray_query.then(|| ash::khr::acceleration_structure::Device::new(&instance, &device));
         let accel_scratch_align = if ray_query {
@@ -754,6 +790,7 @@ impl VkDevice {
         } else {
             256
         };
+        let pageable_fns = pageable.then(|| ash::ext::pageable_device_local_memory::Device::new(&instance, &device));
         let mesh_fns = mesh.then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
         let db = ash::ext::descriptor_buffer::Device::new(&instance, &device);
         let debug = debug_utils.then(|| ash::ext::debug_utils::Device::new(&instance, &device));
@@ -919,6 +956,8 @@ impl VkDevice {
             db,
             debug,
             mem_props,
+            budget,
+            pageable: pageable_fns,
             queues,
             set_layouts,
             layout,
@@ -1562,6 +1601,39 @@ impl Device for VkDevice {
         let _g = slot.lock.lock().unwrap();
         unsafe { self.inner.device.queue_bind_sparse(slot.queue, &[info], vk::Fence::null()) }.context("vkQueueBindSparse")?;
         Ok(())
+    }
+
+    fn memory_budget(&self) -> Option<MemoryBudget> {
+        if !self.inner.budget {
+            return None;
+        }
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.inner.instance.get_physical_device_memory_properties2(self.inner.pdev, &mut p2) };
+        let props = p2.memory_properties;
+        let mut out = MemoryBudget::default();
+        for i in 0..props.memory_heap_count as usize {
+            let local = props.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+            let (budget, usage) = (b.heap_budget[i], b.heap_usage[i]);
+            if local {
+                out.local_budget += budget;
+                out.local_usage += usage;
+            } else {
+                out.shared_budget += budget;
+                out.shared_usage += usage;
+            }
+        }
+        Some(out)
+    }
+
+    fn set_heap_residency(&self, heap: &Heap, residency: Residency) {
+        self.inner.set_priority(heap.memory, residency);
+    }
+
+    fn set_buffer_residency(&self, buffer: &Buffer, residency: Residency) {
+        if let Some(m) = buffer.own {
+            self.inner.set_priority(m, residency);
+        }
     }
 
     fn wait_idle(&self) -> Result<()> {

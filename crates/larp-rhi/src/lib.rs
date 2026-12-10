@@ -710,6 +710,28 @@ pub struct TailBind<'a, H> {
     pub memory: Option<(&'a H, u64)>,
 }
 
+/// How much the system wants an allocation kept in the card's memory
+/// under pressure (`crate::residency` of larp-gpu: D3D12 residency
+/// priorities LOW / NORMAL / midpoint / HIGH).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Residency {
+    Low,
+    Normal,
+    Elevated,
+    Critical,
+}
+
+/// The card's memory as the system accounts it to this process
+/// (DXGI QueryVideoMemoryInfo LOCAL / NON_LOCAL; VK_EXT_memory_budget over
+/// device-local and other heaps), bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryBudget {
+    pub local_budget: u64,
+    pub local_usage: u64,
+    pub shared_budget: u64,
+    pub shared_usage: u64,
+}
+
 /// A host device.
 pub trait Device: Sized + Send + Sync + 'static {
     type Buffer: Send + Sync;
@@ -785,6 +807,19 @@ pub trait Device: Sized + Send + Sync + 'static {
     ) -> Result<()> {
         let _ = (queue, texture, binds, tail, waits, signals);
         anyhow::bail!("{}: no reserved textures", self.backend())
+    }
+    /// The process's memory budget and use, where the device reports it.
+    fn memory_budget(&self) -> Option<MemoryBudget> {
+        None
+    }
+    /// Residency priority of a heap (and every resource placed in it).
+    fn set_heap_residency(&self, heap: &Self::Heap, residency: Residency) {
+        let _ = (heap, residency);
+    }
+    /// Residency priority of a committed buffer (no effect on placed ones,
+    /// as on D3D12: set the heap's).
+    fn set_buffer_residency(&self, buffer: &Self::Buffer, residency: Residency) {
+        let _ = (buffer, residency);
     }
     fn wait_idle(&self) -> Result<()>;
 }
