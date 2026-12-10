@@ -131,6 +131,15 @@ impl EmitHook {
                     br.replace_code(snap.insts, snap.blocks);
                 }
             }
+            // T3c: merge-only join blocks folded into the join after them.
+            if std::env::var_os("SHRINK_NO_FOLD").is_none() {
+                let s = br.snapshot();
+                let (mut insts, mut blocks) = (s.insts, s.blocks);
+                if crate::shrink::fold_joins(&mut insts, &mut blocks) > 0 {
+                    let blocks = crate::shrink::drop_unreachable(&mut insts, blocks);
+                    br.replace_code(insts, blocks);
+                }
+            }
             if diff {
                 for (k, r) in seeds.clone().zip(&ref_runs) {
                     let c = br.record(k, 200_000, u64::MAX);
