@@ -190,7 +190,8 @@ pub const CS_HOT: u32 = 2_097_152;
 /// phi-aware CFG simplification & tiny pure-ALU if-conversion, non-speculative
 /// anticipable read-only SRV load hoisting, `select` branch fact learning,
 /// `legacy_mul` constant-factor guard narrowing, and dominator-tree late
-/// sinking (undone where it raises the program's peak register count).
+/// sinking. Kept for a program only where it holds no more registers at its
+/// peak than the program cleaned up without it ([`Module::peak_registers`]).
 pub const MESH_PSO_OPT: u32 = 4_194_304;
 /// Mesh + Pixel register pressure: after every other pass, cheap integer
 /// values (adds, shifts, masks, clamps), pixel inputs and thread indices a
@@ -745,7 +746,27 @@ pub(super) fn effect(f: &Func) -> Effect {
 
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    ///
+    /// [`MESH_PSO_OPT`] moves values (out of loops, above branches, down to
+    /// their uses) for fewer instructions run, which can keep more values
+    /// live at once. With it, the module is also cleaned up without it, and
+    /// that result is kept where it holds fewer registers at its peak
+    /// ([`Module::peak_registers`]): the bit never raises a program's
+    /// register pressure.
     pub(crate) fn optimise(&mut self, passes: u32) {
+        if passes & MESH_PSO_OPT == 0 {
+            self.optimise_passes(passes);
+            return;
+        }
+        let mut without = self.clone();
+        self.optimise_passes(passes);
+        without.optimise_passes(passes & !MESH_PSO_OPT);
+        if without.peak_registers() < self.peak_registers() {
+            *self = without;
+        }
+    }
+
+    fn optimise_passes(&mut self, passes: u32) {
         let guarded_fuse = passes & GUARDED_FUSE != 0;
         let ms_ps_hot = passes & MS_PS_HOT != 0;
         let cs_hot = passes & CS_HOT != 0;

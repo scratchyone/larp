@@ -5,7 +5,7 @@
 //! (`LARP_LL_DIR`, ignored by default).
 
 use super::interp::{check_dominance, run};
-use super::opt::{CFG, HOIST, MODULE, MS_PS_REMAT, MS_PS_UNIFORM};
+use super::opt::{CFG, HOIST, MESH_PSO_OPT, MODULE, MS_PS_REMAT, MS_PS_UNIFORM};
 use super::{Attr, Bin, Module, Term, Ty, V, pred};
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_TABLES};
 
@@ -628,6 +628,40 @@ fn rematerialized_programs_compute_the_same_and_hold_no_more_values() {
     }
     eprintln!("rematerialized in {changed} of 400 programs; fewer values live at once in {fewer}");
     assert!(changed > 20);
+}
+
+/// [`MESH_PSO_OPT`]: a program cleaned up with it computes what it
+/// computed, and holds no more registers at its peak than the program
+/// cleaned up without it. (Without [`MS_PS_UNIFORM`], whose lane reads the
+/// interpreter cannot follow.)
+#[test]
+fn mesh_pso_programs_compute_the_same_and_hold_no_more_registers() {
+    let passes = MODULE & !MS_PS_UNIFORM;
+    let mut differ = 0;
+    for seed in 0..400u64 {
+        let original = Gen::program(seed);
+        for mesh_or_pixel in [false, true] {
+            let mut without = Gen::program(seed);
+            without.is_mesh_or_pixel = mesh_or_pixel;
+            without.optimise(passes & !MESH_PSO_OPT);
+            let mut with = Gen::program(seed);
+            with.is_mesh_or_pixel = mesh_or_pixel;
+            with.optimise(passes);
+            check_dominance(&with).unwrap_or_else(|e| panic!("program {seed}: {e}"));
+            for s in 0..24 {
+                super::cfg_tests::same_effects(&run(&original, s, 4000), &run(&with, s, 4000))
+                    .unwrap_or_else(|e| panic!("program {seed} ({mesh_or_pixel}): seed {s}: {e}"));
+            }
+            let (a, b) = (without.peak_registers(), with.peak_registers());
+            assert!(
+                b <= a,
+                "program {seed}: {a} registers at the peak without MESH_PSO_OPT, {b} with it"
+            );
+            differ += usize::from(count(&with) != count(&without));
+            let _ = with.write();
+        }
+    }
+    eprintln!("MESH_PSO_OPT changed {differ} of 800 programs");
 }
 
 fn dump(m: &Module) -> String {
