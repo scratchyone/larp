@@ -708,7 +708,9 @@ impl Machine<'_> {
             && USER_MODEL.with(|c| c.borrow().is_some())
         {
             let v = self.shaped(ty, hash_all(nh, &a));
-            self.user_handle = Some(v.s());
+            let mut flat = Vec::new();
+            v.flat(&mut flat);
+            self.user_handle = flat.first().copied();
             return v;
         }
         if short.starts_with("cbufferLoadLegacy")
