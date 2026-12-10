@@ -876,6 +876,61 @@ impl FrameCount {
     }
 }
 
+/// The length of `vmulss xmmD, xmmS, dword [rip + disp32]` (two-byte VEX).
+pub const VMULSS_RIP_LEN: usize = 8;
+
+/// `vmulss xmm<dst>, xmm<src>, dword [rip + disp32]` at `at` reading
+/// `target` (both in one address space); `None` for a destination above
+/// xmm7 or a source above xmm15 (another encoding) or a distance a disp32
+/// cannot hold.
+pub fn vmulss_rip(at: usize, dst: u8, src: u8, target: usize) -> Option<[u8; VMULSS_RIP_LEN]> {
+    if dst > 7 || src > 15 {
+        return None;
+    }
+    let disp = i32::try_from(target as i64 - (at + VMULSS_RIP_LEN) as i64).ok()?;
+    let d = disp.to_le_bytes();
+    Some([0xC5, 0x80 | ((!src & 0xF) << 3) | 0x02, 0x59, 0x05 | (dst << 3), d[0], d[1], d[2], d[3]])
+}
+
+/// A blend paced in frames: `min(frames since a stamp × per_frame, 1)`,
+/// with `per_frame` (`1/N`) a constant of the title's that the multiply
+/// reads, so it completes in N frames: N/30 s at the title's 30, half that
+/// at 60. The multiply is aimed at a f32 of ours holding the per-frame
+/// amount of the same seconds at the cap ([`FrameBlend::scaled`]); the
+/// title's constant, which other code may read, is never written.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameBlend {
+    /// Offset in the image of the `vmulss xmm<dst>, xmm<src>, [rip + C]`.
+    pub at: usize,
+    pub dst: u8,
+    pub src: u8,
+    /// Offset in the image of the title's per-frame amount `C` (a f32).
+    pub constant: usize,
+    /// `C` as the title has it.
+    pub per_frame: f32,
+}
+
+impl FrameBlend {
+    /// The multiply as the title has it.
+    pub fn stock(&self) -> Option<[u8; VMULSS_RIP_LEN]> {
+        vmulss_rip(self.at, self.dst, self.src, self.constant)
+    }
+
+    /// The multiply at `at` (mapped) reading `ours` instead.
+    pub fn aimed(&self, at: usize, ours: usize) -> Option<[u8; VMULSS_RIP_LEN]> {
+        vmulss_rip(at, self.dst, self.src, ours)
+    }
+
+    /// The per-frame amount of the same wall time at `fps` frames a
+    /// second; the title's own at 0 (no cap) or 30.
+    pub fn scaled(&self, fps: u32) -> f32 {
+        if fps == 0 || fps == TITLE_FPS {
+            return self.per_frame;
+        }
+        (f64::from(self.per_frame) * f64::from(TITLE_FPS) / f64::from(fps)) as f32
+    }
+}
+
 /// The streaming pager's entry points, which the layer's allocator
 /// (`larp_gpu::pager`) replaces whole: every call the rest of the title
 /// makes into the pager for memory, and the readback's destination, which
@@ -1525,6 +1580,8 @@ pub struct Hooks {
     /// The longest frame-counted timeouts, scaled to the cap's frames
     /// (`apps/larp` `hooks.rs` `frame_counts`).
     pub frame_counts: &'static [FrameCount],
+    /// The blends paced in frames, scaled with them.
+    pub frame_blends: &'static [FrameBlend],
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -2029,6 +2086,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         // sub ebp, 1Eh; cmovb (frame - 30: a look back of one second)
         FrameCount { at: 0x4A7_1EEE, opcode: &[0x83, 0xED], wide: false, frames: 30 },
     ],
+    // In +0x8eeb30: mov ecx, [frame count]; sub ecx, [rax+1610h];
+    // vcvtsi2ss; vmulss xmm0, xmm0, [1/15]; vminss with 1.0: a blend of 15
+    // frames, 0.5 s at 30 (found by tools/frame-count-audit on 1.0.2.1).
+    frame_blends: &[FrameBlend { at: 0x8EE_E4B, dst: 0, src: 0, constant: 0x615_9EC0, per_frame: 1.0 / 15.0 }],
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
@@ -2479,6 +2540,33 @@ mod tests {
         assert_eq!(by(501).instruction(1002), [0x3D, 0xEA, 0x03, 0x00, 0x00]);
         assert_eq!(counts[3].instruction(59), [0x83, 0xFA, 0x3B]);
         assert_eq!(counts[3].instruction(118), [0x83, 0xFA, 0x76]);
+    }
+
+    #[test]
+    fn the_frame_blend_reads_its_constant_as_the_title_does_and_keeps_its_seconds_at_every_cap() {
+        let h = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").expect("1.0.2.1");
+        let [b] = h.frame_blends else { panic!("one blend: {:?}", h.frame_blends) };
+        // The bytes the audit's disassembly gives: vmulss xmm0, xmm0, [rip + 586B06Dh]
+        // at +0x8eee4b, the next instruction at +0x8eee53.
+        assert_eq!(b.stock(), Some([0xC5, 0xFA, 0x59, 0x05, 0x6D, 0xB0, 0x86, 0x05]));
+        assert_eq!(b.per_frame, 1.0 / 15.0);
+        assert_eq!(b.scaled(TITLE_FPS), b.per_frame);
+        assert_eq!(b.scaled(0), b.per_frame);
+        for fps in [20, 40, 45, 60, 120, 144, 240] {
+            // It completes in the same wall time: 0.5 s.
+            let frames = 1.0 / f64::from(b.scaled(fps));
+            assert!((frames / f64::from(fps) - 0.5).abs() < 1e-6, "{fps}: {frames} frames");
+        }
+        assert_eq!(b.scaled(60), 1.0 / 30.0);
+        // Re-aimed: the same instruction, only its displacement changes.
+        let at = 0x7FF6_0000_0000 + b.at;
+        let aimed = b.aimed(at, at + 0x1000).expect("in reach");
+        assert_eq!(aimed[..4], b.stock().unwrap()[..4]);
+        assert_eq!(i32::from_le_bytes(aimed[4..].try_into().unwrap()), 0x1000 - 8);
+        assert_eq!(b.aimed(at, at + (1 << 32)), None);
+        // Other registers: vmulss xmm3, xmm9, [rip] (C5 B2 59 1D).
+        assert_eq!(vmulss_rip(0, 3, 9, 8).unwrap()[..4], [0xC5, 0xB2, 0x59, 0x1D]);
+        assert_eq!(vmulss_rip(0, 8, 0, 8), None);
     }
 
     #[test]

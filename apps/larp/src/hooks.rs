@@ -2708,6 +2708,8 @@ fn frame_counts_scaled(value: Option<&std::ffi::OsStr>) -> bool {
 /// holds now.
 static FRAME_COUNTS: std::sync::OnceLock<(usize, &'static [larp_game::hooks::FrameCount])> = std::sync::OnceLock::new();
 static FRAME_COUNTS_NOW: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// Each blend paced in frames and the f32 of ours its multiply reads.
+static FRAME_BLENDS: std::sync::OnceLock<Vec<(usize, larp_game::hooks::FrameBlend)>> = std::sync::OnceLock::new();
 
 /// The counts for each cap the title's settings are applied with: the same
 /// wall time at `fps` frames a second as at the title's 30; a count its
@@ -2736,7 +2738,65 @@ fn frame_counts_follow(fps: u32) {
             Err(e) => said.push(format!("title+{:#x} {} kept at {held}: {e}", c.at, c.frames)),
         }
     }
+    for &(ours, b) in FRAME_BLENDS.get().map(Vec::as_slice).unwrap_or_default() {
+        let per_frame = b.scaled(fps);
+        // SAFETY: our aligned f32 from `near_data`, never freed; one store,
+        // so the title's multiply reads the old amount or the new one.
+        unsafe { (*(ours as *const std::sync::atomic::AtomicU32)).store(per_frame.to_bits(), std::sync::atomic::Ordering::Relaxed) };
+        said.push(format!("title+{:#x} a blend of {:.0} frames → {:.1}", b.at, 1.0 / b.per_frame, 1.0 / per_frame));
+    }
     tracing::info!("hook: frame counts at a cap of {fps}: {}", said.join(", "));
+}
+
+/// Aims each blend paced in frames (`larp_game::hooks::FrameBlend`) at a
+/// f32 of ours holding the title's per-frame amount, which the cap then
+/// changes. The multiply's bytes and the title's constant are checked
+/// first; one that does not match is left alone and said so.
+fn frame_blends(blends: &[larp_game::hooks::FrameBlend], base: usize) -> Vec<(usize, larp_game::hooks::FrameBlend)> {
+    let mut aimed = Vec::new();
+    for &b in blends {
+        let Some(stock) = b.stock() else { continue };
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`; reads of its code and .rdata before any of it runs.
+        let (there, constant) = unsafe {
+            (
+                std::slice::from_raw_parts((base + b.at) as *const u8, stock.len()),
+                std::ptr::read_unaligned((base + b.constant) as *const f32),
+            )
+        };
+        if there != stock || constant.to_bits() != b.per_frame.to_bits() {
+            tracing::warn!(
+                "hook: frame counts: title+{:#x} is not the blend expected ({there:02X?}, constant {constant}); left alone",
+                b.at
+            );
+            continue;
+        }
+        let ours = match larp_loader::near_data(base + b.at, 4) {
+            Ok(ours) if ours % 4 == 0 => ours,
+            Ok(ours) => {
+                tracing::warn!("hook: frame counts: title+{:#x}: our f32 at {ours:#x} is not aligned; left alone", b.at);
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!("hook: frame counts: title+{:#x}: no f32 in reach: {e}; left alone", b.at);
+                continue;
+            }
+        };
+        // SAFETY: our fresh f32, not yet read by any code.
+        unsafe { std::ptr::write(ours as *mut f32, b.per_frame) };
+        let Some(new) = b.aimed(base + b.at, ours) else {
+            tracing::warn!("hook: frame counts: title+{:#x}: our f32 is out of a disp32's reach; left alone", b.at);
+            continue;
+        };
+        // SAFETY: as above; the write checks the multiply's exact stock
+        // bytes and replaces it with one of the same length reading the
+        // same amount, before the title runs.
+        match unsafe { larp_loader::patch(base + b.at, &stock, &new) } {
+            Ok(()) => aimed.push((ours, b)),
+            Err(e) => tracing::warn!("hook: frame counts: title+{:#x}: the blend not aimed: {e}; left alone", b.at),
+        }
+    }
+    aimed
 }
 
 /// Scales the title's longest timeouts counted in frames to the frame-rate
@@ -2747,12 +2807,14 @@ fn frame_counts_follow(fps: u32) {
 /// guards is not known. The counts follow every cap the title's settings
 /// are applied with, F10's included. Every count's opcode and stock count
 /// are checked against the image before the title runs; a count that does
-/// not match is left alone and said so. Call before the title runs.
+/// not match is left alone and said so. The blends paced in frames
+/// (`larp_game::hooks::FrameBlend`) follow the cap with them. Call before
+/// the title runs.
 pub fn frame_counts(blake3_hex: &str, base: usize) {
     if !frame_counts_scaled(std::env::var_os("LARP_FRAME_COUNTS").as_deref()) {
         return;
     }
-    let Some(h) = larp_game::hooks::hooks(blake3_hex).filter(|h| !h.frame_counts.is_empty()) else {
+    let Some(h) = larp_game::hooks::hooks(blake3_hex).filter(|h| !h.frame_counts.is_empty() || !h.frame_blends.is_empty()) else {
         tracing::warn!("hook: none for this build (frame counts): the title's counts are kept");
         return;
     };
@@ -2769,12 +2831,15 @@ pub fn frame_counts(blake3_hex: &str, base: usize) {
     }
     let table: &'static [larp_game::hooks::FrameCount] = Box::leak(table.into_boxed_slice());
     *FRAME_COUNTS_NOW.lock().unwrap_or_else(|e| e.into_inner()) = table.iter().map(|c| c.frames).collect();
-    if FRAME_COUNTS.set((base, table)).is_err() || !larp_gpu::frame::on_cap_change(frame_counts_follow) {
+    let blends = frame_blends(h.frame_blends, base);
+    let blends_aimed = blends.len();
+    if FRAME_COUNTS.set((base, table)).is_err() || FRAME_BLENDS.set(blends).is_err() || !larp_gpu::frame::on_cap_change(frame_counts_follow) {
         tracing::warn!("hook: frame counts: already following the cap; not again");
         return;
     }
     tracing::info!(
-        "hook: frame counts: {} of the title's frame-counted timeouts follow the frame-rate cap (LARP_FRAME_COUNTS=scaled)",
+        "hook: frame counts: {} of the title's frame-counted timeouts and {blends_aimed} of its frame-paced blends follow the frame-rate cap \
+         (LARP_FRAME_COUNTS=scaled)",
         table.len()
     );
 }
@@ -2829,6 +2894,41 @@ mod frame_counts_tests {
         assert!(frame_counts_scaled(Some(OsStr::new(" Scaled "))));
         // Anything else: a warning, and the default.
         assert!(!frame_counts_scaled(Some(OsStr::new("1"))));
+    }
+}
+
+#[cfg(test)]
+mod frame_blends_tests {
+    use super::frame_blends;
+    use larp_game::hooks::FrameBlend;
+
+    #[test]
+    fn a_blend_is_aimed_at_our_f32_only_when_its_multiply_and_constant_are_the_title_s() {
+        let b = FrameBlend { at: 0x10, dst: 0, src: 0, constant: 0x80, per_frame: 1.0 / 15.0 };
+        let mut image = vec![0xCCu8; 0x100].into_boxed_slice();
+        let base = image.as_mut_ptr() as usize;
+        image[0x10..0x18].copy_from_slice(&b.stock().unwrap());
+        image[0x80..0x84].copy_from_slice(&(1.0f32 / 15.0).to_le_bytes());
+
+        // Another constant: left alone.
+        let other = FrameBlend { per_frame: 1.0 / 16.0, ..b };
+        assert!(frame_blends(&[other], base).is_empty());
+        assert_eq!(image[0x10..0x18], b.stock().unwrap());
+
+        let aimed = frame_blends(&[b], base);
+        let [(ours, _)] = aimed.as_slice() else { panic!("one blend aimed: {aimed:?}") };
+        assert_eq!(ours % 4, 0);
+        assert_eq!(image[0x10..0x18], b.aimed(base + 0x10, *ours).unwrap());
+        // The multiply now reads ours, which holds the title's amount until a cap changes it.
+        let disp = i32::from_le_bytes(image[0x14..0x18].try_into().unwrap());
+        let read = (base + 0x18).wrapping_add_signed(disp as isize);
+        assert_eq!(read, *ours);
+        // SAFETY: our f32 from near_data.
+        assert_eq!(unsafe { std::ptr::read(read as *const f32) }, 1.0 / 15.0);
+        // The title's constant is never written.
+        assert_eq!(image[0x80..0x84], (1.0f32 / 15.0).to_le_bytes());
+        // Already aimed: the stock bytes are gone, so a second pass leaves it.
+        assert!(frame_blends(&[b], base).is_empty());
     }
 }
 
