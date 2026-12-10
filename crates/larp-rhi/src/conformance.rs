@@ -619,8 +619,14 @@ fn quad<D: Device>(h: &Harness<D>, mode: u32) -> Result<Vec<u8>> {
     let desc = TextureDesc::d2(Format::Rgba8Unorm, W, W, TextureUsage::RENDER_TARGET);
     let rt = h.dev.create_texture(&desc, Placement::Committed)?;
     h.run(QueueKind::Graphics, |l| {
-        l.copy_buffer(&up, 0, &ab, 0, 20);
-        l.barriers(&[uav_flush::<D>()], &[], &[tex_barrier::<D>(&rt, Layout::Undefined, Layout::RenderTarget)]);
+        let v = std::env::var("QV").unwrap_or_default();
+        if !v.contains('c') { l.copy_buffer(&up, 0, &ab, 0, 20); }
+        if v.contains('s') {
+            l.barriers(&[uav_flush::<D>()], &[], &[]);
+            l.barriers(&[], &[], &[tex_barrier::<D>(&rt, Layout::Undefined, Layout::RenderTarget)]);
+        } else {
+            l.barriers(&[uav_flush::<D>()], &[], &[tex_barrier::<D>(&rt, Layout::Undefined, Layout::RenderTarget)]);
+        }
         l.begin_render(&RenderDesc {
             colors: &[RenderTarget { texture: &rt, mip: 0, layer: 0, load: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]), store: true }],
             depth: None,
