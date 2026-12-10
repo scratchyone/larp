@@ -25,8 +25,16 @@
 //!   resource reads, the float operations DXIL leaves to the driver: `sin`,
 //!   `cos`, `exp`, `log`, `sqrt`, `rsqrt`, `fdiv`, `frem`, `FMad`) is a UF
 //!   of its arguments: equal only when the same function gets equal
-//!   arguments. Resource reads are UFs only in a module that writes no
-//!   resource; else the module is [`Smt::Unsupported`].
+//!   arguments.
+//! - Memory (resources and group-shared): this thread cannot know what other
+//!   threads do, so every read, and every result an effect gives back (an
+//!   atomic's old value), is a UF of its arguments and of how many effects
+//!   this thread has made before it on the path taken. Sound because the
+//!   traces are proven equal: up to the first effect where they would
+//!   differ, both threads have done the same things, so the rest of the
+//!   machine (other threads, their own earlier stores) answers both alike;
+//!   and any difference is itself in the trace. A read moved across an
+//!   effect is therefore not provable here (strict), whatever the aliasing.
 //! - Wave and quad operations read other lanes: each is a UF of its own
 //!   arguments, which is sound only because the checker requires the two
 //!   modules to run the same wave operations, in the same order, in blocks
@@ -37,8 +45,7 @@
 //!   the other makes, with the same function and equal arguments, and both
 //!   make as many.
 //!
-//! Anything else (loops, LLVM memory instructions, an effect whose result is
-//! used, f64 arithmetic, more than [`MAX_TERMS`] instructions) is
+//! Anything else (loops, f64 arithmetic, more than [`MAX_TERMS`] instructions) is
 //! [`Smt::Unsupported`]: no proof, never a pass.
 
 use std::collections::HashMap;
@@ -48,14 +55,23 @@ use super::opt::{Effect, effect};
 use super::{Bin, Cast, Const, Module, Op, Term, TypeDef, V};
 
 /// Instructions of both modules together above which no query is built.
-pub const MAX_TERMS: usize = 60_000;
+pub const MAX_TERMS: usize = 400_000;
 
 /// How float arithmetic reads and writes f32 denormals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Denorm {
     Preserve,
+    /// Inputs and results flushed; a result is flushed when it is a denormal
+    /// after rounding.
     FlushToZero,
+    /// Inputs flushed; a result is flushed when its exact value is below the
+    /// least normal, before rounding (as RDNA2 does, HOME-2982): IEEE lets
+    /// either detect tininess, and DXIL says nothing.
+    FlushBeforeRounding,
 }
+
+/// Every f32 denormal behaviour the driver may pick; a proof must hold in each.
+pub const DENORMS: [Denorm; 3] = [Denorm::Preserve, Denorm::FlushToZero, Denorm::FlushBeforeRounding];
 
 /// The solver's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +128,13 @@ struct Enc<'a> {
     /// for every value the candidate's undefs take.
     undefs: &'a mut Vec<(u32, String)>,
     undef_at: usize,
+    /// How many effects this thread has made so far on the path taken (a
+    /// 32-bit term): what memory reads and effect results are functions of,
+    /// besides their arguments (see the module notes on memory).
+    count: String,
+    /// Definitions by body, shared by the two sides: the same computation is
+    /// one name, so equal code on both sides is equal on sight.
+    memo: &'a mut HashMap<String, String>,
     vals: HashMap<u32, Val>,
     events: Vec<Event>,
     lanes: Vec<LaneOp>,
@@ -142,18 +165,24 @@ impl Enc<'_> {
         n
     }
 
-    fn def(&mut self, body: String, w: u32) -> String {
+    fn named(&mut self, prefix: &str, sort: &str, body: String) -> String {
+        let key = format!("{sort}|{body}");
+        if let Some(n) = self.memo.get(&key) {
+            return n.clone();
+        }
         *self.fresh += 1;
-        let n = format!("d{}", self.fresh);
-        let _ = writeln!(self.out, "(define-fun {n} () (_ BitVec {w}) {body})");
+        let n = format!("{prefix}{}", self.fresh);
+        let _ = writeln!(self.out, "(define-fun {n} () {sort} {body})");
+        self.memo.insert(key, n.clone());
         n
     }
 
+    fn def(&mut self, body: String, w: u32) -> String {
+        self.named("d", &format!("(_ BitVec {w})"), body)
+    }
+
     fn bdef(&mut self, body: String) -> String {
-        *self.fresh += 1;
-        let n = format!("b{}", self.fresh);
-        let _ = writeln!(self.out, "(define-fun {n} () Bool {body})");
-        n
+        self.named("b", "Bool", body)
     }
 
     /// A UF named for `what`, applied to `args`, giving `w` bits.
@@ -200,6 +229,8 @@ impl Enc<'_> {
             TypeDef::Struct(_, f) => f.iter().map(|&ft| self.shape(ft, mk)).collect::<Result<_, _>>().map(Val::A),
             TypeDef::Array(n, e) => (0..n).map(|_| self.shape(e, mk)).collect::<Result<_, _>>().map(Val::A),
             TypeDef::Void => Ok(Val::A(Vec::new())),
+            // a handle's pointer: an opaque value, equal only to itself
+            TypeDef::Ptr(..) => Ok(Val::S(mk(self, 64), 64)),
             _ => {
                 let w = self.width(t)?;
                 Ok(Val::S(mk(self, w), w))
@@ -255,7 +286,7 @@ impl Enc<'_> {
 
     /// The float `x` (bits) as the denormal mode reads it.
     fn den_bits(&self, x: &str, w: u32) -> String {
-        if w == 32 && self.den == Denorm::FlushToZero {
+        if w == 32 && self.den != Denorm::Preserve {
             format!("(ite (= ((_ extract 30 23) {x}) #x00) (concat ((_ extract 31 31) {x}) (_ bv0 31)) {x})")
         } else {
             x.to_string()
@@ -270,18 +301,24 @@ impl Enc<'_> {
     /// The bits of float `r` (an FP term): NaN as one value, then the denormal mode.
     fn bits_of(&mut self, r: String, w: u32) -> Result<String, String> {
         let (e, s) = fsort(w)?;
-        let rn = self.def_fp(r, e, s);
-        let b = self.fresh(&format!("(_ BitVec {w})"));
-        let _ = writeln!(self.out, "(assert (= ((_ to_fp {e} {s}) {b}) {rn}))");
+        let rn = self.def_fp(r.clone(), e, s);
+        // z3's `fp.to_ieee_bv`: one function of the value, so equal terms on the
+        // two sides stay syntactically equal; NaN is replaced just below
+        let b = format!("(fp.to_ieee_bv {rn})");
         let raw = format!("(ite (fp.isNaN {rn}) {} {b})", bv(canon_nan(w), w));
+        let rounded = ["(fp.add RNE ", "(fp.sub RNE ", "(fp.mul RNE "];
+        if w == 32 && self.den == Denorm::FlushBeforeRounding && rounded.iter().any(|p| r.starts_with(p)) {
+            let rtz = self.def_fp(r.replacen(" RNE ", " RTZ ", 1), e, s);
+            let tiny = format!("(fp.lt (fp.abs {rtz}) ((_ to_fp 8 24) #x00800000))");
+            let zero = format!("(concat ((_ extract 31 31) {b}) (_ bv0 31))");
+            let flushed = format!("(ite {tiny} {zero} {raw})");
+            return Ok(self.def(self.den_bits(&flushed, w), w));
+        }
         Ok(self.def(self.den_bits(&raw, w), w))
     }
 
     fn def_fp(&mut self, body: String, e: u32, s: u32) -> String {
-        *self.fresh += 1;
-        let n = format!("f{}", self.fresh);
-        let _ = writeln!(self.out, "(define-fun {n} () (_ FloatingPoint {e} {s}) {body})");
-        n
+        self.named("f", &format!("(_ FloatingPoint {e} {s})"), body)
     }
 
     fn bin(&mut self, ty: super::Ty, op: Bin, a: &str, b: &str, w: u32) -> Result<String, String> {
@@ -503,6 +540,10 @@ impl Enc<'_> {
                 {
                     return Ok(Val::S(self.def(r, w), w));
                 }
+                let mut a = a;
+                if class == Effect::Reads {
+                    a.push((self.count.clone(), 32));
+                }
                 let mut k = 0;
                 self.shape(ty, &mut |e, w| {
                     k += 1;
@@ -524,14 +565,35 @@ impl Enc<'_> {
             }
             Effect::Writes => {
                 let _ = i;
-                self.events.push(Event {
-                    guard: String::new(),
-                    what: name.clone(),
-                    args: a.iter().map(|(t, w)| Val::S(t.clone(), *w)).collect(),
-                });
-                Ok(Val::A(Vec::new()))
+                self.effect(&name, &a, ty)
             }
         }
+    }
+}
+
+impl Enc<'_> {
+    /// An effect in the trace; its result (an atomic's old value, say) is a
+    /// function of its arguments and of how many effects came before.
+    fn effect(&mut self, what: &str, a: &[(String, u32)], ty: super::Ty) -> Result<Val, String> {
+        self.events.push(Event {
+            guard: String::new(),
+            what: what.to_string(),
+            args: a.iter().map(|(t, w)| Val::S(t.clone(), *w)).collect(),
+        });
+        let mut a = a.to_vec();
+        a.push((self.count.clone(), 32));
+        let mut k = 0;
+        self.shape(ty, &mut |e, w| {
+            k += 1;
+            let r = e.uf(&format!("{what}=>{k}"), &a, w);
+            e.def(r, w)
+        })
+    }
+
+    /// The group-shared place `p` names: (global, index) as bits.
+    fn place(&mut self, p: V) -> Result<Vec<(String, u32)>, String> {
+        let Val::P(g, at) = self.get(p)? else { return Err("memory access through a non-place".into()) };
+        Ok(vec![(bv(u64::from(g), 32), 32), (at, 32)])
     }
 }
 
@@ -628,12 +690,17 @@ fn encode(e: &mut Enc) -> Result<(), String> {
         }
         for &i in &blk.body {
             let n_events = e.events.len();
-            let v = eval(e, i, always[b], discards)?;
+            let v = eval(e, i, always[b], discards).map_err(|err| {
+                let op = match &m.insts[i as usize].op {
+                    Op::Call(f, _) => m.funcs.get(*f as usize).map_or("call".to_string(), |f| f.name.clone()),
+                    other => format!("{other:?}").split('(').next().unwrap_or("").to_string(),
+                };
+                format!("{err} [{op}]")
+            })?;
             if e.events.len() > n_events {
                 e.events.last_mut().unwrap().guard = r.clone();
-                if uses(m, i) {
-                    return Err(format!("{} the result of an effect is used", e.tag));
-                }
+                let c = e.count.clone();
+                e.count = e.def(format!("(bvadd {c} (ite {r} (_ bv1 32) (_ bv0 32)))"), 32);
             }
             e.vals.insert(i, v);
         }
@@ -715,7 +782,7 @@ fn eval(e: &mut Enc, i: u32, always_block: bool, discards: bool) -> Result<Val, 
             let t = match w {
                 32 => t.to_string(),
                 w if w < 32 => format!("((_ zero_extend {}) {t})", 32 - w),
-                w => format!("((_ extract 31 0) {t})"),
+                _ => format!("((_ extract 31 0) {t})"),
             };
             if w > 32 {
                 return Err("gep index wider than 32 bits".into());
@@ -724,7 +791,15 @@ fn eval(e: &mut Enc, i: u32, always_block: bool, discards: bool) -> Result<Val, 
         }
         Op::Load(ptr) => {
             let Val::P(g, at) = e.get(*ptr)? else { return Err("load of a non-table".into()) };
-            let Some(init) = e.m.globals[g as usize].init else { return Err("load from memory".into()) };
+            let Some(init) = e.m.globals[g as usize].init else {
+                // group-shared memory: what the group left there, by place and by
+                // how many effects this thread has made
+                let mut a = e.place(*ptr)?;
+                a.push((e.count.clone(), 32));
+                let w = e.width(inst.ty)?;
+                let r = e.uf("groupshared.load", &a, w);
+                return Ok(Val::S(e.def(r, w), w));
+            };
             let (_, k) = e.m.consts[init as usize].clone();
             let elems = match k {
                 Const::Aggregate(xs) => xs,
@@ -743,6 +818,26 @@ fn eval(e: &mut Enc, i: u32, always_block: bool, discards: bool) -> Result<Val, 
             }
             Val::S(e.def(acc, w), w)
         }
+        Op::Store(ptr, v) => {
+            let mut a = e.place(*ptr)?;
+            let v = e.get(*v)?;
+            e.flat(&v, &mut a);
+            e.effect("groupshared.store", &a, inst.ty)?
+        }
+        Op::AtomicRmw(op, ptr, v) => {
+            let mut a = e.place(*ptr)?;
+            let v = e.get(*v)?;
+            e.flat(&v, &mut a);
+            e.effect(&format!("groupshared.atomic.{op:?}"), &a, inst.ty)?
+        }
+        Op::CmpXchg(ptr, x, y) => {
+            let mut a = e.place(*ptr)?;
+            for v in [*x, *y] {
+                let v = e.get(v)?;
+                e.flat(&v, &mut a);
+            }
+            e.effect("groupshared.cmpxchg", &a, inst.ty)?
+        }
         Op::Phi(_) => return Err("phi in a block body".into()),
         other => return Err(format!("{} {other:?}", e.tag)),
     })
@@ -758,34 +853,8 @@ fn select(e: &mut Enc, c: &str, a: &Val, b: &Val) -> Result<Val, String> {
     }
 }
 
-fn uses(m: &Module, i: u32) -> bool {
-    let me = V::Inst(i);
-    m.insts.iter().any(|inst| match &inst.op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) => *a == me || *b == me,
-        Op::Cast(_, a) | Op::Extract(a, _) | Op::Load(a) => *a == me,
-        Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => *a == me || *b == me || *c == me,
-        Op::Call(_, xs) => xs.contains(&me),
-        Op::Phi(xs) => xs.iter().any(|(v, _)| *v == me),
-        Op::Gep(_, a, xs) => *a == me || xs.contains(&me),
-        Op::Store(a, b) | Op::AtomicRmw(_, a, b) => *a == me || *b == me,
-    }) || m.blocks.iter().any(|b| matches!(b.term, Some(Term::CondBr(c, _, _)) if c == me))
-}
-
 fn size(m: &Module) -> usize {
     m.insts.len()
-}
-
-fn writes_memory(m: &Module) -> bool {
-    m.funcs.iter().any(|f| {
-        let n = f.name.as_str();
-        ["dx.op.bufferStore", "dx.op.rawBufferStore", "dx.op.textureStore", "dx.op.atomic", "dx.op.textureStoreSample"]
-            .iter()
-            .any(|p| n.starts_with(p))
-    })
-}
-
-fn reads_memory(m: &Module) -> bool {
-    m.funcs.iter().any(|f| effect(f) == Effect::Reads)
 }
 
 /// The SMT-LIB 2 query whose `unsat` proves `x` does what `r` does, under `den`.
@@ -794,20 +863,13 @@ pub(crate) fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, Strin
         return Err(format!("{} instructions", size(r) + size(x)));
     }
     for (tag, m) in [("reference", r), ("candidate", x)] {
-        if writes_memory(m) && reads_memory(m) {
-            return Err(format!("{tag} reads and writes resource memory"));
-        }
-        if m.globals.iter().any(|g| g.init.is_none()) {
-            return Err(format!("{tag} has group-shared memory"));
-        }
-        if m.insts.iter().any(|i| matches!(i.op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..))) {
-            return Err(format!("{tag} stores to memory"));
-        }
+        let _ = (tag, m);
     }
-    let mut out = String::from("(set-logic ALL)\n");
+    let mut out = String::from("(set-logic QF_FPBV)\n");
     let mut ufs = HashMap::new();
     let mut fresh = 0;
     let mut undefs = Vec::new();
+    let mut memo = HashMap::new();
     let mut sides = Vec::new();
     for (tag, m) in [("reference", r), ("candidate", x)] {
         let mut e = Enc {
@@ -819,6 +881,8 @@ pub(crate) fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, Strin
             fresh: &mut fresh,
             undefs: &mut undefs,
             undef_at: 0,
+            count: "(_ bv0 32)".to_string(),
+            memo: &mut memo,
             vals: HashMap::new(),
             events: Vec::new(),
             lanes: Vec::new(),
@@ -897,12 +961,16 @@ pub(crate) fn prove(r: &Module, x: &Module, den: Denorm, timeout_ms: u64) -> Smt
 /// Runs one SMT-LIB 2 query; `unsat` is [`Smt::Equal`].
 pub fn solve(q: &str, timeout_ms: u64) -> Smt {
     use std::io::Write;
+    if let Ok(dir) = std::env::var("LARP_SMT_DUMP") {
+        let n = q.len() as u64 ^ q.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b)));
+        let _ = std::fs::write(format!("{dir}/{n:016x}.smt2"), q);
+    }
     let prog = std::env::var("LARP_SMT").unwrap_or_else(|_| "z3".into());
     let child = std::process::Command::new(&prog)
-        .args(["-in", "-smt2", &format!("-t:{timeout_ms}")])
+        .args(["-in", "-smt2", &format!("-t:{timeout_ms}"), "-memory:2048"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .spawn();
     let mut child = match child {
         Ok(c) => c,
@@ -911,7 +979,31 @@ pub fn solve(q: &str, timeout_ms: u64) -> Smt {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(q.as_bytes());
     }
-    let Ok(out) = child.wait_with_output() else { return Smt::Unknown("solver died".into()) };
+    // z3's own limit is soft: past it (and a grace second) the solver is
+    // killed, and a killed or crashed solver is no answer, never a proof
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms + 1000);
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(o) = stdout.as_mut() {
+            let _ = std::io::Read::read_to_string(o, &mut s);
+        }
+        s
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Smt::Unknown("solver killed at the time limit".into());
+            }
+        }
+    }
+    let text = reader.join().unwrap_or_default();
+    let out = std::process::Output { status: child.wait().unwrap_or_else(|_| std::process::ExitStatus::default()), stdout: text.into_bytes(), stderr: Vec::new() };
     let text = String::from_utf8_lossy(&out.stdout);
     match text.lines().next().unwrap_or("").trim() {
         "unsat" => Smt::Equal,
@@ -1103,10 +1195,11 @@ pub(crate) fn region_query(r: &Module, x: &Module, regions: &[Region], den: Deno
             }
         }
     }
-    let mut out = String::from("(set-logic ALL)\n");
+    let mut out = String::from("(set-logic QF_FPBV)\n");
     let mut ufs = HashMap::new();
     let mut fresh = 0;
     let mut undefs = Vec::new();
+    let mut memo = HashMap::new();
     let mut ok = Vec::new();
     for (g, (sr, sx)) in regions.iter().zip(&sets) {
         let mut leaves = Vec::new();
@@ -1128,6 +1221,8 @@ pub(crate) fn region_query(r: &Module, x: &Module, regions: &[Region], den: Deno
                 fresh: &mut fresh,
                 undefs: &mut undefs,
                 undef_at: 0,
+                count: "(_ bv0 32)".to_string(),
+                memo: &mut memo,
                 vals: HashMap::new(),
                 events: Vec::new(),
                 lanes: Vec::new(),
