@@ -1132,6 +1132,7 @@ impl VkDevice {
             descriptor_sizes: (desc_sizes[0].max(desc_sizes[1]).max(desc_sizes[2]) as u32, desc_sizes[3] as u32),
             sparse_granule,
             sparse_buffers,
+            sparse_unbound_zero: sparse_buffers && props.sparse_properties.residency_non_resident_strict == vk::TRUE,
             mesh_shaders: mesh,
             shader_objects: shader_object,
             subgroup_sizes: (sg_props.min_subgroup_size, sg_props.max_subgroup_size),

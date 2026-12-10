@@ -595,6 +595,7 @@ impl D3d12Device {
                 ),
                 sparse_granule: 65536,
                 sparse_buffers: o.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_1.0,
+                sparse_unbound_zero: o.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_2.0,
                 mesh_shaders: o7.MeshShaderTier.0 >= D3D12_MESH_SHADER_TIER_1.0,
                 shader_objects: false,
                 subgroup_sizes: (o1.WaveLaneCountMin, o1.WaveLaneCountMax),
