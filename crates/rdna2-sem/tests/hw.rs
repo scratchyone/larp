@@ -24,6 +24,9 @@ struct Row {
     gpu: String,
     asm: String,
     reference: String,
+    regs: String,
+    code: String,
+    dst: String,
 }
 
 fn hex(s: &str) -> Option<u128> {
@@ -65,6 +68,9 @@ fn load() -> Vec<Row> {
                 gpu: get("gpu").into(),
                 asm: get("asm").into(),
                 reference: get("ref").into(),
+                regs: cols.iter().position(|c| *c == "regs").map(|i| f.get(i).copied().unwrap_or("")).unwrap_or("").into(),
+                code: cols.iter().position(|c| *c == "code").map(|i| f.get(i).copied().unwrap_or("")).unwrap_or("").into(),
+                dst: cols.iter().position(|c| *c == "dst").map(|i| f.get(i).copied().unwrap_or("")).unwrap_or("").into(),
             });
         }
     }
@@ -112,7 +118,11 @@ struct Tally {
 fn hardware_vectors() {
     let rows = load();
     assert!(!rows.is_empty(), "no vectors under tests/hw");
-    let registry: HashMap<&'static str, Op> = ops::all().into_iter().map(|o| (o.name, o)).collect();
+    let registry: HashMap<&'static str, Op> = rows
+        .iter()
+        .filter_map(|r| rdna2_sem::wave::find_op(&r.op))
+        .map(|o| (o.name, o.clone()))
+        .collect();
     let known = known();
     let mut tally: BTreeMap<String, Tally> = BTreeMap::new();
     let mut failures = Vec::new();
@@ -173,4 +183,134 @@ fn hardware_vectors() {
         println!("DISAGREE {f}");
     }
     assert!(failures.is_empty(), "{} hardware rows disagree with the concrete reading", failures.len());
+}
+
+fn reg_code(name: &str) -> Option<(char, usize)> {
+    match name {
+        "vcc_lo" => Some(('s', 106)),
+        "vcc_hi" => Some(('s', 107)),
+        "m0" => Some(('s', 124)),
+        "exec_lo" => Some(('s', 126)),
+        "exec_hi" => Some(('s', 127)),
+        _ => {
+            let (k, n) = name.split_at(1);
+            let k = k.chars().next()?;
+            (k == 'v' || k == 's').then(|| n.parse().ok().map(|n| (k, n)))?
+        }
+    }
+}
+
+/// Every row that carries its instruction's machine code runs as that one instruction through `wave::step` on
+/// lane 0 of a wave32 (EXEC = lane 0 for vector ops), modifiers and all, and the measured destination word (or
+/// lane bit, or SCC) must come out. This is where the modifier rows (clamp, omod, neg/abs, op_sel, SDWA) are checked.
+/// Ops defined around an uninterpreted function (transcendentals) are compared against the default concrete
+/// model and reported as `uf~`, never failed.
+#[test]
+fn hardware_vectors_step() {
+    use larp_shader::gfx10;
+    use rdna2_sem::wave::{self, Wave};
+    let rows = load();
+    let known = known();
+    let mut tally: BTreeMap<String, [usize; 6]> = BTreeMap::new();
+    let mut why: BTreeMap<String, usize> = BTreeMap::new();
+    let mut failures = Vec::new();
+    let mut uf = 0usize;
+    for r in rows.iter().filter(|r| !r.code.is_empty() && !r.dst.is_empty()) {
+        let t = tally.entry(r.op.clone()).or_default();
+        let op = wave::find_op(&r.op);
+        let float = op.map_or(true, |o| o.src.iter().chain(o.dst.iter()).any(|t| t.is_float()));
+        let mode = match r.mode {
+            Some(m) => m,
+            None if !float => 0x1C0,
+            None => {
+                t[4] += 1;
+                continue;
+            }
+        };
+        let mut w: Wave<C> = Wave::new(32, 256, mode);
+        let salu = r.op.starts_with("s_");
+        if !salu {
+            w.set_exec(&C::new(32, 1));
+        }
+        for kv in r.regs.split(';').filter(|s| !s.is_empty()) {
+            let (k, v) = kv.split_once('=').unwrap();
+            let v = hex(v).unwrap();
+            if k == "scc" {
+                w.scc = C::new(1, v & 1);
+                continue;
+            }
+            if !salu && k.starts_with("exec") {
+                continue;
+            }
+            match reg_code(k) {
+                Some(('v', n)) => w.set_v(n, 0, C::u32(v as u32)).unwrap(),
+                Some(('s', n)) => w.sgpr[n] = C::u32(v as u32),
+                _ => panic!("{}: register {k}", r.reference),
+            }
+        }
+        let mut bytes: Vec<u8> = r.code.split(',').flat_map(|x| u32::from_str_radix(x, 16).unwrap().to_le_bytes()).collect();
+        bytes.extend(0xbf81_0000u32.to_le_bytes());
+        let inst = match gfx10::decode(&bytes) {
+            Ok(v) if !v.is_empty() => v.into_iter().next().unwrap(),
+            _ => {
+                *why.entry("decode".into()).or_default() += 1;
+                t[5] += 1;
+                continue;
+            }
+        };
+        if let Err(e) = wave::step(&mut w, &inst) {
+            let key = e.0.split(':').next().unwrap_or("").chars().take(60).collect::<String>();
+            *why.entry(key).or_default() += 1;
+            t[5] += 1;
+            continue;
+        }
+        let read = |name: &str| -> u128 {
+            if name == "scc" {
+                return w.scc.v;
+            }
+            let parts: Vec<&str> = name.split(':').collect();
+            let one = |p: &str| match reg_code(p) {
+                Some(('v', n)) => w.vu(n, 0) as u128,
+                Some(('s', n)) => w.su(n as u8) as u128,
+                _ => panic!("dst {p}"),
+            };
+            parts.iter().enumerate().map(|(i, p)| one(p) << (32 * i)).sum()
+        };
+        t[0] += 1;
+        let got = read(&r.dst);
+        let (got, want) = match (r.d, r.sd) {
+            (Some(d), _) => (got, d),
+            (None, Some(sd)) => (if r.dst == "scc" { got } else { got & 1 }, sd),
+            _ => continue,
+        };
+        if got == want {
+            t[1] += 1;
+        } else if op.is_some_and(|o| matches!(o.def, Def::Uf(_))) {
+            t[3] += 1;
+            uf += 1;
+        } else if known.contains_key(&r.reference) {
+            t[3] += 1;
+        } else {
+            t[2] += 1;
+            failures.push(format!("{} [{}] mode {:x?} regs {}: got {:#x}, measured {:#x} ({}; {})", r.op, r.asm, r.mode, r.regs, got, want, r.gpu, r.reference));
+        }
+    }
+    println!("{:<24} {:>6} {:>6} {:>6} {:>5} {:>6} {:>6}", "op", "ran", "agree", "differ", "known/uf~", "mode?", "unsup");
+    for (name, t) in &tally {
+        println!("{:<24} {:>6} {:>6} {:>6} {:>5} {:>6} {:>6}", name, t[0], t[1], t[2], t[3], t[4], t[5]);
+    }
+    for (k, n) in &why {
+        println!("UNSUPPORTED {n} {k}");
+    }
+    for f in &failures {
+        println!("DISAGREE {f}");
+    }
+    let total: [usize; 6] = tally.values().fold([0; 6], |mut a, t| {
+        for i in 0..6 {
+            a[i] += t[i];
+        }
+        a
+    });
+    println!("TOTAL ran {} agree {} differ {} known {} uf~ {} mode? {} unsupported {}", total[0], total[1], total[2], total[3] - uf, uf, total[4], total[5]);
+    assert!(failures.is_empty(), "{} hardware rows disagree with wave::step", failures.len());
 }
