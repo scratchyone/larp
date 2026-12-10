@@ -15077,6 +15077,9 @@ impl<'a> Lower<'a> {
                         // two texels beside the first one's place, so a
                         // meshlet three or four texels wide was tested
                         // against a quarter of what it covers.
+                        // The level is kept within the view's levels: past the last,
+                        // the console reads the last (a level the view lacks has no
+                        // texels: every read returned 0).
                         // shortcut: the level is rounded to a whole one and
                         // coordinates past the edge are clamped, whatever
                         // the sampler says.
@@ -15084,15 +15087,24 @@ impl<'a> Lower<'a> {
                         let lod = to_float(self, lod);
                         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
                         let zero = self.s.m.f32(0);
+                        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                        let level0 = self.s.m.i32(0);
+                        let d0 = self
+                            .s
+                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, level0]);
+                        let levels = self.s.m.extract(c, d0, 3);
+                        let levels = self.s.m.cast(c, Cast::UiToFp, levels, f32t);
+                        let one = self.s.m.f32(1.0f32.to_bits());
+                        let last_level = self.s.m.bin(c, Bin::Sub, levels, one);
                         let lod = self.binary(35, lod, zero); // maximum
                         let lod = self.unary(26, lod); // round to nearest
+                        let lod = self.binary(36, lod, last_level); // minimum
+                        let lod = self.binary(35, lod, zero); // maximum (a view without levels)
                         let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
-                        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                         let d = self
                             .s
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
                         let half = self.s.m.f32(0.5f32.to_bits());
-                        let one = self.s.m.f32(1.0f32.to_bits());
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
                         for k in 0..2 {
                             let n = self.s.m.extract(c, d, k as u32);
