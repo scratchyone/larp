@@ -104,6 +104,12 @@ pub const MVFG_CS: [ShaderCode<'static>; 8] = [
     ShaderCode { dxil: include_bytes!("../shaders/mvfg_7_cs.dxbc"), spirv: include_bytes!("../shaders/mvfg_7_cs.spv") },
 ];
 
+/// `uicolour.rs` `MERGE_SOURCE`: t0, t1, raw t2, u0, 32 push bytes.
+pub const UICOLOUR_MERGE_CS: ShaderCode<'static> = ShaderCode {
+    dxil: include_bytes!("../shaders/uicolour_merge_cs.dxbc"),
+    spirv: include_bytes!("../shaders/uicolour_merge_cs.spv"),
+};
+
 #[cfg(test)]
 mod tests {
     #[test]

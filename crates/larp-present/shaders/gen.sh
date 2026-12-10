@@ -21,6 +21,7 @@ PASSES="
 planes_vs         planes.rs    SOURCE         corner  vs_5_1 0    0    0        96
 planes_ps         planes.rs    SOURCE         texel   ps_5_1 2    0    1        96
 uicolour_cs       uicolour.rs  SOURCE         main    cs_5_1 3    1    0        16
+uicolour_merge_cs uicolour.rs  MERGE_SOURCE   main    cs_5_1 3    1    0        32
 overlay_vs        overlay.rs   SOURCE         corner  vs_5_1 2    0    0        48
 overlay_ps        overlay.rs   SOURCE         shade   ps_5_1 2    0    0        48
 nis_sdr_cs        sharpen.rs   nis:0          main    cs_5_1 1    1    1        112
