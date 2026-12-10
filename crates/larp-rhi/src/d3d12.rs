@@ -1024,6 +1024,108 @@ impl Device for D3d12Device {
         Ok(())
     }
 
+    fn texture_tiles(&self, desc: &TextureDesc) -> Option<TileShape> {
+        let ok = match desc.dim {
+            TextureDim::D2 => self.caps.sparse_textures.0,
+            TextureDim::D3 => self.caps.sparse_textures.1,
+        };
+        if !ok {
+            return None;
+        }
+        let mut probe: Option<ID3D12Resource> = None;
+        unsafe {
+            self.device
+                .CreateReservedResource(&texture_desc(desc, true), D3D12_RESOURCE_STATE_COMMON, None, &mut probe)
+                .ok()?;
+        }
+        let probe = probe?;
+        let (tiles, packed, shape) = d3d12_tiling(&self.device, &probe);
+        let per_layer = (tiles as u64 / layers(desc).max(1) as u64) * 65536;
+        Some(TileShape {
+            tile: [shape.WidthInTexels, shape.HeightInTexels, shape.DepthInTexels],
+            tile_bytes: 65536,
+            standard_mips: packed.NumStandardMips as u32,
+            tail_offset: packed.StartTileIndexInOverallResource as u64 * 65536,
+            tail_bytes: packed.NumTilesForPackedMips as u64 * 65536,
+            tail_per_layer: packed.NumPackedMips > 0 && layers(desc) > 1,
+            tail_stride: per_layer,
+        })
+    }
+
+    fn bind_sparse_texture(
+        &self,
+        queue: QueueKind,
+        texture: &Texture,
+        binds: &[TextureSparseBind<'_, Heap>],
+        tail: &[TailBind<'_, Heap>],
+        waits: &[(&Timeline, u64)],
+        signals: &[(&Timeline, u64)],
+    ) -> Result<()> {
+        const TILE: u64 = 65536;
+        let shape = self.texture_tiles(&texture.desc).ok_or_else(|| anyhow!("texture is not reservable"))?;
+        let q = &self.queues[queue as usize];
+        let mips = texture.desc.mips;
+        let map = |coord: D3D12_TILED_RESOURCE_COORDINATE, size: D3D12_TILE_REGION_SIZE, memory: Option<(&Heap, u64)>| unsafe {
+            let n = size.NumTiles;
+            match memory {
+                Some((h, off)) => {
+                    if off % TILE != 0 {
+                        return Err(anyhow!("heap offset {off:#x} not on a 64 KiB tile"));
+                    }
+                    let flags = [D3D12_TILE_RANGE_FLAG_NONE];
+                    let starts = [(off / TILE) as u32];
+                    q.UpdateTileMappings(&texture.raw, 1, Some(&coord), Some(&size), &h.raw, 1, Some(flags.as_ptr()), Some(starts.as_ptr()), Some([n].as_ptr()), D3D12_TILE_MAPPING_FLAG_NONE);
+                }
+                None => {
+                    let flags = [D3D12_TILE_RANGE_FLAG_NULL];
+                    q.UpdateTileMappings(&texture.raw, 1, Some(&coord), Some(&size), None, 1, Some(flags.as_ptr()), None, Some([n].as_ptr()), D3D12_TILE_MAPPING_FLAG_NONE);
+                }
+            }
+            Ok(())
+        };
+        unsafe {
+            for (t, v) in waits {
+                q.Wait(&t.raw, *v)?;
+            }
+        }
+        for b in binds {
+            let coord = D3D12_TILED_RESOURCE_COORDINATE { X: b.at[0], Y: b.at[1], Z: b.at[2], Subresource: b.mip + b.layer * mips };
+            let size = D3D12_TILE_REGION_SIZE {
+                NumTiles: b.size[0] * b.size[1] * b.size[2],
+                UseBox: true.into(),
+                Width: b.size[0],
+                Height: b.size[1] as u16,
+                Depth: b.size[2] as u16,
+            };
+            map(coord, size, b.memory)?;
+        }
+        for t in tail {
+            if t.offset < shape.tail_offset || t.offset % TILE != 0 || t.size % TILE != 0 {
+                bail!("tail bind {:#x}+{:#x} not in the packed tail on 64 KiB tiles", t.offset, t.size);
+            }
+            let rel = t.offset - shape.tail_offset;
+            let (layer, within) = if shape.tail_per_layer && shape.tail_stride > 0 {
+                (rel / shape.tail_stride, rel % shape.tail_stride)
+            } else {
+                (0, rel)
+            };
+            let coord = D3D12_TILED_RESOURCE_COORDINATE {
+                X: (within / TILE) as u32,
+                Y: 0,
+                Z: 0,
+                Subresource: shape.standard_mips + layer as u32 * mips,
+            };
+            let size = D3D12_TILE_REGION_SIZE { NumTiles: (t.size / TILE) as u32, UseBox: false.into(), Width: 0, Height: 0, Depth: 0 };
+            map(coord, size, t.memory)?;
+        }
+        unsafe {
+            for (t, v) in signals {
+                q.Signal(&t.raw, *v)?;
+            }
+        }
+        Ok(())
+    }
+
     fn bind_sparse(
         &self,
         queue: QueueKind,
@@ -1675,4 +1777,17 @@ impl CommandList<D3d12Device> for List {
     fn end_marker(&mut self) {
         unsafe { self.list.EndEvent() };
     }
+}
+
+/// `GetResourceTiling` of a reserved resource: its tiles, packed mips and
+/// standard tile shape.
+fn d3d12_tiling(device: &ID3D12Device, resource: &ID3D12Resource) -> (u32, D3D12_PACKED_MIP_INFO, D3D12_TILE_SHAPE) {
+    let mut tiles = 0u32;
+    let mut packed = D3D12_PACKED_MIP_INFO::default();
+    let mut shape = D3D12_TILE_SHAPE::default();
+    let mut count = 0u32;
+    unsafe {
+        device.GetResourceTiling(resource, Some(&mut tiles), Some(&mut packed), Some(&mut shape), Some(&mut count), 0, std::ptr::null_mut());
+    }
+    (tiles, packed, shape)
 }
