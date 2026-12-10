@@ -170,6 +170,13 @@ enum Command {
     Config,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
+    /// List every pipeline the title created in earlier runs, from a
+    /// cache's pipeline catalog, with the variants larp can make of each at
+    /// a draw (tab-separated, one line each, then a line of totals).
+    PipelineCensus {
+        /// The cache's `pipelines` folder (holding `created-pipelines.bin`).
+        dir: PathBuf,
+    },
     /// Report startup timings from the latest play.log without starting the game.
     StartupReport {
         /// Use a specific log instead of looking in the usual logs folders.
@@ -341,6 +348,13 @@ fn run_cli_code() -> Result<i32> {
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         Command::StartupReport { log } => startup_report::run(log),
+        Command::PipelineCensus { dir } => {
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            larp_gpu::pipeline::census(&dir, &mut out)?;
+            std::io::Write::flush(&mut out)?;
+            Ok(())
+        }
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             if remove {

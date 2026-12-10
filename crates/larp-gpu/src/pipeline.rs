@@ -100,6 +100,12 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 /// kept and the bytes of their host code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// One line per creation in the pipeline catalog at `dir` (a cache's
+/// `pipelines` folder): see `created::census`.
+pub fn census(dir: &std::path::Path, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    created::census(dir, out)
+}
+
 /// What the shader table keeps in memory: containers and their bytes,
 /// translations and their bytes.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]

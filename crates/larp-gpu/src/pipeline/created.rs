@@ -1086,6 +1086,73 @@ pub(crate) fn read_listed(
     Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints, without_shader })
 }
 
+/// Writes one tab-separated line per creation listed in `dir`, in file
+/// order (`larp pipeline-census`): its key, its kind and shaders, the key of
+/// its graphics state, and which pipelines of its own larp can be asked for
+/// at a draw: its quad mask variant (by key, with whether its state is of the
+/// kind every one seen so far was, and whether a draw of an earlier run asked
+/// for it) and its "under" variant. Then a `#` line of totals, with the
+/// listed quad mask variants and drawn pipelines that name no creation.
+pub(crate) fn census(dir: &Path, out: &mut dyn Write) -> io::Result<()> {
+    let list = std::fs::read(dir.join(FILE))?;
+    let quads = try_read_key_file(dir, QUADS_FILE)?;
+    let drawn = drawn_index(&read_or_empty(&dir.join(DRAWN_FILE))?).0;
+    let mut states = GraphicsStates::default();
+    let (mut keys, mut quad_keys) = (HashSet::new(), HashSet::new());
+    let mut written = Ok(());
+    writeln!(
+        out,
+        "n\tkey\tkind\tshaders\tstate\ttopology\tsamples\tdepth_format\ttargets\tquad_key\tquad_usual\tquad_asked\tunder\tdrawn"
+    )?;
+    let mut n = 0usize;
+    visit_listed(&list, |listed| {
+        let (graphics, described) = listed.graphics_cached(&mut states);
+        let key = listed.key_with(described);
+        let stages = listed.shaders().iter().map(|&(stage, hash)| format!("{stage}:{hash:016x}"));
+        let shaders = stages.collect::<Vec<_>>().join(",");
+        let kind = if listed.shaders().iter().any(|&(s, _)| s == "compute") {
+            "compute"
+        } else if listed.shaders().iter().any(|&(s, _)| s == "mesh") {
+            "mesh"
+        } else {
+            "graphics"
+        };
+        let row = match graphics.as_deref() {
+            Some(g) => {
+                let quad = super::make::quad_key(&key);
+                let asked = quads.contains(&quad);
+                quad_keys.insert(quad.clone());
+                format!(
+                    "{}\t{}\t{}\t{}\t{}\t{quad}\t{}\t{asked}\t{}",
+                    &blake3::hash(described.as_bytes()).to_hex()[..16],
+                    g.topology.0,
+                    g.samples_count(),
+                    g.depth_format_raw(),
+                    g.targets.NumRenderTargets,
+                    g.takes_quad_mask(),
+                    g.under_variant(crate::uicolour::UNDER_FORMAT).is_some(),
+                )
+            }
+            None => "-\t-\t-\t-\t-\t-\t-\t-\t-".to_owned(),
+        };
+        if written.is_ok() {
+            written = writeln!(out, "{n}\t{key}\t{kind}\t{shaders}\t{row}\t{}", drawn.contains(&key));
+        }
+        keys.insert(key);
+        n += 1;
+    });
+    written?;
+    let quads_unlisted = quads.iter().filter(|q| !quad_keys.contains(*q)).count();
+    let drawn_unlisted = drawn.iter().filter(|d| !keys.contains(*d)).count();
+    writeln!(
+        out,
+        "# records={n} distinct_keys={} quad_listed={} quad_without_creation={quads_unlisted} drawn_listed={} drawn_without_creation={drawn_unlisted}",
+        keys.len(),
+        quads.len(),
+        drawn.len(),
+    )
+}
+
 #[cfg(test)]
 fn parse(bytes: &[u8]) -> (Vec<Listed<'_>>, u64) {
     let mut records = Vec::new();

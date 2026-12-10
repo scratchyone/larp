@@ -221,6 +221,16 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
     }
 
+    /// Its sample count (census).
+    pub(crate) fn samples_count(&self) -> u32 {
+        self.samples.Count
+    }
+
+    /// Its depth format as the host has it (census).
+    pub(crate) fn depth_format_raw(&self) -> i32 {
+        self.depth_format.0
+    }
+
     /// Whether `mask` (from `State::set_quad_mask`) leaves out some — but not
     /// all — pixels of the 2x2 quad relative to this pipeline's sample count
     /// and sample mask, matching `draw::State::quad_class_of` before the host
