@@ -305,7 +305,7 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::super::super::interp::{Record, check_dominance, run};
-    use super::super::super::{Attr, Bin, Module, Op, Term, TypeDef, V, pred};
+    use super::super::super::{Attr, Bin, Cast, Module, Op, Term, TypeDef, V, pred};
     use super::super::{DEAD, FOLD, LIVE_RANGE, MS_PS_REMAT, REUSE};
 
     /// The calls to `name` in block `b`.
@@ -441,6 +441,49 @@ mod tests {
             "calls with an effect keep their order"
         );
         assert_eq!(m.max_live_for_tests(), peak - 2);
+        assert_eq!(before, runs(&m));
+        m.write();
+    }
+
+    /// A value still used in its own block after the leaf it is made of
+    /// dies there is not made again below with that leaf kept live: the
+    /// leaf would live beside the value, not in its place.
+    #[test]
+    fn no_leaf_kept_live_beside_a_value_its_block_still_reads() {
+        let mut m = Module::default();
+        let i32t = m.ty(TypeDef::Int(32));
+        let f32t = m.ty(TypeDef::Float);
+        let voidt = m.ty(TypeDef::Void);
+        let src_i_ty = m.ty(TypeDef::Func(i32t, vec![i32t]));
+        let src_i = m.function("src_i", src_i_ty, Some(Attr::ReadOnly), false);
+        let src_f_ty = m.ty(TypeDef::Func(f32t, vec![i32t]));
+        let src_f = m.function("src_f", src_f_ty, Some(Attr::ReadOnly), false);
+        let sink_ty = m.ty(TypeDef::Func(voidt, vec![f32t, f32t, f32t]));
+        let sink = m.function("sink3", sink_ty, None, false);
+        let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+        m.function("main", main_ty, None, true);
+        let (b0, b1) = (m.new_block(), m.new_block());
+        let (k0, k2, k3, k4) = (m.i32(0), m.i32(2), m.i32(3), m.i32(4));
+        let l = m.call(b0, src_i, vec![k0]);
+        let f = m.cast(b0, Cast::Bitcast, l, f32t);
+        let t0 = m.call(b0, src_f, vec![k2]);
+        let t1 = m.call(b0, src_f, vec![k3]);
+        let t2 = m.call(b0, src_f, vec![k4]);
+        m.call(b0, sink, vec![t0, t1, t2]);
+        m.call(b0, sink, vec![f, f, f]);
+        m.terminate(b0, Term::Br(b1));
+        m.call(b1, sink, vec![f, f, f]);
+        m.terminate(b1, Term::Ret);
+        let before = runs(&m);
+        let peak = m.max_live_for_tests();
+        m.optimise(LIVE_RANGE);
+        check_dominance(&m).unwrap();
+        assert!(m.max_live_for_tests() <= peak);
+        assert_eq!(
+            m.blocks[b1].body.len(),
+            1,
+            "the float is not made again below"
+        );
         assert_eq!(before, runs(&m));
         m.write();
     }

@@ -384,6 +384,35 @@ impl Module {
                 if wide && extended.is_some_and(|o| self.value_weight(o) > self.value_weight(v)) {
                     continue;
                 }
+                // `v` stays live in its own block up to its last use there,
+                // and the leaf now lives to the block's end: only where the
+                // leaf was live past that use already is the leaf in `v`'s
+                // place rather than beside it.
+                if wide && let Some(o) = extended {
+                    let body = &self.blocks[d].body;
+                    let reads = |id: u32, x: u32| {
+                        let mut r = false;
+                        for_each_operand(&self.insts[id as usize].op, |y| r |= y == V::Inst(x));
+                        r
+                    };
+                    let term_reads = |x: u32| matches!(self.blocks[d].term, Some(Term::CondBr(c, _, _)) if c == V::Inst(x));
+                    let last = |x: u32| {
+                        if live_out[d].get(x) || term_reads(x) {
+                            Some(body.len())
+                        } else {
+                            body.iter().rposition(|&id| reads(id, x))
+                        }
+                    };
+                    // `v`'s own uses in its block (it is live out of it no more).
+                    let v_last = if term_reads(v) {
+                        Some(body.len())
+                    } else {
+                        body.iter().rposition(|&id| reads(id, v))
+                    };
+                    if v_last.is_some_and(|vl| last(o).is_none_or(|ol| vl > ol)) {
+                        continue;
+                    }
+                }
                 // Made again in a loop `v` is not in, it runs each time
                 // round: only one operation that takes no register beyond
                 // what is live there anyway.
