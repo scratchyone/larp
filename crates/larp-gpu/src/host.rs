@@ -3412,6 +3412,7 @@ fn create() -> windows::core::Result<Host> {
         }
         let device = create_host_device()?;
         tracing::info!(runtime = %crate::pipeline::library::d3d12core_info(), "host device: D3D12Core runtime");
+        crate::workgraph::probe(&device);
         // Before anything else has a static sampler (`pipeline::samplers`):
         // their places in the driver's table are then the same in every run.
         crate::pipeline::samplers::prime(&device);
@@ -3917,6 +3918,8 @@ pub(crate) struct HostList {
     /// Global barriers recorded since the last GPU work command on this list,
     /// for back-to-back redundant barrier elision (`LARP_OPT_BARRIERS`).
     had_barriers: std::sync::atomic::AtomicBool,
+    /// The work graph planner's watch of the list (`LARP_OPT_WORK_GRAPHS`).
+    wg: crate::workgraph::Watch,
     last_globals: Mutex<Vec<crate::barriers::Global>>,
     /// The texts of the markers `note_op` and `note_program` set, in order
     /// (for device-removed data without marker texts), with the host GPU
@@ -8830,6 +8833,7 @@ impl Host {
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
                 had_barriers: std::sync::atomic::AtomicBool::new(false),
+                wg: crate::workgraph::Watch::default(),
                 last_globals: Mutex::default(),
                 notes: Mutex::default(),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
@@ -13712,6 +13716,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.wg.closed();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -13923,6 +13928,7 @@ impl HostList {
     #[inline]
     pub(crate) fn note_gpu_work(&self) {
         self.bump_inline();
+        self.wg.worked();
         if self.had_barriers.load(Ordering::Relaxed) {
             self.had_barriers.store(false, Ordering::Relaxed);
             self.last_globals.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -14172,6 +14178,7 @@ impl HostList {
         self.bump_inline();
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
+        self.wg.ordered();
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -14609,6 +14616,12 @@ impl HostList {
     pub(crate) fn noted_barrier(&self) {
         self.bump_inline();
         self.has_barrier.store(true, Ordering::Relaxed);
+        self.wg.ordered();
+    }
+
+    /// The list's watch for the work graph planner (`crate::workgraph`).
+    pub(crate) fn wg(&self) -> &crate::workgraph::Watch {
+        &self.wg
     }
 
     /// One more command of work or a barrier recorded on the list
@@ -17049,6 +17062,7 @@ impl Meter {
             );
         }
         late_line(frames);
+        crate::workgraph::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -22432,6 +22446,7 @@ pub(crate) mod pix_test_support {
             direct_deferred: Mutex::default(),
             joins: std::sync::atomic::AtomicBool::new(false),
             had_barriers: std::sync::atomic::AtomicBool::new(false),
+            wg: crate::workgraph::Watch::default(),
             last_globals: Mutex::default(),
             hdr_scene: std::sync::atomic::AtomicUsize::new(0),
             hdr_read: std::sync::atomic::AtomicUsize::new(0),

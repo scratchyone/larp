@@ -6057,6 +6057,7 @@ impl State {
                 return;
             }
             self.observe_rr_dispatch(p);
+            list.wg().dispatch(self.pipeline, [x, y, z]);
             self.sent.commit_staged(
                 list,
                 crate::host::BatchKind::Dispatch,
@@ -6065,6 +6066,7 @@ impl State {
                 &p.name,
                 [x, y, z, 0, 0],
             );
+            list.wg().dispatched();
             self.invalidate_vrs_image();
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -6086,6 +6088,7 @@ impl State {
         list.note_program(|| format!("dispatch {}", p.name));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        list.wg().dispatch(self.pipeline, [x, y, z]);
         match (&rays, p.group_base) {
             // SM 6.9 Shader Execution Reordering: the program's ray generation
             // build, in one DispatchRays whatever the groups (`crate::ser`).
@@ -6109,6 +6112,7 @@ impl State {
             (None, _) => unsafe { list.list.Dispatch(x, y, z) },
         }
         list.note_gpu_work();
+        list.wg().dispatched();
         self.invalidate_vrs_image();
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);

@@ -1643,6 +1643,7 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+    list.wg().ordered();
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }

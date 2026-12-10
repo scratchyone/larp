@@ -101,6 +101,7 @@ pub mod power;
 pub mod nvapi;
 mod indirect;
 pub mod list;
+pub mod workgraph;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
