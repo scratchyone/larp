@@ -274,6 +274,8 @@ fn synthetic() -> (Capture, Taken) {
                             w.add(&Work::mesh([7, 1, 1]));
                             w
                         },
+                        range: None,
+                        counters: None,
                     },
                     Stretch {
                         name: "copy: \"buffer\" region\\x".to_owned(),
