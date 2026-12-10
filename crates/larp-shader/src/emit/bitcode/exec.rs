@@ -124,6 +124,8 @@ pub struct HostModel {
     pub f32_tiny_before_rounding: bool,
     /// Out-of-range float-to-integer conversions saturate (D3D), else give 0.
     pub fp_to_int_saturates: bool,
+    /// `Saturate` of -0 gives +0 (else -0, which lies in [0, 1]).
+    pub saturate_zero_positive: bool,
 }
 
 impl HostModel {
@@ -139,6 +141,7 @@ impl HostModel {
         f32_to_f16: Rounding::NearestEven,
         f32_tiny_before_rounding: false,
         fp_to_int_saturates: true,
+        saturate_zero_positive: false,
     };
 }
 
@@ -821,7 +824,7 @@ impl Machine<'_> {
                 let x = self.fin(k, s(1));
                 let f = Self::to_f64(k, x);
                 let one = Self::round_to(k, 1.0);
-                Some(Val::S(if f.is_nan() { 0 } else if f <= 0.0 { if f == 0.0 { x } else { 0 } } else if f >= 1.0 { one } else { x }))
+                Some(Val::S(if f.is_nan() { 0 } else if f <= 0.0 { if f == 0.0 && !self.host.saturate_zero_positive { x } else { 0 } } else if f >= 1.0 { one } else { x }))
             }
             8..=11 => {
                 let k = arg_fk(self, 1).ok_or("float class op")?;
