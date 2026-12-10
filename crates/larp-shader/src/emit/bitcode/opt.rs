@@ -224,8 +224,16 @@ pub const MESH_COUNTS: u32 = 67_108_864;
 /// paths, and a page fault noted again under the same condition is noted
 /// once.
 pub const PAGES: u32 = 134_217_728;
-// Bits 28 (`ROOT_CBV`, opt-in) and 29 (`BARRIER_SCOPE`) are taken by shader
-// work landing next; a new pass takes bit 31.
+/// Not a pass over the module, and in neither [`MODULE`] nor [`ALL`]: the
+/// lowering reads a table's constant view at offsets its code fixes through
+/// a root constant buffer view (`b<SLOT_TABLE_CBVS + k>`, the view of
+/// [`crate::emit::HostShader::table_cbvs`] entry k) in place of raw loads of
+/// its bytes, so the host's driver can give them as constant operands. Opt-in
+/// (`LARP_OPT_ROOT_CBV=1`, [`crate::emit::shader_opt`]): the host binds the
+/// same bytes the raw loads read.
+pub const ROOT_CBV: u32 = 268_435_456;
+// Bit 29 (`BARRIER_SCOPE`) is taken by shader work landing next; a new
+// pass takes bit 31.
 /// [`FINITE_MUL`] facts beyond arithmetic: a depth comparison's result
 /// (`sampleCmp*`, channel 0) is in `[0.0, 1.0]` and never NaN, and
 /// `max(x, +0.0)` with its signed-zero fixup maps NaN, `-0.0` and `+0.0` in

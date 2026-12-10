@@ -1933,6 +1933,23 @@ impl<T> Picked<T> {
 }
 
 #[cfg(test)]
+mod table_cbv_tests {
+    #[test]
+    fn only_the_table_cbv_slots_name_entries() {
+        use larp_shader::emit::{SLOT_TABLE_CBVS, TABLE_CBVS_MOST};
+        assert_eq!(super::table_cbv_index(SLOT_TABLE_CBVS), Some(0));
+        assert_eq!(super::table_cbv_index(SLOT_TABLE_CBVS + TABLE_CBVS_MOST - 1), Some(usize::from(TABLE_CBVS_MOST) - 1));
+        assert_eq!(super::table_cbv_index(SLOT_TABLE_CBVS + TABLE_CBVS_MOST), None);
+        assert_eq!(super::table_cbv_index(SLOT_TABLE_CBVS - 1), None);
+        // The title's root parameters and the layer's own root view slots are none of them.
+        for slot in (0..64).chain([larp_shader::emit::SLOT_TABLES, larp_shader::emit::SLOT_SHIFTS, larp_shader::emit::SLOT_MEMORY, larp_shader::emit::SLOT_STRIDES]) {
+            assert_eq!(super::table_cbv_index(slot), None, "{slot}");
+        }
+        assert!(SLOT_TABLE_CBVS + TABLE_CBVS_MOST <= larp_shader::emit::sites::SLOT_RTAS);
+    }
+}
+
+#[cfg(test)]
 mod picked_same_tests {
     use super::Picked;
 
@@ -2261,6 +2278,24 @@ pub(crate) fn dispatched() -> u64 {
 /// (cut at their buffer's end).
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
+/// The root constant buffer views of tables' constants bound
+/// (`State::table_cbv`), by where their bytes were: in the heap view on 256
+/// bytes, placed by `table_constants` on 256 bytes, copied as a root view's
+/// for not lying on 256 bytes, and zeros (no table, no constant view or an
+/// empty one). Logged a frame at debug level (`crate::host`).
+pub(crate) static TABLE_CBVS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const TABLE_CBV_IN_PLACE: usize = 0;
+const TABLE_CBV_PLACED: usize = 1;
+const TABLE_CBV_COPIED: usize = 2;
+const TABLE_CBV_ZEROS: usize = 3;
+
+/// Which entry of `HostShader::table_cbvs` root CBV slot `slot` reads, if it
+/// is one of `larp_shader::emit::SLOT_TABLE_CBVS`'s.
+fn table_cbv_index(slot: u8) -> Option<usize> {
+    let k = slot.checked_sub(larp_shader::emit::SLOT_TABLE_CBVS)?;
+    (k < larp_shader::emit::TABLE_CBVS_MOST).then_some(usize::from(k))
+}
+
 fn root_view(list: &HostList, memo: &mut Memo, sent: &mut Sent, address: u64, size: u64) -> Option<u64> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
@@ -4759,6 +4794,19 @@ impl State {
                         }
                         continue;
                     }
+                    if !srv && let Some(k) = table_cbv_index(slot) {
+                        // Ours: the constants of a table's constant view the shader reads
+                        // through a root constant buffer view (`larp_shader::emit::SLOT_TABLE_CBVS`).
+                        let place = t.host.table_cbvs.get(k).copied();
+                        let gpu = place.and_then(|(table_slot, dword)| self.table_cbv(list, compute, table_slot, dword));
+                        let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
+                            once!("draw: dropped, its shader reads a table's constants through a root view no memory backs");
+                            return false;
+                        };
+                        // SAFETY: an open list; the address is in live memory on 256 bytes.
+                        unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                        continue;
+                    }
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
@@ -5769,7 +5817,7 @@ impl State {
         let mut base: Vec<(String, u64, Option<u64>, Host)> = Vec::new();
         for (views, what) in [(&stage.root_cbvs, "cbv"), (&stage.root_srvs, "srv"), (&stage.root_uavs, "uav")] {
             for &(slot, _) in views {
-                if slot >= larp_shader::emit::sites::SLOT_RTAS {
+                if slot >= larp_shader::emit::sites::SLOT_RTAS || table_cbv_index(slot).is_some() {
                     continue;
                 }
                 let name = format!("root{slot} {what}");
@@ -6238,7 +6286,7 @@ impl State {
             }
             for (views, what) in [(&stage.root_cbvs, "cbv"), (&stage.root_srvs, "srv"), (&stage.root_uavs, "uav (written)")] {
                 for &(slot, _) in views {
-                    if slot >= larp_shader::emit::sites::SLOT_RTAS {
+                    if slot >= larp_shader::emit::sites::SLOT_RTAS || table_cbv_index(slot).is_some() {
                         continue;
                     }
                     match self.roots_ref(compute).get(usize::from(slot)) {
@@ -6481,6 +6529,65 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// The card address of the constants of the constant view at dword
+    /// `dword` of the table of root parameter `slot`, for a root constant
+    /// buffer view of them (`larp_shader::emit::SLOT_TABLE_CBVS`): the bytes
+    /// the raw view of that entry's list word shows (`table_constants`), on
+    /// 256 bytes. In the fed heap on 256 bytes, the heap view's bytes where
+    /// they are; elsewhere where `table_constants` puts them, or a copy on
+    /// 256 bytes as a root view's (`root_view`). None (the caller binds
+    /// zeros, what the null slot shows) for no table, no constant view, or
+    /// an empty one.
+    fn table_cbv(&mut self, list: &HostList, compute: bool, slot: u8, dword: u32) -> Option<u64> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            TABLE_CBVS[TABLE_CBV_ZEROS].fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let Some(View::Constant(address, size)) = crate::descriptor::view(table + u64::from(dword / 8) * 32) else {
+            TABLE_CBVS[TABLE_CBV_ZEROS].fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        if address == 0 || size == 0 {
+            TABLE_CBVS[TABLE_CBV_ZEROS].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let host = heap.and_then(|h| h.host())?;
+        // In the fed heap, read in the heap view where it is (the list's own read of it asked
+        // for its refresh).
+        if crate::heapfeed::holds(address, u64::from(size))
+            && let Some(units) = host.heap_view(address, size)
+            && let Some((buffer, _, _)) = crate::heapfeed::card_buffer()
+        {
+            // SAFETY: a live buffer the feed holds for the run.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() } + u64::from(units) * 16;
+            if gpu.is_multiple_of(256) {
+                TABLE_CBVS[TABLE_CBV_IN_PLACE].fetch_add(1, Ordering::Relaxed);
+                return Some(gpu);
+            }
+        }
+        let gpu = match table_constants(list, host, &mut self.memo, &mut self.sent, address, size)? {
+            Constants::InHeap(units) => {
+                let (buffer, _, _) = crate::heapfeed::card_buffer()?;
+                // SAFETY: a live buffer the feed holds for the run.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() } + u64::from(units) * 16;
+                if gpu.is_multiple_of(256) {
+                    gpu
+                } else {
+                    TABLE_CBVS[TABLE_CBV_COPIED].fetch_add(1, Ordering::Relaxed);
+                    return root_view(list, &mut self.memo, &mut self.sent, address, u64::from(size));
+                }
+            }
+            // SAFETY: a live buffer the list holds.
+            Constants::At(buffer, offset) => unsafe { buffer.GetGPUVirtualAddress() } + offset,
+        };
+        TABLE_CBVS[TABLE_CBV_PLACED].fetch_add(1, Ordering::Relaxed);
+        Some(gpu)
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {

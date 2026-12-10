@@ -96,6 +96,17 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// of them.
 pub const SLOT_TABLES: u8 = 252;
 
+/// `b<SLOT_TABLE_CBVS + k>` in [`ROOT_CBV_SPACE`], k below
+/// [`TABLE_CBVS_MOST`]: a root constant buffer view of the constants of the
+/// table's constant view at place k of [`super::HostShader::table_cbvs`]
+/// (`super::bitcode::opt::ROOT_CBV`). The host binds the bytes the raw view
+/// of that place's list word shows ([`SLOT_TABLES`]), on 256 bytes.
+pub const SLOT_TABLE_CBVS: u8 = 224;
+
+/// The most table places a program reads through root constant buffer
+/// views ([`SLOT_TABLE_CBVS`]).
+pub const TABLE_CBVS_MOST: u8 = 8;
+
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
 pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;

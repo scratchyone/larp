@@ -130,7 +130,7 @@ pub use lower::{
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_CBVS, SLOT_TABLES, TABLE_CBVS_MOST, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -246,7 +246,22 @@ pub fn loop_report() -> bool {
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| {
+        let passes = parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref());
+        if root_cbv_requested(std::env::var("LARP_OPT_ROOT_CBV").ok().as_deref()) {
+            passes | bitcode::opt::ROOT_CBV
+        } else {
+            passes
+        }
+    })
+}
+
+/// Whether `LARP_OPT_ROOT_CBV`'s value turns on [`bitcode::opt::ROOT_CBV`]:
+/// `1`, `on` or `true` (trimmed); off when unset or anything else.
+fn root_cbv_requested(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
@@ -344,6 +359,11 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// The table places (root parameter, dword of the view in its table)
+    /// whose constant view the program reads at fixed offsets through the
+    /// root constant buffer view `b<SLOT_TABLE_CBVS + k>` of entry k
+    /// (`bitcode::opt::ROOT_CBV`, opt-in). Empty without it.
+    pub table_cbvs: Vec<(u8, u32)>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -353,6 +373,15 @@ pub const EVERY_ENTRY: u32 = u32::MAX;
 impl HostShader {
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
+    /// The root signature dwords this stage's own parameters take at most:
+    /// its user-data constants, a table (one) for its lists
+    /// ([`SLOT_TABLES`]), two for every other root view.
+    pub fn root_dwords(&self) -> u32 {
+        let views = self.root_cbvs.iter().chain(&self.root_srvs).chain(&self.root_uavs);
+        let views: u32 = views.map(|&s| if s == SLOT_TABLES && self.root_srvs.contains(&s) { 1 } else { 2 }).sum();
+        self.user_data_dwords() + views
+    }
+
     pub fn user_data_dwords(&self) -> u32 {
         let n = self
             .user_data
@@ -380,6 +409,39 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let shader = translate_once(container)?;
+    if shader.table_cbvs.is_empty() {
+        return Ok(shader);
+    }
+    // Root constant buffer views of tables' constants (`bitcode::opt::ROOT_CBV`) take two
+    // root signature dwords each: fewer while the stage's parameters outgrow its share.
+    let mut shader = shader;
+    loop {
+        let (cost, budget) = (shader.root_dwords(), root_dwords_share(shader.stage));
+        if cost <= budget || shader.table_cbvs.is_empty() {
+            return Ok(shader);
+        }
+        let fewer = shader.table_cbvs.len().saturating_sub((cost - budget).div_ceil(2) as usize);
+        let cap = u8::try_from(fewer).unwrap_or(0);
+        shader = lower::with_table_cbv_cap(cap, || translate_once(container))?;
+        if cap == 0 {
+            return Ok(shader);
+        }
+    }
+}
+
+/// The root signature dwords a program of `stage` may take with root
+/// constant buffer views of tables' constants (`bitcode::opt::ROOT_CBV`):
+/// a compute pipeline's whole 64; half of them in a graphics stage, which
+/// shares the root signature with the pipeline's other stage.
+pub fn root_dwords_share(stage: HwStage) -> u32 {
+    match stage {
+        HwStage::Cs => 64,
+        _ => 32,
+    }
+}
+
+fn translate_once(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
@@ -506,6 +568,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -1242,6 +1305,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        table_cbvs: l.table_cbvs,
     };
     Ok((shader, wave_size))
 }
