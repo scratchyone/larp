@@ -382,9 +382,7 @@ impl LoopInfo {
         let mut innermost = vec![None; n];
         for k in 0..loops.len() {
             let h = loops[k].header;
-            let parent = (0..k)
-                .rev()
-                .find(|&p| loops[p].blocks.binary_search(&h).is_ok() || loops[p].header == h);
+            let parent = (0..k).rev().find(|&p| loops[p].blocks.contains(&h));
             loops[k].parent = parent;
             loops[k].depth = parent.map_or(1, |p| loops[p].depth + 1);
             for &b in &loops[k].blocks {

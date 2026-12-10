@@ -183,6 +183,29 @@ fn natural_loops_nest() {
 }
 
 #[test]
+fn loops_nest_whatever_the_block_numbers() {
+    // The outer header is numbered after the inner loop's blocks.
+    let mut k = kit();
+    let one = k.m.i32(1);
+    let x = k.m.call(0, k.reads, vec![one, one]);
+    let [ih, ib, oh, ol, exit] = [0; 5].map(|_| k.m.new_block());
+    k.m.terminate(0, Term::Br(oh));
+    k.m.terminate(oh, Term::Br(ih));
+    let c1 = k.m.cmp(ih, pred::IULT, x, one);
+    k.m.terminate(ih, Term::CondBr(c1, ib, ol));
+    k.m.terminate(ib, Term::Br(ih));
+    let c2 = k.m.cmp(ol, pred::EQ, x, one);
+    k.m.terminate(ol, Term::CondBr(c2, oh, exit));
+    k.m.terminate(exit, Term::Ret);
+    let mut cache = AnalysisCache::default();
+    let li = cache.loops(&k.m);
+    assert_eq!(li.loops[0].blocks, vec![oh, ih, ib, ol]);
+    assert_eq!(li.loops[1].header, ih);
+    assert_eq!(li.loops[1].parent, Some(0));
+    assert_eq!([ih, ib, oh, ol, exit].map(|b| li.depth(b)), [2, 2, 1, 1, 0]);
+}
+
+#[test]
 fn def_use_counts_every_operand_and_branch() {
     let mut k = kit();
     let one = k.m.i32(1);
