@@ -21,11 +21,15 @@ pub struct Values {
     pub fill: Option<u8>,
     /// Dwords (slot, entry, byte) left as loads: those [`unsafe_dwords`] names.
     pub exclude: std::collections::HashSet<(u8, u32, u32)>,
+    /// With a set, only these dwords (slot, entry, byte) are taken: the decisive ones
+    /// ([`decisive_dwords`]), so a variant bakes in nothing its guard does not check.
+    pub only: Option<std::collections::BTreeSet<(u8, u32, u32)>>,
 }
 
 impl Values {
     fn dword(&self, place: (u8, u32), byte: u32) -> Option<u32> {
-        if self.exclude.contains(&(place.0, place.1 / 8, byte)) {
+        let key = (place.0, place.1 / 8, byte);
+        if self.exclude.contains(&key) || self.only.as_ref().is_some_and(|o| !o.contains(&key)) {
             return None;
         }
         let Some(b) = self.views.get(&(place.0, place.1 / 8)) else {

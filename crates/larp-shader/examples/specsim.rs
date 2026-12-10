@@ -179,6 +179,7 @@ fn main() {
                 let mut v = read_vals(&std::fs::read(p).ok()?);
                 let base = counted_cbvs(c).map(|(b, cbvs)| {
                     v.exclude = spec::unsafe_dwords(&cbvs);
+                    v.only = Some(spec::decisive_dwords(&cbvs));
                     b
                 });
                 let (spec, guard) = spec::with_values(v, || counted(c));

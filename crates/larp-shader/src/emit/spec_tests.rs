@@ -87,7 +87,7 @@ fn spec_differential() {
             for &(slot, dword) in &plain.table_cbvs {
                 views.entry((slot, dword / 8)).or_insert_with(|| view_bytes(kind, 4096, &mut s));
             }
-            let values = Values { views: views.clone(), fill: None, exclude };
+            let values = Values { views: views.clone(), fill: None, exclude, only: None };
             let (variant, guard) = spec::counting(|| {
                 spec::with_values(values, || super::with_shader_opt(passes, || super::translate(raw)))
             });
