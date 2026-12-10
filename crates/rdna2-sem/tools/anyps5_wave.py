@@ -16,9 +16,10 @@ def tables(src):
     t = {}
     for m in re.finditer(r'std::array<std::uint32_t,\s*(\d+)>\s+(\w+)\s*\{(.*?)\};', src, re.S):
         t[m.group(2)] = (0, 0, [int(x, 16) for x in re.findall(r'0x[0-9a-fA-F]+', m.group(3))])
-    for m in re.finditer(r'constexpr std::uint32_t (\w+)\[(\d+)\](?:\[(\d+)\])?\s*=\s*\{(.*?)\};', src, re.S):
+    for m in re.finditer(r'constexpr std::uint32_t (\w+)\[(\w+)\](?:\[(\w+)\])?\s*=\s*\{(.*?)\};', src, re.S):
         vals = [int(x, 16) for x in re.findall(r'0x[0-9a-fA-F]+', m.group(4))]
-        t[m.group(1)] = (int(m.group(2)), int(m.group(3) or 1), vals)
+        dim = lambda x: int(x) if x and x.isdigit() else 0
+        t[m.group(1)] = (dim(m.group(2)), dim(m.group(3)) or (1 if not m.group(3) else 0), vals)
     return t
 
 def const(src, n, d):
@@ -54,5 +55,24 @@ for lanes in (32, 64):
     emit('DsSwizzle', f'fft{lanes}', f'FftWave{lanes}Code', lanes, 'c0', 'Rows', f'FftExpected{lanes}')
 for f in ['DsPermute', 'SdwaIntegerSelectors']:
     emit(f, 'w32', 'Code', 32, 'c0', 'Rows', 'Expected')
+# IntegerSourceModifiers: 16 source pairs repeated over 32 lanes, FLOAT_MODE 0x00.
+src = open(D + 'IntegerSourceModifiers.cpp').read()
+t = tables(src)
+srcs = t['Sources'][2]
+inp = []
+for l in range(32):
+    inp += [srcs[2 * (l % 16)], srcs[2 * (l % 16) + 1], 0, 0xa5a5a5a5]
+for code, exp in (('DppCode', 'DppExpected'), ('SdwaCode', 'SdwaExpected')):
+    e = t[exp][2]
+    ex = []
+    for l in range(32):
+        ex += e[16 * (l % 16):16 * (l % 16) + 16]
+    runs.append('\n'.join([
+        f'RUN IntegerSourceModifiers:{code} 32 00',
+        'CODE ' + ' '.join('%x' % x for x in t[code][2]),
+        'INPUT 4 4 ' + ' '.join('%x' % x for x in inp),
+        'EXPECT 16 16 ' + ' '.join('%x' % x for x in ex),
+        'MASK ' + ' '.join(['ffff'] * 32),
+        'END']))
 open(out, 'w').write('\n'.join(runs) + '\n')
 print(len(runs), 'runs')
