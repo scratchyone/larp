@@ -113,6 +113,8 @@ pub struct Weights {
     /// Per-lane selects (`v_cndmask_b32`) and carry chains per instruction.
     pub select_rate: f64,
     pub carry_rate: f64,
+    /// An upper bound on the size bucket (`FUZZ_MAX_SIZE`).
+    pub max_size: Option<u64>,
 }
 
 /// The names that only the generator's own idioms emit (control flow, EXEC,
@@ -293,6 +295,7 @@ impl Weights {
             select_rate: if generic { 0.03 } else { (p.get(&format!("op/{st}/v_cndmask_b32")) as f64 / insts as f64).min(0.1) },
             carry_rate: if generic { 0.005 } else { ((p.get(&format!("op/{st}/v_add_co_ci_u32")) + p.get(&format!("op/{st}/v_sub_co_ci_u32")) + p.get(&format!("op/{st}/v_subrev_co_ci_u32"))) as f64 / insts as f64).min(0.02) },
             nop_rate: if generic { 0.01 } else { (p.get(&format!("op/{st}/s_nop")) as f64 / insts as f64).min(0.1) },
+            max_size: std::env::var("FUZZ_MAX_SIZE").ok().and_then(|v| v.parse().ok()),
             alu,
             mem,
         }
@@ -1409,6 +1412,13 @@ pub struct Generated {
 }
 
 /// A random compute program following `w`.
+/// A size bucket of the profile, at most `cap` and at most `Weights::max_size`
+/// when set (small programs for reducing a finding).
+fn size_bucket(w: &Weights, rng: &mut Rng, cap: u64) -> u64 {
+    let cap = w.max_size.map_or(cap, |m| m.clamp(16, cap));
+    if w.sizes.is_empty() { 256.min(cap) } else { (*rng.weighted(&w.sizes)).clamp(16, cap) }
+}
+
 pub fn compute(w: &Weights, seed: u64) -> Generated {
     let mut rng = Rng(seed);
     let wave64 = rng.chance(w.wave64_rate);
@@ -1416,7 +1426,7 @@ pub fn compute(w: &Weights, seed: u64) -> Generated {
     let threads = if threads.iter().product::<u32>() > 256 { [64, 1, 1] } else { threads };
     let lds_bytes = if rng.chance(0.4) { 8192 } else { 0 };
     // A size bucket of the profile, then a size within it.
-    let bucket = if w.sizes.is_empty() { 256 } else { (*rng.weighted(&w.sizes)).clamp(16, 8192) };
+    let bucket = size_bucket(w, &mut rng, 8192);
     let target = (bucket + rng.below(bucket)) as i64;
     // Loops and branches for that size, as the profile has them.
     let loops = if w.loops.is_empty() { 2 } else { *rng.weighted(&w.loops) };
@@ -1692,7 +1702,7 @@ pub fn graphics(w: &Weights, stage: HwStage, seed: u64) -> Generated {
     use larp_shader::native::{PsInput, Usage, VsInput, VsOutput};
     let mut rng = Rng(seed);
     let wave64 = rng.chance(w.wave64_rate);
-    let bucket = if w.sizes.is_empty() { 256 } else { (*rng.weighted(&w.sizes)).clamp(16, 8192) };
+    let bucket = size_bucket(w, &mut rng, 8192);
     let target = (bucket + rng.below(bucket)) as i64;
     let loops = if w.loops.is_empty() { 1 } else { *rng.weighted(&w.loops) };
     let loops = (loops + rng.below(loops.max(1))) as f64;
@@ -1816,7 +1826,7 @@ pub fn graphics(w: &Weights, stage: HwStage, seed: u64) -> Generated {
 pub fn mesh(w: &Weights, seed: u64) -> Generated {
     use larp_shader::native::{MeshIo, Usage, VsOutput};
     let mut rng = Rng(seed);
-    let bucket = if w.sizes.is_empty() { 256 } else { (*rng.weighted(&w.sizes)).clamp(16, 4096) };
+    let bucket = size_bucket(w, &mut rng, 4096);
     let target = (bucket + rng.below(bucket)) as i64;
     let loops = if w.loops.is_empty() { 1 } else { *rng.weighted(&w.loops) } as f64;
     let branches = w.branch_rate * target as f64;
