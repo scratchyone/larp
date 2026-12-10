@@ -860,6 +860,23 @@ pub(crate) fn host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     make::ready(&pipeline(this).host)
 }
 
+/// [`host_pipeline`] through a recording's cache ([`make::ReadyCache`]):
+/// the host pipeline lent out of slot `.0`, to give back with
+/// [`give_back_host_pipeline`].
+#[inline]
+pub(crate) fn host_pipeline_cached(this: This, cache: &mut make::ReadyCache) -> Option<(usize, Arc<host::HostPipeline>)> {
+    if this.is_null() {
+        return None;
+    }
+    cache.take(&pipeline(this).host)
+}
+
+/// Gives back what [`host_pipeline_cached`] lent.
+#[inline]
+pub(crate) fn give_back_host_pipeline(cache: &mut make::ReadyCache, at: usize, made: Arc<host::HostPipeline>) {
+    cache.give_back(at, made);
+}
+
 /// Non-blocking peek of a title pipeline's host pipeline: returns `Some` only
 /// if it is already made, without queuing, waiting, or advancing ask/drop
 /// tracking. Used by read-only draw probes so a single draw call never invokes
@@ -1286,6 +1303,7 @@ mod known;
 pub(crate) mod library;
 pub(crate) mod hotreload;
 mod make;
+pub(crate) use make::ReadyCache;
 mod manifest;
 mod probe;
 mod rolling;

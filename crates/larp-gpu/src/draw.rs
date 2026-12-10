@@ -525,17 +525,19 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
-    /// `HostList::id` for which `kept_ptrs`, `noted_pipelines`, and `kept_unk` apply.
+    /// `HostList::id` for which `kept_ptrs` and `kept_unk` apply.
     kept_list: u64,
-    /// Raw COM pointers already kept on `kept_list`.
+    /// Raw COM pointers already kept on `kept_list` (a pipeline's first
+    /// keep there also records its name, `HostList::used_pipeline_arc`).
     kept_ptrs: crate::host::FastSet<usize>,
-    /// PSO raw pointers whose name has already been recorded on `kept_list`.
-    noted_pipelines: crate::host::FastSet<usize>,
     /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
     kept_unk: Vec<KeptUnk>,
     /// Per-(list_id, texture_writes) read-only `SHADER_READ` texture deduplication
     /// and batching cache (`HostList::uses_shader_read_batch`).
     tex_reads: TexReadCache,
+    /// The compute host pipelines this recording's dispatches found
+    /// ([`crate::pipeline::ReadyCache`]).
+    ready: crate::pipeline::ReadyCache,
 }
 
 #[derive(Default)]
@@ -3219,17 +3221,20 @@ impl State {
         }
     }
 
+    /// Keeps `unk` for the list, once; whether this was the first time.
     #[inline]
-    fn keep_unk(&mut self, list: &HostList, id: usize, unk: Option<&windows::core::IUnknown>) {
-        if self.kept_ptrs.insert(id)
-            && let Some(unk) = unk
-        {
+    fn keep_unk(&mut self, list: &HostList, id: usize, unk: Option<&windows::core::IUnknown>) -> bool {
+        if !self.kept_ptrs.insert(id) {
+            return false;
+        }
+        if let Some(unk) = unk {
             if self.kept_list == list.id() {
                 self.kept_unk.push(KeptUnk(id, unk.clone()));
             } else {
                 list.keep(unk);
             }
         }
+        true
     }
 
     /// What dropping it and taking `State::default()` did, keeping the
@@ -3306,9 +3311,9 @@ impl State {
             input_copies,
             kept_list,
             kept_ptrs,
-            noted_pipelines,
             kept_unk,
             tex_reads,
+            ready,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -3386,9 +3391,9 @@ impl State {
         input_copies.reuse();
         *kept_list = 0;
         kept_ptrs.clear();
-        noted_pipelines.clear();
         kept_unk.reuse();
         tex_reads.clear();
+        ready.clear();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -4571,7 +4576,6 @@ impl State {
         if self.kept_list != list_id {
             self.kept_list = list_id;
             self.kept_ptrs.clear();
-            self.noted_pipelines.clear();
             self.kept_unk.clear();
         }
         // By host object: a title pipeline released and another made at its
@@ -4580,11 +4584,10 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = pso;
-            if self.noted_pipelines.insert(self.host_pipeline) {
+            // The title may release the pipeline before it submits the list.
+            if self.keep_unk(list, pso, p.pso_unk.as_ref()) {
                 list.used_pipeline_arc(&p.name);
             }
-            // The title may release the pipeline before it submits the list.
-            self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
             self.keep_unk(list, root, p.root_unk.as_ref());
         }
         for stage in &p.stages {
@@ -5503,7 +5506,7 @@ impl State {
             );
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some((at, p)) = crate::pipeline::host_pipeline_cached(self.pipeline as This, &mut self.ready) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
@@ -5516,12 +5519,19 @@ impl State {
             }
             return;
         };
+        self.dispatch_with(list, &p, [x, y, z], threads);
+        crate::pipeline::give_back_host_pipeline(&mut self.ready, at, p);
+    }
+
+    /// [`State::dispatch`] with its host pipeline `p`.
+    #[inline]
+    fn dispatch_with(&mut self, list: &HostList, p: &HostPipeline, [x, y, z]: [u32; 3], threads: bool) {
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(&p, asked) } else { asked };
+        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         let split_large = matches!(p.group_base, Some(_) if x > crate::indirect::PART);
         let can_batch = !cfg!(feature = "diagnostics")
             && crate::perf_flags::opt_draw_batch()
@@ -5529,14 +5539,14 @@ impl State {
             && !list.queries().open();
         if can_batch {
             self.sent.begin_capture();
-            if !self.bind(list, &p, true) {
+            if !self.bind(list, p, true) {
                 self.sent.abort_capture();
                 DROPPED.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            self.observe_rr_dispatch(&p);
+            self.observe_rr_dispatch(p);
             #[cfg(not(feature = "diagnostics"))]
-            list.note_program(|| self.program_text("dispatch"));
+            list.note_program(|| format!("dispatch {}", p.name));
             self.sent.commit_staged(
                 list,
                 crate::host::BatchKind::Dispatch,
@@ -5550,11 +5560,11 @@ impl State {
             return;
         }
         self.flush_batch(list);
-        if !self.bind(list, &p, true) {
+        if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(&p);
+        self.observe_rr_dispatch(p);
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -5563,7 +5573,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("dispatch"));
+        list.note_program(|| format!("dispatch {}", p.name));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         match p.group_base {
@@ -10205,8 +10215,6 @@ mod fork_state_tests {
 
         let mut state = Box::<State>::default();
         state.kept_list = 42;
-        assert!(state.noted_pipelines.insert(0x1000));
-        assert!(!state.noted_pipelines.insert(0x1000));
         assert!(state.kept_ptrs.insert(0x1000));
         assert!(state.kept_ptrs.insert(0x2000));
         assert!(!state.kept_ptrs.insert(0x1000));
@@ -10215,7 +10223,6 @@ mod fork_state_tests {
         state.clear();
         assert_eq!(state.kept_list, 0);
         assert!(state.kept_ptrs.is_empty());
-        assert!(state.noted_pipelines.is_empty());
         assert!(state.kept_unk.is_empty());
     }
 

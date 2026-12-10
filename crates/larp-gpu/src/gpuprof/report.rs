@@ -550,6 +550,7 @@ pub(crate) fn render(c: &Capture) -> String {
             r.programs
         );
     }
+    compute_by_calls(&mut o, &s);
     let _ = writeln!(o);
     let _ = writeln!(
         o,
@@ -614,6 +615,42 @@ pub(crate) fn render(c: &Capture) -> String {
     }
     let _ = writeln!(o, "=== gpu_profile: end ===");
     o
+}
+
+/// The compute pipelines that dispatched most often, however short: the
+/// by-ms tables hide a long tail of ~1 us dispatches, which costs the CPU
+/// per call (`draw::State::bind`) more than it costs the card.
+const BY_CALLS: usize = 15;
+
+fn compute_by_calls(o: &mut String, s: &Sums) {
+    let mut by_calls: Vec<&PipelineRow> = s.pipelines.iter().filter(|r| r.kind == Some(Kind::Compute)).collect();
+    if by_calls.is_empty() {
+        return;
+    }
+    let all: u64 = by_calls.iter().map(|r| r.calls).sum();
+    by_calls.sort_by(|a, b| b.calls.cmp(&a.calls).then(b.ms.total_cmp(&a.ms)));
+    let _ = writeln!(o);
+    let _ = writeln!(
+        o,
+        "-- Top {BY_CALLS} compute pipelines by dispatch count ({all} dispatches across {} compute pipelines) --",
+        by_calls.len()
+    );
+    let _ = writeln!(o, "{:>3} {:>7} {:>6} {:>6} {:>10} {:>10}  programs", "#", "calls", "%", "runs", "total ms", "avg us");
+    for (i, r) in by_calls.iter().take(BY_CALLS).enumerate() {
+        let avg = if r.calls > 0 { r.ms * 1e3 / r.calls as f64 } else { 0.0 };
+        let share = if all > 0 { r.calls as f64 * 100.0 / all as f64 } else { 0.0 };
+        let _ = writeln!(
+            o,
+            "{:>3} {:>7} {:>5.1}% {:>6} {:>10.3} {:>10.2}  {}",
+            i + 1,
+            r.calls,
+            share,
+            r.stretches,
+            r.ms,
+            avg,
+            r.programs
+        );
+    }
 }
 
 #[cfg(test)]
@@ -847,6 +884,35 @@ mod tests {
             .find(|l| l.contains(" ps ") && l.contains("p1") && l.contains("625.00"))
             .unwrap();
         assert!(row.contains("83.3%"), "{row}");
+    }
+
+    #[test]
+    fn compute_table_by_calls_names_the_tail_the_ms_tables_hide() {
+        let mut stretches = vec![dispatch("heavy", 1, 0, 5_000)];
+        // 40 runs of 25 ~1 us dispatches each: 1,000 calls, 1 ms.
+        for i in 0..40u64 {
+            let at = 10_000 + i * 100;
+            stretches.push(dispatch("tiny", 25, at, at + 25));
+        }
+        stretches.push(dispatch("mid", 7, 20_000, 20_070));
+        stretches.push(draw("draws 1920x1080, 1 target", "p1", 5_000, 30_000, 31_000));
+        let text = render(&capture(vec![Run { queue: 0, list: "title", stretches }]));
+        let rows: Vec<&str> = text
+            .lines()
+            .skip_while(|l| !l.starts_with("-- Top 15 compute pipelines by dispatch count"))
+            .take_while(|l| !l.is_empty())
+            .collect();
+        assert!(
+            rows[0].contains("(1008 dispatches across 3 compute pipelines)"),
+            "{text}"
+        );
+        assert_eq!(rows.len(), 2 + 3, "{text}");
+        assert!(rows[2].contains("1000") && rows[2].contains("99.2%") && rows[2].contains(" 40 ") && rows[2].ends_with("cs tiny"), "{}", rows[2]);
+        assert!(rows[2].contains("1.00"), "{}", rows[2]);
+        assert!(rows[3].contains("cs mid"), "{}", rows[3]);
+        assert!(rows[4].contains("cs heavy"), "{}", rows[4]);
+        // Draws stay out of it.
+        assert!(!rows.iter().any(|l| l.contains("p1")));
     }
 
     #[test]
