@@ -525,12 +525,9 @@ fn reserved_texture_tiles_bind_and_hold_texels() -> Result<()> {
         depth_or_layers: 1,
         mips: 10,
         usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
-<<<<<<< HEAD
-=======
         samples: 1,
         cube: false,
         casts: larp_rhi::Casts::NONE,
->>>>>>> b8932fa7
     };
     let Some(shape) = dev.texture_tiles(&desc) else {
         ensure!(
@@ -598,10 +595,7 @@ fn reserved_texture_tiles_bind_and_hold_texels() -> Result<()> {
         width: tw,
         height: th,
         depth: 1,
-<<<<<<< HEAD
-=======
         plane: 0,
->>>>>>> b8932fa7
     };
     let bar = |from: Layout, to: Layout, a0: Access, a1: Access| TextureBarrier::<'_, D> {
         sync_before: if from == Layout::Undefined {

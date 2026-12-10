@@ -140,34 +140,8 @@ impl<D: Device> Memory<D> {
         size: u64,
     ) -> Result<(Arc<D::Timeline>, u64)> {
         use larp_rhi::{CommandList, QueueKind};
-<<<<<<< HEAD
-        let mut z = self.zero.lock().unwrap_or_else(|e| e.into_inner());
-        if z.is_none() {
-            let source = self.dev.create_buffer(
-                &BufferDesc {
-                    size: ZERO_SOURCE,
-                    usage: BufferUsage::COPY_SRC,
-                    mem: MemKind::Upload,
-                },
-                Placement::Committed,
-            )?;
-            let p = self
-                .dev
-                .mapped(&source)
-                .ok_or_else(|| anyhow::anyhow!("zero source not mapped"))?;
-            // SAFETY: a live mapping of ZERO_SOURCE bytes.
-            unsafe { std::ptr::write_bytes(p, 0, ZERO_SOURCE as usize) };
-            *z = Some(ZeroState {
-                source,
-                timeline: Arc::new(self.dev.create_timeline(0)?),
-                next: 1,
-                lists: Vec::new(),
-            });
-        }
-=======
         self.zero_timeline()?;
         let mut z = self.zero.lock().unwrap_or_else(|e| e.into_inner());
->>>>>>> b8932fa7
         let z = z.as_mut().expect("made above");
         let queue = if self.dev.caps().queues[QueueKind::Copy as usize] {
             QueueKind::Copy
@@ -209,23 +183,13 @@ impl<D: Device> Memory<D> {
         )?;
         self.dev
             .set_buffer_residency(&buffer, larp_rhi::Residency::Elevated);
-<<<<<<< HEAD
-        let (timeline, value) = self.zero(&buffer, 0, size)?;
-=======
         // The RHI hands out committed device buffers zeroed already (as
         // D3D12 does; larp-rhi a2739bf7), so there is nothing to wait for.
         let timeline = self.zero_timeline()?;
->>>>>>> b8932fa7
         Ok(Zeroed {
             buffer: Some(buffer),
             dev: self.dev.clone(),
             timeline,
-<<<<<<< HEAD
-            value,
-        })
-    }
-
-=======
             value: 0,
         })
     }
@@ -261,7 +225,6 @@ impl<D: Device> Memory<D> {
         Ok(timeline)
     }
 
->>>>>>> b8932fa7
     /// `Host::owned_title_buffer`: a card buffer for title memory the GPU
     /// owns, committed (zero) or placed at `placement` (not zeroed, as
     /// D3D12's placed resources are not).
