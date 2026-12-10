@@ -9,6 +9,7 @@
 use crate::bv::{Bv, C, S};
 
 pub mod basic;
+pub mod farith;
 pub mod trans;
 
 /// How an operand or result is typed, for modifiers and for tests' input choice.
@@ -124,6 +125,7 @@ macro_rules! op {
 pub fn all() -> Vec<Op> {
     let mut v = Vec::new();
     v.extend(basic::ops());
+    v.extend(farith::ops());
     v.extend(trans::ops());
     v
 }
