@@ -368,6 +368,7 @@ impl Module {
         let mut first_of: std::collections::HashMap<u32, V> = std::collections::HashMap::new();
         // First-lane reads of values to take at the run's first thread.
         let mut at_first: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+        let mut searched: HashSet<u32> = HashSet::new();
         for (k, &(i, x)) in firsts.iter().enumerate() {
             if alike[k] {
                 first_of.insert(i, x);
@@ -429,6 +430,12 @@ impl Module {
             if together {
                 first_of.insert(i, x);
                 at_first.insert(i, leaves);
+            } else if lanes % wave == 0 && self.ancestors_in_order(b).is_some() {
+                // The run's first thread to come: found by asking each thread
+                // of the run in turn whether it comes (no loop on the way).
+                first_of.insert(i, x);
+                at_first.insert(i, leaves);
+                searched.insert(i);
             } else {
                 debug_split(|| format!("first-lane read {i}: the threads of a run may come apart"));
             }
@@ -576,7 +583,7 @@ impl Module {
             if need[i as usize] {
                 let x = first_of[&i];
                 let _ = leaves;
-                let at = self.take_at_first(i, x, &roles, wave)?;
+                let at = self.take_at_first(i, x, &roles, wave, searched.contains(&i))?;
                 first_of.insert(i, at);
             }
         }
@@ -825,7 +832,13 @@ impl Module {
     /// first thread; a join in no loop by the ways its branches go for that
     /// thread. What is made again reads no other lane and writes nothing; no
     /// division is made where the program might not have made it.
-    fn take_at_first(&mut self, read: u32, x: V, roles: &[Role], wave: u32) -> Result<V, &'static str> {
+    ///
+    /// `search`: not every thread of the run comes to the read together: the
+    /// first of them to come is found by a loop over the run's threads, each
+    /// asked whether it comes (whether each branch on the way from the
+    /// program's start goes its way, those branches' values made again for
+    /// that thread), and `x` is made again for it.
+    fn take_at_first(&mut self, read: u32, x: V, roles: &[Role], wave: u32, search: bool) -> Result<V, &'static str> {
         let nb = self.blocks.len();
         let rb = (0..nb)
             .find(|&b| self.blocks[b].body.contains(&read))
@@ -958,6 +971,10 @@ impl Module {
             flat: V,
             first: V,
             rb: usize,
+            /// Where what is made again goes.
+            at: usize,
+            /// Made for a thread that may not be its run's first to come anywhere.
+            search: bool,
             memo: &'a HashMap<u32, bool>,
             block_of: &'a HashMap<u32, usize>,
             doms: &'a dyn Fn(usize, usize) -> bool,
@@ -980,7 +997,7 @@ impl Module {
                 }
                 let op = m.insts[i as usize].op.clone();
                 let ty = m.insts[i as usize].ty;
-                let b = self.rb;
+                let b = self.at;
                 let w = match op {
                     Op::Phi(inc) => {
                         let Some(&jb) = self.block_of.get(&i) else {
@@ -1053,6 +1070,10 @@ impl Module {
                         if here {
                             return v;
                         }
+                        if self.search {
+                            self.failed = Some("a first-lane read on the way to a first-lane read the run comes to apart");
+                            return v;
+                        }
                         self.value(m, args[1])
                     }
                     Op::Call(f, _) if !matches!(effect(&m.funcs[f as usize]), Effect::Pure | Effect::Reads) => {
@@ -1063,10 +1084,33 @@ impl Module {
                         self.failed = Some("a first-lane read of memory");
                         return v;
                     }
-                    // (one where the read is always passed the first thread made too)
-                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, _, d) if !here && m.int_value(d).is_none_or(|k| k == 0) => {
-                        self.failed = Some("a first-lane read of a division made again");
-                        return v;
+                    // An integer division the first thread may not have made
+                    // (one where the read is always passed it made too, and a
+                    // float division is defined everywhere): made total, its
+                    // value the same wherever the program's own is defined (by
+                    // 0: 1; signed, by -1: the negation, which overflows as the
+                    // program's would not be made).
+                    Op::Bin(op @ (Bin::UDiv | Bin::SDiv | Bin::URem), a, d)
+                        if !here
+                            && m.int_value(d).is_none_or(|k| k == 0 || k == -1)
+                            && matches!(m.types[ty.0 as usize], super::super::TypeDef::Int(_)) =>
+                    {
+                        let (a, d) = (self.value(m, a), self.value(m, d));
+                        let zero = m.int_const(ty, 0);
+                        let one = m.int_const(ty, 1);
+                        let is0 = m.cmp(b, pred::EQ, d, zero);
+                        if op == Bin::SDiv {
+                            let minus = m.int_const(ty, -1);
+                            let is_m1 = m.cmp(b, pred::EQ, d, minus);
+                            let bad = m.bin(b, Bin::Or, is0, is_m1);
+                            let safe = m.select(b, bad, one, d);
+                            let q = m.bin(b, Bin::SDiv, a, safe);
+                            let neg = m.bin(b, Bin::Sub, zero, a);
+                            m.select(b, is_m1, neg, q)
+                        } else {
+                            let safe = m.select(b, is0, one, d);
+                            m.bin(b, op, a, safe)
+                        }
                     }
                     mut op => {
                         let mut ops = Vec::new();
@@ -1092,6 +1136,8 @@ impl Module {
             flat,
             first: flat,
             rb,
+            at: rb,
+            search,
             memo: &memo,
             block_of: &block_of,
             doms: &doms,
@@ -1099,15 +1145,117 @@ impl Module {
             made: HashMap::new(),
             failed: None,
         };
-        let w = self.at(rb, pos, |m, b| {
-            let k = m.i32(!(wave - 1));
-            again.first = m.bin(b, Bin::And, flat, k);
-            again.value(m, x)
-        });
+        let w = if !search {
+            self.at(rb, pos, |m, b| {
+                let k = m.i32(!(wave - 1));
+                again.first = m.bin(b, Bin::And, flat, k);
+                again.value(m, x)
+            })
+        } else {
+            let order = self.ancestors_in_order(rb).ok_or("a first-lane read after a loop")?;
+            // rb: ..., the run's first index; head: thread `l` of the run, whether
+            // it comes (or is the run's last); found: `x` for it; rest: the read on.
+            let rest = self.split_block(rb, pos);
+            let (head, found) = (self.new_block(), self.new_block());
+            let k = self.i32(!(wave - 1));
+            let base = self.bin(rb, Bin::And, flat, k);
+            self.terminate(rb, Term::Br(head));
+            let i32t = self.int(32);
+            let l = self.phi(head, i32t);
+            again.at = head;
+            again.first = l;
+            let yes = self.bool(true);
+            let mut reach: HashMap<usize, V> = HashMap::new();
+            reach.insert(0, yes);
+            for &r in &order {
+                if r == 0 {
+                    continue;
+                }
+                let mut any: Option<V> = None;
+                let preds: Vec<usize> = (0..self.blocks.len())
+                    .filter(|&p| p != head && p != found && p != rest && super::successors(self.blocks[p].term).contains(&r))
+                    .collect();
+                for p in preds {
+                    let Some(&rp) = reach.get(&p) else { continue };
+                    let e = match self.blocks[p].term {
+                        Some(Term::CondBr(c, t, f)) if t != f => {
+                            let c = again.value(self, c);
+                            if t == r { c } else { self.bin(head, Bin::Xor, c, yes) }
+                        }
+                        _ => yes,
+                    };
+                    let both = self.bin(head, Bin::And, rp, e);
+                    any = Some(match any {
+                        None => both,
+                        Some(a) => self.bin(head, Bin::Or, a, both),
+                    });
+                }
+                let no = self.bool(false);
+                reach.insert(r, any.unwrap_or(no));
+            }
+            let comes = reach.get(&rb).copied().ok_or("a first-lane read the program's start does not reach")?;
+            let one = self.i32(1);
+            let next = self.bin(head, Bin::Add, l, one);
+            let w32 = self.i32(wave);
+            let end = self.bin(head, Bin::Add, base, w32);
+            let last = self.cmp(head, pred::IUGE, next, end);
+            let stop = self.bin(head, Bin::Or, comes, last);
+            self.terminate(head, Term::CondBr(stop, found, head));
+            self.set_phi(l, vec![(base, rb), (next, head)]);
+            again.at = found;
+            again.made.clear();
+            let w = again.value(self, x);
+            self.terminate(found, Term::Br(rest));
+            w
+        };
         if let Some(why) = again.failed {
             return Err(why);
         }
         Ok(w)
+    }
+
+    /// The blocks from which `b` is reached (with `b`), each after every one
+    /// of them that leads to it (None: a loop among them).
+    fn ancestors_in_order(&self, b: usize) -> Option<Vec<usize>> {
+        let nb = self.blocks.len();
+        let reached = self.reached();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
+        for p in 0..nb {
+            if reached[p] {
+                for &s in super::successors(self.blocks[p].term).iter() {
+                    preds[s].push(p);
+                }
+            }
+        }
+        let mut set: HashSet<usize> = HashSet::new();
+        let mut walk = vec![b];
+        set.insert(b);
+        while let Some(y) = walk.pop() {
+            for &p in &preds[y] {
+                if set.insert(p) {
+                    walk.push(p);
+                }
+            }
+        }
+        let mut order = Vec::new();
+        let mut placed: HashSet<usize> = HashSet::new();
+        while order.len() < set.len() {
+            let before = order.len();
+            let mut ready: Vec<usize> = set
+                .iter()
+                .copied()
+                .filter(|r| !placed.contains(r) && preds[*r].iter().all(|p| !set.contains(p) || placed.contains(p)))
+                .collect();
+            ready.sort_unstable();
+            for r in ready {
+                placed.insert(r);
+                order.push(r);
+            }
+            if order.len() == before {
+                return None;
+            }
+        }
+        Some(order)
     }
 
     /// Whether primitive index `p` is a slot the thread itself fills: its

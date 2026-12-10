@@ -48,6 +48,10 @@ struct Shape {
     join_first: bool,
     /// The vertex data at another binding (register 4).
     view_elsewhere: bool,
+    /// (With `console_order`.) The vertex count is read from the first lane
+    /// among those whose data has its low bit set (a branch on each lane's
+    /// own data: the vertex program asks each thread of its run in turn).
+    data_first: bool,
 }
 
 /// A mesh program shaped as the lowering makes the console's meshlet
@@ -199,7 +203,13 @@ fn template(s: Shape) -> Module {
             let va = m.bin(ja, Bin::Mul, flat, k3j);
             let va = m.call(ja, f_wave_i, vec![k118, va]);
             m.terminate(ja, Term::Br(vtop));
+            // (a division by a lane value that is 0 on the first thread's
+            // index: the first thread never comes this way)
             let vb = m.bin(jb, Bin::Xor, flat, k5j);
+            // (never 0 for a lane that comes this way: 16..31 of its wave)
+            let k31b = m.i32(31);
+            let by = m.bin(jb, Bin::And, flat, k31b);
+            let vb = m.bin(jb, Bin::UDiv, vb, by);
             m.terminate(jb, Term::Br(vtop));
             let p = m.phi(vtop, i32t);
             m.set_phi(p, vec![(va, ja), (vb, jb)]);
@@ -215,8 +225,26 @@ fn template(s: Shape) -> Module {
         let first_v = m.call(vtop, f_wave_i, vec![k118, sent]);
         // (the first thread's part: 0 in the lane case, the half's in the other)
         let first_v = if s.lane_first || s.join_first { first_v } else { m.bin(vtop, Bin::Sub, first_v, part) };
-        let lane_v = m.cmp(vtop, pred::IULT, flat, first_v);
-        m.terminate(vtop, Term::CondBr(lane_v, vert, out));
+        let (from, first_v) = if s.data_first {
+            let (da, dj) = (m.new_block(), m.new_block());
+            let at = m.bin(vtop, Bin::Add, data, flat);
+            let k8 = m.i32(8);
+            let at = m.bin(vtop, Bin::Mul, at, k8);
+            let word = read(&mut m, vtop, at, 2);
+            let low = m.bin(vtop, Bin::And, word, k1);
+            let set = m.cmp(vtop, pred::NE, low, z);
+            m.terminate(vtop, Term::CondBr(set, da, dj));
+            let own = m.bin(da, Bin::Add, nv, flat);
+            let q = m.call(da, f_wave_i, vec![k118, own]);
+            m.terminate(da, Term::Br(dj));
+            let p = m.phi(dj, i32t);
+            m.set_phi(p, vec![(q, da), (first_v, vtop)]);
+            (dj, p)
+        } else {
+            (vtop, first_v)
+        };
+        let lane_v = m.cmp(from, pred::IULT, flat, first_v);
+        m.terminate(from, Term::CondBr(lane_v, vert, out));
     } else {
         let lane_v = m.cmp(top, pred::IULT, flat, nv);
         m.terminate(top, Term::CondBr(lane_v, vert, pcheck));
@@ -355,6 +383,8 @@ struct Runs {
     uniform: bool,
     /// The host's waves ([`Thread::wave`]; 0: each first-lane read as `uniform` says).
     wave: u32,
+    /// Blocks a thread may enter.
+    limit: usize,
 }
 
 impl Runs {
@@ -371,12 +401,12 @@ impl Runs {
     }
 
     /// The group's threads' calls with an effect (opcode first), thread by thread.
-    fn group(&self, m: &Module, seed: u64, g: u32) -> Vec<Vec<Vec<u64>>> {
+    fn group(&self, m: &Module, seed: u64, g: u32, what: &str) -> Vec<Vec<Vec<u64>>> {
         let threads = (0..self.lanes).map(|l| self.thread(g, l, None)).collect();
-        run_group_as(m, seed, LIMIT, self.narrow, threads)
+        run_group_as(m, seed, self.limit, self.narrow, threads)
             .into_iter()
             .map(|r| {
-                assert!(r.finished, "seed {seed} group {g}: a thread with no return");
+                assert!(r.finished, "seed {seed} group {g}: a thread of the {what} with no return (block limit)");
                 calls(r).collect()
             })
             .collect()
@@ -388,7 +418,7 @@ impl Runs {
             vertices: HashMap::new(),
             slots: HashMap::new(),
         };
-        for a in self.group(m, seed, g).into_iter().flatten() {
+        for a in self.group(m, seed, g, "mesh program").into_iter().flatten() {
             match a[0] {
                 168 => out.counts = (a[1], a[2]),
                 169 => {
@@ -407,7 +437,7 @@ impl Runs {
     fn index_slots(&self, cs: &Module, seed: u64, g: u32) -> Vec<[u64; 3]> {
         let mut slots: Vec<Option<[u64; 3]>> = vec![None; self.max_prims as usize];
         let first = u64::from(g) * u64::from(self.max_prims);
-        for a in self.group(cs, seed, g).into_iter().flatten() {
+        for a in self.group(cs, seed, g, "index program").into_iter().flatten() {
             match a[0] {
                 140 => {
                     let off = a[2];
@@ -433,8 +463,9 @@ impl Runs {
 
     /// What the vertex program writes for vertex `v`.
     fn vertex(&self, vs: &Module, seed: u64, v: u64) -> Vec<[u64; 4]> {
-        let r = run_thread_narrow(vs, seed, LIMIT, self.narrow, self.thread(0, 0, Some(v as u32)));
+        let r = run_thread_narrow(vs, seed, self.limit, self.narrow, self.thread(0, 0, Some(v as u32)));
         assert!(r.finished, "seed {seed} vertex {v}: no return");
+        assert!(r.zero_divisions.is_empty(), "seed {seed} vertex {v}: a division by 0 the vertex program made");
         calls(r)
             .map(|a| {
                 assert_eq!(a[0], 5, "seed {seed}: vertex program effect {}", a[0]);
@@ -527,7 +558,7 @@ fn check_split_as(
         let _ = m.write();
     }
     let meshes: Vec<&Module> = std::iter::once(ms).chain(reference.iter().copied()).collect();
-    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform: false, wave: if uniform { 32 } else { 0 } };
+    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform: false, wave: if uniform { 32 } else { 0 }, limit: LIMIT };
     check_stages(&meshes, &cs, &vs, runs, seeds, groups)
 }
 
@@ -599,6 +630,17 @@ fn a_first_lane_read_of_a_join_of_the_lane_is_the_first_threads() {
 }
 
 #[test]
+fn a_first_lane_read_under_a_branch_on_each_lanes_data_asks_each_thread() {
+    let ms = template(Shape { console_order: true, data_first: true, ..Shape::default() });
+    for (a, b) in [(&ms, &ms)] {
+        for passes in [0, super::opt::MODULE] {
+            let (p, v) = check_split_as(a, &[b][..0], passes, 32, 2, !0, true);
+            assert!(p > 500 && v > 100, "too little checked: {p} primitives, {v} vertices");
+        }
+    }
+}
+
+#[test]
 fn small_values_take_every_branch_both_ways() {
     let ms = template(Shape::default());
     let (p, v) = check_split(&ms, &[], super::opt::MODULE, 48, 2, 0xFFFF);
@@ -661,7 +703,7 @@ fn translations_split_into_the_same_primitives_and_vertices() {
         let text = std::fs::read_to_string(std::path::Path::new(&dir).join(format!("{n}.{stage}.ll"))).unwrap();
         super::ll::read(&text).unwrap()
     };
-    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform: false, wave: 32 };
+    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform: false, wave: 32, limit: 1 << 18 };
     let mut checked = 0;
     let mut failed = 0;
     for n in &names {
@@ -679,7 +721,7 @@ fn translations_split_into_the_same_primitives_and_vertices() {
                     .cloned()
                     .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
                     .unwrap_or_default();
-                let kind = if why.contains("barriers") { "UNRUN" } else { "DIFFERS" };
+                let kind = if why.contains("barriers") || why.contains("block limit") { "UNRUN" } else { "DIFFERS" };
                 eprintln!("{kind} {n}: {why}");
                 if kind == "DIFFERS" {
                     failed += 1;
