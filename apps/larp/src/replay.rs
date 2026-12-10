@@ -387,6 +387,54 @@ fn ms(v: Option<f64>) -> String {
     v.map_or("-".into(), |v| format!("{v:.3}"))
 }
 
+/// `larp replay-pack <dir>`: packs `calls.bin` into a new capture folder
+/// (every other file copied) and unpacks it again to check the bytes.
+pub(crate) fn pack(dir: &Path, out: Option<PathBuf>, level: i32, threads: usize, cache_mb: u64, verify: bool) -> Result<i32> {
+    use larp_gpu::replay::pack;
+    let from = dir.join("calls.bin");
+    anyhow::ensure!(from.is_file(), "replay-pack: {} has no calls.bin", dir.display());
+    let out = out.unwrap_or_else(|| {
+        let mut name = dir.file_name().unwrap_or_default().to_os_string();
+        name.push("-packed");
+        dir.with_file_name(name)
+    });
+    anyhow::ensure!(!out.join("calls.bin").exists(), "replay-pack: {} already holds a calls.bin", out.display());
+    copy_tree(dir, &out, true)?;
+    let opts = pack::Options { level, threads: threads.max(1), cache: (cache_mb << 20) / 4096, ..pack::Options::default() };
+    let started = std::time::Instant::now();
+    let stats = pack::pack_file(&from, &out.join("calls.pack"), &opts).context("replay-pack")?;
+    let secs = started.elapsed().as_secs_f64();
+    println!("replay-pack: {} ({:.1} s, {:.0} MB/s) -> {}", stats.text(), secs, stats.out_bytes as f64 / 1e6 / secs, out.display());
+    if verify {
+        let started = std::time::Instant::now();
+        let mut bytes = 0u64;
+        for block in pack::Unpacker::open(&out.join("calls.pack"), threads.max(1), true)? {
+            bytes += block.context("replay-pack: the check failed")?.len() as u64;
+        }
+        let secs = started.elapsed().as_secs_f64();
+        println!("replay-pack: unpacked to the same bytes (blake3) in {secs:.1} s, {:.0} MB/s", bytes as f64 / 1e6 / secs);
+    }
+    Ok(0)
+}
+
+/// Copies `from` into `to` (`calls.bin` left out at the top when `top`).
+fn copy_tree(from: &Path, to: &Path, top: bool) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        if top && e.file_name() == "calls.bin" {
+            continue;
+        }
+        let target = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_tree(&e.path(), &target, false)?;
+        } else {
+            std::fs::copy(e.path(), &target).with_context(|| format!("replay-pack: copying {}", e.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// `larp replay-diff <a> <b>`: prints the compare (and writes it to
 /// `out/report.txt`, with the pictures' differences); 0 when every hash and
 /// picture is equal, 2 when not.

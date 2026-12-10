@@ -198,8 +198,14 @@ pub struct Record<'a> {
 /// The records of a stream in memory, in order.
 pub fn records(stream: &[u8]) -> anyhow::Result<Vec<Record<'_>>> {
     anyhow::ensure!(stream.len() >= 8 && &stream[..8] == MAGIC, "not a replay capture stream");
-    let mut at = 8;
     let mut out = Vec::new();
+    records_from(stream, 8, &mut out)?;
+    Ok(out)
+}
+
+/// The records of `stream` from byte `at` on (whole records to its end),
+/// added to `out`.
+pub fn records_from<'a>(stream: &'a [u8], mut at: usize, out: &mut Vec<Record<'a>>) -> anyhow::Result<()> {
     while at + 4 <= stream.len() {
         let len = u32::from_le_bytes(stream[at..at + 4].try_into()?) as usize;
         let body = stream.get(at + 4..at + 4 + len).ok_or_else(|| anyhow::anyhow!("a record runs past the end at {at}"))?;
@@ -213,7 +219,7 @@ pub fn records(stream: &[u8]) -> anyhow::Result<Vec<Record<'_>>> {
         });
         at += 4 + len;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Reads a record's payload back, keeping what pointers point at alive

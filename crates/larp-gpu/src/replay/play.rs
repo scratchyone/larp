@@ -194,124 +194,148 @@ thread_local! {
 /// Plays the capture in `dir`.
 pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> {
     let started = std::time::Instant::now();
-    let map = Mapped::open(&dir.join("calls.bin"))?;
-    let data = map.bytes();
-    let records = rec::records(&data)?;
+    let path = super::pack::stream_path(dir);
+    let packed = super::pack::is_packed(&path);
+    let map = if packed { None } else { Some(Mapped::open(&path)?) };
     super::set_mode(super::Mode::Replay);
     commit_on_touch();
     *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Report::default());
     FRAMES.store(0, Ordering::Relaxed);
-    let skip = if options.trim { trim_plan(&records)? } else { Skip::default() };
+    let skip = match (&map, options.trim) {
+        (_, false) => Skip::default(),
+        (Some(m), true) => trim_plan(&rec::records(m.bytes())?)?,
+        (None, true) => trim_plan_packed(&path)?,
+    };
+    let mut unpacker = if packed { Some(super::pack::Unpacker::open(&path, UNPACK_THREADS, false)?) } else { None };
     let mut pending: HashMap<u32, VecDeque<(usize, usize)>> = HashMap::new();
     let mut memory_bytes = 0u64;
     let mut side_buffers = super::side::Buffers::default();
     let (mut calls, mut count) = (0u64, 0u64);
-    let mut kinds: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    for r in &records {
-        let kind = if r.table == rec::T_EVENT { format!("event {}", r.slot) } else { format!("table {}", r.table) };
-        let e = kinds.entry(kind).or_default();
-        e.0 += 1;
-        e.1 += r.payload.len() as u64 + 4 + rec::HEADER as u64;
-    }
-    for r in &records {
-        count += 1;
-        if r.table == rec::T_EVENT {
-            let mut rd = Rd::new(r.payload);
-            match r.slot {
-                s if s == Ev::Device as u16 => {
-                    let run: u64 = rd.v();
-                    let version: u32 = rd.v();
-                    let newer: u8 = rd.v();
-                    let ours = make_device(version, newer != 0)?;
-                    super::play_objects().set(run, ours);
+    let mut kind_counts: BTreeMap<(u8, u16), (u64, u64)> = BTreeMap::new();
+    let mut whole = map.as_ref().map(Mapped::bytes);
+    'play: loop {
+        let block;
+        let data: &[u8] = match (whole.take(), unpacker.as_mut()) {
+            (Some(bytes), _) => {
+                anyhow::ensure!(bytes.len() >= 8 && &bytes[..8] == rec::MAGIC, "not a replay capture stream");
+                bytes
+            }
+            (None, Some(u)) => match u.next() {
+                Some(b) => {
+                    block = b?;
+                    &block
                 }
-                s if s == Ev::Reserved as u16 => {
-                    let (base, len): (u64, u64) = (rd.v(), rd.v());
-                    let (kind, flags, protect, placed): (u32, u64, u32, u8) = (rd.v(), rd.v(), rd.v(), rd.v());
-                    crate::regions::reserved(base as usize, len as usize, kind, flags, protect, placed != 0);
-                }
-                s if s == Ev::Remapped as u16 => {
-                    let (at, len): (u64, u64) = (rd.v(), rd.v());
-                    crate::title_memory_remapped(at as usize, len as usize);
-                }
-                s if s == Ev::Block as u16 => {
-                    let (at, len): (u64, u64) = (rd.v(), rd.v());
-                    pending.entry(r.thread).or_default().push_back((at as usize, len as usize));
-                }
-                s if s == Ev::Memory as u16 => {
-                    let at: u64 = rd.v();
-                    let len: u32 = rd.v();
-                    let bytes = &rd.left()[..len as usize];
-                    for (from, to) in outside_ours(at, bytes.len() as u64) {
-                        let part = &bytes[(from - at) as usize..(to - at) as usize];
-                        let p = commit(from as usize, part.len());
-                        if !p.is_null() {
-                            // SAFETY: committed above, at the run's address.
-                            unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), p, part.len()) };
+                None => break,
+            },
+            (None, None) => break,
+        };
+        let mut records = Vec::new();
+        rec::records_from(data, if packed { 0 } else { 8 }, &mut records)?;
+        for r in &records {
+            let e = kind_counts.entry((r.table, if r.table == rec::T_EVENT { r.slot } else { 0 })).or_default();
+            e.0 += 1;
+            e.1 += r.payload.len() as u64 + 4 + rec::HEADER as u64;
+        }
+        for r in &records {
+            count += 1;
+            if r.table == rec::T_EVENT {
+                let mut rd = Rd::new(r.payload);
+                match r.slot {
+                    s if s == Ev::Device as u16 => {
+                        let run: u64 = rd.v();
+                        let version: u32 = rd.v();
+                        let newer: u8 = rd.v();
+                        let ours = make_device(version, newer != 0)?;
+                        super::play_objects().set(run, ours);
+                    }
+                    s if s == Ev::Reserved as u16 => {
+                        let (base, len): (u64, u64) = (rd.v(), rd.v());
+                        let (kind, flags, protect, placed): (u32, u64, u32, u8) = (rd.v(), rd.v(), rd.v(), rd.v());
+                        crate::regions::reserved(base as usize, len as usize, kind, flags, protect, placed != 0);
+                    }
+                    s if s == Ev::Remapped as u16 => {
+                        let (at, len): (u64, u64) = (rd.v(), rd.v());
+                        crate::title_memory_remapped(at as usize, len as usize);
+                    }
+                    s if s == Ev::Block as u16 => {
+                        let (at, len): (u64, u64) = (rd.v(), rd.v());
+                        pending.entry(r.thread).or_default().push_back((at as usize, len as usize));
+                    }
+                    s if s == Ev::Memory as u16 => {
+                        let at: u64 = rd.v();
+                        let len: u32 = rd.v();
+                        let bytes = &rd.left()[..len as usize];
+                        for (from, to) in outside_ours(at, bytes.len() as u64) {
+                            let part = &bytes[(from - at) as usize..(to - at) as usize];
+                            let p = commit(from as usize, part.len());
+                            if !p.is_null() {
+                                // SAFETY: committed above, at the run's address.
+                                unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), p, part.len()) };
+                            }
+                        }
+                        memory_bytes += u64::from(len);
+                    }
+                    s if s == Ev::Side as u16 => {
+                        let blocks = pending.remove(&r.thread).unwrap_or_default();
+                        BLOCKS.with(|b| *b.borrow_mut() = blocks);
+                        if let Err(why) = super::side::play(&mut rd, &mut side_buffers) {
+                            report(|rep| {
+                                let e = rep.failed.entry((r.table, r.slot)).or_insert((0, why));
+                                e.0 += 1;
+                            });
+                        }
+                        let left = BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+                        report(|rep| rep.blocks_left += left.len() as u64);
+                    }
+                    s if s == Ev::Fence as u16 && options.trim => {
+                        let (run, value): (u64, u64) = (rd.v(), rd.v());
+                        match super::object(run) {
+                            Some(f) if !f.is_null() => crate::fence::set(f, value),
+                            _ => note("a fence of the window the player has not made"),
                         }
                     }
-                    memory_bytes += u64::from(len);
-                }
-                s if s == Ev::Side as u16 => {
-                    let blocks = pending.remove(&r.thread).unwrap_or_default();
-                    BLOCKS.with(|b| *b.borrow_mut() = blocks);
-                    if let Err(why) = super::side::play(&mut rd, &mut side_buffers) {
-                        report(|rep| {
-                            let e = rep.failed.entry((r.table, r.slot)).or_insert((0, why));
-                            e.0 += 1;
-                        });
+                    s if s == Ev::Window as u16 && options.trim => {
+                        let frame: u64 = rd.v();
+                        FRAMES.store(frame, Ordering::Relaxed);
+                        super::bench::at_frame(frame);
+                        let pack = super::card::Pack::open(&dir.join("card.pack"))?;
+                        let tally = super::card::seed_counted(&pack)?;
+                        tracing::info!(frame, ?tally, "replay: the window opens (trimmed play)");
                     }
-                    let left = BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut()));
-                    report(|rep| rep.blocks_left += left.len() as u64);
+                    s if s == Ev::End as u16 => break 'play,
+                    _ => {}
                 }
-                s if s == Ev::Fence as u16 && options.trim => {
-                    let (run, value): (u64, u64) = (rd.v(), rd.v());
-                    match super::object(run) {
-                        Some(f) if !f.is_null() => crate::fence::set(f, value),
-                        _ => note("a fence of the window the player has not made"),
-                    }
-                }
-                s if s == Ev::Window as u16 && options.trim => {
-                    let frame: u64 = rd.v();
-                    FRAMES.store(frame, Ordering::Relaxed);
-                    super::bench::at_frame(frame);
-                    let pack = super::card::Pack::open(&dir.join("card.pack"))?;
-                    let tally = super::card::seed_counted(&pack)?;
-                    tracing::info!(frame, ?tally, "replay: the window opens (trimmed play)");
-                }
-                s if s == Ev::End as u16 => break,
-                _ => {}
+                continue;
             }
-            continue;
-        }
-        if skip.skipped(r) {
-            continue;
-        }
-        // References: the title also counts them in its inlined code (the
-        // object header's count), which no record carries, so the player's
-        // counts are not the run's. Objects are kept to the end instead: a
-        // release played early would free what a later call still names.
-        if r.slot == 1 || r.slot == 2 {
-            report(|rep| *rep.notes.entry("references not played (objects kept)").or_default() += 1);
-            continue;
-        }
-        calls += 1;
-        *PLAYING.lock().unwrap_or_else(|e| e.into_inner()) = (r.seq, r.table, r.slot);
-        let blocks = pending.remove(&r.thread).unwrap_or_default();
-        BLOCKS.with(|b| *b.borrow_mut() = blocks);
-        let mut rd = Rd::new(r.payload);
-        if let Err(why) = super::methods::play(r.table, r.slot, &mut rd) {
-            report(|rep| {
-                let e = rep.failed.entry((r.table, r.slot)).or_insert((0, why));
-                e.0 += 1;
-            });
-        }
-        let left = BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut()));
-        if !left.is_empty() {
-            report(|rep| rep.blocks_left += left.len() as u64);
-        }
-        if options.last_frame != 0 && FRAMES.load(Ordering::Relaxed) >= options.last_frame {
-            break;
+            if skip.skipped(r) {
+                continue;
+            }
+            // References: the title also counts them in its inlined code (the
+            // object header's count), which no record carries, so the player's
+            // counts are not the run's. Objects are kept to the end instead: a
+            // release played early would free what a later call still names.
+            if r.slot == 1 || r.slot == 2 {
+                report(|rep| *rep.notes.entry("references not played (objects kept)").or_default() += 1);
+                continue;
+            }
+            calls += 1;
+            *PLAYING.lock().unwrap_or_else(|e| e.into_inner()) = (r.seq, r.table, r.slot);
+            let blocks = pending.remove(&r.thread).unwrap_or_default();
+            BLOCKS.with(|b| *b.borrow_mut() = blocks);
+            let mut rd = Rd::new(r.payload);
+            if let Err(why) = super::methods::play(r.table, r.slot, &mut rd) {
+                report(|rep| {
+                    let e = rep.failed.entry((r.table, r.slot)).or_insert((0, why));
+                    e.0 += 1;
+                });
+            }
+            let left = BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+            if !left.is_empty() {
+                report(|rep| rep.blocks_left += left.len() as u64);
+            }
+            if options.last_frame != 0 && FRAMES.load(Ordering::Relaxed) >= options.last_frame {
+                break 'play;
+            }
         }
     }
     let mut out = REPORT.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -319,12 +343,38 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
     out.calls = calls;
     out.frames = FRAMES.load(Ordering::Relaxed);
     out.memory_bytes = memory_bytes;
-    out.kinds = kinds;
+    out.kinds = kind_counts.into_iter().map(|((t, slot), v)| (if t == rec::T_EVENT { format!("event {slot}") } else { format!("table {t}") }, v)).collect();
     out.seconds = started.elapsed().as_secs_f64();
     if COMMITTED_ON_TOUCH.load(Ordering::Relaxed) > 0 {
         out.notes.insert("title memory pages committed on first touch", COMMITTED_ON_TOUCH.load(Ordering::Relaxed));
     }
     Ok(out)
+}
+
+/// Threads that decompress a packed stream ahead of the player.
+const UNPACK_THREADS: usize = 3;
+
+/// [`trim_plan`] over a packed stream: one pass that keeps the records it
+/// reads.
+fn trim_plan_packed(path: &std::path::Path) -> anyhow::Result<Skip> {
+    let mut kept = Vec::new();
+    for block in super::pack::Unpacker::open(path, UNPACK_THREADS, false)? {
+        let block = block?;
+        let mut records = Vec::new();
+        rec::records_from(&block, 0, &mut records)?;
+        for r in records.iter().filter(|r| trim_reads(r)) {
+            kept.push((r.seq, r.thread, r.table, r.slot, r.payload.to_vec()));
+        }
+    }
+    let records: Vec<rec::Record<'_>> =
+        kept.iter().map(|(seq, thread, table, slot, payload)| rec::Record { seq: *seq, thread: *thread, table: *table, slot: *slot, payload }).collect();
+    trim_plan(&records)
+}
+
+/// The records [`trim_plan`] looks at.
+fn trim_reads(r: &rec::Record<'_>) -> bool {
+    (r.table == rec::T_EVENT && r.slot == Ev::Window as u16)
+        || matches!((r.table, r.slot), (rec::T_QUEUE, 10 | 33) | (rec::T_NEWER_QUEUE, 12 | 35) | (rec::T_LIST, 10 | 137) | (rec::T_NEWER_LIST, 10 | 139))
 }
 
 /// Makes the player's device as the run's was made.
@@ -563,9 +613,16 @@ fn outside_ours(at: u64, len: u64) -> Vec<(u64, u64)> {
 /// choice wins). The switches applied, for the log.
 pub fn apply_run_settings(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
     use std::io::Read;
-    let mut head = vec![0u8; 1 << 20];
-    let n = std::fs::File::open(dir.join("calls.bin"))?.read(&mut head)?;
-    head.truncate(n);
+    let path = super::pack::stream_path(dir);
+    let head = if super::pack::is_packed(&path) {
+        let first = super::pack::Unpacker::open(&path, 1, false)?.next().transpose()?.unwrap_or_default();
+        [rec::MAGIC.as_slice(), &first].concat()
+    } else {
+        let mut head = vec![0u8; 1 << 20];
+        let n = std::fs::File::open(&path)?.read(&mut head)?;
+        head.truncate(n);
+        head
+    };
     anyhow::ensure!(head.len() >= 8 && &head[..8] == rec::MAGIC, "not a replay capture stream");
     let len = u32::from_le_bytes(head[8..12].try_into()?) as usize;
     let body = head.get(12..12 + len).ok_or_else(|| anyhow::anyhow!("first record cut short"))?;

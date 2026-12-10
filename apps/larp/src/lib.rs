@@ -187,6 +187,30 @@ enum Command {
         #[arg(long, default_value_t = 0, hide = true)]
         repeat_index: u32,
     },
+    /// Pack a capture for the frame-replay lab: `calls.bin` becomes a
+    /// smaller `calls.pack` (title memory sent as changes to what each page
+    /// last held, then zstd), which plays the same. Writes a new capture
+    /// folder with the other files copied, and checks it unpacks to the
+    /// same bytes.
+    ReplayPack {
+        /// The capture's folder.
+        dir: PathBuf,
+        /// The packed capture's folder (default: `<dir>-packed`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// zstd level.
+        #[arg(long, default_value_t = 3)]
+        level: i32,
+        /// Compressing threads.
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        /// The page shadow both sides keep, in MiB (the player holds as much).
+        #[arg(long, default_value_t = 1024)]
+        cache_mb: u64,
+        /// Skip unpacking it again to check.
+        #[arg(long)]
+        no_verify: bool,
+    },
     /// Compare two replay outputs, or one and a capture's `golden/`: hashes
     /// per frame and key, pictures pixel by pixel, card time per pass.
     /// Exits 0 when every hash and picture is equal, 2 when not.
@@ -337,6 +361,9 @@ fn run_cli_code() -> Result<i32> {
             return replay::run(&dir, frames, repeat, out, repeat_index);
         }
         Command::ReplayDiff { a, b, out, top } => return replay::diff(&a, &b, out, top),
+        Command::ReplayPack { dir, out, level, threads, cache_mb, no_verify } => {
+            return replay::pack(&dir, out, level, threads, cache_mb, !no_verify);
+        }
         Command::Run {
             exe,
             unimplemented,
