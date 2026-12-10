@@ -257,7 +257,7 @@ fn main() {
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads {
-                    std::thread::Builder::new().stack_size(4 << 30).spawn_scoped(s, || {
+                    std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || {
                         loop {
                             let k = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&i) = ps_needed.get(k) else { break };
@@ -325,13 +325,17 @@ fn main() {
     }
     let mut order: Vec<usize> = (0..cs.len()).collect();
     order.sort_by_key(|&i| (i % 8, i));
+    // XS_SLICES=n: only the first n eighths (n=1: every 8th program, the crew's slice).
+    if let Some(n) = std::env::var("XS_SLICES").ok().and_then(|v| v.parse::<usize>().ok()) {
+        order.retain(|&i| i % 8 < n);
+    }
     let rows_f = Mutex::new(std::fs::OpenOptions::new().append(true).open(&rows_path).expect("csv"));
     let started_f = Mutex::new(std::fs::File::create(&started_path).expect("log"));
     let next = AtomicUsize::new(0);
     let t0 = std::time::Instant::now();
     std::thread::scope(|s| {
         for _ in 0..threads {
-            std::thread::Builder::new().stack_size(4 << 30).spawn_scoped(s, || {
+            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || {
                 loop {
                     // Every 8th program first, then the next residue: a run cut short is
                     // still a set of whole strided slices.
