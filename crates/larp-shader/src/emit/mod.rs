@@ -97,6 +97,9 @@
 //!   It binds nothing.
 
 mod alike;
+#[cfg(feature = "decomp")]
+pub mod bitcode;
+#[cfg(not(feature = "decomp"))]
 mod bitcode;
 #[cfg(test)]
 mod lane_reach_tests;
