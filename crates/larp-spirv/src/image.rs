@@ -290,6 +290,9 @@ impl Emit<'_> {
             unreachable!()
         };
         let name = inst.name();
+        if name.starts_with("image_bvh") {
+            return self.bvh(inst, g);
+        }
         if *tfe || *lwe {
             return Err("an image access with TFE or LWE");
         }

@@ -403,6 +403,8 @@ pub(super) struct Emit<'a> {
     /// Values scalar moves set to constants.
     constants: HashMap<Value, u32>,
     pub static_samplers: Vec<[u32; 4]>,
+    /// Float operations the driver may not contract (decorated NoContraction if they survive).
+    no_contract: HashSet<Id>,
     /// Whether a sample takes its level from derivatives.
     derivatives: bool,
     cur: usize,
@@ -715,6 +717,7 @@ impl<'a> Emit<'a> {
             sampler_arrays: HashMap::new(),
             constants,
             static_samplers: Vec::new(),
+            no_contract: HashSet::new(),
             derivatives: false,
             cur: GLOBAL,
             entry_label: 0,
@@ -797,6 +800,24 @@ impl<'a> Emit<'a> {
         let mut code = code;
         super::opt::phis(&mut code.code);
         super::opt::dead(&mut code.code);
+        if !self.no_contract.is_empty() {
+            let mut at = 0;
+            while at < code.code.len() {
+                let w = code.code[at];
+                let n = (w >> 16) as usize;
+                if n == 0 {
+                    break;
+                }
+                let opcode = (w & 0xFFFF) as u16;
+                if matches!(opcode, op::F_ADD | op::F_SUB | op::F_MUL)
+                    && self.no_contract.contains(&code.code[at + 2])
+                {
+                    // NoContraction.
+                    self.m.decorate(code.code[at + 2], 42, &[]);
+                }
+                at += n;
+            }
+        }
         let mut words = Vec::new();
         let mut put = |opcode: u16, ops: &[u32]| {
             words.push(((ops.len() as u32 + 1) << 16) | u32::from(opcode));
@@ -2016,6 +2037,8 @@ fn self_offset(p: &Program, b: usize) -> usize {
 }
 
 // The instruction lowering is in a file of its own.
+#[path = "bvh.rs"]
+mod bvh;
 #[path = "image.rs"]
 mod image;
 #[path = "inst.rs"]
