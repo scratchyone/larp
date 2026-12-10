@@ -14,7 +14,7 @@
 use rdna2_sem::bv::C;
 use rdna2_sem::fp::{F16, F32};
 use rdna2_sem::mode::{ctl16, ctl32};
-use rdna2_sem::ops::{self, LaneIn, farith};
+use rdna2_sem::ops::{self, farith, LaneIn};
 use std::collections::BTreeMap;
 
 fn eval(op: &str, mode: u32, src: &[u128]) -> u128 {
@@ -27,11 +27,7 @@ fn eval(op: &str, mode: u32, src: &[u128]) -> u128 {
         "@v_min3_f16" | "@v_max3_f16" => {
             let s: Vec<C> = src.iter().map(|&x| C::new(16, x)).collect();
             let c = ctl16(&m);
-            if op == "@v_min3_f16" {
-                farith::min3(F16, &s[0], &s[1], &s[2], &c).v
-            } else {
-                farith::max3(F16, &s[0], &s[1], &s[2], &c).v
-            }
+            if op == "@v_min3_f16" { farith::min3(F16, &s[0], &s[1], &s[2], &c).v } else { farith::max3(F16, &s[0], &s[1], &s[2], &c).v }
         }
         _ if op.starts_with("@cmp_") => {
             let (p, f) = op[5..].split_once('_').unwrap();
@@ -52,12 +48,7 @@ fn eval(op: &str, mode: u32, src: &[u128]) -> u128 {
         }
         _ => {
             let o = ops::find(op).unwrap_or_else(|| panic!("no op {op}"));
-            let s: Vec<C> = o
-                .src
-                .iter()
-                .zip(src)
-                .map(|(t, &x)| C::new(t.width(), x))
-                .collect();
+            let s: Vec<C> = o.src.iter().zip(src).map(|(t, &x)| C::new(t.width(), x)).collect();
             let r = (o.c)(&LaneIn { mode: m, src: s });
             r.d.or(r.sd).unwrap().v
         }
@@ -81,37 +72,22 @@ fn anyps5_measured_rows() {
             vec![(it.map(hex).collect(), hex(want))]
         } else {
             let vals: Vec<u128> = it.next().unwrap().split(',').map(hex).collect();
-            let digits: Vec<u8> = want
-                .bytes()
-                .rev()
-                .map(|b| (b as char).to_digit(16).unwrap() as u8)
-                .collect();
+            let digits: Vec<u8> = want.bytes().rev().map(|b| (b as char).to_digit(16).unwrap() as u8).collect();
             (0..256)
-                .map(|p| {
-                    (
-                        vec![vals[p / 16], vals[p % 16]],
-                        (digits[p / 4] >> (p % 4) & 1) as u128,
-                    )
-                })
+                .map(|p| (vec![vals[p / 16], vals[p % 16]], (digits[p / 4] >> (p % 4) & 1) as u128))
                 .collect()
         };
         for (args, want) in cases {
             let got = eval(op, mode, &args);
             n += 1;
             if got != want {
-                bad.entry(format!("{src} {op} mode {mode:#x}"))
-                    .or_default()
-                    .push(format!("{args:x?} got {got:#x} want {want:#x}"));
+                bad.entry(format!("{src} {op} mode {mode:#x}")).or_default().push(format!("{args:x?} got {got:#x} want {want:#x}"));
             }
         }
     }
     let total: usize = bad.values().map(|v| v.len()).sum();
     for (k, v) in &bad {
-        eprintln!(
-            "{k}: {} bad, e.g. {}",
-            v.len(),
-            v[..v.len().min(3)].join("; ")
-        );
+        eprintln!("{k}: {} bad, e.g. {}", v.len(), v[..v.len().min(3)].join("; "));
     }
     assert_eq!(total, 0, "{total} of {n} measured rows differ");
 }

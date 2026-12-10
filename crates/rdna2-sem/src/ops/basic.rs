@@ -16,13 +16,7 @@ pub fn v_cndmask_b32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
 
 pub fn ops() -> Vec<Op> {
     vec![
-        Op {
-            float_mods: false,
-            ..op!("v_add_nc_u32", v_add_nc_u32, [B32, B32] -> B32)
-        },
-        Op {
-            float_mods: false,
-            ..op!("v_cndmask_b32", v_cndmask_b32, [B32, B32, Bit] -> B32)
-        },
+        Op { float_mods: false, ..op!("v_add_nc_u32", v_add_nc_u32, [B32, B32] -> B32) },
+        Op { float_mods: false, ..op!("v_cndmask_b32", v_cndmask_b32, [B32, B32, Bit] -> B32) },
     ]
 }

@@ -42,10 +42,7 @@ pub fn ovfl16<B: Bv>(mode: &B, r: &B, srcs: &[&B]) -> B {
     for s in srcs {
         from_inf = from_inf.bor(&fp::is_inf(F16, s)).bor(&fp::is_nan(F16, s));
     }
-    let clamp = mode
-        .bit(bits::FP16_OVFL)
-        .band(&fp::is_inf(F16, r))
-        .band(&from_inf.not());
+    let clamp = mode.bit(bits::FP16_OVFL).band(&fp::is_inf(F16, r)).band(&from_inf.not());
     let max = fp::sign(F16, r).concat(&B::lit(15, F16.max_finite()));
     B::ite(&clamp, &max, r)
 }
@@ -58,11 +55,7 @@ fn d16<B: Bv>(i: &LaneIn<B>, r: B) -> LaneOut<B> {
 /// The same controls with f32 denormals flushed both ways (the gfx10.1 mad forms
 /// ignore MODE's f32 denormal field).
 fn flushing<B: Bv>(c: &Ctl<B>) -> Ctl<B> {
-    Ctl {
-        den_in: B::f(),
-        den_out: B::f(),
-        ..c.clone()
-    }
+    Ctl { den_in: B::f(), den_out: B::f(), ..c.clone() }
 }
 
 /// DX9 product: +0 when either factor is zero after input flushing (∞ and NaN
@@ -120,19 +113,13 @@ pub fn med3<B: Bv>(f: Fmt, a: &B, b: &B, z: &B, c: &Ctl<B>) -> B {
     let fa = fp::flush_in(f, a, &c.den_in);
     let fb = fp::flush_in(f, b, &c.den_in);
     let fz = fp::flush_in(f, z, &c.den_in);
-    let nan = fp::is_nan(f, &fa)
-        .bor(&fp::is_nan(f, &fb))
-        .bor(&fp::is_nan(f, &fz));
+    let nan = fp::is_nan(f, &fa).bor(&fp::is_nan(f, &fb)).bor(&fp::is_nan(f, &fz));
     let m = max3(f, &fa, &fb, &fz, c);
     let (m_is_a, m_is_b) = (m.eq(&fa), m.eq(&fb));
     let r = B::ite(
         &m_is_a,
         &minmax(f, &fb, &fz, c, true),
-        &B::ite(
-            &m_is_b,
-            &minmax(f, &fa, &fz, c, true),
-            &minmax(f, &fa, &fb, c, true),
-        ),
+        &B::ite(&m_is_b, &minmax(f, &fa, &fz, c, true), &minmax(f, &fa, &fb, c, true)),
     );
     B::ite(&nan, &min3(f, &fa, &fb, &fz, c), &r)
 }
@@ -190,9 +177,7 @@ pub fn cmp<B: Bv>(f: Fmt, p: Pred, a: &B, b: &B, c: &Ctl<B>) -> B {
 pub fn class<B: Bv>(f: Fmt, x: &B, mask: &B) -> B {
     let s = fp::sign(f, x);
     let ps = s.not();
-    let normal = fp::exp_field(f, x)
-        .any()
-        .band(&fp::exp_field(f, x).eq(&B::ones(f.e)).not());
+    let normal = fp::exp_field(f, x).any().band(&fp::exp_field(f, x).eq(&B::ones(f.e)).not());
     let zero = fp::is_zero(f, x);
     let den = fp::is_denorm(f, x);
     let inf = fp::is_inf(f, x);
@@ -240,13 +225,7 @@ pub fn v_mul_legacy_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     LaneOut::d(legacy_mul(&i.src[0], &i.src[1], &ctl32(&i.mode)))
 }
 pub fn v_fma_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
-    LaneOut::d(fp::fma(
-        F32,
-        &i.src[0],
-        &i.src[1],
-        &i.src[2],
-        &ctl32(&i.mode),
-    ))
+    LaneOut::d(fp::fma(F32, &i.src[0], &i.src[1], &i.src[2], &ctl32(&i.mode)))
 }
 /// gfx10.1 v_mad_f32 / v_mac_f32 / v_madak_f32: product rounded (MODE round) and
 /// flushed (tininess on the unbounded-exponent rounding), then added; sources,
@@ -257,13 +236,7 @@ pub fn v_mad_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     LaneOut::d(fp::add(F32, &p, &i.src[2], &c))
 }
 pub fn v_mad_legacy_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
-    LaneOut::d(mad_legacy(
-        MAD_LEGACY,
-        &i.src[0],
-        &i.src[1],
-        &i.src[2],
-        &ctl32(&i.mode),
-    ))
+    LaneOut::d(mad_legacy(MAD_LEGACY, &i.src[0], &i.src[1], &i.src[2], &ctl32(&i.mode)))
 }
 pub fn mad_legacy<B: Bv>(k: LegacyMad, a: &B, b: &B, z: &B, c: &Ctl<B>) -> B {
     match k {
@@ -275,11 +248,7 @@ pub fn mad_legacy<B: Bv>(k: LegacyMad, a: &B, b: &B, z: &B, c: &Ctl<B>) -> B {
             let fa = fp::flush_in(F32, a, &c.den_in);
             let fb = fp::flush_in(F32, b, &c.den_in);
             let zf = fp::is_zero(F32, &fa).bor(&fp::is_zero(F32, &fb));
-            B::ite(
-                &zf,
-                &fp::add(F32, &B::zero(32), z, c),
-                &fp::fma(F32, &fa, &fb, z, c),
-            )
+            B::ite(&zf, &fp::add(F32, &B::zero(32), z, c), &fp::fma(F32, &fa, &fb, z, c))
         }
     }
 }
@@ -321,13 +290,7 @@ pub fn v_mul_f16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
 /// tininess agree on every measured row; after-rounding is the choice here.
 pub fn v_fma_f16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let c = ctl16(&i.mode);
-    let c = Ctl {
-        policy: fp::Policy {
-            fma_tiny: fp::Tiny::AfterRounding,
-            ..c.policy
-        },
-        ..c
-    };
+    let c = Ctl { policy: fp::Policy { fma_tiny: fp::Tiny::AfterRounding, ..c.policy }, ..c };
     d16(i, fp::fma(F16, &i.src[0], &i.src[1], &i.src[2], &c))
 }
 pub fn v_min_f16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {

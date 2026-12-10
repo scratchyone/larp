@@ -9,8 +9,8 @@
 use crate::bv::{Bv, C, S};
 
 pub mod basic;
-pub mod conv;
 pub mod farith;
+pub mod conv;
 
 /// How an operand or result is typed, for modifiers and for tests' input choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -61,22 +61,13 @@ pub struct LaneOut<B: Bv> {
 
 impl<B: Bv> LaneOut<B> {
     pub fn d(d: B) -> Self {
-        LaneOut {
-            d: Some(d),
-            sd: None,
-        }
+        LaneOut { d: Some(d), sd: None }
     }
     pub fn bit(b: B) -> Self {
-        LaneOut {
-            d: None,
-            sd: Some(b),
-        }
+        LaneOut { d: None, sd: Some(b) }
     }
     pub fn both(d: B, b: B) -> Self {
-        LaneOut {
-            d: Some(d),
-            sd: Some(b),
-        }
+        LaneOut { d: Some(d), sd: Some(b) }
     }
 }
 
@@ -109,14 +100,7 @@ pub struct Op {
 
 impl std::fmt::Debug for Op {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(
-            f,
-            "Op({} {:?} -> {:?}{})",
-            self.name,
-            self.src,
-            self.dst,
-            if self.sd { " +sd" } else { "" }
-        )
+        write!(f, "Op({} {:?} -> {:?}{})", self.name, self.src, self.dst, if self.sd { " +sd" } else { "" })
     }
 }
 
