@@ -6511,7 +6511,7 @@ impl State {
                 }),
             };
             if let Some(owed) = self.graph.dispatch(list.id(), &access, Some(grid)) {
-                self.flush_batch(list);
+                self.flush_batch(list, Why::Barrier);
                 crate::barriers::record_owed(list, &owed);
             }
         }
