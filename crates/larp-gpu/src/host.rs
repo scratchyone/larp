@@ -133,6 +133,29 @@ pub(crate) struct Host {
 pub(crate) enum BatchKind {
     DispatchMesh,
     Dispatch,
+    Draw,
+    DrawIndexed,
+}
+
+impl BatchKind {
+    /// Dwords of the trailing action argument in one indirect record:
+    /// `D3D12_DISPATCH_MESH_ARGUMENTS` / `D3D12_DISPATCH_ARGUMENTS` (3),
+    /// `D3D12_DRAW_ARGUMENTS` (4), `D3D12_DRAW_INDEXED_ARGUMENTS` (5).
+    #[inline]
+    pub(crate) const fn action_words(self) -> usize {
+        match self {
+            BatchKind::DispatchMesh | BatchKind::Dispatch => 3,
+            BatchKind::Draw => 4,
+            BatchKind::DrawIndexed => 5,
+        }
+    }
+
+    /// Whether the kind runs at the compute bind point (a compute command
+    /// signature, which changes compute root arguments only).
+    #[inline]
+    pub(crate) const fn compute(self) -> bool {
+        matches!(self, BatchKind::Dispatch)
+    }
 }
 
 /// One varying inline root argument inside a batched `ID3D12CommandSignature`.
@@ -3869,6 +3892,12 @@ pub(crate) struct HostList {
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// Moved by every command the layer records on the list that is work or
+    /// a barrier ([`HostList::note_gpu_work`], [`HostList::noted_barrier`],
+    /// [`HostList::own_use`]): a draw batch held while a bind records checks
+    /// that nothing was recorded ahead of the draws it holds
+    /// ([`HostList::inline_seq`], `crate::draw`).
+    inline_seq: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -8735,6 +8764,7 @@ impl Host {
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+                inline_seq: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -8762,13 +8792,16 @@ impl Host {
     /// root arguments `args` (`LARP_OPT_DRAW_BATCH`).
     pub(crate) fn batch_signature(
         &self,
-        root: &ID3D12RootSignature,
+        root: Option<&ID3D12RootSignature>,
         kind: BatchKind,
         args: &[BatchArg],
         stride: u32,
     ) -> Option<ID3D12CommandSignature> {
+        // D3D12: the root signature is given if and only if the command
+        // signature changes a root argument.
+        let root = if args.is_empty() { None } else { Some(root?) };
         let key = BatchSigKey {
-            root: if args.is_empty() { 0 } else { root.as_raw() as usize },
+            root: root.map_or(0, |r| r.as_raw() as usize),
             kind,
             stride,
             args: args.to_vec(),
@@ -8813,6 +8846,8 @@ impl Host {
         action.Type = match kind {
             BatchKind::DispatchMesh => D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
             BatchKind::Dispatch => D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+            BatchKind::Draw => D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+            BatchKind::DrawIndexed => D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
         };
         descs.push(action);
         let desc = D3D12_COMMAND_SIGNATURE_DESC {
@@ -8821,10 +8856,10 @@ impl Host {
             pArgumentDescs: descs.as_ptr(),
             NodeMask: 0,
         };
-        let root_sig = (!args.is_empty()).then_some(root);
         let mut sig: Option<ID3D12CommandSignature> = None;
         // SAFETY: live device, valid `descs` slice, live `root` when modifying root args.
-        let ok = unsafe { self.device.CreateCommandSignature(&desc, root_sig, &mut sig) }.is_ok();
+        let ok = unsafe { self.device.CreateCommandSignature(&desc, root, &mut sig) }.is_ok();
+        crate::draw::batch_signature_made(ok && sig.is_some());
         let sig = ok.then_some(sig).flatten()?;
         let mut cache = self.batch_sigs.write().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= MAX_BATCH_SIGS {
@@ -13682,6 +13717,7 @@ impl HostList {
     /// barriers. Single relaxed atomic load in the common case (no barrier cached).
     #[inline]
     pub(crate) fn note_gpu_work(&self) {
+        self.bump_inline();
         if self.had_barriers.load(Ordering::Relaxed) {
             self.had_barriers.store(false, Ordering::Relaxed);
             self.last_globals.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -13928,6 +13964,7 @@ impl HostList {
             from
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
+        self.bump_inline();
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
     }
@@ -14358,7 +14395,23 @@ impl HostList {
 
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
+        self.bump_inline();
         self.has_barrier.store(true, Ordering::Relaxed);
+    }
+
+    /// One more command of work or a barrier recorded on the list
+    /// ([`HostList::inline_seq`]). One thread records a list at a time.
+    #[inline]
+    fn bump_inline(&self) {
+        let n = self.inline_seq.load(Ordering::Relaxed);
+        self.inline_seq.store(n.wrapping_add(1), Ordering::Relaxed);
+    }
+
+    /// The count [`HostList::bump_inline`] moves: equal before and after a
+    /// stretch of recording, nothing of work or a barrier was recorded in it.
+    #[inline]
+    pub(crate) fn inline_seq(&self) -> u64 {
+        self.inline_seq.load(Ordering::Relaxed)
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -16890,6 +16943,7 @@ impl Meter {
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
+            crate::draw::batch_line(line_frames);
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -22112,6 +22166,7 @@ pub(crate) mod pix_test_support {
             card_closed: Mutex::default(),
             id: std::sync::atomic::AtomicU64::new(fresh_id()),
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+            inline_seq: std::sync::atomic::AtomicU64::new(0),
             _alive: Counted::new(),
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),

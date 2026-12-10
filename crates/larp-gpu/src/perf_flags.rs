@@ -195,8 +195,18 @@ pub(crate) fn opt_draw_batch() -> bool {
     env_bool_default_off(
         &ON,
         "LARP_OPT_DRAW_BATCH",
-        "coalesce consecutive same-PSO DispatchMesh/Dispatch via ExecuteIndirect, opt-in",
+        "coalesce consecutive same-PSO DispatchMesh/Dispatch/DrawInstanced/DrawIndexedInstanced via ExecuteIndirect, opt-in",
     )
+}
+
+/// With [`opt_draw_batch`] on: whether title `DrawInstanced` /
+/// `DrawIndexedInstanced` calls join batches too (default on;
+/// `LARP_OPT_DRAW_BATCH_DRAWS=0` keeps batching to mesh dispatches and
+/// dispatches, for an A/B of the draw kinds alone).
+#[inline]
+pub(crate) fn opt_draw_batch_draws() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    opt_draw_batch() && env_bool(&ON, "LARP_OPT_DRAW_BATCH_DRAWS", "draw batching covers DrawInstanced/DrawIndexedInstanced")
 }
 
 #[inline]

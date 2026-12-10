@@ -182,16 +182,16 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 /// Flushes any buffered `ExecuteIndirect` draw/dispatch batch on `this` before
 /// recording a non-draw command into its host list.
 #[inline]
-fn flush_pending(this: This) {
-    with_state(this, |host, state| state.flush_batch(host));
+fn flush_pending(this: This, why: crate::draw::Why) {
+    with_state(this, |host, state| state.flush_batch(host, why));
 }
 
 /// Flushes any buffered draw/dispatch batch and invalidates cached VRS rate
 /// image tracking before a barrier, copy, or resolve.
 #[inline]
-fn flush_pending_barrier(this: This) {
+fn flush_pending_barrier(this: This, why: crate::draw::Why) {
     with_state(this, |host, state| {
-        state.flush_batch(host);
+        state.flush_batch(host, why);
         state.invalidate_vrs_image();
     });
 }
@@ -271,6 +271,8 @@ pub(crate) fn with_recording<R>(
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    // The title's draws held for a batch run before the layer's work.
+    state.before_foreign(host, crate::draw::Why::Layer);
     Some(f(host, &mut state))
 }
 
@@ -1194,7 +1196,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
     let _zone = larp_tracy::zone_fine!("list: barrier");
-    flush_pending_barrier(this);
+    flush_pending_barrier(this, crate::draw::Why::Barrier);
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -1391,7 +1393,7 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
-    flush_pending_barrier(this);
+    flush_pending_barrier(this, crate::draw::Why::Copy);
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1418,7 +1420,7 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
-    flush_pending_barrier(this);
+    flush_pending_barrier(this, crate::draw::Why::Copy);
     let Some(list) = host_list(this) else {
         return;
     };
@@ -1480,7 +1482,7 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
-    flush_pending_barrier(this);
+    flush_pending_barrier(this, crate::draw::Why::Copy);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -1783,7 +1785,7 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    flush_pending_barrier(this);
+    flush_pending_barrier(this, crate::draw::Why::Copy);
     let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
         return false;
     };
@@ -1837,7 +1839,7 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve");
-    flush_pending_barrier(this);
+    flush_pending_barrier(this, crate::draw::Why::Copy);
     if let Some(list) = host_list(this)
         && !list.is_compute()
         && let (Some(to), Some(from)) = (
@@ -1909,7 +1911,7 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
-    flush_pending(this);
+    flush_pending(this, crate::draw::Why::Copy);
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
@@ -1965,7 +1967,7 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
-    flush_pending(this);
+    flush_pending(this, crate::draw::Why::Copy);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
@@ -2016,7 +2018,7 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
-    flush_pending_barrier(this);
+    flush_pending_barrier(this, crate::draw::Why::Copy);
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
@@ -2095,7 +2097,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
-    flush_pending(this);
+    flush_pending(this, crate::draw::Why::Query);
     if let Some(host) = host_list(this)
         && !host.is_compute()
     {
@@ -2105,7 +2107,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
-    flush_pending(this);
+    flush_pending(this, crate::draw::Why::Query);
     if let Some(host) = host_list(this)
         && !host.is_compute()
     {
@@ -2209,7 +2211,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
-    flush_pending_barrier(this);
+    flush_pending_barrier(this, crate::draw::Why::Barrier);
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2827,7 +2829,7 @@ extern "system" fn wait_value64(
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     if count > 0 {
-        flush_pending_barrier(this);
+        flush_pending_barrier(this, crate::draw::Why::Barrier);
     }
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
@@ -2967,6 +2969,9 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
     if !forward || this.is_null() {
         return;
     }
+    // A marker forwarded to the host list stands after the title's draws
+    // recorded before it, held ones too.
+    flush_pending(this, crate::draw::Why::Marker);
     // SAFETY: `this` is non-null and points to one of our live `List`s.
     let list = unsafe { &*this.cast::<List>() };
     let Some(host) = list.host.as_ref() else {
