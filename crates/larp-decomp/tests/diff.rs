@@ -159,3 +159,8 @@ fn divergent_loop() {
 fn guarded_w64() {
     check(programs::GUARDED_W64, true);
 }
+
+#[test]
+fn scalar_in_divergent() {
+    check(programs::SCALAR_IN_DIVERGENT, false);
+}
