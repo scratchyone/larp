@@ -583,3 +583,43 @@ fn mesh_pipelines_use_explicit_blob_cache_by_default() {
     assert_eq!(&*res.unwrap(), BLOB_A);
     assert_eq!(how_made(), "blob");
 }
+
+#[test]
+fn every_way_a_pipeline_is_asked_for_names_it_for_the_warm_manifest() {
+    // Before, only `pipeline_in` said the name: the pipeline library's path
+    // (`pipeline_with_library`) and the compute pass over did not, so the
+    // warm manifest noted nothing and passed nothing over in any run.
+    let named = "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5";
+    let _ = take_last_name();
+    let _ = unless_on_disk(true, || pass_over_if_on_disk(named));
+    assert_eq!(take_last_name().as_deref(), Some(named));
+    assert_eq!(take_last_name(), None, "taken once");
+
+    let other = "fedcba9876543210fedcba9876543210";
+    let _ = pipeline_in(None, other, "graphics", |_| Err::<(), _>(windows::core::Error::from(E_INVALIDARG)), |_| {
+        Err(windows::core::Error::from(E_INVALIDARG))
+    });
+    assert_eq!(take_last_name().as_deref(), Some(other));
+}
+
+#[test]
+fn a_manifest_entry_is_passed_over_only_where_describing_it_would_pass_it_over() {
+    let yes = || true;
+    let no = || false;
+    // In the pipeline library, or as a blob on disk.
+    assert!(warm_passes_over_with("graphics", false, false, true, false, yes, no));
+    assert!(warm_passes_over_with("mesh", false, false, true, false, no, yes));
+    assert!(warm_passes_over_with("graphics", false, false, false, false, no, yes));
+    // Neither: described, so it is made and its blob written.
+    assert!(!warm_passes_over_with("graphics", false, true, true, false, no, no));
+    // No library: only the blobs on disk count.
+    assert!(!warm_passes_over_with("graphics", false, true, false, false, yes, no));
+    // A library that migrates warm blobs into itself loads a blob-only one.
+    assert!(!warm_passes_over_with("graphics", false, true, true, true, no, yes));
+    assert!(warm_passes_over_with("graphics", false, true, true, true, yes, yes));
+    // A compute pipeline is passed over for its blob only with the RAM fix.
+    assert!(!warm_passes_over_with("compute", false, false, true, false, yes, yes));
+    assert!(warm_passes_over_with("compute", false, true, true, false, yes, no));
+    // A kind left to the driver's own cache is always described.
+    assert!(!warm_passes_over_with("graphics", true, true, true, false, yes, yes));
+}

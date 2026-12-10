@@ -6,7 +6,7 @@
 //!
 //! A blob's name is a hash of the host description, which follows from the
 //! title pipeline's key only for one build of everything between them: the
-//! executable (translator, root signatures, the host's description of the
+//! executable and the engine module it loads (translator, root signatures, the host's description of the
 //! state), the translation's settings ([`translation_settings`]), the
 //! shader replacements, the driver, the static samplers' places
 //! (`super::samplers`), the host's D3D12 runtime and the environment's
@@ -397,11 +397,17 @@ fn to_hex(bytes: &[u8; 16]) -> String {
 /// What a blob's name follows from, beyond the title pipeline's key.
 #[derive(Clone)]
 struct Parts {
-    /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
+    /// The blobs' folder's own name (adapter, driver and PIX mode, or
+    /// vkd3d-proton's host), not the cache's place: a cache copied or moved
+    /// elsewhere keeps its manifest ([`scope_of`]).
     dir: Vec<u8>,
-    /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
+    /// The executable's hash and the engine module's (`larp_engine.dll`,
+    /// the module this code is linked into, [`engine_hash`]): the
+    /// translator, the host's description of a pipeline and every other
+    /// compiled part. `larp.exe` is a thin host that loads the engine, so
+    /// its hash alone stays the same across engine builds.
     exe: [u8; 32],
+    engine: [u8; 32],
     /// The translation's settings ([`translation_settings`]); its sources
     /// are in [`Parts::exe`].
     translation: [u8; 32],
@@ -431,6 +437,7 @@ impl Parts {
         part(VERSION);
         part(&self.dir);
         part(&self.exe);
+        part(&self.engine);
         part(&self.translation);
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
@@ -460,10 +467,18 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
             return None;
         }
     };
+    let engine = match engine_hash() {
+        Ok(engine) => engine,
+        Err(e) => {
+            tracing::warn!(error = %e, "pipeline warm manifest: off, the engine module cannot be read");
+            return None;
+        }
+    };
     let host = crate::host::host();
     let parts = Parts {
-        dir: dir.as_os_str().as_encoded_bytes().to_vec(),
+        dir: scope_of(dir),
         exe,
+        engine,
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
         replacements: crate::shader_replace::identity(),
@@ -538,6 +553,49 @@ fn exe_hash() -> io::Result<[u8; 32]> {
     Ok(*hash.finalize().as_bytes())
 }
 
+/// The bytes of the module this code is linked into (`larp_engine.dll` in
+/// a release, the test binary in a test), hashed.
+fn engine_hash() -> io::Result<[u8; 32]> {
+    module_bytes(&engine_path()?)
+}
+
+/// The path of the module this code is linked into.
+fn engine_path() -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+        GetModuleHandleExW,
+    };
+    const ROOM: usize = 32_768;
+    let mut module = std::ptr::null_mut();
+    // SAFETY: an address inside this module; the handle is not counted, the
+    // module holds this code and outlives the call.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            engine_path as *const () as *const u16,
+            &mut module,
+        )
+    };
+    if found == 0 || module.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut path = vec![0u16; ROOM];
+    // SAFETY: a module's handle and a buffer of the length given.
+    let length = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), ROOM as u32) } as usize;
+    match path.get(..length).filter(|p| !p.is_empty() && p.len() < ROOM) {
+        Some(path) => Ok(PathBuf::from(OsString::from_wide(path))),
+        None => Err(io::Error::other("the engine module's path is not known")),
+    }
+}
+
+/// What of the blobs' folder goes in the identity: its own name, which
+/// holds the scope (adapter, driver, PIX, vkd3d-proton's host); the folders
+/// above it are only where the cache is kept.
+fn scope_of(dir: &Path) -> Vec<u8> {
+    dir.file_name().unwrap_or(dir.as_os_str()).as_encoded_bytes().to_vec()
+}
+
 /// The loaded module `name`: its path and the bytes of its file, or that it
 /// is not loaded.
 fn module(name: &str) -> Vec<u8> {
@@ -610,8 +668,9 @@ mod tests {
 
     fn parts() -> Parts {
         Parts {
-            dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
+            dir: b"blobs-windows-v1-x".to_vec(),
             exe: [1; 32],
+            engine: [4; 32],
             translation: [2; 32],
             diagnostics: false,
             replacements: [3; 32],
@@ -663,9 +722,10 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 15] = [
+        let flips: [(&str, Flip); 16] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
+            ("engine", |p| p.engine[0] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("diagnostics", |p| p.diagnostics = true),
             ("replacements", |p| p.replacements[5] ^= 1),
@@ -794,6 +854,95 @@ mod tests {
         let mut replaced = base.clone();
         replaced.env.extend(blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("D:\\r"))].into_iter()));
         assert!(decode(&bytes, &replaced.identity()).is_none());
+    }
+
+    /// The menu hold's warm start (SCR-1550, HOME-2878): 89,696 listed
+    /// pipelines, all but the \~8k kept resident made only for their blob,
+    /// every blob on disk. Each was described (translated, its root
+    /// signature and host description made) to learn its blob's name,
+    /// because no run's manifest ever held a name; with the names noted the
+    /// next start passes every blob-only one over from the manifest.
+    #[test]
+    fn a_warm_start_of_89696_pipelines_passes_every_blob_only_one_over() {
+        const LISTED: u32 = 89_696;
+        let hex = |tag: &str, i: u32| {
+            let digest = blake3::hash(format!("{tag}{i}").as_bytes());
+            to_hex(digest.as_bytes()[..16].try_into().unwrap())
+        };
+        let keys: Vec<String> = (0..LISTED).map(|i| hex("key", i)).collect();
+        let names: Vec<String> = (0..LISTED).map(|i| hex("blob", i)).collect();
+
+        // Before: every pass over reached `note` with no name.
+        let mut before = Entries::new();
+        for key in &keys {
+            assert!(!described_into(&mut before, key, None, false));
+        }
+        assert!(before.is_empty());
+        let normal = keys
+            .iter()
+            .filter(|key| {
+                let listed = hex16(key).is_some_and(|k| before.contains_key(&k));
+                warm_decision(Mode::On, true, listed, listed) == Warm::Normal
+            })
+            .count();
+        assert_eq!(normal, LISTED as usize, "without names every pipeline is described");
+
+        // After: the run that passed them over named each blob.
+        let mut after = Entries::new();
+        for (key, name) in keys.iter().zip(&names) {
+            assert!(described_into(&mut after, key, Some(name), false));
+        }
+        let identity = parts().identity();
+        let bytes = encode(&identity, after.into_iter().collect());
+        let began = std::time::Instant::now();
+        let read = decode(&bytes, &identity).expect("this build's manifest");
+        let decoded = began.elapsed();
+        let began = std::time::Instant::now();
+        let mut skipped = 0u32;
+        for (key, name) in keys.iter().zip(&names) {
+            let expected = hex16(key).and_then(|k| read.get(&k)).map(to_hex);
+            assert_eq!(expected.as_deref(), Some(name.as_str()));
+            if warm_decision(Mode::On, true, expected.is_some(), true) == Warm::Skip {
+                skipped += 1;
+            }
+        }
+        let decided = began.elapsed();
+        assert_eq!(skipped, LISTED);
+        eprintln!(
+            "warm manifest: {LISTED} pipelines, file {} bytes, read in {:.1} ms, all passed over in {:.1} ms",
+            bytes.len(),
+            decoded.as_secs_f64() * 1e3,
+            decided.as_secs_f64() * 1e3
+        );
+        assert!(decoded + decided < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_cache_copied_elsewhere_keeps_its_manifest_but_another_scope_does_not() {
+        let at = |dir: &str| {
+            let mut p = parts();
+            p.dir = scope_of(Path::new(dir));
+            p.identity()
+        };
+        let home = at("C:\\larp\\cache\\pipelines\\blobs-windows-v1-3c49-002000000010084c-plain-so1");
+        let copied = at("D:\\larp-ab\\scr1550\\cache\\pipelines\\blobs-windows-v1-3c49-002000000010084c-plain-so1");
+        assert_eq!(home, copied, "copying the cache to another folder dropped its manifest");
+        let other = at("C:\\larp\\cache\\pipelines\\blobs-windows-v1-3c49-002000000010084c-plain-so0");
+        assert_ne!(home, other, "another scope's folder kept the manifest");
+    }
+
+    #[test]
+    fn the_engine_is_the_module_this_code_is_linked_into() {
+        // In a test that module is the test binary itself; in a release it
+        // is `larp_engine.dll`, not the `larp.exe` host that loads it.
+        let engine = engine_path().expect("the engine module's path");
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            engine.file_name().map(|n| n.to_ascii_lowercase()),
+            exe.file_name().map(|n| n.to_ascii_lowercase())
+        );
+        assert_eq!(engine_hash().unwrap(), engine_hash().unwrap());
+        assert_eq!(engine_hash().unwrap(), module_bytes(&exe).unwrap());
     }
 
     fn name(n: u8) -> [u8; 16] {

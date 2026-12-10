@@ -622,6 +622,51 @@ pub(crate) fn take_last_name() -> Option<String> {
     LAST_NAME.with(|name| name.borrow_mut().take())
 }
 
+/// `name` is the pipeline this thread was last asked for ([`take_last_name`]):
+/// every way a pipeline is made, loaded or passed over for its blob says
+/// it ([`pipeline_with_library`], [`pass_over_if_on_disk`], [`pipeline_in`]),
+/// or the warm manifest is left without names and passes nothing over.
+fn note_last_name(name: &str) {
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+}
+
+/// Whether a pipeline made only for its blob, of `kind`, would be passed
+/// over for the blob named `name` without being described: what a warm
+/// manifest's entry is checked against before `Pending::make` passes the
+/// pipeline over undescribed. The same test as the warming pass over of
+/// [`pipeline_with_library`] and [`pipeline_in`]: in this run's pipeline
+/// library (primary or previous), or on disk or queued for the writer
+/// unless a library migrates warm blobs into itself.
+pub(crate) fn warm_passes_over(name: &str, kind: &str) -> bool {
+    let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    let library = super::library::backend().is_some();
+    warm_passes_over_with(
+        kind,
+        driver_cache_only(kind_idx),
+        super::ram_fix_enabled(),
+        library,
+        library && super::library::migrate_on_warm(),
+        || parse_hex_key_16(name).is_some_and(|id| super::library::has_stored_in_domain(kind != "compute", &id)),
+        || on_disk(name),
+    )
+}
+
+/// [`warm_passes_over`], its switches given.
+fn warm_passes_over_with(
+    kind: &str,
+    driver_cache_only: bool,
+    ram_fix: bool,
+    library: bool,
+    migrate_on_warm: bool,
+    in_library: impl FnOnce() -> bool,
+    on_disk: impl FnOnce() -> bool,
+) -> bool {
+    if driver_cache_only || !(ram_fix || kind != "compute") {
+        return false;
+    }
+    (library && in_library()) || (!migrate_on_warm && on_disk())
+}
+
 /// The folder this run's blobs are kept in: `None` with the blobs off
 /// ([`blobs_on`]), without a cache folder, or with blobs kept in process.
 pub(crate) fn entries_dir() -> Option<&'static Path> {
@@ -749,6 +794,7 @@ pub(crate) fn try_load_cached_only(
 }
 
 pub(crate) fn pass_over_if_on_disk(name: &str) -> bool {
+    note_last_name(name);
     if WARMING.get().0
         && (store().is_some_and(|store| store.on_disk(name))
             || parse_hex_key_16(name).is_some_and(|id| super::library::has_stored_compute(&id)))
@@ -1007,6 +1053,7 @@ pub(crate) fn pipeline_with_library(
     load: LibraryLoad<'_>,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    note_last_name(name);
     let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     if !driver_cache_only(kind_idx)
         && let Some(backend) = super::library::backend()
@@ -1141,7 +1188,7 @@ pub(super) fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
-    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    note_last_name(name);
     if WARMING.get().0
         && (super::ram_fix_enabled() || kind != "compute")
         && store.is_some_and(|store| store.on_disk(name))

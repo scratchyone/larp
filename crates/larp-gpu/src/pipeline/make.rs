@@ -444,7 +444,7 @@ impl Pending {
             super::manifest::mode(),
             warming,
             expected.is_some(),
-            expected.as_deref().is_some_and(super::blobs::on_disk),
+            expected.as_deref().is_some_and(|name| super::blobs::warm_passes_over(name, self.blob_kind())),
         );
         let skip = decision == super::manifest::Warm::Skip;
         let mut rolling_passed = false;
@@ -595,6 +595,7 @@ impl Pending {
             self.rolling_stale.store(false, Ordering::Release);
             return (false, false);
         }
+        forget_described();
         let built = match &self.base {
             None => HostPipeline::new_with_mode(
                 &self.shaders,
@@ -613,6 +614,12 @@ impl Pending {
         };
         match built {
             Some(built) => {
+                // Its new translator's blob is stored now: the next start
+                // passes it over for that blob (`super::manifest`) rather
+                // than describing it again to learn it is upgraded.
+                if !built.used_old_gen && !super::blobs::take_passed_over_by_rolling() {
+                    super::manifest::note(&self.key, super::blobs::take_last_name(), super::samplers::take_run_own());
+                }
                 let swapped = self.swap_made(Arc::new(built.host));
                 (true, swapped)
             }
@@ -677,6 +684,17 @@ impl Pending {
     /// Whether it is a mesh/amplification graphics pipeline.
     fn is_mesh(&self) -> bool {
         self.shaders.iter().any(|s| s.stage == "mesh" || s.stage == "amplification")
+    }
+
+    /// The kind its blob is kept as (`super::blobs`): compute, mesh or graphics.
+    fn blob_kind(&self) -> &'static str {
+        if self.computes() {
+            "compute"
+        } else if self.is_mesh() {
+            "mesh"
+        } else {
+            "graphics"
+        }
     }
 
     /// Eviction protection tier (higher is protected ahead of lower):
