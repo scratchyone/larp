@@ -180,11 +180,12 @@ fn main() {
                 let slice_on = std::env::var("SPEC_SLICE").is_ok();
                 let base = counted_cbvs(c).map(|(b, cbvs)| {
                     v.exclude = spec::unsafe_dwords(&cbvs);
-                    if slice_on {
+                    let group = std::env::var("SPEC_GROUP").is_ok();
+                    if slice_on && !group {
                         v.exclude.extend(spec::slice_dwords(&cbvs));
                     }
                     v.only = Some(spec::decisive_dwords(&cbvs));
-                    v.slice_aware = slice_on;
+                    v.slice_aware = slice_on || group;
                     b
                 });
                 let plain_slice = spec::last_slice_hash();
@@ -216,13 +217,15 @@ fn main() {
                     return None;
                 }
                 let (_, cbvs) = counted_cbvs(c).ok()?;
+                let slice_hash = spec::last_slice_hash();
                 let slice_on = std::env::var("SPEC_SLICE").is_ok();
                 let mut unsafe_ = spec::unsafe_dwords(&cbvs);
-                if slice_on {
+                let group = std::env::var("SPEC_GROUP").is_ok();
+                if slice_on && !group {
                     unsafe_.extend(spec::slice_dwords(&cbvs));
                 }
                 let decisive = spec::decisive_dwords(&cbvs);
-                let v = Values { fill: Some(0), exclude: unsafe_.clone(), slice_aware: slice_on, ..Values::default() };
+                let v = Values { fill: Some(0), exclude: unsafe_.clone(), slice_aware: slice_on || group, ..Values::default() };
                 let _ = spec::with_values(v, || counted(c));
                 let refused = spec::refused();
                 let keep: Vec<String> = decisive
@@ -230,10 +233,10 @@ fn main() {
                     .filter(|d| !unsafe_.contains(d))
                     .map(|(s, e, b)| format!("{s},{e},{b}"))
                     .collect();
-                Some(format!("{h}\t{}\t{}\t{}\t{}", u8::from(refused), unsafe_.len(), decisive.len(), keep.join(";")))
+                Some(format!("{h}\t{}\t{}\t{}\t{}\t{slice_hash:016x}", u8::from(refused), unsafe_.len(), decisive.len(), keep.join(";")))
             });
             let mut f = std::fs::File::create(&a[3]).unwrap();
-            writeln!(f, "hash\trefused\tunsafe\tdecisive\tkeep").unwrap();
+            writeln!(f, "hash\trefused\tunsafe\tdecisive\tkeep\tslice_hash").unwrap();
             for (_, r) in &rows {
                 writeln!(f, "{r}").unwrap();
             }
