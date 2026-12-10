@@ -40,6 +40,9 @@ pub struct Report {
     pub blocks_left: u64,
     pub notes: BTreeMap<&'static str, u64>,
     pub seconds: f64,
+    /// Records and bytes of the stream by what they are (calls by table,
+    /// events by kind).
+    pub kinds: BTreeMap<String, (u64, u64)>,
 }
 
 impl Report {
@@ -66,6 +69,9 @@ impl Report {
         }
         for (what, n) in &self.notes {
             let _ = writeln!(s, "note x{n}: {what}");
+        }
+        for (kind, (n, bytes)) in &self.kinds {
+            let _ = writeln!(s, "stream {kind}: {n} records, {:.1} MB", *bytes as f64 / 1e6);
         }
         s
     }
@@ -191,6 +197,13 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
     let mut memory_bytes = 0u64;
     let mut side_buffers = super::side::Buffers::default();
     let (mut calls, mut count) = (0u64, 0u64);
+    let mut kinds: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for r in &records {
+        let kind = if r.table == rec::T_EVENT { format!("event {}", r.slot) } else { format!("table {}", r.table) };
+        let e = kinds.entry(kind).or_default();
+        e.0 += 1;
+        e.1 += r.payload.len() as u64 + 4 + rec::HEADER as u64;
+    }
     for r in &records {
         count += 1;
         if r.table == rec::T_EVENT {
@@ -285,6 +298,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
     out.calls = calls;
     out.frames = FRAMES.load(Ordering::Relaxed);
     out.memory_bytes = memory_bytes;
+    out.kinds = kinds;
     out.seconds = started.elapsed().as_secs_f64();
     if COMMITTED_ON_TOUCH.load(Ordering::Relaxed) > 0 {
         out.notes.insert("title memory pages committed on first touch", COMMITTED_ON_TOUCH.load(Ordering::Relaxed));
