@@ -250,3 +250,60 @@ fn catalog_shares_registered_shader_payloads() {
     }
     println!("concurrent registration: two recipes, one stored record for their shared container");
 }
+
+fn census_subobject(kind: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = kind.to_le_bytes().to_vec();
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+#[test]
+fn census_lists_each_creation_with_its_key_and_quad_variant() {
+    let dir = TestDir::new();
+    let mut depth = vec![1u8, 0, 0, 0];
+    depth.resize(52, 0);
+    let state: Vec<u8> = [
+        census_subobject(14, &3i32.to_le_bytes()),
+        census_subobject(16, &20u32.to_le_bytes()),
+        census_subobject(17, &[1, 0, 0, 0, 0, 0, 0, 0]),
+        census_subobject(11, &depth),
+    ]
+    .concat();
+    let mut graphics = vec![2u8, 0];
+    graphics.extend_from_slice(&0x1111u64.to_le_bytes());
+    graphics.push(1);
+    graphics.extend_from_slice(&0x2222u64.to_le_bytes());
+    graphics.push(1);
+    graphics.extend_from_slice(&state);
+    let mut compute = vec![1u8, 5];
+    compute.extend_from_slice(&0x3333u64.to_le_bytes());
+    compute.push(0);
+    let mut file = TAG.to_vec();
+    for body in [&graphics, &compute] {
+        file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        file.extend_from_slice(body);
+    }
+    std::fs::write(dir.0.join(FILE), &file).unwrap();
+    let (listed, _) = parse(&file);
+    let key = listed[0].key();
+    std::fs::write(dir.0.join(QUADS_FILE), format!("{}\n", super::super::make::quad_key(&key))).unwrap();
+    std::fs::write(dir.0.join(DRAWN_FILE), format!("{key}\n")).unwrap();
+
+    let mut out = Vec::new();
+    census(&dir.0, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{text}");
+    let row: Vec<&str> = lines[1].split('\t').collect();
+    assert_eq!(row[1], key);
+    assert_eq!(row[2], "graphics");
+    assert_eq!(row[3], "vertex:0000000000001111,pixel:0000000000002222");
+    let quad = super::super::make::quad_key(&key);
+    assert_eq!(&row[9..], [quad.as_str(), "true", "true", "false", "true"]);
+    assert!(lines[2].contains("\tcompute\tcompute:0000000000003333\t-"));
+    assert_eq!(
+        lines[3],
+        "# records=2 distinct_keys=2 quad_listed=1 quad_without_creation=0 drawn_listed=1 drawn_without_creation=0"
+    );
+}
