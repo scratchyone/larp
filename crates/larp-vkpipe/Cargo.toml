@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
+libloading = "0.8"
 ash = { version = "0.38.0", default-features = false, features = ["loaded", "std", "debug"] }
 larp-vkfmt = { path = "../larp-vkfmt" }
 

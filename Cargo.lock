@@ -392,6 +392,7 @@ dependencies = [
  "ash",
  "blake3",
  "larp-vkfmt",
+ "libloading",
 ]
 
 [[package]]
