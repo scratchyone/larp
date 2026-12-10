@@ -148,3 +148,29 @@ fn the_window_follows_a_route_start_after_a_delay() {
     assert_eq!(super::route_delay("route:-1"), None);
     assert_eq!(super::route_delay("120"), None);
 }
+
+#[test]
+fn a_journal_of_title_reads_round_trips() {
+    use super::side::Journal;
+    let j = Journal(vec![(0x2000_0000, vec![1, 2, 3]), (0x2000_1000, vec![9; 80])]);
+    let mut r = Rec::event(super::rec::Ev::Side);
+    j.put(&mut r);
+    r.v(0xabcdu16);
+    let mut rd = Rd::new(r.payload());
+    let back = Journal::read(&mut rd);
+    assert_eq!(back.0, j.0);
+    assert_eq!(rd.v::<u16>(), 0xabcd, "the reader stops at the journal's end");
+}
+
+#[test]
+fn the_runs_arena_answers_and_read_back_cases_play_back() {
+    crate::bvh::replay_answer(0, 0x5000, 0x300);
+    crate::bvh::replay_answer(0, 0x5000, 0x400);
+    assert_eq!(crate::bvh::replayed_answer(0, 0x5000), 0x400, "the latest answer stands");
+    assert_eq!(crate::bvh::replayed_answer(1, 0x5000), 0);
+    use crate::copyback::buffers::Case;
+    for c in [Case::RegionMap, Case::QueryTarget, Case::WaterTarget, Case::Item, Case::ReadMap] {
+        assert_eq!(Case::from_u8(c as u8), Some(c));
+    }
+    assert_eq!(Case::from_u8(5), None);
+}

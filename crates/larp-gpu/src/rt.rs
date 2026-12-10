@@ -1520,6 +1520,53 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     gpu
 }
 
+/// Whether `at` is a block of ours (a host buffer's card address the title was given).
+pub(crate) fn is_block(at: u64) -> bool {
+    blocks().by_gpu.contains_key(&at)
+}
+
+/// While a capture plays (`crate::replay`, HOME-3145): the run's block at `at` (`ours`: a host
+/// buffer; else title memory the title's function made, kept as the run's title blocks are).
+/// The player's buffer has another card address, which no call can choose; the block is kept
+/// under the run's, so every name the title's calls and memory use (the run's addresses) finds
+/// it, and the host's own address is taken only where the card is told one
+/// ([`host_address`]). False if no buffer could be made.
+pub(crate) fn replay_block(size: u64, at: u64, ours: bool) -> bool {
+    if !ours {
+        blocks().title.insert(at);
+        return true;
+    }
+    if ready().is_none() {
+        return false;
+    }
+    let Some((resource, sparse)) = structure_buffer(size, "ray tracing structure memory (replay)", true) else {
+        return false;
+    };
+    // SAFETY: a live buffer.
+    let width = unsafe { resource.GetDesc().Width };
+    blocks().by_gpu.insert(at, Block { resource, sparse, len: size, width, arena: false });
+    C[C_BLOCKS_MADE].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// The card address of the structure memory the title names `at`: in a block, the block's
+/// buffer's own address at the same offset. In a live run every block is named by its own
+/// address, so this is `at`; while a capture plays the names are the run's ([`replay_block`]).
+/// Anything outside a block is left as it is.
+pub(crate) fn host_address(at: u64) -> u64 {
+    if !crate::replay::replaying() || at == 0 {
+        return at;
+    }
+    let b = blocks();
+    match b.by_gpu.range(..=at).next_back() {
+        // SAFETY: a live buffer.
+        Some((&base, block)) if at < base + block.width.max(block.len) => unsafe {
+            block.resource.GetGPUVirtualAddress() + (at - base)
+        },
+        _ => at,
+    }
+}
+
 /// In place of `xmem_free_bvh(at)`: what the title gives back. True: the title's own function
 /// runs after (it gives the address to the arena or the write-combined heap).
 ///
@@ -2284,7 +2331,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let l4 = &l.list7;
-        let (resource, gpu) = (block, dest);
+        let (resource, gpu) = (block, host_address(dest));
         // The copy's positions: the destination's own range again where it holds them, else a
         // new one.
         let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
@@ -3217,7 +3264,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // enough (the console's rehydrate is in place too, at the same address), else into
             // a new range, and the mapped one's goes back when the new one replaces it.
             let placed = match &job.block {
-                Some(block) => Some((block.clone(), job.dest, None)),
+                Some(block) => Some((block.clone(), host_address(job.dest), None)),
                 None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);

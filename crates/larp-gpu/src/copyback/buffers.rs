@@ -108,6 +108,13 @@ pub enum Case {
 
 const CASES: usize = 5;
 
+impl Case {
+    /// The case of its number (`crate::replay`'s record of an ask).
+    pub(crate) fn from_u8(n: u8) -> Option<Case> {
+        [Case::RegionMap, Case::QueryTarget, Case::WaterTarget, Case::Item, Case::ReadMap].into_iter().find(|c| *c as u8 == n)
+    }
+}
+
 /// A readback buffer of the layer's, mapped from its making to its
 /// release.
 struct Block {
@@ -293,6 +300,13 @@ fn add(i: usize, n: u64) {
 /// `Err` says why there is none: the texture is no resource of ours,
 /// depth or multisampled, at a handle, or has no host copy or buffer.
 pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str> {
+    let got = texture_buffer_now(resource, case);
+    // (a capture records the ask: making the buffer makes the texture's host copy, card state)
+    crate::replay::side::texture_buffer(resource, case as u8, got.map_or(0, |a| a as u64));
+    got
+}
+
+fn texture_buffer_now(resource: usize, case: Case) -> Result<usize, &'static str> {
     add(ASKED + case as usize, 1);
     if let Some(k) = kept().by_resource.get(&resource) {
         add(AGAIN, 1);
@@ -571,6 +585,13 @@ pub fn card_written(resource: usize) -> bool {
 /// rows at the item's pitch `pitch`, at least `size` bytes: its address.
 /// `Err` says why there is none.
 pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
+    let got = item_block_now(resource, level, slice, pitch, size);
+    // (a capture records it: the player makes its own block and maps the run's address to it)
+    crate::replay::side::item_block(resource, level, slice, pitch, size, got.map_or(0, |a| a as u64));
+    got
+}
+
+fn item_block_now(resource: usize, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
     let copy = crate::resource::host_copy(this).ok_or("no host copy of the texture")?;
     let host = crate::host::host().ok_or("no host")?;
@@ -611,6 +632,14 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
 /// level into the block, recorded there (`crate::list::copy_into_block`).
 /// False if `block` is no block of ours.
 pub fn item_copy(list: usize, block: usize) -> bool {
+    let ours = item_copy_now(list, block);
+    if ours {
+        crate::replay::side::item_copy(list, block);
+    }
+    ours
+}
+
+fn item_copy_now(list: usize, block: usize) -> bool {
     let found =
         kept().items.get(&block).map(|b| (b.block.buffer.clone(), b.resource, b.subresource, b.footprint, b.rows));
     let Some((buffer, resource, subresource, footprint, rows)) = found else {
@@ -630,6 +659,14 @@ pub fn item_copy(list: usize, block: usize) -> bool {
 /// The title frees an item's copy destination `block`: the block goes
 /// ([`release`]). False if `block` is no block of ours.
 pub fn item_free(block: usize) -> bool {
+    let ours = item_free_now(block);
+    if ours {
+        crate::replay::side::item_free(block);
+    }
+    ours
+}
+
+fn item_free_now(block: usize) -> bool {
     let Some(b) = kept_mut().items.remove(&block) else {
         return false;
     };

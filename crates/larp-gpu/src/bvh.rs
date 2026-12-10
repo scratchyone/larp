@@ -136,7 +136,11 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 /// list, count, descs)`: the host structures alone.
 pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *const u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title builds structures");
+    let journal = crate::replay::side::journal_begin();
     crate::rt::built(list, count, descs);
+    if journal {
+        crate::replay::side::rt_call(crate::replay::side::Side::RtBuild, list, u64::from(count), descs as u64, 0);
+    }
 }
 
 /// In place of `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X(
@@ -145,7 +149,11 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
 /// build does not read the source, and answers S_OK.
 pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
     let _zone = larp_tracy::zone!("ray tracing: the title rehydrates structures");
+    let journal = crate::replay::side::journal_begin();
     crate::rt::rehydrated(list, count, descs, cpu);
+    if journal {
+        crate::replay::side::rt_call(crate::replay::side::Side::RtRehydrate, list, u64::from(count), descs as u64, cpu as u64);
+    }
     0
 }
 
@@ -154,14 +162,20 @@ pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *
 /// compacts the host's).
 pub extern "system" fn copy(_this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     let _zone = larp_tracy::zone!("ray tracing: the title copies a structure");
+    let journal = crate::replay::side::journal_begin();
     crate::rt::copied(list, dest, source, mode);
+    if journal {
+        crate::replay::side::rt_call(crate::replay::side::Side::RtCopy, list, dest, source, u64::from(mode));
+    }
 }
 
 /// In place of `xmem_alloc_wc_256_or_break(size)`: a block of structure memory of `size`
 /// bytes, a host buffer's card address (`crate::rt::block`); the title's own function (`title`)
 /// makes it without host ray tracing, or where no buffer could be made.
 pub fn structure_block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
-    crate::rt::block(size, title)
+    let got = crate::rt::block(size, title);
+    crate::replay::side::rt_block(size, got, crate::rt::is_block(got));
+    got
 }
 
 /// In place of `xmem_free_bvh(memory)`: the title gives back the structure memory at `at`
@@ -169,7 +183,9 @@ pub fn structure_block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
 /// handed out goes back to the arena; memory the layer did not make goes where the title sends
 /// it).
 pub fn structure_freed(at: u64) -> bool {
-    crate::rt::freed(at)
+    let title = crate::rt::freed(at);
+    crate::replay::side::rt_freed(at);
+    title
 }
 
 /// The hooks are in place (`apps/larp` detoured the two memory functions, then wrote the
@@ -178,6 +194,7 @@ pub fn structure_freed(at: u64) -> bool {
 pub fn now_hooked(console_prebuild: usize) {
     CONSOLE_PREBUILD.store(console_prebuild, Ordering::Release);
     HOOKED.store(true, Ordering::Release);
+    crate::replay::side::rt_hooked();
     tracing::info!(
         "ray-tracing structure builder: the title's calls into it are hooked (prebuild, build, rehydrate, copy), \
          and its structure memory's two functions (a block, a free); the host answers them while it has ray tracing"
@@ -212,20 +229,44 @@ fn arena_entry(slot: u64) -> Option<(u64, u64)> {
 /// (its vtable's +0x48, (this, address)), which takes a lock of the title's: call it with no
 /// lock of the layer held.
 pub(crate) fn handed_out(at: u64) -> u64 {
+    if crate::replay::replaying() {
+        return replayed_answer(0, at);
+    }
     let Some((arena, entry)) = arena_entry(0x48) else { return 0 };
     // SAFETY: the title's allocator's size entry, called as the title calls it.
     let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
-    size(arena, at)
+    let answer = size(arena, at);
+    crate::replay::side::rt_answer(0, at, answer);
+    answer
+}
+
+/// The arena's answers of the captured run (`crate::replay`, which has no title code to ask):
+/// by (entry: 0 size, 1 owns; address), the latest answer the stream gave so far.
+static ANSWERS: std::sync::Mutex<std::collections::BTreeMap<(u8, u64), u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The player: the run's arena answered `answer` to entry `kind` for `at`.
+pub(crate) fn replay_answer(kind: u8, at: u64, answer: u64) {
+    ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).insert((kind, at), answer);
+}
+
+pub(crate) fn replayed_answer(kind: u8, at: u64) -> u64 {
+    ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).get(&(kind, at)).copied().unwrap_or(0)
 }
 
 /// Whether `at` lies in the title's structure arena's block (its vtable's +0xC0, (this,
 /// address), what `xmem_free_bvh` asks); false without an arena. A title lock, as
 /// [`handed_out`].
 pub(crate) fn in_arena(at: u64) -> bool {
+    if crate::replay::replaying() {
+        return replayed_answer(1, at) != 0;
+    }
     let Some((arena, entry)) = arena_entry(0xC0) else { return false };
     // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
     let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(entry as usize) };
-    owns(arena, at) != 0
+    let answer = owns(arena, at) != 0;
+    crate::replay::side::rt_answer(1, at, u64::from(answer));
+    answer
 }
 
 /// The title's count of failed allocations of structure memory since its start (the larger of
