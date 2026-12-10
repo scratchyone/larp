@@ -1,0 +1,17 @@
+[package]
+name = "larp-vkpipe"
+description = "Title pipelines on Vulkan: D3D12 pipeline-state subobjects as Vulkan state, made as monolithic pipelines, graphics pipeline libraries or shader objects, with their cache."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3.workspace = true
+libloading = "0.8"
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "std", "debug"] }
+larp-vkfmt = { path = "../larp-vkfmt" }
+
+[lints]
+workspace = true
