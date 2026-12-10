@@ -475,6 +475,8 @@ pub(crate) fn with_recording<R>(
     let mut state = list.state.lock();
     // The title's draws held for a batch run before the layer's work.
     state.before_foreign(host, crate::draw::Why::Layer);
+    // Work the render graph does not track (`LARP_OPT_PASS_FUSION`).
+    state.settle_owed(host);
     Some(f(host, &mut state))
 }
 

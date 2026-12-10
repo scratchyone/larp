@@ -2075,6 +2075,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The title's draws held for a batch run before NGX's work, with
         // their own pipeline and roots still set.
         state.before_foreign(list, crate::draw::Why::Foreign);
+        // Work the render graph does not track (`LARP_OPT_PASS_FUSION`).
+        state.settle_owed(list);
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);

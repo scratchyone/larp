@@ -195,3 +195,33 @@ fn a_uniform_term_on_either_side_is_kept() {
     w.extend(image(IMAGE_STORE, 16));
     assert_eq!(pointwise(&program(&w), &io(EIGHT)), Err(Refusal::Address));
 }
+
+/// `s_store_dword s5, s[8:9], 0` (SMEM op 0x10, no offset register).
+const S_STORE: [u32; 2] = [0x3d << 26 | 0x10 << 18 | 5 << 6 | 8 >> 1, 125 << 25];
+
+/// `v_mov_b32 v<d>, s<s>`.
+fn v_mov(d: u32, s: u32) -> u32 {
+    0x3f << 25 | d << 17 | 1 << 9 | s
+}
+
+/// `v_readfirstlane_b32 s<d>, v<v>`.
+fn v_readfirstlane(d: u32, v: u32) -> u32 {
+    0x3f << 25 | d << 17 | 2 << 9 | (256 + v)
+}
+
+#[test]
+fn scalar_stores_and_first_lanes() {
+    assert_eq!(text(&S_STORE), ["s_store_dword s5, s[8:9], null"]);
+    assert_eq!(text(&[v_mov(8, 0), v_readfirstlane(9, 8)]), ["v_mov_b32 v8, s0", "v_readfirstlane_b32 s9, v8"]);
+    let mut w = copy(3);
+    w.extend(S_STORE);
+    assert_eq!(pointwise(&program(&w), &io(EIGHT)), Err(Refusal::Memory));
+    // The first lane of a value every lane got from a scalar: no exchange.
+    let mut w = copy(3);
+    w.extend([v_mov(8, 0), v_readfirstlane(9, 8)]);
+    assert_eq!(pointwise(&program(&w), &io(EIGHT)), Ok(()));
+    // The first lane of the thread id: an exchange.
+    let mut w = copy(3);
+    w.push(v_readfirstlane(9, 0));
+    assert_eq!(pointwise(&program(&w), &io(EIGHT)), Err(Refusal::Lanes));
+}
