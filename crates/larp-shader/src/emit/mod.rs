@@ -238,6 +238,21 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
+/// `LARP_SLICE_FMAD=1`: in programs whose position or depth must stay
+/// invariant (vertex, mesh, geometry, depth-writing pixel programs), keep
+/// unfused only the arithmetic those outputs and the branches depend on, and
+/// let the rest fuse into `FMad` as other programs do. Off: no `fmul + fadd`
+/// in such a program fuses.
+pub fn slice_fmad() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SLICE_FMAD").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        })
+    })
+}
+
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {

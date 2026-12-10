@@ -910,6 +910,15 @@ impl Shader {
                 .outputs
                 .iter()
                 .any(|o| o.name == "SV_Position" || o.name.starts_with("SV_Depth"));
+        self.m.invariant_outputs = if self.geometry.is_some() || !super::slice_fmad() {
+            Vec::new()
+        } else {
+            (0u32..)
+                .zip(&self.outputs)
+                .filter(|(_, o)| o.name == "SV_Position" || o.name.starts_with("SV_Depth"))
+                .map(|(id, _)| id)
+                .collect()
+        };
         self.m.is_compute = self.threads.is_some();
         self.m.is_mesh_or_pixel = self.mesh.is_some() || self.pixel;
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;

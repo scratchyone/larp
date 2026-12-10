@@ -321,6 +321,11 @@ pub(crate) struct Module {
     /// (skips `FMad` contraction) so `SV_Position` and depth outputs stay invariant
     /// across depth-prepass and G-buffer shaders regardless of CSE reuse count.
     pub(crate) preserve_fp_contraction: bool,
+    /// Signature ids of the outputs `preserve_fp_contraction` keeps invariant
+    /// (`SV_Position`, `SV_Depth*`). When set, only the values those outputs
+    /// and the module's branches depend on stay unfused; empty keeps every
+    /// `fmul + fadd` in the module apart.
+    pub(crate) invariant_outputs: Vec<u32>,
     /// True when lowering a compute shader (`Shader::threads.is_some()`).
     pub(crate) is_compute: bool,
     /// True when lowering a mesh or pixel shader.

@@ -5409,6 +5409,69 @@ impl Module {
         changed
     }
 
+    /// The instructions whose rounding the invariant outputs
+    /// ([`Module::invariant_outputs`]) depend on: the values stored to them,
+    /// every branch condition (a branch decides which store runs) and all
+    /// their operands, transitively. `None` when that cannot be bounded: no
+    /// invariant output is known, or the slice reads memory this program may
+    /// have written itself (group-shared or a pointer load), where another
+    /// lane's rounding would reach the output unseen.
+    fn invariant_slice(&self) -> Option<Vec<bool>> {
+        if self.invariant_outputs.is_empty() {
+            return None;
+        }
+        let writes_views = self.funcs.iter().any(|f| {
+            ["dx.op.rawBufferStore.", "dx.op.bufferStore.", "dx.op.textureStore."]
+                .iter()
+                .any(|p| f.name.starts_with(p))
+        });
+        let mut slice = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mut push = |v: V, work: &mut Vec<u32>| {
+            if let V::Inst(i) = v {
+                work.push(i);
+            }
+        };
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                if let Op::Call(f, args) = &self.insts[id as usize].op {
+                    let name = &self.funcs[*f as usize].name;
+                    if (name.starts_with("dx.op.storeOutput.")
+                        || name.starts_with("dx.op.storeVertexOutput."))
+                        && args.len() >= 5
+                    {
+                        let Some((_, sig)) = self.int_k(args[1]) else { return None };
+                        if self.invariant_outputs.contains(&(sig as u32)) {
+                            push(args[4], &mut work);
+                        }
+                    }
+                }
+            }
+            if let Some(Term::CondBr(c, _, _)) = blk.term {
+                push(c, &mut work);
+            }
+        }
+        while let Some(i) = work.pop() {
+            if std::mem::replace(&mut slice[i as usize], true) {
+                continue;
+            }
+            let op = &self.insts[i as usize].op;
+            if matches!(op, Op::Load(_) | Op::AtomicRmw(..) | Op::CmpXchg(..)) {
+                return None;
+            }
+            if writes_views
+                && let Op::Call(f, _) = op
+                && ["dx.op.rawBufferLoad.", "dx.op.bufferLoad.", "dx.op.textureLoad.", "dx.op.atomic"]
+                    .iter()
+                    .any(|p| self.funcs[*f as usize].name.starts_with(p))
+            {
+                return None;
+            }
+            for_each_operand(op, |v| push(v, &mut work));
+        }
+        Some(slice)
+    }
+
     /// Fuses exact single-use arithmetic, min/max, and bitfield idioms into
     /// native DXIL ops:
     /// - `(x & mask) >> off`, `(x << s1) >>s s2`, `(x << s1) >>u s2` -> `Ubfe`/`Ibfe`
@@ -5463,11 +5526,18 @@ impl Module {
         let mut fusions: Vec<Fusion> = Vec::new();
         let mut consumed = vec![false; self.insts.len()];
         let mut rewritten = vec![false; self.insts.len()];
-        let allow_fmad = !self.preserve_fp_contraction
-            && !self
-                .funcs
-                .iter()
-                .any(|f| f.name.starts_with("dx.op.storeVertexOutput."));
+        let invariant = if self.preserve_fp_contraction
+            || self.funcs.iter().any(|f| f.name.starts_with("dx.op.storeVertexOutput."))
+        {
+            Some(self.invariant_slice())
+        } else {
+            None
+        };
+        let fmad_ok = |id: u32, mi: u32| match &invariant {
+            None => true,
+            Some(None) => false,
+            Some(Some(slice)) => !slice[id as usize] && !slice[mi as usize],
+        };
 
         let extract_and_mask = |m: &Self, v: V| -> Option<(u32, V, u32)> {
             let V::Inst(aid) = v else { return None };
@@ -5681,6 +5751,7 @@ impl Module {
                             .map(|(mi, x, y)| (mi, x, y, b))
                             .or_else(|| try_mul(self, b).map(|(mi, x, y)| (mi, x, y, a)));
                         if let Some((mi, x, y, c)) = pair {
+                            let allow_fmad = fmad_ok(id, mi);
                             if allow_fmad && f32t == Some(ty) {
                                 consumed[mi as usize] = true;
                                 rewritten[id as usize] = true;
@@ -5697,8 +5768,9 @@ impl Module {
                         }
                     }
                     // FMad (f32) from single-use fmul ± constant
-                    Op::Bin(Bin::Sub, a, b) if allow_fmad && f32t == Some(ty) => {
+                    Op::Bin(Bin::Sub, a, b) if f32t == Some(ty) => {
                         if let V::Inst(mi) = a
+                            && fmad_ok(id, mi)
                             && uses[mi as usize] == 1
                             && !rewritten[mi as usize]
                             && let Op::Bin(Bin::Mul, x, y) = self.insts[mi as usize].op
@@ -5709,6 +5781,7 @@ impl Module {
                             rewritten[id as usize] = true;
                             fusions.push(Fusion::FMadF32Const(id, x, y, kb ^ 0x8000_0000, 2));
                         } else if let V::Inst(mi) = b
+                            && fmad_ok(id, mi)
                             && uses[mi as usize] == 1
                             && !rewritten[mi as usize]
                             && let Op::Bin(Bin::Mul, x, y) = self.insts[mi as usize].op
@@ -13820,6 +13893,50 @@ mod cfg_tests {
             );
             m.write();
         }
+    }
+
+    #[test]
+    fn guarded_fuse_keeps_only_the_invariant_slice_unfused() {
+        let mut m = Module::default();
+        m.invariant_outputs = vec![0];
+        let i8t = m.ty(TypeDef::Int(8));
+        let i32t = m.ty(TypeDef::Int(32));
+        let f32t = m.ty(TypeDef::Float);
+        let voidt = m.ty(TypeDef::Void);
+        let src_f_ty = m.ty(TypeDef::Func(f32t, vec![i32t]));
+        let src_f = m.function("src_f", src_f_ty, Some(Attr::ReadOnly), false);
+        let sv_ty = m.ty(TypeDef::Func(voidt, vec![i32t, i32t, i32t, i8t, f32t, i32t]));
+        let sv = m.function("dx.op.storeVertexOutput.f32", sv_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+        let _main = m.function("main", main_ty, None, true);
+
+        let b = m.new_block();
+        let (k0, k1, k171) = (m.i32(0), m.i32(1), m.i32(171));
+        let c0 = m.i8(0);
+        let src: Vec<V> = (0..6).map(|i| {
+            let k = m.i32(i);
+            m.call(b, src_f, vec![k])
+        }).collect();
+        // Position (signature 0): stays fmul + fadd.
+        let pm = m.bin(b, Bin::Mul, src[0], src[1]);
+        let pos = m.bin(b, Bin::Add, pm, src[2]);
+        // An attribute (signature 1): fuses.
+        let am = m.bin(b, Bin::Mul, src[3], src[4]);
+        let attr = m.bin(b, Bin::Add, am, src[5]);
+        m.call(b, sv, vec![k171, k0, k0, c0, pos, k0]);
+        m.call(b, sv, vec![k171, k1, k0, c0, attr, k0]);
+        m.terminate(b, Term::Ret);
+        m.optimise(DEAD | FOLD | GUARDED_FUSE);
+
+        let fmads = m.insts.iter().filter(|inst| {
+            matches!(&inst.op, Op::Call(f, args)
+                if m.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                    && args.first().and_then(|&a| m.int_k(a)).is_some_and(|(_, k)| k == 46))
+        }).count();
+        let fmuls = m.insts.iter().filter(|inst| matches!(inst.op, Op::Bin(Bin::Mul, ..)) && inst.ty == f32t).count();
+        assert_eq!(fmads, 1, "only the attribute's fmul + fadd fuses");
+        assert_eq!(fmuls, 1, "the position's fmul stays");
+        m.write();
     }
 
     #[test]
