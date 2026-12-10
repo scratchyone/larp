@@ -90,6 +90,12 @@ impl EmitHook {
         let seeds = 0..4u64;
         let ref_runs: Vec<_> = if diff { seeds.clone().map(|k| br.record(k, 200_000, u64::MAX)).collect() } else { Vec::new() };
         let f = std::mem::replace(&mut self.func, Function::new(false));
+        // A pixel program whose lanes the reference discards (EXEC kills it lowers as
+        // `discard`) but whose DIR has no kill would keep those pixels: fall back.
+        if reference_discards(br) && !has_kill(&f) {
+            *self.out.borrow_mut() = Some(Err(EmitError::Unsupported("the reference discards; the DIR has no kill".into())));
+            return;
+        }
         let opt = self.opt;
         let mut splice;
         let env: &mut dyn Env = match self.env.as_mut() {
@@ -313,4 +319,24 @@ pub fn invariant_outputs(container: &[u8]) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+fn reference_discards(br: &Bridge<'_>) -> bool {
+    use larp_shader::emit::decomp_bridge::OpDef;
+    let s = br.snapshot();
+    let discard = s.funcs.iter().position(|f| f.name == "dx.op.discard");
+    discard.is_some_and(|d| s.insts.iter().any(|i| matches!(&i.op, OpDef::Call(f, _) if *f as usize == d)))
+}
+
+fn has_kill(f: &Function) -> bool {
+    fn walk(rs: &[crate::ir::Region]) -> bool {
+        rs.iter().any(|r| match r {
+            crate::ir::Region::Block(is) => is.iter().any(|i| matches!(i.op, crate::ir::Op::Kill)),
+            crate::ir::Region::If { then, els, .. } => walk(then) || walk(els),
+            crate::ir::Region::Loop(b) => walk(b),
+            crate::ir::Region::Discard => true,
+            _ => false,
+        })
+    }
+    walk(&f.body)
 }
