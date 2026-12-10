@@ -262,7 +262,7 @@ pub fn run(
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
-    // The fixed benchmark route (`LARP_BENCH_ROUTE=downtown`, build 1.0.2.1 only), before the title runs.
+    // The fixed benchmark routes (`LARP_BENCH_ROUTE` / `LARP_BENCH_SCENE_FILE`, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe {
         larp_hle::benchroute::install(&hash, image.base(), image.info().size_of_image as usize)

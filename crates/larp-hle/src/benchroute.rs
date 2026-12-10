@@ -1,5 +1,5 @@
-//! A fixed benchmark route, build 1.0.2.1 only: `LARP_BENCH_ROUTE=downtown`.
-//! Off, and nothing hooked, without the variable.
+//! Fixed benchmark routes, build 1.0.2.1 only: `LARP_BENCH_ROUTE=<route>`.
+//! Off, and nothing hooked, without the variable (or a scene file).
 //!
 //! `downtown` flies the player in a small car with its collision off around
 //! a 2400 m square over the city (corner -2600, -1000), at 30 m/s, 40 m above
@@ -11,7 +11,19 @@
 //! every machine, sees the same places from the same height at the same
 //! time of day; only traffic and pedestrians differ.
 //!
-//! The log says when the flight starts (`bench route: downtown: start`) and
+//! The showcase routes (`reflections`, `shadows`, `lod_foliage`,
+//! `volumetrics`; `benchroute/showcases.ini`) fly the same way through a
+//! [`scene::Scene`]: their own time, weather, place, a slow path of
+//! waypoints or an orbit, and a camera aimed at a point or a heading, for
+//! picture A/B of one group of settings each. `LARP_BENCH_SCENE_FILE=<path>`
+//! reads scenes from a file in the same format (one replaces a built-in of
+//! its name), so a scene is added or moved without a build. `scout` changes
+//! nothing and logs the player's place, to write scenes from.
+//! `LARP_BENCH_FRAME_LOCK=<fps>` runs a flight on the game's frame count
+//! instead of the wall clock, so frame n after the start is the same view on
+//! every run (frame-matched captures for a wipe or a video).
+//!
+//! The log says when the flight starts (`bench route: <route>: start`) and
 //! when each lap ends; `tools/frame-report` takes the window from there.
 //!
 //! How. The title's scripts call natives through handlers
@@ -47,7 +59,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+mod scene;
+
 use larp_loader::callhook::{self, Regs};
+use scene::{Heights, Look, Scene, Waypoint};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD, RtlUnwindEx};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
@@ -95,6 +110,20 @@ natives! {
     RANDOM_VEHICLE_DENSITY = "SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", 0x6F1E_15F3_E06E_2BBB, 0x4A9_0FD0;
     PARKED_VEHICLE_DENSITY = "SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", 0xC729_E2B5_0120_5689, 0x4A9_08C0;
 }
+
+/// The natives only `scout` calls, checked only when it is asked for (the
+/// flights do not need them). From the NativeDB as for the others.
+const GET_ENTITY_COORDS: Native = Native {
+    name: "GET_ENTITY_COORDS",
+    id: 0x6C66_0BB2_5792_A0F9,
+    rva: 0x3C0_9D00,
+};
+const GET_ENTITY_HEADING: Native = Native {
+    name: "GET_ENTITY_HEADING",
+    id: 0x91D0_AAF8_3DCF_226A,
+    rva: 0x3C0_9ED0,
+};
+const SCOUT_NATIVES: &[Native] = &[GET_ENTITY_COORDS, GET_ENTITY_HEADING];
 
 /// `LARP_BENCH_EMPTY=1`: no pedestrians or traffic (the density natives at 0 every frame).
 fn empty() -> bool {
@@ -147,57 +176,190 @@ const GROUND_WAIT: Duration = Duration::from_secs(180);
 /// from where the ground has not streamed in yet, the side in metres, the
 /// speed in m/s and the height above the ground.
 const CORNER: (f32, f32) = (-2600.0, -1000.0);
-const REFERENCE_GROUND: f32 = 5.0;
+const REFERENCE_GROUND: f32 = scene::DEFAULT_REFERENCE;
 const SIDE: f32 = 2400.0;
 const SPEED: f32 = 30.0;
 const UP: f32 = 40.0;
 
-/// The title's heading (degrees, 0 north, counter-clockwise) of travel from
-/// `from` to `to`.
-fn heading(from: (f32, f32), to: (f32, f32)) -> f32 {
-    (-(to.0 - from.0)).atan2(to.1 - from.1).to_degrees()
-}
+/// The showcase scenes built in (`LARP_BENCH_ROUTE=<section>`), in the
+/// scene file format; `LARP_BENCH_SCENE_FILE` may replace any of them.
+const SHOWCASES: &str = include_str!("benchroute/showcases.ini");
 
-/// Where the flight is `seconds` after it started: (x, y), the heading, and
-/// the laps completed. Corner, then +x, +y, back -x, -y.
-fn flight_at(seconds: f32) -> ((f32, f32), f32, u32) {
-    let corners = [
-        (0.0, 0.0),
-        (SIDE, 0.0),
-        (SIDE, SIDE),
-        (0.0, SIDE),
-        (0.0, 0.0),
-    ];
-    let travelled = seconds.max(0.0) * SPEED;
-    let d = travelled % (4.0 * SIDE);
-    let leg = ((d / SIDE) as usize).min(3);
-    let f = (d - leg as f32 * SIDE) / SIDE;
-    let (a, b) = (corners[leg], corners[leg + 1]);
+/// `downtown`: noon, clear, round the square at 30 m/s, 40 m up, the
+/// camera sweeping 60 degrees each way every 6 s along the leg.
+fn downtown() -> Scene {
     let (x0, y0) = CORNER;
-    let at = (x0 + a.0 + (b.0 - a.0) * f, y0 + a.1 + (b.1 - a.1) * f);
-    (at, heading(a, b), (travelled / (4.0 * SIDE)) as u32)
+    let corner = |dx: f32, dy: f32| Waypoint {
+        x: x0 + dx,
+        y: y0 + dy,
+        z: UP,
+        speed: SPEED,
+        hold: 0.0,
+    };
+    Scene {
+        name: "downtown".into(),
+        about: format!(
+            "corner {x0:.0} {y0:.0}, {SIDE:.0} m square, {UP:.0} m up, {SPEED:.0} m/s, a lap about {:.0} s",
+            4.0 * SIDE / SPEED
+        ),
+        clock: (12, 0),
+        weather: "sunny".into(),
+        spawn: CORNER,
+        path: vec![
+            corner(0.0, 0.0),
+            corner(SIDE, 0.0),
+            corner(SIDE, SIDE),
+            corner(0.0, SIDE),
+        ],
+        heights: Heights::Ground {
+            reference: REFERENCE_GROUND,
+        },
+        look: Look::Travel,
+        yaw: 0.0,
+        pitch: Some(scene::DEFAULT_PITCH),
+        sweep: (60f32.to_radians(), 6.0),
+        hold: None,
+    }
 }
 
-/// The camera's sweep (radians, relative to the heading) `seconds` into the
-/// flight: +-60 degrees over a 6 s period.
+/// The built-in scene called `name` (case ignored).
+fn builtin(name: &str) -> Option<Scene> {
+    if name.eq_ignore_ascii_case("downtown") {
+        return Some(downtown());
+    }
+    let showcases =
+        scene::parse_file(SHOWCASES, "showcases").expect("the built-in showcases parse");
+    showcases
+        .into_iter()
+        .find(|s| s.name.eq_ignore_ascii_case(name))
+}
+
+/// The routes `LARP_BENCH_ROUTE` takes without a scene file.
+fn builtin_names() -> Vec<String> {
+    let mut names = vec!["downtown".to_owned()];
+    names.extend(
+        scene::parse_file(SHOWCASES, "showcases")
+            .expect("the built-in showcases parse")
+            .into_iter()
+            .map(|s| s.name),
+    );
+    names.push("scout".into());
+    names
+}
+
+/// Where the downtown flight is `seconds` after it started: (x, y), the
+/// heading, and the laps completed. Corner, then +x, +y, back -x, -y.
+#[cfg(test)]
+fn flight_at(seconds: f32) -> ((f32, f32), f32, u32) {
+    let p = downtown().pose(seconds);
+    (p.at, p.travel, p.laps)
+}
+
+/// The downtown camera's sweep (radians, relative to the heading)
+/// `seconds` into the flight: +-60 degrees over a 6 s period.
+#[cfg(test)]
 fn sweep(seconds: f32) -> f32 {
-    (seconds * std::f32::consts::TAU / 6.0).sin() * 60f32.to_radians()
+    scene::sweep_of(60f32.to_radians(), 6.0, seconds)
 }
 
-/// The flight's height over the smoothed ground (none yet: the reference
-/// height).
+/// The downtown flight's height over the smoothed ground (none yet: the
+/// reference height).
+#[cfg(test)]
 fn height(ground: Option<f32>) -> f32 {
-    let floor = REFERENCE_GROUND + UP;
-    ground.map_or(floor, |g| floor.max(g + UP))
+    let at = downtown().pose(0.0);
+    downtown().height(&at, ground)
 }
 
-/// The route named by `LARP_BENCH_ROUTE`: `Ok(false)` unset or empty,
-/// `Ok(true)` downtown (case ignored), `Err` anything else.
-fn asked(value: Option<&str>) -> Result<bool, String> {
-    match value.map(str::trim) {
-        None | Some("") => Ok(false),
-        Some(v) if v.eq_ignore_ascii_case("downtown") => Ok(true),
-        Some(v) => Err(format!("{v:?} is not a route (the one route is downtown)")),
+/// What the route does.
+#[derive(Debug)]
+enum Route {
+    Fly(Scene),
+    /// Changes nothing; logs the player's place for writing scenes.
+    Scout,
+}
+
+/// The route asked for by `LARP_BENCH_ROUTE` and `LARP_BENCH_SCENE_FILE`
+/// (its name and text, or why it could not be read): `Ok(None)` neither
+/// set, else the scene file's scene of that name, a built-in of that
+/// name, or the file's one scene when no name is given.
+fn chosen(
+    route: Option<&str>,
+    file: Option<(&str, Result<String, String>)>,
+) -> Result<Option<Route>, String> {
+    let route = route.map(str::trim).filter(|r| !r.is_empty());
+    let from_file = match file {
+        None => None,
+        Some((name, text)) => {
+            let text = text.map_err(|e| format!("LARP_BENCH_SCENE_FILE {name} not read: {e}"))?;
+            let stem = std::path::Path::new(name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("scene");
+            Some(
+                scene::parse_file(&text, stem)
+                    .map_err(|e| format!("LARP_BENCH_SCENE_FILE {name}: {e}"))?,
+            )
+        }
+    };
+    let Some(route) = route else {
+        return match from_file {
+            None => Ok(None),
+            Some(mut scenes) if scenes.len() == 1 => Ok(Some(Route::Fly(scenes.remove(0)))),
+            Some(scenes) => Err(format!(
+                "the scene file has {} scenes ({}); name one with LARP_BENCH_ROUTE",
+                scenes.len(),
+                scenes
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        };
+    };
+    if let Some(s) = from_file
+        .into_iter()
+        .flatten()
+        .find(|s| s.name.eq_ignore_ascii_case(route))
+    {
+        return Ok(Some(Route::Fly(s)));
+    }
+    if route.eq_ignore_ascii_case("scout") {
+        return Ok(Some(Route::Scout));
+    }
+    builtin(route).map(|s| Some(Route::Fly(s))).ok_or_else(|| {
+        format!(
+            "{route:?} is not a route (the routes are {})",
+            builtin_names().join(", ")
+        )
+    })
+}
+
+/// The route named by `LARP_BENCH_ROUTE` alone.
+#[cfg(test)]
+fn asked(value: Option<&str>) -> Result<Option<Route>, String> {
+    chosen(value, None)
+}
+
+/// `LARP_BENCH_FRAME_LOCK=<fps>`: the flight's clock is the game's frame
+/// count over `fps` instead of the wall clock, so the n-th frame after the
+/// start shows the same place on every run however fast it renders.
+fn frame_lock() -> Option<f32> {
+    static FPS: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *FPS.get_or_init(|| {
+        std::env::var("LARP_BENCH_FRAME_LOCK")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|f: &f32| (1.0..=1000.0).contains(f))
+    })
+}
+
+/// The route in force, set once at install.
+static ROUTE: std::sync::OnceLock<Route> = std::sync::OnceLock::new();
+
+fn flying() -> Option<&'static Scene> {
+    match ROUTE.get() {
+        Some(Route::Fly(s)) => Some(s),
+        _ => None,
     }
 }
 
@@ -498,16 +660,20 @@ fn teleport(e: Entity, x: f32, y: f32, z: f32) -> Step<()> {
     .map(drop)
 }
 
-/// Noon, the clock stopped, clear weather held and no wanted level, for
-/// the same light and the same streets on every run.
-fn fix_time_and_weather() -> Step<()> {
-    call(SET_CLOCK_TIME, &[int(12), int(0), int(0), flag(false)])?;
+/// The scene's time with the clock stopped, its weather held and no wanted
+/// level, for the same light and the same streets on every run.
+fn fix_time_and_weather(scene: &Scene) -> Step<()> {
+    let (h, m) = scene.clock;
+    call(
+        SET_CLOCK_TIME,
+        &[int(h.into()), int(m.into()), int(0), flag(false)],
+    )?;
     call(PAUSE_CLOCK, &[flag(true), flag(false)])?;
     // instant, and held until CLEAR_WEATHER_TYPE_PERSIST
     call(
         SET_WEATHER_TYPE,
         &[
-            u64::from(joaat(b"sunny")),
+            u64::from(joaat(scene.weather.as_bytes())),
             flag(true),
             flag(true),
             flag(false),
@@ -517,7 +683,16 @@ fn fix_time_and_weather() -> Step<()> {
         ],
     )?;
     call(SET_MAX_WANTED_LEVEL, &[int(0)])?;
-    tracing::info!("bench route: time 12:00 (clock paused), weather clear (held), no wanted level");
+    if scene.clock == (12, 0) && scene.weather == "sunny" {
+        tracing::info!(
+            "bench route: time 12:00 (clock paused), weather clear (held), no wanted level"
+        );
+    } else {
+        tracing::info!(
+            "bench route: time {h:02}:{m:02} (clock paused), weather {} (held), no wanted level",
+            scene.weather
+        );
+    }
     Ok(())
 }
 
@@ -799,17 +974,23 @@ enum Phase {
     Settle(Instant),
     /// The route's first steps.
     Setup,
-    /// The player held at the corner until the ground loads.
+    /// The player held at the spawn until the ground loads.
     Ground(Instant),
-    /// The car being made at the corner.
+    /// The car being made at the spawn.
     Spawn(Spawning),
     Fly(Flight),
+    /// `scout`: the player's place logged now and then; nothing changed.
+    Scout(Scouting),
     Stopped,
 }
 
 struct Flight {
+    scene: &'static Scene,
     mover: Entity,
     start: Instant,
+    /// The game frame the flight started at, and the last frame stepped.
+    start_frame: i64,
+    last_frame: i64,
     /// The last frame's time, for time-based ground smoothing.
     last: Instant,
     /// The smoothed ground height (none until first found).
@@ -894,13 +1075,17 @@ impl Driver {
         id == thread
     }
 
-    fn step(&mut self) -> Step<()> {
+    fn step(&mut self, frame: i64) -> Step<()> {
+        let Some(scene) = flying() else {
+            return self.scout_step();
+        };
+        let name = scene.name.as_str();
         let phase = std::mem::replace(&mut self.phase, Phase::Stopped);
         self.phase = match phase {
             Phase::WaitPlayer => {
                 if player()?.valid() {
                     tracing::info!(
-                        "bench route: downtown: the player is in the world; setup starts in {} s",
+                        "bench route: {name}: the player is in the world; setup starts in {} s",
                         SETTLE.as_secs()
                     );
                     Phase::Settle(Instant::now())
@@ -914,30 +1099,30 @@ impl Driver {
                 Phase::Setup
             }
             Phase::Setup => {
-                fix_time_and_weather()?;
+                fix_time_and_weather(scene)?;
                 let me = player()?;
                 set_invincible(me)?;
-                let (x, y) = CORNER;
-                // Held at the corner while the area streams in; the
+                let (x, y) = scene.spawn;
+                // Held at the spawn while the area streams in; the
                 // collision is asked for each frame until the ground is found.
                 freeze(me, true)?;
                 teleport(me, x, y, HOLD_Z)?;
                 tracing::info!(
-                    "bench route: downtown: waiting for the ground at ({x:.0}, {y:.0}) to load"
+                    "bench route: {name}: waiting for the ground at ({x:.0}, {y:.0}) to load"
                 );
                 Phase::Ground(Instant::now())
             }
             Phase::Ground(since) => {
-                let (x, y) = CORNER;
+                let (x, y) = scene.spawn;
                 let v = vector(x, y, HOLD_Z - 200.0);
                 call(REQUEST_COLLISION_AT_COORD, &[v[0], v[1]])?;
                 match ground_z(x, y)? {
                     Some(z) => {
                         tracing::info!(
-                            "bench route: downtown: the ground loaded in {:.0} s; the car is being made",
+                            "bench route: {name}: the ground loaded in {:.0} s; the car is being made",
                             since.elapsed().as_secs_f32()
                         );
-                        // The player beside the corner, the car on it.
+                        // The player beside the spawn, the car on it.
                         let me = player()?;
                         teleport(me, x + 3.0, y, z + 1.0)?;
                         freeze(me, false)?;
@@ -945,7 +1130,12 @@ impl Driver {
                     }
                     None if since.elapsed() > GROUND_WAIT => {
                         return Err(RouteError::Failed(format!(
-                            "the ground at the corner did not load in {} s",
+                            "the ground at the {} did not load in {} s",
+                            if name == "downtown" {
+                                "corner"
+                            } else {
+                                "spawn"
+                            },
                             GROUND_WAIT.as_secs()
                         )));
                     }
@@ -960,24 +1150,96 @@ impl Driver {
                         SET_PED_INTO_VEHICLE,
                         &[me.0[0], me.0[1], car.0[0], car.0[1], int(-1)],
                     )?;
-                    let flight = start_flight(car)?;
+                    let flight = start_flight(scene, car, frame)?;
                     self.started = true;
                     Phase::Fly(flight)
                 }
             },
             Phase::Fly(mut flight) => {
-                flight.step()?;
+                flight.step(frame)?;
                 Phase::Fly(flight)
             }
-            Phase::Stopped => Phase::Stopped,
+            Phase::Scout(_) | Phase::Stopped => Phase::Stopped,
         };
+        Ok(())
+    }
+
+    /// `scout`: once the player is in the world, its place now and then.
+    fn scout_step(&mut self) -> Step<()> {
+        let phase = std::mem::replace(&mut self.phase, Phase::Stopped);
+        self.phase = match phase {
+            Phase::WaitPlayer => {
+                if player()?.valid() {
+                    tracing::info!(
+                        "bench route: scout: the player's place every {} s when it moved (nothing in the world is changed); lines are ready for a scene file",
+                        SCOUT_EVERY.as_secs()
+                    );
+                    Phase::Scout(Scouting::default())
+                } else {
+                    Phase::WaitPlayer
+                }
+            }
+            Phase::Scout(mut scouting) => {
+                scouting.step()?;
+                Phase::Scout(scouting)
+            }
+            _ => Phase::Stopped,
+        };
+        Ok(())
+    }
+}
+
+/// How often `scout` looks.
+const SCOUT_EVERY: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct Scouting {
+    last: Option<Instant>,
+    /// The last place and heading logged.
+    logged: Option<(f32, f32, f32, f32)>,
+}
+
+impl Scouting {
+    fn step(&mut self) -> Step<()> {
+        if self.last.is_some_and(|t| t.elapsed() < SCOUT_EVERY) {
+            return Ok(());
+        }
+        self.last = Some(Instant::now());
+        let me = player()?;
+        if !me.valid() {
+            return Ok(());
+        }
+        let r = call(GET_ENTITY_COORDS, &[me.0[0], me.0[1], flag(false)])?;
+        let (x, y, z) = (
+            f32::from_bits(r[0] as u32),
+            f32::from_bits((r[0] >> 32) as u32),
+            f32::from_bits(r[1] as u32),
+        );
+        let h = f32::from_bits(call(GET_ENTITY_HEADING, &[me.0[0], me.0[1]])?[0] as u32);
+        if ![x, y, z, h].iter().all(|v| v.is_finite()) {
+            return Ok(());
+        }
+        let moved = self.logged.is_none_or(|(lx, ly, lz, lh)| {
+            (x - lx).hypot(y - ly) > 2.0 || (z - lz).abs() > 2.0 || (h - lh).abs() > 5.0
+        });
+        if !moved {
+            return Ok(());
+        }
+        self.logged = Some((x, y, z, h));
+        let ground = ground_z(x, y)?;
+        let above = ground.map_or(String::from("ground not loaded"), |g| {
+            format!("{:.1} m above the ground", z - g)
+        });
+        tracing::info!(
+            "bench route: scout: at {x:.1}, {y:.1}, {z:.1} heading {h:.0} ({above}); `waypoint = {x:.1}, {y:.1}, {z:.1}, 5` (heights = absolute), `look = heading {h:.0}`"
+        );
         Ok(())
     }
 }
 
 /// The flight's start: `mover` made invincible, without collision and
 /// frozen in place; then moved each frame.
-fn start_flight(mover: Entity) -> Step<Flight> {
+fn start_flight(scene: &'static Scene, mover: Entity, frame: i64) -> Step<Flight> {
     set_invincible(mover)?;
     call(
         SET_ENTITY_COLLISION,
@@ -990,15 +1252,30 @@ fn start_flight(mover: Entity) -> Step<Flight> {
         ],
     )?;
     freeze(mover, true)?;
-    let (x, y) = CORNER;
+    tracing::info!("bench route: {}: start ({})", scene.name, scene.about);
+    let held = hold().or(scene.hold);
     tracing::info!(
-        "bench route: downtown: start (corner {x:.0} {y:.0}, {SIDE:.0} m square, {UP:.0} m up, {SPEED:.0} m/s, a lap about {:.0} s)",
-        4.0 * SIDE / SPEED
+        game_frame = frame,
+        presented_frame = larp_gpu::queue::presented(),
+        lap_s = scene.lap(),
+        "bench route: {}: clock {}{}",
+        scene.name,
+        match frame_lock() {
+            Some(fps) => format!("locked to game frames at {fps} fps"),
+            None => "wall time".into(),
+        },
+        match held {
+            Some(t) => format!(", held at {t} s of the lap"),
+            None => String::new(),
+        }
     );
     let now = Instant::now();
     Ok(Flight {
+        scene,
         mover,
         start: now,
+        start_frame: frame,
+        last_frame: frame,
         last: now,
         ground: None,
         laps: 0,
@@ -1006,11 +1283,21 @@ fn start_flight(mover: Entity) -> Step<Flight> {
 }
 
 impl Flight {
-    /// One frame of the flight.
-    fn step(&mut self) -> Step<()> {
+    /// One frame of the flight (`frame`: the game's frame count).
+    fn step(&mut self, frame: i64) -> Step<()> {
+        let scene = self.scene;
         let now = Instant::now();
-        let t = hold().unwrap_or_else(|| self.start.elapsed().as_secs_f32());
-        let dt = now.duration_since(self.last).as_secs_f32();
+        let (elapsed, dt) = match frame_lock() {
+            Some(fps) => (
+                (frame - self.start_frame) as f32 / fps,
+                (frame - self.last_frame) as f32 / fps,
+            ),
+            None => (
+                self.start.elapsed().as_secs_f32(),
+                now.duration_since(self.last).as_secs_f32(),
+            ),
+        };
+        let t = hold().or(scene.hold).unwrap_or(elapsed);
         if empty() {
             for n in [
                 PED_DENSITY,
@@ -1023,14 +1310,19 @@ impl Flight {
             }
         }
         self.last = now;
-        let ((x, y), heading, laps) = flight_at(t);
+        self.last_frame = frame;
+        let pose = scene.pose(t);
+        let (x, y) = pose.at;
         // Follow the ground, smoothed over time; the last height where it
-        // has not streamed in yet.
-        if let Some(g) = ground_z(x, y)? {
+        // has not streamed in yet. Absolute heights need no ground.
+        if matches!(scene.heights, Heights::Ground { .. })
+            && let Some(g) = ground_z(x, y)?
+        {
             let alpha = 1.0 - (-dt / GROUND_SMOOTH).exp();
             self.ground = Some(self.ground.map_or(g, |h| h + (g - h) * alpha));
         }
-        let z = height(self.ground);
+        let z = scene.height(&pose, self.ground);
+        let (heading, relative, pitch) = scene.aim(&pose, z, t);
         let p = vector(x, y, z);
         let e = self.mover;
         call(
@@ -1038,10 +1330,10 @@ impl Flight {
             &[e.0[0], e.0[1], p[0], p[1], 0, 0, 0, f(0.0)],
         )?;
         call(SET_ENTITY_HEADING, &[e.0[0], e.0[1], f(heading)])?;
-        call(SET_CAM_RELATIVE, &[f(sweep(t)), f(-0.15)])?;
-        if laps != self.laps {
-            self.laps = laps;
-            tracing::info!("bench route: downtown: lap {laps} at {t:.0} s");
+        call(SET_CAM_RELATIVE, &[f(relative), f(pitch)])?;
+        if pose.laps != self.laps {
+            self.laps = pose.laps;
+            tracing::info!("bench route: {}: lap {} at {t:.0} s", scene.name, pose.laps);
         }
         Ok(())
     }
@@ -1088,7 +1380,7 @@ fn tick() {
         return;
     }
     LAST_FRAME.store(frame, Relaxed);
-    if let Err(e) = driver.step() {
+    if let Err(e) = driver.step(frame) {
         driver.phase = Phase::Stopped;
         drop(state);
         stop(&e);
@@ -1147,29 +1439,38 @@ unsafe extern "C" fn on_player_ped_id(regs: *mut Regs) {
     }
 }
 
-/// Hooks PLAYER_PED_ID's handler when `LARP_BENCH_ROUTE=downtown`. On
-/// another game build, or with a handler not as expected, nothing is placed
-/// and the title runs as without it.
+/// Hooks PLAYER_PED_ID's handler when `LARP_BENCH_ROUTE` or
+/// `LARP_BENCH_SCENE_FILE` asks for a route. On another game build, or
+/// with a handler not as expected, nothing is placed and the title runs as
+/// without it.
 ///
 /// # Safety
 /// `base` is the mapped title image of `size` bytes, and no title thread
 /// runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
-    let wanted = match asked(std::env::var("LARP_BENCH_ROUTE").ok().as_deref()) {
-        Ok(wanted) => wanted,
+    let file = std::env::var("LARP_BENCH_SCENE_FILE")
+        .ok()
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty());
+    let route = match chosen(
+        std::env::var("LARP_BENCH_ROUTE").ok().as_deref(),
+        file.as_deref()
+            .map(|p| (p, std::fs::read_to_string(p).map_err(|e| e.to_string()))),
+    ) {
+        Ok(Some(route)) => route,
+        Ok(None) => return,
         Err(why) => {
             tracing::warn!("bench route: off: {why}");
             return;
         }
     };
-    if !wanted {
-        return;
-    }
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
         tracing::warn!("bench route: off: the route knows game build 1.0.2.1 only");
         return;
     }
-    for n in ALL {
+    let scouting = matches!(route, Route::Scout);
+    let extra: &[Native] = if scouting { SCOUT_NATIVES } else { &[] };
+    for n in ALL.iter().chain(extra) {
         if n.rva + 0x100 > size {
             tracing::warn!("bench route: off: {} is outside the image", n.name);
             return;
@@ -1181,6 +1482,20 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
             return;
         }
     }
+    let name = match &route {
+        Route::Fly(s) => s.name.clone(),
+        Route::Scout => "scout".into(),
+    };
+    if let Route::Fly(s) = &route
+        && file.is_some()
+    {
+        tracing::info!(
+            "bench route: {name}: from LARP_BENCH_SCENE_FILE: {} ({})",
+            file.as_deref().unwrap_or_default(),
+            s.about
+        );
+    }
+    let _ = ROUTE.set(route);
     BASE.store(base, Relaxed);
     SIZE.store(size, Relaxed);
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Driver::new());
@@ -1193,9 +1508,13 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
             on_player_ped_id,
         )
     } {
+        Ok(()) if scouting => tracing::info!(
+            natives = ALL.len() + extra.len(),
+            "bench route: scout: natives checked; the player's place is logged from the script tick (PLAYER_PED_ID); nothing in the world is changed"
+        ),
         Ok(()) => tracing::info!(
             natives = ALL.len(),
-            "bench route: downtown: natives checked; the route runs from the script tick (PLAYER_PED_ID). It changes the time, the weather and the player's place: do not save afterwards"
+            "bench route: {name}: natives checked; the route runs from the script tick (PLAYER_PED_ID). It changes the time, the weather and the player's place: do not save afterwards"
         ),
         Err(e) => {
             DONE.store(true, Relaxed);
@@ -1209,11 +1528,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_downtown_is_a_route() {
-        assert_eq!(asked(None), Ok(false));
-        assert_eq!(asked(Some(" ")), Ok(false));
-        assert_eq!(asked(Some("Downtown")), Ok(true));
-        assert!(asked(Some("drive")).is_err());
+    fn the_routes_are_downtown_the_showcases_and_scout() {
+        assert!(matches!(asked(None), Ok(None)));
+        assert!(matches!(asked(Some(" ")), Ok(None)));
+        assert!(matches!(asked(Some("Downtown")), Ok(Some(Route::Fly(s))) if s == downtown()));
+        for name in ["reflections", "shadows", "lod_foliage", "VOLUMETRICS"] {
+            match asked(Some(name)) {
+                Ok(Some(Route::Fly(s))) => assert_eq!(s.name, name.to_ascii_lowercase()),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+        assert!(matches!(asked(Some("scout")), Ok(Some(Route::Scout))));
+        let e = asked(Some("drive")).unwrap_err();
+        assert!(
+            e.contains("downtown, reflections, shadows, lod_foliage, volumetrics, scout"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_showcases_are_slow_and_in_their_places() {
+        let showcases = scene::parse_file(SHOWCASES, "showcases").unwrap();
+        assert_eq!(showcases.len(), 4);
+        for s in &showcases {
+            assert!(
+                s.path.iter().all(|w| w.speed <= 6.0),
+                "{}: a showcase moves slowly",
+                s.name
+            );
+            assert!(
+                s.lap() > 60.0 && s.lap() < 400.0,
+                "{}: a lap of {} s",
+                s.name,
+                s.lap()
+            );
+            let first = s.path[0];
+            assert!(
+                (first.x - s.spawn.0).hypot(first.y - s.spawn.1) < 1000.0,
+                "{}: the flight starts near where the car is made",
+                s.name
+            );
+        }
+        let shadows = builtin("shadows").unwrap();
+        // Held at the Ocean View Hotel from 64.75 s to 84.75 s of the lap.
+        assert_eq!(shadows.pose(75.0).at, (2030.0, 639.0));
+        assert_eq!(builtin("volumetrics").unwrap().clock, (18, 45));
+    }
+
+    #[test]
+    fn a_scene_file_adds_scenes_and_replaces_built_ins() {
+        let file =
+            "[shadows]\nclock = 16:00\nwaypoint = 1, 2, 3, 4\n[mine]\nwaypoint = 5, 6, 7, 8\n";
+        let pick =
+            |route: Option<&str>| chosen(route, Some(("D:\\scenes\\a.ini", Ok(file.to_owned()))));
+        assert!(matches!(pick(Some("shadows")), Ok(Some(Route::Fly(s))) if s.clock == (16, 0)));
+        assert!(matches!(pick(Some("mine")), Ok(Some(Route::Fly(s))) if s.path[0].x == 5.0));
+        assert!(
+            matches!(pick(Some("reflections")), Ok(Some(Route::Fly(s))) if s == builtin("reflections").unwrap())
+        );
+        assert!(pick(None).unwrap_err().contains("shadows, mine"));
+        let one = chosen(None, Some(("a.ini", Ok("waypoint = 1, 2, 3, 4\n".into()))));
+        assert!(matches!(one, Ok(Some(Route::Fly(s))) if s.name == "a"));
+        let unread = chosen(Some("downtown"), Some(("x.ini", Err("not found".into()))));
+        assert!(unread.unwrap_err().contains("x.ini not read"));
+        let bad = chosen(None, Some(("b.ini", Ok("[b]\nwaypoint = 1\n".into()))));
+        assert!(bad.unwrap_err().contains("b.ini: line 2"));
+    }
+
+    #[test]
+    fn downtown_aims_along_the_leg_with_its_sweep_and_pitch() {
+        let d = downtown();
+        let p = d.pose(1.5);
+        let (h, rel, pitch) = d.aim(&p, 45.0, 1.5);
+        assert_eq!(h, p.travel);
+        assert_eq!(rel, sweep(1.5));
+        assert_eq!(pitch, -0.15);
     }
 
     #[test]

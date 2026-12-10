@@ -70,8 +70,9 @@ const RUNTIME_ONLY: [&str; 19] = [
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
 ];
-/// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+/// Nor do those with these prefixes (the bench routes move the player and
+/// the clock, never a pipeline).
+const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_BENCH_"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -676,7 +677,13 @@ mod tests {
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10")] {
+        for (key, value) in [
+            ("LARP_TRACY_FINE", "1"),
+            ("LARP_TRACY_WAIT", "10"),
+            ("LARP_BENCH_ROUTE", "reflections"),
+            ("LARP_BENCH_SCENE_FILE", "D:\\scenes\\mine.ini"),
+            ("LARP_BENCH_FRAME_LOCK", "60"),
+        ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
