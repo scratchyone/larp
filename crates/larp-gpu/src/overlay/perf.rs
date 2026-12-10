@@ -169,25 +169,6 @@ fn session(t: u32) -> u32 {
     t / 3
 }
 
-/// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
-/// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
-/// then count only the title's).
-pub(super) fn generation() -> (u32, &'static str, bool, bool) {
-    if crate::slfg::live() {
-        let n = crate::slfg::shown_per_frame();
-        return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
-    }
-    match crate::dlssfg::running() {
-        Some(g) => (
-            crate::dlssfg::generated_each() + 1,
-            g.name(),
-            matches!(g, crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto),
-            false,
-        ),
-        None => (0, "", false, false),
-    }
-}
-
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
@@ -263,39 +244,6 @@ fn last_second() -> Option<Second> {
 }
 
 pub(crate) use sampler::frame;
-
-/// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
-/// panels use the mean duration of the slowest fraction of title frames.
-pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
-    let count = times.len();
-    if count < 100 {
-        return None;
-    }
-    let mut samples: Vec<_> = times.collect();
-    let one = count.div_ceil(100);
-    let tenth = count.div_ceil(1000);
-    let descending = |a: &f32, b: &f32| b.total_cmp(a);
-    samples.select_nth_unstable_by(one - 1, descending);
-    let tail = &mut samples[..one];
-    tail.sort_unstable_by(descending);
-    Some([tail.iter().sum::<f32>() / one as f32, tail[..tenth].iter().sum::<f32>() / tenth as f32, tail[0]])
-}
-
-#[cfg(test)]
-#[test]
-fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
-    for n in [0usize, 99, 100, 101, 200, 999, 1000, 1001, 3600] {
-        let mut times: Vec<_> = (0..n).map(|i| (i * 37 % 53 + 5) as f32).collect();
-        let got = frame_lows(times.iter().copied());
-        if n < 100 {
-            assert_eq!(got, None);
-            continue;
-        }
-        times.sort_by(|a, b| b.total_cmp(a));
-        let mean = |k: usize| times[..k].iter().sum::<f32>() / k as f32;
-        assert_eq!(got, Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]]));
-    }
-}
 
 mod figures {
     /// The lows and percentiles have a figure from this many frames on.
