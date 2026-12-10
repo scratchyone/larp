@@ -278,6 +278,7 @@ dependencies = [
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
+ "larp-vk-bridge",
  "tracing",
  "windows",
  "windows-sys",
@@ -370,6 +371,19 @@ dependencies = [
  "tracy-client",
  "tracy-client-sys",
  "windows-sys",
+]
+
+[[package]]
+name = "larp-vk-bridge"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "blake3",
+ "larp-core",
+ "larp-shader",
+ "larp-spirv",
+ "tracing",
+ "windows",
 ]
 
 [[package]]
