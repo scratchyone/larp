@@ -195,6 +195,16 @@ pub enum Space {
     Gds,
 }
 
+/// Address fields of a memory op beyond its argument values: the instruction's
+/// immediate offset and, for buffer ops, which of the address dwords are an index and an
+/// offset (`idxen`, `offen`; the address args are in ISA order: index, then offset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Addr {
+    pub offset: i32,
+    pub idxen: bool,
+    pub offen: bool,
+}
+
 /// Where a descriptor came from. The resolved binding is `resource::Resources`'s; the
 /// DIR keeps the value(s) carrying the descriptor dwords as the op's arguments and this
 /// as the static summary T2/T3 refine.
@@ -247,8 +257,6 @@ pub struct ExpTarget(pub u8);
 /// System values the hardware places in registers before the program starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SysVal {
-    /// The lane's index in the wave (`v_mbcnt` of all ones; also what lane-ops use).
-    LaneId,
     /// A register the hardware or a fetch routine set up on entry, by its ISA name: the
     /// meaning is `native::NativeProgram`'s and `io::Io`'s (user SGPRs, thread ids,
     /// barycentrics, vertex inputs). `dword` indexes multi-dword inputs.
@@ -450,6 +458,8 @@ pub enum Op {
     Shuffle(Vec<u8>),
 
     // ---- lane ops ----
+    /// The lane's index in the console wave (0..32 or 0..64), I32.
+    LaneId,
     /// Value of the first active lane.
     ReadFirstLane,
     /// Value in lane arg 1 (uniform).
@@ -461,13 +471,12 @@ pub enum Op {
     /// Lane's bit: is any active lane's I1 arg set / are all of them.
     WaveAny,
     WaveAll,
-    /// Count of set bits of a ballot below this lane (`v_mbcnt` pair).
-    MbCnt,
     /// Number of active lanes / lane id of the first active lane.
     ActiveCount,
     FirstActiveLane,
-    /// Cross-lane read under a permutation; out-of-range / inactive source lanes take arg 1
-    /// (the old value), per ISA `bound_ctrl`/`fi`.
+    /// Cross-lane read of arg 0 under a permutation (extra args: selects or addresses);
+    /// lanes whose source is out of range or inactive take the last arg (the old value),
+    /// per ISA `bound_ctrl`/`fi`.
     Lanes(LaneShuffle),
     /// Pixel derivatives (`coarse`, x or y).
     Derivative { y: bool, coarse: bool },
@@ -475,13 +484,15 @@ pub enum Op {
     QuadAny,
 
     // ---- memory / resources ----
-    /// Load `ty` from `space`. Args: (descriptor or address, offset/index operands in ISA
-    /// order). `format` is the MTBUF format when typed.
-    Load { space: Space, format: Option<u8>, glc: bool, slc: bool, dlc: bool },
-    /// Store arg data (last arg).
-    Store { space: Space, format: Option<u8>, glc: bool, slc: bool, dlc: bool },
-    /// Returns the pre-op value when `ret`.
-    Atomic { space: Space, op: AtomicOp, ret: bool },
+    /// Load `ty` from `space`. Args: the descriptor (`<4 x i32>`) or 64-bit base address
+    /// (`i64`), then the address dwords in ISA order (I32 each), then the scalar offset
+    /// (`soffset`, I32) where the encoding has one. `name` is the ISA opcode (format, sign
+    /// and width variants live there).
+    Load { space: Space, name: &'static str, addr: Addr, format: Option<u8>, glc: bool, slc: bool, dlc: bool },
+    /// As [`Op::Load`], with the data to store as the last arg.
+    Store { space: Space, name: &'static str, addr: Addr, format: Option<u8>, glc: bool, slc: bool, dlc: bool },
+    /// As [`Op::Load`], data (then compare value) last; returns the pre-op value when `ret`.
+    Atomic { space: Space, name: &'static str, addr: Addr, op: AtomicOp, ret: bool },
     /// Args: (image desc, sampler desc, address components in ISA order).
     Sample { desc: DescRef, samp: SampRef, mode: SampleMode, info: ImageInfo },
     Gather { desc: DescRef, samp: SampRef, mode: SampleMode, info: ImageInfo },
