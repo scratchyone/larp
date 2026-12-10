@@ -39,11 +39,17 @@ struct Args {
     only: Option<String>,
     limit: usize,
     threads: usize,
+    cache: Option<PathBuf>,
+    stats: bool,
+    lto: bool,
+    binaries: Option<PathBuf>,
 }
+
+static OUT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 fn args() -> Args {
     let a: Vec<String> = std::env::args().collect();
-    let usage = "vk-pso-bench <pack> caps|convert|pipe|shobj|gpl [--out DIR] [--dxil-spirv EXE] [--only compute|graphics|mesh] [--limit N] [--threads N]";
+    let usage = "vk-pso-bench <pack> caps|convert|pipe|shobj|gpl [--out DIR] [--dxil-spirv EXE] [--only compute|graphics|mesh] [--limit N] [--threads N] [--cache FILE] [--stats] [--lto] [--binaries DIR]";
     if a.len() < 3 {
         eprintln!("{usage}");
         std::process::exit(2);
@@ -64,6 +70,10 @@ fn args() -> Args {
         only: value("--only"),
         limit: value("--limit").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
         threads: value("--threads").and_then(|v| v.parse().ok()).unwrap_or(1).max(1),
+        cache: value("--cache").map(PathBuf::from),
+        stats: a.iter().any(|x| x == "--stats"),
+        lto: a.iter().any(|x| x == "--lto"),
+        binaries: value("--binaries").map(PathBuf::from),
     }
 }
 
@@ -251,6 +261,13 @@ fn summary<T>(what: &str, threads: usize, items: &[(f64, Result<T, String>)], wa
     for (e, n) in errors.iter().take(8) {
         println!("error,{what},{n},{e}");
     }
+    if let Some(dir) = OUT.get() {
+        let mut csv = String::from("i,ms,ok\n");
+        for (i, (ms, r)) in items.iter().enumerate() {
+            csv += &format!("{i},{ms:.4},{}\n", r.is_ok() as u8);
+        }
+        let _ = std::fs::write(dir.join(format!("items-{what}.csv")), csv);
+    }
     sum
 }
 
@@ -263,6 +280,11 @@ fn convert_one(a: &Args, h: u64, dxil: &[u8]) -> Result<Vec<u32>, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let input = dir.join(format!("{h:016x}.dxil"));
     let output = spv_path(a, h);
+    if dxil.starts_with(&0x0723_0203u32.to_le_bytes()) {
+        // A synthetic test pack carries SPIR-V where DXIL would be.
+        std::fs::write(&output, dxil).map_err(|e| e.to_string())?;
+        return read_spv(&output);
+    }
     std::fs::write(&input, dxil).map_err(|e| e.to_string())?;
     let run = std::process::Command::new(&a.dxil_spirv).arg(&input).arg("--output").arg(&output).arg("--bindless").output();
     let _ = std::fs::remove_file(&input);
@@ -282,6 +304,8 @@ fn read_spv(p: &Path) -> Result<Vec<u32>, String> {
 }
 
 struct Ctx {
+    /// Keeps the loader library mapped: dropping it unloads the trampolines the device calls.
+    _entry: ash::Entry,
     instance: ash::Instance,
     device: ash::Device,
     family: u32,
@@ -292,13 +316,18 @@ struct Ctx {
     logic_op: bool,
     max_push: u32,
     fast_link: bool,
+    cache: vk::PipelineCache,
+    pflags: vk::PipelineCreateFlags,
+    retain: bool,
+    pexec: Option<ash::khr::pipeline_executable_properties::Device>,
+    binary_uuid: [u8; 16],
 }
 
 fn has(exts: &[String], name: &std::ffi::CStr) -> bool {
     exts.iter().any(|e| e.as_bytes() == name.to_bytes())
 }
 
-unsafe fn context() -> Result<Ctx, String> {
+unsafe fn context(a: &Args) -> Result<Ctx, String> {
     unsafe {
         let entry = ash::Entry::load().map_err(|e| format!("no Vulkan loader: {e}"))?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3).application_name(c"vk-pso-bench");
@@ -343,6 +372,7 @@ unsafe fn context() -> Result<Ctx, String> {
             ash::ext::shader_image_atomic_int64::NAME,
             ash::ext::shader_stencil_export::NAME,
             ash::ext::mutable_descriptor_type::NAME,
+            ash::khr::pipeline_executable_properties::NAME,
         ]
         .into_iter()
         .filter(|n| has(&exts, n))
@@ -369,6 +399,8 @@ unsafe fn context() -> Result<Ctx, String> {
         let mut a64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
         let mut mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default();
         let mut gpl_props = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
+        let mut so_props = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
+        let mut pexec = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
         let mut f2 = vk::PhysicalDeviceFeatures2::default();
 
         macro_rules! chain {
@@ -389,6 +421,7 @@ unsafe fn context() -> Result<Ctx, String> {
                 lock.p_next = std::ptr::null_mut();
                 a64.p_next = std::ptr::null_mut();
                 mutable.p_next = std::ptr::null_mut();
+                pexec.p_next = std::ptr::null_mut();
                 f2.p_next = std::ptr::null_mut();
                 let mut c = &mut f2;
                 let mut link = |p: *mut vk::BaseOutStructure<'static>| {
@@ -411,6 +444,7 @@ unsafe fn context() -> Result<Ctx, String> {
                 if on(ash::ext::fragment_shader_interlock::NAME) { link((&mut lock as *mut vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT).cast()); }
                 if on(ash::ext::shader_image_atomic_int64::NAME) { link((&mut a64 as *mut vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT).cast()); }
                 if on(ash::ext::mutable_descriptor_type::NAME) { link((&mut mutable as *mut vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT).cast()); }
+                if on(ash::khr::pipeline_executable_properties::NAME) { link((&mut pexec as *mut vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR).cast()); }
                 let _ = &mut c;
             }};
         }
@@ -435,6 +469,9 @@ unsafe fn context() -> Result<Ctx, String> {
         if on(ash::ext::graphics_pipeline_library::NAME) {
             p2 = p2.push_next(&mut gpl_props);
         }
+        if on(ash::ext::shader_object::NAME) {
+            p2 = p2.push_next(&mut so_props);
+        }
         instance.get_physical_device_properties2(pd, &mut p2);
         let fast_link = gpl_props.graphics_pipeline_library_fast_linking == vk::TRUE;
         println!(
@@ -457,8 +494,28 @@ unsafe fn context() -> Result<Ctx, String> {
         info.p_next = (&f2 as *const vk::PhysicalDeviceFeatures2).cast();
         let device = instance.create_device(pd, &info, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
         let so_on = on(ash::ext::shader_object::NAME) && so.shader_object == vk::TRUE;
+        let pexec_on = a.stats && on(ash::khr::pipeline_executable_properties::NAME) && pexec.pipeline_executable_info == vk::TRUE;
+        if a.stats && !pexec_on {
+            println!("note,stats,VK_KHR_pipeline_executable_properties is not available");
+        }
+        println!("shader-object,binaryVersion {},uuid {}", so_props.shader_binary_version, so_props.shader_binary_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let mut cache = vk::PipelineCache::null();
+        if let Some(path) = &a.cache {
+            let initial = std::fs::read(path).unwrap_or_default();
+            let t = Instant::now();
+            cache = device
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&initial), None)
+                .map_err(|e| format!("vkCreatePipelineCache: {e}"))?;
+            println!("cache,loaded,{} bytes,{:.2} ms", initial.len(), t.elapsed().as_secs_f64() * 1e3);
+        }
+        let mut pflags = vk::PipelineCreateFlags::empty();
+        if pexec_on {
+            pflags |= vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR;
+        }
         let mesh_on = on(ash::ext::mesh_shader::NAME) && mesh.mesh_shader == vk::TRUE;
         Ok(Ctx {
+            _entry: entry,
+            pexec: pexec_on.then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device)),
             so: so_on.then(|| ash::ext::shader_object::Device::new(&instance, &device)),
             mesh: mesh_on.then(|| ash::ext::mesh_shader::Device::new(&instance, &device)),
             mem: instance.get_physical_device_memory_properties(pd),
@@ -469,6 +526,10 @@ unsafe fn context() -> Result<Ctx, String> {
             logic_op,
             max_push,
             fast_link,
+            cache,
+            pflags,
+            retain: a.lto,
+            binary_uuid: so_props.shader_binary_uuid,
         })
     }
 }
@@ -747,7 +808,10 @@ unsafe fn graphics(c: &Ctx, l: &Layout, p: &Pipe, shaders: &HashMap<u64, Shader>
         if matches!(part, Part::Whole | Part::Output) {
             rendering = rendering.color_attachment_formats(&st.colors).depth_attachment_format(st.depth_format).stencil_attachment_format(st.stencil_format);
         }
-        let mut info = vk::GraphicsPipelineCreateInfo::default().layout(l.pipeline).dynamic_state(&dynamic).push_next(&mut rendering);
+        let lib_flags = vk::PipelineCreateFlags::LIBRARY_KHR
+            | c.pflags
+            | if c.retain { vk::PipelineCreateFlags::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT } else { vk::PipelineCreateFlags::empty() };
+        let mut info = vk::GraphicsPipelineCreateInfo::default().flags(c.pflags).layout(l.pipeline).dynamic_state(&dynamic).push_next(&mut rendering);
         let mesh = p.is_mesh();
         let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default();
         let mut link = vk::PipelineLibraryCreateInfoKHR::default().libraries(libraries);
@@ -763,22 +827,22 @@ unsafe fn graphics(c: &Ctx, l: &Layout, p: &Pipe, shaders: &HashMap<u64, Shader>
             }
             Part::VertexInput => {
                 lib = lib.flags(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
-                info = info.flags(vk::PipelineCreateFlags::LIBRARY_KHR).vertex_input_state(&vi).input_assembly_state(&ia).push_next(&mut lib);
+                info = info.flags(lib_flags).vertex_input_state(&vi).input_assembly_state(&ia).push_next(&mut lib);
             }
             Part::PreRaster => {
                 lib = lib.flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
-                info = info.flags(vk::PipelineCreateFlags::LIBRARY_KHR).stages(&stages).viewport_state(&vp).rasterization_state(&st.raster).push_next(&mut lib);
+                info = info.flags(lib_flags).stages(&stages).viewport_state(&vp).rasterization_state(&st.raster).push_next(&mut lib);
             }
             Part::Fragment => {
                 lib = lib.flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
-                info = info.flags(vk::PipelineCreateFlags::LIBRARY_KHR).stages(&stages).multisample_state(&ms).depth_stencil_state(&st.depth).push_next(&mut lib);
+                info = info.flags(lib_flags).stages(&stages).multisample_state(&ms).depth_stencil_state(&st.depth).push_next(&mut lib);
             }
             Part::Output => {
                 lib = lib.flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE);
-                info = info.flags(vk::PipelineCreateFlags::LIBRARY_KHR).multisample_state(&ms).color_blend_state(&cb).push_next(&mut lib);
+                info = info.flags(lib_flags).multisample_state(&ms).color_blend_state(&cb).push_next(&mut lib);
             }
         }
-        let made = d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
+        let made = d.create_graphics_pipelines(c.cache, &[info], None);
         for m in modules {
             d.destroy_shader_module(m, None);
         }
@@ -793,13 +857,13 @@ unsafe fn compute(c: &Ctx, l: &Layout, words: &[u32]) -> Result<vk::Pipeline, St
     unsafe {
         let m = module(c, words)?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main");
-        let made = c.device.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(l.pipeline)], None);
+        let made = c.device.create_compute_pipelines(c.cache, &[vk::ComputePipelineCreateInfo::default().flags(c.pflags).stage(stage).layout(l.pipeline)], None);
         c.device.destroy_shader_module(m, None);
         made.map(|v| v[0]).map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))
     }
 }
 
-unsafe fn shader_object(c: &Ctx, l: &Layout, sh: &Shader, no_task: bool) -> Result<vk::ShaderEXT, String> {
+unsafe fn shader_object(c: &Ctx, l: &Layout, sh: &Shader, no_task: bool, binary: Option<&[u8]>) -> Result<vk::ShaderEXT, String> {
     let so = c.so.as_ref().ok_or("no VK_EXT_shader_object")?;
     let words = sh.spv.as_deref().ok_or("shader did not convert")?;
     let next = match sh.stage {
@@ -813,12 +877,16 @@ unsafe fn shader_object(c: &Ctx, l: &Layout, sh: &Shader, no_task: bool) -> Resu
     if sh.stage == vk::ShaderStageFlags::MESH_EXT && no_task {
         flags |= vk::ShaderCreateFlagsEXT::NO_TASK_SHADER;
     }
-    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len() * 4) };
+    let spirv: &[u8] = unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len() * 4) };
+    let (ty, bytes) = match binary {
+        Some(b) => (vk::ShaderCodeTypeEXT::BINARY, b),
+        None => (vk::ShaderCodeTypeEXT::SPIRV, spirv),
+    };
     let info = vk::ShaderCreateInfoEXT::default()
         .flags(flags)
         .stage(sh.stage)
         .next_stage(next)
-        .code_type(vk::ShaderCodeTypeEXT::SPIRV)
+        .code_type(ty)
         .code(bytes)
         .name(c"main")
         .set_layouts(&l.sets)
@@ -962,6 +1030,7 @@ unsafe fn record(c: &Ctx, l: &Layout, t: &Targets, cb: vk::CommandBuffer, p: &Pi
         d.cmd_set_depth_bounds(cb, 0.0, 1.0);
         if c.logic_op {
             so.cmd_set_logic_op_enable(cb, st.logic.is_some());
+            so.cmd_set_alpha_to_one_enable(cb, false);
             if let Some(op) = st.logic {
                 so.cmd_set_logic_op(cb, op);
             }
@@ -999,6 +1068,8 @@ unsafe fn record(c: &Ctx, l: &Layout, t: &Targets, cb: vk::CommandBuffer, p: &Pi
 fn main() {
     let a = args();
     let t0 = Instant::now();
+    let _ = std::fs::create_dir_all(&a.out);
+    let _ = OUT.set(a.out.clone());
     let (pipes, mut shaders, total) = load(&a);
     let mut by_stage: BTreeMap<String, usize> = BTreeMap::new();
     for s in shaders.values() {
@@ -1041,8 +1112,12 @@ fn main() {
     }
     println!("spirv,{} of {} shaders converted", keys.len() - missing, keys.len());
     // SAFETY: Vulkan calls on objects this process made.
-    let c = match unsafe { context() } {
-        Ok(c) => c,
+    let tc = Instant::now();
+    let c = match unsafe { context(&a) } {
+        Ok(c) => {
+            println!("context,{:.1} ms", tc.elapsed().as_secs_f64() * 1e3);
+            c
+        }
         Err(e) => {
             println!("error,context,{e}");
             std::process::exit(1);
@@ -1062,15 +1137,35 @@ fn main() {
     let _ = l.conflicts;
     let graphics_pipes: Vec<&Pipe> = pipes.iter().filter(|p| !p.is_compute()).collect();
     let compute_pipes: Vec<&Pipe> = pipes.iter().filter(|p| p.is_compute()).collect();
+    {
+        let mut csv = String::from("list,i,kind,stages,vi,pre,fs,fo\n");
+        for (list, v) in [("graphics", &graphics_pipes), ("compute", &compute_pipes)] {
+            for (i, p) in v.iter().enumerate() {
+                let stages: Vec<String> = p.stages.iter().map(|(st, h)| format!("{}:{h:016x}", st.as_raw())).collect();
+                csv += &format!(
+                    "{list},{i},{},{},{:016x},{:016x},{:016x},{:016x}\n",
+                    pack::KINDS.get(p.kind as usize).copied().unwrap_or("?"),
+                    stages.join(" "),
+                    p.vi_key,
+                    p.pre_key,
+                    p.fs_key,
+                    p.fo_key
+                );
+            }
+        }
+        let _ = std::fs::write(a.out.join("records.csv"), csv);
+    }
     match a.mode.as_str() {
         "pipe" => {
             let (g, wall) = timed(graphics_pipes.len(), a.threads, |i| unsafe { graphics(&c, &l, graphics_pipes[i], &shaders, Part::Whole, &[]) });
             let gs = summary("pipe-graphics", a.threads, &g, wall);
+            write_stats(&c, "pipe-graphics", &g);
             let (k, wall) = timed(compute_pipes.len(), a.threads, |i| {
                 let h = compute_pipes[i].shader(vk::ShaderStageFlags::COMPUTE).unwrap();
                 unsafe { compute(&c, &l, spv(&shaders, h)?) }
             });
             let ks = summary("pipe-compute", a.threads, &k, wall);
+            write_stats(&c, "pipe-compute", &k);
             println!("total,pipe,{:.1} ms", gs + ks);
         }
         "shobj" => {
@@ -1079,7 +1174,38 @@ fn main() {
                 .filter(|p| p.shader(vk::ShaderStageFlags::TASK_EXT).is_some())
                 .filter_map(|p| p.shader(vk::ShaderStageFlags::MESH_EXT))
                 .collect();
-            let (items, wall) = timed(keys.len(), a.threads, |i| unsafe { shader_object(&c, &l, &shaders[&keys[i]], !mesh_with_task.contains(&keys[i])) });
+            let uuid_hex: String = c.binary_uuid.iter().map(|b| format!("{b:02x}")).collect();
+            let loading = a.binaries.as_ref().is_some_and(|d| std::fs::read_to_string(d.join("uuid")).is_ok_and(|u| u.trim() == uuid_hex));
+            let bin_path = |k: u64| a.binaries.as_ref().map(|d| d.join(format!("{k:016x}.bin")));
+            if loading {
+                println!("note,shobj,creating from shader binaries in {}", a.binaries.as_ref().unwrap().display());
+            }
+            let (items, wall) = timed(keys.len(), a.threads, |i| {
+                let k = keys[i];
+                let bin = if loading { bin_path(k).and_then(|p| std::fs::read(p).ok()) } else { None };
+                if loading && bin.is_none() {
+                    return Err("no binary".to_string());
+                }
+                unsafe { shader_object(&c, &l, &shaders[&k], !mesh_with_task.contains(&k), bin.as_deref()) }
+            });
+            if let (Some(dir), false) = (&a.binaries, loading) {
+                let _ = std::fs::create_dir_all(dir);
+                let so = c.so.as_ref().unwrap();
+                let t = Instant::now();
+                let mut bytes = 0usize;
+                let mut n = 0usize;
+                for (k, (_, r)) in keys.iter().zip(&items) {
+                    if let Ok(o) = r
+                        && let Ok(b) = unsafe { so.get_shader_binary_data(*o) }
+                    {
+                        bytes += b.len();
+                        n += 1;
+                        let _ = std::fs::write(bin_path(*k).unwrap(), b);
+                    }
+                }
+                let _ = std::fs::write(dir.join("uuid"), &uuid_hex);
+                println!("binaries,saved {n},{bytes} bytes,{:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+            }
             let mut per_stage: BTreeMap<String, Vec<(f64, Result<(), String>)>> = BTreeMap::new();
             for (k, (ms, r)) in keys.iter().zip(&items) {
                 per_stage.entry(format!("{:?}", shaders[k].stage)).or_default().push((*ms, r.as_ref().map(|_| ()).map_err(Clone::clone)));
@@ -1166,23 +1292,55 @@ fn main() {
                     fo_key: 0,
                 };
                 let _ = empty;
-                unsafe { link(&c, &l, &ls) }
+                unsafe { link(&c, &l, &ls, false) }
             });
             sum += summary("gpl-link", a.threads, &items, wall);
+            write_stats(&c, "gpl-link", &items);
             println!("total,gpl,{sum:.1} ms");
+            if a.lto {
+                if !c.retain {
+                    println!("note,gpl,--lto needs libraries made with RETAIN_LINK_TIME_OPTIMIZATION_INFO");
+                }
+                let (opt, wall) = timed(graphics_pipes.len(), a.threads, |i| {
+                    let p = graphics_pipes[i];
+                    let mut ls = Vec::new();
+                    for (j, k) in [p.vi_key, p.pre_key, p.fs_key, p.fo_key].into_iter().enumerate() {
+                        if j == 0 && p.is_mesh() {
+                            continue;
+                        }
+                        ls.push(*libs[j].get(&k).ok_or("a library was not made")?);
+                    }
+                    unsafe { link(&c, &l, &ls, true) }
+                });
+                let o = summary("gpl-optimised-link", a.threads, &opt, wall);
+                write_stats(&c, "gpl-optimised-link", &opt);
+                println!("total,gpl-optimised-link,{o:.1} ms");
+            }
         }
         m => println!("error,mode,unknown mode {m}"),
+    }
+    if let Some(path) = &a.cache {
+        let t = Instant::now();
+        match unsafe { c.device.get_pipeline_cache_data(c.cache) } {
+            Ok(data) => {
+                let _ = std::fs::write(path, &data);
+                println!("cache,saved,{} bytes,{:.2} ms", data.len(), t.elapsed().as_secs_f64() * 1e3);
+            }
+            Err(e) => println!("error,cache,vkGetPipelineCacheData: {e}"),
+        }
     }
     println!("done,{:.1} s", t0.elapsed().as_secs_f64());
 }
 
-/// A fast link (no link-time optimisation) of graphics pipeline libraries.
-unsafe fn link(c: &Ctx, l: &Layout, libraries: &[vk::Pipeline]) -> Result<vk::Pipeline, String> {
+/// A link of graphics pipeline libraries: fast (no link-time optimisation), or optimised
+/// (`LINK_TIME_OPTIMIZATION`, from libraries made with `RETAIN_LINK_TIME_OPTIMIZATION_INFO`).
+unsafe fn link(c: &Ctx, l: &Layout, libraries: &[vk::Pipeline], optimise: bool) -> Result<vk::Pipeline, String> {
     let mut li = vk::PipelineLibraryCreateInfoKHR::default().libraries(libraries);
-    let info = vk::GraphicsPipelineCreateInfo::default().layout(l.pipeline).push_next(&mut li);
+    let flags = c.pflags | if optimise { vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT } else { vk::PipelineCreateFlags::empty() };
+    let info = vk::GraphicsPipelineCreateInfo::default().flags(flags).layout(l.pipeline).push_next(&mut li);
     unsafe {
         c.device
-            .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+            .create_graphics_pipelines(c.cache, &[info], None)
             .map(|v| v[0])
             .map_err(|(_, e)| format!("link vkCreateGraphicsPipelines: {e}"))
     }
@@ -1191,4 +1349,33 @@ unsafe fn link(c: &Ctx, l: &Layout, libraries: &[vk::Pipeline]) -> Result<vk::Pi
 #[allow(dead_code)]
 fn unused(c: &Ctx) {
     let _ = (&c.instance, c.pd);
+}
+
+/// Each pipeline's executable statistics (`--stats`) to `<out>/stats-<what>.csv`.
+fn write_stats(c: &Ctx, what: &str, items: &[(f64, Result<vk::Pipeline, String>)]) {
+    let (Some(px), Some(dir)) = (c.pexec.as_ref(), OUT.get()) else { return };
+    let mut csv = String::from("i,executable,stat,value\n");
+    for (i, (_, r)) in items.iter().enumerate() {
+        let Ok(p) = r else { continue };
+        // SAFETY: a pipeline this process made with CAPTURE_STATISTICS.
+        let Ok(exes) = (unsafe { px.get_pipeline_executable_properties(&vk::PipelineInfoKHR::default().pipeline(*p)) }) else { continue };
+        for (e, x) in exes.iter().enumerate() {
+            let name = x.name_as_c_str().unwrap_or_default().to_string_lossy().replace(',', ";");
+            let Ok(st) = (unsafe { px.get_pipeline_executable_statistics(&vk::PipelineExecutableInfoKHR::default().pipeline(*p).executable_index(e as u32)) }) else { continue };
+            for v in st {
+                let n = v.name_as_c_str().unwrap_or_default().to_string_lossy().replace(',', ";");
+                // SAFETY: the union member the format names.
+                let val = unsafe {
+                    match v.format {
+                        vk::PipelineExecutableStatisticFormatKHR::BOOL32 => v.value.b32 as f64,
+                        vk::PipelineExecutableStatisticFormatKHR::INT64 => v.value.i64 as f64,
+                        vk::PipelineExecutableStatisticFormatKHR::UINT64 => v.value.u64 as f64,
+                        _ => v.value.f64,
+                    }
+                };
+                csv += &format!("{i},{name},{n},{val}\n");
+            }
+        }
+    }
+    let _ = std::fs::write(dir.join(format!("stats-{what}.csv")), csv);
 }
