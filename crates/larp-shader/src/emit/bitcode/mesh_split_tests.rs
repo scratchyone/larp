@@ -43,6 +43,9 @@ struct Shape {
     lane_first: bool,
     /// Thread `l` emits primitive `l ^ 7` (each slot by one thread, not its own).
     prim_xor: bool,
+    /// (With `console_order`.) The vertex count's first-lane read is of a
+    /// join of two values of the thread's lane (branching on the lane).
+    join_first: bool,
 }
 
 /// A mesh program shaped as the lowering makes the console's meshlet
@@ -121,6 +124,7 @@ fn template(s: Shape) -> Module {
 
     let e = m.new_block();
     let vtop = m.new_block();
+    let (jsplit, ja, jb) = (m.new_block(), m.new_block(), m.new_block());
     let (first, top, vert, head, body, vend, pcheck, prim, out) = (
         m.new_block(),
         m.new_block(),
@@ -184,7 +188,19 @@ fn template(s: Shape) -> Module {
         let k63 = m.i32(63);
         let (k32, k5, k3c) = (m.i32(32), m.i32(5), m.i32(3));
         let lane = m.bin(vtop, Bin::And, flat, k63);
-        let part = if s.lane_first {
+        let part = if s.join_first {
+            let (k31, k16, k3j, k5j) = (m.i32(31), m.i32(16), m.i32(3), m.i32(5));
+            let low = m.bin(jsplit, Bin::And, flat, k31);
+            let c = m.cmp(jsplit, pred::IULT, low, k16);
+            m.terminate(jsplit, Term::CondBr(c, ja, jb));
+            let va = m.bin(ja, Bin::Mul, flat, k3j);
+            m.terminate(ja, Term::Br(vtop));
+            let vb = m.bin(jb, Bin::Xor, flat, k5j);
+            m.terminate(jb, Term::Br(vtop));
+            let p = m.phi(vtop, i32t);
+            m.set_phi(p, vec![(va, ja), (vb, jb)]);
+            p
+        } else if s.lane_first {
             let k31 = m.i32(31);
             m.bin(vtop, Bin::And, flat, k31)
         } else {
@@ -194,7 +210,7 @@ fn template(s: Shape) -> Module {
         let sent = m.bin(vtop, Bin::Add, nv, part);
         let first_v = m.call(vtop, f_wave_i, vec![k118, sent]);
         // (the first thread's part: 0 in the lane case, the half's in the other)
-        let first_v = if s.lane_first { first_v } else { m.bin(vtop, Bin::Sub, first_v, part) };
+        let first_v = if s.lane_first || s.join_first { first_v } else { m.bin(vtop, Bin::Sub, first_v, part) };
         let lane_v = m.cmp(vtop, pred::IULT, flat, first_v);
         m.terminate(vtop, Term::CondBr(lane_v, vert, out));
     } else {
@@ -269,7 +285,16 @@ fn template(s: Shape) -> Module {
     // The primitive: three corners of a dword, cut to the vertices, culled
     // past the lanes (as the lowering does) and by the sign bit.
     let lane_p = m.cmp(pcheck, pred::IULT, flat, np);
-    let after_prims = if s.console_order { vtop } else { out };
+    let after_prims = match (s.console_order, s.join_first) {
+        (true, true) => jsplit,
+        (true, false) => vtop,
+        _ => out,
+    };
+    if !s.join_first {
+        m.terminate(jsplit, Term::Ret);
+        m.terminate(ja, Term::Ret);
+        m.terminate(jb, Term::Ret);
+    }
     m.terminate(pcheck, Term::CondBr(lane_p, prim, after_prims));
     let pat = m.bin(prim, Bin::Add, data, flat);
     let k4 = k(&mut m, 4);
@@ -554,6 +579,17 @@ fn a_first_lane_read_of_a_vertex_value_is_the_first_threads() {
         for passes in [0, super::opt::MODULE] {
             let (p, v) = check_split_as(a, &[b][..0], passes, 32, 2, !0, true);
             assert!(p > 500 && v > 500, "too little checked: {p} primitives, {v} vertices");
+        }
+    }
+}
+
+#[test]
+fn a_first_lane_read_of_a_join_of_the_lane_is_the_first_threads() {
+    let ms = template(Shape { console_order: true, join_first: true, ..Shape::default() });
+    for (a, b) in [(&ms, &ms)] {
+        for passes in [0, super::opt::MODULE] {
+            let (p, v) = check_split_as(a, &[b][..0], passes, 32, 2, !0, true);
+            assert!(p > 500 && v > 100, "too little checked: {p} primitives, {v} vertices");
         }
     }
 }
