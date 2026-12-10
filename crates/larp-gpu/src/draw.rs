@@ -8157,6 +8157,73 @@ impl State {
         }
     }
 
+    /// With frame generation (`crate::hudless`), after a draw (`args`: its
+    /// count, instances, first vertex and instance) into one colour target
+    /// without depth: if it is the title's HDR10 interface composite, in
+    /// front of which this list copied the scene, the draw is made twice
+    /// more, unchanged but for its target: textures of ours of the scene's
+    /// size and format, cleared to black and to white. Their difference is
+    /// what the composite leaves of what lies under the interface
+    /// (`crate::uicolour`).
+    fn after_interface_composite(&mut self, list: &HostList, (count, instances, from, first_instance): (u32, u32, u32, u32)) {
+        if self.depth != 0 || self.sent.capturing || !self.sent.batch.is_empty() {
+            return;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return;
+        };
+        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if p.compute || p.mesh || !crate::hudless::is_hdr_interface_composite(&p) {
+            return;
+        }
+        let Some(replays) = crate::hudless::interface_replay(list, target as This) else {
+            return;
+        };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        crate::cardzones::own(list, "layer: frame generation's interface over black and white (HDR replay)");
+        for (replay, under) in replays.iter().zip([0.0f32, 1.0]) {
+            let rtv = host.rtv(0, Some(replay), None);
+            // SAFETY: an open list with the composite's pipeline, root
+            // signature and tables still set; ours rests in
+            // `INTERFACE_REST` and goes back there.
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    replay,
+                    crate::hudless::INTERFACE_REST,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                list.list.ClearRenderTargetView(rtv, &[under, under, under, under], None);
+                list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            }
+            // SAFETY: as above, with our target set.
+            crate::query::outside(list, || unsafe { list.list.DrawInstanced(count, instances, from, first_instance) });
+            // SAFETY: as above.
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    replay,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    crate::hudless::INTERFACE_REST,
+                )]);
+            }
+        }
+        list.note_gpu_work();
+        self.targets_viewed(list);
+        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                pipeline = %p.name,
+                state = %p.state,
+                "frame generation: the HDR interface composite's state (its blend leaves 1 - alpha of what lies \
+                 under the interface for the interface's alpha; said once)"
+            );
+        }
+        crate::hudless::interface_replayed(list, &replays);
+    }
+
     /// The replay of [`State::after_shown_target`]: the pixel stage's
     /// list of table [`crate::hudless::HDR_SCENE_TABLE_SLOT`] made again
     /// with entry [`crate::hudless::HDR_SCENE_TABLE_INDEX`] a view of
@@ -8368,8 +8435,11 @@ impl State {
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
-            if count == 3 && instances == 1 && crate::hudless::wanted() {
-                self.after_shown_target(list, (count, instances, from, first_instance));
+            if crate::hudless::wanted() {
+                if count == 3 && instances == 1 {
+                    self.after_shown_target(list, (count, instances, from, first_instance));
+                }
+                self.after_interface_composite(list, (count, instances, from, first_instance));
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
