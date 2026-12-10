@@ -248,6 +248,7 @@ dependencies = [
 name = "larp-decomp"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "larp-shader",
  "rdna2-sem",
 ]

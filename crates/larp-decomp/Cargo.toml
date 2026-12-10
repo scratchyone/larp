@@ -19,5 +19,8 @@ rdna2-sem = { path = "../rdna2-sem" }
 # The ISA reference interpreter the lift is tested against (synthetic programs only).
 rdna2-sem = { path = "../rdna2-sem" }
 
+[dev-dependencies]
+blake3.workspace = true
+
 [lints]
 workspace = true

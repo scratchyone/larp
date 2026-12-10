@@ -20,6 +20,7 @@ pub mod lift;
 pub mod splice;
 pub mod structurize;
 pub mod wave;
+pub mod xshader;
 
 pub use ir::{Function, Inst, Op, Origin, Region, Scalar, Ty, Uniformity, V, Var};
 pub use lift::{LiftError, LiftInput, Lifted, lift};
