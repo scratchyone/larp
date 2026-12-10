@@ -922,6 +922,16 @@ impl Shader {
                 .collect();
         }
         self.m.perc_texture_stores = self.pixel || self.threads.is_some();
+        self.m.perc_position_outputs = (0u32..)
+            .zip(&self.outputs)
+            .filter(|(_, o)| {
+                o.name == "SV_Position"
+                    || o.name.starts_with("SV_Depth")
+                    || o.name.starts_with("SV_ClipDistance")
+                    || o.name.starts_with("SV_CullDistance")
+            })
+            .map(|(id, _)| id)
+            .collect();
         if passes != 0 {
             self.m.optimise(passes);
             if perc != 0 {

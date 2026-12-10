@@ -61,7 +61,7 @@ fn main() {
                         Err(_) => (String::new(), 0, "panic".into()),
                     };
                     rows.lock().unwrap().push(format!(
-                        "{i},{stage},{bytes},{},{},{},{},{},{},{},{},{err}",
+                        "{i},{stage},{bytes},{},{},{},{},{},{},{},{},{},{err}",
                         st.insts,
                         st.float_insts,
                         st.tolerant_float,
@@ -69,7 +69,8 @@ fn main() {
                         st.tolerant_guards,
                         st.guards_after,
                         st.fmads,
-                        st.flagged
+                        st.flagged,
+                        st.guards_exact_by.map(|n| n.to_string()).join(";")
                     ));
                 }
             });
@@ -78,7 +79,7 @@ fn main() {
     let mut rows = rows.into_inner().unwrap();
     rows.sort_by_key(|r| r.split(',').next().unwrap().parse::<usize>().unwrap());
     let mut f = std::fs::File::create(&a[2]).unwrap();
-    writeln!(f, "i,stage,dxil_bytes,insts,float_insts,tolerant_float,guards,tolerant_guards,guards_after,fmads,flagged,error").unwrap();
+    writeln!(f, "i,stage,dxil_bytes,insts,float_insts,tolerant_float,guards,tolerant_guards,guards_after,fmads,flagged,guards_exact_by_pos;out;buf;tex;effect;branch;addr,error").unwrap();
     for r in rows {
         writeln!(f, "{r}").unwrap();
     }

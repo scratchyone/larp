@@ -59,6 +59,16 @@ pub const ARCP_NSZ: u32 = 16;
 /// state), which only the frame-level verification can rule out.
 pub const TEX_STORES: u32 = 32;
 
+/// What makes a value exact, for the census ([`Stats::guards_exact_by`]).
+pub const SEED_POSITION: u32 = 0;
+pub const SEED_OUTPUT: u32 = 1;
+pub const SEED_BUFFER_STORE: u32 = 2;
+pub const SEED_TEXTURE_STORE: u32 = 3;
+pub const SEED_EFFECT: u32 = 4;
+pub const SEED_BRANCH: u32 = 5;
+pub const SEED_ADDRESS: u32 = 6;
+pub const SEEDS: usize = 7;
+
 /// LLVM 3.7 bitcode fast-math flag bits.
 pub(crate) const FMF_NSZ: u8 = 1 << 3;
 pub(crate) const FMF_ARCP: u8 = 1 << 4;
@@ -124,6 +134,9 @@ pub struct Stats {
     pub fmads: u32,
     /// Instructions given `arcp nsz`.
     pub flagged: u32,
+    /// With [`CLASSIFY`]: per `SEED_*`, the guards that seed alone makes
+    /// exact (a guard can count under several).
+    pub guards_exact_by: [u32; SEEDS],
 }
 
 thread_local! {
@@ -183,6 +196,13 @@ impl Module {
     /// Per instruction, whether it is exact, and per instruction, whether it
     /// is a tolerant store (module docs).
     pub(crate) fn perceptual_classify(&self) -> (Vec<bool>, Vec<bool>) {
+        self.perceptual_classify_from(u32::MAX)
+    }
+
+    /// [`Self::perceptual_classify`] with only the exact seeds of the
+    /// categories in `cats` (bits of `1 << SEED_*`), for the census's
+    /// attribution of what keeps a value exact.
+    pub(crate) fn perceptual_classify_from(&self, cats: u32) -> (Vec<bool>, Vec<bool>) {
         let tex_stores = self.perc_texture_stores && bits() & TEX_STORES != 0;
         let n = self.insts.len();
         let effects = self.effects();
@@ -192,8 +212,10 @@ impl Module {
         let mut work: Vec<u32> = Vec::new();
         let mut lds_values: Vec<V> = Vec::new();
         let mut lds_loads: Vec<u32> = Vec::new();
-        let push = |work: &mut Vec<u32>, v: V| {
-            if let V::Inst(i) = v {
+        let push = |work: &mut Vec<u32>, cat: u32, v: V| {
+            if let V::Inst(i) = v
+                && cats & (1 << cat) != 0
+            {
                 work.push(i);
             }
         };
@@ -206,61 +228,83 @@ impl Module {
                     Op::Call(f, args) => {
                         let func = &self.funcs[*f as usize];
                         let name = func.name.strip_prefix("dx.op.").unwrap_or(&func.name);
-                        if name.starts_with("storeOutput.") && args.len() >= 5 {
+                        let output = ["storeOutput.", "storeVertexOutput.", "storePrimitiveOutput.", "storePatchConstant."]
+                            .iter()
+                            .any(|p| name.starts_with(p));
+                        if output && args.len() >= 5 {
                             let sig = self.int_k(args[1]).map(|(_, k)| k as u32);
                             let col = self.int_k(args[3]).map(|(_, k)| k as u8);
-                            let tolerant = match (sig, col) {
-                                (Some(s), Some(c)) => self
-                                    .perc_outputs
-                                    .iter()
-                                    .any(|&(ts, mask)| ts == s && mask & (1 << c) != 0),
-                                _ => false,
-                            } && self.is_floaty(self.type_of(args[4]));
+                            let tolerant = name.starts_with("storeOutput.")
+                                && match (sig, col) {
+                                    (Some(s), Some(c)) => self
+                                        .perc_outputs
+                                        .iter()
+                                        .any(|&(ts, mask)| ts == s && mask & (1 << c) != 0),
+                                    _ => false,
+                                }
+                                && self.is_floaty(self.type_of(args[4]));
+                            let cat = if sig.is_some_and(|s| self.perc_position_outputs.contains(&s)) {
+                                SEED_POSITION
+                            } else {
+                                SEED_OUTPUT
+                            };
                             if tolerant {
                                 sign_blind[id as usize] = true;
                             } else {
-                                args.iter().for_each(|&a| push(&mut work, a));
+                                args.iter().for_each(|&a| push(&mut work, cat, a));
                             }
                         } else if name.starts_with("textureStore.") && args.len() == 10 {
                             let tolerant_vals = tex_stores
                                 && self.is_floaty(self.type_of(args[5]));
                             for (k, &a) in args.iter().enumerate() {
                                 if !(tolerant_vals && (5..9).contains(&k)) {
-                                    push(&mut work, a);
+                                    let cat = if (5..9).contains(&k) { SEED_TEXTURE_STORE } else { SEED_ADDRESS };
+                                    push(&mut work, cat, a);
                                 }
                             }
                             sign_blind[id as usize] = tolerant_vals;
                         } else if effects[*f as usize] == Effect::Writes {
-                            args.iter().for_each(|&a| push(&mut work, a));
-                            push(&mut work, V::Inst(id));
+                            let cat = if name.starts_with("rawBufferStore")
+                                || name.starts_with("bufferStore")
+                                || name.starts_with("atomic")
+                            {
+                                SEED_BUFFER_STORE
+                            } else {
+                                SEED_EFFECT
+                            };
+                            args.iter().for_each(|&a| push(&mut work, cat, a));
+                            push(&mut work, cat, V::Inst(id));
                         } else {
                             // Addresses, indices, handles and integer data of
                             // a read or a pure call stay exact; float operands
                             // follow the call's own class.
                             for &a in args {
                                 if !self.is_floaty(self.type_of(a)) {
-                                    push(&mut work, a);
+                                    push(&mut work, SEED_ADDRESS, a);
                                 }
                             }
                         }
                     }
                     Op::Store(p, v) => {
-                        push(&mut work, *p);
+                        push(&mut work, SEED_ADDRESS, *p);
                         lds_values.push(*v);
                     }
                     Op::Load(p) => {
-                        push(&mut work, *p);
+                        push(&mut work, SEED_ADDRESS, *p);
                         lds_loads.push(id);
                     }
-                    Op::Gep(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
-                        for_each_operand(&self.insts[id as usize].op, |a| push(&mut work, a));
-                        push(&mut work, V::Inst(id));
+                    Op::Gep(..) => {
+                        for_each_operand(&self.insts[id as usize].op, |a| push(&mut work, SEED_ADDRESS, a));
+                    }
+                    Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                        for_each_operand(&self.insts[id as usize].op, |a| push(&mut work, SEED_BUFFER_STORE, a));
+                        push(&mut work, SEED_BUFFER_STORE, V::Inst(id));
                     }
                     _ => {}
                 }
             }
             if let Some(Term::CondBr(c, ..)) = blk.term {
-                push(&mut work, c);
+                push(&mut work, SEED_BRANCH, c);
             }
         }
         let mut lds_done = false;
@@ -269,13 +313,21 @@ impl Module {
                 if std::mem::replace(&mut exact[i as usize], true) {
                     continue;
                 }
-                for_each_operand(&self.insts[i as usize].op, |a| push(&mut work, a));
+                for_each_operand(&self.insts[i as usize].op, |a| {
+                    if let V::Inst(j) = a {
+                        work.push(j);
+                    }
+                });
             }
             if lds_done || !lds_loads.iter().any(|&l| exact[l as usize]) {
                 break;
             }
             lds_done = true;
-            lds_values.iter().for_each(|&v| push(&mut work, v));
+            lds_values.iter().for_each(|&v| {
+                if let V::Inst(j) = v {
+                    work.push(j);
+                }
+            });
         }
         (exact, sign_blind)
     }
@@ -319,6 +371,13 @@ impl Module {
             if self.is_legacy_guard(i) {
                 st.guards += 1;
                 st.tolerant_guards += u32::from(tolerant[i as usize]);
+            }
+        }
+        if bits & CLASSIFY != 0 {
+            let guards: Vec<u32> = self.live_insts().into_iter().filter(|&i| self.is_legacy_guard(i)).collect();
+            for (k, n) in st.guards_exact_by.iter_mut().enumerate() {
+                let (exact, _) = self.perceptual_classify_from(1 << k);
+                *n = guards.iter().filter(|&&g| exact[g as usize]).count() as u32;
             }
         }
         if bits & (SIGN_BLIND | ASSUME_FINITE) != 0 && passes & super::FINITE_MUL != 0 {

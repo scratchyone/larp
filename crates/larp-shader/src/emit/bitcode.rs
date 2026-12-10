@@ -324,6 +324,8 @@ pub(crate) struct Module {
     /// The perceptual tier's tolerant sinks: colour outputs as (signature id,
     /// component mask) ([`opt::perceptual`]).
     pub(crate) perc_outputs: Vec<(u32, u8)>,
+    /// Position, depth, clip and cull outputs (census attribution only).
+    pub(crate) perc_position_outputs: Vec<u32>,
     /// Texture stores may be tolerant sinks (compute and pixel programs).
     pub(crate) perc_texture_stores: bool,
     /// Fast-math flags of float binary instructions, by instruction.
