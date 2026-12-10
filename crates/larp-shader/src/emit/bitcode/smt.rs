@@ -132,6 +132,9 @@ struct Enc<'a> {
     /// 32-bit term): what memory reads and effect results are functions of,
     /// besides their arguments (see the module notes on memory).
     count: String,
+    /// Definitions by body, shared by the two sides: the same computation is
+    /// one name, so equal code on both sides is equal on sight.
+    memo: &'a mut HashMap<String, String>,
     vals: HashMap<u32, Val>,
     events: Vec<Event>,
     lanes: Vec<LaneOp>,
@@ -162,18 +165,24 @@ impl Enc<'_> {
         n
     }
 
-    fn def(&mut self, body: String, w: u32) -> String {
+    fn named(&mut self, prefix: &str, sort: &str, body: String) -> String {
+        let key = format!("{sort}|{body}");
+        if let Some(n) = self.memo.get(&key) {
+            return n.clone();
+        }
         *self.fresh += 1;
-        let n = format!("d{}", self.fresh);
-        let _ = writeln!(self.out, "(define-fun {n} () (_ BitVec {w}) {body})");
+        let n = format!("{prefix}{}", self.fresh);
+        let _ = writeln!(self.out, "(define-fun {n} () {sort} {body})");
+        self.memo.insert(key, n.clone());
         n
     }
 
+    fn def(&mut self, body: String, w: u32) -> String {
+        self.named("d", &format!("(_ BitVec {w})"), body)
+    }
+
     fn bdef(&mut self, body: String) -> String {
-        *self.fresh += 1;
-        let n = format!("b{}", self.fresh);
-        let _ = writeln!(self.out, "(define-fun {n} () Bool {body})");
-        n
+        self.named("b", "Bool", body)
     }
 
     /// A UF named for `what`, applied to `args`, giving `w` bits.
@@ -309,10 +318,7 @@ impl Enc<'_> {
     }
 
     fn def_fp(&mut self, body: String, e: u32, s: u32) -> String {
-        *self.fresh += 1;
-        let n = format!("f{}", self.fresh);
-        let _ = writeln!(self.out, "(define-fun {n} () (_ FloatingPoint {e} {s}) {body})");
-        n
+        self.named("f", &format!("(_ FloatingPoint {e} {s})"), body)
     }
 
     fn bin(&mut self, ty: super::Ty, op: Bin, a: &str, b: &str, w: u32) -> Result<String, String> {
@@ -863,6 +869,7 @@ pub(crate) fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, Strin
     let mut ufs = HashMap::new();
     let mut fresh = 0;
     let mut undefs = Vec::new();
+    let mut memo = HashMap::new();
     let mut sides = Vec::new();
     for (tag, m) in [("reference", r), ("candidate", x)] {
         let mut e = Enc {
@@ -875,6 +882,7 @@ pub(crate) fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, Strin
             undefs: &mut undefs,
             undef_at: 0,
             count: "(_ bv0 32)".to_string(),
+            memo: &mut memo,
             vals: HashMap::new(),
             events: Vec::new(),
             lanes: Vec::new(),
@@ -1167,6 +1175,7 @@ pub(crate) fn region_query(r: &Module, x: &Module, regions: &[Region], den: Deno
     let mut ufs = HashMap::new();
     let mut fresh = 0;
     let mut undefs = Vec::new();
+    let mut memo = HashMap::new();
     let mut ok = Vec::new();
     for (g, (sr, sx)) in regions.iter().zip(&sets) {
         let mut leaves = Vec::new();
@@ -1189,6 +1198,7 @@ pub(crate) fn region_query(r: &Module, x: &Module, regions: &[Region], den: Deno
                 undefs: &mut undefs,
                 undef_at: 0,
                 count: "(_ bv0 32)".to_string(),
+                memo: &mut memo,
                 vals: HashMap::new(),
                 events: Vec::new(),
                 lanes: Vec::new(),

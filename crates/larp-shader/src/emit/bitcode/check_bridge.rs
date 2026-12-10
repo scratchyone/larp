@@ -66,9 +66,15 @@ pub(crate) fn differential(reference: &Module, candidate: &Module, plan: Plan) -
             if !a.zero_divisions.is_empty() || !b.zero_divisions.is_empty() {
                 return Diff::Inconclusive { seed, mode, why: "integer division by zero".into() };
             }
-            if observed(&a) != observed(&b) {
+            if a.effects != b.effects {
                 let what = first_difference(&a, &b);
                 return Diff::Differ { seed, mode, what };
+            }
+            if observed(&a) != observed(&b) {
+                // the same effects, but other wave reads (one CSE'd, say): a
+                // single-thread run cannot tell whether the other lanes still
+                // see the same, so this is no evidence either way
+                return Diff::Inconclusive { seed, mode, why: "wave reads differ".into() };
             }
             runs += 1;
         }
