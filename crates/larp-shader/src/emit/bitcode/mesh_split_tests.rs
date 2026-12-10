@@ -207,8 +207,9 @@ fn template(s: Shape) -> (Module, MeshCounts) {
             // (a division by a lane value that is 0 on the first thread's
             // index: the first thread never comes this way)
             let vb = m.bin(jb, Bin::Xor, flat, k5j);
-            let k15 = m.i32(15);
-            let by = m.bin(jb, Bin::And, flat, k15);
+            // (never 0 for a lane that comes this way: 16..31 of its wave)
+            let k31b = m.i32(31);
+            let by = m.bin(jb, Bin::And, flat, k31b);
             let vb = m.bin(jb, Bin::UDiv, vb, by);
             m.terminate(jb, Term::Br(vtop));
             let p = m.phi(vtop, i32t);
