@@ -109,6 +109,7 @@ fn main() {
         .filter(|(i, _)| if only != usize::MAX { *i == only } else { i % every == 0 && !skip.contains(i) })
         .take(limit)
         .collect();
+    println!("i\tstage\tref_insts\tlift\tmachine_ops\temit\tcand_insts\tverify\tms(ref/lift/emit)\tnote");
     let next = std::sync::atomic::AtomicUsize::new(0);
     let rows = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|s| {
@@ -121,15 +122,16 @@ fn main() {
                         eprintln!("start {i}");
                     }
                     let r = std::panic::catch_unwind(|| row(*i, c)).unwrap_or_else(|_| format!("{i}\t?\t\tpanic"));
+                    {
+                        use std::io::Write;
+                        let mut out = std::io::stdout().lock();
+                        let _ = writeln!(out, "{r}");
+                        let _ = out.flush();
+                    }
                     rows.lock().unwrap().push((*i, r));
                 }
             }).expect("thread");
         }
     });
-    let mut rows = rows.into_inner().unwrap();
-    rows.sort();
-    println!("i\tstage\tref_insts\tlift\tmachine_ops\temit\tcand_insts\tverify\tms(ref/lift/emit)\tnote");
-    for (_, r) in rows {
-        println!("{r}");
-    }
+    let _ = rows;
 }
