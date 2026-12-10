@@ -317,6 +317,152 @@ pub(crate) fn shader_flags(m: &Module) -> u64 {
     0
 }
 
+/// The branch conditions that decide whether, and with which incoming values,
+/// the slice of `roots` runs: the closure of the data slice under control
+/// dependence (Ferrante-Ottenstein-Warren, from post-dominators with one
+/// virtual exit after every `ret`). A slice instruction in block B adds the
+/// condition of every branch B is control dependent on; a slice phi in block
+/// J adds the condition of each predecessor's branch (which edge reaches J)
+/// and that predecessor's own control dependences. Every other branch only
+/// steers code outside the slice, which cannot change a slice value. When a
+/// block cannot reach a `ret` (no post-dominator), every condition counts.
+fn control_slice(m: &Module, roots: &[super::V]) -> Vec<super::V> {
+    use super::{Op, Term, V};
+    let n = m.blocks.len();
+    let succs = |b: usize| -> Vec<usize> {
+        match m.blocks[b].term {
+            Some(Term::Br(t)) => vec![t],
+            Some(Term::CondBr(_, t, f)) => vec![t, f],
+            _ => Vec::new(),
+        }
+    };
+    let all_conds = || -> Vec<V> {
+        m.blocks.iter().filter_map(|b| if let Some(Term::CondBr(c, ..)) = b.term { Some(c) } else { None }).collect()
+    };
+    // post-dominator sets over blocks plus a virtual exit `n`
+    let exit = n;
+    let full: Vec<bool> = vec![true; n + 1];
+    let mut pdom: Vec<Vec<bool>> = (0..=n).map(|b| if b == exit { (0..=n).map(|k| k == exit).collect() } else { full.clone() }).collect();
+    let next = |b: usize| -> Vec<usize> {
+        let mut v = succs(b);
+        if matches!(m.blocks[b].term, Some(Term::Ret)) {
+            v.push(exit);
+        }
+        v
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev() {
+            let ss = next(b);
+            let mut new: Vec<bool> = if ss.is_empty() {
+                vec![false; n + 1]
+            } else {
+                let mut acc = full.clone();
+                for &s in &ss {
+                    for k in 0..=n {
+                        acc[k] &= pdom[s][k];
+                    }
+                }
+                acc
+            };
+            new[b] = true;
+            if new != pdom[b] {
+                pdom[b] = new;
+                changed = true;
+            }
+        }
+    }
+    // a block that cannot reach a `ret` has no post-dominators: be conservative
+    let mut reaches = vec![false; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            if !reaches[b] && next(b).iter().any(|&s| s == exit || reaches[s]) {
+                reaches[b] = true;
+                changed = true;
+            }
+        }
+    }
+    if (0..n).any(|b| !reaches[b] && (b == 0 || !m.blocks[b].body.is_empty() || !m.blocks[b].phis.is_empty())) {
+        return all_conds();
+    }
+    // B control dependent on the branch of A: A -> S, B pdom S, B not strictly pdom A
+    let cdep = |b: usize| -> Vec<usize> {
+        (0..n)
+            .filter(|&a| {
+                matches!(m.blocks[a].term, Some(Term::CondBr(..)))
+                    && succs(a).iter().any(|&s| pdom[s][b])
+                    && !(pdom[a][b] && a != b)
+            })
+            .collect()
+    };
+    let mut block_of = vec![usize::MAX; m.insts.len()];
+    for (b, blk) in m.blocks.iter().enumerate() {
+        for &i in blk.phis.iter().chain(&blk.body) {
+            block_of[i as usize] = b;
+        }
+    }
+    let mut seen_inst = vec![false; m.insts.len()];
+    let mut seen_block = vec![false; n];
+    let mut conds: Vec<(usize, V)> = Vec::new();
+    let mut seen_cond = std::collections::HashSet::new();
+    let mut work: Vec<V> = roots.to_vec();
+    let mut blocks_todo: Vec<usize> = Vec::new();
+    loop {
+        if let Some(v) = work.pop() {
+            let V::Inst(i) = v else { continue };
+            if std::mem::replace(&mut seen_inst[i as usize], true) {
+                continue;
+            }
+            let b = block_of[i as usize];
+            if b == usize::MAX {
+                continue;
+            }
+            blocks_todo.push(b);
+            match &m.insts[i as usize].op {
+                Op::Phi(xs) => {
+                    for (x, p) in xs {
+                        work.push(*x);
+                        blocks_todo.push(*p);
+                        if let Some(Term::CondBr(c, ..)) = m.blocks[*p].term
+                            && seen_cond.insert(*p)
+                        {
+                            conds.push((*p, c));
+                            work.push(c);
+                        }
+                    }
+                }
+                Op::Bin(_, a, c) | Op::Cmp(_, a, c) | Op::Store(a, c) | Op::AtomicRmw(_, a, c) => work.extend([*a, *c]),
+                Op::Cast(_, a) | Op::Extract(a, _) | Op::Load(a) => work.push(*a),
+                Op::Select(a, b2, c) | Op::CmpXchg(a, b2, c) => work.extend([*a, *b2, *c]),
+                Op::Call(_, xs) => work.extend(xs.iter().copied()),
+                Op::Gep(_, a, xs) => {
+                    work.push(*a);
+                    work.extend(xs.iter().copied());
+                }
+            }
+            continue;
+        }
+        let Some(b) = blocks_todo.pop() else { break };
+        if std::mem::replace(&mut seen_block[b], true) {
+            continue;
+        }
+        for a in cdep(b) {
+            if let Some(Term::CondBr(c, ..)) = m.blocks[a].term
+                && seen_cond.insert(a)
+            {
+                conds.push((a, c));
+                work.push(c);
+            }
+            blocks_todo.push(a);
+        }
+    }
+    conds.sort_by_key(|&(a, _)| a);
+    conds.into_iter().map(|(_, c)| c).collect()
+}
+
 #[cfg(feature = "decomp")]
 impl Kept {
     /// [`shader_flags`] of the kept module.
@@ -415,14 +561,10 @@ pub(crate) fn invariant_slice_for(m: &Module, given: &[u64]) -> String {
             roots.push(V::Inst(i));
         }
     }
-    if roots.is_empty() && ids.is_empty() {
+    if roots.is_empty() {
         return String::new();
     }
-    for b in &m.blocks {
-        if let Some(Term::CondBr(c, ..)) = b.term {
-            roots.push(c);
-        }
-    }
+    roots.extend(control_slice(m, &roots));
     let mut names: HashMap<u32, usize> = HashMap::new();
     let mut out = String::new();
     let mut stack: Vec<(V, bool)> = roots.iter().rev().map(|&v| (v, false)).collect();
