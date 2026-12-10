@@ -304,6 +304,134 @@ impl Module {
                 // (the last pass: nothing follows in the entry)
             }
         }
+        self.keep_effects()
+    }
+
+    /// Leaves what the program's effects need and nothing else: their
+    /// operands, the branches they are control dependent on (and those that
+    /// pick a needed join's value), and what those read. A branch nothing
+    /// needed depends on goes straight to where its ways meet (or returns);
+    /// blocks no longer reached are left empty. (The clean-up keeps every
+    /// branch, and with it the work of the vertex part's branches and loops.)
+    fn keep_effects(&mut self) -> Result<(), &'static str> {
+        let reached = self.reached();
+        let effects: Vec<Effect> = self.funcs.iter().map(effect).collect();
+        let n = self.insts.len();
+        let nb = self.blocks.len();
+        let mut block_of = vec![usize::MAX; n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                block_of[i as usize] = b;
+            }
+        }
+        let (ipdom, deps) = self.control_dependence(&reached)?;
+        let mut need = vec![false; n];
+        let mut branch = vec![false; nb];
+        let mut work: Vec<u32> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                let root = match &self.insts[i as usize].op {
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                    Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
+                    _ => false,
+                };
+                if root {
+                    need[i as usize] = true;
+                    work.push(i);
+                }
+            }
+        }
+        let mut blocks: Vec<usize> = Vec::new();
+        let mark_branch = |a: usize, branch: &mut Vec<bool>, blocks: &mut Vec<usize>, need: &mut Vec<bool>, work: &mut Vec<u32>, m: &Module| {
+            if !branch[a] {
+                branch[a] = true;
+                blocks.push(a);
+                if let Some(Term::CondBr(V::Inst(c), ..)) = m.blocks[a].term
+                    && !need[c as usize]
+                {
+                    need[c as usize] = true;
+                    work.push(c);
+                }
+            }
+        };
+        while !work.is_empty() || !blocks.is_empty() {
+            while let Some(b) = blocks.pop() {
+                for &a in &deps[b] {
+                    mark_branch(a, &mut branch, &mut blocks, &mut need, &mut work, self);
+                }
+            }
+            let Some(i) = work.pop() else { continue };
+            let b = block_of[i as usize];
+            if b != usize::MAX {
+                blocks.push(b);
+            }
+            let op = self.insts[i as usize].op.clone();
+            if let Op::Phi(inc) = &op {
+                for &(_, p) in inc {
+                    if p < nb && reached[p] {
+                        mark_branch(p, &mut branch, &mut blocks, &mut need, &mut work, self);
+                    }
+                }
+            }
+            // A load needs the stores to its place (groupshared memory: all of them).
+            if let Op::Load(p) = op
+                && let Some(g) = self.root_global(p)
+            {
+                for (bb, blk) in self.blocks.iter().enumerate() {
+                    if !reached[bb] {
+                        continue;
+                    }
+                    for &k in &blk.body {
+                        if let Op::Store(q, _) | Op::AtomicRmw(_, q, _) | Op::CmpXchg(q, ..) = self.insts[k as usize].op
+                            && self.root_global(q) == Some(g)
+                            && !need[k as usize]
+                        {
+                            need[k as usize] = true;
+                            work.push(k);
+                        }
+                    }
+                }
+            }
+            for_each_operand(&op, |v| {
+                if let V::Inst(j) = v
+                    && !need[j as usize]
+                {
+                    need[j as usize] = true;
+                    work.push(j);
+                }
+            });
+        }
+        for b in 0..nb {
+            if reached[b] && !branch[b] && matches!(self.blocks[b].term, Some(Term::CondBr(..))) {
+                self.blocks[b].term = Some(match ipdom[b] {
+                    Some(d) => Term::Br(d),
+                    None => Term::Ret,
+                });
+            }
+            let blk = &mut self.blocks[b];
+            blk.phis.retain(|&i| need[i as usize]);
+            blk.body.retain(|&i| need[i as usize]);
+        }
+        let now = self.reached();
+        for b in 0..nb {
+            if !now[b] {
+                let blk = &mut self.blocks[b];
+                blk.phis.clear();
+                blk.body.clear();
+                blk.term = Some(Term::Ret);
+            }
+        }
+        for b in 0..nb {
+            for k in 0..self.blocks[b].phis.len() {
+                let p = self.blocks[b].phis[k];
+                if let Op::Phi(inc) = &mut self.insts[p as usize].op {
+                    inc.retain(|x| x.1 < nb && now[x.1]);
+                }
+            }
+        }
         Ok(())
     }
 
