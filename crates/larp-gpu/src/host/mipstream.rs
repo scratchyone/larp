@@ -34,6 +34,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use super::{Host, RecordedMips, Small, fail, keep_copy};
 
@@ -109,7 +110,7 @@ fn stream() -> Option<&'static Stream> {
             Some(Stream { queue, fence, sent: AtomicU64::new(0), state: Mutex::new(State::default()), wake: Condvar::new() })
         })
         .as_ref()
-        .inspect(|s| {
+        .inspect(|&s: &&'static Stream| {
             static THREAD: std::sync::Once = std::sync::Once::new();
             THREAD.call_once(|| {
                 let started = std::thread::Builder::new()
