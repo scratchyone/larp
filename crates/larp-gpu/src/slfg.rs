@@ -1656,6 +1656,12 @@ pub(crate) fn resizing() {
     }
 }
 
+/// Presents seen by [`before_present`] while Streamline is live (no lock:
+/// for a stall's report, `crate::host::fences_report`).
+pub(crate) fn presents() -> u64 {
+    PRESENTS.load(Relaxed)
+}
+
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
 /// generated).
 pub fn shown_per_frame() -> u32 {

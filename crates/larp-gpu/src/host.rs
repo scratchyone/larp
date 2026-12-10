@@ -16306,7 +16306,16 @@ pub(crate) fn fences_report() -> Vec<String> {
     out.push(format!(
         "present: {}; streamline {}",
         crate::stall::present_now(),
-        if crate::slfg::live() { crate::slfg::status().unwrap_or_default() } else { "not in".to_owned() }
+        if crate::slfg::live() {
+            format!(
+                "in: {} presents tagged, DLSS-G showed {}x at the last, status {:#x}",
+                crate::slfg::presents(),
+                crate::slfg::shown_per_frame(),
+                crate::slfg::last_status()
+            )
+        } else {
+            "not in".to_owned()
+        }
     ));
     if let Err(e) = removed {
         out.push(format!("verdict: the host device is removed ({e})"));

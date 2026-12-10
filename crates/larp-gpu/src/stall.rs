@@ -326,6 +326,17 @@ mod tests {
     }
 }
 
+/// The title is being ended (its window closed, the process going): from
+/// here on a frame that does not begin is the shutdown, not a stall, and
+/// is not said as one.
+static ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The title's end has begun (`larp_hle`'s lifecycle): the stall watcher
+/// says nothing more.
+pub fn title_ending() {
+    ENDING.store(true, Relaxed);
+}
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -350,6 +361,9 @@ pub(crate) fn start() {
                     continue;
                 }
                 let s = since.elapsed().as_secs();
+                if ENDING.load(Relaxed) {
+                    continue;
+                }
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
