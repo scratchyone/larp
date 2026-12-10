@@ -179,7 +179,8 @@ thread_local! {
 /// Plays the capture in `dir`.
 pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> {
     let started = std::time::Instant::now();
-    let data = std::fs::read(dir.join("calls.bin"))?;
+    let map = Mapped::open(&dir.join("calls.bin"))?;
+    let data = map.bytes();
     let records = rec::records(&data)?;
     super::set_mode(super::Mode::Replay);
     *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Report::default());
@@ -354,4 +355,48 @@ fn trim_plan(records: &[rec::Record<'_>]) -> anyhow::Result<Skip> {
         }
     }
     Ok(Skip { window, lists })
+}
+
+/// The capture's stream mapped read-only (tens of GB: never read whole into
+/// memory).
+struct Mapped {
+    view: *const u8,
+    len: usize,
+    _file: std::fs::File,
+}
+
+impl Mapped {
+    fn open(path: &std::path::Path) -> anyhow::Result<Mapped> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
+        let file = std::fs::File::open(path)?;
+        let len = usize::try_from(file.metadata()?.len())?;
+        anyhow::ensure!(len > 0, "{}: empty", path.display());
+        // SAFETY: a mapping of a file we hold open, read-only.
+        let view = unsafe {
+            let mapping = CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
+            anyhow::ensure!(!mapping.is_null(), "{}: no file mapping", path.display());
+            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+            windows_sys::Win32::Foundation::CloseHandle(mapping);
+            view.Value.cast::<u8>().cast_const()
+        };
+        anyhow::ensure!(!view.is_null(), "{}: not mapped", path.display());
+        Ok(Mapped { view, len, _file: file })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the whole file, mapped while `self` lives.
+        unsafe { std::slice::from_raw_parts(self.view, self.len) }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: the view `open` mapped.
+        unsafe {
+            windows_sys::Win32::System::Memory::UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.view.cast_mut().cast(),
+            })
+        };
+    }
 }
