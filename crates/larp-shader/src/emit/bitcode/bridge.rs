@@ -310,6 +310,12 @@ impl Bridge<'_> {
         }
     }
 
+    /// The module behind the bridge (for the checker's copies, `check_bridge`).
+    #[allow(dead_code)]
+    pub(crate) fn module(&self) -> &Module {
+        self.m
+    }
+
     /// The type id of constant `c`.
     pub fn const_type(&self, c: u32) -> u32 {
         self.m.consts[c as usize].0.0
