@@ -291,3 +291,21 @@ fn discharged_min_max_emit_bare() {
     assert_eq!(cand.verified, Ok(()));
     assert_eq!(cand.emit.discharged, 1);
 }
+
+/// `v_cvt_[iu]32_f32` emits as the reference lowers it: one `fpto[su]i` (D3D's conversion
+/// saturates, NaN → 0), no range guard around it (a guard is code the reference lacks, and
+/// where DXIL leaves the out-of-range result to the driver, a different function; HOME-2994's
+/// strict differential flagged exactly that).
+#[test]
+fn float_to_int_is_one_conversion() {
+    let emitted = |with: bool| {
+        let mut b = B::new();
+        let x = b.kf(25833.5);
+        if with {
+            let _ = b.op(Op::FToI { signed: false }, Ty::I32, &[x]);
+            let _ = b.op(Op::FToI { signed: true }, Ty::I32, &[x]);
+        }
+        candidate_alu(&reference_container(), b.finish(), At::AfterCleanUp, None).expect("candidate").emit.insts
+    };
+    assert_eq!(emitted(true), emitted(false) + 2);
+}

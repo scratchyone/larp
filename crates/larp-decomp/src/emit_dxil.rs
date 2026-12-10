@@ -85,7 +85,7 @@ pub enum Rule {
     FRoundOp,
     /// f32 ↔ f16 / f64 conversions, round to nearest (`fptrunc` / `fpext`).
     FCvtNearest,
-    /// Float → int with the ISA's saturation: `fpto[su]i` plus range/NaN selects.
+    /// Float → int as the reference lowers it: D3D `fpto[su]i` (saturating, NaN → 0).
     FToISaturating,
     /// Int → float, `[su]itofp`.
     IToF,
@@ -1424,32 +1424,12 @@ impl<'b, 'm> Emitter<'b, 'm> {
 
     /// ISA float → int conversion: NaN → 0, saturating at the type's range.
     fn ftoi(&mut self, x: Val, signed: bool) -> Result<Val> {
+        // As the reference lowers `v_cvt_[iu]32_f32`: D3D's `fpto[su]i` saturates and gives
+        // 0 for NaN, as the ISA does; an explicit range guard here would be code the
+        // reference does not have (and a different function where DXIL leaves the
+        // out-of-range result to the driver).
         let t = self.int_ty(32);
-        if signed {
-            let r = self.cast(4, x, t)?;
-            let hi = self.f32k(2_147_483_648.0);
-            let lo = self.f32k(-2_147_483_648.0);
-            let over = self.cmp(3, x, hi)?;
-            let under = self.cmp(4, x, lo)?;
-            let nan = self.cmp(8, x, x)?;
-            let max = self.i32k(i32::MAX as u32);
-            let min = self.i32k(i32::MIN as u32);
-            let zero = self.i32k(0);
-            let r = self.select(over, max, r)?;
-            let r = self.select(under, min, r)?;
-            self.select(nan, zero, r)
-        } else {
-            let r = self.cast(3, x, t)?;
-            let hi = self.f32k(4_294_967_296.0);
-            let m1 = self.f32k(-1.0);
-            let over = self.cmp(3, x, hi)?;
-            // Unordered or <= -1: NaN and values that truncate below zero give 0.
-            let under = self.cmp(13, x, m1)?;
-            let max = self.i32k(u32::MAX);
-            let zero = self.i32k(0);
-            let r = self.select(over, max, r)?;
-            self.select(under, zero, r)
-        }
+        self.cast(if signed { 4 } else { 3 }, x, t)
     }
 
     /// Same bits, other type: elementwise when the element sizes match, else through

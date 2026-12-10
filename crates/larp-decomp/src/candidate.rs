@@ -182,7 +182,7 @@ impl Hook for EmitHook {
 pub fn candidate(container: &[u8], func: Function, at: At, opt: Opt, env: Box<dyn Env>) -> Result<Candidate, CandidateError> {
     let out = Rc::new(RefCell::new(None));
     let hook = EmitHook { func, at, opt, env: Some(env), out: out.clone(), final_insts: Rc::default(), kept: Rc::default() };
-    finish(container, hook, out, None)
+    finish(container, hook, out, Guard::Off)
 }
 
 /// [`candidate`] with machine-model values spliced from the reference's entry block
@@ -196,7 +196,7 @@ pub fn candidate_spliced(container: &[u8], func: Function, opt: Opt) -> Result<C
 pub fn candidate_spliced_against(container: &[u8], func: Function, opt: Opt, reference: Option<&Reference>) -> Result<Candidate, CandidateError> {
     let out = Rc::new(RefCell::new(None));
     let hook = EmitHook { func, at: At::BeforeCleanUp, opt, env: None, out: out.clone(), final_insts: Rc::default(), kept: Rc::default() };
-    finish(container, hook, out, reference)
+    finish(container, hook, out, Guard::Against(reference))
 }
 
 /// Today's translation of a container and its finished module.
@@ -213,7 +213,14 @@ fn sfi0(dxil: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(p.data.get(..8)?.try_into().ok()?))
 }
 
-fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>, reference: Option<&Reference>) -> Result<Candidate, CandidateError> {
+/// Whether [`finish`] holds the candidate to the reference's feature flags and invariant
+/// slice (against the given translation, or one made there).
+enum Guard<'a> {
+    Off,
+    Against(Option<&'a Reference>),
+}
+
+fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>, guard: Guard<'_>) -> Result<Candidate, CandidateError> {
     let fin = hook.final_insts.clone();
     let kept = hook.kept.clone();
     let (r, _) = with_hook(Box::new(hook), || larp_shader::emit::translate(container));
@@ -227,11 +234,12 @@ fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>, r
             // DESIGN.md 4.1: the code for position, clip/cull, depth, discards and (then)
             // every branch condition must be the reference's, instruction for instruction.
             let made;
-            let reference = match reference {
-                Some(r) => Some(r),
-                None => {
+            let (guarded, reference) = match guard {
+                Guard::Off => (false, None),
+                Guard::Against(Some(r)) => (true, Some(r)),
+                Guard::Against(None) => {
                     made = reference_kept(container);
-                    made.as_ref()
+                    (true, made.as_ref())
                 }
             };
             // The candidate may drop a feature the reference declares, never add one.
@@ -240,7 +248,7 @@ fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>, r
             {
                 return Err(CandidateError::Features(c & !r));
             }
-            if let Some(m) = &module {
+            if guarded && let Some(m) = &module {
                 let mine = m.invariant_slice();
                 if !mine.is_empty() && reference.map(|r| r.kept.invariant_slice()) != Some(mine) {
                     return Err(CandidateError::Invariant(match invariant_outputs(container) {
