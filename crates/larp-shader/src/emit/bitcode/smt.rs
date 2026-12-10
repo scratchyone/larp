@@ -1082,12 +1082,16 @@ pub fn solve(q: &str, timeout_ms: u64) -> Smt {
     if !(base == "z3" || base.starts_with("bitwuzla") || base == "bzla.py") {
         return Smt::Unknown(format!("solver {prog} is not z3 or bitwuzla"));
     }
-    let child = std::process::Command::new(&prog)
-        .args(["-in", "-smt2", &format!("-t:{timeout_ms}"), "-memory:2048"])
+    let mut cmd = std::process::Command::new(&prog);
+    cmd.args(["-in", "-smt2", &format!("-t:{timeout_ms}"), "-memory:2048"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null());
+    // its own process group, so the kill below reaches a solver a wrapper
+    // script started too (else it holds stdout open past the limit)
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let child = cmd.spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => return Smt::Unknown(format!("no solver ({prog}): {e}")),
@@ -1111,6 +1115,8 @@ pub fn solve(q: &str, timeout_ms: u64) -> Smt {
             Ok(Some(_)) => break,
             Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
             _ => {
+                #[cfg(unix)]
+                let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{}", child.id())]).status();
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
