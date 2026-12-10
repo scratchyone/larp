@@ -58,14 +58,20 @@ fn row(i: usize, c: &[u8]) -> String {
         Ok(l) => l,
         Err(e) => return format!("{i}\t{stage}\t\tlift-fail\t\t\t\t\t{ms_ref:.1}/{ms_lift:.1}\t{}", short(&e)),
     };
+    let mut function = l.function;
+    let nt2 = if std::env::var("EMIT_T2").is_ok_and(|v| v == "0") {
+        0
+    } else {
+        larp_decomp::idiom::rewrite_function(&mut function).log.len()
+    };
     if std::env::var_os("EMIT_PROBE_DIR").is_some() {
-        eprintln!("{}", l.function);
+        eprintln!("{}", function);
     }
-    let machine = l.function.machine_ops();
+    let machine = function.machine_ops();
     let first_machine = l.stats.machine_by_name.first().map(|(n, k)| format!("{n}x{k}")).unwrap_or_default();
     let _ = take_last_diff();
     let t2 = Instant::now();
-    let r = candidate_spliced(c, l.function, Some(larp_midir::Mode::Auto));
+    let r = candidate_spliced(c, function, Some(larp_midir::Mode::Auto));
     let ms_emit = t2.elapsed().as_secs_f64() * 1e3;
     match r {
         Ok(cand) => {
@@ -74,6 +80,7 @@ fn row(i: usize, c: &[u8]) -> String {
                 let _ = std::fs::write(format!("{dir}/{i}.ref.dxil"), &reference.dxil);
             }
             let mut diff = interface_diff(&reference, &cand.shader).join(";");
+            diff = format!("{diff} t2:{nt2} fn:{}", cand.emit.discharged);
             if cand.emit.native_isa_semantic > 0 {
                 diff = format!("{diff} native-isa:{}", cand.emit.native_isa_semantic);
             }
