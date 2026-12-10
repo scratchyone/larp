@@ -615,7 +615,7 @@ fn quad<D: Device>(h: &Harness<D>, mode: u32) -> Result<Vec<u8>> {
     let args: Vec<u8> = [6u32, 1, 0, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
     let up = h.upload(&args)?;
     let ab = h.device_buffer(20, BufferUsage::INDIRECT | BufferUsage::COPY_DST)?;
-    let p = color_pipeline(h, Cull::None, None)?;
+    let p = color_pipeline(h, if std::env::var("QV").unwrap_or_default().contains('b') { Cull::Back } else { Cull::None }, None)?;
     let desc = TextureDesc::d2(Format::Rgba8Unorm, W, W, TextureUsage::RENDER_TARGET);
     let rt = h.dev.create_texture(&desc, Placement::Committed)?;
     h.run(QueueKind::Graphics, |l| {
