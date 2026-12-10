@@ -203,6 +203,8 @@ pub fn candidate_spliced_against(container: &[u8], func: Function, opt: Opt, ref
 pub struct Reference {
     pub shader: HostShader,
     pub kept: larp_shader::emit::bitcode::check_bridge::Kept,
+    /// `main`'s reached instructions in the finished module ([`final_reference_insts`]).
+    pub insts: usize,
 }
 
 fn sfi0(dxil: &[u8]) -> Option<u64> {
@@ -318,13 +320,13 @@ impl Hook for CountHook {
     }
 }
 
-struct KeepHook(Rc<RefCell<Option<larp_shader::emit::bitcode::check_bridge::Kept>>>);
+struct KeepHook(Rc<RefCell<Option<(larp_shader::emit::bitcode::check_bridge::Kept, usize)>>>);
 
 
 impl Hook for KeepHook {
     fn before_clean_up(&mut self, _: &mut Bridge<'_>) {}
     fn after_clean_up(&mut self, br: &mut Bridge<'_>) {
-        *self.0.borrow_mut() = Some(larp_shader::emit::bitcode::check_bridge::Kept::of(br));
+        *self.0.borrow_mut() = Some((larp_shader::emit::bitcode::check_bridge::Kept::of(br), br.reached_insts()));
     }
 }
 
@@ -333,8 +335,8 @@ pub fn reference_kept(container: &[u8]) -> Option<Reference> {
     let k = Rc::new(RefCell::new(None));
     let (r, _) = with_hook(Box::new(KeepHook(k.clone())), || larp_shader::emit::translate(container));
     let shader = r.ok()?;
-    let kept = k.borrow_mut().take()?;
-    Some(Reference { shader, kept })
+    let (kept, insts) = k.borrow_mut().take()?;
+    Some(Reference { shader, kept, insts })
 }
 
 /// Today's translation of `container` and `main`'s reached instructions in its finished
