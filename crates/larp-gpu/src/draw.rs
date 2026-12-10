@@ -383,9 +383,6 @@ pub(crate) struct State {
     /// The run of draws under one pure pipeline the next draw may continue
     /// with a compiled bind (`LARP_OPT_CMD_JIT`, [`State::draw_fast`]).
     run: Option<Run>,
-    /// Compiled binds by host pipeline (`None`: not pure), kept across
-    /// recordings of the list.
-    compiled: Binds,
     hud_radar_group: u8,
     pipeline: usize,
     /// View heap, sampler heap.
@@ -3772,8 +3769,6 @@ impl State {
             // Kept: a recording runs from the list's reset to its close.
             stream: _,
             run,
-            // Kept: compiled binds hold their pipelines.
-            compiled: _,
         } = self;
         *run = None;
         for &(heap, first, n) in dynamic.iter() {
@@ -9552,16 +9547,9 @@ pub(crate) fn compile_bind(p: &HostPipeline) -> Result<Compiled, u32> {
     if why != 0 { Err(why) } else { Ok(Compiled { stages }) }
 }
 
-/// Compiled binds by host pipeline (`None`: not pure), with the pipelines
-/// they were compiled from.
-#[derive(Default)]
-struct Binds(std::collections::HashMap<usize, (std::sync::Arc<HostPipeline>, Option<std::sync::Arc<Compiled>>)>);
-
 // SAFETY: host pipelines are shared between recording threads as they are
 // everywhere in the layer (`crate::pipeline`'s `Made`): their D3D12 objects
 // are free-threaded, and a State is used by one thread at a time.
-unsafe impl Send for Binds {}
-// SAFETY: as above.
 unsafe impl Send for Run {}
 
 /// Draws recorded with a compiled bind ([`State::draw_fast`]).
@@ -9610,18 +9598,7 @@ impl State {
         if self.host_pipeline != pso || self.host_roots[0] != root || self.host_heaps != self.heaps || self.quad_mask.is_some() {
             return;
         }
-        let key = std::sync::Arc::as_ptr(p) as usize;
-        if self.compiled.0.len() >= 512 && !self.compiled.0.contains_key(&key) {
-            self.compiled.0.clear();
-        }
-        let c = self
-            .compiled
-            .0
-            .entry(key)
-            .or_insert_with(|| (p.clone(), compile_bind(p).ok().map(std::sync::Arc::new)))
-            .1
-            .clone();
-        if let Some(c) = c {
+        if let Some(c) = p.compiled_bind.get_or_init(|| compile_bind(p).ok().map(std::sync::Arc::new)).clone() {
             self.run = Some(Run { pipeline: self.pipeline, list: list.id(), p: p.clone(), c, pso, root });
         }
     }
@@ -12306,6 +12283,7 @@ mod command_bench {
             sample_mask: u32::MAX,
             quad_stage: false,
             card_name: std::sync::OnceLock::new(),
+            compiled_bind: std::sync::OnceLock::new(),
             group_base: None,
         })
     }

@@ -774,6 +774,9 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Its bind compiled for runs of draws (`crate::draw::compile_bind`;
+    /// `None`: it does not compile), made at its first use there.
+    pub(crate) compiled_bind: std::sync::OnceLock<Option<Arc<crate::draw::Compiled>>>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
 }
@@ -1329,6 +1332,7 @@ fn try_serve_old_gen_without_new_translation(
                 quad_stage: false,
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
+                compiled_bind: std::sync::OnceLock::new(),
                 group_base,
             },
             used_old_gen: true,
@@ -1431,6 +1435,7 @@ fn try_serve_old_gen_without_new_translation(
                 quad_stage: false,
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
+                compiled_bind: std::sync::OnceLock::new(),
                 group_base: None,
             },
             used_old_gen: true,
@@ -1579,6 +1584,7 @@ fn try_serve_old_gen_without_new_translation(
             quad_stage: false,
             split_signature: std::sync::OnceLock::new(),
             card_name: std::sync::OnceLock::new(),
+            compiled_bind: std::sync::OnceLock::new(),
             group_base: None,
             state: String::new(),
         },
@@ -2162,6 +2168,7 @@ impl HostPipeline {
                             quad_stage: false,
                             split_signature: std::sync::OnceLock::new(),
                             card_name: std::sync::OnceLock::new(),
+                            compiled_bind: std::sync::OnceLock::new(),
                             group_base,
                         },
                         used_old_gen: true,
@@ -2283,6 +2290,7 @@ impl HostPipeline {
                     quad_stage: false,
                     split_signature: std::sync::OnceLock::new(),
                     card_name: std::sync::OnceLock::new(),
+                    compiled_bind: std::sync::OnceLock::new(),
                     group_base,
                 },
                 used_old_gen: false,
@@ -2431,6 +2439,7 @@ impl HostPipeline {
                             quad_stage: quad_stage.is_some(),
                             split_signature: std::sync::OnceLock::new(),
                             card_name: std::sync::OnceLock::new(),
+                            compiled_bind: std::sync::OnceLock::new(),
                             group_base: None,
                         },
                         used_old_gen: true,
@@ -2489,6 +2498,7 @@ impl HostPipeline {
                     quad_stage: quad_stage.is_some(),
                     split_signature: std::sync::OnceLock::new(),
                     card_name: std::sync::OnceLock::new(),
+                    compiled_bind: std::sync::OnceLock::new(),
                     group_base: None,
                 },
                 used_old_gen: false,
@@ -2675,6 +2685,7 @@ impl HostPipeline {
                         quad_stage: quad_stage.is_some(),
                         split_signature: std::sync::OnceLock::new(),
                         card_name: std::sync::OnceLock::new(),
+                        compiled_bind: std::sync::OnceLock::new(),
                         group_base: None,
                         state: String::new(),
                     },
@@ -2792,6 +2803,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
+                compiled_bind: std::sync::OnceLock::new(),
                 group_base: None,
                 state: {
                     let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
