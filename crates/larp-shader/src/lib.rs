@@ -72,24 +72,13 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
-<<<<<<< HEAD
-||||||| eae4837
-        include_str!("emit/bitcode/pairs.rs"),
-        include_str!("emit/buffer_tests.rs"),
-=======
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/bitcode/opt/mesh_pso.rs"),
->>>>>>> origin/stage2-v20
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/lower.rs"),
-<<<<<<< HEAD
-||||||| eae4837
-        include_str!("emit/lower/perm.rs"),
-=======
         include_str!("emit/lower/fp16.rs"),
->>>>>>> origin/stage2-v20
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/sampler.rs"),
@@ -130,34 +119,6 @@ pub fn scoped_sources() -> &'static [&'static str] {
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
 /// DXIL validator wrapper, the synthetic geometry shader `rect_list_gs`, and
 /// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only).
-pub fn aux_sources() -> &'static [&'static str] {
-    &[
-        include_str!("emit/buffer_tests.rs"),
-        include_str!("emit/host.rs"),
-        include_str!("emit/rect.rs"),
-        include_str!("emit/validator.rs"),
-        include_str!("ir/tests.rs"),
-    ]
-}
-
-/// Optional translation subsystems hashed per-program in [`emit::rules_for`]
-/// rather than globally in [`sources`].
-pub fn scoped_sources() -> &'static [&'static str] {
-    &[
-        SCOPED_ALIKE,
-        SCOPED_OWN_BITS,
-        SCOPED_RAYQUERY,
-        SCOPED_SITES_PLAN,
-        SCOPED_PAIRS,
-        SCOPED_INTERSECT,
-        SCOPED_PERM,
-        SCOPED_COUNTED,
-    ]
-}
-
-/// Crate source files outside shader translation (`emit::translate` /
-/// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
-/// DXIL validator wrapper, and the synthetic geometry shader `rect_list_gs`.
 pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/bitcode/bfe_tests.rs"),
