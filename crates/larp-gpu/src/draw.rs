@@ -12130,7 +12130,7 @@ mod command_bench {
             words[2 + d % 4] = rng.next() as u32;
             with(&mut |s| s.set_constants(true, 0, &words, 0));
             let (x, y) = (1 + rng.below(256) as u32, 1 + rng.below(4) as u32);
-            with(&mut |s| s.dispatch(list, x, y, 1, false));
+            with(&mut |s| { s.dispatch(list, x, y, 1, false); });
         }
         with(&mut |s| s.set_topology(list, 4));
         // Draws: a pipeline from the list's working set every few draws, a
