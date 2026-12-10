@@ -150,6 +150,7 @@ pub(crate) fn presented(frame: u64) {
         crate::submitzones::tape_groups();
         crate::mips::tape_group();
         crate::texevents::tape_group();
+        crate::host::mip_stream_tape_group();
         crate::framewaits::tape_group();
         crate::pipeline::tape_gauges();
     });

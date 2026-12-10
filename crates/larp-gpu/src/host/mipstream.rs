@@ -163,6 +163,7 @@ fn run(host: &'static Host, s: &'static Stream) {
             continue;
         }
         let _zone = larp_tracy::zone!("mip stream: a batch");
+        let began = std::time::Instant::now();
         let Some((lease, list)) = host.copy_list() else {
             fail(format_args!("no copy list for the mip stream"));
         };
@@ -193,14 +194,16 @@ fn run(host: &'static Host, s: &'static Stream) {
         s.sent.store(value, Ordering::Release);
         STREAMED[0].fetch_add(1, Ordering::Relaxed);
         STREAMED[1].fetch_add(ops.len() as u64, Ordering::Relaxed);
+        STREAMED[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         state.ready.push(((lease, list), recorded, value));
         drop(state);
         drop(ops);
     }
 }
 
-/// Batches and ops the stream sent since the start (the frame line's).
-static STREAMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Batches and ops the stream sent since the start, and its microseconds
+/// recording and sending them.
+static STREAMED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// At the drain of submission `number`, before it takes the ops left
 /// (`crate::mips::take`): the stream's sent batches, in order, finished
@@ -259,7 +262,7 @@ pub(super) fn copy_queue_behind(host: &Host) {
     }
 }
 
-/// Batches and ops sent by the stream since the start.
-pub(crate) fn streamed() -> [u64; 2] {
-    STREAMED.each_ref().map(|n| n.load(Ordering::Relaxed))
+/// Puts the stream's batches on the stream tape.
+pub(crate) fn tape_group() {
+    crate::streamtape::group("mipstream", &STREAMED, &["batches", "ops", "us"]);
 }
