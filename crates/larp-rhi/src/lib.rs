@@ -933,6 +933,9 @@ pub struct Caps {
     pub vrs: Option<VrsCaps>,
     /// Driver limits worth printing (descriptor counts and the like), by name.
     pub limits: Vec<(&'static str, u64)>,
+    /// Occlusion queries count samples exactly (D3D12 OCCLUSION; VK occlusionQueryPrecise).
+    /// Without it a Vulkan count is only zero or not.
+    pub occlusion_precise: bool,
 }
 
 /// How a reserved texture is tiled ([`Device::texture_tiles`]).
@@ -1187,6 +1190,18 @@ pub trait CommandList<D: Device>: Send {
     /// `Caps::vrs`, on a graphics list.
     fn set_shading_rate(&mut self, rate: ShadingRate, combiners: [ShadingCombiner; 2]);
     fn timestamp(&mut self, pool: &D::QueryPool, index: u32);
+    /// Starts occlusion query `index` of an occlusion `pool` (D3D12 BeginQuery
+    /// OCCLUSION; VK vkCmdBeginQuery, PRECISE when `Caps::occlusion_precise`).
+    /// On Vulkan a query begins and ends inside one render pass, or both outside one;
+    /// it must have been reset since it was last written.
+    fn begin_query(&mut self, pool: &D::QueryPool, index: u32) {
+        let _ = (pool, index);
+        unimplemented!("occlusion queries on this list");
+    }
+    fn end_query(&mut self, pool: &D::QueryPool, index: u32) {
+        let _ = (pool, index);
+        unimplemented!("occlusion queries on this list");
+    }
     /// Writes `count` u64 results to `dst` at `offset`.
     fn resolve_queries(&mut self, pool: &D::QueryPool, first: u32, count: u32, dst: &D::Buffer, offset: u64);
 

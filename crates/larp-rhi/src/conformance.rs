@@ -182,6 +182,7 @@ pub fn checks<D: Device>() -> Vec<Check<D>> {
         ("draw_indirect_count", draw_indirect_count::<D>),
         ("copy_texture_regions", copy_texture_regions::<D>),
         ("timestamps_queues", timestamps_queues::<D>),
+        ("occlusion", occlusion::<D>),
     ]
 }
 
@@ -1531,4 +1532,52 @@ fn copy_texture_regions<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
         }
     }
     Ok([m0, m1, s].concat())
+}
+
+/// An occlusion query around the quad (64 pixels) and one around nothing,
+/// resolved: D3D12's OCCLUSION counts samples exactly; so does Vulkan with
+/// occlusionQueryPrecise, else it only says zero or not.
+fn occlusion<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let skew = 0.04;
+    let corners = [[-0.5, -0.5, 0.5, 1.0], [-0.5, 0.5, 0.5, 1.0], [0.5, 0.5, 0.5, 1.0], [0.5, -0.5 - skew, 0.5, 1.0]];
+    let mut verts = corners.to_vec();
+    verts.extend([0usize, 1, 2, 0, 2, 3].map(|i| corners[i]));
+    let _vb = vertex_buffer(h, &verts, 22)?;
+    let p = color_pipeline(h, Cull::None, None)?;
+    let desc = TextureDesc::d2(Format::Rgba8Unorm, W, W, TextureUsage::RENDER_TARGET);
+    let rt = h.dev.create_texture(&desc, Placement::Committed)?;
+    let pool = h.dev.create_query_pool(QueryKind::Occlusion, 2)?;
+    let rb = h.readback(16)?;
+    h.run(QueueKind::Graphics, |l| {
+        l.reset_queries(&pool, 0, 2);
+        l.barriers(&[], &[], &[tex_barrier::<D>(&rt, Layout::Undefined, Layout::RenderTarget)]);
+        l.begin_render(&RenderDesc {
+            colors: &[RenderTarget { view: TextureView::target(&rt, 0, 0), load: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]), store: true }],
+            depth: None,
+            width: W,
+            height: W,
+            shading_rate_image: None,
+        });
+        l.set_pipeline(&p);
+        l.set_descriptor_heaps(&h.res, &h.smp);
+        l.push(0, &push_words([22, 0, 0, 0], [0; 4], QUAD_COLOR));
+        viewport::<D>(l, W);
+        l.push(4, &[4]);
+        l.begin_query(&pool, 0);
+        l.draw(6, 1, 0, 0);
+        l.end_query(&pool, 0);
+        l.begin_query(&pool, 1);
+        l.end_query(&pool, 1);
+        l.end_render();
+        l.resolve_queries(&pool, 0, 2, &rb, 0);
+    })?;
+    let out = h.read(&rb, 16);
+    let n = [0, 1].map(|i| u64::from_le_bytes(out[i * 8..i * 8 + 8].try_into().unwrap()));
+    ensure!(n[1] == 0, "empty query counted {}", n[1]);
+    if h.dev.caps().occlusion_precise {
+        ensure!(n[0] == 64, "quad counted {} samples, not 64", n[0]);
+    } else {
+        ensure!(n[0] > 0, "quad counted none");
+    }
+    Ok(out)
 }

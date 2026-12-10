@@ -624,6 +624,7 @@ impl D3d12Device {
                 timestamp_bits: [64; 3],
                 vrs,
                 limits: Vec::new(),
+                occlusion_precise: true,
             };
             let idle = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)?;
             Ok(D3d12Device {
@@ -1986,6 +1987,15 @@ impl CommandList<D3d12Device> for List {
             ShadingCombiner::Sum => D3D12_SHADING_RATE_COMBINER_SUM,
         });
         unsafe { self.list.RSSetShadingRate(D3D12_SHADING_RATE(rate.0 as i32), Some(c.as_ptr())) };
+    }
+
+    fn begin_query(&mut self, pool: &QueryPool, index: u32) {
+        debug_assert_eq!(pool.kind, QueryKind::Occlusion);
+        unsafe { self.list.BeginQuery(&pool.raw, D3D12_QUERY_TYPE_OCCLUSION, index) };
+    }
+
+    fn end_query(&mut self, pool: &QueryPool, index: u32) {
+        unsafe { self.list.EndQuery(&pool.raw, D3D12_QUERY_TYPE_OCCLUSION, index) };
     }
 
     fn timestamp(&mut self, pool: &QueryPool, index: u32) {
