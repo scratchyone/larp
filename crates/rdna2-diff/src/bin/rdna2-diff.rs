@@ -13,17 +13,29 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let (mut random, mut seed, mut keep) = (100_000u64, 1u64, 4usize);
     let mut reference = run::Reference::Lane;
+    let mut shard = (0usize, 1usize);
     let mut names = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--random" => random = args.next().and_then(|x| x.parse().ok()).expect("--random N"),
             "--seed" => seed = args.next().and_then(|x| x.parse().ok()).expect("--seed S"),
             "--wave" => reference = run::Reference::Wave,
+            "--shard" => {
+                let v = args.next().expect("--shard k/n");
+                let (k, n) = v.split_once('/').expect("k/n");
+                shard = (k.parse().expect("k"), n.parse().expect("n"));
+            }
             "--examples" => keep = args.next().and_then(|x| x.parse().ok()).expect("--examples K"),
             _ => names.push(a),
         }
     }
-    let ops: Vec<_> = rdna2_sem::ops::all().into_iter().filter(|o| names.is_empty() || names.iter().any(|n| n == o.name)).collect();
+    let ops: Vec<_> = rdna2_sem::ops::all()
+        .into_iter()
+        .filter(|o| names.is_empty() || names.iter().any(|n| n == o.name))
+        .enumerate()
+        .filter(|(k, _)| k % shard.1 == shard.0)
+        .map(|(_, o)| o)
+        .collect();
     println!("| op | form | cases | match | host-defined | NaN payload | approx | unexplained | needs f32 FTZ | dx.ops | note |");
     println!("|---|---|---|---|---|---|---|---|---|---|---|");
     let mut details = String::new();
