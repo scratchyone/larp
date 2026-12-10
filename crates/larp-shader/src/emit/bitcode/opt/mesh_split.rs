@@ -739,7 +739,7 @@ impl Module {
                 });
                 if !same {
                     if strict {
-                        debug_split(|| format!("not alike in waves under a join: {i}"));
+                        debug_split(|| format!("not alike in waves under a join: {}", self.expr(v, 8)));
                         return None;
                     }
                     // the value of the run's first thread, where every thread of the run comes
