@@ -55,6 +55,7 @@ pub(crate) struct Inner {
     desc_align: u64,
     /// Slots per binding of the set layouts (resource, sampler).
     slots: [u32; 2],
+    shader_stages: vk::ShaderStageFlags,
     /// What an empty slot holds, per set: a null descriptor (a point/clamp sampler for samplers).
     null_descriptors: [Vec<u8>; 4],
     /// Where each set's binding 0 starts in the set (sampled, storage image, storage buffer, sampler).
@@ -731,13 +732,18 @@ impl VkDevice {
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::SAMPLER,
         ];
+        // Name the stages: some drivers walk every bit of ShaderStageFlags::ALL.
+        let mut shader_stages = vk::ShaderStageFlags::ALL_GRAPHICS | vk::ShaderStageFlags::COMPUTE;
+        if mesh {
+            shader_stages |= vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::TASK_EXT;
+        }
         let mut set_layouts = [vk::DescriptorSetLayout::null(); 4];
         for k in 0..4 {
             let binding = [vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
                 .descriptor_type(types[k])
                 .descriptor_count(counts[k])
-                .stage_flags(vk::ShaderStageFlags::ALL)];
+                .stage_flags(shader_stages)];
             let info = vk::DescriptorSetLayoutCreateInfo::default()
                 .flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT)
                 .bindings(&binding);
@@ -751,7 +757,7 @@ impl VkDevice {
         if std::env::var_os("LARP_RHI_DEBUG").is_some() {
             eprintln!("vk: desc sizes {desc_sizes:?} binding offsets {binding_offsets:?} align {}", db_props.descriptor_buffer_offset_alignment);
         }
-        let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).offset(0).size(PUSH_BYTES)];
+        let push = [vk::PushConstantRange::default().stage_flags(shader_stages).offset(0).size(PUSH_BYTES)];
         let linfo = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&push);
         let layout = unsafe { device.create_pipeline_layout(&linfo, None) }.context("pipeline layout")?;
 
@@ -844,6 +850,7 @@ impl VkDevice {
             desc_align: db_props.descriptor_buffer_offset_alignment,
             slots: [rs, ss],
             binding_offsets,
+            shader_stages,
             buffer_type_bits,
             texture_type_bits,
             samplers: Mutex::new(HashMap::new()),
@@ -1573,28 +1580,6 @@ impl CommandList<VkDevice> for List {
         ];
         let indices = [0u32, 0, 0, 1];
         let offsets = [resources.regions[0], resources.regions[1], resources.regions[2], 0];
-        let dbg = std::env::var("LARP_RHI_DBG_BIND").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-        if dbg == 1 {
-            unsafe {
-                i.db.cmd_bind_descriptor_buffers(self.cmd, &infos[..1]);
-                i.db.cmd_set_descriptor_buffer_offsets(self.cmd, vk::PipelineBindPoint::COMPUTE, i.layout, 0, &indices[..3], &offsets[..3]);
-            }
-            return;
-        }
-        if (3..=6).contains(&dbg) {
-            let k = (dbg - 3) as usize;
-            unsafe {
-                i.db.cmd_bind_descriptor_buffers(self.cmd, &infos);
-                i.db.cmd_set_descriptor_buffer_offsets(self.cmd, vk::PipelineBindPoint::COMPUTE, i.layout, k as u32, &indices[k..k + 1], &offsets[k..k + 1]);
-            }
-            return;
-        }
-        if dbg == 2 {
-            unsafe {
-                i.db.cmd_bind_descriptor_buffers(self.cmd, &infos);
-            }
-            return;
-        }
         unsafe {
             i.db.cmd_bind_descriptor_buffers(self.cmd, &infos);
             i.db.cmd_set_descriptor_buffer_offsets(self.cmd, vk::PipelineBindPoint::COMPUTE, i.layout, 0, &indices, &offsets);
@@ -1612,7 +1597,7 @@ impl CommandList<VkDevice> for List {
     fn push(&mut self, offset: u32, data: &[u32]) {
         let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
         unsafe {
-            self.inner.device.cmd_push_constants(self.cmd, self.inner.layout, vk::ShaderStageFlags::ALL, offset, bytes)
+            self.inner.device.cmd_push_constants(self.cmd, self.inner.layout, self.inner.shader_stages, offset, bytes)
         };
     }
 
