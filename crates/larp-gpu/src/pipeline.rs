@@ -1074,6 +1074,7 @@ pub(crate) fn under_pipeline(
         tracing::warn!(%error, "pipeline: the under variant's thread could not start");
     }
     None
+}
 
 /// `LARP_DEPTH_REUSE`: the depth, stencil and colour state of a title
 /// graphics pipeline (`GraphicsState::depth_reuse_fixed`); none for compute.
