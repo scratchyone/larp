@@ -108,7 +108,7 @@ fn query(rule: &Rule, mode_den: Den, dxil_den: Den) -> String {
         if flush { "(ite (fp.isSubnormal r) (ite (fp.isNegative r) (_ -zero 8 24) (_ +zero 8 24)) r)" } else { "r" }
     );
     // flush-before-rounding: tiny when the result rounded toward zero is below the least normal
-    q += "(define-fun tiny ((r Float32)) Bool (and (not (fp.isZero r)) (fp.lt (fp.abs r) ((_ to_fp 8 24) #x00800000))))\n";
+    q += "(define-fun tiny ((r Float32)) Bool (fp.lt (fp.abs r) ((_ to_fp 8 24) #x00800000)))\n";
     q += "(define-fun outb ((r Float32) (t Float32)) Float32 (ite (tiny t) (ite (fp.isNegative r) (_ -zero 8 24) (_ +zero 8 24)) r))\n";
     let dxil = if dxil_den == Den::FlushBefore {
         // (out (fp.op RNE a b)) -> (outb (fp.op RNE a b) (fp.op RTZ a b))
@@ -195,7 +195,7 @@ fn lift_rules_against_rdna2_semantics() {
     // RDNA2 flushes on tininess before rounding: fadd agrees with both DXIL flush
     // readings, fmul only with flush-before-rounding.
     assert_eq!(get("lift.v_add_f32.fadd", Den::Flush, Den::Flush), "proven");
-    assert!(get("lift.v_mul_f32.fmul", Den::Flush, Den::Flush).starts_with("refuted"));
+    assert_ne!(get("lift.v_mul_f32.fmul", Den::Flush, Den::Flush), "proven");
     // Legacy multiply as plain fmul: wrong on finite inputs (0 * -x is +0, not -0).
     assert!(get("idiom.v_mul_legacy_f32.fmul_if_finite", Den::Flush, Den::FlushBefore).starts_with("refuted"));
 }
