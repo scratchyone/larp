@@ -487,7 +487,9 @@ struct ListTape {
     /// A command of the layer's own runs until the next command or the
     /// close: its place.
     layer_open: Option<usize>,
-    sub: Option<Submitted>,
+    /// Its submissions in the captured frames not landed yet, in order (a
+    /// list the title submits again before a reset runs again).
+    subs: std::collections::VecDeque<Submitted>,
 }
 
 // SAFETY: the stamps' pointer is into a mapped buffer the struct owns.
@@ -498,7 +500,7 @@ static SPARE: Mutex<Vec<crate::cardzones::Stamps>> = Mutex::new(Vec::new());
 
 impl ListTape {
     fn new(id: u64) -> ListTape {
-        ListTape { id, cmds: Vec::new(), stamps: None, used: 0, first: None, closed: None, layer_open: None, sub: None }
+        ListTape { id, cmds: Vec::new(), stamps: None, used: 0, first: None, closed: None, layer_open: None, subs: std::collections::VecDeque::new() }
     }
 
     /// A timestamp into `list` now, at the next slot (one is kept for the close).
@@ -507,7 +509,8 @@ impl ListTape {
             return None;
         }
         if self.stamps.is_none() {
-            self.stamps = lock(&SPARE).pop().or_else(|| crate::cardzones::Stamps::new(STAMPS));
+            // Untimed, a list takes two: its first command's and its close's.
+            self.stamps = lock(&SPARE).pop().or_else(|| crate::cardzones::Stamps::new(if timed() { STAMPS } else { 4 }));
         }
         let stamps = self.stamps.as_ref()?;
         if self.used + 1 >= stamps.count() {
@@ -656,20 +659,17 @@ pub(crate) fn submitted(kind: u32, lists: &[&HostList]) {
     for (place, list) in lists.iter().enumerate() {
         let mut g = list.tape.tape();
         match g.as_mut() {
-            Some(t) if keep && t.id == list.id() => {
-                t.end_layer(list);
-                if hashes {
-                    hash_reads(&mut t.cmds, &mut known);
+            Some(t) if t.id == list.id() => {
+                if keep {
+                    t.end_layer(list);
+                    if hashes {
+                        hash_reads(&mut t.cmds, &mut known);
+                    }
+                    t.subs.push_back(Submitted { frame, seq, place: place as u32, queue });
+                    ids.push(list.id());
                 }
-                t.sub = Some(Submitted { frame, seq, place: place as u32, queue });
-                ids.push(list.id());
             }
-            Some(t) => {
-                t.give_back();
-                *g = None;
-                list.tape.has.store(false, Relaxed);
-            }
-            None => untaped.push(list.id()),
+            _ => untaped.push(list.id()),
         }
     }
     if keep {
@@ -736,7 +736,14 @@ pub(crate) fn landed(list: &HostList, queue: usize) {
     if !list.tape.has.load(Relaxed) {
         return;
     }
-    flush(list, queue);
+    let mut g = list.tape.tape();
+    if let Some(t) = g.as_mut()
+        && let Some(sub) = t.subs.pop_front()
+    {
+        let lines = lines_of(t, &sub, queue);
+        drop(g);
+        send(Msg::Lines(sub.frame, lines));
+    }
 }
 
 /// The list is taken into use again (its last run is over): lines not yet
@@ -748,16 +755,24 @@ pub(crate) fn reset(list: &HostList) {
     flush(list, if list.is_compute() { crate::queues::COMPUTE } else { crate::queues::GRAPHICS });
 }
 
+/// Lines for what never landed (a submission waited for at once), and
+/// the list's tape gone.
 fn flush(list: &HostList, queue: usize) {
     let taken = list.tape.tape().take();
     list.tape.has.store(false, Relaxed);
     let Some(mut t) = taken else {
         return;
     };
-    let Some(sub) = t.sub.take() else {
-        t.give_back();
-        return;
-    };
+    while let Some(sub) = t.subs.pop_front() {
+        let lines = lines_of(&t, &sub, queue);
+        send(Msg::Lines(sub.frame, lines));
+    }
+    t.give_back();
+}
+
+/// The lines of submission `sub` of the list `t` is the tape of, which ran
+/// on host queue `queue`, with the timestamps its last run left.
+fn lines_of(t: &ListTape, sub: &Submitted, queue: usize) -> Vec<(Key, String)> {
     let read = |slot: Option<u32>| -> Option<u64> {
         let stamps = t.stamps.as_ref()?;
         let closed = t.closed?;
@@ -766,21 +781,24 @@ fn flush(list: &HostList, queue: usize) {
     };
     let mut lines = Vec::with_capacity(t.cmds.len() + 1);
     let list_ts = read(t.first).zip(read(t.closed));
-    lines.push(((sub.seq, sub.place + 1, 0), list_line(&t, &sub, list_ts)));
+    lines.push(((sub.seq, sub.place + 1, 0), list_line(t, sub, list_ts)));
     for (i, cmd) in t.cmds.iter().enumerate() {
         let ts = read(cmd.slots.0).zip(read(cmd.slots.1));
         let more = hook_fields(t.id, i as u32);
         let line = cmd_line(cmd, &Place { frame: sub.frame, list: t.id, index: i as u32, queue: sub.queue, seq: sub.seq }, ts, more.as_deref());
         lines.push(((sub.seq, sub.place + 1, i as u32 + 1), line));
     }
-    t.give_back();
-    send(Msg::Lines(sub.frame, lines));
+    lines
 }
 
 /// Hashes of `cmds`' small read spans, as title memory holds them now.
 fn hash_reads(cmds: &mut [Cmd], known: &mut HashMap<Span, u64>) {
     let mut bytes = Vec::new();
-    for cmd in cmds.iter_mut().filter(|c| !c.access.unknown && c.hashes.is_empty()) {
+    for cmd in cmds.iter_mut() {
+        cmd.hashes.clear();
+        if cmd.access.unknown {
+            continue;
+        }
         for (k, &(s, e)) in cmd.access.reads.iter().enumerate() {
             if e <= s || e - s > HASH_MAX {
                 continue;
