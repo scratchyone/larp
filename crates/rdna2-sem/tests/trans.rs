@@ -1,5 +1,6 @@
 //! The transcendentals (`ops::trans`): the guide's functional examples, measured
-//! hardware words (AnyPS5 hw-oracle, `tests/data/anyps5_trans.txt`), an independent
+//! hardware words (Leonida's, in `tests/hw/leonida.tsv`; AnyPS5's, GPL-2.0-only and so
+//! kept outside the crate, read from `$RDNA2_SEM_HW_DATA/anyps5_trans.txt` when set), an independent
 //! plain-Rust restatement of every special case, and the axioms (true for the
 //! correctly rounded stand-in and for every measured in-domain word, false two
 //! units away). `#[ignore]`d tests are exhaustive over f32 (run on a big box).
@@ -219,39 +220,31 @@ fn guide_functional_examples() {
 // ---------------------------------------------------------------------------
 // Measured words.
 
-#[test]
-fn anyps5_hardware_vectors() {
-    let text = { let Some(t) = hw_data("anyps5_trans.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t };
-    let mut ops_by_name: HashMap<&str, ops::Op> = HashMap::new();
+/// A measured-data file outside the crate (`$RDNA2_SEM_HW_DATA/<name>`), if provided.
+fn hw_data(name: &str) -> Option<String> {
+    let dir = std::env::var("RDNA2_SEM_HW_DATA").ok()?;
+    Some(
+        std::fs::read_to_string(std::path::Path::new(&dir).join(name))
+            .unwrap_or_else(|e| panic!("{dir}/{name}: {e}")),
+    )
+}
+
+/// Checks (op, MODE, source, measured word) rows; prints a per-op table.
+fn check_measured(rows: &[(String, u32, u128, u128, String)]) {
     let mut stats: HashMap<(String, String), [u64; 3]> = HashMap::new();
     let mut bad = Vec::new();
-    let mut n = 0;
-    for line in text
-        .lines()
-        .filter(|l| !l.starts_with('#') && !l.is_empty())
-    {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        let (name, mode, x, want, src) = (
-            f[0],
-            u32::from_str_radix(f[1], 16).unwrap(),
-            u128::from_str_radix(f[2], 16).unwrap(),
-            u128::from_str_radix(f[3], 16).unwrap(),
-            f[4],
-        );
-        let op = ops_by_name
-            .entry(name)
-            .or_insert_with(|| ops::find(name).unwrap());
-        let e = stats
-            .entry((name.to_string(), src.to_string()))
-            .or_insert([0; 3]);
-        n += 1;
-        match fit(op, mode, x, want) {
+    for (name, mode, x, want, src) in rows {
+        let op = ops::find(name).unwrap();
+        let e = stats.entry((name.clone(), src.clone())).or_insert([0; 3]);
+        match fit(&op, *mode, *x, *want) {
             Fit::Exact => e[0] += 1,
             Fit::Uf(d) => {
                 e[1] += 1;
                 e[2] = e[2].max(d.unsigned_abs());
             }
-            Fit::Mismatch(got) => bad.push(format!("{line}: semantics give {got:#x}")),
+            Fit::Mismatch(got) => bad.push(format!(
+                "{name} mode {mode:#x} {x:#x} -> {want:#x} ({src}): semantics give {got:#x}"
+            )),
         }
     }
     let mut keys: Vec<_> = stats.keys().cloned().collect();
@@ -259,17 +252,86 @@ fn anyps5_hardware_vectors() {
     for k in keys {
         let s = stats[&k];
         eprintln!(
-            "{:<16} {:<32} exact {:>5}  uf {:>5}  max |uf − correctly rounded| {} ulp",
+            "{:<16} {:<40} exact {:>5}  uf {:>5}  max |uf − correctly rounded| {} ulp",
             k.0, k.1, s[0], s[1], s[2]
         );
     }
-    eprintln!("{n} measured words");
+    eprintln!("{} measured words", rows.len());
     assert!(
         bad.is_empty(),
-        "{} of {n} measured words disagree:\n{}",
+        "{} of {} measured words disagree:\n{}",
         bad.len(),
+        rows.len(),
         bad.join("\n")
     );
+}
+
+/// Leonida's plain-form rows (tests/hw/leonida.tsv) of the trans ops.
+#[test]
+fn leonida_hardware_vectors() {
+    let text =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/hw/leonida.tsv"))
+            .unwrap();
+    let names: Vec<&str> = OPS32.iter().chain(OPS16.iter()).copied().collect();
+    let mut cols: Vec<&str> = Vec::new();
+    let mut rows = Vec::new();
+    for line in text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+    {
+        let f: Vec<&str> = line.split('\t').collect();
+        if cols.is_empty() {
+            cols = f;
+            continue;
+        }
+        let get = |k: &str| f[cols.iter().position(|c| *c == k).unwrap()];
+        if !names.contains(&get("op"))
+            || get("mods") != "-"
+            || get("mode") == "unk"
+            || get("d").is_empty()
+        {
+            continue;
+        }
+        let h = |s: &str| u128::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+        let w = fmt(get("op")).w();
+        rows.push((
+            get("op").to_string(),
+            h(get("mode")) as u32,
+            h(get("src")) & bv::mask(w),
+            h(get("d")) & bv::mask(w),
+            get("ref")
+                .split(':')
+                .nth(1)
+                .unwrap_or("leonida")
+                .to_string(),
+        ));
+    }
+    assert!(rows.len() >= 400, "only {} rows", rows.len());
+    check_measured(&rows);
+}
+
+#[test]
+fn anyps5_hardware_vectors() {
+    let Some(text) = hw_data("anyps5_trans.txt") else {
+        eprintln!("RDNA2_SEM_HW_DATA unset: skipped");
+        return;
+    };
+    let rows: Vec<_> = text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let h = |s: &str| u128::from_str_radix(s, 16).unwrap();
+            (
+                f[0].to_string(),
+                h(f[1]) as u32,
+                h(f[2]),
+                h(f[3]),
+                f[4].to_string(),
+            )
+        })
+        .collect();
+    check_measured(&rows);
 }
 
 /// v_rcp_f32 = rcp_f32(mantissa) × 2^-e: with the measured mantissa table as the
@@ -288,7 +350,10 @@ fn rcp_exponent_structure_matches_hardware() {
             )
         })
     }
-    let text = { let Some(t) = hw_data("anyps5_trans.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t };
+    let Some(text) = hw_data("anyps5_trans.txt") else {
+        eprintln!("RDNA2_SEM_HW_DATA unset: skipped");
+        return;
+    };
     let rows: Vec<(u128, u128)> = text
         .lines()
         .filter(|l| l.ends_with("RcpHardware"))
@@ -726,7 +791,10 @@ fn axioms_text_instantiates_every_application() {
 fn solver_ok() -> bool {
     let s = std::env::var("RDNA2_SEM_SOLVER").unwrap_or_else(|_| "bitwuzla".into());
     let p = s.split_whitespace().next().unwrap().to_string();
-    std::process::Command::new(p).arg("--version").output().is_ok()
+    std::process::Command::new(p)
+        .arg("--version")
+        .output()
+        .is_ok()
 }
 
 /// The axioms of every transcendental application inside `t`, as assumptions.
@@ -741,7 +809,9 @@ fn axiom_terms(t: &S) -> Vec<S> {
         }
         match t.node() {
             Node::Var(_) | Node::Lit(_) => {}
-            Node::Bin(_, a, b) | Node::Cmp(_, a, b) | Node::Concat(a, b) => stack.extend([a.clone(), b.clone()]),
+            Node::Bin(_, a, b) | Node::Cmp(_, a, b) | Node::Concat(a, b) => {
+                stack.extend([a.clone(), b.clone()])
+            }
             Node::Not(a) | Node::Extract(_, _, a) => stack.push(a.clone()),
             Node::Ite(c, a, b) => stack.extend([c.clone(), a.clone(), b.clone()]),
             Node::Uf(n, args) => {
@@ -754,7 +824,12 @@ fn axiom_terms(t: &S) -> Vec<S> {
 }
 
 fn lane_s(name: &str, mode: &S, x: &S) -> S {
-    (ops::find(name).unwrap().s)(&LaneIn { mode: mode.clone(), src: vec![x.clone()] }).d.unwrap()
+    (ops::find(name).unwrap().s)(&LaneIn {
+        mode: mode.clone(),
+        src: vec![x.clone()],
+    })
+    .d
+    .unwrap()
 }
 
 #[test]
@@ -774,17 +849,28 @@ fn prove_with_axioms() {
     let mut assume = axiom_terms(&r);
     assume.push(fp::sign(F32, &x).not());
     assume.push(fp::is_nan(F32, &x).not());
-    assert_eq!(equiv(&fp::is_nan(F32, &r), &S::f(), &assume), Verdict::Proven, "sqrt not NaN");
+    assert_eq!(
+        equiv(&fp::is_nan(F32, &r), &S::f(), &assume),
+        Verdict::Proven,
+        "sqrt not NaN"
+    );
     // ... and without the axioms the solver cannot know it.
     let bare = vec![fp::sign(F32, &x).not(), fp::is_nan(F32, &x).not()];
-    assert!(matches!(equiv(&fp::is_nan(F32, &r), &S::f(), &bare), Verdict::Differs(_)));
+    assert!(matches!(
+        equiv(&fp::is_nan(F32, &r), &S::f(), &bare),
+        Verdict::Differs(_)
+    ));
     // |v_sin_f32(x)| <= 1 for every finite x and MODE.
     let s = lane_s("v_sin_f32", &mode, &x);
     let mut assume = axiom_terms(&s);
     assume.push(fp::abs(F32, &x).ult(&S::lit(32, F32.inf())));
     let c = rdna2_sem::fp::Ctl::<S>::ieee();
     let (lt, eq, _) = fp::compare(F32, &fp::abs(F32, &s), &S::lit(32, 0x3f80_0000), &c);
-    assert_eq!(equiv(&lt.bor(&eq), &S::t(), &assume), Verdict::Proven, "|sin| <= 1");
+    assert_eq!(
+        equiv(&lt.bor(&eq), &S::t(), &assume),
+        Verdict::Proven,
+        "|sin| <= 1"
+    );
     // v_exp_f32 of an integer k in [0, 100] is exactly 2^k.
     let k = S::var("k", 32);
     let xk = fp::from_int(F32, &k, false, &c);
@@ -804,7 +890,11 @@ fn prove_with_axioms() {
         x.uge(&S::lit(32, 0x0080_0000)),
         x.ult(&S::lit(32, 0x7e00_0000)),
     ]);
-    assert_eq!(equiv(&r2, &r1.subi(1 << 23), &assume), Verdict::Proven, "rcp(2x) = rcp(x)/2");
+    assert_eq!(
+        equiv(&r2, &r1.subi(1 << 23), &assume),
+        Verdict::Proven,
+        "rcp(2x) = rcp(x)/2"
+    );
 }
 
 /// The axioms hold for the correctly rounded stand-in on every in-domain f32
@@ -814,7 +904,10 @@ fn prove_with_axioms() {
 fn f32_axioms_exhaustive() {
     let n = std::thread::available_parallelism().map_or(4, |n| n.get()) as u64;
     let only: Option<String> = std::env::var("TRANS_UF").ok();
-    for name in uf_names().into_iter().filter(|n| trans::fmt_of(n) == Some(F32)) {
+    for name in uf_names()
+        .into_iter()
+        .filter(|n| trans::fmt_of(n) == Some(F32))
+    {
         if only.as_deref().is_some_and(|o| o != name) {
             continue;
         }
@@ -841,13 +934,4 @@ fn f32_axioms_exhaustive() {
         assert_eq!(fails.into_inner(), 0, "{name}");
         eprintln!("{name}: axioms hold on every in-domain argument");
     }
-}
-
-/// AnyPS5's measured tables are GPL-2.0-only, so they live outside the crate: the
-/// directory `RDNA2_SEM_HW_DATA` names (a checkout of the tables). Unset: the test
-/// prints that it skipped.
-fn hw_data(name: &str) -> Option<&'static str> {
-    let dir = std::env::var("RDNA2_SEM_HW_DATA").ok()?;
-    let text = std::fs::read_to_string(std::path::Path::new(&dir).join(name)).unwrap_or_else(|e| panic!("{dir}/{name}: {e}"));
-    Some(Box::leak(text.into_boxed_str()))
 }
