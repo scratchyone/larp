@@ -809,6 +809,19 @@ impl<'a> L<'a> {
         Ok(())
     }
 
+    /// Whether lanes that come along `from` -> `to` are set apart from the others that
+    /// reach `to` by a lane condition that is not the wave's (a non-uniform atom).
+    fn divergent_edge(&self, from: usize, to: usize) -> bool {
+        let uniform = |b: Bool| self.st.bools.support(b).into_iter().all(|a| matches!(a, Atom::Uniform(_) | Atom::Constant(0)));
+        let edge = match self.st.exits[from] {
+            LaneExit::Branch { when, .. } if !self.st.wide.contains(&from) => !uniform(when),
+            _ => false,
+        };
+        let reach = self.st.reach.get(from).copied().unwrap_or(Bool::TRUE);
+        let at = self.st.reach.get(to).copied().unwrap_or(Bool::TRUE);
+        edge || reach != at && !uniform(reach)
+    }
+
     // ---------------------------------------------------------------- instructions
 
     fn lift_block(&mut self, b: usize) -> Result<Option<V>, String> {
@@ -2550,6 +2563,21 @@ impl Emit for L<'_> {
                 let ty = if ph.reg == Reg::Scc { Ty::I1 } else { Ty::I32 };
                 let var = *self.phi_vars.entry(ph.value).or_insert_with(|| self.f.new_var(ty, VarKind::Phi { block: to as u32 }));
                 let arg = ph.args[k];
+                // A scalar is the wave's: where lanes reach the join by different ways (not
+                // by uniform conditions), the console's wave ran the scalar code of every
+                // way some lane took, so a lane's own way does not give the value.
+                let scalar = !matches!(ph.reg, Reg::V(_))
+                    && !is_exec(ph.reg)
+                    && !self.st.phi_masks.contains_key(&ph.value)
+                    && !self.st.masks.contains_key(&ph.value)
+                    && !self.st.highs.contains_key(&ph.value);
+                if scalar
+                    && !self.nodata.contains(&ph.value)
+                    && ph.args.iter().any(|&a| a != arg)
+                    && self.divergent_edge(from, to)
+                {
+                    return Err(format!("lanes: b{to}: a scalar value through a divergent join"));
+                }
                 match self.dword(arg) {
                     Ok(x) => {
                         let x = if ty == Ty::I1 {

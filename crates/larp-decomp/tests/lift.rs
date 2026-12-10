@@ -170,3 +170,15 @@ fn guarded_effects_run_under_an_if() {
     assert_eq!(count(f, |o| matches!(o, Op::Store { .. })), 2);
     assert_eq!(count(f, |o| matches!(o, Op::Load { .. })), 1);
 }
+
+/// A scalar the console's wave computes inside a divergent `if` is the whole wave's after
+/// the join; DIR's per-lane phi would give the lanes outside the old value (the diff test
+/// against rdna2-sem showed it), so the lift refuses the shader until it models that.
+#[test]
+fn scalar_through_a_divergent_join_is_refused() {
+    let code: Vec<u8> = programs::SCALAR_IN_DIVERGENT.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = larp_shader::ir::build(&code, false, 32).expect("ir::build");
+    let st = larp_shader::structure::structure(&p).expect("structure");
+    let r = lift(&LiftInput { program: &p, structured: &st, native: None, io: None, resources: None });
+    assert!(matches!(r, Err(larp_decomp::lift::LiftError::Lanes(ref e)) if e.contains("divergent join")), "{:?}", r.err());
+}
