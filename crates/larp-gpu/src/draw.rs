@@ -22,6 +22,20 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use crate::host::HostList;
+
+/// A P3 Vulkan hook (`vk_sink`): true when the call went to the Vulkan
+/// list (the process runs on Vulkan), so the D3D12 call is skipped; false
+/// without the `vulkan` feature.
+macro_rules! vk {
+    ($e:expr) => {{
+        #[cfg(feature = "vulkan")]
+        let on = $e;
+        #[cfg(not(feature = "vulkan"))]
+        let on = false;
+        on
+    }};
+}
+pub(crate) use vk;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
@@ -2716,6 +2730,9 @@ impl RootSink for HostList {
 
     #[inline]
     unsafe fn root_constants(&self, compute: bool, param: u32, words: &[u32], offset: u32) {
+        if vk!(vk_sink::root_constants(self, compute, param, words, offset)) {
+            return;
+        }
         let (l, count) = (&self.list, words.len() as u32);
         // SAFETY: the caller's.
         unsafe {
@@ -2729,6 +2746,9 @@ impl RootSink for HostList {
 
     #[inline]
     unsafe fn root_argument(&self, compute: bool, param: u32, kind: Arg, value: u64) {
+        if vk!(vk_sink::root_argument(self, compute, param, kind, value)) {
+            return;
+        }
         let l = &self.list;
         // SAFETY: the caller's.
         unsafe {
@@ -2749,6 +2769,9 @@ impl RootSink for HostList {
     #[inline]
     unsafe fn action(&self, kind: crate::host::BatchKind, a: &[u32; 5]) {
         use crate::host::BatchKind;
+        if vk!(vk_sink::act(self, kind, a)) {
+            return;
+        }
         // SAFETY: the caller's.
         unsafe {
             match kind {
@@ -2769,6 +2792,9 @@ impl RootSink for HostList {
         count: u32,
         fill: &mut dyn FnMut(&mut [u8]),
     ) -> bool {
+        if vk!(vk_sink::execute_batch(self, kind, args, stride, count, fill)) {
+            return true;
+        }
         let Some(host) = crate::host::host() else { return false };
         let Some(signature) = host.batch_signature(root, kind, args, stride) else { return false };
         let bytes = u64::from(stride) * u64::from(count);
@@ -4251,14 +4277,16 @@ impl State {
         }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
-        unsafe {
-            list.list.OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                false,
-                dsv.as_ref().map(std::ptr::from_ref),
-            )
-        };
+        if !vk!(vk_sink::targets(list, &self.target_views, self.depth_view.as_ref())) {
+            unsafe {
+                list.list.OMSetRenderTargets(
+                    rtvs.len() as u32,
+                    (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                    false,
+                    dsv.as_ref().map(std::ptr::from_ref),
+                )
+            };
+        }
         self.targets_bound_list = list.id();
         self.scratch.rtvs = rtvs;
     }
@@ -4521,7 +4549,9 @@ impl State {
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
             // SAFETY: an open list.
-            unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+            if !vk!(vk_sink::targets(list, &[], None)) {
+                unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+            }
         }
         self.replay_fixed_state(
             |topology| emit_topology(list, topology),
@@ -4928,7 +4958,7 @@ impl State {
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
-                if count > 0 {
+                if count > 0 && !vk!(vk_sink::vertex_buffers(list, 0, &views[..count])) {
                     l.IASetVertexBuffers(0, Some(&views[..count]));
                 }
             }
@@ -4950,7 +4980,9 @@ impl State {
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if !vk!(vk_sink::index_buffer(list, &view)) {
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+            }
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -5083,11 +5115,16 @@ impl State {
                 }
             }
             // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
+            if !vk!(vk_sink::set_heaps(list, self.heaps)) {
+                unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
+            }
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
         self.bind_root_if_changed(compute, root, || {
+            if vk!(vk_sink::set_layout(list, compute, p)) {
+                return;
+            }
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -5107,7 +5144,9 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != pso {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            if !vk!(vk_sink::set_pipeline(list, p)) {
+                unsafe { l.SetPipelineState(&p.pso) };
+            }
             self.host_pipeline = pso;
             // The title may release the pipeline before it submits the list.
             if self.keep_unk(list, pso, p.pso_unk.as_ref()) {
@@ -6091,6 +6130,7 @@ impl State {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
                 // and dword are the pipeline's.
+                if !vk!(vk_sink::dispatch_parts(list, param, dword, [x, y, z])) {
                 unsafe {
                     let mut base = 0;
                     while base < x {
@@ -6100,13 +6140,22 @@ impl State {
                     }
                     list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
+                }
                 self.sent.forget(true, param);
             }
             _ => match &rays {
                 // SM 6.9 Shader Execution Reordering: the program's ray generation build.
-                Some(rays) => rays.dispatch(list, p, [x, y, z]),
+                Some(rays) => {
+                    if !vk!(vk_sink::skipped(list, vk_sink::Skip::Rays)) {
+                        rays.dispatch(list, p, [x, y, z]);
+                    }
+                }
                 // SAFETY: an open list with everything set.
-                None => unsafe { list.list.Dispatch(x, y, z) },
+                None => {
+                    if !vk!(vk_sink::act(list, crate::host::BatchKind::Dispatch, &[x, y, z, 0, 0])) {
+                        unsafe { list.list.Dispatch(x, y, z) };
+                    }
+                }
             },
         }
         list.note_gpu_work();
@@ -6992,7 +7041,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            if !vk!(vk_sink::act(list, crate::host::BatchKind::DispatchMesh, &[x, 1, 1, 0, 0])) {
+                unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            }
             list.note_gpu_work();
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -8753,7 +8804,9 @@ impl State {
             list.list.SetPipelineState(&variant.pso);
         }
         // SAFETY: as above, with our target and the variant set.
-        crate::query::outside(list, || unsafe { list.list.DrawInstanced(count, instances, from, first_instance) });
+        if !vk!(vk_sink::skipped(list, vk_sink::Skip::Interface)) {
+            crate::query::outside(list, || unsafe { list.list.DrawInstanced(count, instances, from, first_instance) });
+        }
         // SAFETY: as above; the composite's pipeline set again, as
         // `host_pipeline` says it is.
         unsafe {
@@ -8910,7 +8963,9 @@ impl State {
             list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
         }
         // SAFETY: as above, with our target set.
-        crate::query::outside(list, || unsafe { list.list.DrawInstanced(count, instances, from, first_instance) });
+        if !vk!(vk_sink::skipped(list, vk_sink::Skip::Interface)) {
+            crate::query::outside(list, || unsafe { list.list.DrawInstanced(count, instances, from, first_instance) });
+        }
         list.note_gpu_work();
         // SAFETY: an open list; back to the ring's resting state.
         unsafe {
@@ -8992,10 +9047,12 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            if !vk!(vk_sink::act(list, crate::host::BatchKind::Draw, &[count, instances, from, first_instance, 0])) {
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
             list.note_gpu_work();
             let hudless = crate::hudless::wanted();
             if hudless {
@@ -9247,7 +9304,9 @@ impl State {
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.
-            unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            if !vk!(vk_sink::vertex_buffers(list, slot, &[view])) {
+                unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            }
         }
         true
     }
@@ -9306,10 +9365,12 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            if !vk!(vk_sink::act(list, crate::host::BatchKind::DrawIndexed, &[indices, instances, first, base as u32, first_instance])) {
+                unsafe {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                };
+            }
             list.note_gpu_work();
             if hud.is_some() {
                 scissors(list, &self.scissors);
@@ -9571,6 +9632,24 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        // SAFETY: (the addresses) live host resources.
+        let on_vk = vk!(unsafe {
+            if split_signature.is_some() {
+                vk_sink::skipped(list, vk_sink::Skip::DispatchCount)
+            } else if let (Some((param, dword)), Some(_)) = (parts, &fallback_signature) {
+                vk_sink::split_dispatch(list, param, dword, bounded.GetGPUVirtualAddress() + at)
+            } else {
+                vk_sink::execute_indirect(
+                    list,
+                    kind,
+                    stride,
+                    max,
+                    bounded.GetGPUVirtualAddress() + at,
+                    counter.as_ref().map(|(s, at)| s.buffer.GetGPUVirtualAddress() + s.offset(*at)),
+                )
+            }
+        });
+        if !on_vk {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -9603,6 +9682,7 @@ impl State {
                 )
             }
         };
+        }
         if let Some((param, _)) = parts {
             self.sent.forget(true, param);
         }
@@ -10265,7 +10345,9 @@ pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         return;
     }
     // SAFETY: an open direct list.
-    unsafe { list.list.RSSetViewports(viewports) };
+    if !vk!(vk_sink::viewports(list, viewports)) {
+        unsafe { list.list.RSSetViewports(viewports) };
+    }
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
@@ -10273,7 +10355,9 @@ pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
         return;
     }
     // SAFETY: an open direct list.
-    unsafe { list.list.RSSetScissorRects(rects) };
+    if !vk!(vk_sink::scissors(list, rects)) {
+        unsafe { list.list.RSSetScissorRects(rects) };
+    }
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
@@ -10281,7 +10365,9 @@ pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
         return;
     }
     // SAFETY: an open direct list.
-    unsafe { list.list.OMSetBlendFactor(factor) };
+    if !vk!(vk_sink::blend_factor(list, factor)) {
+        unsafe { list.list.OMSetBlendFactor(factor) };
+    }
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
@@ -10291,7 +10377,9 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open direct list.
-    unsafe { list.list.OMSetStencilRef(reference) };
+    if !vk!(vk_sink::stencil_ref(list, reference)) {
+        unsafe { list.list.OMSetStencilRef(reference) };
+    }
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
@@ -10302,6 +10390,9 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
+    if vk!(vk_sink::depth_bounds(list, min, max)) {
+        return;
+    }
     if crate::host::host().is_some_and(|h| h.depth_bounds()) {
         // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) on a device that supports depth bounds.
         unsafe { list.list7.OMSetDepthBounds(min, max) };
@@ -10320,6 +10411,9 @@ fn emit_topology(list: &HostList, topology: u32) {
         }
         t => t,
     };
+    if vk!(vk_sink::topology(list, host)) {
+        return;
+    }
     // SAFETY: an open list.
     unsafe {
         list.list
@@ -12167,4 +12261,4 @@ mod command_bench {
 }
 
 #[cfg(feature = "vulkan")]
-mod vk_sink;
+pub(crate) mod vk_sink;

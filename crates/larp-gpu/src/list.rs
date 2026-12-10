@@ -1438,7 +1438,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     )
                 };
                 // SAFETY: an open list and live resources.
-                unsafe { list.list.ResourceBarrier(host_slice) };
+                if !crate::draw::vk!(crate::draw::vk_sink::barrier(list)) {
+                    unsafe { list.list.ResourceBarrier(host_slice) };
+                }
             }
         });
     }
@@ -2059,7 +2061,13 @@ extern "system" fn resolve(
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
+            if crate::draw::vk!({
+                let sub = |s: u32, mips: u16| (s % u32::from(mips.max(1)), s / u32::from(mips.max(1)));
+                let same = (a.Width, a.Height) == (b.Width, b.Height);
+                let clip = RECT { left: 0, top: 0, right: a.Width.min(b.Width) as i32, bottom: a.Height.min(b.Height) as i32 };
+                crate::draw::vk_sink::resolve(list, dst, sub(dst_sub, a.MipLevels), src, sub(src_sub, b.MipLevels), larp_rhi::ResolveMode::Average, (!same).then_some(clip))
+            }) {
+            } else if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
             } else {
@@ -2143,7 +2151,9 @@ extern "system" fn clear_rtv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
-        list.list.ClearRenderTargetView(rtv, color, rects);
+        if !crate::draw::vk!(crate::draw::vk_sink::clear_color(list, &record, *color, rects.unwrap_or(&[]))) {
+            list.list.ClearRenderTargetView(rtv, color, rects);
+        }
     }
     list.note_gpu_work();
 }
@@ -2201,10 +2211,12 @@ extern "system" fn clear_dsv(
     }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
-    unsafe {
-        list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
-    };
+    if !crate::draw::vk!(crate::draw::vk_sink::clear_depth(list, &record, flags, depth, stencil, rects.unwrap_or(&[]))) {
+        unsafe {
+            list.list
+                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+        };
+    }
     list.note_gpu_work();
 }
 

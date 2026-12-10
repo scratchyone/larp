@@ -50,6 +50,9 @@ aftermath = ["larp-hle/aftermath"]
 # mimalloc is always the process's allocator (`lib.rs` `HEAP`, #2100); the
 # feature is kept, empty, so `--features mimalloc` builds keep working.
 mimalloc = []
+# The Vulkan host backend's larp-gpu side (HOME-3062's effort; `LARP_BACKEND`).
+# Off: the D3D12 build is unchanged.
+vulkan = ["larp-gpu/vulkan"]
 
 [lints]
 workspace = true

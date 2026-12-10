@@ -664,6 +664,9 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
 /// record or the clamp is not there.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
+    if crate::draw::vk!(crate::draw::vk_sink::skipped(list, crate::draw::vk_sink::Skip::Clamp)) {
+        return false;
+    }
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
     // SAFETY: a live D3D12 buffer resource.
@@ -724,6 +727,9 @@ fn clamp_into_at(
 ) -> bool {
     if crate::perf_flags::opt_barriers() {
         crate::barriers::wait(list, crate::barriers::Wait::ClampBefore);
+    }
+    if crate::draw::vk!(crate::draw::vk_sink::skipped(list, crate::draw::vk_sink::Skip::Clamp)) {
+        return false;
     }
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
