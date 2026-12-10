@@ -195,6 +195,21 @@ pub fn input_layout(d: &[u8]) -> Vec<Element> {
     out
 }
 
+/// The input layout's (semantic name, semantic index) per element, in element order.
+pub fn semantics(d: &[u8]) -> Vec<(String, u32)> {
+    let mut at = 4usize;
+    let mut out = Vec::new();
+    for _ in 0..u32_of(d, 0) {
+        let Some(len) = d.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { break };
+        let Some(name) = d.get(at + 4..at + 4 + len) else { break };
+        at += 4 + len;
+        let Some(f) = d.get(at..at + 24) else { break };
+        at += 24;
+        out.push((String::from_utf8_lossy(name).into_owned(), u32::from_le_bytes(f[0..4].try_into().unwrap())));
+    }
+    out
+}
+
 pub fn u32_of(d: &[u8], at: usize) -> u32 {
     d.get(at * 4..at * 4 + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
 }

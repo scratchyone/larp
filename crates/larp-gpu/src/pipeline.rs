@@ -1670,3 +1670,7 @@ mod stream_tests {
         assert_eq!(super::store_flags(&bad), (true, true, true));
     }
 }
+
+/// Title pipelines on the Vulkan host (P2/V2).
+#[cfg(feature = "vulkan")]
+pub mod vk;

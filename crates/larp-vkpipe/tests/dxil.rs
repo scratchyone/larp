@@ -64,3 +64,17 @@ fn converts_with_the_remap() {
         }
     }
 }
+
+#[test]
+fn input_semantics_in_element_order() {
+    let mut il = 2u32.to_le_bytes().to_vec();
+    for (name, index, slot) in [("POSITION", 0u32, 0u32), ("TEXCOORD", 1, 1)] {
+        il.extend((name.len() as u32).to_le_bytes());
+        il.extend(name.as_bytes());
+        for w in [index, 2, slot, 0, 0, 0] {
+            il.extend(w.to_le_bytes());
+        }
+    }
+    assert_eq!(larp_vkpipe::d3d::semantics(&il), [("POSITION".to_string(), 0), ("TEXCOORD".to_string(), 1)]);
+    assert_eq!(larp_vkpipe::d3d::input_layout(&il).len(), 2);
+}
