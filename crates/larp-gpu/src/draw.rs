@@ -3864,6 +3864,12 @@ impl State {
         p: &std::sync::Arc<HostPipeline>,
         groups: [u32; 3],
     ) -> bool {
+        // A ray generation build in place of the dispatch (`crate::ser`) is
+        // recorded its own way, at once.
+        let parts = matches!(p.group_base, Some(_) if groups[0] > crate::indirect::PART);
+        if crate::ser::rays(p, groups, parts).is_some() {
+            return false;
+        }
         self.flush_batch(list, Why::Unbatched);
         if list.pass_state_left() {
             return false;
