@@ -38,6 +38,13 @@ windows = { workspace = true, features = [
 host = ["dep:windows"]
 # Debugging switches (emitted-module dumps and the like).
 diagnostics = []
+# larp-tune's offline checks (`emit::tune::check`): the module interpreter and the SMT
+# translation validation (HOME-2994's) of two translations of one program. Off: no change.
+tune = []
 
 [lints]
 workspace = true
+
+[[example]]
+name = "tune_gen"
+required-features = ["tune"]

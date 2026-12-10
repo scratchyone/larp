@@ -48,12 +48,94 @@ pub(crate) fn recording() -> bool {
     FEATURES.with_borrow(Option::is_some)
 }
 
-pub(crate) fn record(bitcode: &[u8], features: Vec<(String, u32)>) {
+pub(crate) fn record(bitcode: &[u8], module: &super::bitcode::Module) {
     FEATURES.with_borrow_mut(|f| {
         if let Some(f) = f {
-            f.push((bitcode.len(), fnv16(bitcode), features));
+            f.push((bitcode.len(), fnv16(bitcode), module.tune_features()));
         }
     });
+    #[cfg(feature = "tune")]
+    KEPT.with_borrow_mut(|k| {
+        if let Some(k) = k {
+            k.push((bitcode.len(), fnv16(bitcode), module.clone()));
+        }
+    });
+}
+
+#[cfg(feature = "tune")]
+thread_local! {
+    /// [`with_module`]: each module written on this thread, as (length, FNV-1a of its
+    /// bitcode, a copy of it).
+    static KEPT: std::cell::RefCell<Option<Vec<(usize, String, super::bitcode::Module)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A copy of the module a translation's container holds, for [`check`].
+#[cfg(feature = "tune")]
+#[derive(Clone)]
+pub struct Kept(super::bitcode::Module);
+
+/// The offline verdict on one translation against another of the same program.
+#[cfg(feature = "tune")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    /// The SMT translation validation (HOME-2994's encoding) with f32 denormals kept, then
+    /// flushed: [`Smt::Equal`] in both is a proof that the two modules give the same results
+    /// on every input under DXIL's semantics.
+    pub smt: [super::bitcode::smt::Smt; 2],
+    /// Runs of both on the module interpreter with the same made-up inputs.
+    pub diff: super::bitcode::check_bridge::Diff,
+}
+
+#[cfg(feature = "tune")]
+impl Check {
+    /// HOME-2994's tiers: `Proven` (both denormal modes unsat and the runs agree),
+    /// `Tested` (the runs agree, no proof), `Failed` (a run or a model shows a difference).
+    pub fn tier(&self) -> &'static str {
+        use super::bitcode::check_bridge::Diff;
+        use super::bitcode::smt::Smt;
+        if matches!(self.diff, Diff::Differ { .. }) || self.smt.iter().any(|s| matches!(s, Smt::Differ(_))) {
+            "Failed"
+        } else if self.smt.iter().all(|s| *s == Smt::Equal) && matches!(self.diff, Diff::Same { .. }) {
+            "Proven"
+        } else {
+            "Tested"
+        }
+    }
+}
+
+/// Checks `candidate` against `reference` (two translations of one program).
+#[cfg(feature = "tune")]
+pub fn check(reference: &Kept, candidate: &Kept, timeout_ms: u64) -> Check {
+    use super::bitcode::{check_bridge, smt};
+    let diff = check_bridge::differential(&reference.0, &candidate.0, check_bridge::Plan::default());
+    let smt = if matches!(diff, check_bridge::Diff::Differ { .. }) {
+        [smt::Smt::Unknown("not run: the runs differ".into()), smt::Smt::Unknown("not run".into())]
+    } else {
+        [smt::Denorm::Preserve, smt::Denorm::FlushToZero].map(|d| smt::prove(&reference.0, &candidate.0, d, timeout_ms))
+    };
+    Check { smt, diff }
+}
+
+/// Runs `translate` and returns its result with a copy of the module its container holds.
+#[cfg(feature = "tune")]
+pub fn with_module<E>(
+    translate: impl FnOnce() -> Result<super::HostShader, E>,
+) -> (Result<super::HostShader, E>, Option<Kept>) {
+    let was_f = FEATURES.replace(Some(Vec::new()));
+    let was = KEPT.replace(Some(Vec::new()));
+    let r = translate();
+    let written = KEPT.replace(was).unwrap_or_default();
+    FEATURES.replace(was_f);
+    let found = r.as_ref().ok().and_then(|shader| {
+        let dxil = &shader.dxil;
+        let at = dxil.windows(4).position(|w| w == b"BC\xC0\xDE")?;
+        written.into_iter().rev().find_map(|(len, hash, m)| {
+            let bc = dxil.get(at..at + len)?;
+            (fnv16(bc) == hash).then_some(Kept(m))
+        })
+    });
+    (r, found)
 }
 
 /// Runs `translate` (which gives a DXIL container) and returns its result with the

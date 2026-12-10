@@ -10,8 +10,15 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
 mod pairs;
-#[cfg(test)]
+#[cfg(any(test, feature = "tune"))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod interp;
+#[cfg(any(test, feature = "tune"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod smt;
+#[cfg(any(test, feature = "tune"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod check_bridge;
 #[cfg(test)]
 pub(crate) mod ll;
 #[cfg(test)]
@@ -127,6 +134,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[derive(Clone)]
 struct Global {
     name: String,
     ty: Ty,
@@ -280,6 +288,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[derive(Clone)]
 struct Func {
     name: String,
     ty: Ty,
@@ -291,13 +300,14 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[derive(Clone)]
 enum MdDef {
     Str(String),
     Value(Ty, V),
     Node(Vec<Option<Md>>),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: FxHashMap<TypeDef, u32>,
@@ -1107,7 +1117,7 @@ impl Module {
     pub fn write(&self) -> Vec<u8> {
         let bytes = self.write_bytes();
         if super::tune::recording() {
-            super::tune::record(&bytes, self.tune_features());
+            super::tune::record(&bytes, self);
         }
         bytes
     }

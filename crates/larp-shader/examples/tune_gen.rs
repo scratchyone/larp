@@ -20,7 +20,7 @@ use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use larp_shader::emit::tune::{Knobs, with_features, with_knobs};
+use larp_shader::emit::tune::{Kept, Knobs, check, with_features, with_knobs, with_module};
 use larp_shader::emit::{HostShader, translate};
 
 /// The opt bits the generator may move (b13's `bitcode::opt::ALL`).
@@ -49,16 +49,41 @@ struct Variant {
     knobs: Knobs,
     shader: HostShader,
     features: Vec<(String, u32)>,
+    module: Option<Kept>,
     ms: f64,
 }
 
 fn run(k: Knobs, c: &[u8]) -> Option<Variant> {
     let t = std::time::Instant::now();
-    let r = std::panic::catch_unwind(|| with_knobs(k, || with_features(|| translate(c))));
+    let r = std::panic::catch_unwind(|| {
+        with_knobs(k, || {
+            let mut features = None;
+            let (r, module) = with_module(|| {
+                let (r, f) = with_features(|| translate(c));
+                features = f;
+                r
+            });
+            (r, features, module)
+        })
+    });
     let ms = t.elapsed().as_secs_f64() * 1e3;
     match r {
-        Ok((Ok(shader), features)) => Some(Variant { knobs: k, shader, features: features.unwrap_or_default(), ms }),
+        Ok((Ok(shader), features, module)) => {
+            Some(Variant { knobs: k, shader, features: features.unwrap_or_default(), module, ms })
+        }
         _ => None,
+    }
+}
+
+/// Whether a value this stage makes must stay bit-identical to what other pipelines'
+/// programs make (positions, depth: Captain's rule, 2026-12-10): "none" for compute and
+/// pixel programs without a depth output; "unchecked" (never kept) for the stages that
+/// make positions and for pixel programs that write depth.
+fn invariant_slice(stage: &str, dxil: &[u8]) -> &'static str {
+    match stage {
+        "cs" => "none",
+        "ps" if !dxil.windows(8).any(|w| w == b"SV_Depth") => "none",
+        _ => "unchecked",
     }
 }
 
@@ -78,6 +103,8 @@ struct Program {
     live_bits: Vec<u32>,
     /// distinct dxil sha -> (first knobs that made it, features, translate ms, all knobs)
     variants: BTreeMap<String, (Knobs, Vec<(String, u32)>, f64, usize)>,
+    /// distinct dxil sha -> (tier, invariant slice, check detail, check ms)
+    checks: BTreeMap<String, (String, &'static str, String, f64)>,
     tried: usize,
     failed: usize,
     other_interface: usize,
@@ -94,10 +121,13 @@ fn search(c: &[u8], hash: &str, random: usize, seed: u64, out: &str) -> Option<P
         reference: sha16(&reference.shader.dxil),
         live_bits: Vec::new(),
         variants: BTreeMap::new(),
+        checks: BTreeMap::new(),
         tried: 0,
         failed: 0,
         other_interface: 0,
     };
+    let ref_module = reference.module.clone();
+    let timeout: u64 = std::env::var("TUNE_SMT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
     let keep = |p: &mut Program, v: Option<Variant>| {
         p.tried += 1;
         let Some(v) = v else {
@@ -109,6 +139,22 @@ fn search(c: &[u8], hash: &str, random: usize, seed: u64, out: &str) -> Option<P
             return None;
         }
         let id = sha16(&v.shader.dxil);
+        if !p.checks.contains_key(&id) {
+            let t = std::time::Instant::now();
+            let slice = invariant_slice(&p.stage, &v.shader.dxil);
+            let (tier, detail) = if id == p.reference {
+                ("Reference".to_string(), String::new())
+            } else {
+                match (&ref_module, &v.module) {
+                    (Some(r), Some(m)) => {
+                        let c = check(r, m, timeout);
+                        (c.tier().to_string(), format!("{:?} {:?} {:?}", c.diff, c.smt[0], c.smt[1]))
+                    }
+                    _ => ("Fallback".to_string(), "module not kept".to_string()),
+                }
+            };
+            p.checks.insert(id.clone(), (tier, slice, detail, t.elapsed().as_secs_f64() * 1e3));
+        }
         let e = p.variants.entry(id.clone()).or_insert_with(|| {
             let path = format!("{out}/dxil/{id}.dxil");
             if !std::path::Path::new(&path).exists() {
@@ -238,7 +284,8 @@ fn main() {
             .iter()
             .filter(|(id, _)| **id != p.reference)
             .map(|(id, (k, ..))| {
-                format!("{{\"id\":\"{id}\",\"knobs\":{},\"tier\":\"Unchecked\",\"invariant_slice\":\"unchecked\"}}", knobs_json(k))
+                let (tier, slice, ..) = &p.checks[id];
+                format!("{{\"id\":\"{id}\",\"knobs\":{},\"tier\":\"{tier}\",\"invariant_slice\":\"{slice}\"}}", knobs_json(k))
             })
             .collect();
         writeln!(
@@ -250,10 +297,12 @@ fn main() {
         )
         .unwrap();
         for (id, (k, feats, ms, n)) in &p.variants {
+            let (tier, slice, detail, check_ms) = &p.checks[id];
+            let detail = detail.replace(['"', '\\', '\n'], "'");
             let fs: Vec<String> = feats.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
             writeln!(
                 f,
-                "{{\"program\":\"{}:{}\",\"id\":\"{id}\",\"ref\":{},\"knobs\":{},\"made_by\":{n},\"translate_ms\":{ms:.1},\"bytes\":{},\"f\":{{{}}}}}",
+                "{{\"program\":\"{}:{}\",\"id\":\"{id}\",\"ref\":{},\"knobs\":{},\"made_by\":{n},\"translate_ms\":{ms:.1},\"tier\":\"{tier}\",\"invariant_slice\":\"{slice}\",\"check_ms\":{check_ms:.0},\"check\":\"{detail}\",\"bytes\":{},\"f\":{{{}}}}}",
                 p.stage, p.hash, *id == p.reference, knobs_json(k),
                 std::fs::metadata(format!("{out}/dxil/{id}.dxil")).map(|m| m.len()).unwrap_or(0),
                 fs.join(",")
