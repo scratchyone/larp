@@ -36,6 +36,10 @@ windows = { workspace = true, features = [
 [features]
 # Host D3D12 pipeline checks (`emit::host`).
 host = ["dep:windows"]
+# The decompiler's door (`emit::decomp_bridge`, `larp-decomp`): a plain-data
+# copy of the lowered module and a way to put rewritten code back, only while
+# a hook is installed on the translating thread.
+decomp = []
 # Debugging switches (emitted-module dumps and the like).
 diagnostics = []
 # DXIL-origin attribution tags (`emit::attrib`), for measurement builds only.

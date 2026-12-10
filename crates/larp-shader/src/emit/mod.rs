@@ -98,7 +98,13 @@
 
 mod alike;
 pub mod attrib;
+#[cfg(feature = "decomp")]
+pub mod bitcode;
+#[cfg(not(feature = "decomp"))]
 mod bitcode;
+/// The decompiler's door into the DXIL module (`larp-decomp`).
+#[cfg(feature = "decomp")]
+pub use bitcode::bridge as decomp_bridge;
 #[cfg(test)]
 mod lane_reach_tests;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).

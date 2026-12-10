@@ -135,6 +135,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
 pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/bitcode/bfe_tests.rs"),
+        include_str!("emit/bitcode/bridge.rs"),
         include_str!("emit/bitcode/bloat_tests.rs"),
         include_str!("emit/bitcode/compiler/differential.rs"),
         include_str!("emit/bitcode/compiler/tests.rs"),
