@@ -18,6 +18,7 @@ fn conform<D: Device>(dev: D, filter: Option<&str>) -> i32 {
     for o in run_all(&h, filter) {
         match o.result {
             Ok(bytes) => println!("{:<24} ok   {} {}", o.name, blake3::hash(&bytes).to_hex(), bytes.len()),
+            Err(e) if format!("{e}").starts_with("skip:") => println!("{:<24} skip {e:#}", o.name),
             Err(e) => { bad += 1; println!("{:<24} FAIL {e:#}", o.name) }
         }
     }
@@ -112,7 +113,7 @@ fn main() {
     };
     let filter = args.get(3).map(String::as_str);
     let code = match (cmd, backend) {
-        ("conform", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, ..Default::default() }) {
+        ("conform", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, title_slots: (64, 16), ..Default::default() }) {
             Ok(d) => conform(d, filter),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
@@ -125,7 +126,7 @@ fn main() {
             Ok(d) => accel(d),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
-        ("tape-record", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, ..Default::default() }) {
+        ("tape-record", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, title_slots: (64, 16), ..Default::default() }) {
             Ok(d) => tape_record(d, filter.unwrap_or("conform.tape")),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
@@ -134,7 +135,7 @@ fn main() {
             Ok(d) => tape_record(d, filter.unwrap_or("conform.tape")),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
-        ("tape-play", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, ..Default::default() }) {
+        ("tape-play", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, title_slots: (64, 16), ..Default::default() }) {
             Ok(d) => tape_play(d, filter.unwrap_or("conform.tape")),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },

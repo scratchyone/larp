@@ -22,6 +22,8 @@ pub mod shaders {
     shader!(CS_IMG, "cs_img");
     shader!(VS_PULL, "vs_pull");
     shader!(PS_COLOR, "ps_color");
+    /// Vulkan only (no DXIL): the title layout.
+    pub const CS_TITLE: ShaderCode<'static> = ShaderCode { dxil: &[], spirv: include_bytes!("../shaders/cs_title.spv") };
 }
 
 /// One check's result: the bytes it read back.
@@ -170,6 +172,7 @@ pub fn checks<D: Device>() -> Vec<Check<D>> {
         ("clear_depth_stencil", clear_depth_stencil::<D>),
         ("resolve_average", resolve_average::<D>),
         ("resolve_cast", resolve_cast::<D>),
+        ("title_layout", title_layout::<D>),
     ]
 }
 
@@ -907,4 +910,61 @@ fn resolve_through<D: Device>(h: &Harness<D>, format: Format, view: Option<Forma
     let out = read_texture(h, &dst, &desc, Layout::CopyDest)?;
     ensure!(out.chunks(4).all(|t| t == [51, 102, 204, 255]), "texels {:?}", &out[..8]);
     Ok(out)
+}
+
+/// The title layout (V1-abi v2): a float and a uint view, a sampler slot, an
+/// embedded static sampler and a UAV slot, read and written by title slot;
+/// results out by pointer. Vulkan only: other backends answer "skip".
+fn title_layout<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let heap = match h.dev.create_descriptor_heap(DescriptorHeapKind::Title, 64) {
+        Ok(heap) => heap,
+        Err(e) => bail!("skip: {e:#}"),
+    };
+    let w = 8u32;
+    let (tf, data) = make_texture(h, w, w, TextureUsage::SAMPLED, Layout::ShaderResource)?;
+    let uwords: Vec<u32> = (0..w * w).map(|i| i.wrapping_mul(0x9e37_79b9) ^ 0x55).collect();
+    let udesc = TextureDesc::d2(Format::R32Uint, w, w, TextureUsage::SAMPLED);
+    let tu = words_texture(h, &udesc, &uwords, Layout::ShaderResource)?;
+    let sdesc = TextureDesc::d2(Format::Rgba8Unorm, w, w, TextureUsage::SAMPLED | TextureUsage::STORAGE);
+    let ts = h.dev.create_texture(&sdesc, Placement::Committed)?;
+    h.dev.write_descriptor(&heap, 5, View::SampledTexture(TextureView::all(&tf)));
+    h.dev.write_descriptor(&heap, 6, View::SampledTexture(TextureView::all(&tu)));
+    h.dev.write_descriptor(&heap, 9, View::SampledTexture(TextureView::all(&ts)));
+    h.dev.write_descriptor(&heap, 3, View::Sampler(SamplerDesc { filter: Filter::Point, address: AddressMode::Clamp }));
+    let p = h.dev.create_title_compute_pipeline(
+        &ComputeDesc { code: shaders::CS_TITLE, subgroup: None, label: "cs_title" },
+        &[SamplerDesc { filter: Filter::Point, address: AddressMode::Wrap }],
+    )?;
+    let size = (w * w * 64) as u64;
+    let out = h.device_buffer(size, BufferUsage::STORAGE)?;
+    let rb = h.readback(size)?;
+    let a = h.dev.device_address(&out);
+    h.run(QueueKind::Graphics, |l| {
+        l.barriers(&[], &[], &[tex_barrier::<D>(&ts, Layout::Undefined, Layout::UnorderedAccess)]);
+        l.set_pipeline(&p);
+        l.set_title_heap(&heap);
+        l.push(0, &[a as u32, (a >> 32) as u32, 5, 6, 9, 3, w]);
+        l.dispatch(1, 1, 1);
+        l.barriers(&[uav_flush::<D>()], &[], &[]);
+        l.copy_buffer(&out, 0, &rb, 0, size);
+    })?;
+    let got = h.read(&rb, size as usize);
+    let f = words(&got);
+    for i in 0..(w * w) as usize {
+        let t = &f[i * 16..i * 16 + 16];
+        for c in 0..4 {
+            let want = data[i * 4 + c] as f32 / 255.0;
+            ensure!((f32::from_bits(t[c]) - want).abs() < 1e-6, "texel {i}.{c}: load {}", f32::from_bits(t[c]));
+            ensure!(t[8 + c] == t[c] && t[12 + c] == t[c], "texel {i}.{c}: sampled {:#x}/{:#x} != load {:#x}", t[8 + c], t[12 + c], t[c]);
+        }
+        ensure!(t[4] == uwords[i], "texel {i}: uint {:#x} want {:#x}", t[4], uwords[i]);
+    }
+    let stored = read_texture(h, &ts, &sdesc, Layout::UnorderedAccess)?;
+    for i in 0..(w * w) as usize {
+        let want = [data[i * 4 + 3], data[i * 4 + 2], data[i * 4 + 1], data[i * 4]];
+        ensure!(stored[i * 4..i * 4 + 4] == want, "uav texel {i} = {:?}", &stored[i * 4..i * 4 + 4]);
+    }
+    let mut all = got;
+    all.extend(stored);
+    Ok(all)
 }
