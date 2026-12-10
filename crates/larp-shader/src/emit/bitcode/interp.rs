@@ -192,7 +192,14 @@ pub(crate) struct Thread {
     /// A first-lane read (`waveReadLaneFirst`) gives the thread's own value,
     /// as it does of a value every lane of the wave holds alike.
     pub own_first_lane: bool,
+    /// With [`run_group_as`]: the group runs as host waves of this many
+    /// threads (aligned runs of the index), and a first-lane read gives the
+    /// value of the first thread of the wave to make that read (that run of it); 0: off.
+    pub wave: u32,
 }
+
+/// Where [`Thread::wave`]'s first-lane reads keep their values (a handle no view has).
+const FIRST_LANES: u64 = 0x0f15_0000_0000_0000;
 
 /// The handle of the user-data buffer while a [`Thread`] runs.
 const USER_TABLE: u64 = 0x05e7_0000_0000_0000;
@@ -201,6 +208,8 @@ struct Machine<'a> {
     m: &'a Module,
     /// The compute thread [`run_thread`] runs as.
     coarse_thread: Option<Thread>,
+    /// Each first-lane read's runs so far ([`Thread::wave`]).
+    first_reads: HashMap<u32, u64>,
     seed: u64,
     vals: Vec<Option<Val>>,
     mem: HashMap<(u64, u64), u64>,
@@ -674,6 +683,13 @@ impl Machine<'_> {
         let [x, y, _] = t.threads;
         match short {
             _ if t.own_first_lane && short.starts_with("waveReadLaneFirst.") => return self.get(args[1]),
+            _ if t.wave > 0 && short.starts_with("waveReadLaneFirst.") => {
+                let x = self.get(args[1]).s();
+                let n = self.first_reads.entry(self.at).or_insert(0);
+                let key = (FIRST_LANES | u64::from(t.flat / t.wave), u64::from(self.at) << 32 | *n);
+                *n += 1;
+                return Val::S(*self.mem.entry(key).or_insert(x));
+            }
             "loadInput.i32" if t.vertex.is_some() => return Val::S(u64::from(t.vertex.unwrap_or(0))),
             "groupId.i32" => return Val::S(u64::from(t.group[arg(self, 1) as usize])),
             "flattenedThreadIdInGroup.i32" => return Val::S(u64::from(t.flat)),
@@ -1118,6 +1134,7 @@ impl<'a> Machine<'a> {
             effects: m.funcs.iter().map(effect).collect(),
             thread,
             coarse_thread: None,
+            first_reads: HashMap::new(),
             b: 0,
             from: usize::MAX,
             k: 0,

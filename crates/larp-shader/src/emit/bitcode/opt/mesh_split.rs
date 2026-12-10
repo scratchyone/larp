@@ -23,7 +23,7 @@
 //! thread's: no wave operation, no groupshared memory, and no memory a
 //! thread of the draw writes. Anything else is refused, with the reason.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::super::{Attr, Bin, Module, Op, Term, V, for_each_operand, map_operands, pred};
 use super::{Effect, effect};
@@ -358,18 +358,36 @@ impl Module {
                 _ => None,
             })
             .collect();
-        let mut alike = self.group_uniform(&firsts.iter().map(|f| f.1).collect::<Vec<_>>());
-        for (k, &(_, x)) in firsts.iter().enumerate() {
-            if !alike[k] {
-                alike[k] = self.alike_in_waves(x, &roles, lanes, wave);
+        let alike = self.group_uniform(&firsts.iter().map(|f| f.1).collect::<Vec<_>>());
+        let mut first_of: std::collections::HashMap<u32, V> = std::collections::HashMap::new();
+        // First-lane reads of values to take at the run's first thread.
+        let mut at_first: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+        for (k, &(i, x)) in firsts.iter().enumerate() {
+            if alike[k] {
+                first_of.insert(i, x);
+                continue;
+            }
+            let Some(leaves) = self.alike_in_waves(x, &roles, lanes, wave) else { continue };
+            if leaves.is_empty() {
+                first_of.insert(i, x);
+                continue;
+            }
+            // Every thread of a run comes to the read together: each branch
+            // it depends on goes the same way in the run.
+            let b = block_of[i as usize];
+            let together = deps[b].iter().all(|&a| match self.blocks[a].term {
+                Some(Term::CondBr(c, ..)) => {
+                    self.group_uniform(&[c])[0] || self.alike_in_waves(c, &roles, lanes, wave).is_some_and(|l| l.is_empty())
+                }
+                _ => true,
+            });
+            if together {
+                first_of.insert(i, x);
+                at_first.insert(i, leaves);
+            } else {
+                debug_split(|| format!("first-lane read {i}: the threads of a run may come apart"));
             }
         }
-        let first_of: std::collections::HashMap<u32, V> = firsts
-            .iter()
-            .zip(&alike)
-            .filter(|(_, a)| **a)
-            .map(|(f, _)| *f)
-            .collect();
         let mut need = vec![false; n];
         let mut branch = vec![false; nb];
         let mut work: Vec<u32> = outputs.clone();
@@ -508,6 +526,14 @@ impl Module {
                 }
             }
         }
+        let mut first_of = first_of;
+        for (&i, leaves) in &at_first {
+            if need[i as usize] {
+                let x = first_of[&i];
+                let at = self.take_at_first(i, x, leaves, &roles, wave)?;
+                first_of.insert(i, at);
+            }
+        }
         let firsts: Vec<(V, V)> = first_of
             .iter()
             .filter(|(i, _)| need[**i as usize])
@@ -586,10 +612,14 @@ impl Module {
     /// and of values of the thread's index alone that are the same for every
     /// thread of such a run (each of those checked for every index below
     /// `lanes`). A first-lane read of such a value in such a run is the value.
-    fn alike_in_waves(&self, x: V, roles: &[Role], lanes: u32, wave: u32) -> bool {
+    /// The values of the index alone that differ in a run (none: `x` is alike
+    /// in each run), each to be taken at the run's first thread: what a
+    /// first-lane read gives where every thread of the run comes together.
+    fn alike_in_waves(&self, x: V, roles: &[Role], lanes: u32, wave: u32) -> Option<Vec<u32>> {
         if wave == 0 || !wave.is_power_of_two() {
-            return false;
+            return None;
         }
+        let mut leaves = Vec::new();
         // The values `x` is made of, up to those of the group or of the index alone.
         let mut nodes: Vec<u32> = Vec::new();
         let mut seen: HashSet<u32> = HashSet::new();
@@ -661,17 +691,17 @@ impl Module {
                     }
                 });
                 if !same {
-                    debug_split(|| format!("not alike in waves: {i} {:?}", self.insts[i as usize].op));
-                    return false;
+                    // the value of the run's first thread, where every thread of the run comes
+                    leaves.push(i);
                 }
                 continue;
             }
             if let Op::Phi(inc) = &self.insts[i as usize].op {
-                let Some(&b) = block_of.get(&i) else { return false };
+                let Some(&b) = block_of.get(&i) else { return None };
                 let top = idom[b];
                 if top == usize::MAX {
                     debug_split(|| format!("join {i} with no dominator"));
-                    return false;
+                    return None;
                 }
                 let mut region: HashSet<usize> = HashSet::new();
                 let mut walk = vec![b];
@@ -679,7 +709,7 @@ impl Module {
                     for &p in &preds[y] {
                         if p == b {
                             debug_split(|| format!("join {i} in a loop (block {b})"));
-                            return false;
+                            return None;
                         }
                         if region.insert(p) && p != top {
                             walk.push(p);
@@ -727,11 +757,129 @@ impl Module {
                     };
                     format!("not alike in waves at {i} {name} {:?}", self.insts[i as usize].op)
                 });
-                return false;
+                return None;
             }
             for_each_operand(&self.insts[i as usize].op, |o| stack.push(o));
         }
-        true
+        Some(leaves)
+    }
+
+    /// `x` as the first thread of the thread's run of `wave` threads makes it
+    /// (`leaves`: the values of the thread's index alone that differ in a run,
+    /// [`Self::alike_in_waves`]): made again right before the first-lane read
+    /// `read`, each of `leaves` of the index of the run's first thread.
+    fn take_at_first(&mut self, read: u32, x: V, leaves: &[u32], roles: &[Role], wave: u32) -> Result<V, &'static str> {
+        let b = (0..self.blocks.len())
+            .find(|&b| self.blocks[b].body.contains(&read))
+            .ok_or("a first-lane read in no block")?;
+        let leaf: HashSet<u32> = leaves.iter().copied().collect();
+        // What depends on a leaf, from `x` down.
+        fn on_leaf(m: &Module, v: V, leaf: &HashSet<u32>, memo: &mut HashMap<u32, bool>) -> bool {
+            let V::Inst(i) = v else { return false };
+            if leaf.contains(&i) {
+                return true;
+            }
+            if let Some(&r) = memo.get(&i) {
+                return r;
+            }
+            memo.insert(i, false);
+            let mut r = false;
+            if !matches!(m.insts[i as usize].op, Op::Phi(_)) {
+                for_each_operand(&m.insts[i as usize].op, |o| r |= on_leaf(m, o, leaf, memo));
+            }
+            memo.insert(i, r);
+            r
+        }
+        let mut memo = HashMap::new();
+        if !on_leaf(self, x, &leaf, &mut memo) {
+            return Ok(x);
+        }
+        let flat = {
+            let mut found = None;
+            let mut stack: Vec<V> = leaves.iter().map(|&l| V::Inst(l)).collect();
+            let mut seen = HashSet::new();
+            while let Some(v) = stack.pop() {
+                let V::Inst(i) = v else { continue };
+                if !seen.insert(i) {
+                    continue;
+                }
+                if self.is_flat(roles, v) {
+                    found = Some(v);
+                    break;
+                }
+                for_each_operand(&self.insts[i as usize].op, |o| stack.push(o));
+            }
+            found.ok_or("a value of the index without the index")?
+        };
+        let pos = self.blocks[b].body.iter().position(|&k| k == read).expect("in its block");
+        let n = self.blocks[b].body.len();
+        let mut made: HashMap<u32, V> = HashMap::new();
+        let mut failed = false;
+        let first = self.at(b, pos, |m, b| {
+            let k = m.i32(!(wave - 1));
+            let first = m.bin(b, Bin::And, flat, k);
+            // Values of the index alone: of the first thread's index.
+            fn again(
+                m: &mut Module,
+                b: usize,
+                v: V,
+                flat: V,
+                first: V,
+                roles: &[Role],
+                in_leaf: bool,
+                leaf: &HashSet<u32>,
+                memo: &HashMap<u32, bool>,
+                made: &mut HashMap<u32, V>,
+                failed: &mut bool,
+            ) -> V {
+                let V::Inst(i) = v else { return v };
+                if v == flat || (in_leaf && m.is_flat(roles, v)) {
+                    return first;
+                }
+                let in_leaf = in_leaf || leaf.contains(&i);
+                if !in_leaf && !memo.get(&i).copied().unwrap_or(false) {
+                    return v;
+                }
+                if let Some(&w) = made.get(&i) {
+                    return w;
+                }
+                let mut op = m.insts[i as usize].op.clone();
+                if let Op::Call(f, args) = &op
+                    && m.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst.")
+                {
+                    // the first thread's own value
+                    let y = args[1];
+                    let w = again(m, b, y, flat, first, roles, in_leaf, leaf, memo, made, failed);
+                    made.insert(i, w);
+                    return w;
+                }
+                if matches!(op, Op::Phi(_)) {
+                    *failed = true;
+                    return v;
+                }
+                let mut ops = Vec::new();
+                for_each_operand(&op, |o| ops.push(o));
+                let new: Vec<V> = ops
+                    .into_iter()
+                    .map(|o| again(m, b, o, flat, first, roles, in_leaf, leaf, memo, made, failed))
+                    .collect();
+                let mut k = 0;
+                map_operands(&mut op, |o| {
+                    *o = new[k];
+                    k += 1;
+                });
+                let ty = m.insts[i as usize].ty;
+                let w = m.push(b, ty, op);
+                made.insert(i, w);
+                w
+            }
+            again(m, b, x, flat, first, roles, false, &leaf, &memo, &mut made, &mut failed)
+        });
+        let _ = n;
+        if failed {
+            return Err("a first-lane read of a join of the thread's index");
+        }
+        Ok(first)
     }
 
     /// Whether instruction `i` reads nothing but its operands (no memory, no

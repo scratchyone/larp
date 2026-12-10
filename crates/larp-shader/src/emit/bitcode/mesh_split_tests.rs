@@ -32,7 +32,8 @@ struct Shape {
     /// alike), and a primitive's dword too (one no vertex needs).
     console_order: bool,
     /// (With `console_order`.) The vertex count's first-lane read is of a
-    /// value of the thread's lane within its wave (not alike in the wave).
+    /// value of the thread's lane within its wave (not alike in the wave: the
+    /// vertex program takes it at the wave's first thread).
     lane_first: bool,
 }
 
@@ -175,7 +176,8 @@ fn template(s: Shape) -> (Module, MeshCounts) {
         let (k32, k5, k3c) = (m.i32(32), m.i32(5), m.i32(3));
         let lane = m.bin(vtop, Bin::And, flat, k63);
         let part = if s.lane_first {
-            m.bin(vtop, Bin::And, flat, k1)
+            let k31 = m.i32(31);
+            m.bin(vtop, Bin::And, flat, k31)
         } else {
             let high = m.cmp(vtop, pred::IUGE, lane, k32);
             m.select(vtop, high, k5, k3c)
@@ -300,6 +302,8 @@ struct Runs {
     lanes: u32,
     max_prims: u32,
     uniform: bool,
+    /// The host's waves ([`Thread::wave`]; 0: each first-lane read as `uniform` says).
+    wave: u32,
 }
 
 impl Runs {
@@ -310,6 +314,7 @@ impl Runs {
             threads: [self.lanes, 1, 1],
             vertex,
             own_first_lane: self.uniform,
+            wave: if vertex.is_some() { 0 } else { self.wave },
             ..Default::default()
         }
     }
@@ -445,7 +450,8 @@ fn check_split(ms: &Module, reference: &[&Module], passes: u64, seeds: u64, grou
     check_split_as(ms, reference, passes, seeds, groups, narrow, false)
 }
 
-/// [`check_split`], first-lane reads giving the thread's own value when `uniform`.
+/// [`check_split`], first-lane reads giving the value of the first thread of
+/// the host wave of 32 to make them when `uniform`.
 fn check_split_as(
     ms: &Module,
     reference: &[&Module],
@@ -470,7 +476,7 @@ fn check_split_as(
         let _ = m.write();
     }
     let meshes: Vec<&Module> = std::iter::once(ms).chain(reference.iter().copied()).collect();
-    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform };
+    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform: false, wave: if uniform { 32 } else { 0 } };
     check_stages(&meshes, &cs, &vs, runs, seeds, groups)
 }
 
@@ -523,6 +529,19 @@ fn a_program_in_the_consoles_order_splits_the_same() {
 }
 
 #[test]
+fn a_first_lane_read_of_the_lane_is_the_first_threads_value() {
+    let (ms, plan) = template(Shape { console_order: true, lane_first: true, ..Shape::default() });
+    let mut counted = ms.clone();
+    assert!(counted.exact_mesh_counts(&plan, LANES, MAX_PRIMS).is_some());
+    for (a, b) in [(&ms, &counted), (&counted, &ms)] {
+        for passes in [0, super::opt::MODULE] {
+            let (p, v) = check_split_as(a, &[b], passes, 32, 2, !0, true);
+            assert!(p > 500 && v > 500, "too little checked: {p} primitives, {v} vertices");
+        }
+    }
+}
+
+#[test]
 fn small_values_take_every_branch_both_ways() {
     let (ms, plan) = template(Shape::default());
     let mut counted = ms.clone();
@@ -551,11 +570,6 @@ fn programs_that_do_not_split_are_refused_with_why() {
     assert_eq!(other.0, Some("a vertex written by another thread"));
     let prim = refused(Shape { prim_out: true, ..Shape::default() });
     assert_eq!(prim, (Some("a per-primitive output"), Some("a per-primitive output")));
-    let lane = refused(Shape { console_order: true, lane_first: true, ..Shape::default() });
-    assert_eq!(
-        lane.0,
-        Some("the vertex part reads the first lane of a value not shown alike in the group")
-    );
     let uav = refused(Shape { uav: true, ..Shape::default() });
     assert_eq!(
         uav,
@@ -568,8 +582,8 @@ fn programs_that_do_not_split_are_refused_with_why() {
 /// `translate` and `translate_mesh_split` made), checked as above for
 /// `LARP_SPLIT_SEEDS` (8) seeds of `LARP_SPLIT_GROUPS` (2) groups of 128
 /// threads and 128 primitive slots, made-up values cut to
-/// `LARP_SPLIT_NARROW` (0xFFFF), first-lane reads giving the thread's own
-/// value (the mesh program's clean-up reads values every lane holds alike so).
+/// `LARP_SPLIT_NARROW` (0xFFFF), the group run as host waves of 32 threads
+/// (a first-lane read gives the value of the wave's first thread to make it).
 #[test]
 #[ignore]
 fn translations_split_into_the_same_primitives_and_vertices() {
@@ -588,7 +602,7 @@ fn translations_split_into_the_same_primitives_and_vertices() {
         let text = std::fs::read_to_string(std::path::Path::new(&dir).join(format!("{n}.{stage}.ll"))).unwrap();
         super::ll::read(&text).unwrap()
     };
-    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform: true };
+    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform: false, wave: 32 };
     let mut checked = 0;
     for n in &names {
         let (ms, cs, vs) = (read(n, "ms"), read(n, "cs"), read(n, "vs"));
