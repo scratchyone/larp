@@ -11,8 +11,15 @@
 //! with it, and the stage goes on after it: zones end in the order they
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
+//!
+//! In every build, the stages of `Host::submit` are also timed on the CPU
+//! ([`stages_line`]): one clock read at each stage change, summed per stage,
+//! so the frame line says where the layer's preparing goes (the card's idle
+//! time "waiting on the layer" is that preparing while the queue is drained).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
@@ -84,6 +91,97 @@ pub(crate) enum Kind {
     Host,
 }
 
+/// The stages of `Host::submit` that [`stages_line`] times, in its order.
+const STAGES: [(Place, &str); 17] = [
+    (Place::Sweep, "sweep"),
+    (Place::Lock, "lock"),
+    (Place::Plan, "plan"),
+    (Place::Blocked, "blocked"),
+    (Place::Begin, "begin"),
+    (Place::AskOnce, "write-watch asking"),
+    (Place::Steps, "steps"),
+    (Place::Preludes, "preludes"),
+    (Place::Flush, "flush"),
+    (Place::Snapshots, "snapshots"),
+    (Place::PiecesSend, "pieces send"),
+    (Place::TextureSend, "texture send"),
+    (Place::SmallSend, "small send"),
+    (Place::CardBefore, "card before"),
+    (Place::Execute, "execute"),
+    (Place::After, "after"),
+    (Place::Sync, "sync"),
+];
+
+impl Place {
+    /// Its index in [`STAGES`]; None for a place outside `Host::submit`.
+    fn stage(self) -> Option<usize> {
+        Some(match self {
+            Place::Sweep => 0,
+            Place::Lock => 1,
+            Place::Plan => 2,
+            Place::Blocked => 3,
+            Place::Begin => 4,
+            Place::AskOnce => 5,
+            Place::Steps => 6,
+            Place::Preludes => 7,
+            Place::Flush => 8,
+            Place::Snapshots => 9,
+            Place::PiecesSend => 10,
+            Place::TextureSend => 11,
+            Place::SmallSend => 12,
+            Place::CardBefore => 13,
+            Place::Execute => 14,
+            Place::After => 15,
+            Place::Sync => 16,
+            _ => return None,
+        })
+    }
+}
+
+/// Microseconds spent in each of [`STAGES`] since the last [`stages_line`].
+static STAGE_US: [AtomicU64; STAGES.len()] = [const { AtomicU64::new(0) }; STAGES.len()];
+
+/// Adds the time since `since` to stage `stage` ([`STAGE_US`]).
+fn charge(stage: usize, since: Instant, now: Instant) {
+    STAGE_US[stage].fetch_add(now.saturating_duration_since(since).as_micros() as u64, Ordering::Relaxed);
+}
+
+thread_local! {
+    /// The timed stage this thread is in and since when ([`STAGE_US`]).
+    static TIMED: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
+}
+
+/// The frame line's continuation on the layer's preparing: each stage of a
+/// submission ([`STAGES`]) in ms a frame over `frames` frames, the largest
+/// first, those under 0.05 ms left out. Takes the sums. None with nothing
+/// timed.
+pub(crate) fn stages_line(frames: f64) -> Option<String> {
+    let us = STAGE_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    stages_text(us, frames)
+}
+
+/// [`stages_line`]'s words for the sums `us`.
+fn stages_text(us: [u64; STAGES.len()], frames: f64) -> Option<String> {
+    let frames = frames.max(1.0);
+    let total: u64 = us.iter().sum();
+    if total == 0 {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..STAGES.len()).collect();
+    order.sort_by(|&a, &b| us[b].cmp(&us[a]).then(a.cmp(&b)));
+    let parts: Vec<String> = order
+        .into_iter()
+        .map(|i| (STAGES[i].1, us[i] as f64 / 1000.0 / frames))
+        .filter(|&(_, ms)| ms >= 0.05)
+        .map(|(name, ms)| format!("{name} {ms:.2}"))
+        .collect();
+    Some(format!(
+        "  the layer's submissions on the CPU, {:.2} ms a frame, by stage: {}",
+        total as f64 / 1000.0 / frames,
+        if parts.is_empty() { "each under 0.05".to_owned() } else { parts.join(", ") }
+    ))
+}
+
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
@@ -129,30 +227,49 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// For a submission: the timed stage it interrupted ([`TIMED`]).
+    timed: Option<Option<(usize, Instant)>>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed: None };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed: None }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let now = Instant::now();
+    let timed = TIMED.with(|t| t.replace(Some((STAGES_LOCK, now))));
+    if let Some((stage, since)) = timed {
+        charge(stage, since, now);
+    }
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed: Some(timed) };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed: Some(timed) }
 }
+
+/// [`Place::Lock`]'s index in [`STAGES`]: a submission's first stage.
+const STAGES_LOCK: usize = 1;
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        // A submission's last stage ends; the one it interrupted goes on
+        // from now (the submission's time is not counted twice).
+        if let Some(outer) = self.timed.take() {
+            let now = Instant::now();
+            let ended = TIMED.with(|t| t.replace(outer.map(|(stage, _)| (stage, now))));
+            if let Some((stage, since)) = ended {
+                charge(stage, since, now);
+            }
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +284,16 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    // (Outside a submission, nothing is timed.)
+    if let Some(next) = place.stage() {
+        TIMED.with(|t| {
+            if let Some((stage, since)) = t.get() {
+                let now = Instant::now();
+                charge(stage, since, now);
+                t.set(Some((next, now)));
+            }
+        });
+    }
     if !larp_tracy::ON {
         return;
     }
@@ -192,4 +319,59 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stages_text_lists_the_largest_first_and_leaves_out_the_small() {
+        let mut us = [0u64; STAGES.len()];
+        us[6] = 60_000; // steps: 2.00 ms over 30 frames
+        us[9] = 24_000; // snapshots: 0.80
+        us[1] = 1_000; // lock: 0.03, left out
+        let text = stages_text(us, 30.0).unwrap();
+        assert_eq!(
+            text,
+            "  the layer's submissions on the CPU, 2.83 ms a frame, by stage: steps 2.00, snapshots 0.80"
+        );
+        assert_eq!(stages_text([0; STAGES.len()], 30.0), None);
+    }
+
+    #[test]
+    fn every_stage_has_its_index_and_no_other_place_does() {
+        for (i, &(place, _)) in STAGES.iter().enumerate() {
+            assert_eq!(place.stage(), Some(i));
+        }
+        assert_eq!(STAGES[STAGES_LOCK].1, "lock");
+        for place in [Place::Queue, Place::Join, Place::Most, Place::Land, Place::Release, Place::Present] {
+            assert_eq!(place.stage(), None);
+        }
+    }
+
+    #[test]
+    fn a_submission_charges_its_stages_and_resumes_the_one_it_interrupted() {
+        // Thread-local timing; the sums are shared, so only growth is checked.
+        let before = STAGE_US.each_ref().map(|c| c.load(Ordering::Relaxed));
+        {
+            let _outer = submission();
+            to(Place::Steps);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            {
+                let _inner = submission();
+                to(Place::Execute);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(TIMED.with(|t| t.get()).map(|(s, _)| s), Some(6));
+            to(Place::Queue);
+            assert_eq!(TIMED.with(|t| t.get()).map(|(s, _)| s), Some(6));
+        }
+        assert_eq!(TIMED.with(|t| t.get()), None);
+        let after = STAGE_US.each_ref().map(|c| c.load(Ordering::Relaxed));
+        assert!(after[6] - before[6] >= 3_000);
+        assert!(after[14] - before[14] >= 2_000);
+        to(Place::Steps);
+        assert_eq!(TIMED.with(|t| t.get()), None);
+    }
 }
