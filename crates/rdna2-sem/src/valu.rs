@@ -631,6 +631,7 @@ fn generic<B: Reading>(w: &mut Wave<B>, it: &Inst, exec: &B) -> Result<(), Unsup
             op.src.len()
         ));
     }
+    let align = it.vop3 && matches!(name, "v_alignbit_b32" | "v_alignbyte_b32");
     let dpp_src = if v.dpp.is_some() && dpp_on_src1(name) {
         1
     } else {
@@ -649,7 +650,15 @@ fn generic<B: Reading>(w: &mut Wave<B>, it: &Inst, exec: &B) -> Result<(), Unsup
         let mut vals = Vec::with_capacity(srcs.len());
         for (i, (o, &t)) in srcs.iter().zip(op.src).enumerate() {
             let dd = if i == dpp_src { d } else { None };
-            vals.push(source(w, it, o, i, t, l, op.float_mods, dd)?);
+            let x = source(w, it, o, i, t, l, op.float_mods, dd)?;
+            // v_alignbit/alignbyte: op_sel[1:0] name the byte of S2 that holds the
+            // shift (AnyPS5 Vop3AlignOpSel, gfx1035).
+            let x = if align && i == 2 {
+                x.lshri(8 * (v.opsel & 3) as u32).andi(0xff)
+            } else {
+                x
+            };
+            vals.push(x);
         }
         outs.push((B::lane_fn(op))(&LaneIn {
             mode: w.mode.clone(),
@@ -706,6 +715,9 @@ fn generic<B: Reading>(w: &mut Wave<B>, it: &Inst, exec: &B) -> Result<(), Unsup
         }
         let old = w.v(r, l as u32)?;
         let x = match &v.sdwa {
+            // op_sel[3] on the align ops: the low 16 result bits go to the high half,
+            // the low half is 0 (gfx1035).
+            None if align && v.opsel >> 3 & 1 == 1 => x.extract(15, 0).concat(&B::zero(16)),
             Some(s) => sdwa_dst(&x.resize(32), &old, s)?,
             None if x.width() == 16 => {
                 if it.vop3 && v.opsel >> 3 & 1 == 1 {
@@ -744,7 +756,16 @@ fn fma_mix<B: Reading>(
     for l in 0..w.lanes {
         let mut vals = Vec::with_capacity(5);
         for o in &v.src {
-            vals.push(raw(w, it, o, Ty::B32, l, 0)?);
+            // An inline float constant on an f16 source (op_sel_hi[i]) reads as
+            // its f16 value (Leonida's gfx1036 measurements); on an f32 source, f32.
+            let i = vals.len();
+            let x = match o {
+                Operand::Const(c @ 240..=248) if v.opsel_hi >> i & 1 == 1 => {
+                    B::lit(32, inline_const(*c, 16, LitKind::Float).unwrap())
+                }
+                _ => raw(w, it, o, Ty::B32, l, 0)?,
+            };
+            vals.push(x);
         }
         vals.push(B::lit(16, ctl));
         if op.src.len() == 5 {
