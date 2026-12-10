@@ -83,6 +83,9 @@ impl EmitHook {
             return;
         }
         let reference = br.reached_insts();
+        let diff = std::env::var_os("EMIT_DIFF").is_some();
+        let seeds = 0..4u64;
+        let ref_runs: Vec<_> = if diff { seeds.clone().map(|k| br.record(k, 200_000, u64::MAX)).collect() } else { Vec::new() };
         let f = std::mem::replace(&mut self.func, Function::new(false));
         let opt = self.opt;
         let mut splice;
@@ -95,6 +98,16 @@ impl EmitHook {
         };
         let r = emit(&f, br, env).map(|e| {
             let emitted = br.reached_insts();
+            if diff {
+                for (k, r) in seeds.clone().zip(&ref_runs) {
+                    let c = br.record(k, 200_000, u64::MAX);
+                    if c.effects != r.effects || c.finished != r.finished {
+                        let at = c.effects.iter().zip(&r.effects).position(|(a, b)| a != b).unwrap_or(c.effects.len().min(r.effects.len()));
+                        eprintln!("DIFF emitted seed {k}: effects {} vs {} first differing #{at}: cand {:?} ref {:?}", c.effects.len(), r.effects.len(), c.effects.get(at), r.effects.get(at));
+                        break;
+                    }
+                }
+            }
             let mut refused = None;
             if let Some(mode) = opt {
                 let snap = br.snapshot();
@@ -106,6 +119,15 @@ impl EmitHook {
                 }
                 if refused.is_some() {
                     br.replace_code(snap.insts, snap.blocks);
+                }
+            }
+            if diff {
+                for (k, r) in seeds.clone().zip(&ref_runs) {
+                    let c = br.record(k, 200_000, u64::MAX);
+                    if c.effects != r.effects || c.finished != r.finished {
+                        eprintln!("DIFF after midir seed {k}");
+                        break;
+                    }
                 }
             }
             let verified = br.verify();
