@@ -540,6 +540,7 @@ impl FallbackIndex {
         if !self.is_dirty() {
             return;
         }
+        let _flushing = crate::gpuprof::retro::Flushing::begin();
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !self.is_dirty() {
             return;
