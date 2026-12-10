@@ -669,7 +669,16 @@ fn write_loop(folder: &Path, receive: &std::sync::mpsc::Receiver<Job>) -> std::i
     let mut sampled: HashMap<u64, (String, Vec<(Option<u64>, Option<u64>)>)> = HashMap::new();
     let started = std::time::Instant::now();
     let h = |x: Option<u64>| x.map_or_else(|| "?".to_owned(), |x| format!("{x:016x}"));
+    let mut flushed = std::time::Instant::now();
     while let Ok(job) = receive.recv() {
+        // Kept on disk as it goes: a title that exits before the close
+        // loses at most a second of it.
+        if flushed.elapsed().as_secs() >= 1 {
+            for f in [&mut execs_out, &mut blobs, &mut blob_index, &mut card_out] {
+                f.flush()?;
+            }
+            flushed = std::time::Instant::now();
+        }
         match job {
             Job::Blob(hash, bytes) => {
                 blobs.write_all(&bytes)?;
