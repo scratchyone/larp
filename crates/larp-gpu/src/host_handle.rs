@@ -27,7 +27,7 @@ impl Backend {
     /// `LARP_BACKEND=vulkan` in a build with the `vulkan` feature; D3D12 otherwise.
     pub fn from_env() -> Self {
         #[cfg(feature = "vulkan")]
-        if larp_rhi::BackendKind::from_env() == larp_rhi::BackendKind::Vulkan {
+        if matches!(larp_core::switch::word("LARP_BACKEND", &["vulkan", "vk"]), Some(_)) {
             return Backend::Vulkan;
         }
         Backend::D3d12
@@ -53,6 +53,21 @@ pub fn backend() -> Backend {
 /// Fixes the backend. Called once, where the host device is made.
 pub fn set_backend(b: Backend) {
     let _ = BACKEND.set(b);
+}
+
+#[cfg(feature = "vulkan")]
+static VK_DEVICE: std::sync::OnceLock<std::sync::Arc<larp_rhi::vk::VkDevice>> = std::sync::OnceLock::new();
+
+/// Registers the Vulkan host device; called once by whoever makes it.
+#[cfg(feature = "vulkan")]
+pub fn set_vk_device(d: std::sync::Arc<larp_rhi::vk::VkDevice>) {
+    let _ = VK_DEVICE.set(d);
+}
+
+/// The Vulkan host device: `None` on D3D12 (or before it is made).
+#[cfg(feature = "vulkan")]
+pub fn vk_device() -> Option<&'static std::sync::Arc<larp_rhi::vk::VkDevice>> {
+    VK_DEVICE.get()
 }
 
 macro_rules! host_object {
