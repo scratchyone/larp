@@ -20,6 +20,8 @@ pub struct Options {
     /// the window submits from their last reset), no frame's work; at it the
     /// card's state and the fences' values are put back.
     pub trim: bool,
+    /// Which window of a multi-window capture a trimmed play starts at.
+    pub window: u32,
 }
 
 /// What a play did.
@@ -207,10 +209,11 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
     commit_on_touch();
     *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Report::default());
     FRAMES.store(0, Ordering::Relaxed);
-    let skip = if options.trim { trim_plan(&records)? } else { Skip::default() };
+    let skip = if options.trim { trim_plan(&records, options.window)? } else { Skip::default() };
     let mut pending: HashMap<u32, VecDeque<(usize, usize)>> = HashMap::new();
     let mut memory_bytes = 0u64;
     let mut side_buffers = super::side::Buffers::default();
+    let mut fences: Vec<(u64, u64)> = Vec::new();
     let (mut calls, mut count) = (0u64, 0u64);
     let mut kinds: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for r in &records {
@@ -272,16 +275,30 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                 }
                 s if s == Ev::Fence as u16 && options.trim => {
                     let (run, value): (u64, u64) = (rd.v(), rd.v());
-                    match super::object(run) {
-                        Some(f) if !f.is_null() => crate::fence::set(f, value),
-                        _ => note("a fence of the window the player has not made"),
+                    fences.push((run, value));
+                }
+                s if s == Ev::WindowEnd as u16 && options.trim => {
+                    let index: u32 = rd.v();
+                    if index == options.window {
+                        break;
                     }
                 }
                 s if s == Ev::Window as u16 && options.trim => {
                     let frame: u64 = rd.v();
+                    let index: u32 = if rd.left().len() >= 4 { rd.v() } else { 0 };
+                    if index != options.window {
+                        fences.clear();
+                        continue;
+                    }
+                    for (run, value) in fences.drain(..) {
+                        match super::object(run) {
+                            Some(f) if !f.is_null() => crate::fence::set(f, value),
+                            _ => note("a fence of the window the player has not made"),
+                        }
+                    }
                     FRAMES.store(frame, Ordering::Relaxed);
                     super::bench::at_frame(frame);
-                    let pack = super::card::Pack::open(&dir.join("card.pack"))?;
+                    let pack = super::card::Pack::open(&dir.join(super::pack_name(index)))?;
                     let tally = super::card::seed_counted(&pack)?;
                     tracing::info!(frame, tally = %tally.line(), "replay: the window opens (trimmed play)");
                     if super::verify::on() {
@@ -374,17 +391,25 @@ impl Skip {
 
 /// The window's start, and the lists it submits from their last reset
 /// before it.
-fn trim_plan(records: &[rec::Record<'_>]) -> anyhow::Result<Skip> {
+fn trim_plan(records: &[rec::Record<'_>], index: u32) -> anyhow::Result<Skip> {
+    let window_index = |r: &rec::Record<'_>| {
+        (r.table == rec::T_EVENT && r.slot == Ev::Window as u16)
+            .then(|| if r.payload.len() >= 12 { u32::from_le_bytes(r.payload[8..12].try_into().unwrap_or_default()) } else { 0 })
+    };
     let window = records
         .iter()
-        .find(|r| r.table == rec::T_EVENT && r.slot == Ev::Window as u16)
+        .find(|r| window_index(r) == Some(index))
         .map(|r| r.seq)
-        .ok_or_else(|| anyhow::anyhow!("replay: this capture has no window (LARP_REPLAY_WINDOW); play it whole"))?;
+        .ok_or_else(|| anyhow::anyhow!("replay: this capture has no window {index} (LARP_REPLAY_WINDOW); play it whole"))?;
+    let end = records
+        .iter()
+        .find(|r| r.seq > window && r.table == rec::T_EVENT && r.slot == Ev::WindowEnd as u16 && r.payload.get(..4).is_some_and(|p| p == index.to_le_bytes()))
+        .map_or(u64::MAX, |r| r.seq);
     let execute = |r: &rec::Record<'_>| {
         matches!((r.table, r.slot), (rec::T_QUEUE, 10 | 33) | (rec::T_NEWER_QUEUE, 10 | 35))
     };
     let mut submitted = std::collections::HashSet::new();
-    for r in records.iter().filter(|r| r.seq >= window && execute(r)) {
+    for r in records.iter().filter(|r| r.seq >= window && r.seq < end && execute(r)) {
         let mut rd = Rd::new(r.payload);
         let _queue = rd.p();
         let _count: u32 = rd.v();

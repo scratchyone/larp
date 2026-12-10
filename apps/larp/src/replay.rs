@@ -78,6 +78,7 @@ pub(crate) fn run(
     let options = larp_gpu::replay::play::Options {
         last_frame: frames.map_or(0, |(_, end)| end),
         trim: std::env::var_os("LARP_REPLAY_TRIM").is_some_and(|v| v == "1"),
+        window: std::env::var("LARP_REPLAY_WINDOW_INDEX").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
     };
     let played = larp_gpu::replay::play::play(dir, &options);
     let written = larp_gpu::replay::bench::finish();

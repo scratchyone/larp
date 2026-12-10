@@ -319,3 +319,8 @@ pub(crate) fn window_opens() {
         }
     }
 }
+
+/// A window ends: a lean capture records no title memory until the next.
+pub(crate) fn window_closes() {
+    OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+}
