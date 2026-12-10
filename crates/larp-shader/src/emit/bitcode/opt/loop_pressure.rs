@@ -682,3 +682,256 @@ impl Module {
         local[&v]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::interp::{Record, check_dominance, run};
+    use super::super::super::{Attr, Bin, Module, Op, Term, V, pred};
+    use super::super::{DEAD, LIVE_RANGE};
+
+    /// What runs of `m` for 16 seeds do: effects, blocks entered, and
+    /// whether they finish (a copy made again adds steps).
+    fn runs(m: &Module) -> Vec<(Record, usize, bool)> {
+        (0..16)
+            .map(|s| {
+                let mut r = run(m, s, 100_000);
+                let (blocks, finished) = (r.blocks, r.finished);
+                r.steps = 0;
+                (r, blocks, finished)
+            })
+            .collect()
+    }
+
+    /// The `rawBufferLoad`s in block `b`.
+    fn loads_in(m: &Module, b: usize) -> usize {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(&m.insts[id as usize].op, Op::Call(f, _)
+                    if m.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad"))
+            })
+            .count()
+    }
+
+    /// A compute program whose loop carries `carried` floats and adds, in
+    /// a second block of each step, the four components of a load made
+    /// before the loop from a read-only view; the first block of a step
+    /// holds six more values at once (with `store`, the program also writes
+    /// a buffer; with `after`, the components are read after the loop too):
+    /// (the module, its entry, the loop's second block, the exit).
+    fn raymarch(carried: u32, store: bool, after: bool) -> (Module, usize, usize, usize) {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i1 = m.int(1);
+        let f32t = m.float();
+        let void = m.void();
+        let i8p = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![i8p]);
+        let props_t = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let main_t = m.func_ty(void, vec![]);
+        m.ptr(main_t);
+        m.function("main", main_t, None, true);
+        let t = m.func_ty(handle, vec![i32t, i32t, i1, i1]);
+        let f_heap = m.function("dx.op.createHandleFromHeap", t, Some(Attr::ReadNone), false);
+        let t = m.func_ty(handle, vec![i32t, handle, props_t]);
+        let f_ann = m.function("dx.op.annotateHandle", t, Some(Attr::ReadNone), false);
+        let t = m.func_ty(ret, vec![i32t, handle, i32t, i32t, i8t, i32t]);
+        let f_raw = m.function("dx.op.rawBufferLoad.f32", t, Some(Attr::ReadOnly), false);
+        let t = m.func_ty(
+            void,
+            vec![i32t, handle, i32t, i32t, f32t, f32t, f32t, f32t, i8t, i32t],
+        );
+        let f_store = m.function("dx.op.rawBufferStore.f32", t, Some(Attr::NoUnwind), false);
+        let t = m.func_ty(i32t, vec![i32t]);
+        let src_i = m.function("src_i", t, Some(Attr::ReadOnly), false);
+        let t = m.func_ty(f32t, vec![i32t]);
+        let src_f = m.function("src_f", t, Some(Attr::ReadOnly), false);
+        let t = m.func_ty(void, vec![f32t]);
+        let sink = m.function("sink", t, None, false);
+        let (entry, head, cool, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let k = m.i32(216);
+        let (k218, slot, f, f2) = (m.i32(218), m.i32(3), m.bool(false), m.bool(false));
+        let h = m.call(entry, f_heap, vec![k218, slot, f, f2]);
+        let p = [m.i32(11), m.i32(0)];
+        let props = m.aggregate(props_t, &p);
+        let srv = m.call(entry, f_ann, vec![k, h, props]);
+        let k0 = m.i32(0);
+        let addr = m.call(entry, src_i, vec![k0]);
+        let (k139, undef, k15, k4) = (m.i32(139), m.undef(i32t), m.i8(15), m.i32(4));
+        let load = m.call(entry, f_raw, vec![k139, srv, addr, undef, k15, k4]);
+        let comps: Vec<V> = (0..4).map(|n| m.extract(entry, load, n)).collect();
+        let init: Vec<V> = (0..carried)
+            .map(|n| {
+                let kn = m.i32(n + 1);
+                m.call(entry, src_f, vec![kn])
+            })
+            .collect();
+        let steps = {
+            let (k9, k7, k1) = (m.i32(9), m.i32(7), m.i32(1));
+            let x = m.call(entry, src_i, vec![k9]);
+            let x = m.bin(entry, Bin::And, x, k7);
+            m.bin(entry, Bin::Add, x, k1)
+        };
+        let zero = m.f32(0);
+        m.terminate(entry, Term::Br(head));
+        let i = m.phi(head, i32t);
+        let acc = m.phi(head, f32t);
+        let phis: Vec<V> = (0..carried).map(|_| m.phi(head, f32t)).collect();
+        let tmps: Vec<V> = (0..6)
+            .map(|j| {
+                let kj = m.i32(j);
+                let at = m.bin(head, Bin::Add, i, kj);
+                m.call(head, src_f, vec![at])
+            })
+            .collect();
+        let mut sum = tmps[0];
+        for &t in &tmps[1..] {
+            sum = m.bin(head, Bin::Add, sum, t);
+        }
+        let next: Vec<V> = phis.iter().map(|&p| m.bin(head, Bin::Add, p, sum)).collect();
+        m.terminate(head, Term::Br(cool));
+        let mut acc2 = acc;
+        for &c in &comps {
+            acc2 = m.bin(cool, Bin::Add, acc2, c);
+        }
+        let one = m.i32(1);
+        let i2 = m.bin(cool, Bin::Add, i, one);
+        let more = m.cmp(cool, pred::IULT, i2, steps);
+        m.terminate(cool, Term::CondBr(more, head, exit));
+        m.set_phi(i, vec![(k0, entry), (i2, cool)]);
+        m.set_phi(acc, vec![(zero, entry), (acc2, cool)]);
+        for (n, &p) in phis.iter().enumerate() {
+            m.set_phi(p, vec![(init[n], entry), (next[n], cool)]);
+        }
+        for &v in next.iter().chain([&acc2]) {
+            m.call(exit, sink, vec![v]);
+        }
+        if after {
+            for &c in &comps {
+                m.call(exit, sink, vec![c]);
+            }
+        }
+        if store {
+            let (k140, k1, kf) = (m.i32(140), m.i32(1), m.i8(1));
+            let up = [m.i32(11 | 0x1000), m.i32(0)];
+            let uprops = m.aggregate(props_t, &up);
+            let uav = m.call(exit, f_ann, vec![k, h, uprops]);
+            m.call(
+                exit,
+                f_store,
+                vec![k140, uav, k0, undef, next[0], zero, zero, zero, kf, k1],
+            );
+        }
+        m.terminate(exit, Term::Ret);
+        m.is_compute = true;
+        (m, entry, cool, exit)
+    }
+
+    /// Four components live through a loop that holds more than
+    /// [`super::FLOOR`] values come from the loop's own copy of the load
+    /// where they are read: its address is live through the loop's hot
+    /// block in their place.
+    #[test]
+    fn a_loads_components_live_through_a_hot_loop_are_read_in_it() {
+        let (mut m, entry, cool, _) = raymarch(130, false, false);
+        let before = runs(&m);
+        let peak = m.register_peak();
+        assert!(peak > super::FLOOR);
+        m.optimise(DEAD | LIVE_RANGE);
+        check_dominance(&m).unwrap();
+        assert_eq!(loads_in(&m, entry), 0, "the load before the loop is dead");
+        assert_eq!(loads_in(&m, cool), 1, "one copy where they are read");
+        assert_eq!(m.register_peak(), peak - 3, "one address for four components");
+        assert_eq!(before, runs(&m), "the same values and effects");
+        m.write();
+    }
+
+    /// No copy where the program writes a buffer, or where the loop holds
+    /// few values.
+    #[test]
+    fn no_copy_of_a_load_a_store_could_change_or_in_a_cool_loop() {
+        for (carried, store) in [(130, true), (40, false)] {
+            let (mut m, entry, cool, _) = raymarch(carried, store, false);
+            let before = runs(&m);
+            let peak = m.register_peak();
+            m.optimise(DEAD | LIVE_RANGE);
+            check_dominance(&m).unwrap();
+            assert_eq!(
+                (loads_in(&m, entry), loads_in(&m, cool)),
+                (1, 0),
+                "{carried} {store}"
+            );
+            assert!(m.register_peak() <= peak);
+            assert_eq!(before, runs(&m));
+        }
+    }
+
+    /// Components read after the loop too get a copy there as well, so
+    /// none is live through the loop.
+    #[test]
+    fn components_read_after_the_loop_too_are_read_from_a_copy_there() {
+        let (mut m, entry, cool, exit) = raymarch(130, false, true);
+        let before = runs(&m);
+        let peak = m.register_peak();
+        m.optimise(DEAD | LIVE_RANGE);
+        check_dominance(&m).unwrap();
+        assert_eq!(
+            (loads_in(&m, entry), loads_in(&m, cool), loads_in(&m, exit)),
+            (0, 1, 1)
+        );
+        assert!(m.register_peak() < peak);
+        assert_eq!(before, runs(&m));
+    }
+
+    /// With pressure, sinking keeps a value whose three operands die where
+    /// it is made in its place; without, it goes down to its use.
+    #[test]
+    fn pressure_aware_sinking_keeps_a_value_that_would_lengthen_its_operands() {
+        let build = || {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let f32t = m.float();
+            let void = m.void();
+            let main_t = m.func_ty(void, vec![]);
+            m.function("main", main_t, None, true);
+            let t = m.func_ty(f32t, vec![i32t]);
+            let src_f = m.function("src_f", t, Some(Attr::ReadOnly), false);
+            let t = m.func_ty(i32t, vec![i32t]);
+            let src_i = m.function("src_i", t, Some(Attr::ReadOnly), false);
+            let t = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+            let fma = m.function("dx.op.tertiary.f32", t, Some(Attr::ReadNone), false);
+            let t = m.func_ty(void, vec![f32t]);
+            let sink = m.function("sink", t, None, false);
+            let (entry, then, join) = (m.new_block(), m.new_block(), m.new_block());
+            let ks: Vec<V> = (0..4).map(|n| m.i32(n)).collect();
+            let a = m.call(entry, src_f, vec![ks[0]]);
+            let b = m.call(entry, src_f, vec![ks[1]]);
+            let c = m.call(entry, src_f, vec![ks[2]]);
+            let k46 = m.i32(46);
+            let t = m.call(entry, fma, vec![k46, a, b, c]);
+            let x = m.call(entry, src_i, vec![ks[3]]);
+            let seven = m.i32(7);
+            let go = m.cmp(entry, pred::IULT, x, seven);
+            m.terminate(entry, Term::CondBr(go, then, join));
+            m.call(then, sink, vec![t]);
+            m.terminate(then, Term::Br(join));
+            m.terminate(join, Term::Ret);
+            (m, entry, then, t)
+        };
+        let place = |m: &Module, v: V| {
+            let V::Inst(id) = v else { unreachable!() };
+            (0..m.blocks.len()).find(|&b| m.blocks[b].body.contains(&id))
+        };
+        let (mut far, _, then, t) = build();
+        far.sink_dominator_tree(false, false, false);
+        assert_eq!(place(&far, t), Some(then));
+        let (mut m, entry, _, t) = build();
+        let before = runs(&m);
+        m.sink_dominator_tree(false, false, true);
+        assert_eq!(place(&m, t), Some(entry));
+        assert_eq!(before, runs(&m));
+    }
+}

@@ -514,6 +514,12 @@ fn translations_compute_the_same() {
             }
             _ => unreachable!(),
         };
+        // The stage, as the lowering sets it (from the shader model).
+        let stage = |k: &str| text.contains(&format!("!{{!\"{k}\", i32"));
+        for m in [&mut base, &mut new] {
+            m.is_compute = stage("cs") || stage("ms");
+            m.is_mesh_or_pixel = stage("ms") || stage("ps");
+        }
         base.optimise(passes & !base_off);
         new.optimise(passes);
         let (ib, tb) = count(&base);
