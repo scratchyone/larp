@@ -75,7 +75,13 @@ fn row(i: usize, c: &[u8], dump: Option<&str>) -> Option<String> {
                 st.insts, st.blocks, st.phis, st.no_contraction, st.subgroup_ops, st.pointer_accesses
             )
         }
-        Err(e) => format!("{i}\t{ref_insts}\tok-{wave}\t{machine}\tfallback\t\t\t\t\t\t\t{ms:.1}\t{}", short(&e.to_string())),
+        Err(e) => format!(
+            "{i}\t{ref_insts}\tok-{wave}\t{machine}\tfallback\t\t\t\t\t\t\t{ms:.1}\t{} [threads {:?} tid {} user {}]",
+            short(&e.to_string()),
+            setup.threads,
+            setup.thread_id_vgprs,
+            setup.user_sgprs
+        ),
     })
 }
 
