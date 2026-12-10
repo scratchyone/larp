@@ -832,3 +832,24 @@ fn t1_game_outputs_written() {
     assert_eq!(rep.frames.len(), 5);
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn t1_jitter_period_from_tape() {
+    let mk = |f: u64, x: f64, n: Option<u64>| {
+        let mut j = json!({"t": "jitter", "f": f, "x": x, "y": 0.25, "i": f});
+        if let Some(n) = n {
+            j["n"] = json!(n);
+        }
+        format!("{}\n{}", json!({"t": "frame", "f": f}), j)
+    };
+    let tape_of = |v: Vec<String>| {
+        let mut t = Tape::default();
+        for s in v {
+            t.frames.push(parse_frame(std::io::Cursor::new(s.into_bytes())).unwrap());
+        }
+        t
+    };
+    let xs = [0.1, 0.2, 0.3, 0.1, 0.2, 0.3, 0.1];
+    assert_eq!(t1::jitter_period(&tape_of(xs.iter().enumerate().map(|(f, &x)| mk(f as u64, x, None)).collect())), Some(3));
+    assert_eq!(t1::jitter_period(&tape_of(xs.iter().enumerate().map(|(f, &x)| mk(f as u64, x, Some(32))).collect())), Some(32));
+}

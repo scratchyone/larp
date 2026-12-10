@@ -51,6 +51,9 @@ fn run_t1(args: Vec<String>) -> Result<(), String> {
     let dir = PathBuf::from(pos.first().ok_or("t1 needs a tape directory")?);
     let t0 = Instant::now();
     let tape = tape::load_dir(&dir)?;
+    if opts.period.is_none() {
+        opts.period = t1::jitter_period(&tape);
+    }
     let ir = Ir::build(&tape);
     let tm = timing::time(&ir, None);
     let main = t1::T1::run(&ir, &tm, opts.clone().with_meta(tape.meta.as_ref()));

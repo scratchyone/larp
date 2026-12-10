@@ -707,6 +707,16 @@ impl<'a> T1<'a> {
     }
 }
 
+/// Jitter phase count from the tape's jitter lines ("n"), else the smallest repeat of (x, y).
+pub fn jitter_period(tape: &crate::tape::Tape) -> Option<usize> {
+    let lines: Vec<&serde_json::Value> = tape.frames.iter().filter_map(|f| f.jitter.last()).collect();
+    if let Some(n) = lines.iter().filter_map(|j| j.get("n").and_then(|v| v.as_u64())).find(|&n| n > 1) {
+        return Some(n as usize);
+    }
+    let xy: Vec<(String, String)> = lines.iter().map(|j| (j.get("x").map(|v| v.to_string()).unwrap_or_default(), j.get("y").map(|v| v.to_string()).unwrap_or_default())).collect();
+    (1..xy.len()).find(|&p| (p..xy.len()).all(|i| xy[i] == xy[i - p]) && xy.len() > p)
+}
+
 /// Entry point the whole-frame report calls.
 pub fn analyze(ir: &Ir, t: &Timing, opts: &T1Opts) -> T1Report {
     let t1 = T1::run(ir, t, opts.clone());
