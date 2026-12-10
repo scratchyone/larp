@@ -149,6 +149,8 @@ pub struct EmitStats {
     pub insts: usize,
     pub blocks: usize,
     pub rules: BTreeSet<Rule>,
+    /// Instructions emitted bare because T2's facts discharged them (`facts_native`).
+    pub discharged: usize,
     /// ISA-semantic ops emitted in the emitter's own form because the environment had
     /// no reference lowering for them (T4: these need the rule proofs).
     pub native_isa_semantic: usize,
@@ -621,7 +623,10 @@ impl<'b, 'm> Emitter<'b, 'm> {
         // ISA-semantic ops: the reference's own lowering first (exactly what lower.rs
         // does), the emitter's form only where the environment has none. T2 rewrites
         // the ones its facts discharge into plain ops (`FMul`, `FMax { ieee: true }`, ...).
-        if reference_first(&i.op) {
+        // T2's discharged forms (`Function::facts_native`: min/max whose zero fixup or
+        // med3 whose NaN path its facts proved dead) are emitted bare.
+        let discharged = i.dst.is_some_and(|d| self.func().facts_native.contains(&d));
+        if reference_first(&i.op) && !discharged {
             match env.emit(self, i, a) {
                 Ok(v) => {
                     self.rule(Rule::EnvOp);
@@ -731,6 +736,7 @@ impl<'b, 'm> Emitter<'b, 'm> {
             Op::FMin { .. } | Op::FMax { .. } => {
                 need(2)?;
                 self.rule(Rule::FMinMaxOp);
+                self.stats.discharged += usize::from(discharged);
                 let code = if matches!(i.op, Op::FMax { .. }) { 35 } else { 36 };
                 each!(|me: &mut Self, e| me.binary_op(s, code, el(0, e), el(1, e)))
             }
