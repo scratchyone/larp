@@ -200,6 +200,34 @@ struct Mark {
     fallback: Vec<(String, u32)>,
     /// For the capture: the work recorded under it.
     work: crate::gpuprof::export::Work,
+    /// For the capture: its indirect executions' records, read back.
+    reads: Vec<Read>,
+}
+
+/// An indirect execution's records (and count), copied into the capture's
+/// arguments read-back (`crate::gpuprof::args`).
+struct Read {
+    layout: crate::gpuprof::args::Layout,
+    max: u32,
+    /// Where its records are in the read-back, and how many bytes.
+    at: u32,
+    len: u32,
+    /// Where its count is, if it had one.
+    count: Option<u32>,
+    group_threads: Option<u64>,
+    /// Its copies were recorded (at the next mark or the close).
+    copied: bool,
+}
+
+/// A copy into the capture's arguments read-back not yet recorded: from
+/// `from` at `offset`, `len` bytes, to `at`; for read `read` of mark `mark`.
+struct ArgsCopy {
+    from: ID3D12Resource,
+    offset: u64,
+    len: u32,
+    at: u32,
+    mark: usize,
+    read: usize,
 }
 
 #[derive(Default)]
@@ -219,6 +247,8 @@ struct Marks {
     /// The recording is captured (`crate::gpuprof`): its timestamps are
     /// the capture's heap's, not `stamps`.
     capture: Option<crate::gpuprof::Slots>,
+    /// Copies of indirect records for the next mark or the close to record.
+    copies: Vec<ArgsCopy>,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -252,6 +282,7 @@ impl OnList {
         self.calls.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
+        m.copies.clear();
         m.capture = None;
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
@@ -320,6 +351,9 @@ fn mark_info(
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
+        if list.zones.capturing.load(Ordering::Relaxed) {
+            copy_reads(list);
+        }
         marked(&list.list, &list.zones, key, scope, name(), info);
     }
     if list.zones.capturing.load(Ordering::Relaxed) {
@@ -395,6 +429,106 @@ fn add_work(list: &HostList, work: crate::gpuprof::export::Work) {
     }
 }
 
+/// An indirect execution recorded into `list`: its arguments, for a
+/// captured recording to read back (`crate::gpuprof::args`).
+pub(crate) struct Indirect<'a> {
+    /// The PC argument type (0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch).
+    pub(crate) kind: u32,
+    pub(crate) stride: u32,
+    pub(crate) max: u32,
+    /// The records: the buffer the execution reads them from, and where.
+    pub(crate) records: (&'a ID3D12Resource, u64),
+    /// The count, if the execution has one.
+    pub(crate) count: Option<(&'a ID3D12Resource, u64)>,
+    pub(crate) group_threads: Option<u64>,
+}
+
+/// Whether `list` is captured: what it records is kept for the capture.
+#[inline(always)]
+pub(crate) fn capturing(list: &HostList) -> bool {
+    list.zones.capturing.load(Ordering::Relaxed)
+}
+
+/// After an indirect execution was recorded into the captured `list`
+/// ([`capturing`]): its records and count, to copy at the next mark or the
+/// close into the capture's read-back, under the mark it ran under.
+#[cold]
+pub(crate) fn indirect(list: &HostList, x: Indirect<'_>) {
+    use crate::gpuprof::args::{ArgKind, Layout};
+    let mut m = list.zones.marks();
+    if m.capture.is_none() || m.marks.is_empty() {
+        return;
+    }
+    let mark = m.marks.len() - 1;
+    let layout = ArgKind::of(x.kind).map(|kind| Layout { kind, stride: x.stride, at: 0 });
+    let len = x.stride.checked_mul(x.max).filter(|&n| n > 0);
+    let space = layout.filter(Layout::fits).zip(len).and_then(|(layout, len)| {
+        let at = crate::gpuprof::args_space(len)?;
+        let count = match x.count {
+            Some(_) => Some(crate::gpuprof::args_space(4)?.1),
+            None => None,
+        };
+        Some((layout, len, at.1, count))
+    });
+    let Some((layout, len, at, count)) = space else {
+        m.marks[mark].work.indirect_undecoded += 1;
+        return;
+    };
+    let read = m.marks[mark].reads.len();
+    m.marks[mark].reads.push(Read {
+        layout,
+        max: x.max,
+        at,
+        len,
+        count,
+        group_threads: x.group_threads,
+        copied: false,
+    });
+    let (from, offset) = x.records;
+    m.copies.push(ArgsCopy { from: from.clone(), offset, len, at, mark, read });
+    if let (Some((from, offset)), Some(at)) = (x.count, count) {
+        m.copies.push(ArgsCopy { from: from.clone(), offset, len: 4, at, mark, read });
+    }
+}
+
+/// The copies of indirect records `list` holds, recorded under a mark of
+/// their own ([`crate::gpuprof::args::COPIES`]) between two waits, so the
+/// stretches of the executions keep their time. Without room for that
+/// mark, none: their executions count as not decoded.
+#[cold]
+fn copy_reads(list: &HostList) {
+    let copies = {
+        let mut m = list.zones.marks();
+        if m.copies.is_empty() {
+            return;
+        }
+        std::mem::take(&mut m.copies)
+    };
+    let before = list.zones.marks().marks.len();
+    let name = crate::gpuprof::args::COPIES;
+    marked(&list.list, &list.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name), || None);
+    let mut m = list.zones.marks();
+    let room = m.marks.len() > before;
+    let back = crate::gpuprof::args_buffer().cloned();
+    if let (true, Some(back)) = (room, back) {
+        drop(m);
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        for c in &copies {
+            list.keep(&c.from);
+            // SAFETY: an open list; the title's buffer, kept by the list,
+            // and the capture's read-back, inside it (`args_space`).
+            unsafe { list.list.CopyBufferRegion(&back, u64::from(c.at), &c.from, c.offset, u64::from(c.len)) };
+        }
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        m = list.zones.marks();
+        for c in &copies {
+            if let Some(r) = m.marks.get_mut(c.mark).and_then(|k| k.reads.get_mut(c.read)) {
+                r.copied = true;
+            }
+        }
+    }
+}
+
 /// Before title work of kind `name` that no draw or dispatch is (a copy,
 /// a clear, a resolve) is recorded into `list`: a mark of its own, in a
 /// captured recording only.
@@ -463,6 +597,7 @@ fn marked(
             info: info().map(Box::new),
             fallback: Vec::new(),
             work: Default::default(),
+            reads: Vec::new(),
         });
         return;
     }
@@ -474,7 +609,15 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name, calls: 0, info: None, fallback: Vec::new(), work: Default::default() });
+    m.marks.push(Mark {
+        scope,
+        name,
+        calls: 0,
+        info: None,
+        fallback: Vec::new(),
+        work: Default::default(),
+        reads: Vec::new(),
+    });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -482,6 +625,9 @@ fn marked(
 pub(crate) fn close(list: &HostList) {
     if !on() {
         return;
+    }
+    if list.zones.capturing.load(Ordering::Relaxed) {
+        copy_reads(list);
     }
     close_on(&list.list, &list.zones);
 }
@@ -925,6 +1071,9 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending, what: &'static str) {
             .iter_mut()
             .enumerate()
             .map(|(k, mark)| {
+                for r in mark.reads.drain(..) {
+                    mark.work.add(&decoded(&r));
+                }
                 let info = mark.info.take();
                 crate::gpuprof::report::Stretch {
                     name: mark.name.clone().into_owned(),
@@ -989,6 +1138,21 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending, what: &'static str) {
             row.end(t[end] as i64);
         }
         i = end;
+    }
+}
+
+/// What a read of a list that ran holds ([`Read`]).
+fn decoded(r: &Read) -> crate::gpuprof::export::Work {
+    let records = r.copied.then(|| crate::gpuprof::args_bytes(r.at, r.len)).flatten();
+    let count = match r.count {
+        Some(at) => crate::gpuprof::args_bytes(at, 4).map(|b| Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
+        None => Some(None),
+    };
+    match (records, count) {
+        (Some(records), Some(count)) => {
+            crate::gpuprof::args::decode(r.layout, records, r.max, count, r.group_threads)
+        }
+        _ => crate::gpuprof::export::Work { indirect_undecoded: 1, ..Default::default() },
     }
 }
 

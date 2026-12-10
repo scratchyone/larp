@@ -29,6 +29,7 @@
 //! Off, a mark reads [`active`] once (behind `crate::cardzones`' own
 //! check) and a present reads one flag ([`frame`]).
 
+pub(crate) mod args;
 pub(crate) mod export;
 pub(crate) mod provenance;
 pub(crate) mod report;
@@ -42,10 +43,15 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-/// Timestamps of a capture: 8192 two-ended spans' worth, or 16383 marks
-/// in a row (128 KiB of read-back). A gameplay frame of 5000 to 6000
-/// draws took some 6500 (4096 used and up to 2430 dropped).
-pub(crate) const STAMPS: u32 = 16_384;
+/// Timestamps of a capture: 65535 marks in a row (512 KiB of read-back).
+/// A heavy gameplay frame took some 17,400 (16,384 used and 1,043
+/// dropped). [`STAMPS_LEAST`] if a heap that large cannot be made.
+pub(crate) const STAMPS: u32 = 65_536;
+/// The heap made when one of [`STAMPS`] cannot be.
+pub(crate) const STAMPS_LEAST: u32 = 16_384;
+/// Bytes of indirect executions' records a capture reads back at most
+/// ([`args`]).
+pub(crate) const ARGS_BYTES: u32 = 4 << 20;
 /// Timestamps a list takes of the heap at a time.
 pub(crate) const CHUNK: u32 = 32;
 /// Presents after the captured frame before its values are read, when
@@ -143,6 +149,10 @@ struct Pool {
     back: ID3D12Resource,
     /// `back`, mapped for as long as it lives.
     at: *mut u64,
+    /// The heap's timestamps.
+    cap: u32,
+    /// [`ARGS_BYTES`] of read-back for indirect executions' records, mapped.
+    args: Option<(ID3D12Resource, *const u8)>,
 }
 
 // SAFETY: the pointer is into a mapped buffer the pool owns; it is
@@ -151,6 +161,41 @@ unsafe impl Send for Pool {}
 unsafe impl Sync for Pool {}
 
 static POOL: OnceLock<Option<Pool>> = OnceLock::new();
+
+/// The heap's timestamps.
+fn cap() -> u32 {
+    made().map_or(STAMPS_LEAST, |p| p.cap)
+}
+
+/// The next free byte of the arguments read-back.
+static ARGS_NEXT: AtomicU32 = AtomicU32::new(0);
+
+/// Room for `bytes` of a captured list's indirect records in the capture's
+/// arguments read-back: the buffer and the offset, 4-byte aligned. None
+/// once [`ARGS_BYTES`] are taken.
+pub(crate) fn args_space(bytes: u32) -> Option<(&'static ID3D12Resource, u32)> {
+    let (buffer, _) = made()?.args.as_ref()?;
+    let size = bytes.checked_add(3)? & !3;
+    let at = ARGS_NEXT
+        .fetch_update(Relaxed, Relaxed, |at| at.checked_add(size).filter(|&end| end <= ARGS_BYTES))
+        .ok()?;
+    Some((buffer, at))
+}
+
+/// The capture's arguments read-back.
+pub(crate) fn args_buffer() -> Option<&'static ID3D12Resource> {
+    made()?.args.as_ref().map(|(b, _)| b)
+}
+
+/// `len` bytes of the arguments read-back at `at`, once the list that
+/// copied them ran.
+pub(crate) fn args_bytes(at: u32, len: u32) -> Option<&'static [u8]> {
+    let (_, base) = made()?.args.as_ref()?;
+    let end = at.checked_add(len)?;
+    // SAFETY: inside the mapped buffer (bounded by `args_space`); the list
+    // that copied into it ran.
+    (end <= ARGS_BYTES).then(|| unsafe { std::slice::from_raw_parts(base.add(at as usize), len as usize) })
+}
 
 /// The pool, made at the first capture only.
 fn made() -> Option<&'static Pool> {
@@ -170,6 +215,51 @@ fn make_pool() -> Option<&'static Pool> {
 
 fn new_pool() -> Option<Pool> {
     let device = &crate::host::host()?.device;
+    let mut pool = new_heap(device, STAMPS).or_else(|| {
+        tracing::warn!(STAMPS, "gpu_profile: no timestamp heap this large; a smaller one");
+        new_heap(device, STAMPS_LEAST)
+    })?;
+    pool.args = readback(device, u64::from(ARGS_BYTES)).map(|(b, at)| (b, at.cast_const().cast()));
+    if pool.args.is_none() {
+        tracing::warn!("gpu_profile: no read-back for indirect arguments; they are not decoded");
+    }
+    Some(pool)
+}
+
+/// A mapped read-back buffer of `bytes`.
+fn readback(device: &ID3D12Device, bytes: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut back: Option<ID3D12Resource> = None;
+    let mut at = std::ptr::null_mut();
+    // SAFETY: plain object creation; a read-back buffer may stay mapped.
+    unsafe {
+        device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+            .ok()?;
+        back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+    }
+    crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, back.as_ref()?);
+    Some((back?, at.cast()))
+}
+
+/// A heap of `cap` timestamps and its read-back.
+fn new_heap(device: &ID3D12Device, cap: u32) -> Option<Pool> {
     let mut heap: Option<ID3D12QueryHeap> = None;
     let mut back: Option<ID3D12Resource> = None;
     let readback = D3D12_HEAP_PROPERTIES {
@@ -178,7 +268,7 @@ fn new_pool() -> Option<Pool> {
     };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: u64::from(STAMPS) * 8,
+        Width: u64::from(cap) * 8,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -196,7 +286,7 @@ fn new_pool() -> Option<Pool> {
             .CreateQueryHeap(
                 &D3D12_QUERY_HEAP_DESC {
                     Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                    Count: STAMPS,
+                    Count: cap,
                     NodeMask: 0,
                 },
                 &mut heap,
@@ -219,6 +309,8 @@ fn new_pool() -> Option<Pool> {
         heap: heap?,
         back: back?,
         at: at.cast(),
+        cap,
+        args: None,
     })
 }
 
@@ -255,7 +347,7 @@ impl Slots {
     pub(crate) fn room(&mut self, i: u32) -> bool {
         while self.chunks.len() as u32 * CHUNK <= i {
             let base = NEXT.fetch_add(CHUNK, Relaxed);
-            if base.saturating_add(CHUNK) > STAMPS {
+            if base.saturating_add(CHUNK) > cap() {
                 DROPPED.fetch_add(1, Relaxed);
                 return false;
             }
@@ -558,7 +650,8 @@ fn turn(frame: u64) {
             };
             // SAFETY: the mapped read-back buffer; no list of a capture
             // writes into it now.
-            unsafe { std::ptr::write_bytes(pool.at, 0, STAMPS as usize) };
+            unsafe { std::ptr::write_bytes(pool.at, 0, pool.cap as usize) };
+            ARGS_NEXT.store(0, Relaxed);
             GENERATION.fetch_add(1, Relaxed);
             NEXT.store(0, Relaxed);
             OPEN.store(0, Relaxed);
@@ -637,8 +730,8 @@ fn finish(state: &mut State, open: u64) -> report::Capture {
         hz,
         lists_missing: open,
         marks_dropped: DROPPED.load(Relaxed),
-        stamps_used: NEXT.load(Relaxed).min(STAMPS),
-        stamps_cap: STAMPS,
+        stamps_used: NEXT.load(Relaxed).min(cap()),
+        stamps_cap: cap(),
         retro: state.retro.take(),
     }
 }

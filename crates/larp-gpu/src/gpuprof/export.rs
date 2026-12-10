@@ -60,6 +60,16 @@ pub(crate) struct Work {
     pub(crate) indirect: u64,
     /// The records they may run at most (their max counts), summed.
     pub(crate) indirect_max: u64,
+    /// Of `indirect`: those whose records were read back and decoded
+    /// (`super::args`). Their records' groups, threads, vertices, indices
+    /// and instances are in the counts above; `dispatches`, `draws` and
+    /// `mesh_dispatches` count direct calls only.
+    pub(crate) indirect_decoded: u64,
+    /// The records the decoded ones ran (their counts, at most their max).
+    pub(crate) indirect_records: u64,
+    /// Of `indirect`: those not read back (the capture's arguments buffer
+    /// full or missing, or a signature not decoded).
+    pub(crate) indirect_undecoded: u64,
 }
 
 impl Work {
@@ -119,9 +129,12 @@ impl Work {
         self.mesh_groups = self.mesh_groups.saturating_add(o.mesh_groups);
         self.indirect += o.indirect;
         self.indirect_max = self.indirect_max.saturating_add(o.indirect_max);
+        self.indirect_decoded += o.indirect_decoded;
+        self.indirect_records = self.indirect_records.saturating_add(o.indirect_records);
+        self.indirect_undecoded += o.indirect_undecoded;
     }
 
-    fn fields(&self) -> [(&'static str, u64); 12] {
+    pub(crate) fn fields(&self) -> [(&'static str, u64); 15] {
         [
             ("dispatches", self.dispatches),
             ("groups", self.groups),
@@ -135,6 +148,9 @@ impl Work {
             ("mesh_groups", self.mesh_groups),
             ("indirect", self.indirect),
             ("indirect_max", self.indirect_max),
+            ("indirect_decoded", self.indirect_decoded),
+            ("indirect_records", self.indirect_records),
+            ("indirect_undecoded", self.indirect_undecoded),
         ]
     }
 }
@@ -360,7 +376,8 @@ impl Taken {
 ///    category, pass, programs: [[tag, hash]], calls, start, end,
 ///    generation: "new-gen"|"fallback-old-gen"|null, fallback: [[programs, calls]],
 ///    work: {dispatches, groups, threads, threads_unknown, draws, vertices,
-///      indices, instances, mesh_dispatches, mesh_groups, indirect, indirect_max}}]}]}
+///      indices, instances, mesh_dispatches, mesh_groups, indirect, indirect_max,
+///      indirect_decoded, indirect_records, indirect_undecoded}}]}]}
 /// ```
 ///
 /// `queue` is the host queue (0 direct, 1 async compute); `start` and `end`
