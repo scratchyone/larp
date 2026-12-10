@@ -6235,6 +6235,7 @@ mod ready_cache_tests {
     #[test]
     fn a_pipeline_made_or_swapped_in_is_written_down_for_the_capture_window() {
         use crate::gpuprof::provenance::{Generation, changes_between};
+        crate::gpuprof::provenance::track();
         let _ = crate::host::now_us();
         std::thread::sleep(Duration::from_millis(2));
         let from = crate::host::now_us();

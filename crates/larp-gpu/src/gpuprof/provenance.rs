@@ -136,7 +136,16 @@ static LOST_AT_US: AtomicU64 = AtomicU64::new(0);
 /// a capture's window says nothing of them (its line is not VALID).
 pub(crate) fn tracking() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_GPU_PROFILE_PROVENANCE").is_ok_and(|v| v.trim() == "1"))
+    TRACKING_ASKED.load(Relaxed)
+        || *ON.get_or_init(|| std::env::var("LARP_GPU_PROFILE_PROVENANCE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// [`tracking`] on whatever the environment says (tests).
+static TRACKING_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn track() {
+    TRACKING_ASKED.store(true, Relaxed);
 }
 
 /// `p` came into use now.
