@@ -1,0 +1,27 @@
+[package]
+name = "blackwell-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Real NVIDIA register/spill/SASS statistics for larp's DXIL, plus an offline SM_120 occupancy model"
+
+[workspace]
+
+[features]
+default = ["probe"]
+# DXIL -> SPIR-V (dxil-spirv, built from DXIL_SPIRV_DIR) and the Vulkan
+# pipeline-executable-statistics measurement. Without it the tool is the
+# offline occupancy estimator only.
+probe = ["dep:ash"]
+
+[dependencies]
+ash = { version = "0.38", optional = true, default-features = false, features = ["loaded", "debug", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+cmake = "0.1"
+cc = "1"
+
+[profile.release]
+debug = false
