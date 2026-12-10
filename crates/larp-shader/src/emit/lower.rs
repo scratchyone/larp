@@ -35,6 +35,9 @@ mod halves;
 mod perm;
 #[path = "lower/fp16.rs"]
 mod fp16;
+#[cfg(test)]
+#[path = "lower/mimg_audit_tests.rs"]
+mod mimg_audit_tests;
 
 type Why = &'static str;
 
@@ -17439,7 +17442,7 @@ mod int_image_load_tests {
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
     /// ([`dxil_records`]).
-    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    pub(super) fn dxil_names(dxil: &[u8]) -> Vec<String> {
         let mut names = Vec::new();
         dxil_records(dxil, |blk, code, ops| {
             if blk == Some(14) && code == 1 && ops.len() > 1 {
