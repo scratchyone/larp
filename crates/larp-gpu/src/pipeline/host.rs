@@ -559,6 +559,44 @@ pub(crate) struct Plan {
     /// The tables whose user-data dword the stage reads or whose entries it
     /// names, by root parameter in order.
     pub(crate) tables: Vec<TablePlan>,
+    /// The program's user data (`HostShader::user_data`) in order, each run
+    /// of root constants that lands on consecutive dwords one copy.
+    pub(crate) user: Vec<UserOp>,
+    /// The user data `user` was laid out from (its address and length):
+    /// a bind with another program's reads its entries one by one.
+    pub(crate) user_of: (usize, usize),
+}
+
+/// One step of a stage's user data ([`Plan::user`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UserOp {
+    /// Dwords `dword..dword + len` of the root constants at root
+    /// parameter `slot`, to user-data dwords `index..index + len`.
+    Constants { index: u32, slot: u8, dword: u32, len: u32 },
+    /// One entry, read as the program gives it.
+    One(larp_shader::emit::UserData),
+}
+
+/// [`Plan::user`] of `user_data`.
+pub(crate) fn user_ops(user_data: &[larp_shader::emit::UserData]) -> Vec<UserOp> {
+    use larp_shader::RootType;
+    let mut ops: Vec<UserOp> = Vec::new();
+    for u in user_data {
+        if u.root == RootType::Constants {
+            if let Some(UserOp::Constants { index, slot, dword, len }) = ops.last_mut()
+                && *slot == u.slot
+                && index.checked_add(*len) == Some(u.index)
+                && dword.checked_add(*len) == Some(u.dword)
+            {
+                *len += 1;
+                continue;
+            }
+            ops.push(UserOp::Constants { index: u.index, slot: u.slot, dword: u.dword, len: 1 });
+        } else {
+            ops.push(UserOp::One(*u));
+        }
+    }
+    ops
 }
 
 /// One table of a [`Plan`].
@@ -676,6 +714,8 @@ impl Plan {
             structure_user,
             table_used,
             tables,
+            user: user_ops(&host.user_data),
+            user_of: (host.user_data.as_ptr() as usize, host.user_data.len()),
         }
     }
 

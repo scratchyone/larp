@@ -22407,9 +22407,22 @@ pub(crate) mod pix_test_support {
             ops: Arc::clone(&ops),
             failures: Arc::clone(&failures),
         }));
-        let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) };
-        let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
-        let host_list = HostList {
+        (host_list_over(raw.cast()), MockListLog { ops, failures })
+    }
+
+    /// Empties `list` as a reset does, without a device: a new list id and
+    /// nothing held (the command-stream benchmark's next frame).
+    pub(crate) fn reopen_for_bench(list: &HostList) {
+        list.clear();
+    }
+
+    /// A standalone [`HostList`] over `raw`, a COM command list (any object
+    /// whose vtable has `ID3D12GraphicsCommandList7`'s layout) holding two
+    /// references, one for each interface the host list keeps.
+    pub(crate) fn host_list_over(raw: *mut c_void) -> HostList {
+        let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw) };
+        let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw) };
+        HostList {
             list,
             list7,
             allocator_kind: crate::allocators::DIRECT,
@@ -22461,8 +22474,7 @@ pub(crate) mod pix_test_support {
             stamps: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             barrier_marks: Mutex::default(),
-        };
-        (host_list, MockListLog { ops, failures })
+        }
     }
 
     #[test]

@@ -116,7 +116,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: StateLock,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -140,6 +140,86 @@ struct List {
     /// (`crate::asyncsplit`): in a direct part, a span, or a direct part
     /// that runs beside a span.
     split: crate::asyncsplit::Splitter,
+}
+
+/// A title list's draw state, behind the lock every list call takes
+/// ([`with_state`]). The thread recording the list is the only one that
+/// takes it while the list records, and a submission takes it once the
+/// list is closed: never contended in practice, so a lock and an unlock
+/// cost one atomic exchange and a plain store, where a `Mutex`'s cost two
+/// atomic exchanges, at each of the five to ten calls of a draw. Waits by
+/// spinning, then yielding, in the rare case it is held. A panic while held
+/// lets it go (as the `Mutex`'s poisoning was ignored at every lock).
+pub(crate) struct StateLock {
+    held: std::sync::atomic::AtomicBool,
+    state: std::cell::UnsafeCell<crate::draw::State>,
+}
+
+// SAFETY: the state is reached only through a guard, which only one
+// thread holds at a time (`held`, with acquire and release ordering).
+unsafe impl Sync for StateLock {}
+
+impl Default for StateLock {
+    fn default() -> Self {
+        Self::new(crate::draw::State::default())
+    }
+}
+
+impl StateLock {
+    fn new(state: crate::draw::State) -> Self {
+        Self { held: std::sync::atomic::AtomicBool::new(false), state: std::cell::UnsafeCell::new(state) }
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> StateGuard<'_> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if self.held.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
+            self.lock_held();
+        }
+        StateGuard(self)
+    }
+
+    #[cold]
+    fn lock_held(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let mut spins = 0u32;
+        loop {
+            if !self.held.load(Relaxed) && self.held.compare_exchange_weak(false, true, Acquire, Relaxed).is_ok() {
+                return;
+            }
+            if spins < 64 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+/// The held [`StateLock`]: its state, until dropped.
+pub(crate) struct StateGuard<'a>(&'a StateLock);
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = crate::draw::State;
+    fn deref(&self) -> &crate::draw::State {
+        // SAFETY: the lock is held by this guard alone.
+        unsafe { &*self.0.state.get() }
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut crate::draw::State {
+        // SAFETY: the lock is held by this guard alone.
+        unsafe { &mut *self.0.state.get() }
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.held.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -178,7 +258,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    f(list, &mut state.lock());
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -226,7 +306,6 @@ fn split_at_dispatch(this: This) {
     // SAFETY: the title passes one of our lists.
     let key = unsafe { &(*this.cast::<List>()).state }
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .pipeline_key();
     split_at(this, crate::asyncsplit::Op::Dispatch(key));
 }
@@ -243,7 +322,7 @@ fn split_cut(list: &mut List, cut: crate::asyncsplit::Cut) {
         return;
     };
     {
-        let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = list.state.lock();
         state.flush_batch(current, crate::draw::Why::Close);
         state.flush_kept(current);
     }
@@ -279,7 +358,7 @@ fn split_cut(list: &mut List, cut: crate::asyncsplit::Cut) {
         if joins {
             host.set_joins();
         }
-        list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(host);
+        list.state.lock().replay(host);
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, crate::pix::forward_enabled());
     }
@@ -313,7 +392,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if !waits_in(list) {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            list.state.lock().tables_done();
         }
     }
 }
@@ -378,7 +457,7 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
-    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = list.state.lock();
     // The title's draws held for a batch run before the layer's work.
     state.before_foreign(host, crate::draw::Why::Layer);
     Some(f(host, &mut state))
@@ -633,10 +712,7 @@ fn cut_with(
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    list.state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .flush_kept(current);
+    list.state.lock().flush_kept(current);
     if current.untouched() {
         list.gate.push(wait);
         return;
@@ -662,10 +738,7 @@ fn cut_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.lock().replay(host);
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, forward_pix);
     }
@@ -745,10 +818,7 @@ fn end_at_write_with(
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    list.state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .flush_kept(current);
+    list.state.lock().flush_kept(current);
     if list.gate.is_empty()
         && current.untouched()
         && let Some(last) = list.earlier.last()
@@ -788,10 +858,7 @@ fn end_at_write_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.lock().replay(host);
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, forward_pix);
     }
@@ -868,7 +935,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(&mut *list.state.lock(), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -962,7 +1029,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(&mut *list.state.lock(), spare);
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
             places.push(taken.len());
@@ -1077,7 +1144,7 @@ fn new_list(
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
+            StateLock::new(state)
         },
         earlier: Vec::new(),
         gate: Vec::new(),
@@ -1118,7 +1185,7 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         // SAFETY: the title passes one of our lists.
         let state = unsafe { &(*this.cast::<List>()).state };
-        state.lock().unwrap_or_else(|e| e.into_inner()).flush_kept(host);
+        state.lock().flush_kept(host);
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
@@ -3348,6 +3415,36 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod state_lock_tests {
+    use super::StateLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn one_thread_holds_the_state_at_a_time_and_a_panic_lets_it_go() {
+        let lock = StateLock::default();
+        let inside = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..20_000 {
+                        let mut state = lock.lock();
+                        assert_eq!(inside.fetch_add(1, Ordering::Relaxed), 0, "two holders at once");
+                        state.set_quad_mask(1);
+                        inside.fetch_sub(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        let held = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _state = lock.lock();
+            panic!("while held");
+        }));
+        assert!(held.is_err());
+        drop(lock.lock());
+    }
+}
 
 #[cfg(test)]
 mod pix_table_tests {
