@@ -773,6 +773,7 @@ fn encode(e: &mut Enc) -> Result<(), String> {
     let mut reach: HashMap<usize, String> = HashMap::new();
     let discards = m.funcs.iter().any(|f| f.name.starts_with("dx.op.discard"));
     for &b in &order {
+        over_time()?;
         let r = if b == 0 {
             "true".to_string()
         } else {
@@ -796,6 +797,7 @@ fn encode(e: &mut Enc) -> Result<(), String> {
             e.vals.insert(i, Val::S(d, w));
         }
         for &i in &blk.body {
+            over_time()?;
             let n_events = e.events.len();
             let v = eval(e, i, always[b], discards).map_err(|err| {
                 let op = match &m.insts[i as usize].op {
@@ -1038,6 +1040,7 @@ pub(crate) fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, Strin
     let xp = posdef(&mut out, &xs, "x");
     ok.push(format!("(= {} {})", rp[rs.len()], xp[xs.len()]));
     for (i, p) in rs.iter().enumerate() {
+        over_time()?;
         for (j, q) in xs.iter().enumerate() {
             let meet = format!("(and {} {} (= {} {}))", p.guard, q.guard, rp[i], xp[j]);
             let same = if p.what == q.what && p.args.len() == q.args.len() {
@@ -1062,11 +1065,30 @@ pub(crate) fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, Strin
 /// Runs `query` through `z3` (the `LARP_SMT` program, else `z3` on the path)
 /// with a limit of `timeout_ms`.
 pub(crate) fn prove(r: &Module, x: &Module, den: Denorm, timeout_ms: u64) -> Smt {
-    let q = match query(r, x, den) {
+    // building the query counts against the same limit as solving it
+    BUILD_DEADLINE.set(Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms)));
+    let q = query(r, x, den);
+    BUILD_DEADLINE.set(None);
+    let q = match q {
         Ok(q) => q,
+        Err(e) if e.contains(OVER_TIME) => return Smt::Unknown(e),
         Err(e) => return Smt::Unsupported(e),
     };
     solve(&q, timeout_ms)
+}
+
+thread_local! {
+    /// When a query being built must be given up (see [`prove`]).
+    static BUILD_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+const OVER_TIME: &str = "query construction over the time limit";
+
+fn over_time() -> Result<(), String> {
+    match BUILD_DEADLINE.get() {
+        Some(d) if std::time::Instant::now() > d => Err(OVER_TIME.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Runs one SMT-LIB 2 query; `unsat` is [`Smt::Equal`].
