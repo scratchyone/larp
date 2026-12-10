@@ -263,7 +263,17 @@ impl<'a> Ana<'a> {
                             }
                             Reg::S(_) => U::Uni,
                             Reg::V(_) => {
-                                if src || worst == U::Var { U::Var } else { U::Uni }
+                                // Uniform in the lanes that run it: EXEC and the old value
+                                // of the destination (kept in the other lanes) left out.
+                                let wr: Vec<Reg> = i.writes.iter().map(|w| w.0).collect();
+                                let active = i
+                                    .reads
+                                    .iter()
+                                    .filter(|x| !is_exec(x.0) && !(matches!(x.0, Reg::V(_)) && wr.contains(&x.0)))
+                                    .map(|x| self.get(&x.1))
+                                    .max()
+                                    .unwrap_or(U::Uni);
+                                if src || active == U::Var { U::Var } else { U::Uni }
                             }
                         };
                         if self.get(&v) < nu {

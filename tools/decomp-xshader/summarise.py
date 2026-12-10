@@ -58,7 +58,11 @@ for st in ['all', 'cs', 'ms', 'vs', 'ps']:
         depth = sum(f(r, 'depth_only_pairs') for r in paired)
         print(f"  interface: {len(paired)} first stages paired in {pairs} pipelines ({depth} without pixel stage); in pipelines at all: {sum(1 for r in rs if r['in_pipelines']=='1')}")
         print(f"    dead param channels (union over pixel stages): {sum(f(r,'dead_channels_union') for r in paired)} of {sum(f(r,'param_channels') for r in paired)}")
-        print(f"    instructions only feeding unread outputs: union {100.0*du/la if la else 0:.1f}% of live; per pipeline {100.0*dps/lap if lap else 0:.1f}% (pipeline-weighted)")
+        lah = sum(f(r, 'live_all_hi') for r in paired)
+        duh = sum(f(r, 'dead_ins_union_hi') for r in paired)
+        print(f"    instructions only feeding unread outputs: union {100.0*du/la if la else 0:.1f}% of live (old-value reads ignored: {100.0*duh/lah if lah else 0:.1f}%); per pipeline {100.0*dps/lap if lap else 0:.1f}% (pipeline-weighted)")
+        nps = [r for r in paired if f(r, 'depth_only_pairs')]
+        print(f"    first stages used in a pipeline without pixel stage: {len(nps)}, {sum(f(r,'ins') for r in nps)} instructions")
         if dxil:
             dd = sum(dxil.get(int(r['i']), 0) * f(r, 'dead_ins_union') / max(f(r, 'live_all'), 1) for r in paired)
             dt = sum(dxil.get(int(r['i']), 0) for r in paired)
