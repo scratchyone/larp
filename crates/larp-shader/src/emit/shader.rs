@@ -1005,7 +1005,7 @@ impl Shader {
     pub(crate) fn finish_with_passes(self, passes: u64) -> Vec<u8> {
         let split = (self.mesh.is_some() && split_wanted()).then(|| {
             let ids: Vec<u32> = (0..self.outputs.len() as u32)
-                .filter(|&k| matches!(self.outputs[k as usize].kind, 3) || self.outputs[k as usize].name.starts_with("SV_Depth"))
+                .filter(|&k| matches!(self.outputs[k as usize].kind, 3 | 6 | 7) || self.outputs[k as usize].name.starts_with("SV_Depth"))
                 .collect();
             (self.m.position_class(&ids), self.split_stages(passes))
         });
