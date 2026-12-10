@@ -132,10 +132,6 @@ fn load(a: &Args) -> (Vec<Pipe>, HashMap<u64, Shader>, usize) {
         {
             continue;
         }
-        let mut parts: Vec<&[u8]> = Vec::new();
-        for s in &r.subs {
-            parts.push(&s.kind.to_le_bytes()[..]);
-        }
         let mut whole = Vec::new();
         for s in &r.subs {
             whole.extend_from_slice(&s.kind.to_le_bytes());
@@ -202,7 +198,6 @@ fn load(a: &Args) -> (Vec<Pipe>, HashMap<u64, Shader>, usize) {
             samples,
             sample_mask,
         });
-        let _ = parts;
     }
     (pipes, shaders, total)
 }
@@ -966,9 +961,9 @@ unsafe fn record(c: &Ctx, l: &Layout, t: &Targets, cb: vk::CommandBuffer, p: &Pi
         d.cmd_set_blend_constants(cb, &[0.0; 4]);
         d.cmd_set_depth_bounds(cb, 0.0, 1.0);
         if c.logic_op {
-            so.cmd_set_logic_op_enable_ext(cb, st.logic.is_some());
+            so.cmd_set_logic_op_enable(cb, st.logic.is_some());
             if let Some(op) = st.logic {
-                so.cmd_set_logic_op_ext(cb, op);
+                so.cmd_set_logic_op(cb, op);
             }
         }
         if !st.blends.is_empty() {

@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "std", "debug"] }
 
 [profile.release]
 debug = false
