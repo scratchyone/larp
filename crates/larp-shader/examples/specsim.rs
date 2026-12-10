@@ -172,6 +172,8 @@ fn main() {
                 let v = read_vals(&std::fs::read(p).ok()?);
                 let base = counted(c);
                 let (spec, guard) = spec::with_values(v, || counted(c));
+                let spec = if spec::refused() { counted(c) } else { spec };
+                let guard = if spec::refused() { Vec::new() } else { guard };
                 Some(match (base, spec) {
                     (Ok((stage, bl, b, _)), Ok((_, sl, s, _))) => {
                         format!("{name},{stage},{},{bl},{},{sl},{}", row(&b), row(&s), guard.len())

@@ -978,6 +978,9 @@ impl Shader {
         // validator compares the flags with what the code uses).
         self.set_opt_context();
         if passes != 0 {
+            if super::spec::on() && self.m.preserve_fp_contraction {
+                super::spec::note_refused();
+            }
             self.m.optimise(passes);
             #[cfg(test)]
             super::spec::observe(&self.m);
