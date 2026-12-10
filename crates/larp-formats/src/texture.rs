@@ -1103,7 +1103,7 @@ impl Layout {
         // Bands split the linear rows in order: they must not overlap, which
         // a depth pitch shorter than a slice's rows would make them.
         let ordered = depth == 1 || depth_pitch >= (m.height as usize - 1) * row_pitch + bytes;
-        let wanted = if DETILE && ordered && units >= 8 && total >= PARALLEL_MIN_BYTES {
+        let wanted = if DETILE && bands_on() && ordered && units >= 8 && total >= PARALLEL_MIN_BYTES {
             std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
                 .min(4)
@@ -1151,6 +1151,14 @@ impl Layout {
         drop(helpers);
         Ok(())
     }
+}
+
+/// Whether large detiles are split into bands (`LARP_DETILE_BANDS`, off
+/// by default until an in-world A/B shows it helps; read once). The unit
+/// tests always band, so they cover the banded path.
+fn bands_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(test) || *ON.get_or_init(|| larp_core::switch::on("LARP_DETILE_BANDS"))
 }
 
 /// Helper threads that all detiles in the process may run at once. The

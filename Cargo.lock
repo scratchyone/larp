@@ -241,6 +241,9 @@ dependencies = [
 [[package]]
 name = "larp-formats"
 version = "0.1.0"
+dependencies = [
+ "larp-core",
+]
 
 [[package]]
 name = "larp-game"
