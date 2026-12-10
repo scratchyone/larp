@@ -555,6 +555,7 @@ impl Segment {
     /// and pipeline where they change; all known arguments at the first
     /// draw and after a root signature change, else those that differ from
     /// the draw before).
+    #[cfg(test)]
     pub(crate) fn plan(&self) -> Vec<Cmd> {
         self.plan_with(false)
     }
