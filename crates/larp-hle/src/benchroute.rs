@@ -1602,6 +1602,7 @@ fn start_flight(scene: &'static Scene, mover: Entity, frame: i64) -> Step<Flight
         None
     };
     tracing::info!("bench route: {}: start ({})", scene.name, scene.about);
+    larp_loader::cpu_sample_route_started();
     let held = hold().or(scene.hold);
     tracing::info!(
         game_frame = frame,
