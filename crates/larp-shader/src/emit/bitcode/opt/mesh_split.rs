@@ -707,13 +707,46 @@ impl Module {
             }
         }
         let mut first_of = first_of;
-        for (&i, leaves) in &at_first {
-            if need[i as usize] {
-                let x = first_of[&i];
-                let _ = leaves;
-                let at = self.take_at_first(i, x, &roles, wave, searched.contains(&i))?;
-                first_of.insert(i, at);
+        // Last in the program first: a read made with a loop of its own (a
+        // search) then lies after every read still to be made, never on its way.
+        let rank = {
+            let mut seen = vec![false; self.blocks.len()];
+            let mut post = Vec::new();
+            let mut stack = vec![(0usize, 0usize)];
+            seen[0] = true;
+            while let Some(&mut (b, ref mut k)) = stack.last_mut() {
+                let succ: Vec<usize> = super::successors(self.blocks[b].term).iter().copied().collect();
+                if *k < succ.len() {
+                    let s = succ[*k];
+                    *k += 1;
+                    if !seen[s] {
+                        seen[s] = true;
+                        stack.push((s, 0));
+                    }
+                } else {
+                    post.push(b);
+                    stack.pop();
+                }
             }
+            let mut rank = vec![usize::MAX; self.blocks.len()];
+            for (k, &b) in post.iter().rev().enumerate() {
+                rank[b] = k;
+            }
+            rank
+        };
+        let mut reads: Vec<(usize, usize, u32)> = at_first
+            .keys()
+            .copied()
+            .filter(|&i| need[i as usize])
+            .filter_map(|i| {
+                (0..self.blocks.len()).find_map(|b| self.blocks[b].body.iter().position(|&x| x == i).map(|k| (rank[b], k, i)))
+            })
+            .collect();
+        reads.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, _, i) in reads {
+            let x = first_of[&i];
+            let at = self.take_at_first(i, x, &roles, wave, searched.contains(&i))?;
+            first_of.insert(i, at);
         }
         let firsts: Vec<(V, V)> = first_of
             .iter()
@@ -1011,7 +1044,10 @@ impl Module {
             let mut placed: HashSet<usize> = HashSet::new();
             while order.len() < region.len() {
                 let before = order.len();
-                for &r in &region {
+                // (in block order: the same program every time)
+                let mut rs: Vec<usize> = region.iter().copied().collect();
+                rs.sort_unstable();
+                for r in rs {
                     if !placed.contains(&r) && (r == top || preds[r].iter().all(|p| !region.contains(p) || placed.contains(p))) {
                         placed.insert(r);
                         order.push(r);
