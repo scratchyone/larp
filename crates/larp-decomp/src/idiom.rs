@@ -58,7 +58,7 @@ rules! {
         "(FMul a b)", 4;
     LMAD_NATIVE = 5, "mad_legacy_native",
         "(MadLegacy a b c) = select(a==0 || b==0, +0, a*b) + c",
-        "(zero(a) -> finite(b)) && (zero(b) -> finite(a)) && c != -0",
+        "(zero(a) -> finite(b)) && (zero(b) -> finite(a)) && c never acts as -0 (flushed)",
         "(FAdd (FMul a b) c)", 4;
     MM_NOFIX = 6, "maxmin_no_zero_fixup",
         "(FMax a b) / (FMin a b) with lower.rs's both-zero sign fixup",
@@ -127,9 +127,10 @@ fn sign_insensitive_use(dag: &ExprDag, facts: &FactTable, user: NodeId, v: NodeI
         Op::MulLegacy => true,
         // as a factor the legacy test treats ±0 alike; as the addend, no
         Op::MadLegacy { .. } => pos.iter().all(|&p| p < 2),
-        Op::FAdd if pos.len() == 1 => !other(1 - pos[0]).nzero,
-        Op::FSub if pos == [0] => !other(1).pzero,
-        Op::FSub if pos == [1] => !other(0).nzero,
+        // ±0 + y is y for y not acting as −0 (a negative denormal flushes to −0)
+        Op::FAdd if pos.len() == 1 => !other(1 - pos[0]).zeroish_neg(),
+        Op::FSub if pos == [0] => !other(1).zeroish_pos(),
+        Op::FSub if pos == [1] => !other(0).zeroish_neg(),
         Op::FToI { .. } | Op::Exp2 | Op::Cos => true,
         _ => false,
     }
@@ -166,7 +167,7 @@ pub fn find(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
             (Op::MadLegacy { .. }, Scalar::F32) => {
                 let (a, b, c) = (f(0), f(1), f(2));
                 let (oa, ob) = (ok(&a, &b), ok(&b, &a));
-                if (oa && ob) || (no_zero_nan(&a, &b) && !c.nzero) {
+                if (oa && ob) || (no_zero_nan(&a, &b) && !c.zeroish_neg()) {
                     Some(LMAD_NATIVE)
                 } else if oa {
                     Some(LM_DROP_A)
