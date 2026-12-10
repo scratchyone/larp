@@ -1116,4 +1116,41 @@ mod tests {
         let st = p.m.perceptual(UNGUARD, DEAD);
         assert_eq!(st.unguarded, 0);
     }
+
+    #[test]
+    fn vertex_outputs_are_tolerant_only_where_listed_and_their_index_stays_exact() {
+        let mut p = ps();
+        let (x, y) = (p.read("x"), p.read("y"));
+        let idx_f = p.read("lane");
+        let idx = p.m.cast(p.b, Cast::FpToUi, idx_f, p.i32t);
+        let v = p.m.bin(p.b, Bin::Mul, x, y);
+        let w = p.m.bin(p.b, Bin::Add, x, y);
+        let void = p.m.void();
+        let i8t = p.m.int(8);
+        let ft = p.m.func_ty(void, vec![p.i32t, p.i32t, p.i32t, i8t, p.f32t, p.i32t]);
+        let f = p.m.function("dx.op.storeVertexOutput.f32", ft, Some(Attr::NoUnwind), false);
+        let (k, s0, s1, r, c) = (p.m.i32(171), p.m.i32(0), p.m.i32(1), p.m.i32(0), p.m.i8(0));
+        p.m.call(p.b, f, vec![k, s0, r, c, v, idx]);
+        p.m.call(p.b, f, vec![k, s1, r, c, w, idx]);
+        assert!(!p.exact(v), "listed vertex output");
+        assert!(p.exact(w), "unlisted vertex output");
+        assert!(p.exact(idx_f), "the vertex index of a tolerant store");
+    }
+
+    #[test]
+    fn pixel_input_columns_split_colour_reads_from_discard_reads() {
+        let mut p = ps();
+        let i8t = p.m.int(8);
+        let ft = p.m.func_ty(p.f32t, vec![p.i32t, p.i32t, p.i32t, i8t, p.i32t]);
+        let f = p.m.function("dx.op.loadInput.f32", ft, Some(Attr::ReadNone), false);
+        let (k, s0, s1, r, c0, c1, u) = (p.m.i32(4), p.m.i32(0), p.m.i32(1), p.m.i32(0), p.m.i8(0), p.m.i8(1), p.m.undef(p.i32t));
+        let col = p.m.call(p.b, f, vec![k, s0, r, c0, u]);
+        let uv = p.m.call(p.b, f, vec![k, s1, r, c1, u]);
+        let tint = p.m.bin(p.b, Bin::Mul, col, uv);
+        p.store(0, tint);
+        let half = p.m.f32(0.5f32.to_bits());
+        let kill = p.m.cmp(p.b, pred::OLT, uv, half);
+        p.discard(kill);
+        assert_eq!(p.m.perceptual_input_columns(), vec![(0, 0b01, 0), (1, 0b10, 0b10)]);
+    }
 }

@@ -6,7 +6,7 @@
 //! (`PerceptualStats`). Host settings as larp-gpu sets them on a 5070 Ti
 //! (wave32, hardware f16 RTZ, native 16-bit, NVIDIA). `CENSUS_STRIDE` /
 //! `CENSUS_OFFSET` take containers `i % stride == offset`; `CENSUS_THREADS`
-//! (default all cores); `CENSUS_ONLY` (comma-separated indices); `CENSUS_DXIL_DIR` (also write each container there, for dxv). Reads only the file it is given; writes only counts.
+//! (default all cores); `CENSUS_ONLY` (comma-separated indices); `CENSUS_DXIL_DIR` (also write each container there, for dxv); `CENSUS_MESH_PAIRS` (`ms:ps,...`, mesh programs translated per pixel stage). Reads only the file it is given; writes only counts.
 use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -85,6 +85,47 @@ fn main() {
             });
         }
     });
+    // `CENSUS_MESH_PAIRS=ms:ps,...`: each mesh program translated for its
+    // pixel stage (`translate_mesh_perceptual`), as a row of stage `MsFor`.
+    if let Ok(pairs) = std::env::var("CENSUS_MESH_PAIRS") {
+        larp_shader::emit::set_host_max_wave(32);
+        larp_shader::emit::set_host_hw_f16_rtz(true);
+        larp_shader::emit::set_host_native16(true);
+        larp_shader::emit::set_host_nvidia(true);
+        larp_shader::emit::set_view_heap_limit(999_999);
+        larp_shader::emit::set_view_title_limit(606_782);
+        for pair in pairs.split(',') {
+            let Some((ms, ps)) = pair.split_once(':') else { continue };
+            let (Ok(ms), Ok(ps)) = (ms.trim().parse::<usize>(), ps.trim().parse::<usize>()) else { continue };
+            let (Some(&mc), Some(&pc)) = (cs.get(ms), cs.get(ps)) else { continue };
+            let Ok(Ok(pixel)) = std::panic::catch_unwind(|| larp_shader::emit::translate(pc)) else { continue };
+            let _ = larp_shader::emit::take_perceptual_stats();
+            let r = std::panic::catch_unwind(|| larp_shader::emit::translate_mesh_perceptual(mc, &pixel.dxil, false));
+            let st = larp_shader::emit::take_perceptual_stats().unwrap_or_default();
+            let (bytes, err) = match r {
+                Ok(Some(Ok(h))) => (h.dxil.len(), format!("ps={ps}")),
+                Ok(None) => (0, format!("ps={ps} no tolerant input")),
+                Ok(Some(Err(e))) => (0, format!("ps={ps} {}", e.to_string().replace([',', '\n'], ";"))),
+                Err(_) => (0, format!("ps={ps} panic")),
+            };
+            rows.lock().unwrap().push(format!(
+                "{ms},MsFor,{bytes},{},{},{},{},{},{},{},{},{},{},{},{},{},{err}",
+                st.insts,
+                st.float_insts,
+                st.tolerant_float,
+                st.guards,
+                st.tolerant_guards,
+                st.guards_after,
+                st.fmads,
+                st.flagged,
+                st.guards_exact_by.map(|n| n.to_string()).join(";"),
+                st.fdivs,
+                st.tolerant_fdivs,
+                st.unguarded,
+                st.scrubbed
+            ));
+        }
+    }
     let mut rows = rows.into_inner().unwrap();
     rows.sort_by_key(|r| r.split(',').next().unwrap().parse::<usize>().unwrap());
     let mut f = std::fs::File::create(&a[2]).unwrap();
