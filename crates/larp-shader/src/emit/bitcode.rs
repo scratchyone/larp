@@ -371,6 +371,8 @@ pub(crate) struct Module {
     pub(crate) is_mesh_or_pixel: bool,
     #[cfg(feature = "attrib")]
     pub(crate) tags: Vec<u32>,
+    #[cfg(feature = "attrib")]
+    pub(crate) invariant_sigs: Vec<i64>,
 }
 
 impl Module {
@@ -1160,6 +1162,51 @@ impl Module {
             };
             *counts.entry((u32::MAX, t.into())).or_default() += 1;
         }
+        // The data slice behind the invariant outputs' stores (control dependences not followed).
+        let mut seen = vec![false; self.insts.len()];
+        let mut stack: Vec<u32> = Vec::new();
+        for &b in layout {
+            for &i in &self.blocks[b].body {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize].name.starts_with("dx.op.store")
+                    && self.funcs[*f as usize].name.contains("Output")
+                    && args.get(1).and_then(|&a| self.int_value(a)).is_some_and(|id| self.invariant_sigs.contains(&id))
+                {
+                    stack.push(i);
+                }
+            }
+        }
+        let mut slice = 0u64;
+        while let Some(i) = stack.pop() {
+            if std::mem::replace(&mut seen[i as usize], true) {
+                continue;
+            }
+            slice += 1;
+            let mut push = |v: &V| {
+                if let V::Inst(j) = v {
+                    stack.push(*j);
+                }
+            };
+            match &self.insts[i as usize].op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+                    push(a);
+                    push(b);
+                }
+                Op::Cast(_, a) | Op::Extract(a, _) | Op::Load(a) => push(a),
+                Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
+                    push(a);
+                    push(b);
+                    push(c);
+                }
+                Op::Call(_, args) => args.iter().for_each(&mut push),
+                Op::Phi(inc) => inc.iter().for_each(|(v, _)| push(v)),
+                Op::Gep(_, a, idx) => {
+                    push(a);
+                    idx.iter().for_each(&mut push);
+                }
+            }
+        }
+        super::attrib::record_slice(slice);
         super::attrib::record(counts.into_iter().map(|((t, k), n)| (t, k, n)).collect());
     }
 

@@ -1323,6 +1323,18 @@ impl Shader {
         self.m.single_latches();
         #[cfg(test)]
         super::lane_reach_tests::note_runs(&self.m);
+        // Outputs every pipeline must compute bit for bit alike (position, clip and cull
+        // distances, depth): the attribution counts their backward slice.
+        #[cfg(feature = "attrib")]
+        {
+            self.m.invariant_sigs = self
+                .outputs
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e.kind, 3 | 6 | 7 | 17 | 18 | 19))
+                .map(|(i, _)| i as i64)
+                .collect();
+        }
         let dxil = container::program(kind << 16 | 0x66, &self.m.write());
         // DXC's optimizer over the module (opt-in, `super::dxc`).
         let for_dxc = super::dxc_o3()

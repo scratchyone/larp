@@ -39,6 +39,7 @@ struct Row {
     error: String,
     attr: Vec<(String, &'static str, String, u32)>,
     lifted: String,
+    slice: u64,
     ops: HashMap<&'static str, u32>,
 }
 
@@ -120,7 +121,7 @@ fn main() {
                         Err(e) => (String::new(), 0, 0, 0, HashMap::from([("<undecodable>", 0)])).tap(|_| eprintln!("{i}: {e}")),
                     };
                     #[cfg(feature = "attrib")]
-                    let _ = larp_shader::emit::attrib::take();
+                    let _ = (larp_shader::emit::attrib::take(), larp_shader::emit::attrib::take_slice());
                     let t = std::time::Instant::now();
                     #[cfg(not(feature = "decomp"))]
                     let (r, lifted) = (std::panic::catch_unwind(|| larp_shader::emit::translate(c)), String::new());
@@ -162,6 +163,10 @@ fn main() {
                             }
                         })
                         .collect();
+                    #[cfg(feature = "attrib")]
+                    let slice = larp_shader::emit::attrib::take_slice();
+                    #[cfg(not(feature = "attrib"))]
+                    let slice = 0u64;
                     #[cfg(not(feature = "attrib"))]
                     let attr: Vec<(String, &'static str, String, u32)> = Vec::new();
                     let (dxil_bytes, error) = match r {
@@ -190,6 +195,7 @@ fn main() {
                         error,
                         attr,
                         lifted,
+                        slice,
                         ops,
                     });
                 }
@@ -204,7 +210,7 @@ fn main() {
     let roles: &[&str] = &[larp_shader::emit::attrib::ROLES.as_slice(), &["opt_created"]].concat();
     #[cfg(not(feature = "attrib"))]
     let roles: &[&str] = &[];
-    write!(f, "i,stage,container_bytes,code_bytes,machine_ins,ir_ins,dxil_ins,dxil_bytes,translate_ms,cost_proxy,error").unwrap();
+    write!(f, "i,stage,container_bytes,code_bytes,machine_ins,ir_ins,dxil_ins,dxil_bytes,translate_ms,cost_proxy,error,invariant_slice_ins").unwrap();
     for r in roles {
         write!(f, ",role_{r}").unwrap();
     }
@@ -215,7 +221,7 @@ fn main() {
     for r in &rows {
         write!(
             f,
-            "{},{},{},{},{},{},{},{},{:.2},{:.0},{}",
+            "{},{},{},{},{},{},{},{},{:.2},{:.0},{},{}",
             r.i,
             r.stage,
             r.container,
@@ -226,7 +232,8 @@ fn main() {
             r.dxil_bytes,
             r.ms,
             (r.dxil_ins as f64).powf(1.12),
-            r.error
+            r.error,
+            r.slice
         )
         .unwrap();
         for role in roles {
