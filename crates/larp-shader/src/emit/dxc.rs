@@ -33,7 +33,10 @@ use super::validator::{Blob, Guid, Hresult, Object, method, release};
 /// (`-gvn`, `-early-cse`) and loop-invariant code motion, which only keep
 /// values live longer than the lowering's rematerialization does;
 /// instruction sinking, which moves work into control flow fewer lanes
-/// take; and the passes that find nothing here.
+/// take; and the passes that find nothing here. Last, loop
+/// simplification gives every loop one latch again where control flow
+/// simplification merged a loop's back edges (dxil-spirv needs one,
+/// `Module::single_latches`).
 pub const PIPELINE: &[&str] = &[
     "-targetlibinfo",
     "-instcombine,NoSink=1",
@@ -42,6 +45,7 @@ pub const PIPELINE: &[&str] = &[
     "-instcombine,NoSink=1",
     "-simplifycfg",
     "-dce",
+    "-loop-simplify",
 ];
 
 /// `IDxcOptimizer` and its class, and the validator's.
