@@ -72,6 +72,18 @@ debug = "line-tables-only"
 # `larp-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
 
+# The play build as vodka (skuza-oss/vodka, GPL-3.0) publishes its own
+# (`scripts/build-release.ps1` there): fat LTO and one codegen unit, for an
+# A/B against the thin-LTO release DLL (`cargo xwin build --profile
+# play-fat -p larp --features mimalloc`, with
+# `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-cpu=x86-64-v3"`
+# for vodka's AVX2 code generation). Only code generation changes: no
+# output a shader or the title sees.
+[profile.play-fat]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
