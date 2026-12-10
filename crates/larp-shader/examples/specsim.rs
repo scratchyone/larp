@@ -117,17 +117,14 @@ fn main() {
                 let base = counted(c);
                 let line = match base {
                     Err(e) => format!("{i},{h},ERR {e}"),
-                    Ok((stage, _, s, k)) => {
-                        let mut l = format!(
-                            "{i},{h},{stage},{},{},{},{},{},{},{}",
-                            row(&s),
-                            k.seeds,
-                            k.int_ops,
-                            k.float_ops,
-                            k.branches,
-                            k.dead_max,
-                            k.dead_min
-                        );
+                    Ok((stage, _, s, ks)) => {
+                        let mut l = format!("{i},{h},{stage},{}", row(&s));
+                        for k in ks {
+                            l += &format!(
+                                ",{},{},{},{},{},{}",
+                                k.seeds, k.int_ops, k.float_ops, k.branches, k.dead_max, k.dead_min
+                            );
+                        }
                         if zeros {
                             let v = Values { fill: Some(0), ..Values::default() };
                             let (r, g) = spec::with_values(v, || counted(c));
