@@ -187,6 +187,7 @@ pub(crate) fn presented(frame: u64) {
                 Start::Frame(n) => (next >= n).then(|| format!("frame {n}")),
                 Start::Secs(s) => (first.elapsed().as_secs_f64() >= s).then(|| format!("{s} s after the first present")),
                 Start::Route(d) => lock(&ROUTE_AT)
+                    .as_ref()
                     .is_some_and(|at| at.elapsed().as_secs_f64() >= d)
                     .then(|| format!("{d} s after the bench route's start")),
                 Start::File => (frame % 30 == 0 && c.folder.join("GO").exists()).then(|| "GO".to_owned()),
