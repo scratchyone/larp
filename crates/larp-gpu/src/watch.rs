@@ -326,6 +326,12 @@ pub(crate) fn ask_once_end() {
     }
 }
 
+/// The number of the last asking (`crate::incr`'s CPU stamps): every page
+/// the journal has seen written has a number at most this.
+pub(crate) fn asking() -> u64 {
+    journal_read().asked
+}
+
 /// We wrote title memory `[at, at + len)` while a submission's one asking
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.

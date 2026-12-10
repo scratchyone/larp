@@ -1729,6 +1729,9 @@ pub(crate) fn title_groups(
                 twin_out_ran = true;
             }
             if twin_out_ran {
+                // A depth texture and its twin agree again: no byte of title
+                // memory changed (`crate::incr`).
+                crate::incr::wrote(list, Some(Vec::new()));
                 list.note_gpu_work();
             }
             if opt {
@@ -1758,6 +1761,7 @@ pub(crate) fn title_groups(
                 twin_in_ran = true;
             }
             if twin_in_ran {
+                crate::incr::wrote(list, Some(Vec::new()));
                 list.note_gpu_work();
             }
         }

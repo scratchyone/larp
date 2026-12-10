@@ -3390,6 +3390,139 @@ impl State {
         a
     }
 
+    /// `LARP_INCR`: the key of a dispatch of compute pipeline `p` on
+    /// `grid` with the root arguments set now: the pipeline (by its
+    /// serial), the grid, every root argument, and every descriptor its
+    /// stages read as the title's records have it now (the views
+    /// [`Self::dispatch_access`] resolves, and the samplers); 0 when one is
+    /// not known. With it, the title textures it writes through unordered
+    /// views (for verify mode's copies).
+    fn incr_key(&self, p: &HostPipeline, grid: [u32; 3]) -> (u64, Vec<This>) {
+        use crate::incr::Mix;
+        let roots = &self.compute;
+        let mut outputs = Vec::new();
+        let mut m = Mix::default().words([p.incr.serial, u64::from(grid[0]), u64::from(grid[1]), u64::from(grid[2])]);
+        for root in roots {
+            m = match root {
+                Root::None => m.word(0),
+                Root::Table(t) => m.words([1, *t]),
+                Root::Constants(v) => m.words([2, v.len() as u64]).words(v.iter().map(|&w| u64::from(w))),
+                Root::View(at, size) => m.words([3, *at, *size]),
+            };
+        }
+        let mut view = |m: Mix, v: &View, outputs: &mut Vec<This>| -> Mix {
+            if let View::Unordered(r, _, _) = v
+                && crate::resource::buffer_bytes(*r as This).is_none()
+            {
+                outputs.push(*r as This);
+            }
+            crate::incr::view_key(m, v)
+        };
+        for stage in &p.stages {
+            let t = stage.translated();
+            let plan = &stage.plan;
+            if t.replaced || stage.shader.hot_reloaded() {
+                return (0, outputs);
+            }
+            let reach = if plan.lists {
+                match stage.shader.table_reach() {
+                    Ok(reach) => Some(reach),
+                    Err(_) => return (0, outputs),
+                }
+            } else {
+                None
+            };
+            for u in &t.used {
+                match (u.root, u.kind) {
+                    (RootType::Constants | RootType::ImmediateSampler | RootType::Descriptor, _) => {}
+                    (RootType::SamplerHeap, _) => return (0, outputs),
+                    (RootType::Table, ResourceType::Srv | ResourceType::Uav | ResourceType::Cbv) if reach.is_some() => {}
+                    (RootType::Table, _) => {
+                        let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                            return (0, outputs);
+                        };
+                        let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                            return (0, outputs);
+                        };
+                        m = view(m.word(u64::from(u.slot)), &v, &mut outputs);
+                    }
+                    _ => return (0, outputs),
+                }
+            }
+            if let Some(reach) = reach {
+                for (slot, entries) in &reach.tables {
+                    let Some(&Root::Table(base)) = roots.get(usize::from(*slot)) else {
+                        return (0, outputs);
+                    };
+                    for &k in entries {
+                        let Some(v) = base.checked_add(u64::from(k) * 32).and_then(crate::descriptor::view) else {
+                            return (0, outputs);
+                        };
+                        m = view(m.words([u64::from(*slot), u64::from(k)]), &v, &mut outputs);
+                    }
+                }
+            }
+        }
+        (m.done(), outputs)
+    }
+
+    /// `LARP_INCR`: tells the executor what the draw just recorded on
+    /// `list` writes: its render targets and depth, or anything when a
+    /// stage of its pipeline stores to memory.
+    fn incr_drawn(&self, list: &HostList) {
+        if !crate::incr::on() {
+            return;
+        }
+        let stores = crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| {
+            p.stages.iter().any(|s| {
+                let t = s.translated();
+                t.stores || t.stores_images || t.stores_by_address
+            })
+        });
+        if stores {
+            crate::incr::wrote(list, None);
+            return;
+        }
+        let written: Vec<This> =
+            self.targets.iter().chain(std::iter::once(&self.depth)).filter(|&&r| r != 0).map(|&r| r as This).collect();
+        crate::incr::wrote_resources(list, &written);
+    }
+
+    /// `LARP_INCR`: logs a dispatch of `p` on `grid` about to be recorded
+    /// on `list` (`access`: what it reads and writes, if known already);
+    /// the predicate to record it under, if it may be skipped.
+    fn incr_dispatch(
+        &self,
+        list: &HostList,
+        p: &HostPipeline,
+        grid: [u32; 3],
+        access: Option<crate::render_graph::Access>,
+    ) -> (Option<(ID3D12Resource, u64)>, Vec<This>) {
+        let access = access.unwrap_or_else(|| self.dispatch_access(p));
+        let code = p.incr.program(p);
+        let (key, outputs) = if access.unknown { (0, Vec::new()) } else { self.incr_key(p, grid) };
+        let skippable = key != 0
+            && !access.unknown
+            && !matches!(code, crate::incr::engine::Program::Nondeterministic(_))
+            && !list.queries().open();
+        let predicate = if skippable { crate::incr::predicate(list) } else { None };
+        crate::incr::name(p.incr.serial, &p.name);
+        crate::incr::exec(
+            list,
+            crate::incr::Exec {
+                key,
+                program: p.incr.serial,
+                access,
+                code,
+                kind: crate::incr::Kind::Dispatch,
+                covers: false,
+                slot: predicate.as_ref().map(|p| p.0),
+                zone: 0,
+            },
+        );
+        (predicate.map(|(_, buffer, at)| (buffer, at)), outputs)
+    }
+
     /// Keeps `unk` for the list, once; whether this was the first time.
     #[inline]
     fn keep_unk(&mut self, list: &HostList, id: usize, unk: Option<&windows::core::IUnknown>) -> bool {
@@ -5708,8 +5841,13 @@ impl State {
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         let fusion = crate::perf_flags::opt_pass_fusion();
+        let incr = crate::incr::on();
+        let mut incr_access = None;
         if fusion {
             let access = self.dispatch_access(p);
+            if incr {
+                incr_access = Some(access.clone());
+            }
             let stage = p.stages.first();
             let grid = crate::render_graph::Grid {
                 groups: [x, y, z],
@@ -5726,6 +5864,7 @@ impl State {
         let split_large = matches!(p.group_base, Some(_) if x > crate::indirect::PART);
         let can_batch = !cfg!(feature = "diagnostics")
             && !fusion
+            && !incr
             && crate::perf_flags::opt_draw_batch()
             && !split_large
             && !list.queries().open();
@@ -5768,6 +5907,12 @@ impl State {
         list.note_program(|| format!("dispatch {}", p.name));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        let (predicate, incr_outputs) = if incr { self.incr_dispatch(list, p, [x, y, z], incr_access) } else { (None, Vec::new()) };
+        if let Some((buffer, at)) = &predicate {
+            // SAFETY: an open list; the predicate's buffer is the list's
+            // scratch memory, held until it is reset.
+            unsafe { list.list.SetPredication(buffer, *at, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+        }
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -5787,7 +5932,14 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        if predicate.is_some() {
+            // SAFETY: an open list.
+            unsafe { list.list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+        }
         list.note_gpu_work();
+        if incr {
+            crate::incr::verify_copies(list, &incr_outputs);
+        }
         self.invalidate_vrs_image();
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -6651,6 +6803,7 @@ impl State {
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            self.incr_drawn(list);
             list.note_gpu_work();
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -8622,6 +8775,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            self.incr_drawn(list);
             list.note_gpu_work();
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
@@ -8928,6 +9082,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            self.incr_drawn(list);
             list.note_gpu_work();
             if hud.is_some() {
                 scissors(list, &self.scissors);
@@ -9222,6 +9377,14 @@ impl State {
         };
         if let Some((param, _)) = parts {
             self.sent.forget(true, param);
+        }
+        if crate::incr::on() {
+            if kind == DISPATCH {
+                let access = self.dispatch_access(&p);
+                crate::incr::wrote(list, (!access.unknown).then_some(access.writes));
+            } else {
+                self.incr_drawn(list);
+            }
         }
         list.note_gpu_work();
         if kind == DISPATCH {

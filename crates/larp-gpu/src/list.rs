@@ -1378,6 +1378,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 return true;
             };
             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
+            crate::incr::wrote(list, Some(vec![(dst, dst.saturating_add(len))]));
             list.note_gpu_work();
             list.list.ResourceBarrier(&[crate::host::transition(
                 &through,
@@ -1386,10 +1387,12 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             )]);
             crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
+            crate::incr::wrote(list, Some(vec![(dst, dst.saturating_add(len))]));
             list.note_gpu_work();
             list.keep(&through);
         } else {
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+            crate::incr::wrote(list, Some(vec![(dst, dst.saturating_add(len))]));
             list.note_gpu_work();
         }
     }
@@ -1460,6 +1463,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         // SAFETY: an open list and live textures.
         unsafe { list.list.CopyResource(to, from) };
+        crate::incr::wrote_resources(list, &[dst]);
         list.note_gpu_work();
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
@@ -1629,6 +1633,7 @@ extern "system" fn copy_texture_region(
             host_box,
         )
     };
+    crate::incr::wrote_resources(list, &[dst.resource]);
     list.note_gpu_work();
 }
 
@@ -1666,6 +1671,7 @@ fn owned_footprint_source(
     // above); `through` is fresh, so in the common state until this copy.
     unsafe {
         list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
+        crate::incr::wrote(list, Some(Vec::new()));
         list.note_gpu_work();
         list.list.ResourceBarrier(&[crate::host::transition(
             &through,
@@ -1751,6 +1757,7 @@ fn read_back(
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
+        crate::incr::wrote(list, Some(Vec::new()));
         list.note_gpu_work();
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
         return Ok(());
@@ -1781,6 +1788,7 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
+    crate::incr::wrote(list, Some(Vec::new()));
     list.note_gpu_work();
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
@@ -1826,6 +1834,7 @@ pub(crate) fn copy_into_block(
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
+    crate::incr::wrote(list, Some(Vec::new()));
     list.note_gpu_work();
     list.keep(buffer);
     true
@@ -1906,6 +1915,7 @@ extern "system" fn resolve(
                 );
             }
         }
+        crate::incr::wrote_resources(list, &[dst]);
         list.note_gpu_work();
     }
 }
@@ -1967,6 +1977,13 @@ extern "system" fn clear_rtv(
         uses(list, record.resource, RENDER_TARGET);
         list.list.ClearRenderTargetView(rtv, color, rects);
     }
+    if crate::incr::on() {
+        // SAFETY: a live texture.
+        let d = unsafe { texture.GetDesc() };
+        let whole = rects.is_none() && d.MipLevels == 1 && d.DepthOrArraySize == 1;
+        let words = color.map(|c| u64::from(c.to_bits()));
+        crate::incr::cleared(list, record.resource, whole, rects.map(rect_words), &words, &record_words(&record));
+    }
     list.note_gpu_work();
 }
 
@@ -2026,6 +2043,10 @@ extern "system" fn clear_dsv(
         list.list
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
     };
+    if crate::incr::on() {
+        let words = [u64::from(flags), u64::from(depth.to_bits()), u64::from(stencil)];
+        crate::incr::cleared(list, record.resource, false, rects.map(rect_words), &words, &record_words(&record));
+    }
     list.note_gpu_work();
 }
 
@@ -3663,4 +3684,16 @@ mod legacy_barrier_tests {
         assert!(held_twins.is_empty());
         assert!(held_owned.is_empty());
     }
+}
+
+/// `LARP_INCR`: a clear's rectangles as words, for its key.
+fn rect_words<T>(rects: &[T]) -> Vec<u64> {
+    // SAFETY: rectangles are plain words.
+    let bytes = unsafe { std::slice::from_raw_parts(rects.as_ptr().cast::<u8>(), std::mem::size_of_val(rects)) };
+    bytes.chunks(8).map(|c| c.iter().rev().fold(0u64, |w, &b| w << 8 | u64::from(b))).collect()
+}
+
+/// `LARP_INCR`: a view record as words, for its key.
+fn record_words(record: &crate::descriptor::RtvRecord) -> Vec<u64> {
+    rect_words(std::slice::from_ref(record))
 }
