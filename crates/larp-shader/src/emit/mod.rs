@@ -119,6 +119,12 @@ mod sampler;
 mod shader;
 pub mod spec;
 pub use bitcode::opt::legacy_lane::{LaneCounts, last_counts as legacy_lane_counts};
+
+/// The bit a loop report entry's offset has when a legacy multiply lane profile store
+/// wrote it (`LARP_LANE_PROFILE`): the rest is the region.
+pub fn bitcode_lane_report_bit() -> u32 {
+    bitcode::opt::legacy_lane::LANE_REPORT_BIT
+}
 mod threading;
 pub mod validator;
 mod wave;

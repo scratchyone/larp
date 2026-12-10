@@ -979,6 +979,13 @@ impl Shader {
         self.set_opt_context();
         if passes != 0 {
             self.m.optimise(passes);
+            // `LARP_LANE_PROFILE`: each region's miss block names it in the loop report.
+            for (block, id) in self.m.take_lane_misses() {
+                if super::loop_report() {
+                    let bit = super::bitcode::opt::legacy_lane::LANE_REPORT_BIT;
+                    self.report_loop(block, super::by_hash::current_hash(), bit | id);
+                }
+            }
             super::spec::note_stats(
                 self.m.spec_stats(),
                 [self.m.spec_ceiling(1), self.m.spec_ceiling(7), self.m.spec_ceiling(15)],

@@ -91,7 +91,15 @@ pub(crate) fn report() {
         };
         let reports = found.entry((hash, offset)).or_insert(0);
         *reports += 1;
-        if *reports == 1 {
+        let lane = larp_shader::emit::bitcode_lane_report_bit();
+        if *reports == 1 && offset & lane != 0 {
+            // `LARP_LANE_PROFILE`: a legacy multiply region a zero or denormal factor reached;
+            // `LARP_LANE_DENY` takes these lines (`<hash>:<region>`).
+            tracing::warn!(
+                lane_deny = format_args!("{hash:016x}:{}", offset & !lane),
+                "lane profile: a legacy multiply region saw a zero or denormal factor (said once per region)"
+            );
+        } else if *reports == 1 {
             tracing::warn!(
                 hash = format_args!("{hash:016x}"),
                 loop_at = format_args!("{offset:#x}"),

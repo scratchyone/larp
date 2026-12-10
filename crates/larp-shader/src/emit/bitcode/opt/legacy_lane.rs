@@ -60,7 +60,52 @@ pub struct LaneCounts {
     pub total_before_alu: u32,
     pub total_after_alu: u32,
     pub fast_path_alu: u32,
+    /// Regions left as they were by `LARP_LANE_DENY`.
+    pub denied: u32,
 }
+
+/// What the pass makes of each region it would take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// The fast lane with its exact fallback.
+    Lane,
+    /// The code as it was, plus the accumulator and, where it ends below the limit, a store
+    /// to the loop report's buffer naming the program and region (`LARP_LANE_PROFILE`, with
+    /// `LARP_LOOP_REPORT`): a run then names every region a zero or denormal factor reached.
+    Profile,
+}
+
+fn mode() -> Mode {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("LARP_LANE_PROFILE").is_some_and(|v| v != "0"));
+    if on { Mode::Profile } else { Mode::Lane }
+}
+
+/// Regions left as they are (`LARP_LANE_DENY`: a file of `<hash16>:<region>` lines, the
+/// regions a profile run saw reached by a zero or denormal factor).
+fn denied(hash: u64, region: u32) -> bool {
+    static DENY: std::sync::OnceLock<HashSet<(u64, u32)>> = std::sync::OnceLock::new();
+    DENY.get_or_init(|| {
+        let Some(path) = std::env::var_os("LARP_LANE_DENY") else { return HashSet::new() };
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (h, r) = l.trim().split_once(':')?;
+                Some((u64::from_str_radix(h, 16).ok()?, r.parse().ok()?))
+            })
+            .collect()
+    })
+    .contains(&(hash, region))
+}
+
+/// The loop report offset a region's profile store names: the region with the top bit set
+/// (a console loop offset never has it).
+pub const LANE_REPORT_BIT: u32 = 0x8000_0000;
+
+/// The placeholder a profile region's miss block calls; [`Module::take_lane_misses`] gives
+/// them to the shader, which stores the report there.
+const MISS: &str = "larp.lane_miss";
 
 thread_local! {
     static LAST: std::cell::Cell<Option<LaneCounts>> = const { std::cell::Cell::new(None) };
@@ -216,6 +261,25 @@ impl Module {
             })
             .collect();
         let mut changed = false;
+        let ordinal: HashMap<u32, u32> = {
+            let reached = self.reached();
+            let mut n = 0;
+            let mut o = HashMap::new();
+            for b in 0..self.blocks.len() {
+                if !reached[b] {
+                    continue;
+                }
+                for &i in &self.blocks[b].body {
+                    if self.legacy_guard(i).is_some() {
+                        o.insert(i, n);
+                        n += 1;
+                    }
+                }
+            }
+            o
+        };
+        let hash = crate::emit::by_hash::current_hash();
+        let mode = mode();
         let mut done: HashSet<usize> = HashSet::new();
         let mut slows: HashSet<usize> = HashSet::new();
         for _ in 0..ROUNDS {
@@ -225,9 +289,10 @@ impl Module {
                 if !reached[b] || done.contains(&b) {
                     continue;
                 }
-                match self.lane_block(b, &movable_call, &mut counts) {
+                match self.lane_block(b, &movable_call, &mut counts, &ordinal, hash, mode) {
                     Some(slow) => {
                         done.insert(slow);
+                        done.insert(b);
                         slows.insert(slow);
                         any = true;
                         changed = true;
@@ -252,6 +317,83 @@ impl Module {
         changed
     }
 
+    /// The integer accumulator over `factors` at the end of `b`'s body: `umin(bits(x) << 1)`,
+    /// and whether it reached `0x01000000` (no factor zero or denormal).
+    fn lane_accumulator(&mut self, b: usize, factors: &[V]) -> V {
+        let i32t = self.int(32);
+        let umin_ty = self.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let umin = self.function("dx.op.binary.i32", umin_ty, Some(super::super::Attr::ReadNone), false);
+        let k40 = self.i32(40);
+        let one = self.i32(1);
+        let mut acc: Option<V> = None;
+        for &x in factors {
+            let bits = self.cast(b, Cast::Bitcast, x, i32t);
+            let sh = self.bin(b, Bin::Shl, bits, one);
+            acc = Some(match acc {
+                None => sh,
+                Some(m) => self.call(b, umin, vec![k40, m, sh]),
+            });
+        }
+        let lim = self.i32(0x0100_0000);
+        self.cmp(b, pred::IUGE, acc.expect("a factor"), lim)
+    }
+
+    /// [`Mode::Profile`]: `b` up to the region's end, then the accumulator; a lane where it
+    /// is below the limit goes through a block that calls [`MISS`] with `id`. Returns that block.
+    fn profile_region(&mut self, b: usize, cut: usize, factors: &[V], id: u32) -> usize {
+        let body = std::mem::take(&mut self.blocks[b].body);
+        let (keep, tail) = body.split_at(cut);
+        self.blocks[b].body = keep.to_vec();
+        let ok = self.lane_accumulator(b, factors);
+        let miss = self.new_block();
+        let join = self.new_block();
+        let i32t = self.int(32);
+        let void = self.void();
+        let ft = self.func_ty(void, vec![i32t]);
+        let f = self.function(MISS, ft, None, false);
+        let k = self.i32(id);
+        self.call(miss, f, vec![k]);
+        self.blocks[miss].term = Some(Term::Br(join));
+        let term = self.blocks[b].term.take();
+        self.blocks[b].term = Some(Term::CondBr(ok, join, miss));
+        for &s in successors(term).iter() {
+            for k in 0..self.blocks[s].phis.len() {
+                let p = self.blocks[s].phis[k];
+                if let Op::Phi(inc) = &mut self.insts[p as usize].op {
+                    for x in inc.iter_mut().filter(|x| x.1 == b) {
+                        x.1 = join;
+                    }
+                }
+            }
+        }
+        self.blocks[join].body = tail.to_vec();
+        self.blocks[join].term = term;
+        miss
+    }
+
+    /// The profile placeholders ([`Mode::Profile`]), taken out: each block that called one
+    /// and the region it named.
+    pub(crate) fn take_lane_misses(&mut self) -> Vec<(usize, u32)> {
+        let Some(&f) = self.func_ids.get(MISS) else { return Vec::new() };
+        let mut out = Vec::new();
+        for b in 0..self.blocks.len() {
+            let mut keep = Vec::new();
+            for &i in &self.blocks[b].body {
+                if let Op::Call(g, args) = &self.insts[i as usize].op
+                    && *g == f
+                {
+                    let id = self.int_value(args[0]).unwrap_or(-1) as u32;
+                    out.push((b, id));
+                    continue;
+                }
+                keep.push(i);
+            }
+            self.blocks[b].body = keep;
+        }
+        self.drop_unused_functions();
+        out
+    }
+
     fn pure_op(&self, op: &Op, movable_call: &[bool]) -> bool {
         match op {
             Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
@@ -266,6 +408,9 @@ impl Module {
         b: usize,
         movable_call: &[bool],
         counts: &mut LaneCounts,
+        ordinal: &HashMap<u32, u32>,
+        hash: u64,
+        mode: Mode,
     ) -> Option<usize> {
         let body = self.blocks[b].body.clone();
         let mut guards: HashMap<u32, Guard> = HashMap::new();
@@ -410,6 +555,14 @@ impl Module {
                 );
             }
             return None;
+        }
+        let id = laned.iter().filter_map(|g| ordinal.get(g)).min().copied().unwrap_or(u32::MAX);
+        if denied(hash, id) {
+            counts.denied += 1;
+            return None;
+        }
+        if mode == Mode::Profile {
+            return Some(self.profile_region(b, cut, &factors, id));
         }
         // Build: the fast side stays in `b`, the slow side is `slow`, `join` takes the tail.
         let slow = self.new_block();
