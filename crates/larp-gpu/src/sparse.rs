@@ -307,6 +307,20 @@ fn geometry_whole_fits(dedicated_vram: u64) -> bool {
     dedicated_vram >= GEOMETRY_WHOLE_VRAM
 }
 
+/// `LARP_GEOMETRY_TILED=1`: keep streamed geometry tile-mapped even on a
+/// card with [`GEOMETRY_WHOLE_VRAM`] or more (the behaviour before #5499), for
+/// an A/B of its VRAM cost against the tile-mapping stalls it removes.
+fn geometry_tiled_forced() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_GEOMETRY_TILED");
+        if on {
+            tracing::info!("streamed geometry: tile-mapped on every card (LARP_GEOMETRY_TILED)");
+        }
+        on
+    })
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
@@ -319,7 +333,7 @@ impl Sparse {
         // the graphics queue stalls the copy queue (`Host::copies_behind_tiles`),
         // causing streaming hitches; `pieces` commits a DEFAULT VRAM buffer
         // whole when `None` is returned (zero system RAM commit).
-        if class == Class::Geometry {
+        if class == Class::Geometry && !geometry_tiled_forced() {
             let vram = host.adapter_memory();
             if geometry_whole_fits(vram) {
                 static SAID: std::sync::Once = std::sync::Once::new();
