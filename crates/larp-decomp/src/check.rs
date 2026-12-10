@@ -31,7 +31,8 @@ use std::time::Instant;
 use larp_shader::Container;
 use larp_shader::ShaderError;
 use larp_shader::emit::HostShader;
-use larp_shader::emit::bitcode::check_bridge::{Diff, Kept, Plan, differential_kept, prove_kept};
+use larp_shader::emit::bitcode::check_bridge::{Diff, Kept, Plan, differential_kept, prove_kept, prove_regions_kept};
+pub use larp_shader::emit::bitcode::smt::Region;
 use larp_shader::emit::bitcode::smt::Smt;
 
 /// What the checker decided for one shader.
@@ -92,6 +93,9 @@ pub struct Evidence<'a> {
     pub candidate_module: &'a Kept,
     /// Rewrite rules the candidate's makers applied (recorded, see the module notes).
     pub rules: &'a [String],
+    /// Region certificates (fact-free): where the whole-module query cannot
+    /// run, the candidate is the reference with these regions rewritten.
+    pub regions: &'a [Region],
 }
 
 /// The verdict with what each layer said.
@@ -173,6 +177,18 @@ pub fn validate(e: &Evidence<'_>, policy: &Policy) -> Report {
     }
     let t = Instant::now();
     report.smt = prove_kept(e.reference_module, e.candidate_module, policy.smt_ms).to_vec();
+    if !e.regions.is_empty() && report.smt.iter().any(|s| matches!(s, Smt::Unsupported(_) | Smt::Unknown(_))) {
+        // the certificate stands in for the whole-module query, re-checked here
+        let by_regions = prove_regions_kept(e.reference_module, e.candidate_module, e.regions, policy.smt_ms);
+        if by_regions.iter().all(|s| *s == Smt::Equal) || by_regions.iter().any(|s| matches!(s, Smt::Differ(_))) {
+            report.smt = by_regions.to_vec();
+        } else {
+            report.smt.extend(by_regions.iter().map(|s| match s {
+                Smt::Unsupported(w) => Smt::Unsupported(format!("regions: {w}")),
+                other => other.clone(),
+            }));
+        }
+    }
     report.ms_smt = t.elapsed().as_secs_f64() * 1e3;
     if let Some(Smt::Differ(model)) = report.smt.iter().find(|s| matches!(s, Smt::Differ(_))) {
         report.verdict = Verdict::Failed(format!("smt counterexample: {}", model.replace('\n', " ")));
@@ -248,6 +264,7 @@ pub struct Made {
     pub reference_module: Kept,
     pub candidate_module: Kept,
     pub rules: Vec<String>,
+    pub regions: Vec<Region>,
     pub ms_lift: f64,
     pub ms_opt_emit: f64,
 }
@@ -300,6 +317,7 @@ impl Pipeline for SelfCheck {
             reference_module: module.clone(),
             candidate_module: module,
             rules: Vec::new(),
+            regions: Vec::new(),
             ms_lift: 0.0,
             ms_opt_emit: ms,
         })
@@ -371,6 +389,7 @@ pub fn translate_measured_with(container: &[u8], pipeline: &mut dyn Pipeline, po
             reference_module: &made.reference_module,
             candidate_module: &made.candidate_module,
             rules: &made.rules,
+            regions: &made.regions,
         },
         policy,
     );
