@@ -100,8 +100,13 @@ pub fn valid_local_id(id: &str) -> bool {
 }
 
 /// `Screenshot <date> <time>.png` in local time, `(2)`, `(3)`... after it
-/// if the folder has the name already.
+/// if the folder has the name already or a shot not yet saved holds it.
 fn new_local_id(folder: &Path) -> String {
+    new_local_id_skipping(folder, &[])
+}
+
+/// [`new_local_id`], also passing over the ids in `taken`.
+fn new_local_id_skipping(folder: &Path, taken: &[String]) -> String {
     // SAFETY: plain query into a local.
     let t = unsafe {
         let mut t = std::mem::zeroed();
@@ -112,13 +117,13 @@ fn new_local_id(folder: &Path) -> String {
         "Screenshot {:04}-{:02}-{:02} {:02}-{:02}-{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     );
-    unique_local_id(folder, &stem)
+    unique_local_id(folder, &stem, taken)
 }
 
-fn unique_local_id(folder: &Path, stem: &str) -> String {
+fn unique_local_id(folder: &Path, stem: &str, taken: &[String]) -> String {
     let mut id = format!("{stem}.png");
     let mut n = 2;
-    while folder.join(&id).exists() {
+    while folder.join(&id).exists() || taken.contains(&id) {
         id = format!("{stem} ({n}).png");
         n += 1;
     }
@@ -226,9 +231,15 @@ extern "system" fn take_screenshot(_: *const Object, _user: *const c_void, resul
         larp_gpu::screenshot::cancel(ticket);
         return E_FAIL;
     }
-    let id = new_local_id(&folder);
+    // Chosen and held under one lock: a second shot asked for before the
+    // first is saved gets a name of its own.
+    let id = {
+        let mut saving = saving();
+        let id = new_local_id_skipping(&folder, &saving);
+        saving.push(id.clone());
+        id
+    };
     write_result(result, &id);
-    saving().push(id.clone());
     let later = {
         let id = id.clone();
         move || {
@@ -576,10 +587,12 @@ mod tests {
     fn unique_ids_count_up() {
         let folder = temp("unique");
         std::fs::create_dir_all(&folder).unwrap();
-        assert_eq!(unique_local_id(&folder, "S"), "S.png");
+        assert_eq!(unique_local_id(&folder, "S", &[]), "S.png");
         std::fs::write(folder.join("S.png"), b"x").unwrap();
         std::fs::write(folder.join("S (2).png"), b"x").unwrap();
-        assert_eq!(unique_local_id(&folder, "S"), "S (3).png");
+        assert_eq!(unique_local_id(&folder, "S", &[]), "S (3).png");
+        // A shot not saved yet holds its name too.
+        assert_eq!(unique_local_id(&folder, "S", &["S (3).png".to_owned()]), "S (4).png");
         let _ = std::fs::remove_dir_all(&folder);
     }
 
