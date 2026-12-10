@@ -22,6 +22,11 @@ pub enum At {
     AfterCleanUp,
 }
 
+/// The optimiser after emission: larp-midir's exact passes (fold, value numbering,
+/// dead code, and in `Pressure`/`Auto` rematerialisation; HOME-2949) over the emitted
+/// body, through the same bridge. `None` keeps the emitter's output as it is.
+pub type Opt = Option<larp_midir::Mode>;
+
 /// What [`candidate`] made.
 #[derive(Debug, Clone)]
 pub struct Candidate {
@@ -32,8 +37,12 @@ pub struct Candidate {
     pub reference_insts: usize,
     /// `main`'s reached instructions after the body went in, at the same point.
     pub candidate_insts: usize,
-    /// The structural verifier on the module right after the body went in.
+    /// `main`'s reached instructions right after emission, before the optimiser.
+    pub emitted_insts: usize,
+    /// The structural verifier on the module after emission and the optimiser.
     pub verified: Result<(), Vec<String>>,
+    /// Why the optimiser was skipped (it refused or panicked; the emitted body stays).
+    pub opt_refused: Option<String>,
 }
 
 #[derive(Debug)]
@@ -47,11 +56,12 @@ pub enum CandidateError {
     NoBridge,
 }
 
-type HookOut = Result<(EmitStats, usize, usize, Result<(), Vec<String>>), EmitError>;
+type HookOut = Result<(EmitStats, usize, usize, usize, Result<(), Vec<String>>, Option<String>), EmitError>;
 
 struct EmitHook {
     func: Function,
     at: At,
+    opt: Opt,
     env: Box<dyn Env>,
     out: Rc<RefCell<Option<HookOut>>>,
 }
@@ -63,9 +73,24 @@ impl EmitHook {
         }
         let reference = br.reached_insts();
         let f = std::mem::replace(&mut self.func, Function::new(false));
+        let opt = self.opt;
         let r = emit(&f, br, self.env.as_mut()).map(|e| {
+            let emitted = br.reached_insts();
+            let mut refused = None;
+            if let Some(mode) = opt {
+                let snap = br.snapshot();
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| larp_midir::run(br, mode)));
+                match ran {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(why)) => refused = Some(why),
+                    Err(_) => refused = Some("panicked".to_owned()),
+                }
+                if refused.is_some() {
+                    br.replace_code(snap.insts, snap.blocks);
+                }
+            }
             let verified = br.verify();
-            (e, reference, br.reached_insts(), verified)
+            (e, reference, emitted, br.reached_insts(), verified, refused)
         });
         *self.out.borrow_mut() = Some(r);
     }
@@ -87,24 +112,24 @@ impl Hook for EmitHook {
 
 /// Optimise `func` (the DIR of `container`), emit it into `container`'s translation and
 /// return the candidate. `env` resolves memory, descriptors, inputs and exports.
-pub fn candidate(container: &[u8], func: Function, at: At, env: Box<dyn Env>) -> Result<Candidate, CandidateError> {
+pub fn candidate(container: &[u8], func: Function, at: At, opt: Opt, env: Box<dyn Env>) -> Result<Candidate, CandidateError> {
     let out = Rc::new(RefCell::new(None));
-    let hook = EmitHook { func, at, env, out: out.clone() };
+    let hook = EmitHook { func, at, opt, env, out: out.clone() };
     let (r, _) = with_hook(Box::new(hook), || larp_shader::emit::translate(container));
     let shader = r.map_err(CandidateError::Translate)?;
     let got = out.borrow_mut().take();
     match got {
         None => Err(CandidateError::NoBridge),
         Some(Err(e)) => Err(CandidateError::Emit(e)),
-        Some(Ok((emit, reference_insts, candidate_insts, verified))) => {
-            Ok(Candidate { shader, emit, reference_insts, candidate_insts, verified })
+        Some(Ok((emit, reference_insts, emitted_insts, candidate_insts, verified, opt_refused))) => {
+            Ok(Candidate { shader, emit, reference_insts, emitted_insts, candidate_insts, verified, opt_refused })
         }
     }
 }
 
 /// [`candidate`] with no resolver (pure-ALU programs only).
-pub fn candidate_alu(container: &[u8], func: Function, at: At) -> Result<Candidate, CandidateError> {
-    candidate(container, func, at, Box::new(NoEnv))
+pub fn candidate_alu(container: &[u8], func: Function, at: At, opt: Opt) -> Result<Candidate, CandidateError> {
+    candidate(container, func, at, opt, Box::new(NoEnv))
 }
 
 /// Container parts that carry the body (and its hash) rather than the interface.

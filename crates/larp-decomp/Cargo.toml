@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 larp-shader = { workspace = true, features = ["decomp"] }
+larp-midir = { path = "../larp-midir" }
 
 [dev-dependencies]
 zlib-rs.workspace = true

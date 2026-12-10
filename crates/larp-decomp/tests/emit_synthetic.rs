@@ -195,7 +195,7 @@ fn alu_program_emits_verified_with_the_reference_interface() {
     let c = reference_container();
     let reference = larp_shader::emit::translate(&c).expect("reference translation");
     for at in [At::AfterCleanUp, At::BeforeCleanUp] {
-        let cand = candidate_alu(&c, alu_program(), at).expect("candidate");
+        let cand = candidate_alu(&c, alu_program(), at, None).expect("candidate");
         assert_eq!(cand.verified, Ok(()), "{at:?}");
         assert!(cand.emit.insts > 30, "{at:?}: {} insts", cand.emit.insts);
         assert_eq!(interface_diff(&reference, &cand.shader), Vec::<String>::new(), "{at:?}");
@@ -220,7 +220,7 @@ fn new_features_show_in_the_interface_diff() {
     let _ = b.op(Op::IMul { hi: true, signed: true }, Ty::I32, &[x, x]);
     let c = reference_container();
     let reference = larp_shader::emit::translate(&c).unwrap();
-    let cand = candidate_alu(&c, b.finish(), At::AfterCleanUp).expect("candidate");
+    let cand = candidate_alu(&c, b.finish(), At::AfterCleanUp, None).expect("candidate");
     assert_eq!(cand.verified, Ok(()));
     assert_eq!(interface_diff(&reference, &cand.shader), vec!["part SFI0 differs".to_owned()]);
     dump("features", &cand.shader.dxil);
@@ -232,7 +232,7 @@ fn a_machine_op_falls_back_whole() {
     let x = b.k32(1);
     let inst = larp_shader::gfx10::decode(&S_ENDPGM.to_le_bytes()).unwrap().remove(0);
     b.void(Op::Machine(Box::new(inst)), &[x]);
-    let r = candidate_alu(&reference_container(), b.finish(), At::AfterCleanUp);
+    let r = candidate_alu(&reference_container(), b.finish(), At::AfterCleanUp, None);
     assert!(matches!(r, Err(larp_decomp::candidate::CandidateError::Emit(larp_decomp::emit_dxil::EmitError::Machine(_)))));
 }
 
@@ -248,10 +248,27 @@ fn wave_ops_emit_and_verify() {
     let any = b.op(Op::WaveAny, Ty::I1, &[c]);
     let first = b.op(Op::ReadFirstLane, Ty::I32, &[bal]);
     let _ = b.op(Op::Select, Ty::I32, &[any, first, lane]);
-    let cand = candidate_alu(&reference_container(), b.finish(), At::AfterCleanUp).expect("candidate");
+    let cand = candidate_alu(&reference_container(), b.finish(), At::AfterCleanUp, None).expect("candidate");
     assert_eq!(cand.verified, Ok(()));
     assert!(cand.emit.wave_ops);
     dump("wave", &cand.shader.dxil);
     let reference = larp_shader::emit::translate(&reference_container()).unwrap();
     eprintln!("wave interface diff: {:?}", interface_diff(&reference, &cand.shader));
+}
+
+/// The emitted body through larp-midir's passes: still verified, dxv-clean (checked by
+/// the dxv dump), the same interface, and no bigger.
+#[test]
+fn midir_passes_run_on_the_emitted_body() {
+    let c = reference_container();
+    let reference = larp_shader::emit::translate(&c).unwrap();
+    for mode in [larp_midir::Mode::Size, larp_midir::Mode::Auto] {
+        let cand = candidate_alu(&c, alu_program(), At::AfterCleanUp, Some(mode)).expect("candidate");
+        assert_eq!(cand.opt_refused, None, "{mode:?}");
+        assert_eq!(cand.verified, Ok(()), "{mode:?}");
+        assert_eq!(interface_diff(&reference, &cand.shader), Vec::<String>::new());
+        assert!(cand.candidate_insts <= cand.emitted_insts, "{mode:?}: {} > {}", cand.candidate_insts, cand.emitted_insts);
+        eprintln!("{mode:?}: emitted {} -> {} after midir", cand.emitted_insts, cand.candidate_insts);
+        dump(&format!("midir-{mode:?}"), &cand.shader.dxil);
+    }
 }
