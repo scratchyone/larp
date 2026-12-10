@@ -80,6 +80,10 @@ struct EmitHook {
     out: Rc<RefCell<Option<HookOut>>>,
     final_insts: Rc<RefCell<usize>>,
     kept: Rc<RefCell<Option<larp_shader::emit::bitcode::check_bridge::Kept>>>,
+    /// The reference's finished pixel program discards nothing: its clean-up proved every
+    /// loop ends by its own count before the iteration limit (`opt::SCEV`), so the same
+    /// loops here need no limit either.
+    limits_proven_unreached: bool,
 }
 
 impl EmitHook {
@@ -116,6 +120,11 @@ impl EmitHook {
             None => {
                 splice = SpliceEnv::new(br.snapshot(), br.reference_values(), origins.clone(), &f);
                 splice.loops = br.reference_loops();
+                if self.limits_proven_unreached && splice.loops.0.iter().all(|l| l.discards) {
+                    for l in &mut splice.loops.0 {
+                        l.limit = None;
+                    }
+                }
                 if std::env::var_os("EMIT_SLICE_DUMP").is_some() {
                     eprintln!("LOOPS {:?} discards-before-clean-up {}", splice.loops.0, discard_at.len());
                 }
@@ -206,7 +215,7 @@ impl Hook for EmitHook {
 /// return the candidate. `env` resolves memory, descriptors, inputs and exports.
 pub fn candidate(container: &[u8], func: Function, at: At, opt: Opt, env: Box<dyn Env>) -> Result<Candidate, CandidateError> {
     let out = Rc::new(RefCell::new(None));
-    let hook = EmitHook { func, at, opt, env: Some(env), out: out.clone(), final_insts: Rc::default(), kept: Rc::default() };
+    let hook = EmitHook { func, at, opt, env: Some(env), out: out.clone(), final_insts: Rc::default(), kept: Rc::default(), limits_proven_unreached: false };
     finish(container, hook, out, Guard::Off)
 }
 
@@ -220,7 +229,7 @@ pub fn candidate_spliced(container: &[u8], func: Function, opt: Opt) -> Result<C
 /// (for the feature-flag and invariant-slice guards; made here when `None`).
 pub fn candidate_spliced_against(container: &[u8], func: Function, opt: Opt, reference: Option<&Reference>) -> Result<Candidate, CandidateError> {
     let out = Rc::new(RefCell::new(None));
-    let hook = EmitHook { func, at: At::BeforeCleanUp, opt, env: None, out: out.clone(), final_insts: Rc::default(), kept: Rc::default() };
+    let hook = EmitHook { func, at: At::BeforeCleanUp, opt, env: None, out: out.clone(), final_insts: Rc::default(), kept: Rc::default(), limits_proven_unreached: false };
     finish(container, hook, out, Guard::Against(reference))
 }
 
@@ -245,7 +254,20 @@ enum Guard<'a> {
     Against(Option<&'a Reference>),
 }
 
-fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>, guard: Guard<'_>) -> Result<Candidate, CandidateError> {
+fn finish(container: &[u8], mut hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>, guard: Guard<'_>) -> Result<Candidate, CandidateError> {
+    let made;
+    let guard = match guard {
+        Guard::Against(None) => {
+            made = reference_kept(container);
+            Guard::Against(made.as_ref())
+        }
+        g => g,
+    };
+    // A pixel program whose finished reference has no discard (and no invariant output):
+    // every loop-limit abort the lowering made was proven unreachable by its clean-up.
+    if let Guard::Against(Some(r)) = &guard {
+        hook.limits_proven_unreached = r.kept.invariant_slice().is_empty();
+    }
     let fin = hook.final_insts.clone();
     let kept = hook.kept.clone();
     let (r, _) = with_hook(Box::new(hook), || larp_shader::emit::translate(container));
