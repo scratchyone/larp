@@ -1,12 +1,15 @@
 //! The run's addresses, held for the player (`larp replay`, HOME-3059).
 //!
 //! A capture lists in `ranges.tsv` every block of memory whose address the
-//! title or the card saw: one block per line, its start and its length in
-//! hex (`0x` optional), separated by a tab or spaces; `#` starts a comment,
-//! and a first line whose first word is `start` is a header. The player
-//! reserves each block (`MEM_RESERVE`, no access) before anything else of
-//! its own can take the address, and gives a block up ([`take`]) right
-//! before the call that places memory there as the run did.
+//! title or the card saw (HOME-3048's `mem::ranges_tsv`): one block per
+//! line, its start and its length in hex (`0x` optional) and `w` for a
+//! reservation the runtime made with `MEM_WRITE_WATCH` (`-` otherwise),
+//! separated by tabs or spaces; `#` starts a comment, and a first line
+//! whose first word is `start` is a header. Blocks may overlap or nest (a
+//! block inside a reservation); they are merged. The player reserves each
+//! merged block (`MEM_RESERVE`, with `MEM_WRITE_WATCH` where marked, no
+//! access) before anything else of its own can take the address, and
+//! commits inside it as the run did (`super::play::commit`).
 //!
 //! Before anything else means before the engine's own allocator has made
 //! its first arena: mimalloc's blocks come from `VirtualAlloc` with an
@@ -27,11 +30,14 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// One block of the run: where it starts and how long it is.
+/// One block of the run: where it starts, how long it is, and whether the
+/// runtime reserved it with `MEM_WRITE_WATCH` (larp's watch journal reads
+/// those pages' write bits).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Range {
     pub start: usize,
     pub len: usize,
+    pub watch: bool,
 }
 
 impl Range {
@@ -42,18 +48,15 @@ impl Range {
 
 /// The system's allocation granularity: where a reservation may start.
 pub const GRANULE: usize = 64 * 1024;
+const PAGE: usize = 4096;
 
 /// What is wrong with a ranges file, by its line (from 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
-    /// Not two hex numbers.
+    /// Not two hex numbers and an optional `w` or `-`.
     Malformed { line: usize },
     /// A block of no length, or one that runs past the address space.
     Empty { line: usize },
-    /// A start the system cannot reserve at (not on a 64 KiB boundary).
-    Unaligned { line: usize, start: usize },
-    /// Two blocks overlap.
-    Overlap { a: Range, b: Range },
     /// More blocks than room was made for (a caller's bug).
     TooMany,
 }
@@ -61,16 +64,10 @@ pub enum ParseError {
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
-            ParseError::Malformed { line } => write!(f, "line {line}: not two hex numbers (start, length)"),
-            ParseError::Empty { line } => write!(f, "line {line}: a block of no length, or past the address space"),
-            ParseError::Unaligned { line, start } => {
-                write!(f, "line {line}: {start:#x} is not on a 64 KiB boundary, where the system reserves")
+            ParseError::Malformed { line } => {
+                write!(f, "line {line}: not a start and a length in hex, and `w` or `-`")
             }
-            ParseError::Overlap { a, b } => write!(
-                f,
-                "blocks {:#x}+{:#x} and {:#x}+{:#x} overlap",
-                a.start, a.len, b.start, b.len
-            ),
+            ParseError::Empty { line } => write!(f, "line {line}: a block of no length, or past the address space"),
             ParseError::TooMany => write!(f, "more blocks than lines"),
         }
     }
@@ -92,7 +89,6 @@ fn hex(word: &[u8]) -> Option<usize> {
             b'0'..=b'9' => c - b'0',
             b'a'..=b'f' => c - b'a' + 10,
             b'A'..=b'F' => c - b'A' + 10,
-            b'_' => continue,
             _ => return None,
         };
         v = (v << 4) | u64::from(d);
@@ -100,8 +96,11 @@ fn hex(word: &[u8]) -> Option<usize> {
     usize::try_from(v).ok()
 }
 
-/// Parses `text` into `out` (room for [`line_bound`] blocks), sorted by
-/// start; the count. Allocates nothing.
+/// Parses `text` into `out` (room for [`line_bound`] blocks) and makes of
+/// them the reservations to hold, sorted: each widened to whole 64 KiB
+/// granules at its start and pages at its end, and blocks that overlap or
+/// nest (a block inside a reservation) merged into one, watched if any of
+/// them is. The count. Allocates nothing.
 pub fn parse(text: &[u8], out: &mut [Range]) -> Result<usize, ParseError> {
     let mut n = 0;
     for (i, raw) in text.split(|&b| b == b'\n').enumerate() {
@@ -118,27 +117,39 @@ pub fn parse(text: &[u8], out: &mut [Range]) -> Result<usize, ParseError> {
         let (Some(start), Some(len)) = (hex(first), words.next().and_then(hex)) else {
             return Err(ParseError::Malformed { line });
         };
+        let watch = match words.next() {
+            None | Some(b"-") => false,
+            Some(b"w") | Some(b"W") => true,
+            Some(_) => return Err(ParseError::Malformed { line }),
+        };
         if words.next().is_some() {
             return Err(ParseError::Malformed { line });
         }
-        if len == 0 || start.checked_add(len).is_none() {
+        let Some(end) = start.checked_add(len).filter(|_| len != 0).and_then(|e| e.checked_add(PAGE - 1)) else {
             return Err(ParseError::Empty { line });
-        }
-        if start % GRANULE != 0 {
-            return Err(ParseError::Unaligned { line, start });
-        }
+        };
+        let start = start & !(GRANULE - 1);
+        let end = end & !(PAGE - 1);
         let slot = out.get_mut(n).ok_or(ParseError::TooMany)?;
-        *slot = Range { start, len };
+        *slot = Range { start, len: end - start, watch };
         n += 1;
     }
     let ranges = &mut out[..n];
     ranges.sort_unstable();
-    for w in ranges.windows(2) {
-        if w[1].start < w[0].end() {
-            return Err(ParseError::Overlap { a: w[0], b: w[1] });
+    let mut kept = 0;
+    for i in 0..n {
+        let r = ranges[i];
+        if kept > 0 && r.start < ranges[kept - 1].end() {
+            let last = &mut ranges[kept - 1];
+            let end = last.end().max(r.end());
+            last.len = end - last.start;
+            last.watch |= r.watch;
+        } else {
+            ranges[kept] = r;
+            kept += 1;
         }
     }
-    Ok(n)
+    Ok(kept)
 }
 
 // ----------------------------------------------------------------------------
@@ -226,7 +237,7 @@ fn starts(arg: &[u16], s: &str) -> bool {
 /// global one), `--frames`, `--repeat` and `--out` take a value, as the
 /// next argument or after `=`.
 pub fn peek_replay_dir(line: &[u16], out: &mut [u16]) -> Option<usize> {
-    const TAKES_VALUE: [&str; 4] = ["--lang", "--frames", "--repeat", "--out"];
+    const TAKES_VALUE: [&str; 5] = ["--lang", "--frames", "--repeat", "--out", "--repeat-index"];
     let mut at = 0;
     next_arg(line, &mut at, out)?;
     let mut in_replay = false;
@@ -378,8 +389,10 @@ mod os {
 
     /// Reserves `r` exactly where it is; whether it was had there.
     pub(super) fn reserve(r: Range) -> bool {
+        use windows_sys::Win32::System::Memory::MEM_WRITE_WATCH;
+        let kind = if r.watch { MEM_RESERVE | MEM_WRITE_WATCH } else { MEM_RESERVE };
         // SAFETY: a reservation at a fixed address; nothing is touched.
-        let at = unsafe { VirtualAlloc(r.start as *const _, r.len, MEM_RESERVE, PAGE_NOACCESS) };
+        let at = unsafe { VirtualAlloc(r.start as *const _, r.len, kind, PAGE_NOACCESS) };
         if at as usize == r.start {
             return true;
         }
@@ -441,7 +454,7 @@ pub fn reserve_file(path: &[u16]) -> Result<usize, Failure> {
     // SAFETY: `os::read` filled `len` bytes there.
     let bytes = unsafe { std::slice::from_raw_parts(text, len) };
     let bound = line_bound(bytes);
-    let table = match os::alloc(bound * size_of::<Held>()) {
+    let entries = match os::alloc(bound * size_of::<Held>()) {
         Ok(t) => t.cast::<Held>(),
         Err(e) => {
             os::free(text);
@@ -451,14 +464,14 @@ pub fn reserve_file(path: &[u16]) -> Result<usize, Failure> {
     let parsed = {
         // SAFETY: zeroed committed memory for `bound` entries; `Range` is
         // two integers, so zero is a value.
-        let ranges = unsafe { std::slice::from_raw_parts_mut(table.cast::<Range>(), bound) };
+        let ranges = unsafe { std::slice::from_raw_parts_mut(entries.cast::<Range>(), bound) };
         parse(bytes, ranges)
     };
     os::free(text);
     let n = match parsed {
         Ok(n) => n,
         Err(e) => {
-            os::free(table.cast());
+            os::free(entries.cast());
             return Err(Failure::Parse(e));
         }
     };
@@ -469,8 +482,8 @@ pub fn reserve_file(path: &[u16]) -> Result<usize, Failure> {
         // SAFETY: entry `i` as a `Range` lies at or before entry `i` as a
         // `Held`; reading it before the write keeps it.
         unsafe {
-            let r = table.cast::<Range>().add(i).read();
-            table.add(i).write(Held { range: r, held: false, collided: false });
+            let r = entries.cast::<Range>().add(i).read();
+            entries.add(i).write(Held { range: r, held: false, collided: false });
         }
     }
     let mut t = table();
@@ -479,7 +492,7 @@ pub fn reserve_file(path: &[u16]) -> Result<usize, Failure> {
             os::release(b.range);
         }
     }
-    *t = Table { at: table, len: n };
+    *t = Table { at: entries, len: n };
     let mut collided = 0;
     for b in t.blocks() {
         b.held = os::reserve(b.range);
@@ -616,44 +629,46 @@ mod tests {
         Ok(out)
     }
 
+    fn r(start: usize, len: usize, watch: bool) -> Range {
+        Range { start, len, watch }
+    }
+
     #[test]
-    fn ranges_parse_hex_with_or_without_0x_sorted_with_comments_and_a_header() {
-        let text = "start\tlen\n0x7ff00000\t0x20000\n# the heaps\n\n10000 1000 # one page\r\n0X20000,0x10000\n";
+    fn ranges_parse_hex_with_flags_comments_and_a_header_sorted() {
+        let text = "start\tlen\tw\n7ff00000\t20000\tw\n# the heaps\n\n0x10000 1000 - # one page\r\n0X20000,0x10000\n";
+        assert_eq!(
+            parsed(text).unwrap(),
+            [r(0x10000, 0x1000, false), r(0x20000, 0x10000, false), r(0x7ff0_0000, 0x20000, true)]
+        );
+    }
+
+    #[test]
+    fn ranges_widen_to_granules_and_pages_and_merge_nested_and_overlapping_blocks() {
+        // A watched reservation with two blocks inside it, one running past
+        // its end; an unaligned block alone; two blocks that only touch stay apart.
+        let text = "100000\t40000\tw\n110000\t1000\t-\n13f000\t3000\t-\n215123\t10\t-\n300000\t10000\t-\n310000\t10000\tw\n";
         assert_eq!(
             parsed(text).unwrap(),
             [
-                Range { start: 0x10000, len: 0x1000 },
-                Range { start: 0x20000, len: 0x10000 },
-                Range { start: 0x7ff0_0000, len: 0x20000 },
+                r(0x100000, 0x42000, true),
+                r(0x210000, 0x6000, false),
+                r(0x300000, 0x10000, false),
+                r(0x310000, 0x10000, true),
             ]
         );
+        assert_eq!(parsed("10000\t1\t-\n10800\t1\tw\n").unwrap(), [r(0x10000, 0x1000, true)]);
     }
 
     #[test]
     fn ranges_refuse_bad_lines_by_their_number() {
         assert_eq!(parsed("0x10000\t0x1000\nzz\t1\n"), Err(ParseError::Malformed { line: 2 }));
         assert_eq!(parsed("0x10000\n"), Err(ParseError::Malformed { line: 1 }));
-        assert_eq!(parsed("0x10000 1 2\n"), Err(ParseError::Malformed { line: 1 }));
+        assert_eq!(parsed("0x10000 1 x\n"), Err(ParseError::Malformed { line: 1 }));
+        assert_eq!(parsed("0x10000 1 w w\n"), Err(ParseError::Malformed { line: 1 }));
         assert_eq!(parsed("0x10000\t0\n"), Err(ParseError::Empty { line: 1 }));
-        assert_eq!(parsed("\n0x11000\t0x1000\n"), Err(ParseError::Unaligned { line: 2, start: 0x11000 }));
-        assert_eq!(
-            parsed("0xffffffffffff0000\t0x20000\n"),
-            Err(ParseError::Empty { line: 1 })
-        );
+        assert_eq!(parsed("ffffffffffff0000\t20000\n"), Err(ParseError::Empty { line: 1 }));
         assert_eq!(parsed("start 1\n"), Ok(vec![]));
         assert_eq!(parsed("0x10000 1\nstart 1\n"), Err(ParseError::Malformed { line: 2 }));
-    }
-
-    #[test]
-    fn ranges_refuse_overlaps() {
-        assert_eq!(
-            parsed("0x30000 0x10000\n0x20000 0x10001\n"),
-            Err(ParseError::Overlap {
-                a: Range { start: 0x20000, len: 0x10001 },
-                b: Range { start: 0x30000, len: 0x10000 }
-            })
-        );
-        assert_eq!(parsed("0x30000 0x10000\n0x20000 0x10000\n").unwrap().len(), 2);
     }
 
     #[test]
@@ -717,7 +732,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("larp-ranges-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("ranges.tsv");
-        std::fs::write(&file, format!("{:#x}\t{:#x}\n{:#x}\t{:#x}\n", base, GRANULE, base + 2 * GRANULE, GRANULE)).unwrap();
+        std::fs::write(&file, format!("{:#x}\t{:#x}\tw\n{:#x}\t{:#x}\t-\n", base, GRANULE, base + 2 * GRANULE, GRANULE)).unwrap();
         let path: Vec<u16> = file.as_os_str().encode_wide_nul();
         assert_eq!(reserve_file(&path), Ok(2));
         let state = |at: usize| {
@@ -731,7 +746,7 @@ mod tests {
         assert!(take(base, GRANULE));
         assert!(!take(base, GRANULE), "given up once");
         assert!(!take(base + GRANULE, 1), "never listed");
-        assert_eq!(held(), [Range { start: base + 2 * GRANULE, len: GRANULE }]);
+        assert_eq!(held(), [r(base + 2 * GRANULE, GRANULE, false)]);
         release_all();
         assert!(held().is_empty());
 
@@ -741,7 +756,7 @@ mod tests {
             unsafe { VirtualAlloc((base + 2 * GRANULE) as *const _, GRANULE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
         assert_eq!(squatter, base + 2 * GRANULE);
         assert_eq!(reserve_file(&path), Err(Failure::Collisions { count: 1 }));
-        assert_eq!(held(), [Range { start: base, len: GRANULE }], "the rest are held all the same");
+        assert_eq!(held(), [r(base, GRANULE, true)], "the rest are held all the same");
         let text = failure_text(&Failure::Collisions { count: 1 }, &file);
         assert!(text.contains(&format!("{:#x}+{:#x}: private memory", base + 2 * GRANULE, GRANULE)), "{text}");
         release_all();
@@ -750,8 +765,8 @@ mod tests {
 
         let missing: Vec<u16> = dir.join("none.tsv").as_os_str().encode_wide_nul();
         assert!(matches!(reserve_file(&missing), Err(Failure::Read { .. })));
-        std::fs::write(&file, "0x11000 1\n").unwrap();
-        assert_eq!(reserve_file(&path), Err(Failure::Parse(ParseError::Unaligned { line: 1, start: 0x11000 })));
+        std::fs::write(&file, "0x10000 1 x\n").unwrap();
+        assert_eq!(reserve_file(&path), Err(Failure::Parse(ParseError::Malformed { line: 1 })));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

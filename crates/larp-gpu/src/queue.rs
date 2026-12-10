@@ -1505,8 +1505,8 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
     f
 }
 
-static FUNCTIONS: Table<38> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+pub(crate) static FUNCTIONS: Table<38> = Table::new(queue_table(false));
+pub(crate) static NEWER_FUNCTIONS: Table<38> = Table::new(queue_table(true));
 
 #[cfg(test)]
 mod tests {

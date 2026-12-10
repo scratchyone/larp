@@ -587,6 +587,10 @@ fn start(state: &mut State, frame: u64) -> bool {
 /// about to be played, to its present, as the key does. Whether a capture
 /// started (none is under way, and the heap was made).
 pub(crate) fn replay_frame_begin() -> bool {
+    // Not before the device: the heap made then would be none for good.
+    if crate::host::host_if_initialized().is_none() {
+        return false;
+    }
     let mut state = lock();
     if state.phase != Phase::Idle || !start(&mut state, crate::frame::current()) {
         return false;

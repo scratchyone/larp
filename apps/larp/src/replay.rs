@@ -33,8 +33,18 @@ pub(crate) fn parse_frames(text: &str) -> Result<(u64, u64), String> {
 
 /// `larp replay <dir>`: the run's addresses were reserved at the process's
 /// start (`larp_gpu::replay::ranges::reserve_from_command_line`); plays
-/// the capture headless into `out`.
-pub(crate) fn run(dir: &Path, frames: Option<(u64, u64)>, repeat: u32, out: Option<PathBuf>) -> Result<i32> {
+/// the capture headless into `out`. The player plays from the device's
+/// creation (HOME-3048's v0, no trim yet), so each repeat is a process of
+/// its own: this one plays the first, and runs itself again for the rest
+/// (`--repeat-index`), each into `out/repeat-<k>`, whose timing is added
+/// to `out/timing.csv`.
+pub(crate) fn run(
+    dir: &Path,
+    frames: Option<(u64, u64)>,
+    repeat: u32,
+    out: Option<PathBuf>,
+    repeat_index: u32,
+) -> Result<i32> {
     use larp_gpu::replay::ranges;
     anyhow::ensure!(dir.is_dir(), "replay: {} is not a capture folder", dir.display());
     let ranges_file = dir.join("ranges.tsv");
@@ -50,11 +60,70 @@ pub(crate) fn run(dir: &Path, frames: Option<(u64, u64)>, repeat: u32, out: Opti
     }
     let out = out.unwrap_or_else(|| dir.join("out"));
     std::fs::create_dir_all(&out).with_context(|| format!("making {}", out.display()))?;
-    std::fs::write(out.join("run.txt"), run_text(dir, frames, repeat))?;
-    larp_gpu::replay::set_mode(larp_gpu::replay::Mode::Replay);
-    let opts = larp_gpu::replay::PlayOptions { frames, repeat: repeat.max(1), out };
-    larp_gpu::replay::play(dir, &opts)?;
+    if repeat_index == 0 {
+        std::fs::write(out.join("run.txt"), run_text(dir, frames, repeat))?;
+    }
+    prepare()?;
+    larp_gpu::replay::bench::start(&out, frames, repeat_index)?;
+    let options = larp_gpu::replay::play::Options { last_frame: frames.map_or(0, |(_, end)| end) };
+    let played = larp_gpu::replay::play::play(dir, &options);
+    let written = larp_gpu::replay::bench::finish();
+    let report = played?;
+    let text = report.text();
+    print!("{text}");
+    std::fs::write(out.join("play.txt"), &text)?;
+    written?;
+    if repeat_index == 0 {
+        for k in 1..repeat.max(1) {
+            let sub = out.join(format!("repeat-{k}"));
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("replay")
+                .arg(dir)
+                .args(frames.map(|(a, b)| format!("--frames={a}:{b}")))
+                .arg(format!("--out={}", sub.display()))
+                .arg(format!("--repeat-index={k}"))
+                .status()
+                .context("running the repeat")?;
+            anyhow::ensure!(status.success(), "replay: repeat {k} failed ({status})");
+            let rows = std::fs::read_to_string(sub.join("timing.csv"))?;
+            let body: String = rows.lines().skip(1).map(|l| format!("{l}\n")).collect();
+            use std::io::Write as _;
+            std::fs::OpenOptions::new().append(true).open(out.join("timing.csv"))?.write_all(body.as_bytes())?;
+        }
+    }
     Ok(0)
+}
+
+/// What `larp run` does before the device that is no title call: the
+/// shader and pipeline caches and the replacement shaders (as the run's
+/// settings name them, where `LARP_GAME_DIR` names the title), and a host
+/// GPU failure ending the process. No allocator: the player gives memory
+/// out.
+fn prepare() -> Result<()> {
+    let cfg = larp_core::Config::load()?;
+    let manifest = cfg
+        .game_dir
+        .as_deref()
+        .and_then(|d| std::fs::read_to_string(d.join("MicrosoftGame.config")).ok())
+        .unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    let keep = larp_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
+    let keep_env = std::env::var_os("LARP_KEEP_GRAPHICS_PIPELINES");
+    larp_hle::modules::d3d12x::configure_graphics_pipeline_residency(crate::run::keep_graphics_pipelines(
+        keep_env.as_deref(),
+        keep.as_deref(),
+    ));
+    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, crate::run::pipelines_dir(&cfg, &settings)?);
+    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    larp_gpu::on_failure(gpu_failed);
+    Ok(())
+}
+
+fn gpu_failed(what: &str) -> ! {
+    tracing::error!(what, "replay: host GPU failure");
+    eprintln!("replay: host GPU failure: {what}");
+    std::process::exit(3)
 }
 
 /// Which engine played, for the output's `run.txt`.

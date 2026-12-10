@@ -1352,6 +1352,25 @@ fn subobject_end(at: usize, padded_size: usize, data_size: usize, total: usize) 
         (data_end == total).then_some(data_end)
     }
 }
+/// Whether a subobject of `kind` is a shader (bytecode at +8).
+pub(crate) fn subobject_stage(kind: u32) -> bool {
+    matches!(subobject(kind), Some((_, Some(_))))
+}
+
+/// Each subobject of a stream as [`create_stream`] reads them: its offset
+/// and kind.
+pub(crate) fn walk_subobjects(stream: *const u8, size: usize, mut each: impl FnMut(usize, u32)) {
+    let mut at = 0;
+    while size.checked_sub(at).is_some_and(|remaining| remaining >= 8) {
+        // SAFETY: inside the stream the caller passes.
+        let kind = unsafe { stream.add(at).cast::<u32>().read_unaligned() };
+        let Some((padded, _)) = subobject(kind) else { break };
+        let Some(end) = subobject_end(at, padded, subobject_data_size(kind, padded), size) else { break };
+        each(at, kind);
+        at = end;
+    }
+}
+
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
 pub(crate) extern "system" fn create_stream(
@@ -1423,12 +1442,12 @@ extern "system" fn release(this: This) -> u32 {
 }
 
 /// IUnknown 3, object 4, device child 1, pipeline 3.
-static FUNCTIONS: Table<24> = {
+pub(crate) static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
-    Table(f)
+    Table::new(f)
 };
 
 mod blobs;

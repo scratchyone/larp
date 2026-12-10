@@ -183,6 +183,9 @@ enum Command {
         /// Where the output goes (default: `<dir>/out`).
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Which repeat this process plays (set when it runs itself again).
+        #[arg(long, default_value_t = 0, hide = true)]
+        repeat_index: u32,
     },
     /// Compare two replay outputs, or one and a capture's `golden/`: hashes
     /// per frame and key, pictures pixel by pixel, card time per pass.
@@ -330,7 +333,9 @@ fn run_cli_code() -> Result<i32> {
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
-        Command::Replay { dir, frames, repeat, out } => return replay::run(&dir, frames, repeat, out),
+        Command::Replay { dir, frames, repeat, out, repeat_index } => {
+            return replay::run(&dir, frames, repeat, out, repeat_index);
+        }
         Command::ReplayDiff { a, b, out, top } => return replay::diff(&a, &b, out, top),
         Command::Run {
             exe,

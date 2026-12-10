@@ -52,7 +52,7 @@ unsafe impl Sync for Object {}
 impl Object {
     pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
-            functions: table.0.as_ptr(),
+            functions: table.ptr(),
             bits: 0,
             refs: AtomicU32::new(0),
         }
@@ -66,10 +66,41 @@ impl Object {
 
 pub(crate) type This = *const Object;
 
+/// A function table. Its slots change only before the device exists, when a
+/// capture puts its recording methods in them ([`Table::patch`],
+/// `crate::replay`); the title reads them through its objects.
 #[repr(transparent)]
-pub(crate) struct Table<const N: usize>(pub [*const (); N]);
-// SAFETY: function addresses only.
+pub(crate) struct Table<const N: usize>(std::cell::UnsafeCell<[*const (); N]>);
+// SAFETY: function addresses only; written only by `patch`, before any
+// object of the table is handed out.
 unsafe impl<const N: usize> Sync for Table<N> {}
+
+impl<const N: usize> Table<N> {
+    pub(crate) const fn new(f: [*const (); N]) -> Self {
+        Table(std::cell::UnsafeCell::new(f))
+    }
+
+    /// The first slot: what an object of this kind points at.
+    pub(crate) const fn ptr(&self) -> *const *const () {
+        self.0.get().cast_const().cast()
+    }
+
+    /// The method in `slot`.
+    pub(crate) fn get(&self, slot: usize) -> *const () {
+        // SAFETY: in bounds; slots change only before objects are handed out.
+        unsafe { (*self.0.get())[slot] }
+    }
+
+    /// Puts `method` in `slot`, returning what was there.
+    ///
+    /// # Safety
+    /// Only before any object of this table is handed out (no reader can
+    /// race), and `method` must have the slot's signature.
+    pub(crate) unsafe fn patch(&self, slot: usize, method: *const ()) -> *const () {
+        // SAFETY: the caller's promise.
+        unsafe { std::mem::replace(&mut (*self.0.get())[slot], method) }
+    }
+}
 
 pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
@@ -463,7 +494,7 @@ mod tests {
         value: u64,
     }
 
-    static DUMMY_TABLE: Table<8> = Table([std::ptr::null(); 8]);
+    static DUMMY_TABLE: Table<8> = Table::new([std::ptr::null(); 8]);
 
     #[test]
     fn remove_private_data_from_removes_only_target_object_entries() {

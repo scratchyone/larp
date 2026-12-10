@@ -1,0 +1,235 @@
+//! The player: a capture's records, in order, on this layer as built now,
+//! with no title. Calls go to the player's own objects' methods (the slots
+//! the title called), events put memory and reservations back as the run
+//! had them.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::rec::{self, Ev, Rd};
+use crate::object::This;
+
+/// What a play asks for.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Stop after this frame (0: play to the end).
+    pub last_frame: u64,
+}
+
+/// What a play did.
+#[derive(Debug, Default)]
+pub struct Report {
+    pub records: u64,
+    pub calls: u64,
+    pub frames: u64,
+    pub memory_bytes: u64,
+    /// Calls that could not be played, by (table, slot): count and the
+    /// first reason.
+    pub failed: BTreeMap<(u8, u16), (u64, String)>,
+    /// Calls whose result differed from the run's, by (table, slot).
+    pub differed: BTreeMap<(u8, u16), u64>,
+    /// Objects of the run named before the player had made them.
+    pub missing_objects: u64,
+    /// Blocks the run gave out that the player's calls did not take.
+    pub blocks_left: u64,
+    pub notes: BTreeMap<&'static str, u64>,
+    pub seconds: f64,
+}
+
+impl Report {
+    /// One readable summary.
+    pub fn text(&self) -> String {
+        use std::fmt::Write;
+        let mut s = String::new();
+        let _ = writeln!(
+            s,
+            "records {} calls {} frames {} memory {:.1} MB in {:.2} s; missing objects {}, blocks left {}",
+            self.records,
+            self.calls,
+            self.frames,
+            self.memory_bytes as f64 / 1e6,
+            self.seconds,
+            self.missing_objects,
+            self.blocks_left
+        );
+        for ((t, slot), (n, why)) in &self.failed {
+            let _ = writeln!(s, "failed {} x{n}: {why}", name(*t, *slot));
+        }
+        for ((t, slot), n) in &self.differed {
+            let _ = writeln!(s, "result differed {} x{n}", name(*t, *slot));
+        }
+        for (what, n) in &self.notes {
+            let _ = writeln!(s, "note x{n}: {what}");
+        }
+        s
+    }
+}
+
+fn name(t: u8, slot: u16) -> String {
+    super::methods::METHODS
+        .iter()
+        .find(|m| m.0 == t && m.1 == slot)
+        .map_or_else(|| format!("{t}/{slot}"), |m| format!("{}({t}/{slot})", m.2))
+}
+
+static REPORT: Mutex<Option<Report>> = Mutex::new(None);
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+fn report<R>(f: impl FnOnce(&mut Report) -> R) -> R {
+    f(REPORT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+}
+
+pub(crate) fn missing_object(run: u64) {
+    report(|r| r.missing_objects += 1);
+    tracing::debug!(run = format_args!("{run:#x}"), "replay: an object of the run the player has not made");
+}
+
+pub(crate) fn note(what: &'static str) {
+    report(|r| *r.notes.entry(what).or_default() += 1);
+}
+
+/// The method in `slot` of the player's object `this`.
+pub(crate) fn method(this: This, slot: u16) -> *const () {
+    // SAFETY: one of our objects; its table has the slot.
+    unsafe { *(*this).table().add(usize::from(slot)) }
+}
+
+/// A call handed out an object: the run's `run`, the player's `ours`.
+pub(crate) fn handed_out(run: u64, ours: u64) {
+    if run != 0 {
+        super::play_objects().set(run, ours as This);
+    }
+}
+
+/// A call's result against the run's.
+pub(crate) fn returned(table: u8, slot: u16, was: u64, got: u64) {
+    if was != got {
+        report(|r| *r.differed.entry((table, slot)).or_default() += 1);
+    }
+}
+
+pub(crate) fn frame_presented() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+    super::bench::presented();
+}
+
+/// Commits `[at, at + len)` (reserved by the player before anything else,
+/// else reserved here): the run's address. Null if it can't be had.
+pub(crate) fn commit(at: usize, len: usize) -> *mut u8 {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    if len == 0 {
+        return at as *mut u8;
+    }
+    // SAFETY: committing pages of a range the player owns, or reserving a
+    // free one at that address.
+    unsafe {
+        let p = VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE);
+        if !p.is_null() {
+            return at as *mut u8;
+        }
+        let base = at & !0xffff;
+        let p = VirtualAlloc(base as *const _, at + len - base, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if p.is_null() {
+            note("an address of the run could not be had");
+            tracing::error!(at = format_args!("{at:#x}"), len, "replay: the run's address is taken in this process");
+            return std::ptr::null_mut();
+        }
+    }
+    at as *mut u8
+}
+
+thread_local! {
+    /// The run's blocks for the call being played (from its thread's
+    /// [`Ev::Block`] events), taken in order by [`super::forced_address`].
+    pub(crate) static BLOCKS: std::cell::RefCell<VecDeque<(usize, usize)>> = const { std::cell::RefCell::new(VecDeque::new()) };
+}
+
+/// Plays the capture in `dir`.
+pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> {
+    let started = std::time::Instant::now();
+    let data = std::fs::read(dir.join("calls.bin"))?;
+    let records = rec::records(&data)?;
+    super::set_mode(super::Mode::Replay);
+    *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Report::default());
+    FRAMES.store(0, Ordering::Relaxed);
+    let mut pending: HashMap<u32, VecDeque<(usize, usize)>> = HashMap::new();
+    let mut memory_bytes = 0u64;
+    let (mut calls, mut count) = (0u64, 0u64);
+    for r in &records {
+        count += 1;
+        if r.table == rec::T_EVENT {
+            let mut rd = Rd::new(r.payload);
+            match r.slot {
+                s if s == Ev::Device as u16 => {
+                    let run: u64 = rd.v();
+                    let version: u32 = rd.v();
+                    let newer: u8 = rd.v();
+                    let ours = make_device(version, newer != 0)?;
+                    super::play_objects().set(run, ours);
+                }
+                s if s == Ev::Reserved as u16 => {
+                    let (base, len): (u64, u64) = (rd.v(), rd.v());
+                    let (kind, flags, protect, placed): (u32, u64, u32, u8) = (rd.v(), rd.v(), rd.v(), rd.v());
+                    crate::regions::reserved(base as usize, len as usize, kind, flags, protect, placed != 0);
+                }
+                s if s == Ev::Remapped as u16 => {
+                    let (at, len): (u64, u64) = (rd.v(), rd.v());
+                    crate::title_memory_remapped(at as usize, len as usize);
+                }
+                s if s == Ev::Block as u16 => {
+                    let (at, len): (u64, u64) = (rd.v(), rd.v());
+                    pending.entry(r.thread).or_default().push_back((at as usize, len as usize));
+                }
+                s if s == Ev::Memory as u16 => {
+                    let at: u64 = rd.v();
+                    let len: u32 = rd.v();
+                    let bytes = &rd.left()[..len as usize];
+                    let p = commit(at as usize, bytes.len());
+                    if !p.is_null() {
+                        // SAFETY: committed above, at the run's address.
+                        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
+                    }
+                    memory_bytes += u64::from(len);
+                }
+                s if s == Ev::End as u16 => break,
+                _ => {}
+            }
+            continue;
+        }
+        calls += 1;
+        let blocks = pending.remove(&r.thread).unwrap_or_default();
+        BLOCKS.with(|b| *b.borrow_mut() = blocks);
+        let mut rd = Rd::new(r.payload);
+        if let Err(why) = super::methods::play(r.table, r.slot, &mut rd) {
+            report(|rep| {
+                let e = rep.failed.entry((r.table, r.slot)).or_insert((0, why));
+                e.0 += 1;
+            });
+        }
+        let left = BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        if !left.is_empty() {
+            report(|rep| rep.blocks_left += left.len() as u64);
+        }
+        if options.last_frame != 0 && FRAMES.load(Ordering::Relaxed) >= options.last_frame {
+            break;
+        }
+    }
+    let mut out = REPORT.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    out.records = count;
+    out.calls = calls;
+    out.frames = FRAMES.load(Ordering::Relaxed);
+    out.memory_bytes = memory_bytes;
+    out.seconds = started.elapsed().as_secs_f64();
+    Ok(out)
+}
+
+/// Makes the player's device as the run's was made.
+fn make_device(version: u32, newer: bool) -> anyhow::Result<This> {
+    let params = [version, 0, 0, 0, 0, 0, 0, 0];
+    let iid = crate::device::creation_iid(newer);
+    let mut out: This = std::ptr::null();
+    let hr = crate::device::create(std::ptr::null(), params.as_ptr(), &iid, &mut out);
+    anyhow::ensure!(hr == 0 && !out.is_null(), "replay: the device could not be made ({hr:#x})");
+    Ok(out)
+}

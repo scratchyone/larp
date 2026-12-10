@@ -2,8 +2,10 @@
 //! each frame by list and pass (`timing.csv`, [`super::timing`]) and the
 //! presented picture (`present/<frame>.png`, `present.tsv`).
 //!
-//! The player calls [`Bench::frame_begin`] before it plays a frame's calls
-//! and [`Bench::frame_end`] once the frame's work is done on the card.
+//! `larp replay` opens one ([`start`]) before the player runs; the player
+//! tells it where frames end ([`presented`], after each present it plays),
+//! and each frame in the asked window is timed from its first call to its
+//! present, then its values read once the card has done it.
 //!
 //! A replay's output folder:
 //! - `timing.csv`: every frame of every repeat.
@@ -13,23 +15,13 @@
 //! - `present.tsv`: `frame, repeat, width, height, blake3 of the PNG's
 //!   pixels`, for every repeat (a later repeat that differs is the
 //!   player's own nondeterminism).
+//! - `oracle.tsv` ([`super::oracle`]): per frame, the card's state of the
+//!   title's resources hashed (`super::card::snapshot` into a hashing
+//!   sink) and the picture (kind [`super::oracle::PRESENT_KIND`]).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-/// How a capture plays (`larp replay`).
-#[derive(Clone, Debug)]
-pub struct PlayOptions {
-    /// The window's frames to play, `[first, end)` counted from the
-    /// window's first; all of them when `None`.
-    pub frames: Option<(u64, u64)>,
-    /// How many times the frames play (the oracle and pictures are the
-    /// first time's; the timing is every time's).
-    pub repeat: u32,
-    /// Where the output goes.
-    pub out: PathBuf,
-}
 
 /// How long a frame's end waits for its lists' timestamps and its picture
 /// once the card is done (they land on threads of their own).
@@ -40,6 +32,7 @@ pub struct Bench {
     out: PathBuf,
     timing: std::fs::File,
     present: std::fs::File,
+    oracle: std::fs::File,
     shot: Option<u64>,
     timed: bool,
 }
@@ -54,7 +47,9 @@ impl Bench {
         writeln!(timing, "{}", super::timing::HEADER)?;
         let mut present = std::fs::File::create(out.join("present.tsv")).context("present.tsv")?;
         writeln!(present, "frame\trepeat\twidth\theight\tpixels_blake3")?;
-        Ok(Bench { out: out.to_path_buf(), timing, present, shot: None, timed: false })
+        let mut oracle = std::fs::File::create(out.join("oracle.tsv")).context("oracle.tsv")?;
+        writeln!(oracle, "{}", super::oracle::HEADER)?;
+        Ok(Bench { out: out.to_path_buf(), timing, present, oracle, shot: None, timed: false })
     }
 
     /// Before frame `frame`'s calls play, time `repeat`.
@@ -62,7 +57,7 @@ impl Bench {
         let _ = frame;
         self.timed = crate::gpuprof::replay_frame_begin();
         if !self.timed {
-            tracing::warn!(frame, repeat, "replay: the frame's lists are not timed (a capture is under way, or no timestamp heap)");
+            tracing::warn!(frame, repeat, "replay: the frame's lists are not timed (no device yet, a capture under way, or no timestamp heap)");
         }
         self.shot = Some(crate::screenshot::request());
     }
@@ -86,12 +81,31 @@ impl Bench {
             self.timing.write_all(super::timing::csv(&rows).as_bytes())?;
         }
         self.timed = false;
+        if repeat == 0 {
+            let mut sink = HashSink { frame, entries: Vec::new() };
+            match super::card::snapshot(&mut sink) {
+                Ok(()) => self.oracle.write_all(super::oracle::lines(&sink.entries).as_bytes())?,
+                Err(e) => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| tracing::warn!(error = %e, "replay: no card state in the oracle (said once)"));
+                }
+            }
+        }
         if let Some(ticket) = self.shot.take() {
             match crate::screenshot::wait(ticket, PATIENCE) {
                 Ok(shot) => {
                     let hash = super::png::pixels_hash(&shot.png).unwrap_or_default();
                     writeln!(self.present, "{frame}\t{repeat}\t{}\t{}\t{hash}", shot.width, shot.height)?;
                     if repeat == 0 {
+                        let e = super::oracle::Entry {
+                            frame,
+                            kind: super::oracle::PRESENT_KIND,
+                            address: 0,
+                            sub: 0,
+                            hash,
+                            checkpoint: String::new(),
+                        };
+                        self.oracle.write_all(super::oracle::lines(&[e]).as_bytes())?;
                         std::fs::write(self.out.join("present").join(format!("{frame:06}.png")), &shot.png)?;
                     }
                 }
@@ -108,7 +122,101 @@ impl Bench {
     pub fn finish(mut self) -> anyhow::Result<()> {
         self.timing.flush()?;
         self.present.flush()?;
+        self.oracle.flush()?;
         Ok(())
+    }
+}
+
+/// The oracle's sink: each piece's bookkeeping and bytes, hashed.
+struct HashSink {
+    frame: u64,
+    entries: Vec<super::oracle::Entry>,
+}
+
+impl super::card::Sink for HashSink {
+    fn put(&mut self, key: &super::card::Key, meta: &[u8], bytes: &[u8]) -> anyhow::Result<()> {
+        let mut h = blake3::Hasher::new();
+        h.update(&(meta.len() as u64).to_le_bytes());
+        h.update(meta);
+        h.update(bytes);
+        self.entries.push(super::oracle::Entry {
+            frame: self.frame,
+            kind: key.kind,
+            address: key.address,
+            sub: key.sub,
+            hash: h.finalize().to_hex().to_string(),
+            checkpoint: String::new(),
+        });
+        Ok(())
+    }
+}
+
+/// The bench of this process's play, and the window it times.
+struct Active {
+    bench: Bench,
+    frames: Option<(u64, u64)>,
+    repeat: u32,
+    /// The frame being played (presents so far) and whether it is timed.
+    frame: u64,
+    open: bool,
+    failed: Option<String>,
+}
+
+static ACTIVE: std::sync::Mutex<Option<Active>> = std::sync::Mutex::new(None);
+
+fn active() -> std::sync::MutexGuard<'static, Option<Active>> {
+    ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Active {
+    fn wanted(&self, frame: u64) -> bool {
+        self.frames.is_none_or(|(a, b)| (a..b).contains(&frame))
+    }
+
+    fn begin(&mut self) {
+        if self.wanted(self.frame) {
+            self.bench.frame_begin(self.frame, self.repeat);
+            self.open = true;
+        }
+    }
+}
+
+/// Opens the output in `out` for a play that times `frames` (all when
+/// `None`) as repeat `repeat`, and begins frame 0. Before the player runs.
+pub fn start(out: &Path, frames: Option<(u64, u64)>, repeat: u32) -> anyhow::Result<()> {
+    let mut a = Active { bench: Bench::open(out)?, frames, repeat, frame: 0, open: false, failed: None };
+    a.begin();
+    *active() = Some(a);
+    Ok(())
+}
+
+/// The player played a present: the frame it ended is read, the next
+/// begun.
+pub(crate) fn presented() {
+    let mut guard = active();
+    let Some(a) = guard.as_mut() else { return };
+    if a.open {
+        a.open = false;
+        if let Err(e) = a.bench.frame_end(a.frame, a.repeat) {
+            a.failed.get_or_insert(format!("frame {}: {e:#}", a.frame));
+        }
+    }
+    a.frame += 1;
+    a.begin();
+}
+
+/// After the player: ends a frame left open (no present came), writes
+/// what is buffered; an error if any frame's output could not be written.
+pub fn finish() -> anyhow::Result<()> {
+    let Some(mut a) = active().take() else { return Ok(()) };
+    if a.open {
+        crate::screenshot::cancel(a.bench.shot.take().unwrap_or(0));
+        let _ = crate::gpuprof::replay_frame_end(Duration::ZERO);
+    }
+    a.bench.finish()?;
+    match a.failed {
+        Some(e) => anyhow::bail!("replay: output not written: {e}"),
+        None => Ok(()),
     }
 }
 

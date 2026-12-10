@@ -1295,6 +1295,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     if len == 0 {
         return;
     }
+    crate::replay::reserved(base, len, kind, flags, protect, title_placed);
     RESERVED.fetch_add(1, Relaxed);
     own(base, len, kind, flags, protect, title_placed);
     wc_heap(base, len, kind, flags, protect);
@@ -1315,6 +1316,12 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     }
     publish_exec_read(&EXEC_READ_FAST, &regions);
     publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
+}
+
+/// The reservation `address` lies in: its base and length.
+pub(crate) fn extent_of(address: usize) -> Option<(usize, usize)> {
+    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    smallest(&regions, address).map(|r| (r.base, r.len))
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
