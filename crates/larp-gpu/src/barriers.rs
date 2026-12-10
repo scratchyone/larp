@@ -453,6 +453,7 @@ fn written_layout(layout: u32) -> bool {
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    let layout = if crate::asyncsplit::agnostic_layouts() { queue_agnostic(layout) } else { layout };
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
@@ -485,6 +486,81 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
         sync
     };
     (layout, access, sync)
+}
+
+/// The layout both queue types may use for a `DIRECT_QUEUE_*` layout (18
+/// to 23: common, generic read, unordered access, shader resource, copy
+/// source and destination), and any other unchanged. With
+/// `LARP_OPT_ASYNC_SPLIT` a span of a graphics list runs on the compute
+/// queue and may read, through a view picked from a heap, any texture the
+/// title left in a read layout (`crate::asyncsplit`); a direct queue's
+/// layout may not be used there.
+pub(crate) const fn queue_agnostic(layout: u32) -> u32 {
+    match layout {
+        18 => LAYOUT_COMMON,
+        LAYOUT_DIRECT_GENERIC_READ => LAYOUT_GENERIC_READ,
+        20 => LAYOUT_UNORDERED_ACCESS,
+        21 => LAYOUT_SHADER_RESOURCE,
+        22 => LAYOUT_COPY_SOURCE,
+        23 => LAYOUT_COPY_DEST,
+        other => other,
+    }
+}
+
+/// What a title barrier call `(count, groups)` is to the async splitter
+/// (`crate::asyncsplit`), read as [`read`] reads it and recording nothing.
+/// An entry may stand in a compute list when the layer records it there
+/// as it is and moves nothing of its own to the graphics queue for it: a
+/// buffer entry (a global barrier), or a texture entry whose host layouts
+/// ([`side`]) are both compute-legal, on a texture with no colour twin,
+/// not discarded to zero ([`zeroes`]).
+pub(crate) fn split_class(count: u32, groups: *const u8) -> crate::asyncsplit::BarrierClass {
+    use crate::asyncsplit::BarrierClass;
+    if groups.is_null() || count > MOST_GROUPS {
+        return BarrierClass::UNKNOWN;
+    }
+    let mut class = BarrierClass::empty();
+    // SAFETY: the title passes `count` groups.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    for group in groups {
+        if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
+            return BarrierClass::UNKNOWN;
+        }
+        match group.kind {
+            GROUP_BUFFER => {
+                // SAFETY: the group holds `count` buffer barriers.
+                let records =
+                    unsafe { std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize) };
+                for r in records {
+                    class.entry(r.sync, r.access, true);
+                }
+            }
+            GROUP_TEXTURE => {
+                // SAFETY: the group holds `count` texture barriers.
+                let records =
+                    unsafe { std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize) };
+                for r in records {
+                    let resource = r.resource as crate::object::This;
+                    let twin = crate::resource::depth_and_unordered(resource);
+                    let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], twin));
+                    let ok = texture_entry_compute_ok(before.0, after.0, r.layout[0], r.flags, twin);
+                    class.entry(r.sync, r.access, ok);
+                }
+            }
+            _ => return BarrierClass::UNKNOWN,
+        }
+    }
+    class
+}
+
+/// [`split_class`] for one texture entry: its host layouts, the title's
+/// layout before, its flags, and whether the texture has a colour twin.
+const fn texture_entry_compute_ok(host_before: u32, host_after: u32, title_before: u32, flags: u32, twin: bool) -> bool {
+    const DISCARD: u32 = 1;
+    !twin
+        && !(title_before == LAYOUT_UNDEFINED && flags & DISCARD != 0)
+        && is_compute_legal_layout(host_before)
+        && is_compute_legal_layout(host_after)
 }
 
 /// The layout a title texture's host texture is made in for the layout the
@@ -521,7 +597,7 @@ pub(crate) fn state_layout_for(state: u32, compute: bool) -> u32 {
         0x100_0000 => LAYOUT_SHADING_RATE_SOURCE,
         // Several read states together: with the depth read, the direct
         // queue's on graphics lists; generic read on compute lists.
-        state if state & 0x20 != 0 && !compute => LAYOUT_DIRECT_GENERIC_READ,
+        state if state & 0x20 != 0 && !compute && !crate::asyncsplit::agnostic_layouts() => LAYOUT_DIRECT_GENERIC_READ,
         _ => LAYOUT_GENERIC_READ,
     }
 }
@@ -2423,6 +2499,124 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn texture_record(sync: [u32; 2], access: [u32; 2], layout: [u32; 2], flags: u32) -> TextureRecord {
+        TextureRecord { sync, access, layout, resource: 0, sub: [ALL_SUBRESOURCES, 0, 0, 0, 0, 0], flags, _pad: 0 }
+    }
+
+    fn class_of_textures(records: &[TextureRecord]) -> crate::asyncsplit::BarrierClass {
+        let group = Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() };
+        split_class(1, std::ptr::from_ref(&group).cast())
+    }
+
+    const PIXEL: u32 = 0x10;
+
+    #[test]
+    fn split_class_admits_compute_layouts_only() {
+        // UNORDERED_ACCESS -> SHADER_RESOURCE between two compute passes.
+        let c = class_of_textures(&[texture_record(
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            0,
+        )]);
+        assert!(c.compute_ok && c.waits_span && !c.orders_beyond_compute, "{c:?}");
+        // Graphics-only layouts never stand in a compute list.
+        for (from, to) in [
+            (LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE),
+            (LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET),
+            (LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_GENERIC_READ),
+            (LAYOUT_DEPTH_STENCIL_READ, LAYOUT_DEPTH_STENCIL_WRITE),
+            (LAYOUT_RESOLVE_SOURCE, LAYOUT_COMMON),
+            (LAYOUT_SHADING_RATE_SOURCE, LAYOUT_COMMON),
+            (LAYOUT_DIRECT_GENERIC_READ, LAYOUT_UNORDERED_ACCESS),
+        ] {
+            let c = class_of_textures(&[texture_record(
+                [PIXEL, SYNC_COMPUTE_SHADING],
+                [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+                [from, to],
+                0,
+            )]);
+            assert!(!c.compute_ok, "{from} -> {to}");
+        }
+        // One graphics entry spoils the call.
+        let c = class_of_textures(&[
+            texture_record(
+                [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+                0,
+            ),
+            texture_record(
+                [SYNC_RENDER_TARGET, PIXEL],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                0,
+            ),
+        ]);
+        assert!(!c.compute_ok);
+    }
+
+    #[test]
+    fn split_class_refuses_discards_to_zero() {
+        let discard = |flags| {
+            class_of_textures(&[texture_record(
+                [SYNC_NONE, SYNC_COMPUTE_SHADING],
+                [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS],
+                [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS],
+                flags,
+            )])
+        };
+        assert!(!discard(1).compute_ok);
+        assert!(discard(0).compute_ok);
+    }
+
+    #[test]
+    fn split_class_of_buffers_reads_their_scopes() {
+        let records = [BufferRecord {
+            sync: [SYNC_COMPUTE_SHADING, PIXEL],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            resource: 0,
+            offset: 0,
+            size: 0,
+        }];
+        let group = Group { kind: GROUP_BUFFER, count: 1, records: records.as_ptr().cast() };
+        let c = split_class(1, std::ptr::from_ref(&group).cast());
+        assert!(c.compute_ok && c.waits_span && c.orders_beyond_compute, "{c:?}");
+    }
+
+    #[test]
+    fn split_class_of_unreadable_calls_is_a_join_never_a_span() {
+        use crate::asyncsplit::BarrierClass;
+        assert_eq!(split_class(1, std::ptr::null()), BarrierClass::UNKNOWN);
+        let records = [texture_record([0, 0], [0, 0], [0, 0], 0)];
+        let group = Group { kind: 7, count: 1, records: records.as_ptr().cast() };
+        assert_eq!(split_class(1, std::ptr::from_ref(&group).cast()), BarrierClass::UNKNOWN);
+        let empty = Group { kind: GROUP_TEXTURE, count: 0, records: records.as_ptr().cast() };
+        assert_eq!(split_class(1, std::ptr::from_ref(&empty).cast()), BarrierClass::UNKNOWN);
+    }
+
+    #[test]
+    fn queue_agnostic_layouts_are_compute_legal() {
+        for direct in 18..=23 {
+            let agnostic = queue_agnostic(direct);
+            assert_ne!(agnostic, direct);
+            assert!(is_compute_legal_layout(agnostic), "{direct} -> {agnostic}");
+        }
+        assert_eq!(queue_agnostic(LAYOUT_DIRECT_GENERIC_READ), LAYOUT_GENERIC_READ);
+        for other in [
+            LAYOUT_COMMON,
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_DEPTH_STENCIL_WRITE,
+            LAYOUT_DEPTH_STENCIL_READ,
+            LAYOUT_UNDEFINED,
+            24,
+            29,
+            31,
+        ] {
+            assert_eq!(queue_agnostic(other), other);
+        }
+    }
 
     fn dummy_texture_barrier(sync: [u32; 2], access: [u32; 2], layout: [u32; 2]) -> Texture {
         Texture {

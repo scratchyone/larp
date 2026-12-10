@@ -3448,6 +3448,12 @@ impl State {
         }
     }
 
+    /// The title pipeline set: the key of an async span opened by the next
+    /// dispatch (`crate::asyncsplit`).
+    pub(crate) fn pipeline_key(&self) -> usize {
+        self.pipeline
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
         // A pipeline set puts its own sample mask back on the four pixels of

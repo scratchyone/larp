@@ -3745,6 +3745,10 @@ pub(crate) struct HostList {
     /// Direct-only barriers or depth-twin passes deferred off a `COMPUTE` list
     /// to execute on `GRAPHICS` with fence sync.
     direct_deferred: Mutex<DirectDeferred>,
+    /// A direct part of a title graphics list cut for an async span
+    /// (`crate::asyncsplit`): it runs behind everything sent to the compute
+    /// queue before it. Cleared when the list is opened.
+    joins: std::sync::atomic::AtomicBool,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -5974,6 +5978,38 @@ struct Sent {
 /// A submission on the card that has not been waited for ([`late`]): its
 /// host lists, taken from the title's (which it may reset meanwhile), and
 /// what is to be done once it has run.
+/// Submissions split for async spans, and the segments they went in
+/// (`crate::asyncsplit`, [`Host::execute_split`]).
+pub(crate) static SPLIT_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A run of a graphics submission's lists on one host queue
+/// ([`segments`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Segment {
+    pub(crate) queue: usize,
+    /// Places in the submission's order.
+    pub(crate) range: std::ops::Range<usize>,
+    /// A graphics segment that starts at a join: behind the compute queue.
+    pub(crate) behind_other: bool,
+}
+
+/// A graphics submission's order cut where its host lists change queue
+/// (`kinds`: each is a compute list, a direct list that joins): runs of
+/// compute lists go to the compute queue; a direct list that joins starts
+/// a graphics segment of its own, behind the compute queue.
+pub(crate) fn segments(kinds: &[(bool, bool)]) -> Vec<Segment> {
+    use crate::queues::{COMPUTE, GRAPHICS};
+    let mut segs: Vec<Segment> = Vec::new();
+    for (at, &(compute, joins)) in kinds.iter().enumerate() {
+        let queue = if compute { COMPUTE } else { GRAPHICS };
+        match segs.last_mut() {
+            Some(last) if last.queue == queue && !(queue == GRAPHICS && joins) => last.range.end = at + 1,
+            _ => segs.push(Segment { queue, range: at..at + 1, behind_other: queue == GRAPHICS && joins }),
+        }
+    }
+    segs
+}
+
 struct Flight {
     number: u64,
     /// The host queue its lists run on (`crate::queues`), and the value
@@ -8708,6 +8744,7 @@ impl Host {
                 list7,
                 allocator_kind: kind,
                 direct_deferred: Mutex::default(),
+                joins: std::sync::atomic::AtomicBool::new(false),
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -11551,6 +11588,13 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        // A graphics list's async spans (`crate::asyncsplit`) need a
+        // submission sent ahead (`Host::execute_late`), which splitting
+        // requires; a span here could not run on this queue.
+        if crate::asyncsplit::on() && runs.iter().any(|r| r.is_compute()) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::error!("async split: a span reached a synchronous submission (said once)"));
+        }
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
     }
 
@@ -12157,7 +12201,117 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
-        if order.is_empty() {
+        if queue == crate::queues::GRAPHICS && crate::asyncsplit::on() {
+            let kinds: Vec<(bool, bool)> = order
+                .iter()
+                .map(|&i| (lists[i].host().is_compute(), lists[i].host().joins()))
+                .collect();
+            if kinds.iter().any(|&(compute, joins)| compute || joins) {
+                self.execute_split(lists, order, after, &kinds);
+                return;
+            }
+        }
+        self.execute_late_one(lists, order, queue, after, &[]);
+    }
+
+    /// [`Host::execute_late`] for a graphics submission holding async spans
+    /// (`crate::asyncsplit`): its lists go in [`segments`], each a
+    /// submission of its own on its host queue, a compute segment behind
+    /// everything sent to the graphics queue so far, a graphics segment that
+    /// starts at a join behind everything sent to the compute queue so far.
+    /// Each segment owns the host lists it alone runs. Where one host list
+    /// runs in two segments (a title list named twice in one submission),
+    /// every segment goes behind the one before it on both queues and the
+    /// last owns them all: its flight lands last.
+    fn execute_split(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, after: [u64; 2], kinds: &[(bool, bool)]) {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        let segs = segments(kinds);
+        let mut owner = vec![usize::MAX; lists.len()];
+        let mut shared = false;
+        for (s, seg) in segs.iter().enumerate() {
+            for &i in &order[seg.range.clone()] {
+                if owner[i] != usize::MAX && owner[i] != s {
+                    shared = true;
+                }
+                owner[i] = s;
+            }
+        }
+        SPLIT_STATS[0].fetch_add(1, Ordering::Relaxed);
+        SPLIT_STATS[1].fetch_add(segs.len() as u64, Ordering::Relaxed);
+        let behind = |seg: &Segment, serial: bool| {
+            let mut a = after;
+            if seg.queue == COMPUTE || serial {
+                a[GRAPHICS] = a[GRAPHICS].max(self.signalled[GRAPHICS].load(Ordering::Acquire));
+            }
+            if (seg.queue == GRAPHICS && seg.behind_other) || serial {
+                a[COMPUTE] = a[COMPUTE].max(self.signalled[COMPUTE].load(Ordering::Acquire));
+            }
+            a
+        };
+        if shared {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(
+                    "async split: a host list runs in two segments of one submission; its segments run one after another (said once)"
+                )
+            });
+            let last = segs.len() - 1;
+            for seg in &segs[..last] {
+                let runs: Vec<&HostList> = order[seg.range.clone()].iter().map(|&i| lists[i].host()).collect();
+                self.execute_late_one(Vec::new(), Vec::new(), seg.queue, behind(seg, true), &runs);
+            }
+            // The last segment's flight owns every list in the whole
+            // submission's order: it lands last, behind all of them.
+            let a = behind(&segs[last], true);
+            let runs: Vec<*const HostList> =
+                order[segs[last].range.clone()].iter().map(|&i| std::ptr::from_ref(lists[i].host())).collect();
+            // SAFETY: host lists `lists` owns, at addresses that do not move
+            // with the vector, which the call keeps alive in its flight; they
+            // are only read while the call runs.
+            let runs: Vec<&HostList> = runs.into_iter().map(|p| unsafe { &*p }).collect();
+            self.execute_late_one(lists, order, segs[last].queue, a, &runs);
+            return;
+        }
+        let mut slots: Vec<Option<crate::list::Detached>> = lists.into_iter().map(Some).collect();
+        for seg in &segs {
+            let mut own: Vec<crate::list::Detached> = Vec::new();
+            let mut local: Vec<(usize, usize)> = Vec::new();
+            let mut seg_order = Vec::with_capacity(seg.range.len());
+            for &i in &order[seg.range.clone()] {
+                let at = match local.iter().find(|(g, _)| *g == i) {
+                    Some(&(_, at)) => at,
+                    None => {
+                        let Some(taken) = slots[i].take() else { continue };
+                        own.push(taken);
+                        local.push((i, own.len() - 1));
+                        own.len() - 1
+                    }
+                };
+                seg_order.push(at);
+            }
+            self.execute_late_one(own, seg_order, seg.queue, behind(seg, false), &[]);
+        }
+        // Host lists the order never named go back as the path without
+        // spans gives them back.
+        let rest: Vec<crate::list::Detached> = slots.into_iter().flatten().collect();
+        if !rest.is_empty() {
+            crate::list::recycle(rest, &[]);
+        }
+    }
+
+    /// One submission sent ahead ([`late`]): `borrowed`, if any, are the
+    /// host lists sent, and the flight lands `lists` in `order` (the last
+    /// segment of a shared split, [`Host::execute_split`]); otherwise
+    /// `lists` in `order` are sent.
+    fn execute_late_one(
+        &self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+        borrowed: &[&HostList],
+    ) {
+        if order.is_empty() && borrowed.is_empty() {
             crate::list::recycle(lists, &order);
             return;
         }
@@ -12213,7 +12367,11 @@ impl Host {
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
         let sent = {
-            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            let runs: Vec<&HostList> = if borrowed.is_empty() {
+                order.iter().map(|&i| lists[i].host()).collect()
+            } else {
+                borrowed.to_vec()
+            };
             self.submit(&runs, true, false, queue, after)
         };
         let Some((submitted, sent)) = sent else {
@@ -13545,9 +13703,22 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
+        self.joins.store(false, Ordering::Relaxed);
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+    }
+
+    /// This direct list runs behind the async span before it
+    /// (`crate::asyncsplit`): its submission segment waits for the compute
+    /// queue ([`Host::execute_late`]).
+    pub(crate) fn set_joins(&self) {
+        self.joins.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`HostList::set_joins`] was called since the list was opened.
+    pub(crate) fn joins(&self) -> bool {
+        self.joins.load(Ordering::Relaxed)
     }
 
     /// Once the list's last submission finished, with the list closed: what
@@ -22738,5 +22909,62 @@ mod split_merge_tests {
         assert!(!merge_groups(false, 3, || false));
         assert!(!merge_groups(true, 0, || panic!("not asked without groups")));
         assert!(!merge_groups(false, 2, || panic!("not asked while off")));
+    }
+}
+
+#[cfg(test)]
+mod async_split_segment_tests {
+    use super::{Segment, segments};
+    use crate::queues::{COMPUTE, GRAPHICS};
+
+    fn seg(queue: usize, range: std::ops::Range<usize>, behind_other: bool) -> Segment {
+        Segment { queue, range, behind_other }
+    }
+
+    #[test]
+    fn a_span_with_an_unjoined_run_and_a_join() {
+        // direct, span, direct beside it, direct joined, more direct.
+        let kinds = [(false, false), (true, false), (false, false), (false, true), (false, false)];
+        assert_eq!(
+            segments(&kinds),
+            [seg(GRAPHICS, 0..1, false), seg(COMPUTE, 1..2, false), seg(GRAPHICS, 2..3, false), seg(GRAPHICS, 3..5, true)]
+        );
+    }
+
+    #[test]
+    fn a_span_joined_at_once_and_a_span_first() {
+        let kinds = [(true, false), (false, true), (true, false), (true, false), (false, true)];
+        assert_eq!(
+            segments(&kinds),
+            [seg(COMPUTE, 0..1, false), seg(GRAPHICS, 1..2, true), seg(COMPUTE, 2..4, false), seg(GRAPHICS, 4..5, true)]
+        );
+    }
+
+    #[test]
+    fn segments_cover_the_order_once_and_every_join_starts_one() {
+        for code in 0u32..(1 << 12) {
+            let kinds: Vec<(bool, bool)> = (0..6)
+                .map(|k| match (code >> (2 * k)) & 3 {
+                    0 => (false, false),
+                    1 => (true, false),
+                    _ => (false, true),
+                })
+                .collect();
+            let segs = segments(&kinds);
+            let mut next = 0;
+            for s in &segs {
+                assert_eq!(s.range.start, next);
+                assert!(!s.range.is_empty());
+                next = s.range.end;
+                for (at, &(compute, joins)) in kinds[s.range.clone()].iter().enumerate() {
+                    assert_eq!(compute, s.queue == COMPUTE, "{kinds:?}");
+                    if joins {
+                        assert!(at == 0 && s.behind_other, "a join starts its segment: {kinds:?}");
+                    }
+                }
+                assert!(s.queue == GRAPHICS || !s.behind_other);
+            }
+            assert_eq!(next, kinds.len());
+        }
     }
 }
