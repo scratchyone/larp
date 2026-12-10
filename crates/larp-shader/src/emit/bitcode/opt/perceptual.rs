@@ -75,6 +75,41 @@ pub const UNGUARD: u32 = 256;
 /// instructions a store), so a NaN [`UNGUARD`] lets in stays one pixel and
 /// never reaches an upscaler's history.
 pub const SCRUB: u32 = 512;
+/// A mesh program is translated once per pixel stage, and its vertex
+/// outputs that pixel stage only reads into tolerant values are tolerant
+/// sinks too ([`record_pixel_inputs`], `translate_mesh_perceptual`). Position,
+/// clip and cull outputs stay exact; so does every output a pixel stage
+/// reads into an exact value (an alpha test's coordinates), so a depth
+/// prepass and its main pass still agree on what they discard.
+pub const INTERP: u32 = 1024;
+
+/// A pixel stage's tolerant inputs: (semantic, semantic index, first column,
+/// tolerant columns relative to it).
+pub type TolerantInputs = Vec<(String, u32, u8, u8)>;
+
+fn pixel_registry() -> &'static std::sync::Mutex<std::collections::HashMap<[u8; 32], TolerantInputs>> {
+    static R: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<[u8; 32], TolerantInputs>>> =
+        std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// Records the tolerant inputs of the pixel stage whose container is `dxil`.
+pub(crate) fn record_pixel_inputs(dxil: &[u8], inputs: TolerantInputs) {
+    let key = *blake3::hash(dxil).as_bytes();
+    pixel_registry().lock().unwrap_or_else(|e| e.into_inner()).insert(key, inputs);
+}
+
+/// The tolerant inputs recorded for the pixel stage whose container is
+/// `dxil` (`None`: not translated in this run with [`INTERP`], or none).
+pub fn pixel_inputs_tolerant(dxil: &[u8]) -> Option<TolerantInputs> {
+    let key = *blake3::hash(dxil).as_bytes();
+    pixel_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|v| v.iter().any(|e| e.3 != 0))
+        .cloned()
+}
 
 /// What makes a value exact, for the census ([`Stats::guards_exact_by`]).
 pub const SEED_POSITION: u32 = 0;
@@ -259,7 +294,7 @@ impl Module {
                         if output && args.len() >= 5 {
                             let sig = self.int_k(args[1]).map(|(_, k)| k as u32);
                             let col = self.int_k(args[3]).map(|(_, k)| k as u8);
-                            let tolerant = name.starts_with("storeOutput.")
+                            let tolerant = (name.starts_with("storeOutput.") || name.starts_with("storeVertexOutput."))
                                 && match (sig, col) {
                                     (Some(s), Some(c)) => self
                                         .perc_outputs
@@ -275,6 +310,11 @@ impl Module {
                             };
                             if tolerant {
                                 sign_blind[id as usize] = true;
+                                for (k, &a) in args.iter().enumerate() {
+                                    if k != 4 {
+                                        push(&mut work, SEED_ADDRESS, a);
+                                    }
+                                }
                             } else {
                                 args.iter().for_each(|&a| push(&mut work, cat, a));
                             }
@@ -505,6 +545,32 @@ impl Module {
         false
     }
 
+    /// Per input signature id: the columns some `loadInput` (or an
+    /// evaluation at another place) reads, and those of them read into an
+    /// exact value.
+    pub(crate) fn perceptual_input_columns(&self) -> Vec<(u32, u8, u8)> {
+        let (exact, _) = self.perceptual_classify();
+        let mut cols: std::collections::BTreeMap<u32, (u8, u8)> = Default::default();
+        for i in self.live_insts() {
+            let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+            let name = &self.funcs[*f as usize].name;
+            let reads_input = ["dx.op.loadInput.", "dx.op.attributeAtVertex.", "dx.op.evalCentroid.", "dx.op.evalSampleIndex.", "dx.op.evalSnapped."]
+                .iter()
+                .any(|p| name.starts_with(p));
+            if !reads_input || args.len() < 4 {
+                continue;
+            }
+            let e = cols.entry(self.int_k(args[1]).map_or(u32::MAX, |(_, k)| k as u32)).or_default();
+            // A column the code picks at run time: every column, exact.
+            let bit = self.int_k(args[3]).map_or(0xF, |(_, k)| 1u8 << (k & 7));
+            e.0 |= bit;
+            if exact[i as usize] || bit == 0xF {
+                e.1 |= bit;
+            }
+        }
+        cols.into_iter().map(|(s, (r, e))| (s, r, e)).collect()
+    }
+
     /// The guard a legacy multiply leaves, `select(c, +0.0, fmul)`.
     fn is_legacy_guard(&self, i: u32) -> bool {
         let Op::Select(c, t, f) = self.insts[i as usize].op else { return false };
@@ -703,7 +769,7 @@ impl Module {
                     continue;
                 };
                 let name = &self.funcs[f as usize].name;
-                let slots: Vec<usize> = if name.contains("storeOutput.") {
+                let slots: Vec<usize> = if name.contains("Output.") {
                     vec![4]
                 } else {
                     (5..9).collect()

@@ -128,7 +128,7 @@ pub use lower::{
     set_host_hw_f16_rtz, set_host_max_wave, set_host_native16, set_host_nvidia,
 };
 pub use rect::rect_list_gs;
-pub use bitcode::opt::perceptual::{Stats as PerceptualStats, bits as perceptual_bits, take_stats as take_perceptual_stats};
+pub use bitcode::opt::perceptual::{INTERP as PERCEPTUAL_INTERP, Stats as PerceptualStats, bits as perceptual_bits, take_stats as take_perceptual_stats};
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
@@ -449,6 +449,41 @@ pub fn translate_mesh_for(container: &[u8], pixel: Option<&[u8]>) -> Result<Host
     PIXEL_INPUTS.with(|c| *c.borrow_mut() = Some(inputs));
     let _reset = Reset;
     translate(container)
+}
+
+thread_local! {
+    /// The pixel stage's tolerant inputs a mesh program is translated for
+    /// ([`translate_mesh_perceptual`]).
+    static PIXEL_TOLERANT: std::cell::RefCell<Option<bitcode::opt::perceptual::TolerantInputs>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The tolerant pixel inputs [`translate_mesh_perceptual`] set on this thread.
+pub(super) fn pixel_tolerant() -> Option<bitcode::opt::perceptual::TolerantInputs> {
+    PIXEL_TOLERANT.with(|c| c.borrow().clone())
+}
+
+/// With `LARP_PERCEPTUAL`'s `INTERP` bit: [`translate`] of a mesh program for
+/// a pipeline whose pixel stage is `pixel` (that stage's translation's
+/// container, translated in this run), with the vertex outputs that stage
+/// reads only into tolerant values made tolerant. `cut` also cuts the outputs
+/// to that stage's inputs ([`translate_mesh_for`]). `None` when the bit is off
+/// or the pixel stage has no tolerant input on record: the mesh program's own
+/// translation serves.
+pub fn translate_mesh_perceptual(container: &[u8], pixel: &[u8], cut: bool) -> Option<Result<HostShader, ShaderError>> {
+    if bitcode::opt::perceptual::bits() & bitcode::opt::perceptual::INTERP == 0 {
+        return None;
+    }
+    let tolerant = bitcode::opt::perceptual::pixel_inputs_tolerant(pixel)?;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PIXEL_TOLERANT.with(|c| c.borrow_mut().take());
+        }
+    }
+    PIXEL_TOLERANT.with(|c| *c.borrow_mut() = Some(tolerant));
+    let _reset = Reset;
+    Some(if cut { translate_mesh_for(container, Some(pixel)) } else { translate(container) })
 }
 
 /// The pixel inputs [`translate_mesh_for`] set on this thread, if any.

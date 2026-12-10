@@ -914,6 +914,23 @@ impl Shader {
         self.m.is_mesh_or_pixel = self.mesh.is_some() || self.pixel;
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         let perc = super::bitcode::opt::perceptual::bits();
+        if perc & super::bitcode::opt::perceptual::INTERP != 0
+            && self.mesh.is_some()
+            && let Some(tolerant) = super::pixel_tolerant()
+        {
+            self.m.perc_outputs = (0u32..)
+                .zip(&self.outputs)
+                .filter(|(_, o)| {
+                    o.kind == 0 && o.comp == 9 && !o.name.starts_with("SV_")
+                })
+                .filter_map(|(id, o)| {
+                    tolerant
+                        .iter()
+                        .find(|t| t.0 == o.name && t.1 == o.index && t.2 == o.col)
+                        .map(|t| (id, t.3))
+                })
+                .collect();
+        }
         if perc != 0 && self.pixel && self.mesh.is_none() && self.geometry.is_none() {
             self.m.perc_outputs = (0u32..)
                 .zip(&self.outputs)
@@ -1278,6 +1295,18 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
+        let pixel_tolerant = (self.pixel
+            && super::bitcode::opt::perceptual::bits() & super::bitcode::opt::perceptual::INTERP != 0)
+            .then(|| {
+                self.m
+                    .perceptual_input_columns()
+                    .into_iter()
+                    .filter_map(|(sig, read, exact)| {
+                        let el = self.inputs.get(sig as usize)?;
+                        Some((el.name.clone(), el.index, el.col, read & !exact))
+                    })
+                    .collect::<Vec<_>>()
+            });
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
@@ -1356,7 +1385,11 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        let out = container::build(&parts);
+        if let Some(t) = pixel_tolerant {
+            super::bitcode::opt::perceptual::record_pixel_inputs(&out, t);
+        }
+        out
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

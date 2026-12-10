@@ -485,15 +485,39 @@ impl Shader {
     /// (`larp_shader::emit::translate_mesh_for`), made once per pixel stage.
     /// None (the translation's own code) for other programs, for one whose
     /// code is a replacement's, and for a cut that does not translate.
+    ///
+    /// With `LARP_PERCEPTUAL`'s `INTERP` bit, also the translation made for
+    /// that pixel stage whose vertex outputs it only reads into tolerant
+    /// values are tolerant (`larp_shader::emit::translate_mesh_perceptual`),
+    /// for any mesh program whose pixel stage was translated in this run.
     pub(crate) fn mesh_code_for(&self, pixel: Option<&[u8]>) -> Option<Arc<Vec<u8>>> {
         let t = self.translated()?;
-        if self.stage != "mesh" || t.replaced || !larp_shader::emit::mesh_outputs_over_limit(&t.host.dxil) {
+        if self.stage != "mesh" || t.replaced {
+            return None;
+        }
+        let over = larp_shader::emit::mesh_outputs_over_limit(&t.host.dxil);
+        let perceptual = pixel.is_some()
+            && larp_shader::emit::perceptual_bits() & larp_shader::emit::PERCEPTUAL_INTERP != 0;
+        if !over && !perceptual {
             return None;
         }
         let key = *blake3::hash(pixel.unwrap_or_default()).as_bytes();
         let mut cuts = self.cuts.lock().unwrap_or_else(|e| e.into_inner());
         cuts.entry(key)
             .or_insert_with(|| {
+                if perceptual && let Some(pixel) = pixel {
+                    let _zone = larp_tracy::zone!("shader translation (mesh, perceptual)", "{}", self.hash);
+                    match larp_shader::emit::translate_mesh_perceptual(&self.container, pixel, over) {
+                        Some(Ok(h)) => return Some(Arc::new(h.dxil)),
+                        Some(Err(e)) => {
+                            tracing::warn!(hash = %self.hash, error = %e, "mesh, perceptual: does not translate, the exact one serves");
+                        }
+                        None => {}
+                    }
+                }
+                if !over {
+                    return None;
+                }
                 let _zone = larp_tracy::zone!("shader translation (mesh outputs cut)", "{}", self.hash);
                 match larp_shader::emit::translate_mesh_for(&self.container, pixel) {
                     Ok(h) => {
