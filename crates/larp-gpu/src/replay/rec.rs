@@ -66,6 +66,9 @@ pub enum Ev {
     Device = 10,
     /// A runtime call outside the tables (`side::Side`, then its arguments).
     Side = 11,
+    /// A fence's value at the window's start: `fence: u64` (the run's
+    /// object), `value: u64`.
+    Fence = 12,
 }
 
 struct Out {

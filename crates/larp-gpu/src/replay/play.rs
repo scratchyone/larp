@@ -15,6 +15,11 @@ use crate::object::This;
 pub struct Options {
     /// Stop after this frame (0: play to the end).
     pub last_frame: u64,
+    /// Start at the capture's window (`LARP_REPLAY_WINDOW`): before it only
+    /// what makes and changes objects plays (and title memory, and the lists
+    /// the window submits from their last reset), no frame's work; at it the
+    /// card's state and the fences' values are put back.
+    pub trim: bool,
 }
 
 /// What a play did.
@@ -100,6 +105,7 @@ pub(crate) fn handed_out(run: u64, ours: u64) {
     if run != 0 {
         super::play_objects().set(run, ours as This);
     }
+    LAST_HANDED.with(|c| c.set(run));
 }
 
 /// A call's result against the run's.
@@ -153,6 +159,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
     super::set_mode(super::Mode::Replay);
     *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Report::default());
     FRAMES.store(0, Ordering::Relaxed);
+    let skip = if options.trim { trim_plan(&records)? } else { Skip::default() };
     let mut pending: HashMap<u32, VecDeque<(usize, usize)>> = HashMap::new();
     let mut memory_bytes = 0u64;
     let mut side_buffers = super::side::Buffers::default();
@@ -205,9 +212,27 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                     let left = BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut()));
                     report(|rep| rep.blocks_left += left.len() as u64);
                 }
+                s if s == Ev::Fence as u16 && options.trim => {
+                    let (run, value): (u64, u64) = (rd.v(), rd.v());
+                    match super::object(run) {
+                        Some(f) if !f.is_null() => crate::fence::set(f, value),
+                        _ => note("a fence of the window the player has not made"),
+                    }
+                }
+                s if s == Ev::Window as u16 && options.trim => {
+                    let frame: u64 = rd.v();
+                    FRAMES.store(frame, Ordering::Relaxed);
+                    super::bench::at_frame(frame);
+                    let pack = super::card::Pack::open(&dir.join("card.pack"))?;
+                    let tally = super::card::seed_counted(&pack)?;
+                    tracing::info!(frame, ?tally, "replay: the window opens (trimmed play)");
+                }
                 s if s == Ev::End as u16 => break,
                 _ => {}
             }
+            continue;
+        }
+        if skip.skipped(r) {
             continue;
         }
         calls += 1;
@@ -245,4 +270,63 @@ fn make_device(version: u32, newer: bool) -> anyhow::Result<This> {
     let hr = crate::device::create(std::ptr::null(), params.as_ptr(), &iid, &mut out);
     anyhow::ensure!(hr == 0 && !out.is_null(), "replay: the device could not be made ({hr:#x})");
     Ok(out)
+}
+
+/// What a trimmed play leaves out before the window.
+#[derive(Default)]
+struct Skip {
+    /// The window's first record (seq); 0: nothing is left out.
+    window: u64,
+    /// Lists the window submits: from this record (seq) on, each plays.
+    lists: HashMap<u64, u64>,
+}
+
+impl Skip {
+    fn skipped(&self, r: &rec::Record<'_>) -> bool {
+        if r.seq >= self.window {
+            return false;
+        }
+        match r.table {
+            rec::T_LIST | rec::T_NEWER_LIST => {
+                let this = u64::from_le_bytes(r.payload[..8].try_into().unwrap_or_default());
+                self.lists.get(&this).is_none_or(|&from| r.seq < from)
+            }
+            rec::T_QUEUE | rec::T_NEWER_QUEUE | rec::T_ALLOCATOR => true,
+            rec::T_FENCE => r.slot == 10,
+            _ => false,
+        }
+    }
+}
+
+/// The window's start, and the lists it submits from their last reset
+/// before it.
+fn trim_plan(records: &[rec::Record<'_>]) -> anyhow::Result<Skip> {
+    let window = records
+        .iter()
+        .find(|r| r.table == rec::T_EVENT && r.slot == Ev::Window as u16)
+        .map(|r| r.seq)
+        .ok_or_else(|| anyhow::anyhow!("replay: this capture has no window (LARP_REPLAY_WINDOW); play it whole"))?;
+    let execute = |r: &rec::Record<'_>| {
+        matches!((r.table, r.slot), (rec::T_QUEUE, 10 | 33) | (rec::T_NEWER_QUEUE, 12 | 35))
+    };
+    let mut submitted = std::collections::HashSet::new();
+    for r in records.iter().filter(|r| r.seq >= window && execute(r)) {
+        let mut rd = Rd::new(r.payload);
+        let _queue = rd.p();
+        let _count: u32 = rd.v();
+        let (p, n) = rd.bytes();
+        for k in 0..n / 8 {
+            // SAFETY: inside the copy.
+            submitted.insert(unsafe { p.add(k * 8).cast::<u64>().read_unaligned() });
+        }
+    }
+    let reset = |r: &rec::Record<'_>| matches!((r.table, r.slot), (rec::T_LIST, 10 | 137) | (rec::T_NEWER_LIST, 10 | 139));
+    let mut lists = HashMap::new();
+    for r in records.iter().filter(|r| r.seq < window && reset(r)) {
+        let this = u64::from_le_bytes(r.payload[..8].try_into().unwrap_or_default());
+        if submitted.contains(&this) {
+            lists.insert(this, r.seq);
+        }
+    }
+    Ok(Skip { window, lists })
 }

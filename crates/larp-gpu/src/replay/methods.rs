@@ -293,6 +293,7 @@ extern "system" fn w_fence_2(this: This) -> u32 {
     r.p(this);
     let ret = f(this);
     r.v(ret);
+    custom::post_fence_release(&mut r, ret, this);
     r.finish();
     ret
 }
@@ -895,6 +896,7 @@ extern "system" fn w_device_36(dev: This, initial: u64, flags: u32, iid: *const 
     let ret = f(dev, initial, flags, iid, out);
     r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
+    custom::post_fence(&mut r, ret, dev, initial, flags, iid, out);
     r.finish();
     ret
 }
@@ -4052,6 +4054,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             let ret = f(this);
             let was: u32 = rd.v();
             super::play::returned(6, 2, was as u64, ret as u64);
+            custom::play_post_fence_release(rd, ret, this);
             Ok(())
         }
         (7, 0) => {
@@ -4561,6 +4564,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             super::play::handed_out(run, unsafe { out.cast::<u64>().read_unaligned() });
             let was: i32 = rd.v();
             super::play::returned(0, 36, was as u64, ret as u64);
+            custom::play_post_fence(rd, ret, dev, initial, flags, iid, out);
             Ok(())
         }
         (0, 39) => {
@@ -5244,8 +5248,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         }
         (1, 60) => {
             let this: This = rd.obj();
-            let dst: u64 = rd.v();
-            let src: u64 = rd.v();
+            let dst: u64 = super::play::address(rd.v());
+            let src: u64 = super::play::address(rd.v());
             let len: u64 = rd.v();
             let flags: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5266,7 +5270,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         }
         (1, 69) => {
             let this: This = rd.obj();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             let value: u32 = rd.v();
             let flush: u32 = rd.v();
             let flags: u32 = rd.v();
@@ -5278,7 +5282,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         }
         (1, 70) => {
             let this: This = rd.obj();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             let value: u64 = rd.v();
             let flush: u32 = rd.v();
             let flags: u32 = rd.v();
@@ -5290,7 +5294,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         }
         (1, 71) => {
             let this: This = rd.obj();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             let comparison: u32 = rd.v();
             let reference: u32 = rd.v();
             let mask: u32 = rd.v();
@@ -5303,7 +5307,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         }
         (1, 72) => {
             let this: This = rd.obj();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             let comparison: u32 = rd.v();
             let reference: u64 = rd.v();
             let flags: u32 = rd.v();
@@ -6059,8 +6063,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         }
         (2, 62) => {
             let this: This = rd.obj();
-            let dst: u64 = rd.v();
-            let src: u64 = rd.v();
+            let dst: u64 = super::play::address(rd.v());
+            let src: u64 = super::play::address(rd.v());
             let len: u64 = rd.v();
             let flags: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -6081,7 +6085,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         }
         (2, 71) => {
             let this: This = rd.obj();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             let value: u32 = rd.v();
             let flush: u32 = rd.v();
             let flags: u32 = rd.v();
@@ -6093,7 +6097,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         }
         (2, 72) => {
             let this: This = rd.obj();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             let value: u64 = rd.v();
             let flush: u32 = rd.v();
             let flags: u32 = rd.v();
@@ -6105,7 +6109,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         }
         (2, 73) => {
             let this: This = rd.obj();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             let comparison: u32 = rd.v();
             let reference: u32 = rd.v();
             let mask: u32 = rd.v();
@@ -6118,7 +6122,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         }
         (2, 74) => {
             let this: This = rd.obj();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             let comparison: u32 = rd.v();
             let reference: u64 = rd.v();
             let flags: u32 = rd.v();

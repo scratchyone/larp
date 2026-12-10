@@ -222,6 +222,20 @@ pub fn start(out: &Path, frames: Option<(u64, u64)>, repeat: u32) -> anyhow::Res
     Ok(())
 }
 
+/// A trimmed play starts at `frame` (the window's): no frame before it is
+/// played; the one after it begins.
+pub(crate) fn at_frame(frame: u64) {
+    let mut guard = active();
+    let Some(a) = guard.as_mut() else { return };
+    if a.open {
+        a.open = false;
+        crate::screenshot::cancel(a.bench.shot.take().unwrap_or(0));
+        let _ = crate::gpuprof::replay_frame_end(Duration::ZERO);
+    }
+    a.frame = frame;
+    a.begin();
+}
+
 /// The player played a present: the frame it ended is read, the next
 /// begun.
 pub(crate) fn presented() {

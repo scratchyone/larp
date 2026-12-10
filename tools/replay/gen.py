@@ -62,7 +62,7 @@ device = [
     ('DEVICE', 27, 'create_committed', [DEV, ('heap', 'p', 'b:20'), ('heap_flags', 'u32', 'v'), ('desc', 'p', 'b:56'), ('state', 'u32', 'v'), ('clear', 'p', 'b:20'), IID, OUT], 'i32'),
     ('DEVICE', 28, 'create_heap', [DEV, ('desc', 'p', 'b:48'), IID, OUT], 'i32'),
     ('DEVICE', 29, 'create_placed', [DEV, ('heap', 'This', 'o'), ('offset', 'u64', 'v'), ('desc', 'p', 'b:56'), ('state', 'u32', 'v'), ('clear', 'p', 'b:20'), IID, OUT], 'i32'),
-    ('DEVICE', 36, 'create_fence', [DEV, ('initial', 'u64', 'v'), ('flags', 'u32', 'v'), IID, OUT], 'i32'),
+    ('DEVICE', 36, 'create_fence', [DEV, ('initial', 'u64', 'v'), ('flags', 'u32', 'v'), IID, OUT], 'i32', 'post:fence'),
     ('DEVICE', 39, 'create_query_heap', [DEV, ('desc', 'p', 'b:12'), IID, OUT], 'i32'),
     ('DEVICE', 41, 'create_signature', [DEV, ('desc', 'p', 'c:signature'), ('root', 'This', 'o'), IID, OUT], 'i32'),
     ('DEVICE', 48, 'create_queue_x', [DEV, ('desc', 'p', 'b:16'), IID, OUT], 'i32'),
@@ -120,12 +120,12 @@ lst = [
     (L, 57, 'begin_event', [O, ('metadata', 'u32', 'v'), ('data', 'p', 'b:size'), ('size', 'u32', 'v')], ''),
     (L, 58, 'end_event', [O], ''),
     (L, 59, 'execute_indirect', [O, ('signature', 'This', 'o'), ('max', 'u32', 'v'), ('arguments', 'This', 'o'), ('offset', 'u64', 'v'), ('count', 'This', 'o'), ('count_offset', 'u64', 'v')], ''),
-    (L, 60, 'copy_memory', [O, ('dst', 'u64', 'v'), ('src', 'u64', 'v'), ('len', 'u64', 'v'), ('flags', 'u32', 'v')], ''),
+    (L, 60, 'copy_memory', [O, ('dst', 'u64', 'a'), ('src', 'u64', 'a'), ('len', 'u64', 'v'), ('flags', 'u32', 'v')], ''),
     (L, 68, 'depth_bounds', [O, ('min', 'f32', 'v'), ('max', 'f32', 'v')], ''),
-    (L, 69, 'write32', [O, ('address', 'u64', 'v'), ('value', 'u32', 'v'), ('flush', 'u32', 'v'), ('flags', 'u32', 'v')], ''),
-    (L, 70, 'write64', [O, ('address', 'u64', 'v'), ('value', 'u64', 'v'), ('flush', 'u32', 'v'), ('flags', 'u32', 'v')], ''),
-    (L, 71, 'wait_value', [O, ('address', 'u64', 'v'), ('comparison', 'u32', 'v'), ('reference', 'u32', 'v'), ('mask', 'u32', 'v'), ('flags', 'u32', 'v')], ''),
-    (L, 72, 'wait_value64', [O, ('address', 'u64', 'v'), ('comparison', 'u32', 'v'), ('reference', 'u64', 'v'), ('flags', 'u32', 'v')], ''),
+    (L, 69, 'write32', [O, ('address', 'u64', 'a'), ('value', 'u32', 'v'), ('flush', 'u32', 'v'), ('flags', 'u32', 'v')], ''),
+    (L, 70, 'write64', [O, ('address', 'u64', 'a'), ('value', 'u64', 'v'), ('flush', 'u32', 'v'), ('flags', 'u32', 'v')], ''),
+    (L, 71, 'wait_value', [O, ('address', 'u64', 'a'), ('comparison', 'u32', 'v'), ('reference', 'u32', 'v'), ('mask', 'u32', 'v'), ('flags', 'u32', 'v')], ''),
+    (L, 72, 'wait_value64', [O, ('address', 'u64', 'a'), ('comparison', 'u32', 'v'), ('reference', 'u64', 'v'), ('flags', 'u32', 'v')], ''),
     (L, 78, 'dispatch_x', [O, ('x', 'u32', 'v'), ('y', 'u32', 'v'), ('z', 'u32', 'v'), ('flags', 'u32', 'v')], ''),
     (L, 83, 'copy_texture_region_x', [O, ('dst', 'p', 'bo:48:48:0'), ('x', 'u32', 'v'), ('y', 'u32', 'v'), ('z', 'u32', 'v'), ('src', 'p', 'bo:48:48:0'), ('source_box', 'p', 'b:24'), ('flags', 'u32', 'v')], ''),
     (L, 84, 'copy_resource_x', [O, ('dst', 'This', 'o'), ('src', 'This', 'o'), ('flags', 'u32', 'v')], ''),
@@ -182,7 +182,7 @@ def newer_queue_slot(s):
 
 methods = []
 for t in T:
-    methods += common(t)
+    methods += [m + (('post:fence_release',) if t == 'FENCE' and m[1] == 2 else ()) for m in common(t)]
 methods += device + lst + others + queue
 methods += [('NEWER_LIST', newer_list_slot(m[1])) + m[2:] for m in lst]
 methods += newer_list_only
@@ -226,7 +226,9 @@ def emit(out):
         w(f'    if !super::capturing() {{ return f({names}); }}\n')
         w(f'    let mut r = Rec::new({T[t]}, {slot});\n')
         for a, b, e in args:
-            if e == 'v':
+            if e == 'a':
+                w(f'    r.v({a});\n')
+            elif e == 'v':
                 if b in ('p', 'mp', 'This'):
                     w(f'    r.p({a});\n')
                 else:
@@ -284,7 +286,9 @@ def emit(out):
         names = ', '.join(a for a, _, _ in args)
         w(f'        ({T[t]}, {slot}) => {{\n')
         for a, b, e in args:
-            if e == 'v':
+            if e == 'a':
+                w(f'            let {a}: u64 = super::play::address(rd.v());\n')
+            elif e == 'v':
                 if b in ('p', 'mp', 'This'):
                     w(f'            let {a} = rd.p() as {RUST[b]};\n')
                 else:

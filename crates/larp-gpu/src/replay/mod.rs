@@ -170,6 +170,40 @@ impl ObjectMap {
 struct Config {
     dir: std::path::PathBuf,
     last: u64,
+    /// `LARP_REPLAY_WINDOW=<frame>`: after that frame's present, the card's
+    /// state and the fences' values are taken, so a player can start there
+    /// (`play::Options::trim`).
+    window: Option<u64>,
+}
+
+static FENCES: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+pub(crate) fn fences_made(fence: u64) {
+    FENCES.lock().unwrap_or_else(|e| e.into_inner()).insert(fence);
+}
+
+pub(crate) fn fences_gone(fence: u64) {
+    FENCES.lock().unwrap_or_else(|e| e.into_inner()).remove(&fence);
+}
+
+/// The window opens: the card's state (`card.pack`) and every live fence's
+/// value, after a drain.
+fn open_window(config: &Config, frame: u64) {
+    let started = std::time::Instant::now();
+    mem::before_submission(&[]);
+    let tally = card::Pack::create(&config.dir.join("card.pack")).and_then(|mut pack| card::snapshot_counted(&mut pack));
+    for &f in FENCES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let mut r = rec::Rec::event(rec::Ev::Fence);
+        r.v(f).v(crate::fence::value(f as crate::object::This));
+        r.finish();
+    }
+    let mut r = rec::Rec::event(rec::Ev::Window);
+    r.v(frame);
+    r.finish();
+    match tally {
+        Ok(t) => tracing::info!(frame, ms = started.elapsed().as_millis() as u64, tally = ?t, "replay capture: the window opens"),
+        Err(e) => tracing::error!(%e, frame, "replay capture: the card's state could not be taken; a trimmed play of this capture will differ"),
+    }
 }
 
 static CONFIG: std::sync::OnceLock<Option<Config>> = std::sync::OnceLock::new();
@@ -211,7 +245,8 @@ pub(crate) fn init() {
             tracing::error!(%e, "replay capture: no golden oracle");
         }
         tracing::info!(dir = %dir.display(), last, methods = methods::METHODS.len(), "replay capture: recording from here");
-        Some(Config { dir, last })
+        let window = std::env::var("LARP_REPLAY_WINDOW").ok().and_then(|v| v.parse().ok());
+        Some(Config { dir, last, window })
     });
 }
 
@@ -257,6 +292,9 @@ pub(crate) fn frame_presented() {
     r.v(frame);
     r.finish();
     let Some(Some(config)) = CONFIG.get() else { return };
+    if config.window == Some(frame) {
+        open_window(config, frame);
+    }
     if frame >= config.last {
         finish(config);
     }

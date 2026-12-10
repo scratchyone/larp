@@ -376,3 +376,25 @@ pub(super) fn pre_descriptor_heap(_: This, desc: *const u8, _: *const u8, _: *mu
         super::mem::track(address as usize, size as usize, None);
     }
 }
+
+/// A fence made: kept for its value at the window's start, and (playing)
+/// for the addresses of its value the title names.
+pub(super) fn post_fence(_: &mut Rec, ret: i32, _: This, _: u64, _: u32, _: *const u8, out: *mut u8) {
+    if ret == 0 && !out.is_null() {
+        super::fences_made(read::<u64>(out, 0));
+    }
+}
+
+pub(super) fn play_post_fence(_: &mut Rd<'_>, ret: i32, _: This, _: u64, _: u32, _: *const u8, out: *mut u8) {
+    if ret == 0 && !out.is_null() {
+        super::play::fence_made(read::<u64>(out, 0));
+    }
+}
+
+pub(super) fn post_fence_release(_: &mut Rec, left: u32, this: This) {
+    if left == 0 {
+        super::fences_gone(this as u64);
+    }
+}
+
+pub(super) fn play_post_fence_release(_: &mut Rd<'_>, _: u32, _: This) {}

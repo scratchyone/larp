@@ -65,7 +65,10 @@ pub(crate) fn run(
     }
     prepare()?;
     larp_gpu::replay::bench::start(&out, frames, repeat_index)?;
-    let options = larp_gpu::replay::play::Options { last_frame: frames.map_or(0, |(_, end)| end) };
+    let options = larp_gpu::replay::play::Options {
+        last_frame: frames.map_or(0, |(_, end)| end),
+        trim: std::env::var_os("LARP_REPLAY_TRIM").is_some_and(|v| v == "1"),
+    };
     let played = larp_gpu::replay::play::play(dir, &options);
     let written = larp_gpu::replay::bench::finish();
     let report = played?;
