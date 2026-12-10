@@ -8194,11 +8194,11 @@ fn late_line(frames: f64) {
         );
         let v: Vec<f64> = crate::draw::TABLE_CBVS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         if v.iter().any(|&n| n > 0.0) {
-            tracing::debug!(
-                "  tables' constants read through root constant buffer views (LARP_OPT_ROOT_CBV), a frame: {:.1} in \
-                 the heap view on 256 bytes, {:.1} placed on 256 bytes, {:.1} copied for not lying on 256 bytes, {:.1} \
-                 zeros",
-                v[0], v[1], v[2], v[3],
+            tracing::info!(
+                "  tables' constants read through root constant buffer views (LARP_OPT_ROOT_CBV), a frame: {:.1} kept \
+                 while the list stood; found anew: {:.1} in the heap view on 256 bytes, {:.1} placed on 256 bytes, \
+                 {:.1} copied for not lying on 256 bytes, {:.1} zeros",
+                v[4], v[0], v[1], v[2], v[3],
             );
         }
         let w: Vec<f64> = WIDE_REFRESH.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64).collect();
