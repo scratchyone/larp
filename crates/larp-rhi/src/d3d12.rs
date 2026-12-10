@@ -45,6 +45,7 @@ pub struct D3d12Device {
     dsv_size: u32,
     idle: ID3D12Fence,
     idle_value: Mutex<u64>,
+    adapter: Option<IDXGIAdapter3>,
     caps: Caps,
 }
 
@@ -119,6 +120,8 @@ pub struct List {
     pushed: u32,
     kind: usize,
     primitive_set: bool,
+    /// A shading-rate image is bound.
+    rate_image: bool,
     /// Command signatures, shared with the device.
     signatures: *const Mutex<HashMap<(u8, u32), ID3D12CommandSignature>>,
     device: ID3D12Device,
@@ -144,6 +147,7 @@ pub fn dxgi(f: Format) -> DXGI_FORMAT {
         Format::R16Float => DXGI_FORMAT_R16_FLOAT,
         Format::Rg16Float => DXGI_FORMAT_R16G16_FLOAT,
         Format::R8Unorm => DXGI_FORMAT_R8_UNORM,
+        Format::R8Uint => DXGI_FORMAT_R8_UINT,
         Format::D32Float => DXGI_FORMAT_D32_FLOAT,
         Format::D24UnormS8Uint => DXGI_FORMAT_D24_UNORM_S8_UINT,
         Format::D32FloatS8Uint => DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
@@ -178,6 +182,7 @@ fn sync(s: Stage) -> D3D12_BARRIER_SYNC {
         (Stage::COPY, D3D12_BARRIER_SYNC_COPY),
         (Stage::EXECUTE_INDIRECT, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT),
         (Stage::ALL_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING),
+        (Stage::SHADING_RATE, D3D12_BARRIER_SYNC_PIXEL_SHADING),
     ];
     let mut out = D3D12_BARRIER_SYNC(0);
     for (k, v) in map {
@@ -205,6 +210,7 @@ fn access(a: Access, allowed: Access) -> D3D12_BARRIER_ACCESS {
         (Access::INDIRECT_ARGUMENT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT),
         (Access::COPY_DEST, D3D12_BARRIER_ACCESS_COPY_DEST),
         (Access::COPY_SOURCE, D3D12_BARRIER_ACCESS_COPY_SOURCE),
+        (Access::SHADING_RATE_SOURCE, D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE),
     ];
     let mut out = D3D12_BARRIER_ACCESS(0);
     for (k, v) in map {
@@ -228,6 +234,7 @@ fn layout(l: Layout) -> D3D12_BARRIER_LAYOUT {
         Layout::CopySource => D3D12_BARRIER_LAYOUT_COPY_SOURCE,
         Layout::CopyDest => D3D12_BARRIER_LAYOUT_COPY_DEST,
         Layout::Present => D3D12_BARRIER_LAYOUT_PRESENT,
+        Layout::ShadingRate => D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE,
     }
 }
 
@@ -410,6 +417,14 @@ impl D3d12Device {
             let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32);
             let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
             let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32);
+            let mut o6 = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o6).cast(), size_of_val(&o6) as u32);
+            let vrs = (o6.VariableShadingRateTier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_2.0).then(|| VrsCaps {
+                tile: o6.ShadingRateImageTileSize,
+                rates_4x: o6.AdditionalShadingRatesSupported.as_bool(),
+                sum_combiner: true,
+                image: true,
+            });
             let mut o16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             let gpu_upload = device
                 .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut o16).cast(), size_of_val(&o16) as u32)
@@ -446,6 +461,8 @@ impl D3d12Device {
                 gpu_upload,
                 gpu_upload_bytes: 0,
                 sparse_textures: (o.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_2.0, o.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_3.0),
+                timestamp_bits: [64; 3],
+                vrs,
             };
             let idle = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)?;
             Ok(D3d12Device {
@@ -459,6 +476,7 @@ impl D3d12Device {
                 signatures: Mutex::new(HashMap::new()),
                 idle,
                 idle_value: Mutex::new(0),
+                adapter: adapter.cast().ok(),
                 caps,
             })
         }
@@ -978,6 +996,7 @@ impl Device for D3d12Device {
                 pushed: 0,
                 kind: KIND_COMPUTE,
                 primitive_set: false,
+                rate_image: false,
                 signatures: &self.signatures,
                 device: self.device.clone(),
             })
@@ -1069,6 +1088,39 @@ impl Device for D3d12Device {
         Ok(())
     }
 
+    fn reset_queries_host(&self, _pool: &QueryPool, _first: u32, _count: u32) {}
+
+    fn calibrate(&self, queue: QueueKind) -> Option<(u64, u64)> {
+        let mut gpu = 0u64;
+        let mut cpu = 0u64;
+        unsafe { self.queues[queue as usize].GetClockCalibration(&mut gpu, &mut cpu) }.ok()?;
+        Some((gpu, cpu))
+    }
+
+    fn memory_budget(&self) -> Option<MemoryBudget> {
+        let a = self.adapter.as_ref()?;
+        let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        unsafe {
+            a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local).ok()?;
+            a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared).ok()?;
+        }
+        Some(MemoryBudget {
+            local_budget: local.Budget,
+            local_usage: local.CurrentUsage,
+            shared_budget: shared.Budget,
+            shared_usage: shared.CurrentUsage,
+        })
+    }
+
+    fn set_heap_residency(&self, heap: &Heap, residency: Residency) {
+        set_priority(&self.device, &heap.raw.cast::<ID3D12Pageable>().expect("pageable"), residency);
+    }
+
+    fn set_buffer_residency(&self, buffer: &Buffer, residency: Residency) {
+        set_priority(&self.device, &buffer.raw.cast::<ID3D12Pageable>().expect("pageable"), residency);
+    }
+
     fn wait_idle(&self) -> Result<()> {
         let mut v = self.idle_value.lock().unwrap();
         for q in &self.queues {
@@ -1080,6 +1132,18 @@ impl Device for D3d12Device {
             bail!("device not idle after 60 s");
         }
         Ok(())
+    }
+}
+
+fn set_priority(device: &ID3D12Device, object: &ID3D12Pageable, residency: Residency) {
+    let p = match residency {
+        Residency::Low => D3D12_RESIDENCY_PRIORITY_LOW,
+        Residency::Normal => D3D12_RESIDENCY_PRIORITY_NORMAL,
+        Residency::Elevated => D3D12_RESIDENCY_PRIORITY_HIGH,
+        Residency::Critical => D3D12_RESIDENCY_PRIORITY_MAXIMUM,
+    };
+    if let Ok(d1) = device.cast::<ID3D12Device1>() {
+        let _ = unsafe { d1.SetResidencyPriority(1, &Some(object.clone()), &p) };
     }
 }
 
@@ -1265,6 +1329,7 @@ impl CommandList<D3d12Device> for List {
         self.heaps = None;
         self.pushed = 0;
         self.primitive_set = false;
+        self.rate_image = false;
         Ok(())
     }
 
@@ -1459,6 +1524,13 @@ impl CommandList<D3d12Device> for List {
                 }
                 self.list.ClearDepthStencilView(h, flags, z, s, None);
             }
+            if let Some(t) = desc.shading_rate_image {
+                self.list.RSSetShadingRateImage(&t.raw);
+                self.rate_image = true;
+            } else if self.rate_image {
+                self.list.RSSetShadingRateImage(None);
+                self.rate_image = false;
+            }
         }
     }
 
@@ -1569,6 +1641,17 @@ impl CommandList<D3d12Device> for List {
     }
 
     fn reset_queries(&mut self, _pool: &QueryPool, _first: u32, _count: u32) {}
+
+    fn set_shading_rate(&mut self, rate: ShadingRate, combiners: [ShadingCombiner; 2]) {
+        let c = combiners.map(|c| match c {
+            ShadingCombiner::Passthrough => D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
+            ShadingCombiner::Override => D3D12_SHADING_RATE_COMBINER_OVERRIDE,
+            ShadingCombiner::Min => D3D12_SHADING_RATE_COMBINER_MIN,
+            ShadingCombiner::Max => D3D12_SHADING_RATE_COMBINER_MAX,
+            ShadingCombiner::Sum => D3D12_SHADING_RATE_COMBINER_SUM,
+        });
+        unsafe { self.list.RSSetShadingRate(D3D12_SHADING_RATE(rate.0 as i32), Some(c.as_ptr())) };
+    }
 
     fn timestamp(&mut self, pool: &QueryPool, index: u32) {
         debug_assert_eq!(pool.kind, QueryKind::Timestamp);
