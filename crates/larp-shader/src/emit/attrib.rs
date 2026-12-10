@@ -65,7 +65,7 @@ mod on {
         static ROLE: Cell<u8> = const { Cell::new(0) };
         static NAMES: RefCell<(Vec<String>, HashMap<String, u32>)> = RefCell::new((vec!["<prologue>".into()], HashMap::new()));
         static LAST: RefCell<Vec<(u32, String, u32)>> = const { RefCell::new(Vec::new()) };
-        static SLICE: Cell<u64> = const { Cell::new(0) };
+        static SLICE: Cell<[u64; 256]> = const { Cell::new([0; 256]) };
     }
 
     pub fn set_op(name: &str) {
@@ -127,12 +127,13 @@ mod on {
 
     /// Instructions in the backward data slice of the invariant outputs (position, clip,
     /// cull, depth) of the module written last on this thread.
-    pub fn record_slice(n: u64) {
+    /// Counted by role (index 255: made by the clean-up, untagged).
+    pub fn record_slice(n: [u64; 256]) {
         SLICE.with(|c| c.set(n));
     }
 
-    pub fn take_slice() -> u64 {
-        SLICE.with(|c| c.replace(0))
+    pub fn take_slice() -> [u64; 256] {
+        SLICE.with(|c| c.replace([0; 256]))
     }
 
     pub fn take() -> Vec<(u32, String, u32)> {
