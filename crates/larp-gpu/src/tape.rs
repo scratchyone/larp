@@ -700,6 +700,23 @@ pub(crate) fn jitter(x: f32, y: f32, index: i32, count: i32) {
     }
 }
 
+/// Title memory the CPU may read after the frame's work (`why`: the
+/// presented image, `copyback`: what the card wrote that is handed back
+/// into title memory, as its flight lands): live out of the frame.
+pub(crate) fn liveout(why: &'static str, spans: &[Span]) {
+    let frame = frame();
+    if spans.is_empty() || !in_window(frame) {
+        return;
+    }
+    let mut line = format!("{{\"t\":\"liveout\",\"f\":{frame},\"why\":\"{why}\",\"spans\":");
+    let mut joined = spans.to_vec();
+    joined.sort_unstable();
+    joined.dedup();
+    write_spans(&mut line, &joined);
+    line.push('}');
+    send(Msg::Lines(frame, vec![((u64::MAX - 2, 0, EXTRA.fetch_add(1, Relaxed) as u32), line)]));
+}
+
 /// A line of another module's for frame `frame` (sorted behind the
 /// frame's submissions).
 #[cfg_attr(not(test), allow(dead_code, reason = "for modules that add lines to the tape"))]
@@ -911,7 +928,7 @@ fn num(v: f64) -> String {
     if v.is_finite() { format!("{v}") } else { "null".to_owned() }
 }
 
-fn spans(out: &mut String, spans: &[Span]) {
+fn write_spans(out: &mut String, spans: &[Span]) {
     out.push('[');
     for (k, (s, e)) in spans.iter().enumerate() {
         if k > 0 {
@@ -933,7 +950,7 @@ pub(crate) fn frame_line(frame: u64, cpu_ms: Option<f64>, at_ns: u64) -> String 
 /// The pages written since the last frame, as spans.
 pub(crate) fn dirty_line(frame: u64, written: &[Span]) -> String {
     let mut out = format!("{{\"t\":\"dirty\",\"f\":{frame},\"page\":{},\"spans\":", crate::watch::PAGE);
-    spans(&mut out, written);
+    write_spans(&mut out, written);
     out.push('}');
     out
 }
@@ -1008,18 +1025,18 @@ pub(crate) fn cmd_line(cmd: &Cmd, at: &Place, ts: Option<(u64, u64)>, more: Opti
         out.push_str(",\"r\":[],\"w\":[],\"u\":true");
     } else {
         out.push_str(",\"r\":");
-        spans(&mut out, &a.reads);
+        write_spans(&mut out, &a.reads);
         out.push_str(",\"w\":");
-        spans(&mut out, &a.writes);
+        write_spans(&mut out, &a.writes);
         out.push_str(",\"u\":false");
         if !cmd.full.is_empty() {
             out.push_str(",\"wf\":");
-            spans(&mut out, &cmd.full);
+            write_spans(&mut out, &cmd.full);
         }
     }
     if !cmd.targets.is_empty() {
         out.push_str(",\"rt\":");
-        spans(&mut out, &cmd.targets.iter().map(|t| t.0).collect::<Vec<_>>());
+        write_spans(&mut out, &cmd.targets.iter().map(|t| t.0).collect::<Vec<_>>());
         if cmd.targets.iter().all(|t| t.1.is_some()) {
             out.push_str(",\"rtd\":[");
             for (k, t) in cmd.targets.iter().enumerate() {
