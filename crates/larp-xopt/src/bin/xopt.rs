@@ -32,6 +32,30 @@ fn pins(args: &[String]) -> Result<HashSet<u32>> {
     Ok(out)
 }
 
+/// `--split` splits sampled functions by the profile's `b` lines; `--split-test` marks every
+/// other block of every other function hot instead (a test of the splitter without a profile).
+fn plan_of(args: &[String], order: Vec<u32>) -> Result<rewrite::Plan> {
+    let mut heat = std::collections::BTreeMap::new();
+    if let Some(p) = arg(args, "--profile") {
+        heat = layout::Profile::read(&p)?.heat;
+    }
+    let split = args.iter().any(|a| a == "--split" || a == "--split-test");
+    if args.iter().any(|a| a == "--split-test") {
+        let pe = pe::Pe::parse(std::fs::read(&args[1])?)?;
+        let an = analyze::analyze(&pe, &HashSet::new())?;
+        for (k, f) in an.funcs.iter().enumerate() {
+            if k % 2 == 0 {
+                for (j, i) in f.insts.iter().enumerate() {
+                    if j % 17 == 0 {
+                        heat.insert((i.ip() - pe.image_base) as u32, 60);
+                    }
+                }
+            }
+        }
+    }
+    Ok(rewrite::Plan { order, split, heat })
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else {
@@ -89,7 +113,7 @@ fn main() -> Result<()> {
                     v
                 }
             };
-            let rw = rewrite::rewrite(&pe, &an, &rewrite::Plan { order })?;
+            let rw = rewrite::rewrite(&pe, &an, &plan_of(&args, order)?)?;
             println!("moved {} functions, retargeted {} call sites, skipped {}", rw.moved.len(), rw.retargeted_sites, rw.skipped.len());
             std::fs::write(&out, &rw.pe.data)?;
             let rep = validate::validate(&pe, &pe::Pe::parse(rw.pe.data.clone())?)?;
@@ -115,13 +139,13 @@ fn main() -> Result<()> {
                 None => an.funcs.iter().filter(|f| f.pin.is_none()).map(|f| f.rf.begin).rev().collect(),
             };
             let rva = (file.size_of_image.div_ceil(1 << 16) << 16) + (1 << 20);
-            let l = rewrite::plan_layout(&old, &an, &rewrite::Plan { order }, rva)?;
+            let l = rewrite::plan_layout(&old, &an, &plan_of(&args, order)?, rva)?;
             let mut new = old.with_code_at(rva, &l.text);
             for (r, b) in &l.patches {
                 new.bytes_mut(*r, b.len() as u32).context("patch")?.copy_from_slice(b);
             }
             let rep = validate::validate_with(&old, &new, Some(&l.new_entries))?;
-            println!("memory mode: {} moved, {} bytes of new code at rva {rva:#x}", l.moved.len(), l.text.len());
+            println!("memory mode: {} moved ({} split hot/cold), {} bytes of new code at rva {rva:#x}", l.moved.len(), l.split, l.text.len());
             print_report(&rep);
             if !rep.failures.is_empty() {
                 std::process::exit(1);

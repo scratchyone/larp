@@ -10,12 +10,15 @@ use anyhow::{Context, Result, bail};
 use crate::analyze::Analysis;
 
 /// A sampled profile of one image, in RVAs. Text, one record per line:
-/// `f <function> <samples>` and `e <caller function> <callee function> <samples>`
+/// `f <function> <samples>`, `e <caller function> <callee function> <samples>` and
+/// `b <code address> <samples>`
 /// (hex RVAs, `#` comments), as `tools/cpusample/cpusample.py profile` writes it.
 pub struct Profile {
     pub functions: HashMap<u32, u64>,
     /// (caller function, callee function) -> samples
     pub edges: HashMap<(u32, u32), u64>,
+    /// Samples by code address (sampled instructions, and call sites on sampled stacks).
+    pub heat: std::collections::BTreeMap<u32, u64>,
 }
 
 fn hex(s: &str) -> Result<u32> {
@@ -26,17 +29,19 @@ impl Profile {
     pub fn parse(text: &str) -> Result<Profile> {
         let mut functions = HashMap::new();
         let mut edges = HashMap::new();
+        let mut heat = std::collections::BTreeMap::new();
         for line in text.lines() {
             let l = line.split('#').next().unwrap_or("").trim();
             let w: Vec<&str> = l.split_whitespace().collect();
             match w.as_slice() {
                 [] => {}
                 ["f", f, n] => *functions.entry(hex(f)?).or_insert(0) += n.parse::<u64>()?,
+                ["b", a, n] => *heat.entry(hex(a)?).or_insert(0) += n.parse::<u64>()?,
                 ["e", a, b, n] => *edges.entry((hex(a)?, hex(b)?)).or_insert(0) += n.parse::<u64>()?,
                 _ => bail!("bad profile line: {line}"),
             }
         }
-        Ok(Profile { functions, edges })
+        Ok(Profile { functions, edges, heat })
     }
 
     pub fn read(path: &str) -> Result<Profile> {

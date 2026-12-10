@@ -119,7 +119,8 @@ pub unsafe fn optimise_layout(image: &LoadedImage, profile: &str) -> Result<Laid
     let an = analyze::analyze(&old, &pins)?;
     let prof = layout::Profile::read(profile)?;
     let order = layout::order(&an, &prof);
-    let plan = rewrite::Plan { order };
+    let split = std::env::var("LARP_XOPT_SPLIT").map_or(true, |v| v.trim() != "0");
+    let plan = rewrite::Plan { order, split, heat: prof.heat.clone() };
     let probe = rewrite::plan_layout(&old, &an, &plan, (size.div_ceil(1 << 16) << 16) as u32)?;
     let len = probe.text.len() + 4096;
     let region = region_above(base, size, len).context("no free block within reach above the image")?;
@@ -247,6 +248,14 @@ mod tests {
         let mut prof = String::new();
         for (k, f) in an.funcs.iter().enumerate() {
             prof.push_str(&format!("f {:x} {}\n", f.rf.begin, k + 1));
+            // Heat on every other instruction of the first half of the functions, so many split.
+            if k % 2 == 0 {
+                for (j, i) in f.insts.iter().enumerate() {
+                    if j % 2 == 0 {
+                        prof.push_str(&format!("b {:x} 60\n", i.ip() - file.image_base));
+                    }
+                }
+            }
         }
         let pp = std::env::temp_dir().join(format!("xopt-test-{}.txt", std::process::id()));
         std::fs::write(&pp, prof).unwrap();

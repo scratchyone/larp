@@ -394,6 +394,12 @@ def profile(args):
             per[(a, c)] += n
         for (a, c), n in sorted(per.items()):
             o.write(f'e {a:x} {c:x} {n}\n')
+        # Block heat: sampled instructions, and call sites on sampled stacks (their blocks ran too).
+        heat = collections.Counter(leaf)
+        for (_a, site, _c), n in edges.items():
+            heat[site] += n
+        for k, v in sorted(heat.items()):
+            o.write(f'b {k:x} {v}\n')
     print(f'{len(leaf)} leaf addresses, {len(fn)} functions, {len(edges)} call edges -> {args.out}')
 
 

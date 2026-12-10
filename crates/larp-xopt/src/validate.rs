@@ -115,12 +115,48 @@ pub fn validate_with(old: &Pe, new: &Pe, extra: Option<&[RuntimeFunction]>) -> R
     }
     let entry_map: HashMap<u64, u64> = moved.iter().map(|(&o, &(_, n))| (base + o as u64, base + n as u64)).collect();
     let ext = |x: u64| *entry_map.get(&x).unwrap_or(&x);
+    // The new table: the file's exception directory, or the table registered beside a mapped image.
+    let table: Vec<RuntimeFunction> = match extra {
+        None => new.pdata(),
+        Some(e) => e.to_vec(),
+    };
+    let by_begin: HashMap<u32, RuntimeFunction> = table.iter().map(|rf| (rf.begin, *rf)).collect();
+    // Each moved function's new ranges: its primary entry, and fragments chained to it whose
+    // unwind data is exactly "chained, nothing else" (code split off after the prolog).
+    let mut frags: HashMap<u32, Vec<RuntimeFunction>> = HashMap::new();
+    let mut chained_entries: Vec<RuntimeFunction> = Vec::new();
+    for rf in &table {
+        if !in_new_section(rf.begin) {
+            continue;
+        }
+        if let Some(u) = new.unwind(rf.unwind)
+            && u.flags & UNW_CHAININFO != 0
+        {
+            match u.chained {
+                Some(p) if u.flags == UNW_CHAININFO && u.prolog == 0 && u.count == 0 && by_begin.get(&p.begin) == Some(&p) => {
+                    frags.entry(p.begin).or_default().push(*rf);
+                    chained_entries.push(*rf);
+                }
+                _ => failures.push(format!("{:#x}: chained unwind data that is not a plain fragment", rf.begin)),
+            }
+        }
+    }
     // 2. Simulation per moved function.
     let mut paired_total = 0;
     for (&ob, &(rf, nb)) in &moved {
         let (olo, ohi) = (base + rf.begin as u64, base + rf.end as u64);
-        let len = (rf.end - rf.begin) as u64;
-        let (nlo, nhi) = (base + nb as u64, base + nb as u64 + len);
+        let Some(primary) = by_begin.get(&nb).copied() else {
+            failures.push(format!("function {ob:#x}: no table entry at its new entry {nb:#x}"));
+            continue;
+        };
+        if primary.unwind != rf.unwind {
+            failures.push(format!("function {ob:#x}: new entry has other unwind data"));
+            continue;
+        }
+        let nlo = base + nb as u64;
+        let mut ranges = vec![(primary.begin, primary.end)];
+        ranges.extend(frags.get(&nb).into_iter().flatten().map(|f| (f.begin, f.end)));
+        let inside = |n: u64| ranges.iter().any(|&(b, e)| n >= base + b as u64 && n < base + e as u64);
         let mut pair: HashMap<u64, u64> = HashMap::new();
         let mut work = vec![(olo, nlo)];
         let mut fail = None;
@@ -133,7 +169,7 @@ pub fn validate_with(old: &Pe, new: &Pe, extra: Option<&[RuntimeFunction]>) -> R
                 }
                 continue;
             }
-            if n < nlo || n >= nhi {
+            if !inside(n) {
                 fail = Some(format!("{o:#x} maps outside the new body ({n:#x})"));
                 break;
             }
@@ -195,10 +231,16 @@ pub fn validate_with(old: &Pe, new: &Pe, extra: Option<&[RuntimeFunction]>) -> R
         paired_total += pair.len();
     }
     // 3a. Exception directory.
-    let mut want: Vec<RuntimeFunction> = old_pdata.iter().filter(|rf| !moved.contains_key(&rf.begin)).copied().collect();
-    for &(rf, nb) in moved.values() {
-        want.push(RuntimeFunction { begin: nb, end: nb + rf.end - rf.begin, unwind: rf.unwind });
+    let mut new_part: Vec<RuntimeFunction> = moved.values().filter_map(|&(_, nb)| by_begin.get(&nb).copied()).collect();
+    new_part.extend_from_slice(&chained_entries);
+    new_part.sort_unstable();
+    for w in new_part.windows(2) {
+        if w[0].end > w[1].begin {
+            failures.push(format!("new table entries overlap at {:#x}", w[1].begin));
+        }
     }
+    let mut want: Vec<RuntimeFunction> = old_pdata.iter().filter(|rf| !moved.contains_key(&rf.begin)).copied().collect();
+    want.extend_from_slice(&new_part);
     want.sort_unstable();
     match extra {
         None => {
@@ -211,9 +253,7 @@ pub fn validate_with(old: &Pe, new: &Pe, extra: Option<&[RuntimeFunction]>) -> R
             if new.pdata() != old_pdata {
                 failures.push("the image's exception directory changed".into());
             }
-            let mut want_extra: Vec<RuntimeFunction> =
-                moved.values().map(|&(rf, nb)| RuntimeFunction { begin: nb, end: nb + rf.end - rf.begin, unwind: rf.unwind }).collect();
-            want_extra.sort_unstable();
+            let want_extra = new_part.clone();
             let mut have = extra.to_vec();
             have.sort_unstable();
             if have != want_extra {
