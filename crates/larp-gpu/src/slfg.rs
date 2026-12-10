@@ -1001,6 +1001,11 @@ pub(crate) struct Hudless {
     output: Option<([u32; 2], DXGI_FORMAT, ID3D12Resource)>,
     /// The interface's colour and alpha ([`Hudless::interface`]).
     interface: Option<([u32; 2], ID3D12Resource)>,
+    /// The back buffer's rectangles under the layer's panels, copied for
+    /// the panels' pass to read ([`Hudless::interface`]): the back buffer's
+    /// size and format, resting in NON_PIXEL_SHADER_RESOURCE; made at the
+    /// first present with a panel shown.
+    panels_shown: Option<([u32; 2], DXGI_FORMAT, ID3D12Resource)>,
 }
 
 impl Hudless {
@@ -1081,7 +1086,10 @@ impl Hudless {
     /// [`Hudless::record`]) and `under` (what the interface composite left
     /// of what lies under the interface, `crate::hudless::Taken::under`;
     /// `None`: the frame drew no interface composite, and the interface is
-    /// nothing).
+    /// nothing). `panels`: the back buffer with the layer's own panels on
+    /// it, and where they stand (`crate::overlay::Placed`), put into the
+    /// interface over the title's (`crate::uicolour::merge`); the back
+    /// buffer in the copy-source state, its panels' rectangles copied.
     /// Recorded on `list`; the output rests in NON_PIXEL_SHADER_RESOURCE
     /// after it. None where it is not made.
     pub(crate) fn interface(
@@ -1092,6 +1100,7 @@ impl Hudless {
         shown: &ID3D12Resource,
         bare: &ID3D12Resource,
         under: Option<&ID3D12Resource>,
+        panels: Option<(&ID3D12Resource, &[crate::overlay::Placed])>,
     ) -> Option<ID3D12Resource> {
         if self.interface.as_ref().is_none_or(|(made, _)| *made != size) {
             let mut texture = None;
@@ -1123,7 +1132,7 @@ impl Hudless {
             crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &texture);
             self.interface = Some((size, texture));
         }
-        let (_, output) = self.interface.as_ref()?;
+        let output = &self.interface.as_ref()?.1.clone();
         // SAFETY: an open list; the output rests in NON_PIXEL_SHADER_RESOURCE
         // (as made, or as its previous recording left it).
         unsafe {
@@ -1134,6 +1143,26 @@ impl Hudless {
             )]);
         }
         let recorded = crate::uicolour::record(list, size, shown, bare, under, output);
+        let panels = panels.filter(|_| recorded).and_then(|(back, placed)| {
+            self.panels_shown(host, list, size, back, placed).map(|copy| (copy, placed))
+        });
+        if let Some((back, placed)) = panels {
+            // SAFETY: an open list; the interface's writes before the
+            // panels' pass reads and writes it.
+            unsafe {
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            // SAFETY: borrowed for the call, never released.
+                            pResource: std::mem::transmute_copy(output),
+                        }),
+                    },
+                }]);
+            }
+            crate::uicolour::merge(list, size, &back, bare, output, placed);
+        }
         // SAFETY: as above; back to its resting state either way.
         unsafe {
             list.ResourceBarrier(&[crate::host::transition(
@@ -1143,6 +1172,85 @@ impl Hudless {
             )]);
         }
         recorded.then(|| output.clone())
+    }
+
+    /// The back buffer's rectangles under `placed` (the layer's panels on
+    /// it, `back` in the copy-source state, of `size`) copied into this
+    /// slot's texture of its size and format, which is left in
+    /// NON_PIXEL_SHADER_RESOURCE for the panels' pass and returned. Only
+    /// the panels' rectangles are copied. None where it cannot be made.
+    fn panels_shown(
+        &mut self,
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        size: [u32; 2],
+        back: &ID3D12Resource,
+        placed: &[crate::overlay::Placed],
+    ) -> Option<ID3D12Resource> {
+        // SAFETY: a live texture.
+        let format = unsafe { back.GetDesc() }.Format;
+        if self.panels_shown.as_ref().is_none_or(|(made, f, _)| *made != size || *f != format) {
+            let mut texture = None;
+            // SAFETY: a new texture owned by this completed list slot.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: u64::from(size[0]),
+                        Height: size[1],
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: format,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    None,
+                    &mut texture,
+                )
+            }
+            .inspect_err(|error| once!(warn, %error, "Streamline: could not allocate the copy of the layer's panels"))
+            .ok()?;
+            let texture = texture?;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &texture);
+            self.panels_shown = Some((size, format, texture));
+        }
+        let (_, _, copy) = self.panels_shown.as_ref()?;
+        let location = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let (to, from) = (location(copy), location(back));
+        // SAFETY: an open list; ours goes to a copy's destination and back;
+        // `back` is a copy source of the same size and format; each box is
+        // inside both.
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(
+                copy,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            for p in placed {
+                let right = (p.at.0 + p.size.0).min(size[0]);
+                let bottom = (p.at.1 + p.size.1).min(size[1]);
+                if p.at.0 >= right || p.at.1 >= bottom {
+                    continue;
+                }
+                let area = D3D12_BOX { left: p.at.0, top: p.at.1, front: 0, right, bottom, back: 1 };
+                list.CopyTextureRegion(&to, p.at.0, p.at.1, 0, &from, Some(&area));
+            }
+            list.ResourceBarrier(&[crate::host::transition(
+                copy,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+        }
+        Some(copy.clone())
     }
 }
 

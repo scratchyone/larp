@@ -19320,8 +19320,10 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             // The layer's panel over the frame, if one shows.
-            let overlay =
-                if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            // Where each panel stands, for DLSS-G's interface below.
+            let (overlay, placed) =
+                if overlay_shown { crate::overlay::record_placed(self, list, &back, format, width, height) } else { None }
+                    .map_or((None, Vec::new()), |(buffers, placed)| (Some(buffers), placed));
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -19377,7 +19379,27 @@ impl Host {
                 (Some((bare, _)), Some(under)) if streamline && whole => {
                     let (to_read, from_read) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                     crate::barriers::record_textures(list, &to_read);
-                    let made = hudless_output.interface(self, list, [width, height], texture, bare, under);
+                    // The layer's panels go into the interface too, their
+                    // rectangles copied from the back buffer they were drawn
+                    // on (in COPY_DEST after them, as `to_present` takes it):
+                    // DLSS-G then keeps them where they are on the frames it
+                    // generates. None shown, nothing more is done.
+                    let panels = (!placed.is_empty()).then_some((&back, &placed[..]));
+                    if panels.is_some() {
+                        list.ResourceBarrier(&[transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                    }
+                    let made = hudless_output.interface(self, list, [width, height], texture, bare, under, panels);
+                    if panels.is_some() {
+                        list.ResourceBarrier(&[transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                    }
                     crate::barriers::record_textures(list, &from_read);
                     made.map(|texture| (texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32))
                 }

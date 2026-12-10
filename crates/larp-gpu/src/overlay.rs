@@ -894,7 +894,19 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{record, record_placed};
+
+/// A panel drawn over the back buffer by a present ([`record_placed`]):
+/// where it stands (its top left and size, in the back buffer's pixels)
+/// and how much of what lay under it shows through each of its pixels:
+/// none (a copy, opaque), or one minus its picture's alpha (RGBA8 rows of
+/// the upload buffer, `pitch` bytes apart; the picture's top left at
+/// `at`). For DLSS-G's `UIColorAndAlpha` (`crate::uicolour::merge`).
+pub(crate) struct Placed {
+    pub(crate) at: (u32, u32),
+    pub(crate) size: (u32, u32),
+    pub(crate) alpha: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
+}
 
 /// Of jobs asked one after another, each place's last: each reads its
 /// place's panel as it is when it runs, so one before the last of its
@@ -1198,8 +1210,8 @@ mod copy {
     use windows::Win32::Graphics::Dxgi::Common::*;
 
     use super::{
-        CornerStyle, Look, PLACES, Panel, Place, SLOTS, Texel, current, encode, picture, raster, scale, size, squeeze,
-        squeeze_of,
+        CornerStyle, Look, PLACES, Panel, Place, Placed, SLOTS, Texel, current, encode, picture, raster, scale, size,
+        squeeze, squeeze_of,
     };
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
@@ -1432,14 +1444,27 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
+        record_placed(host, list, back, format, width, height).map(|(buffers, _)| buffers)
+    }
+
+    /// [`record`], with where each panel drawn stands and its alpha
+    /// ([`Placed`]).
+    pub(crate) fn record_placed(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+    ) -> Option<(Vec<ID3D12Resource>, Vec<Placed>)> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
+        let (buffers, placed): (Vec<Vec<ID3D12Resource>>, Vec<Placed>) = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .flatten()
-            .collect();
-        (!buffers.is_empty()).then_some(buffers)
+            .unzip();
+        let buffers: Vec<ID3D12Resource> = buffers.into_iter().flatten().collect();
+        (!buffers.is_empty()).then_some((buffers, placed))
     }
 
     /// [`record`] for the panel at `place`.
@@ -1453,7 +1478,7 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<Vec<ID3D12Resource>> {
+    ) -> Option<(Vec<ID3D12Resource>, Placed)> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         // Under HDR the panel is SDR content at the paper white
@@ -1502,7 +1527,7 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(vec![buffer.clone()])
+        Some((vec![buffer.clone()], Placed { at: (x, y), size: (f.Width, f.Height), alpha: None }))
     }
 
     /// Where a picture `size` of `d` stands on an output `width` x
@@ -1533,7 +1558,7 @@ mod copy {
         height: u32,
         place: Place,
         d: &Drawn,
-    ) -> Option<Vec<ID3D12Resource>> {
+    ) -> Option<(Vec<ID3D12Resource>, Placed)> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         if f.Width + d.inset > width || f.Height + d.inset > height {
@@ -1547,7 +1572,10 @@ mod copy {
         let exact = place == Place::Middle;
         let under =
             super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height), exact)?;
-        Some(std::iter::once(buffer.clone()).chain(under).collect())
+        // As the blend lays it: cut at the output's edges.
+        let size = (f.Width.min(width - at.0), f.Height.min(height - at.1));
+        let placed = Placed { at, size, alpha: Some((buffer.clone(), f.RowPitch)) };
+        Some((std::iter::once(buffer.clone()).chain(under).collect(), placed))
     }
 
     #[cfg(test)]
