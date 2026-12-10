@@ -4232,6 +4232,10 @@ impl State {
     }
 
     pub(crate) fn set_shading_rate(&mut self, list: &HostList, base_rate: u32, combiners: Option<[u32; 2]>) {
+        crate::vrs::note_title_rate(base_rate, combiners);
+        if !crate::vrs::forwards_on(list) {
+            return;
+        }
         let next = Some((base_rate, combiners));
         if crate::perf_flags::opt_state_elision()
             && self.vrs_rate_bound_list == list.id()
@@ -4246,6 +4250,10 @@ impl State {
     }
 
     pub(crate) fn set_shading_rate_image(&mut self, list: &HostList, resource: crate::object::This) {
+        crate::vrs::note_title_image(resource.is_null());
+        if !crate::vrs::forwards_on(list) {
+            return;
+        }
         let addr = resource as usize;
         if crate::perf_flags::opt_state_elision()
             && self.vrs_image_bound_list == list.id()
@@ -4259,29 +4267,6 @@ impl State {
         self.vrs_image_bound_list = list.id();
     }
 
-    fn active_rt_size(&self) -> Option<(u32, u32)> {
-        let bound = self
-            .targets
-            .iter()
-            .copied()
-            .find(|&a| a != 0)
-            .or_else(|| (self.depth != 0).then_some(self.depth));
-        if let Some(addr) = bound
-            && let Some((tex, _)) = crate::resource::host_side(addr as crate::object::This)
-        {
-            // SAFETY: plain query on a live D3D12 resource.
-            let d = unsafe { tex.texture.GetDesc() };
-            if d.Width > 0 && d.Height > 0 && d.Width <= u64::from(u32::MAX) {
-                return Some((d.Width as u32, d.Height));
-            }
-        }
-        self.viewports.first().and_then(|vp| {
-            let w = vp.Width.round() as i64;
-            let h = vp.Height.round() as i64;
-            (w > 0 && h > 0).then_some((w as u32, h as u32))
-        })
-    }
-
     fn apply_shading_rate_image(&mut self, list: &HostList, resource_addr: usize) {
         let host_tex = if resource_addr == 0 {
             None
@@ -4292,8 +4277,7 @@ impl State {
             const SHADING_RATE_SOURCE: u32 = 0x100_0000;
             list.uses(resource_addr as crate::object::This, copy, SHADING_RATE_SOURCE);
         }
-        let rt_size = self.active_rt_size();
-        let (altered, bound) = crate::vrs::set_shading_rate_image(list, host_tex.as_ref(), rt_size);
+        let (altered, bound) = crate::vrs::set_shading_rate_image(list, host_tex.as_ref());
         self.vrs_bound_host = bound;
         if altered {
             // GPU tile downsample altered descriptor heap, compute root signature, and PSO.
@@ -8489,12 +8473,17 @@ impl State {
 
     /// With frame generation (`crate::hudless`), after a draw (`args`: its
     /// count, instances, first vertex and instance) into one colour target
-    /// without depth: if it is the title's HDR10 interface composite, in
-    /// front of which this list copied the scene, the draw is made twice
-    /// more, unchanged but for its target: textures of ours of the scene's
-    /// size and format, cleared to black and to white. Their difference is
-    /// what the composite leaves of what lies under the interface
-    /// (`crate::uicolour`).
+    /// without depth, with the viewports and scissors it was drawn with
+    /// still set: if it is the title's interface composite (the HDR10 one
+    /// or the one into the texture it presents), in front of which this
+    /// list copied the frame without the interface, the draw is made once
+    /// more with its under variant (`crate::pipeline::under_pipeline`): the
+    /// same shaders, roots and tables, its source term taken out of its
+    /// blend, into a texture of ours of the target's size cleared to one.
+    /// What it leaves there is what the composite leaves of what lies under
+    /// the interface, `1 - alpha` (`crate::uicolour`). Nothing while the
+    /// variant is being made, or where its root signature is not the
+    /// pipeline's (its roots would not hold).
     fn after_interface_composite(&mut self, list: &HostList, (count, instances, from, first_instance): (u32, u32, u32, u32)) {
         if self.depth != 0 || self.sent.capturing || !self.sent.batch.is_empty() {
             return;
@@ -8505,53 +8494,73 @@ impl State {
         let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
             return;
         };
-        if p.compute || p.mesh || !crate::hudless::is_hdr_interface_composite(&p) {
+        if p.compute || p.mesh || self.host_pipeline != p.pso.as_raw() as usize {
             return;
         }
-        let Some(replays) = crate::hudless::interface_replay(list, target as This) else {
+        let triangle = count == 3 && instances == 1;
+        if !crate::hudless::is_hdr_interface_composite(&p) && !(triangle && crate::hudless::is_interface_composite(&p)) {
+            return;
+        }
+        let Some(variant) = crate::pipeline::under_pipeline(self.pipeline as This, crate::uicolour::UNDER_FORMAT) else {
+            return;
+        };
+        if variant.root.as_raw() != p.root.as_raw() {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    pipeline = %p.name,
+                    "frame generation: the interface composite's under variant has another root signature; the \
+                     interface's alpha is not read while it does (said once)"
+                );
+            }
+            return;
+        }
+        let Some(replay) = crate::hudless::under_replay(list, target as This, &p, triangle) else {
             return;
         };
         let Some(host) = crate::host::host() else {
             return;
         };
-        crate::cardzones::own(list, "layer: frame generation's interface over black and white (HDR replay)");
-        for (replay, under) in replays.iter().zip([0.0f32, 1.0]) {
-            let rtv = host.rtv(0, Some(replay), None);
-            // SAFETY: an open list with the composite's pipeline, root
-            // signature and tables still set; ours rests in
-            // `INTERFACE_REST` and goes back there.
-            unsafe {
-                list.list.ResourceBarrier(&[crate::host::transition(
-                    replay,
-                    crate::hudless::INTERFACE_REST,
-                    D3D12_RESOURCE_STATE_RENDER_TARGET,
-                )]);
-                list.list.ClearRenderTargetView(rtv, &[under, under, under, under], None);
-                list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
-            }
-            // SAFETY: as above, with our target set.
-            crate::query::outside(list, || unsafe { list.list.DrawInstanced(count, instances, from, first_instance) });
-            // SAFETY: as above.
-            unsafe {
-                list.list.ResourceBarrier(&[crate::host::transition(
-                    replay,
-                    D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    crate::hudless::INTERFACE_REST,
-                )]);
-            }
+        crate::cardzones::own(list, "layer: frame generation's interface alpha (interface composite replayed)");
+        let rtv = host.rtv(0, Some(&replay.texture), None);
+        // SAFETY: an open list with the composite's pipeline, root signature
+        // and tables still set; the variant's root signature is the one set;
+        // ours rests in `INTERFACE_REST` and goes back there.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &replay.texture,
+                crate::hudless::INTERFACE_REST,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            list.list.ClearRenderTargetView(rtv, &[1.0; 4], None);
+            list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.list.SetPipelineState(&variant.pso);
+        }
+        // SAFETY: as above, with our target and the variant set.
+        crate::query::outside(list, || unsafe { list.list.DrawInstanced(count, instances, from, first_instance) });
+        // SAFETY: as above; the composite's pipeline set again, as
+        // `host_pipeline` says it is.
+        unsafe {
+            list.list.SetPipelineState(&p.pso);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &replay.texture,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                crate::hudless::INTERFACE_REST,
+            )]);
         }
         list.note_gpu_work();
+        list.keep(&variant.pso);
         self.targets_viewed(list);
         static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !ONCE.swap(true, Ordering::Relaxed) {
             tracing::info!(
                 pipeline = %p.name,
                 state = %p.state,
-                "frame generation: the HDR interface composite's state (its blend leaves 1 - alpha of what lies \
-                 under the interface for the interface's alpha; said once)"
+                "frame generation: the interface composite's state (its blend leaves 1 - alpha of what lies under \
+                 the interface for the interface's alpha; said once)"
             );
         }
-        crate::hudless::interface_replayed(list, &replays);
+        crate::hudless::under_replayed(list, replay);
     }
 
     /// The replay of [`State::after_shown_target`]: the pixel stage's
@@ -8761,15 +8770,16 @@ impl State {
                     .DrawInstanced(count, instances, from, first_instance)
             };
             list.note_gpu_work();
+            let hudless = crate::hudless::wanted();
+            if hudless {
+                self.after_interface_composite(list, (count, instances, from, first_instance));
+            }
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
-            if crate::hudless::wanted() {
-                if count == 3 && instances == 1 {
-                    self.after_shown_target(list, (count, instances, from, first_instance));
-                }
-                self.after_interface_composite(list, (count, instances, from, first_instance));
+            if hudless && count == 3 && instances == 1 {
+                self.after_shown_target(list, (count, instances, from, first_instance));
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);

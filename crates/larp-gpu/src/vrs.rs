@@ -1,23 +1,23 @@
-//! Hardware Tier 2 Variable Rate Shading (VRS) forwarding.
+//! Variable rate shading (D3D12 Tier 2).
 //!
-//! Xbox Series X|S (RDNA2) implements `ID3D12GraphicsCommandList5::RSSetShadingRate`
-//! (console slot 124 / newer 126) and `RSSetShadingRateImage` (console slot 125 /
-//! newer 127) using the same `D3D12_SHADING_RATE` and `D3D12_SHADING_RATE_COMBINER`
-//! enum encodings as PC D3D12, with an 8x8 screen-space shading-rate image tile size.
+//! The console's `ID3D12GraphicsCommandList5` has `RSSetShadingRate` (slot 124,
+//! newer 126) and `RSSetShadingRateImage` (slot 125, newer 127) with the same
+//! `D3D12_SHADING_RATE` and `D3D12_SHADING_RATE_COMBINER` encodings as PC D3D12,
+//! and a screen-space rate image of 8x8 pixel tiles.
 //!
-//! On PC GPUs with `D3D12_OPTIONS6::VariableShadingRateTier >= TIER_2`:
-//! - Base shading rate and combiners forward directly to
-//!   `ID3D12GraphicsCommandList5::RSSetShadingRate`, clamping 4x rates when
-//!   `AdditionalShadingRatesSupported` is false.
-//! - Screen-space `R8_UINT` rate images forward directly when the host tile size
-//!   matches (e.g. 8x8 on AMD RDNA2/3/4) or when the image is already sized for
-//!   the host tile size. When the host uses larger tiles (e.g. 16x16 on NVIDIA
-//!   Blackwell/Ada/Ampere/Turing), a lightweight compute pass conservatively
-//!   downsamples each `scale x scale` block of console tiles by taking the finest
-//!   (minimum coarse factor) rate per axis so image quality is never degraded.
+//! On a host with `D3D12_OPTIONS6::VariableShadingRateTier >= TIER_2`:
+//! - The base rate and combiners go to `RSSetShadingRate`, with 4x rates clamped
+//!   to 2x when `AdditionalShadingRatesSupported` is false.
+//! - An `R8_UINT` rate image is bound as it is when the host's tile size is the
+//!   console's (8x8) or the image is already sized for the host's tiles. When the
+//!   host's tiles are larger (16x16 on NVIDIA), a small compute pass downsamples
+//!   each `scale x scale` block of console tiles to one host tile, keeping the
+//!   finest rate per axis so no region is shaded coarser than the title asked.
 //!
-//! Guarded by `LARP_VRS` (default ON; `LARP_VRS=0` or `off` disables forwarding).
+//! On by default; `LARP_VRS=0` (or `off`) drops both calls (`crate::perf_flags::vrs`).
+//! Never recorded on a compute list.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -27,8 +27,20 @@ use windows::core::Interface;
 use crate::host::{Host, HostList};
 use crate::resource::HostTexture;
 
-/// Xbox Series X|S (RDNA2) screen-space VRS tile size in pixels.
+/// The console's screen-space shading-rate image tile size, in pixels.
 pub(crate) const CONSOLE_TILE_SIZE: u32 = 8;
+
+/// Whether `LARP_VRS` leaves variable rate shading on (read once).
+fn enabled() -> bool {
+    crate::perf_flags::vrs()
+}
+
+/// Whether shading rates are forwarded at all: `LARP_VRS` is on and the host
+/// device has Tier 2. When not, the title's calls are dropped and its rate
+/// image is never moved into `SHADING_RATE_SOURCE`.
+pub(crate) fn active() -> bool {
+    enabled() && crate::host::host().is_some_and(|h| h.vrs_caps().tier2())
+}
 
 /// Valid `D3D12_SHADING_RATE` bit patterns: `(log2(x) << 2) | log2(y)`.
 pub(crate) const SHADING_RATE_1X1: u32 = 0x0;
@@ -39,19 +51,23 @@ pub(crate) const SHADING_RATE_2X4: u32 = 0x6;
 pub(crate) const SHADING_RATE_4X2: u32 = 0x9;
 pub(crate) const SHADING_RATE_4X4: u32 = 0xA;
 
-/// Host device VRS capabilities queried from `D3D12_FEATURE_DATA_D3D12_OPTIONS6`.
+/// Host device VRS capabilities queried from `D3D12_FEATURE_DATA_D3D12_OPTIONS6`
+/// and `D3D12_FEATURE_DATA_D3D12_OPTIONS10`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct VrsCaps {
     /// `D3D12_VARIABLE_SHADING_RATE_TIER` raw value (0 = unsupported, 1 = Tier 1, 2 = Tier 2).
     pub(crate) tier: u32,
-    /// `ShadingRateImageTileSize` in pixels (8 on AMD RDNA2+, 16 on NVIDIA, 0 if unsupported).
+    /// `ShadingRateImageTileSize` in pixels (8 on AMD, 16 on NVIDIA, 0 if unsupported).
     pub(crate) tile_size: u32,
     /// `AdditionalShadingRatesSupported` (enables 2x4, 4x2, 4x4).
     pub(crate) additional_rates: bool,
+    /// `VariableRateShadingSumCombinerSupported` (`D3D12_OPTIONS10`): whether
+    /// `D3D12_SHADING_RATE_COMBINER_SUM` may be passed.
+    pub(crate) sum_combiner: bool,
 }
 
 impl VrsCaps {
-    /// Queries `D3D12_FEATURE_DATA_D3D12_OPTIONS6` from the host device.
+    /// Queries `D3D12_FEATURE_DATA_D3D12_OPTIONS6` and `OPTIONS10` from the host device.
     pub(crate) fn query(device: &ID3D12Device) -> Self {
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
         // SAFETY: `options` is a valid out-struct matching `D3D12_FEATURE_D3D12_OPTIONS6`.
@@ -67,10 +83,23 @@ impl VrsCaps {
         if !ok {
             return Self::default();
         }
+        let mut options10 = D3D12_FEATURE_DATA_D3D12_OPTIONS10::default();
+        // SAFETY: `options10` is a valid out-struct matching `D3D12_FEATURE_D3D12_OPTIONS10`;
+        // a runtime that does not know it leaves it false.
+        let sum_combiner = unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS10,
+                    (&raw mut options10).cast(),
+                    size_of_val(&options10) as u32,
+                )
+                .is_ok()
+        } && options10.VariableRateShadingSumCombinerSupported.as_bool();
         Self {
             tier: options.VariableShadingRateTier.0 as u32,
             tile_size: options.ShadingRateImageTileSize,
             additional_rates: options.AdditionalShadingRatesSupported.as_bool(),
+            sum_combiner,
         }
     }
 
@@ -81,7 +110,7 @@ impl VrsCaps {
     }
 }
 
-/// Decodes an Xbox/D3D12 shading rate enum value, clamping 4x axes down to 2x
+/// Decodes a console/D3D12 shading rate enum value, clamping 4x axes down to 2x
 /// when `additional_rates` is false, and falling back to 1x1 on unknown encodings.
 pub(crate) const fn decode_shading_rate(raw: u32, additional_rates: bool) -> D3D12_SHADING_RATE {
     match raw {
@@ -115,14 +144,17 @@ pub(crate) const fn decode_shading_rate(raw: u32, additional_rates: bool) -> D3D
 }
 
 /// Decodes a single `D3D12_SHADING_RATE_COMBINER` enum value, defaulting unknown
-/// values safely to `D3D12_SHADING_RATE_COMBINER_PASSTHROUGH`.
-pub(crate) const fn decode_combiner(raw: u32) -> D3D12_SHADING_RATE_COMBINER {
+/// values safely to `D3D12_SHADING_RATE_COMBINER_PASSTHROUGH`. `SUM` on a host
+/// without `VariableRateShadingSumCombinerSupported` becomes `MAX`: the coarser
+/// of the two rates, never coarser than the sum the title asked for.
+pub(crate) const fn decode_combiner(raw: u32, sum_supported: bool) -> D3D12_SHADING_RATE_COMBINER {
     match raw {
         0 => D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
         1 => D3D12_SHADING_RATE_COMBINER_OVERRIDE,
         2 => D3D12_SHADING_RATE_COMBINER_MIN,
         3 => D3D12_SHADING_RATE_COMBINER_MAX,
-        4 => D3D12_SHADING_RATE_COMBINER_SUM,
+        4 if sum_supported => D3D12_SHADING_RATE_COMBINER_SUM,
+        4 => D3D12_SHADING_RATE_COMBINER_MAX,
         _ => D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
     }
 }
@@ -137,14 +169,21 @@ pub(crate) fn decode_combiners(
     if !caps.tier2() {
         return None;
     }
-    raw.map(|[c0, c1]| [decode_combiner(c0), decode_combiner(c1)])
+    raw.map(|[c0, c1]| {
+        [
+            decode_combiner(c0, caps.sum_combiner),
+            decode_combiner(c1, caps.sum_combiner),
+        ]
+    })
 }
 
 /// Validates that a host texture satisfies the D3D12 Tier 2 screen-space shading-rate
 /// image contract (`2D`, `R8_UINT`, 1 mip, 1 slice, 1 sample, unknown layout, no
 /// RT/DS/simultaneous/cross-adapter flags).
 #[cfg(test)]
-pub(crate) fn validate_rate_image_desc(desc: &D3D12_RESOURCE_DESC) -> Result<(u32, u32), &'static str> {
+pub(crate) fn validate_rate_image_desc(
+    desc: &D3D12_RESOURCE_DESC,
+) -> Result<(u32, u32), &'static str> {
     validate_rate_image_desc_for(desc, false)
 }
 
@@ -188,27 +227,25 @@ pub(crate) fn validate_rate_image_desc_for(
     Ok((desc.Width as u32, desc.Height))
 }
 
-/// Determines the integer downsample factor from console VRS tiles (8x8) to host
-/// VRS tiles (e.g. 16x16 -> factor 2). Returns 1 when a direct 1:1 bind is valid.
-pub(crate) const fn tile_downsample_factor(
-    console_tile: u32,
-    host_tile: u32,
-    img_w: u32,
-    img_h: u32,
-    rt_size: Option<(u32, u32)>,
-) -> u32 {
+/// Whether the downsample pass may read the image through an SRV: a rate image
+/// may legally carry `DENY_SHADER_RESOURCE`, which forbids that.
+fn shader_readable(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 == 0
+}
+
+/// The integer downsample factor from console VRS tiles (8x8) to host VRS tiles
+/// (16x16: 2). Returns 1 when the image binds as it is.
+///
+/// A title's rate image is always in the console's tiles: the device never
+/// tells it the host's tile size (`crate::device` refuses the
+/// `D3D12_OPTIONS6` query). So the factor does not depend on the image's size
+/// or on the render target bound when the image is set. A 240x135 image (a
+/// 1920x1080 render in 8x8 tiles) set while the title's 3840x2160 output is
+/// still the bound target looks sized for 16x16 tiles, but bound as it is it
+/// would stretch its rates over twice the width and height.
+pub(crate) const fn tile_downsample_factor(console_tile: u32, host_tile: u32) -> u32 {
     if console_tile == 0 || host_tile == 0 || host_tile <= console_tile {
         return 1;
-    }
-    if let Some((rt_w, rt_h)) = rt_size
-        && rt_w > 0
-        && rt_h > 0
-    {
-        let host_w = rt_w.div_ceil(host_tile);
-        let host_h = rt_h.div_ceil(host_tile);
-        if img_w <= host_w.saturating_add(1) && img_h <= host_h.saturating_add(1) {
-            return 1;
-        }
     }
     if host_tile.is_multiple_of(console_tile) {
         host_tile / console_tile
@@ -249,17 +286,26 @@ pub(crate) fn conservative_combine_rates(rates: &[u8], additional_rates: bool) -
     (min_x << 2) | min_y
 }
 
-/// Records `ID3D12GraphicsCommandList5::RSSetShadingRate` on `list` when `LARP_VRS`
-/// is enabled and the host supports Tier 2 VRS. Never records on a compute list.
-pub(crate) fn set_shading_rate(list: &HostList, base_rate: u32, combiners: Option<[u32; 2]>) {
-    if list.is_compute() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!("vrs: RSSetShadingRate called on a compute command list; ignored (said once)");
-        });
-        return;
+/// Whether the title's shading-rate calls on `list` are forwarded: [`active`],
+/// and `list` is not a compute list (which has no rasterizer; said once).
+pub(crate) fn forwards_on(list: &HostList) -> bool {
+    active() && !on_compute_list(list)
+}
+
+fn on_compute_list(list: &HostList) -> bool {
+    if !list.is_compute() {
+        return false;
     }
-    if !crate::perf_flags::vrs() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!("vrs: shading rate set on a compute command list; ignored (said once)");
+    });
+    true
+}
+
+/// `RSSetShadingRate` onto `list`, when `LARP_VRS` is on and the host has Tier 2.
+pub(crate) fn set_shading_rate(list: &HostList, base_rate: u32, combiners: Option<[u32; 2]>) {
+    if !enabled() || on_compute_list(list) {
         return;
     }
     let Some(host) = crate::host::host() else {
@@ -269,26 +315,30 @@ pub(crate) fn set_shading_rate(list: &HostList, base_rate: u32, combiners: Optio
     if !caps.tier2() {
         return;
     }
+    let list5: &ID3D12GraphicsCommandList5 = &list.list7;
     let rate = decode_shading_rate(base_rate, caps.additional_rates);
     let decoded = decode_combiners(combiners, caps);
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
-        format!("VRS RATE {:#x} combiners {:?}", rate.0, decoded.map(|[a, b]| [a.0, b.0]))
+        format!(
+            "VRS RATE {:#x} combiners {:?}",
+            rate.0,
+            decoded.map(|[a, b]| [a.0, b.0])
+        )
     });
-    // SAFETY: `list.list7` (inherits ID3D12GraphicsCommandList5) is an open direct graphics
-    // command list on a Tier 2 VRS device, and `decoded` (when `Some`) is a 2-element array
-    // of valid `D3D12_SHADING_RATE_COMBINER`s.
+    // SAFETY: `list5` is an open direct graphics command list on a Tier 2 VRS device,
+    // and `decoded` (when `Some`) is a 2-element array of valid `D3D12_SHADING_RATE_COMBINER`s.
     unsafe {
-        list.list7.RSSetShadingRate(rate, decoded.as_ref().map(|c| c.as_ptr()));
+        list5.RSSetShadingRate(rate, decoded.as_ref().map(|c| c.as_ptr()));
     }
 }
 
-/// Rebinds an already-validated / already-downsampled host shading-rate image
-/// directly on `list` (used by `draw::State::set_again` after list cuts or
-/// foreign passes) without re-running the GPU downsample pass or switching
-/// descriptor heaps.
+/// Binds a rate image [`set_shading_rate_image`] already validated (and, if it
+/// had to, downsampled) onto `list` again, for a host list that continues the
+/// title's after a cut or a foreign pass (`draw::State::set_again`): no
+/// downsample pass, so no descriptor heap switch on the list.
 pub(crate) fn rebind_shading_rate_image(list: &HostList, dst: &ID3D12Resource) {
-    if list.is_compute() || !crate::perf_flags::vrs() {
+    if !enabled() || list.is_compute() {
         return;
     }
     let Some(host) = crate::host::host() else {
@@ -297,34 +347,41 @@ pub(crate) fn rebind_shading_rate_image(list: &HostList, dst: &ID3D12Resource) {
     if !host.vrs_caps().tier2() {
         return;
     }
+    let list5: &ID3D12GraphicsCommandList5 = &list.list7;
     list.keep(dst);
     // SAFETY: `dst` is a validated `R8_UINT` host shading-rate image kept alive until list finishes.
-    unsafe { list.list7.RSSetShadingRateImage(Some(dst)) };
+    unsafe { list5.RSSetShadingRateImage(Some(dst)) };
 }
 
-/// Records `ID3D12GraphicsCommandList5::RSSetShadingRateImage` on `list` when
-/// `LARP_VRS` is enabled and the host supports Tier 2 VRS. When the host's VRS
-/// tile size is a multiple of the console's 8x8 tile size (e.g. 16x16 on NVIDIA),
-/// downsamples the rate image conservatively on the GPU before binding it.
+/// `RSSetShadingRateImage` onto `list`, when `LARP_VRS` is on and the host has
+/// Tier 2. When the host's tiles are a multiple of the console's 8x8 (16x16 on
+/// NVIDIA), the image is first downsampled on the GPU ([`downsample_rate_image`]),
+/// whatever its size ([`tile_downsample_factor`]).
 ///
-/// Returns `(altered_compute_state, bound_host_resource)`:
-/// - `altered_compute_state` is `true` if a GPU downsample pass was recorded
-///   (meaning descriptor heap / compute root signature / PSO must be rebound).
-/// - `bound_host_resource` is the host `R8_UINT` resource bound to the rasterizer
-///   so `set_again` can rebind it directly without re-running the compute pass.
+/// Returns whether a downsample pass was recorded (the list's descriptor heap,
+/// compute root signature and pipeline are then ours, not the title's), and
+/// the resource bound, for [`rebind_shading_rate_image`].
 pub(crate) fn set_shading_rate_image(
     list: &HostList,
     image: Option<&Arc<HostTexture>>,
-    rt_size: Option<(u32, u32)>,
 ) -> (bool, Option<ID3D12Resource>) {
-    if list.is_compute() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!("vrs: RSSetShadingRateImage called on a compute command list; ignored (said once)");
-        });
-        return (false, None);
+    let bound = bind_shading_rate_image(list, image);
+    if image.is_some() {
+        let outcome = match &bound {
+            (_, None) => Outcome::Unbound,
+            (true, Some(_)) => Outcome::Downsampled,
+            (false, Some(_)) => Outcome::Direct,
+        };
+        stats::OUTCOMES[outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
-    if !crate::perf_flags::vrs() {
+    bound
+}
+
+fn bind_shading_rate_image(
+    list: &HostList,
+    image: Option<&Arc<HostTexture>>,
+) -> (bool, Option<ID3D12Resource>) {
+    if !enabled() || on_compute_list(list) {
         return (false, None);
     }
     let Some(host) = crate::host::host() else {
@@ -337,14 +394,21 @@ pub(crate) fn set_shading_rate_image(
     let list5: &ID3D12GraphicsCommandList5 = &list.list7;
     let Some(tex) = image else {
         #[cfg(feature = "diagnostics")]
-        crate::capture::op(std::ptr::from_ref(list) as usize, || "VRS IMAGE null".to_owned());
+        crate::capture::op(std::ptr::from_ref(list) as usize, || {
+            "VRS IMAGE null".to_owned()
+        });
         // SAFETY: `list5` is an open direct graphics command list on a Tier 2 VRS device.
         unsafe { list5.RSSetShadingRateImage(None) };
         return (false, None);
     };
     // SAFETY: plain query on a live D3D12 resource.
     let desc = unsafe { tex.texture.GetDesc() };
-    let allow_typeless = caps.tile_size > CONSOLE_TILE_SIZE && caps.tile_size.is_multiple_of(CONSOLE_TILE_SIZE);
+    stats::LAST_IMAGE.store(
+        stats::pack_image(desc.Width, desc.Height, desc.Format.0),
+        Ordering::Relaxed,
+    );
+    let allow_typeless =
+        caps.tile_size > CONSOLE_TILE_SIZE && caps.tile_size.is_multiple_of(CONSOLE_TILE_SIZE);
     let (img_w, img_h) = match validate_rate_image_desc_for(&desc, allow_typeless) {
         Ok(dims) => dims,
         Err(why) => {
@@ -364,7 +428,7 @@ pub(crate) fn set_shading_rate_image(
             return (false, None);
         }
     };
-    let scale = tile_downsample_factor(CONSOLE_TILE_SIZE, caps.tile_size, img_w, img_h, rt_size);
+    let scale = tile_downsample_factor(CONSOLE_TILE_SIZE, caps.tile_size);
     if scale == 1 {
         if desc.Format != DXGI_FORMAT_R8_UINT {
             unsafe { list5.RSSetShadingRateImage(None) };
@@ -379,8 +443,31 @@ pub(crate) fn set_shading_rate_image(
         unsafe { list5.RSSetShadingRateImage(Some(&tex.texture)) };
         return (false, Some(tex.texture.clone()));
     }
+    if !shader_readable(&desc) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                width = img_w,
+                height = img_h,
+                "vrs: a rate image that denies shader reads cannot be downsampled; \
+                 unbound instead (said once)"
+            );
+        });
+        // SAFETY: an open direct list on a Tier 2 device.
+        unsafe { list5.RSSetShadingRateImage(None) };
+        return (false, None);
+    }
 
-    match downsample_rate_image(host, list, &list5, tex, img_w, img_h, scale, caps.additional_rates) {
+    match downsample_rate_image(
+        host,
+        list,
+        list5,
+        tex,
+        img_w,
+        img_h,
+        scale,
+        caps.additional_rates,
+    ) {
         Some(dst) => (true, Some(dst)),
         None => {
             // If downsampling fails (e.g. out of memory), unbind the rate image rather
@@ -434,7 +521,13 @@ void main(uint3 tid : SV_DispatchThreadID) {
 }
 "#;
 
-const DOWNSAMPLE_SLOTS: u32 = 128;
+/// SRV/UAV pairs in the downsample pass's descriptor heap, used round-robin:
+/// enough that a pair is not rewritten while a list that names it is still
+/// in flight (one pair per rate image bound, a few frames deep).
+const DOWNSAMPLE_SLOTS: u32 = 1024;
+
+/// Downsampled images kept for reuse, one per source image and size.
+const DOWNSAMPLE_TARGETS: usize = 16;
 
 struct DownsamplePass {
     root: ID3D12RootSignature,
@@ -446,6 +539,10 @@ struct DownsamplePass {
 }
 
 struct DownsampleTarget {
+    /// The source image's host texture, by address: each source has its own
+    /// target, so one source's downsample never overwrites what another
+    /// list still has bound.
+    source: usize,
     width: u32,
     height: u32,
     texture: ID3D12Resource,
@@ -458,7 +555,8 @@ unsafe impl Sync for DownsamplePass {}
 
 fn downsample_pass(host: &Host) -> Option<&'static DownsamplePass> {
     static PASS: OnceLock<Option<DownsamplePass>> = OnceLock::new();
-    PASS.get_or_init(|| make_downsample_pass(&host.device).ok()).as_ref()
+    PASS.get_or_init(|| make_downsample_pass(&host.device).ok())
+        .as_ref()
 }
 
 fn make_downsample_pass(device: &ID3D12Device) -> windows::core::Result<DownsamplePass> {
@@ -488,7 +586,10 @@ fn make_downsample_pass(device: &ID3D12Device) -> windows::core::Result<Downsamp
             let text = unsafe {
                 std::slice::from_raw_parts(err.GetBufferPointer().cast::<u8>(), err.GetBufferSize())
             };
-            tracing::warn!("vrs: downsample compute shader failed to compile: {}", String::from_utf8_lossy(text));
+            tracing::warn!(
+                "vrs: downsample compute shader failed to compile: {}",
+                String::from_utf8_lossy(text)
+            );
         }
         return Err(e);
     }
@@ -542,15 +643,24 @@ fn make_downsample_pass(device: &ID3D12Device) -> windows::core::Result<Downsamp
     let mut sig_err: Option<ID3DBlob> = None;
     // SAFETY: valid root signature descriptor on stack.
     unsafe {
-        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut sig_blob, Some(&mut sig_err))?;
+        D3D12SerializeRootSignature(
+            &desc,
+            D3D_ROOT_SIGNATURE_VERSION_1_0,
+            &mut sig_blob,
+            Some(&mut sig_err),
+        )?;
     }
     let sig_blob = sig_blob.ok_or_else(windows::core::Error::empty)?;
     let root: ID3D12RootSignature = unsafe {
-        let bytes = std::slice::from_raw_parts(sig_blob.GetBufferPointer().cast::<u8>(), sig_blob.GetBufferSize());
+        let bytes = std::slice::from_raw_parts(
+            sig_blob.GetBufferPointer().cast::<u8>(),
+            sig_blob.GetBufferSize(),
+        );
         device.CreateRootSignature(0, bytes)?
     };
     let pso: ID3D12PipelineState = unsafe {
-        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let bytes =
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
         device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {
@@ -568,7 +678,8 @@ fn make_downsample_pass(device: &ID3D12Device) -> windows::core::Result<Downsamp
             NodeMask: 0,
         })?
     };
-    let inc = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    let inc =
+        unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     Ok(DownsamplePass {
         root,
         pso,
@@ -579,9 +690,18 @@ fn make_downsample_pass(device: &ID3D12Device) -> windows::core::Result<Downsamp
     })
 }
 
-fn target_texture(host: &Host, pass: &DownsamplePass, width: u32, height: u32) -> Option<ID3D12Resource> {
+fn target_texture(
+    host: &Host,
+    pass: &DownsamplePass,
+    source: usize,
+    width: u32,
+    height: u32,
+) -> Option<ID3D12Resource> {
     let mut targets = pass.targets.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(found) = targets.iter().find(|t| t.width == width && t.height == height) {
+    if let Some(found) = targets
+        .iter()
+        .find(|t| t.source == source && t.width == width && t.height == height)
+    {
         return Some(found.texture.clone());
     }
     let device10 = host.device10()?;
@@ -593,7 +713,10 @@ fn target_texture(host: &Host, pass: &DownsamplePass, width: u32, height: u32) -
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: DXGI_FORMAT_R8_UINT,
-        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         SamplerFeedbackMipRegion: Default::default(),
@@ -618,10 +741,15 @@ fn target_texture(host: &Host, pass: &DownsamplePass, width: u32, height: u32) -
     };
     let texture = res.ok().and(texture)?;
     crate::host::name(&texture, || format!("vrs downsample {width}x{height}"));
-    if targets.len() >= 16 {
+    if targets.len() >= DOWNSAMPLE_TARGETS {
         targets.remove(0);
     }
-    targets.push(DownsampleTarget { width, height, texture: texture.clone() });
+    targets.push(DownsampleTarget {
+        source,
+        width,
+        height,
+        texture: texture.clone(),
+    });
     Some(texture)
 }
 
@@ -642,15 +770,19 @@ fn build_downsample_barriers(
     };
     let mut before = Vec::with_capacity(2);
     let mut after = Vec::with_capacity(2);
-    // Layouts that already hold `SHADER_RESOURCE` (COMMON, GENERIC_READ,
-    // SHADER_RESOURCE, DIRECT_QUEUE_*, COMPUTE_QUEUE_*).
-    let src_already_srv = matches!(src_layout, 0 | 1 | 6 | 18 | 19 | 21 | 24 | 25 | 27);
+    // Layouts a direct list may read as `SHADER_RESOURCE` without a change
+    // (COMMON, GENERIC_READ, SHADER_RESOURCE, DIRECT_QUEUE_COMMON /
+    // GENERIC_READ / SHADER_RESOURCE).
+    let src_already_srv = matches!(src_layout, 0 | 1 | 6 | 18 | 19 | 21);
     if !src_already_srv {
         let is_undef = src_layout == crate::barriers::LAYOUT_UNDEFINED;
         let (orig_sync, orig_access) = if is_undef {
             (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS)
         } else if src_layout == D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE.0 as u32 {
-            (D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE)
+            (
+                D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE,
+            )
         } else {
             (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON)
         };
@@ -720,9 +852,63 @@ fn downsample_rate_image(
     let pass = downsample_pass(host)?;
     let dst_w = src_w.div_ceil(scale);
     let dst_h = src_h.div_ceil(scale);
-    let dst = target_texture(host, pass, dst_w, dst_h)?;
-
+    let dst = target_texture(host, pass, Arc::as_ptr(src) as usize, dst_w, dst_h)?;
+    let src_layout = list
+        .layout_now(src)
+        .unwrap_or(D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE.0 as u32);
     let pair = pass.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % DOWNSAMPLE_SLOTS;
+    record_downsample(
+        &host.device,
+        &list.list,
+        &list.list7,
+        pass,
+        pair,
+        Downsample {
+            src: &src.texture,
+            src_layout,
+            src_size: (src_w, src_h),
+            dst: &dst,
+            scale,
+            additional_rates,
+        },
+    );
+    list.note_gpu_work();
+    // SAFETY: an open direct list on a Tier 2 device; `dst` is kept below.
+    unsafe { list5.RSSetShadingRateImage(Some(&dst)) };
+    list.keep(&src.texture);
+    list.keep(&dst);
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(std::ptr::from_ref(list) as usize, || {
+        format!("VRS IMAGE {src_w}x{src_h} -> {dst_w}x{dst_h} (conservative {scale}x downsample)")
+    });
+    Some(dst)
+}
+
+/// One downsample: a source rate image in `src_layout` into `dst` (resting in
+/// `SHADING_RATE_SOURCE`), `scale x scale` source tiles to one.
+struct Downsample<'a> {
+    src: &'a ID3D12Resource,
+    src_layout: u32,
+    src_size: (u32, u32),
+    dst: &'a ID3D12Resource,
+    scale: u32,
+    additional_rates: bool,
+}
+
+/// Records `d` onto `list` with the SRV/UAV pair `pair` of the pass's heap:
+/// views, barriers before, the dispatch, barriers after. The list is left with
+/// the pass's descriptor heap, compute root signature and pipeline set.
+fn record_downsample(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    list7: &ID3D12GraphicsCommandList7,
+    pass: &DownsamplePass,
+    pair: u32,
+    d: Downsample<'_>,
+) {
+    let (src_w, src_h) = d.src_size;
+    let dst_w = src_w.div_ceil(d.scale);
+    let dst_h = src_h.div_ceil(d.scale);
     let base_idx = pair * 2;
     let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8_UINT,
@@ -741,56 +927,187 @@ fn downsample_rate_image(
         Format: DXGI_FORMAT_R8_UINT,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+            Texture2D: D3D12_TEX2D_UAV {
+                MipSlice: 0,
+                PlaneSlice: 0,
+            },
         },
     };
-
-    let src_layout = list.layout_now(src).unwrap_or(D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE.0 as u32);
     let (before_barriers, after_barriers) =
-        build_downsample_barriers(src.texture.as_raw(), src_layout, dst.as_raw());
+        build_downsample_barriers(d.src.as_raw(), d.src_layout, d.dst.as_raw());
 
     // SAFETY: live device, heap, and textures; descriptor indices lie within `DOWNSAMPLE_SLOTS * 2`.
     unsafe {
         let cpu_start = pass.heap.GetCPUDescriptorHandleForHeapStart();
         let gpu_start = pass.heap.GetGPUDescriptorHandleForHeapStart();
-        let srv_cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_start.ptr + (base_idx * pass.inc) as usize };
-        let uav_cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_start.ptr + ((base_idx + 1) * pass.inc) as usize };
-        let table_gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_start.ptr + u64::from(base_idx * pass.inc) };
-        host.device.CreateShaderResourceView(&src.texture, Some(&srv_desc), srv_cpu);
-        host.device.CreateUnorderedAccessView(&dst, None, Some(&uav_desc), uav_cpu);
+        let srv_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu_start.ptr + (base_idx * pass.inc) as usize,
+        };
+        let uav_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu_start.ptr + ((base_idx + 1) * pass.inc) as usize,
+        };
+        let table_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: gpu_start.ptr + u64::from(base_idx * pass.inc),
+        };
+        device.CreateShaderResourceView(d.src, Some(&srv_desc), srv_cpu);
+        device.CreateUnorderedAccessView(d.dst, None, Some(&uav_desc), uav_cpu);
 
         let before_group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_TEXTURE,
             NumBarriers: before_barriers.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: before_barriers.as_ptr() },
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pTextureBarriers: before_barriers.as_ptr(),
+            },
         };
-        list.list7.Barrier(&[before_group]);
+        list7.Barrier(&[before_group]);
 
-        let params: [u32; 6] = [src_w, src_h, dst_w, dst_h, scale, if additional_rates { 2 } else { 1 }];
-        list.list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
-        list.list.SetComputeRootSignature(&pass.root);
-        list.list.SetPipelineState(&pass.pso);
-        list.list.SetComputeRoot32BitConstants(0, 6, params.as_ptr().cast(), 0);
-        list.list.SetComputeRootDescriptorTable(1, table_gpu);
-        list.list.Dispatch(dst_w.div_ceil(8), dst_h.div_ceil(8), 1);
-        list.note_gpu_work();
+        let params: [u32; 6] = [
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            d.scale,
+            if d.additional_rates { 2 } else { 1 },
+        ];
+        list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pso);
+        list.SetComputeRoot32BitConstants(0, 6, params.as_ptr().cast(), 0);
+        list.SetComputeRootDescriptorTable(1, table_gpu);
+        list.Dispatch(dst_w.div_ceil(8), dst_h.div_ceil(8), 1);
 
         let after_group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_TEXTURE,
             NumBarriers: after_barriers.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: after_barriers.as_ptr() },
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pTextureBarriers: after_barriers.as_ptr(),
+            },
         };
-        list.list7.Barrier(&[after_group]);
-
-        list5.RSSetShadingRateImage(Some(&dst));
+        list7.Barrier(&[after_group]);
     }
-    list.keep(&src.texture);
-    list.keep(&dst);
-    #[cfg(feature = "diagnostics")]
-    crate::capture::op(std::ptr::from_ref(list) as usize, || {
-        format!("VRS IMAGE {src_w}x{src_h} -> {dst_w}x{dst_h} (conservative {scale}x downsample)")
-    });
-    Some(dst)
+}
+
+/// What became of a rate image the title bound: [`stats::OUTCOMES`]' index.
+#[derive(Clone, Copy)]
+enum Outcome {
+    Direct,
+    Downsampled,
+    Unbound,
+}
+
+/// What the title asks of variable rate shading, counted whether or not it
+/// is forwarded, and what became of its rate images; [`line`] says it.
+mod stats {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// `RSSetShadingRate` calls by base rate: 1x1, 1x2, 2x1, 2x2, 2x4, 4x2,
+    /// 4x4, anything else.
+    pub(super) static RATES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    /// `RSSetShadingRate` calls whose per-primitive (`[0]`) and rate image
+    /// (`[1]`) combiner is not `PASSTHROUGH`.
+    pub(super) static COMBINERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// `RSSetShadingRateImage` calls with an image (`[0]`) and with null (`[1]`).
+    pub(super) static IMAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// Images bound as they are, downsampled, and unbound ([`super::Outcome`]).
+    pub(super) static OUTCOMES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    /// The last image's width, height and DXGI format ([`pack_image`]).
+    pub(super) static LAST_IMAGE: AtomicU64 = AtomicU64::new(0);
+    /// Seconds and frames counted since the last line.
+    static WINDOW: Mutex<(u32, f64)> = Mutex::new((0, 0.0));
+    /// Seconds a line covers.
+    const SECONDS: u32 = 5;
+
+    pub(super) const fn rate_bucket(raw: u32) -> usize {
+        match raw {
+            super::SHADING_RATE_1X1 => 0,
+            super::SHADING_RATE_1X2 => 1,
+            super::SHADING_RATE_2X1 => 2,
+            super::SHADING_RATE_2X2 => 3,
+            super::SHADING_RATE_2X4 => 4,
+            super::SHADING_RATE_4X2 => 5,
+            super::SHADING_RATE_4X4 => 6,
+            _ => 7,
+        }
+    }
+
+    pub(super) fn pack_image(width: u64, height: u32, format: i32) -> u64 {
+        (width.min(0xFFFF) << 32) | (u64::from(height.min(0xFFFF)) << 16) | u64::from(format as u16)
+    }
+
+    pub(super) fn unpack_image(packed: u64) -> (u64, u64, u64) {
+        (packed >> 32, (packed >> 16) & 0xFFFF, packed & 0xFFFF)
+    }
+
+    fn take<const N: usize>(counts: &[AtomicU64; N]) -> [u64; N] {
+        counts.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+    }
+
+    /// Called once a second with the second's frames; every [`SECONDS`]
+    /// says, when the title made any shading-rate call, what it asked for.
+    pub(crate) fn line(frames: f64) {
+        let frames = {
+            let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            window.0 += 1;
+            window.1 += frames;
+            if window.0 < SECONDS {
+                return;
+            }
+            std::mem::replace(&mut *window, (0, 0.0)).1
+        };
+        let rates = take(&RATES);
+        let combiners = take(&COMBINERS);
+        let images = take(&IMAGES);
+        let outcomes = take(&OUTCOMES);
+        if rates.iter().chain(&images).all(|&n| n == 0) {
+            return;
+        }
+        let per = |n: u64| n as f64 / frames.max(1.0);
+        let (w, h, format) = unpack_image(LAST_IMAGE.load(Ordering::Relaxed));
+        tracing::info!(
+            "vrs: over {SECONDS} s ({frames:.0} frames) the title set shading rates {:.1} a frame \
+             (1x1 {:.1}, 1x2 {:.1}, 2x1 {:.1}, 2x2 {:.1}, 2x4 {:.1}, 4x2 {:.1}, 4x4 {:.1}, other {:.1}), \
+             with a per-primitive combiner {:.1}, a rate image combiner {:.1}; rate images {:.1} \
+             a frame, null {:.1}, the last {w}x{h} format {format}; bound as they are {:.1}, \
+             downsampled {:.1}, unbound {:.1}; forwarding {}",
+            per(rates.iter().sum()),
+            per(rates[0]),
+            per(rates[1]),
+            per(rates[2]),
+            per(rates[3]),
+            per(rates[4]),
+            per(rates[5]),
+            per(rates[6]),
+            per(rates[7]),
+            per(combiners[0]),
+            per(combiners[1]),
+            per(images[0]),
+            per(images[1]),
+            per(outcomes[0]),
+            per(outcomes[1]),
+            per(outcomes[2]),
+            if super::active() { "on" } else { "off" },
+        );
+    }
+}
+
+pub(crate) use stats::line;
+
+/// Counts a title `RSSetShadingRate` call ([`line`]), forwarded or not.
+pub(crate) fn note_title_rate(base_rate: u32, combiners: Option<[u32; 2]>) {
+    stats::RATES[stats::rate_bucket(base_rate)].fetch_add(1, Ordering::Relaxed);
+    if let Some(combiners) = combiners {
+        for (count, combiner) in stats::COMBINERS.iter().zip(combiners) {
+            if combiner != 0 {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Counts a title `RSSetShadingRateImage` call ([`line`]), forwarded or not.
+pub(crate) fn note_title_image(null: bool) {
+    stats::IMAGES[usize::from(null)].fetch_add(1, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -807,25 +1124,388 @@ mod tests {
             DepthOrArraySize: 1,
             MipLevels: 1,
             Format: DXGI_FORMAT_R8_UINT,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         }
     }
 
+    /// The downsample pass on the real adapter: an 8x8-tile image of every
+    /// byte value, through [`record_downsample`] as the host list records it,
+    /// read back and compared with [`conservative_combine_rates`]. With the
+    /// debug layer present, it must report no error.
+    #[test]
+    #[ignore = "requires a D3D12 adapter with enhanced barriers"]
+    fn downsample_on_hardware_matches_the_cpu_combine() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+
+        const W: u32 = 243;
+        const H: u32 = 137;
+        const PITCH: u32 = 256;
+        let (dst_w, dst_h) = (W.div_ceil(2), H.div_ceil(2));
+
+        let mut debug: Option<ID3D12Debug> = None;
+        // SAFETY: plain queries; the layer is enabled before the device exists.
+        if unsafe { D3D12GetDebugInterface(&mut debug) }.is_ok()
+            && let Some(debug) = &debug
+        {
+            unsafe { debug.EnableDebugLayer() };
+        }
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a device");
+        let device = device.expect("a device");
+        let device10: ID3D12Device10 = device.cast().expect("ID3D12Device10");
+        let messages = device.cast::<ID3D12InfoQueue>().ok();
+        let pass = make_downsample_pass(&device).expect("the downsample pass");
+
+        let texture = |w: u32, h: u32, flags, layout| {
+            let desc = D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8_UINT,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: flags,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let mut t: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            unsafe {
+                device10.CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    layout,
+                    None,
+                    None,
+                    None,
+                    &mut t,
+                )
+            }
+            .expect("a texture");
+            t.expect("a texture")
+        };
+        let buffer = |kind, bytes: u64| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: kind,
+                ..Default::default()
+            };
+            let state = if kind == D3D12_HEAP_TYPE_UPLOAD {
+                D3D12_RESOURCE_STATE_GENERIC_READ
+            } else {
+                D3D12_RESOURCE_STATE_COPY_DEST
+            };
+            let mut b: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            unsafe {
+                device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    state,
+                    None,
+                    &mut b,
+                )
+            }
+            .expect("a buffer");
+            b.expect("a buffer")
+        };
+
+        // Every byte value, so the invalid encodings are covered too.
+        let rates: Vec<u8> = (0..W * H)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let upload = buffer(D3D12_HEAP_TYPE_UPLOAD, u64::from(PITCH * H));
+        let readback = buffer(D3D12_HEAP_TYPE_READBACK, u64::from(PITCH * dst_h));
+        // SAFETY: the mapped upload buffer holds `PITCH * H` bytes.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut at)).expect("map");
+            for y in 0..H as usize {
+                std::ptr::copy_nonoverlapping(
+                    rates[y * W as usize..].as_ptr(),
+                    at.cast::<u8>().add(y * PITCH as usize),
+                    W as usize,
+                );
+            }
+            upload.Unmap(0, None);
+        }
+        let src = texture(
+            W,
+            H,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_BARRIER_LAYOUT_COPY_DEST,
+        );
+        let dst = texture(
+            dst_w,
+            dst_h,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE,
+        );
+
+        let footprint = |resource: &ID3D12Resource, w: u32, h: u32| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed for the copy call only.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8_UINT,
+                        Width: w,
+                        Height: h,
+                        Depth: 1,
+                        RowPitch: PITCH,
+                    },
+                },
+            },
+        };
+        let subresource = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed for the copy call only.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        let layout_barrier = |resource: &ID3D12Resource,
+                              from,
+                              to,
+                              sync_before,
+                              access_before,
+                              sync_after,
+                              access_after| {
+            D3D12_TEXTURE_BARRIER {
+                SyncBefore: sync_before,
+                SyncAfter: sync_after,
+                AccessBefore: access_before,
+                AccessAfter: access_after,
+                LayoutBefore: from,
+                LayoutAfter: to,
+                // SAFETY: borrowed for the barrier call only.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    IndexOrFirstMipLevel: u32::MAX,
+                    ..Default::default()
+                },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            }
+        };
+        let barrier = |list7: &ID3D12GraphicsCommandList7, b: D3D12_TEXTURE_BARRIER| {
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pTextureBarriers: &b,
+                },
+            };
+            // SAFETY: an open list; `b` names live textures.
+            unsafe { list7.Barrier(&[group]) };
+        };
+
+        // SAFETY: plain creation and recording on live objects.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("a queue");
+            let allocator: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("an allocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .expect("a list");
+            let list7: ID3D12GraphicsCommandList7 =
+                list.cast().expect("ID3D12GraphicsCommandList7");
+
+            list.CopyTextureRegion(&subresource(&src), 0, 0, 0, &footprint(&upload, W, H), None);
+            barrier(
+                &list7,
+                layout_barrier(
+                    &src,
+                    D3D12_BARRIER_LAYOUT_COPY_DEST,
+                    D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                    D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE,
+                ),
+            );
+            record_downsample(
+                &device,
+                &list,
+                &list7,
+                &pass,
+                0,
+                Downsample {
+                    src: &src,
+                    src_layout: D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE.0 as u32,
+                    src_size: (W, H),
+                    dst: &dst,
+                    scale: 2,
+                    additional_rates: true,
+                },
+            );
+            barrier(
+                &list7,
+                layout_barrier(
+                    &dst,
+                    D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE,
+                    D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+                    D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                    D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                ),
+            );
+            list.CopyTextureRegion(
+                &footprint(&readback, dst_w, dst_h),
+                0,
+                0,
+                0,
+                &subresource(&dst),
+                None,
+            );
+            list.Close().expect("close");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
+            let fence: ID3D12Fence = device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("a fence");
+            queue.Signal(&fence, 1).expect("signal");
+            fence
+                .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
+                .expect("wait");
+        }
+
+        let mut got = vec![0u8; (dst_w * dst_h) as usize];
+        // SAFETY: the mapped readback buffer holds `PITCH * dst_h` bytes.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut at)).expect("map");
+            for y in 0..dst_h as usize {
+                std::ptr::copy_nonoverlapping(
+                    at.cast::<u8>().add(y * PITCH as usize),
+                    got[y * dst_w as usize..].as_mut_ptr(),
+                    dst_w as usize,
+                );
+            }
+            readback.Unmap(0, None);
+        }
+        for y in 0..dst_h {
+            for x in 0..dst_w {
+                let block: Vec<u8> = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                    .iter()
+                    .map(|(dx, dy)| {
+                        let sx = (x * 2 + dx).min(W - 1);
+                        let sy = (y * 2 + dy).min(H - 1);
+                        rates[(sy * W + sx) as usize]
+                    })
+                    .collect();
+                let want = conservative_combine_rates(&block, true);
+                assert_eq!(
+                    got[(y * dst_w + x) as usize],
+                    want,
+                    "tile ({x}, {y}) of {block:?}"
+                );
+            }
+        }
+        if let Some(queue) = messages {
+            // SAFETY: plain reads of the debug layer's stored messages.
+            unsafe {
+                for i in 0..queue.GetNumStoredMessages() {
+                    let mut size = 0;
+                    queue.GetMessage(i, None, &mut size).expect("message size");
+                    let mut bytes = vec![0u64; size.div_ceil(8)];
+                    let message = bytes.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    queue
+                        .GetMessage(i, Some(message), &mut size)
+                        .expect("message");
+                    let m = &*message;
+                    let text = String::from_utf8_lossy(std::slice::from_raw_parts(
+                        m.pDescription,
+                        m.DescriptionByteLength,
+                    ));
+                    assert!(
+                        m.Severity.0 > D3D12_MESSAGE_SEVERITY_ERROR.0,
+                        "debug layer: {text}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn shading_rate_decode_and_clamp() {
-        assert_eq!(decode_shading_rate(SHADING_RATE_1X1, false), D3D12_SHADING_RATE_1X1);
-        assert_eq!(decode_shading_rate(SHADING_RATE_1X2, false), D3D12_SHADING_RATE_1X2);
-        assert_eq!(decode_shading_rate(SHADING_RATE_2X1, false), D3D12_SHADING_RATE_2X1);
-        assert_eq!(decode_shading_rate(SHADING_RATE_2X2, false), D3D12_SHADING_RATE_2X2);
+        assert_eq!(
+            decode_shading_rate(SHADING_RATE_1X1, false),
+            D3D12_SHADING_RATE_1X1
+        );
+        assert_eq!(
+            decode_shading_rate(SHADING_RATE_1X2, false),
+            D3D12_SHADING_RATE_1X2
+        );
+        assert_eq!(
+            decode_shading_rate(SHADING_RATE_2X1, false),
+            D3D12_SHADING_RATE_2X1
+        );
+        assert_eq!(
+            decode_shading_rate(SHADING_RATE_2X2, false),
+            D3D12_SHADING_RATE_2X2
+        );
         // Additional 4x rates preserved when supported, clamped to 2x2 otherwise.
-        assert_eq!(decode_shading_rate(SHADING_RATE_2X4, true), D3D12_SHADING_RATE_2X4);
-        assert_eq!(decode_shading_rate(SHADING_RATE_4X2, true), D3D12_SHADING_RATE_4X2);
-        assert_eq!(decode_shading_rate(SHADING_RATE_4X4, true), D3D12_SHADING_RATE_4X4);
-        assert_eq!(decode_shading_rate(SHADING_RATE_2X4, false), D3D12_SHADING_RATE_2X2);
-        assert_eq!(decode_shading_rate(SHADING_RATE_4X2, false), D3D12_SHADING_RATE_2X2);
-        assert_eq!(decode_shading_rate(SHADING_RATE_4X4, false), D3D12_SHADING_RATE_2X2);
+        assert_eq!(
+            decode_shading_rate(SHADING_RATE_2X4, true),
+            D3D12_SHADING_RATE_2X4
+        );
+        assert_eq!(
+            decode_shading_rate(SHADING_RATE_4X2, true),
+            D3D12_SHADING_RATE_4X2
+        );
+        assert_eq!(
+            decode_shading_rate(SHADING_RATE_4X4, true),
+            D3D12_SHADING_RATE_4X4
+        );
+        assert_eq!(
+            decode_shading_rate(SHADING_RATE_2X4, false),
+            D3D12_SHADING_RATE_2X2
+        );
+        assert_eq!(
+            decode_shading_rate(SHADING_RATE_4X2, false),
+            D3D12_SHADING_RATE_2X2
+        );
+        assert_eq!(
+            decode_shading_rate(SHADING_RATE_4X4, false),
+            D3D12_SHADING_RATE_2X2
+        );
         // Invalid/reserved bit patterns fall back safely to 1x1.
         for bogus in [0x2, 0x3, 0x7, 0x8, 0xB, 0xFF, u32::MAX] {
             assert_eq!(decode_shading_rate(bogus, true), D3D12_SHADING_RATE_1X1);
@@ -834,23 +1514,42 @@ mod tests {
 
     #[test]
     fn combiner_decode_and_tier_gate() {
-        let tier2 = VrsCaps { tier: 2, tile_size: 16, additional_rates: true };
-        let tier1 = VrsCaps { tier: 1, tile_size: 0, additional_rates: false };
+        let tier2 = VrsCaps {
+            tier: 2,
+            tile_size: 16,
+            additional_rates: true,
+            sum_combiner: true,
+        };
+        let tier1 = VrsCaps {
+            tier: 1,
+            tile_size: 0,
+            additional_rates: false,
+            sum_combiner: false,
+        };
         assert!(tier2.tier2());
         assert!(!tier1.tier2());
 
         assert_eq!(
             decode_combiners(Some([1, 3]), tier2),
-            Some([D3D12_SHADING_RATE_COMBINER_OVERRIDE, D3D12_SHADING_RATE_COMBINER_MAX])
+            Some([
+                D3D12_SHADING_RATE_COMBINER_OVERRIDE,
+                D3D12_SHADING_RATE_COMBINER_MAX
+            ])
         );
         assert_eq!(
             decode_combiners(Some([2, 4]), tier2),
-            Some([D3D12_SHADING_RATE_COMBINER_MIN, D3D12_SHADING_RATE_COMBINER_SUM])
+            Some([
+                D3D12_SHADING_RATE_COMBINER_MIN,
+                D3D12_SHADING_RATE_COMBINER_SUM
+            ])
         );
         // Unknown combiner values clamp to PASSTHROUGH.
         assert_eq!(
             decode_combiners(Some([99, 0]), tier2),
-            Some([D3D12_SHADING_RATE_COMBINER_PASSTHROUGH, D3D12_SHADING_RATE_COMBINER_PASSTHROUGH])
+            Some([
+                D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
+                D3D12_SHADING_RATE_COMBINER_PASSTHROUGH
+            ])
         );
         // Null combiners stay None; Tier 1 always drops combiners.
         assert_eq!(decode_combiners(None, tier2), None);
@@ -858,8 +1557,37 @@ mod tests {
     }
 
     #[test]
+    fn sum_combiner_falls_back_to_max_without_support() {
+        let no_sum = VrsCaps {
+            tier: 2,
+            tile_size: 16,
+            additional_rates: true,
+            sum_combiner: false,
+        };
+        assert_eq!(
+            decode_combiners(Some([4, 4]), no_sum),
+            Some([
+                D3D12_SHADING_RATE_COMBINER_MAX,
+                D3D12_SHADING_RATE_COMBINER_MAX
+            ])
+        );
+        assert_eq!(
+            decode_combiners(Some([1, 2]), no_sum),
+            Some([
+                D3D12_SHADING_RATE_COMBINER_OVERRIDE,
+                D3D12_SHADING_RATE_COMBINER_MIN
+            ])
+        );
+        assert_eq!(decode_combiner(4, true), D3D12_SHADING_RATE_COMBINER_SUM);
+        assert_eq!(decode_combiner(4, false), D3D12_SHADING_RATE_COMBINER_MAX);
+    }
+
+    #[test]
     fn rate_image_desc_validation() {
-        assert_eq!(validate_rate_image_desc(&valid_vrs_desc(240, 135)), Ok((240, 135)));
+        assert_eq!(
+            validate_rate_image_desc(&valid_vrs_desc(240, 135)),
+            Ok((240, 135))
+        );
 
         let mut bad_fmt = valid_vrs_desc(240, 135);
         bad_fmt.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -880,21 +1608,31 @@ mod tests {
 
     #[test]
     fn tile_downsample_factor_matches_amd_and_nvidia() {
-        // AMD RDNA2 (8x8) -> direct 1:1.
-        assert_eq!(tile_downsample_factor(8, 8, 240, 135, Some((1920, 1080))), 1);
-        // NVIDIA RTX 5070 Ti (16x16) receiving console 8x8 rate image (240x135 for 1080p) -> 2x.
-        assert_eq!(tile_downsample_factor(8, 16, 240, 135, Some((1920, 1080))), 2);
-        // NVIDIA receiving an already 16x16-sized image (120x68 for 1080p) -> direct 1:1.
-        assert_eq!(tile_downsample_factor(8, 16, 120, 68, Some((1920, 1080))), 1);
-        // Unknown RT size on 16x16 host defaults to 2x console-to-host ratio.
-        assert_eq!(tile_downsample_factor(8, 16, 240, 135, None), 2);
+        // 8x8 host tiles (AMD): bound as they are.
+        assert_eq!(tile_downsample_factor(8, 8), 1);
+        // 16x16 host tiles (NVIDIA): 2x, whatever the image's or target's size.
+        // A 240x135 image (1920x1080 in 8x8 tiles) bound while a 3840x2160
+        // target is still set is the case the old size guess bound 1:1.
+        assert_eq!(tile_downsample_factor(8, 16), 2);
+        assert_eq!(tile_downsample_factor(8, 32), 4);
+        // No VRS, or tiles that are no multiple of the console's: as they are.
+        assert_eq!(tile_downsample_factor(8, 0), 1);
+        assert_eq!(tile_downsample_factor(8, 12), 1);
     }
 
     #[test]
     fn conservative_tile_combine_preserves_finest_detail_and_validity() {
         // Any 1x1 sub-tile forces 1x1 to avoid blurring fine edges.
         assert_eq!(
-            conservative_combine_rates(&[SHADING_RATE_2X2 as u8, SHADING_RATE_1X1 as u8, SHADING_RATE_4X4 as u8, SHADING_RATE_2X2 as u8], true),
+            conservative_combine_rates(
+                &[
+                    SHADING_RATE_2X2 as u8,
+                    SHADING_RATE_1X1 as u8,
+                    SHADING_RATE_4X4 as u8,
+                    SHADING_RATE_2X2 as u8
+                ],
+                true
+            ),
             SHADING_RATE_1X1 as u8
         );
         // 2x1 and 1x2 combine conservatively to 1x1 (min_x=0, min_y=0).
@@ -924,6 +1662,38 @@ mod tests {
     }
 
     #[test]
+    fn stats_bucket_every_rate_and_pack_the_last_image() {
+        let buckets = [
+            SHADING_RATE_1X1,
+            SHADING_RATE_1X2,
+            SHADING_RATE_2X1,
+            SHADING_RATE_2X2,
+            SHADING_RATE_2X4,
+            SHADING_RATE_4X2,
+            SHADING_RATE_4X4,
+        ]
+        .map(stats::rate_bucket);
+        assert_eq!(buckets, [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(stats::rate_bucket(0x2), 7);
+        assert_eq!(stats::rate_bucket(0xFF), 7);
+        let packed = stats::pack_image(480, 270, DXGI_FORMAT_R8_UINT.0);
+        assert_eq!(stats::unpack_image(packed), (480, 270, 62));
+        assert_eq!(
+            stats::unpack_image(stats::pack_image(1 << 40, 1 << 20, 62)),
+            (0xFFFF, 0xFFFF, 62)
+        );
+    }
+
+    #[test]
+    fn deny_shader_resource_is_valid_but_not_downsampled() {
+        let mut desc = valid_vrs_desc(240, 135);
+        assert!(shader_readable(&desc));
+        desc.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        assert_eq!(validate_rate_image_desc(&desc), Ok((240, 135)));
+        assert!(!shader_readable(&desc));
+    }
+
+    #[test]
     fn typeless_r8_accepted_for_downsample_only() {
         let mut desc = valid_vrs_desc(240, 135);
         desc.Format = DXGI_FORMAT_R8_TYPELESS;
@@ -950,8 +1720,12 @@ mod tests {
         assert_eq!(after[0].SyncBefore, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
         assert_eq!(after[1].SyncAfter, D3D12_BARRIER_SYNC_PIXEL_SHADING);
 
-        // Source already in COMPUTE_QUEUE_SHADER_RESOURCE (27): only dst barrier needed.
-        let (before2, after2) = build_downsample_barriers(src_ptr, 27, dst_ptr);
+        // Source already in SHADER_RESOURCE: only the target's barriers.
+        let (before2, after2) = build_downsample_barriers(
+            src_ptr,
+            D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32,
+            dst_ptr,
+        );
         assert_eq!(before2.len(), 1);
         assert_eq!(after2.len(), 1);
         assert_eq!(before2[0].SyncBefore, D3D12_BARRIER_SYNC_PIXEL_SHADING);

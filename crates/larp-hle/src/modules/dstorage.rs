@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -623,6 +623,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
+        WORKERS.store(started, Ordering::Relaxed);
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
@@ -630,9 +631,32 @@ fn scheduler() -> Option<&'static Scheduler> {
     Some(scheduler)
 }
 
+/// Workers the pool started.
+static WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many idle workers `reads` reads just submitted call for: one each,
+/// at most the pool.
+fn workers_to_wake(reads: usize, workers: usize) -> usize {
+    reads.min(workers.max(1))
+}
+
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wakes a worker for each of `reads` reads just submitted (every
+    /// worker for as many reads as the pool has). A submit of a few reads
+    /// woke the whole pool before: each worker that found nothing took the
+    /// lock the title's enqueues take, and went back to sleep.
+    fn wake(&self, reads: usize) {
+        let workers = WORKERS.load(Ordering::Relaxed);
+        let n = workers_to_wake(reads, workers);
+        if n >= workers {
+            self.work.notify_all();
+        } else {
+            (0..n).for_each(|_| self.work.notify_one());
+        }
     }
 }
 
@@ -814,10 +838,10 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    /// Submit, or because the queue fills); the reads it moved.
+    fn submit(&mut self, id: u64) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -829,17 +853,21 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let mut reads = 0;
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    reads += 1;
+                    lane.reads.push_back((seq, request, now, into));
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
@@ -848,6 +876,7 @@ impl Lanes {
         }
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        reads
     }
 }
 
@@ -1107,6 +1136,7 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     let mut lanes = scheduler.lock();
+    let mut full = None;
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
             drop(lanes);
@@ -1120,14 +1150,18 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            let reads = lanes.submit(id);
+            scheduler.wake(reads);
             continue;
         }
+        full.get_or_insert((std::time::Instant::now(), lane.capacity, lane.reads.len(), lane.running.len()));
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+    }
+    if let Some((since, capacity, waiting, running)) = full {
+        ROOM_WAITS.note(since.elapsed(), capacity, waiting, running);
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1137,6 +1171,66 @@ fn queue(this: QueueRef, command: Command) {
     };
     if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
     lane.unsubmitted.push(command);
+}
+
+/// The title's threads' waits for room in a full queue ([`queue`]): the
+/// one place a title thread stands still for the workers. One long enough
+/// to cost a frame is counted, and said at most every [`RoomWaits::EVERY_MS`]
+/// with the waits since, in every build.
+struct RoomWaits {
+    waits: AtomicU32,
+    total_us: std::sync::atomic::AtomicU64,
+    /// When the last line was said, in ms since `start`.
+    said_ms: std::sync::atomic::AtomicU64,
+    start: OnceLock<std::time::Instant>,
+}
+
+static ROOM_WAITS: RoomWaits = RoomWaits::new();
+
+impl RoomWaits {
+    /// Shorter waits are not counted.
+    const LONG: std::time::Duration = std::time::Duration::from_millis(8);
+    const EVERY_MS: u64 = 2000;
+
+    const fn new() -> RoomWaits {
+        RoomWaits {
+            waits: AtomicU32::new(0),
+            total_us: std::sync::atomic::AtomicU64::new(0),
+            said_ms: std::sync::atomic::AtomicU64::new(0),
+            start: OnceLock::new(),
+        }
+    }
+
+    /// Counts a wait of `waited`; the waits and their total ms to say now,
+    /// if a line is due.
+    fn count(&self, waited: std::time::Duration, now_ms: u64) -> Option<(u32, u64)> {
+        if waited < Self::LONG {
+            return None;
+        }
+        self.waits.fetch_add(1, Ordering::Relaxed);
+        self.total_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+        let said = self.said_ms.load(Ordering::Relaxed);
+        if said != 0 && now_ms < said + Self::EVERY_MS {
+            return None;
+        }
+        self.said_ms.compare_exchange(said, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed).ok()?;
+        Some((self.waits.swap(0, Ordering::Relaxed), self.total_us.swap(0, Ordering::Relaxed) / 1000))
+    }
+
+    fn note(&self, waited: std::time::Duration, capacity: usize, waiting: usize, running: usize) {
+        let now_ms = self.start.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+        if let Some((waits, total_ms)) = self.count(waited, now_ms) {
+            tracing::info!(
+                waited_ms = waited.as_millis() as u64,
+                capacity,
+                reads_waiting = waiting,
+                reads_running = running,
+                waits,
+                total_ms,
+                "dstorage: a title thread waited for room in a full queue (waits of 8 ms or more since the last line)"
+            );
+        }
+    }
 }
 
 extern "system" fn submit(this: QueueRef) {
@@ -1149,8 +1243,8 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    let reads = lanes.submit(id);
+    scheduler.wake(reads);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1819,6 +1913,51 @@ mod queue_tests {
         lanes.submit(1);
         assert_eq!(lanes.next_seq, 12);
         assert_eq!(lanes.lanes[&1].unsubmitted.capacity(), capacity.unwrap());
+    }
+
+    /// A submit says how many reads it moved (status entries are not
+    /// work for a worker), so it wakes that many workers and no more.
+    #[test]
+    fn submit_counts_the_reads_it_moves_and_wakes_one_worker_each() {
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 64));
+        let array = status_array_for_test(2);
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+        lane.unsubmitted.push(test_status(array, 0));
+        lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+        lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+        assert_eq!(lanes.submit(1), 3);
+        assert_eq!(lanes.submit(1), 0, "nothing left to move");
+        assert_eq!(lanes.submit(7), 0, "no such queue");
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted.push(test_status(array, 1));
+        assert_eq!(lanes.submit(1), 0, "a status alone is no read");
+        lanes.lanes.clear();
+        release::<StatusArray>(array);
+
+        assert_eq!(workers_to_wake(0, 12), 0);
+        assert_eq!(workers_to_wake(1, 12), 1);
+        assert_eq!(workers_to_wake(5, 12), 5);
+        assert_eq!(workers_to_wake(4095, 12), 12);
+        assert_eq!(workers_to_wake(3, 0), 1, "a pool not counted yet still gets a wake");
+    }
+
+    /// A title thread's wait for room is said when it could cost a frame,
+    /// at most every two seconds, with the waits it counted meanwhile.
+    #[test]
+    fn long_waits_for_room_are_counted_and_said_at_most_every_two_seconds() {
+        use std::time::Duration;
+        let waits = RoomWaits::new();
+        let ms = Duration::from_millis;
+        assert_eq!(waits.count(ms(3), 0), None, "a short wait is not counted");
+        assert_eq!(waits.count(ms(40), 0), Some((1, 40)));
+        assert_eq!(waits.count(ms(20), 500), None);
+        assert_eq!(waits.count(ms(1), 900), None);
+        assert_eq!(waits.count(ms(30), 1500), None);
+        assert_eq!(waits.count(ms(100), 2001), Some((3, 150)), "the waits since the last line");
+        assert_eq!(waits.count(ms(9), 3000), None);
+        assert_eq!(waits.count(ms(9), 4001), Some((2, 18)));
     }
 
     fn status_array_for_test(count: u32) -> Array {
