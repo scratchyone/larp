@@ -99,6 +99,14 @@ pub struct GuardPaths {
     /// The copy's peak alone ([`Stats::peak`]): what a variant chosen outside the program (its
     /// own pipeline) would hold.
     pub taken_peak: u32,
+    /// Whether the copy is kept ([`worth_guarding`]); else the translation is the plain one.
+    pub applied: bool,
+}
+
+/// Whether a guarded copy pays for its entry test and the doubled code: the test and the copy
+/// together run at most nine tenths of the plain body's instructions.
+pub fn worth_guarding(p: &GuardPaths) -> bool {
+    u64::from(p.test + p.taken) * 10 <= u64::from(p.fallback) * 9
 }
 
 /// Runs `f` (a translation of the program `table_cbvs` came from, with root CBVs) so that it
@@ -106,7 +114,8 @@ pub struct GuardPaths {
 /// test at entry finds the card's bytes of them equal to the literals: a variant that needs no
 /// CPU view of the constants (they may be written by the card). The plain body is today's
 /// translation, so the variant is exact whatever the bytes. [`last_paths`] is none when the
-/// program read no guarded dword (the translation is then the plain one).
+/// program read no guarded dword; the copy is dropped, leaving the plain translation, when it
+/// is not [`worth_guarding`] (`applied` false).
 pub fn with_guard<R>(guard: &[Guard], table_cbvs: &[(u8, u32)], f: impl FnOnce() -> R) -> R {
     let g: Vec<(u32, u32, u32)> = guard
         .iter()

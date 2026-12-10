@@ -255,6 +255,9 @@ fn spec_guard_differential() {
         };
         let paths = spec::last_paths();
         let gm = spec::observed().unwrap();
+        if !paths.is_some_and(|p| p.applied) {
+            eprintln!("{name}: copy not worth guarding, plain kept: {paths:?}");
+        }
         programs += 1;
         let mut s = blake3::hash(name.as_bytes()).as_bytes()[0] as u64 + 1;
         // Value sets: the captured bytes (copy runs); each guarded dword changed (plain body

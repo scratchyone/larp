@@ -230,12 +230,12 @@ fn main() {
                 let Ok(g) = g else { return Some(format!("{name},err guarded")) };
                 let reject = u8::from(g.2.peak > b.2.peak || s.2.peak > b.2.peak);
                 Some(format!(
-                    "{name},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{reject}",
-                    b.0, b.2.insts, b.2.peak, s.2.insts, s.2.peak, g.2.insts, g.2.peak, g.1, paths.test, paths.taken, paths.fallback, paths.taken_peak, b.1, guard.len()
+                    "{name},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{reject}",
+                    b.0, b.2.insts, b.2.peak, s.2.insts, s.2.peak, g.2.insts, g.2.peak, g.1, paths.test, paths.taken, paths.fallback, paths.taken_peak, b.1, guard.len(), u8::from(paths.applied)
                 ))
             });
             let mut f = std::fs::File::create(&a[4]).unwrap();
-            writeln!(f, "name,stage,insts,peak,v_insts,v_peak,g_insts,g_peak,g_dxil,g_test,g_taken,g_fallback,copy_peak,dxil,guard_dwords,reject").unwrap();
+            writeln!(f, "name,stage,insts,peak,v_insts,v_peak,g_insts,g_peak,g_dxil,g_test,g_taken,g_fallback,copy_peak,dxil,guard_dwords,applied,reject").unwrap();
             for (_, r) in &rows {
                 writeln!(f, "{r}").unwrap();
             }

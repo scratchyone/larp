@@ -987,8 +987,14 @@ impl Shader {
                 let taken = copy.take_literals(&g);
                 copy.optimise(passes);
                 let taken_peak = if super::spec::counting_on() { copy.live_peak() } else { 0 };
-                if self.m.join_guarded(&copy, &taken) {
-                    super::spec::note_paths(super::spec::GuardPaths { taken_peak, ..self.m.guard_paths() });
+                let mut joined = self.m.clone();
+                if joined.join_guarded(&copy, &taken) {
+                    let mut p = super::spec::GuardPaths { taken_peak, ..joined.guard_paths() };
+                    p.applied = super::spec::worth_guarding(&p);
+                    if p.applied {
+                        self.m = joined;
+                    }
+                    super::spec::note_paths(p);
                 }
             }
             #[cfg(test)]

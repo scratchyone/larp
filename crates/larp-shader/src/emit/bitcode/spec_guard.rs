@@ -300,6 +300,7 @@ impl Module {
             taken: side(t),
             fallback: side(f),
             taken_peak: 0,
+            applied: false,
         }
     }
 }
