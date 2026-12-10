@@ -81,10 +81,11 @@ fn known() -> HashMap<String, String> {
 }
 
 /// The op's source operands from the row: register words cut to each source's width, and the destination's old
-/// word as the last source of the accumulating ops (v_mac/v_fmac), which read D.
+/// word as the last source of the ops that read D (v_mac/v_fmac accumulators, s_bitset read-modify-write).
 fn sources(op: &Op, r: &Row) -> Option<Vec<C>> {
     let mut words = r.src.clone();
-    if op.src.len() == words.len() + 1 && (op.name.starts_with("v_mac_") || op.name.starts_with("v_fmac_")) {
+    let reads_d = ["v_mac_", "v_fmac_", "s_bitset"].iter().any(|p| op.name.starts_with(p));
+    if op.src.len() == words.len() + 1 && reads_d {
         words.push(r.dinit?);
     }
     if words.len() != op.src.len() {
