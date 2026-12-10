@@ -192,14 +192,11 @@ fn flag_on_default_off(value: Option<&std::ffi::OsStr>) -> bool {
 #[inline]
 pub(crate) fn opt_draw_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_OPT_DRAW_BATCH");
-        tracing::info!(
-            on,
-            "perf: coalesce consecutive same-PSO DispatchMesh/Dispatch via ExecuteIndirect (LARP_OPT_DRAW_BATCH, opt-in: device removal with it on)"
-        );
-        on
-    })
+    env_bool_default_off(
+        &ON,
+        "LARP_OPT_DRAW_BATCH",
+        "coalesce consecutive same-PSO DispatchMesh/Dispatch via ExecuteIndirect, opt-in",
+    )
 }
 
 #[inline]
