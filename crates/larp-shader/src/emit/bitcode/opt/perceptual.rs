@@ -697,4 +697,24 @@ mod tests {
         assert_eq!(shape(false), (true, true, None, None));
         assert_eq!(shape(true), (true, true, None, None));
     }
+
+    #[test]
+    fn texture_stores_are_tolerant_only_when_asked() {
+        for (asked, exact) in [(false, true), (true, false)] {
+            let mut p = ps();
+            p.m.perc_texture_stores = true;
+            let (x, y) = (p.read("x"), p.read("y"));
+            let v = p.m.bin(p.b, Bin::Mul, x, y);
+            let void = p.m.void();
+            let i8t = p.m.int(8);
+            let h = p.read("handle");
+            let ft = p.m.func_ty(void, vec![p.i32t, p.f32t, p.i32t, p.i32t, p.i32t, p.f32t, p.f32t, p.f32t, p.f32t, i8t]);
+            let f = p.m.function("dx.op.textureStore.f32", ft, Some(Attr::NoUnwind), false);
+            let (k, c, m) = (p.m.i32(67), p.m.i32(0), p.m.i8(15));
+            p.m.call(p.b, f, vec![k, h, c, c, c, v, v, v, v, m]);
+            let old = set_test_bits(Some(if asked { CLASSIFY | TEX_STORES } else { CLASSIFY }));
+            assert_eq!(p.exact(v), exact, "asked {asked}");
+            set_test_bits(old);
+        }
+    }
 }
