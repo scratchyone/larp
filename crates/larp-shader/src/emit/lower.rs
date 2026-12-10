@@ -2599,6 +2599,39 @@ pub fn ieee_mul() -> bool {
 
 #[cfg(test)]
 thread_local! {
+    static TEST_LEGACY_MUL_KFMA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_legacy_mul_kfma(on: Option<bool>) -> Option<bool> {
+    TEST_LEGACY_MUL_KFMA.replace(on)
+}
+
+/// Whether a legacy multiply by a constant `k` with `|k| >= 1` (normal, not infinite)
+/// that still has its zero guard after clean-up is made `FMad(x, k, +0.0)` with no
+/// compare or select (`LARP_LMUL_KFMA=1`; off by default). It gives the guarded
+/// product's bits for every `x`, whether the host fuses `FMad` or not and whether it
+/// flushes denormals or not: a zero (or flushed) `x` makes the exact product a zero
+/// and `±0 + +0` is `+0`; any other finite `x` has `|x × k| >= |x| >= 2^-126` (no
+/// underflow, so adding `+0` neither rounds nor moves the sign); infinities and NaN
+/// pass as in the plain product. Read by every translation, so it is one of
+/// [`crate::SWITCHES`].
+pub fn legacy_mul_kfma() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEGACY_MUL_KFMA.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_LMUL_KFMA").is_ok_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on")
+        })
+    })
+}
+
+#[cfg(test)]
+thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };

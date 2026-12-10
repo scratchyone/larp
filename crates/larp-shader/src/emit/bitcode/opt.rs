@@ -858,6 +858,13 @@ impl Module {
                 self.drop_dead_insts();
             }
         }
+        if passes & FINITE_MUL != 0
+            && crate::emit::legacy_mul_kfma()
+            && self.legacy_mul_const_fmad()
+            && passes & DEAD != 0
+        {
+            self.drop_dead_insts();
+        }
         if guarded_fuse {
             if self.fuse_dxil_ops() {
                 if passes & DEAD != 0 {
@@ -8492,6 +8499,83 @@ impl Module {
         Some(*bits)
     }
 
+    /// [`FINITE_MUL`] under `LARP_LMUL_KFMA` ([`crate::emit::legacy_mul_kfma`]): a zero
+    /// guard left on a product with a constant factor `k`, normal and `|k| >= 1`
+    /// (`select(x == 0 [|| k == 0], +0.0, x * k)`), becomes `FMad(x, k, +0.0)`. The same
+    /// bits for every `x`, fused or not, with denormals flushed or kept: a zero `x`
+    /// gives `±0 + +0 = +0`, and any other finite `x` has `|x × k| >= 2^-126`, so the
+    /// added `+0` neither rounds nor changes the sign.
+    fn legacy_mul_const_fmad(&mut self) -> bool {
+        let Some(f32t) = self.ty_f32 else { return false };
+        let big = |m: &Self, v: V| m.float_k(v).is_some_and(|k| k.is_normal() && k.abs() >= 1.0);
+        let zero_of = |m: &Self, v: V| -> Option<V> {
+            let V::Inst(ci) = v else { return None };
+            let Op::Cmp(pred::OEQ, x, y) = m.insts[ci as usize].op else {
+                return None;
+            };
+            if m.float_k(y) == Some(0.0) {
+                Some(x)
+            } else if m.float_k(x) == Some(0.0) {
+                Some(y)
+            } else {
+                None
+            }
+        };
+        let mut found = Vec::new();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let Op::Select(cond, t_v, V::Inst(mi)) = self.insts[id as usize].op else {
+                    continue;
+                };
+                if self.float_bits_k(t_v) != Some(0) || self.insts[id as usize].ty != f32t {
+                    continue;
+                }
+                let Op::Bin(Bin::Mul, a, b) = self.insts[mi as usize].op else {
+                    continue;
+                };
+                let (x, k) = if big(self, b) {
+                    (a, b)
+                } else if big(self, a) {
+                    (b, a)
+                } else {
+                    continue;
+                };
+                let guards_x = match zero_of(self, cond) {
+                    Some(t) => t == x,
+                    None => match cond {
+                        V::Inst(oi) => match self.insts[oi as usize].op {
+                            Op::Bin(Bin::Or, c1, c2) => {
+                                let (t1, t2) = (zero_of(self, c1), zero_of(self, c2));
+                                (t1 == Some(x) && (t2 == Some(x) || t2 == Some(k)))
+                                    || (t2 == Some(x) && t1 == Some(k))
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    },
+                };
+                if guards_x {
+                    found.push((id, a, b));
+                }
+            }
+        }
+        if found.is_empty() {
+            return false;
+        }
+        let it = self.ty(TypeDef::Int(32));
+        let fty = self.ty(TypeDef::Func(f32t, vec![it, f32t, f32t, f32t]));
+        let V::Func(func) = self.function("dx.op.tertiary.f32", fty, Some(Attr::ReadNone), false)
+        else {
+            unreachable!();
+        };
+        let code = self.i32(46);
+        let zero = self.f32(0);
+        for (id, a, b) in found {
+            self.insts[id as usize].op = Op::Call(func, vec![code, a, b, zero]);
+        }
+        true
+    }
+
     /// [`FINITE_MUL`]: eliminates or narrows `v_mul_legacy_f32` zero-guards
     /// (`select(a == 0 || b == 0, +0.0, a * b)`) whenever sound float interval
     /// analysis proves `0 * Inf` / `0 * NaN` cannot occur and `-0.0` is either
@@ -12495,6 +12579,48 @@ mod finite_mul_tests {
         // `a == +0.0` gives `+0.0` under legacy_mul vs `-0.0` under plain mul,
         // and `sink` may inspect raw bits: guard must stay on `a`.
         assert_eq!(count_selects(&m), 1);
+    }
+
+    fn count_fmads(m: &Module) -> usize {
+        m.blocks
+            .iter()
+            .flat_map(|blk| &blk.body)
+            .filter(|&&i| match &m.insts[i as usize].op {
+                Op::Call(f, args) => {
+                    m.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                        && m.int_k(args[0]) == Some((32, 46))
+                        && m.float_bits_k(args[3]) == Some(0)
+                }
+                _ => false,
+            })
+            .count()
+    }
+
+    fn kfma_case(k: f32, on: bool) -> (usize, usize) {
+        let was = crate::emit::lower::set_test_legacy_mul_kfma(Some(on));
+        let (mut m, b, f32t, _) = mk_module();
+        let x = emit_unknown_f32(&mut m, b, f32t, "u0");
+        let kv = m.f32(k.to_bits());
+        let res = emit_legacy_mul(&mut m, b, x, kv);
+        emit_sink(&mut m, b, f32t, res);
+        m.optimise(DEAD | FOLD | FINITE_MUL);
+        crate::emit::lower::set_test_legacy_mul_kfma(was);
+        (count_selects(&m), count_fmads(&m))
+    }
+
+    #[test]
+    fn kfma_makes_a_guarded_product_by_a_big_constant_one_fmad() {
+        for k in [1.0f32, -1.0, 2.0, -4.0, 1.5, 3.0e38, -f32::MAX] {
+            assert_eq!(kfma_case(k, true), (0, 1), "k = {k}");
+        }
+    }
+
+    #[test]
+    fn kfma_keeps_the_guard_for_small_or_special_constants_and_when_off() {
+        for k in [0.5f32, -0.999_999_94, f32::MIN_POSITIVE, 1.0e-40, f32::INFINITY, f32::NAN] {
+            assert_eq!(kfma_case(k, true).1, 0, "k = {k}");
+        }
+        assert_eq!(kfma_case(2.0, false), (1, 0));
     }
 
     #[test]
