@@ -22,6 +22,7 @@ pub mod conform_sharpen;
 pub mod conform_ui;
 #[cfg(windows)]
 pub mod d3d12_ref;
+pub mod input_ring;
 pub mod model;
 pub mod mvfg;
 pub mod overlay;

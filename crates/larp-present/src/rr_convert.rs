@@ -101,6 +101,7 @@ impl<D: Device> Convert<D> {
     /// specular; `ShaderResource`) and the hit distance (`hit`: texture and
     /// `HIT_SIGNED`/`HIT_ABS`) into our four guides, returned in
     /// `ShaderResource` (RGBA16F ×3, R16F).
+    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
         dev: &D,
