@@ -319,6 +319,9 @@ const WRITTEN: usize = 2 * EVENTS + 7;
 const FEEDER_NS: usize = 2 * EVENTS + 9;
 const FLUSHES: usize = 2 * EVENTS + 10;
 const FLUSH_NS: usize = 2 * EVENTS + 12;
+/// The delta mirror's counts (`feeder`'s `write_delta`): bytes looked at, changed at 16, 64 and 256
+/// bytes, and bytes written.
+const DELTA: usize = 2 * EVENTS + 13;
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -498,6 +501,17 @@ pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: Option<Mapped>) -> bool {
             );
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        if let Some(v) = VERIFY.get()
+            && v.len >= end - start
+        {
+            take(start, v.at as *mut u8, end - start);
+            store_fence();
+            feeder::start(start, end, v.at);
+            tracing::info!(
+                "the fed graphics heap's verifier (LARP_FEED_VERIFY): the direct feed writes a second buffer over a GPU \
+                 upload heap beside the copies; each graphics submission compares the blocks it wrote with the copies' buffer"
+            );
+        }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -681,6 +695,17 @@ pub fn written(address: usize, len: usize, event: Event) {
     if let Some(base) = direct() {
         written_direct(address, end, event, base);
         return;
+    }
+    // The verifier's shadow of the direct feed: marked as the direct feed
+    // would, and fed through the copies as always.
+    if VERIFY.get().is_some()
+        && let Some(f) = feeder::get()
+    {
+        let (hs, he) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+        let (from, to) = (address.max(hs), end.min(he));
+        if from < to {
+            f.mark(from, to);
+        }
     }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
