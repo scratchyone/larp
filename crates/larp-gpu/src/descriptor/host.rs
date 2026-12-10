@@ -6639,6 +6639,7 @@ mod free_run_tests {
 
     #[test]
     fn shifts_keeps_backing_buffer_alive_after_heap_handle_drops() {
+        use super::{Shifts, write_shift};
         use std::rc::Rc;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
