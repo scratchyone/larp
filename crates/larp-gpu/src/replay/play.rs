@@ -183,6 +183,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
     let data = map.bytes();
     let records = rec::records(&data)?;
     super::set_mode(super::Mode::Replay);
+    commit_on_touch();
     *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Report::default());
     FRAMES.store(0, Ordering::Relaxed);
     let skip = if options.trim { trim_plan(&records)? } else { Skip::default() };
@@ -285,6 +286,9 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
     out.frames = FRAMES.load(Ordering::Relaxed);
     out.memory_bytes = memory_bytes;
     out.seconds = started.elapsed().as_secs_f64();
+    if COMMITTED_ON_TOUCH.load(Ordering::Relaxed) > 0 {
+        out.notes.insert("title memory pages committed on first touch", COMMITTED_ON_TOUCH.load(Ordering::Relaxed));
+    }
     Ok(out)
 }
 
@@ -400,3 +404,42 @@ impl Drop for Mapped {
         };
     }
 }
+
+/// Title memory the run had committed is reserved here but committed only
+/// where the stream writes it; a call that touches other pages of it (a
+/// view written into the title's descriptor memory, a read of a zeroed
+/// page) commits them on the spot, as the run's memory had them (zeroed).
+fn commit_on_touch() {
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc, VirtualQuery};
+    const CONTINUE_EXECUTION: i32 = -1;
+    const CONTINUE_SEARCH: i32 = 0;
+    unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system passes a live record.
+        let record = unsafe { &*(*info).ExceptionRecord };
+        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || record.NumberParameters < 2 {
+            return CONTINUE_SEARCH;
+        }
+        let at = record.ExceptionInformation[1];
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space.
+        if unsafe { VirtualQuery(at as *const _, &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 || m.State != MEM_RESERVE {
+            return CONTINUE_SEARCH;
+        }
+        let page = at & !0xfff;
+        // SAFETY: committing a page of a reservation the player made.
+        if unsafe { VirtualAlloc(page as *const _, 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            return CONTINUE_SEARCH;
+        }
+        COMMITTED_ON_TOUCH.fetch_add(1, Ordering::Relaxed);
+        CONTINUE_EXECUTION
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: a handler that only commits reserved pages.
+    ONCE.call_once(|| unsafe {
+        AddVectoredExceptionHandler(1, Some(handler));
+    });
+}
+
+static COMMITTED_ON_TOUCH: AtomicU64 = AtomicU64::new(0);
