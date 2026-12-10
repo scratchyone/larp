@@ -389,6 +389,10 @@ impl Profile {
             return None;
         }
         let sums = self.after.get();
+        for i in 0..CLASSES {
+            self.after.ns[i].store(0, Relaxed);
+            self.after.n[i].store(0, Relaxed);
+        }
         let from = self.record().after_from.take();
         let span = from.map(|f| f.elapsed()).unwrap_or(Duration::ZERO);
         Some(format!(
