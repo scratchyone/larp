@@ -78,6 +78,17 @@ impl<T> Home<T> {
 /// Reset allocators currently held across all threads' [`Home`] pools.
 static FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Every thread's [`Home`], for [`relieve`] (a home whose thread ended is
+/// dropped from it there).
+static HOMES: Mutex<Vec<std::sync::Weak<Home<Arc<Pooled>>>>> = Mutex::new(Vec::new());
+
+/// A new [`Home`] for this thread, known to [`relieve`].
+fn new_home() -> Arc<Home<Arc<Pooled>>> {
+    let home = Arc::new(Home::new());
+    HOMES.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&home));
+    home
+}
+
 /// One allocator and what it is used for.
 struct Pooled {
     allocator: ID3D12CommandAllocator,
@@ -291,7 +302,7 @@ fn open_with<T>(
             match found {
                 Some(p) => Ok(p),
                 None => {
-                    let home = taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone();
+                    let home = taken.home.get_or_insert_with(new_home).clone();
                     let p = take(kind, true, Some(&home))?;
                     claim(&p, frame);
                     taken.by_kind[kind].push(p.clone());
@@ -386,11 +397,16 @@ pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::
 /// The host is short of memory (`crate::host::relieve`): the allocators
 /// kept reset for reuse go, with the memory their recordings grew to (a
 /// reset keeps it). Only those: no list is on them and no thread holds
-/// them. How many went. ([`FREE`] is taken last wherever it is taken, so
-/// this may be called with any other lock held.)
+/// them. How many went. (Every thread's [`Home`] pool is drained; their
+/// locks and [`HOMES`] are leaves, so this may be called with any other
+/// lock held.)
 pub(crate) fn relieve() -> usize {
-    let kept = std::mem::take(&mut *FREE.lock().unwrap_or_else(|e| e.into_inner()));
-    kept.iter().map(Vec::len).sum()
+    let homes: Vec<_> = {
+        let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+        homes.retain(|h| h.strong_count() > 0);
+        homes.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    homes.iter().map(|h| h.drain_all(&FREE_COUNT).len()).sum()
 }
 
 const USED: usize = 0;
