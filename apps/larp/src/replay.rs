@@ -220,10 +220,10 @@ pub(crate) fn compare_hashes(a: &[oracle::Entry], b: &[oracle::Entry]) -> Vec<Fr
             *n += 1;
         }
     }
-    let index = |entries: &[oracle::Entry]| -> BTreeMap<Place, &str> {
+    let index = |entries: &[oracle::Entry]| -> BTreeMap<Place, String> {
         entries
             .iter()
-            .map(|e| ((e.frame, order[&(e.frame, e.checkpoint.clone())], e.kind, e.address, e.sub), e.hash.as_str()))
+            .map(|e| ((e.frame, order[&(e.frame, e.checkpoint.clone())], e.kind, e.address, e.sub), e.hash.clone()))
             .collect()
     };
     let checkpoint_name: BTreeMap<(u64, usize), &str> =
