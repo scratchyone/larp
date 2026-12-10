@@ -24,10 +24,13 @@
 //! - `verify` / `on`: the restore path ([`decide`]); the card side is in
 //!   `crate::draw` and needs the submission-time predication of `crate::incr`.
 //!
-//! The keys here are an estimate of input identity until the version oracle
-//! of `crate::incr` lands: memory read through constant views is hashed from
-//! title memory at record time, and other read spans count as unchanged when
-//! no CPU write to them is known; card writes into them are not seen.
+//! The keys are an estimate of input identity: they are taken at a list's
+//! recording, while the exact versions are those at its submission. With
+//! `LARP_INCR` on, read spans are keyed by `crate::incr::version` (the card's
+//! writers and the CPU's stamps) and the census says how many unchanged
+//! draws read no memory the card may have written; without it, only CPU
+//! writes are seen, and every draw that reads memory counts as possibly
+//! card-fed. Constant views' bytes are also hashed from title memory.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -225,6 +228,11 @@ pub(crate) struct Draw {
     pub(crate) prims: Option<u64>,
     /// Its read set is not known exactly: its key proves nothing.
     pub(crate) unknown: bool,
+    /// It reads memory the card may have written (or this is not known:
+    /// without `LARP_INCR` every draw that reads memory counts). Its key
+    /// then stands on `crate::incr`'s card versions, an estimate at
+    /// recording.
+    pub(crate) card: bool,
     pub(crate) class: Class,
 }
 
@@ -373,6 +381,9 @@ pub(crate) struct Stat {
     pub(crate) draws: u64,
     /// Depth-writing draws whose key the pass before had.
     pub(crate) same: u64,
+    /// Of `same`, those that read no memory the card may have written.
+    pub(crate) same_cpu_only: u64,
+    pub(crate) same_cpu_only_prims: u64,
     /// Depth-writing draws whose loose key the pass before had (whether or
     /// not their memory is known unchanged).
     pub(crate) same_loose: u64,
@@ -424,6 +435,10 @@ pub(crate) fn compare(last: Option<&Last>, pass: &Pass) -> Stat {
         if !d.unknown && l.keys.contains(&d.key) {
             s.same += 1;
             s.same_prims += prims;
+            if !d.card {
+                s.same_cpu_only += 1;
+                s.same_cpu_only_prims += prims;
+            }
         }
         if l.looses.contains(&d.loose) {
             s.same_loose += 1;
@@ -457,6 +472,8 @@ pub(crate) struct Sums {
     pub(crate) all_same: u64,
     pub(crate) draws: u64,
     pub(crate) same: u64,
+    pub(crate) same_cpu_only: u64,
+    pub(crate) same_cpu_only_prims: u64,
     pub(crate) same_loose: u64,
     pub(crate) changed: u64,
     pub(crate) unknown: u64,
@@ -484,6 +501,8 @@ impl Sums {
         }
         self.draws += s.draws;
         self.same += s.same;
+        self.same_cpu_only += s.same_cpu_only;
+        self.same_cpu_only_prims += s.same_cpu_only_prims;
         self.same_loose += s.same_loose;
         self.changed += s.changed;
         self.unknown += s.unknown;
@@ -502,7 +521,8 @@ impl Sums {
             .collect();
         format!(
             "depth reuse census: frame {frame}: {} depth passes, {} qualify ({} reusable, {} wholly same); \
-             their draws {} same {} ({:.1}%), same but for memory versions {}, changed constants {}, unknown reads {}; primitives {} same {} ({:.1}%), \
+             their draws {} same {} ({:.1}%; reading no card-written memory {}), same but for memory versions {}, \
+             changed constants {}, unknown reads {}; primitives {} same {} ({:.1}%; reading no card-written memory {}), \
              {} draws of unknown count; not qualifying: [{}]",
             self.passes,
             self.qualifying,
@@ -511,12 +531,14 @@ impl Sums {
             self.draws,
             self.same,
             pct(self.same, self.draws),
+            self.same_cpu_only,
             self.same_loose,
             self.changed,
             self.unknown,
             self.prims,
             self.same_prims,
             pct(self.same_prims, self.prims),
+            self.same_cpu_only_prims,
             self.prims_unknown,
             reasons.join(", ")
         )

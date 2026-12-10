@@ -145,6 +145,13 @@ pub(crate) fn version(span: Span) -> Option<u64> {
     Some(super::engine::Mix::default().words([g.engine.version(span), stamp]).done())
 }
 
+/// For other parts of the layer: whether the card may have written any
+/// byte of `span` (a writer the executor followed, or work it did not).
+/// The same estimate as [`version`] at a list's recording.
+pub(crate) fn card_written(span: Span) -> bool {
+    global().engine.card_touched(span)
+}
+
 // The lists' logs.
 
 /// A list's predicates are 8-byte words in its scratch memory, taken 32

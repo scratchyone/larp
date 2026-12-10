@@ -231,7 +231,7 @@ fn depth_reuse_classify_qualifying_states() {
 }
 
 fn draw(key: u64, class: Class) -> Draw {
-    Draw { key, loose: key, structure: key & 0xffff, prims: Some(100), unknown: false, class }
+    Draw { key, loose: key, structure: key & 0xffff, prims: Some(100), unknown: false, card: false, class }
 }
 
 const MIN: Class = Class::Write(Op::Min);
@@ -376,6 +376,11 @@ fn depth_reuse_census_same_changed_and_counterpart() {
     assert!(s.start_same);
     let (s, _) = c.ended(2, pass(5, &[0x9_0001, 0x9_0002, 0x9_0003]));
     assert_eq!((s.same, s.changed), (0, 3));
+    // A draw reading card-written memory is same, but not CPU-only same.
+    let mut p = pass(6, &[0x3_0020]);
+    p.draws[0].card = true;
+    let (s, _) = c.ended(2, p);
+    assert_eq!((s.same, s.same_cpu_only, s.same_cpu_only_prims), (1, 0, 0));
     let (s, _) = c.ended(2, pass(7, &[0x3_0020]));
     assert!(!s.matched);
     let mut sums = Sums::default();
@@ -397,7 +402,7 @@ fn depth_reuse_primitives_by_topology() {
 
 #[test]
 fn depth_reuse_tape_fields_are_json_values() {
-    let d = Draw { key: 0xab, loose: 0xab, structure: 1, prims: None, unknown: true, class: Class::No(Reason::Stencil) };
+    let d = Draw { key: 0xab, loose: 0xab, structure: 1, prims: None, unknown: true, card: true, class: Class::No(Reason::Stencil) };
     let f = tape_fields(&d, 4);
     assert_eq!(f[0], ("dq", "\"no:stencil\"".to_owned()));
     assert_eq!(f[1], ("dp", "4".to_owned()));

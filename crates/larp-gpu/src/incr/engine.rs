@@ -163,6 +163,12 @@ impl Spans {
         self.epoch = epoch;
     }
 
+    /// Whether the card may have written any byte of `span` since the
+    /// model began: a run meets it, or every run was wiped.
+    pub(crate) fn touched(&self, span: Span) -> bool {
+        self.epoch != 0 || self.meeting(span).next().is_some()
+    }
+
     /// Whether the two models give `span` the same bytes.
     fn same(&self, other: &Spans, span: Span) -> bool {
         self.version(span) == other.version(span)
@@ -391,6 +397,11 @@ impl Engine {
     #[allow(dead_code, reason = "the API other passes key draws with (`super::version`)")]
     pub(crate) fn version(&self, span: Span) -> Ver {
         self.spans.version(span)
+    }
+
+    /// Whether the card may have written any byte of `span` (`Spans::touched`).
+    pub(crate) fn card_touched(&self, span: Span) -> bool {
+        self.spans.touched(span)
     }
 
     /// Card writes the executor does not follow, outside any list it

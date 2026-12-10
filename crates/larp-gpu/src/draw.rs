@@ -9070,7 +9070,15 @@ impl State {
         let p = crate::pipeline::peek_host_pipeline(self.pipeline as This);
         let fixed = crate::pipeline::depth_reuse_fixed(self.pipeline as This);
         let (Some(p), Some(mut fixed)) = (p, fixed) else {
-            return Draw { key: 0, loose: 0, structure: 0, prims: None, unknown: true, class: Class::No(Reason::Other) };
+            return Draw {
+                key: 0,
+                loose: 0,
+                structure: 0,
+                prims: None,
+                unknown: true,
+                card: true,
+                class: Class::No(Reason::Other),
+            };
         };
         fixed.colour_writes &= !self.target_views.is_empty();
         if self.depth_state == DEPTH_READ {
@@ -9082,7 +9090,7 @@ impl State {
         });
         let class = classify(&fixed, &Programs { stores });
         let mut k = Key::default();
-        k.structure(&(p.pso.as_raw() as usize, self.quad_bits, self.topology, view.view_key(), self.depth_state));
+        k.structure(&(p.incr.serial, self.quad_bits, self.topology, view.view_key(), self.depth_state));
         for v in &self.viewports {
             k.structure(&[v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].map(f32::to_bits));
         }
@@ -9145,8 +9153,12 @@ impl State {
                 }
             }
         }
-        // Versions of the rest: the write watch's journal of CPU writes.
+        // Versions of what it reads: with `LARP_INCR`, the executor's (the
+        // card's writers and the CPU's stamps); without, the write watch's
+        // journal of CPU writes alone, and every read may be the card's.
         spans.extend(access.reads.iter().copied());
+        let followed = crate::incr::on();
+        let mut card = false;
         for (start, end) in spans {
             if end <= start {
                 continue;
@@ -9155,6 +9167,15 @@ impl State {
                 k.unknown = true;
                 continue;
             }
+            if followed {
+                card |= crate::incr::card_written((start, end));
+                match crate::incr::version((start, end)) {
+                    Some(v) => k.version(&v),
+                    None => k.unknown = true,
+                }
+                continue;
+            }
+            card = true;
             let (s, e) = (start as usize, end as usize);
             match crate::watch::asked(s, e).or_else(|| crate::watch::writes(s, e)) {
                 Some((_, pages)) => k.version(pages.as_slice()),
@@ -9162,7 +9183,7 @@ impl State {
             }
         }
         let (key, loose, structure) = k.finish();
-        Draw { key, loose, structure, prims, unknown: k.unknown, class }
+        Draw { key, loose, structure, prims, unknown: k.unknown, card, class }
     }
 
     /// A title draw on `list`, recorded on the host if `ran`: the title's
