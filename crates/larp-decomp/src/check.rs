@@ -324,6 +324,47 @@ impl Pipeline for SelfCheck {
     }
 }
 
+/// T1's lift and T3's emitter (`candidate::candidate_spliced`, larp-midir's
+/// `Auto` passes); the reference module is the clean-up's result of a plain
+/// translation, the candidate's the clean-up's result with the lifted body in.
+pub struct LiftEmit;
+
+impl Pipeline for LiftEmit {
+    fn make(&mut self, container: &[u8]) -> Result<Made, String> {
+        let reference = SelfCheck.make(container)?;
+        let t = Instant::now();
+        let (native, p) = larp_shader::emit::decomp_input(container).map_err(|e| format!("input: {e}"))?;
+        let st = larp_shader::structure::structure(&p).map_err(|e| format!("structure: {e}"))?;
+        let io = larp_shader::io::raise(&p, &native).ok();
+        let lifted = crate::lift::lift(&crate::lift::LiftInput {
+            program: &p,
+            structured: &st,
+            native: Some(&native),
+            io: io.as_ref(),
+            resources: None,
+        })
+        .map_err(|e| format!("lift: {e}"))?;
+        let ms_lift = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        let c = crate::candidate::candidate_spliced(container, lifted.function, Some(larp_midir::Mode::Auto))
+            .map_err(|e| format!("emit: {}", format!("{e:?}").chars().take(120).collect::<String>()))?;
+        let ms_opt_emit = t.elapsed().as_secs_f64() * 1e3;
+        if let Err(v) = &c.verified {
+            return Err(format!("verifier: {}", v.first().cloned().unwrap_or_default()));
+        }
+        let module = c.module.ok_or("candidate module not kept")?;
+        Ok(Made {
+            shader: c.shader,
+            reference_module: reference.reference_module,
+            candidate_module: module,
+            rules: c.emit.rules.iter().map(|r| format!("{r:?}")).collect(),
+            regions: Vec::new(),
+            ms_lift,
+            ms_opt_emit,
+        })
+    }
+}
+
 /// One container through today's translation and the lifted path, timed
 /// (T6's census interface).
 #[derive(Debug)]
@@ -342,13 +383,12 @@ pub struct Measured {
 }
 
 /// [`translate_measured_with`] with the pipeline the environment names:
-/// `LARP_DECOMP_SELFCHECK=1` the [`SelfCheck`], else [`NotWired`] until the
-/// lift and emitter land.
+/// `LARP_DECOMP_SELFCHECK=1` the [`SelfCheck`], else [`LiftEmit`].
 pub fn translate_measured(container: &[u8]) -> Measured {
     if std::env::var("LARP_DECOMP_SELFCHECK").is_ok_and(|v| v == "1") {
         translate_measured_with(container, &mut SelfCheck, &Policy::default())
     } else {
-        translate_measured_with(container, &mut NotWired, &Policy::default())
+        translate_measured_with(container, &mut LiftEmit, &Policy::default())
     }
 }
 

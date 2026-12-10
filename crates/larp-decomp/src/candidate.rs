@@ -1,0 +1,223 @@
+//! The candidate container X for one console container (T3): today's translation runs as
+//! usual and, at the bridge, the DIR's optimised body replaces `main`'s. Everything else
+//! in the container and in the `HostShader` is built by the reference's own code from the
+//! reference's own state, and [`interface_diff`] checks that it came out byte-identical.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use larp_shader::ShaderError;
+use larp_shader::emit::HostShader;
+use larp_shader::emit::decomp_bridge::{Bridge, Hook, with_hook};
+use larp_shader::{Container, FourCC};
+
+use crate::emit_dxil::{EmitError, EmitStats, Env, NoEnv, emit};
+use crate::ir::Function;
+use crate::splice::SpliceEnv;
+
+/// Where the body goes in: before larp-shader's ≈40 exact clean-up passes (they then run
+/// on the emitted code too) or after them (the emitter's output exactly).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum At {
+    BeforeCleanUp,
+    AfterCleanUp,
+}
+
+/// The optimiser after emission: larp-midir's exact passes (fold, value numbering,
+/// dead code, and in `Pressure`/`Auto` rematerialisation; HOME-2949) over the emitted
+/// body, through the same bridge. `None` keeps the emitter's output as it is.
+pub type Opt = Option<larp_midir::Mode>;
+
+/// What [`candidate`] made.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub shader: HostShader,
+    pub emit: EmitStats,
+    /// `main`'s reached instructions in the reference module at the same point (for the
+    /// census: reference vs candidate at the same stage).
+    pub reference_insts: usize,
+    /// `main`'s reached instructions after the body went in, at the same point.
+    pub candidate_insts: usize,
+    /// `main`'s reached instructions right after emission, before the optimiser.
+    pub emitted_insts: usize,
+    /// The structural verifier on the module after emission and the optimiser.
+    pub verified: Result<(), Vec<String>>,
+    /// `main`'s reached instructions in the finished module (after the clean-up), the
+    /// number to compare with [`final_reference_insts`].
+    pub final_insts: usize,
+    /// Why the optimiser was skipped (it refused or panicked; the emitted body stays).
+    pub opt_refused: Option<String>,
+    /// The finished module (after the clean-up), for the checker (T4).
+    pub module: Option<larp_shader::emit::bitcode::check_bridge::Kept>,
+}
+
+#[derive(Debug)]
+pub enum CandidateError {
+    /// The reference translation itself failed.
+    Translate(ShaderError),
+    /// The emitter refused (the shader falls back whole).
+    Emit(EmitError),
+    /// The hook never ran (the translation took a path without the bridge, e.g. a
+    /// shader with no clean-up passes).
+    NoBridge,
+}
+
+type HookOut = Result<(EmitStats, usize, usize, usize, Result<(), Vec<String>>, Option<String>), EmitError>;
+
+struct EmitHook {
+    func: Function,
+    at: At,
+    opt: Opt,
+    /// `None`: splice machine-model values from the reference ([`SpliceEnv`]).
+    env: Option<Box<dyn Env>>,
+    out: Rc<RefCell<Option<HookOut>>>,
+    final_insts: Rc<RefCell<usize>>,
+    kept: Rc<RefCell<Option<larp_shader::emit::bitcode::check_bridge::Kept>>>,
+}
+
+impl EmitHook {
+    fn run(&mut self, br: &mut Bridge<'_>) {
+        if self.out.borrow().is_some() {
+            return;
+        }
+        let reference = br.reached_insts();
+        let f = std::mem::replace(&mut self.func, Function::new(false));
+        let opt = self.opt;
+        let mut splice;
+        let env: &mut dyn Env = match self.env.as_mut() {
+            Some(e) => e.as_mut(),
+            None => {
+                splice = SpliceEnv::new(br.snapshot(), br.reference_values(), br.reference_origins(), &f);
+                &mut splice
+            }
+        };
+        let r = emit(&f, br, env).map(|e| {
+            let emitted = br.reached_insts();
+            let mut refused = None;
+            if let Some(mode) = opt {
+                let snap = br.snapshot();
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| larp_midir::run(br, mode)));
+                match ran {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(why)) => refused = Some(why),
+                    Err(_) => refused = Some("panicked".to_owned()),
+                }
+                if refused.is_some() {
+                    br.replace_code(snap.insts, snap.blocks);
+                }
+            }
+            let verified = br.verify();
+            (e, reference, emitted, br.reached_insts(), verified, refused)
+        });
+        *self.out.borrow_mut() = Some(r);
+    }
+}
+
+impl Hook for EmitHook {
+    fn before_clean_up(&mut self, br: &mut Bridge<'_>) {
+        if self.at == At::BeforeCleanUp {
+            self.run(br);
+        }
+    }
+
+    fn after_clean_up(&mut self, br: &mut Bridge<'_>) {
+        if self.at == At::AfterCleanUp {
+            self.run(br);
+        }
+        *self.final_insts.borrow_mut() = br.reached_insts();
+        *self.kept.borrow_mut() = Some(larp_shader::emit::bitcode::check_bridge::Kept::of(br));
+    }
+}
+
+/// Optimise `func` (the DIR of `container`), emit it into `container`'s translation and
+/// return the candidate. `env` resolves memory, descriptors, inputs and exports.
+pub fn candidate(container: &[u8], func: Function, at: At, opt: Opt, env: Box<dyn Env>) -> Result<Candidate, CandidateError> {
+    let out = Rc::new(RefCell::new(None));
+    let hook = EmitHook { func, at, opt, env: Some(env), out: out.clone(), final_insts: Rc::default(), kept: Rc::default() };
+    finish(container, hook, out)
+}
+
+/// [`candidate`] with machine-model values spliced from the reference's entry block
+/// ([`SpliceEnv`]); emits before the clean-up, where the lowering's value map holds.
+pub fn candidate_spliced(container: &[u8], func: Function, opt: Opt) -> Result<Candidate, CandidateError> {
+    let out = Rc::new(RefCell::new(None));
+    let hook = EmitHook { func, at: At::BeforeCleanUp, opt, env: None, out: out.clone(), final_insts: Rc::default(), kept: Rc::default() };
+    finish(container, hook, out)
+}
+
+fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>) -> Result<Candidate, CandidateError> {
+    let fin = hook.final_insts.clone();
+    let kept = hook.kept.clone();
+    let (r, _) = with_hook(Box::new(hook), || larp_shader::emit::translate(container));
+    let shader = r.map_err(CandidateError::Translate)?;
+    let got = out.borrow_mut().take();
+    match got {
+        None => Err(CandidateError::NoBridge),
+        Some(Err(e)) => Err(CandidateError::Emit(e)),
+        Some(Ok((emit, reference_insts, emitted_insts, candidate_insts, verified, opt_refused))) => {
+            let module = kept.borrow_mut().take();
+            Ok(Candidate { shader, emit, reference_insts, emitted_insts, candidate_insts, verified, final_insts: *fin.borrow(), opt_refused, module })
+        }
+    }
+}
+
+/// [`candidate`] with no resolver (pure-ALU programs only).
+pub fn candidate_alu(container: &[u8], func: Function, at: At, opt: Opt) -> Result<Candidate, CandidateError> {
+    candidate(container, func, at, opt, Box::new(NoEnv))
+}
+
+/// Container parts that carry the body (and its hash) rather than the interface.
+const BODY_PARTS: [[u8; 4]; 3] = [*b"DXIL", *b"HASH", *b"ILDB"];
+
+/// Every way `candidate` differs from `reference` outside the DXIL body: `HostShader`
+/// fields and container parts (signatures, PSV, root layout, feature flags, ...).
+/// Empty = the interface is byte-identical.
+pub fn interface_diff(reference: &HostShader, candidate: &HostShader) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut a = reference.clone();
+    let mut b = candidate.clone();
+    a.dxil.clear();
+    b.dxil.clear();
+    if a != b {
+        out.push("HostShader fields differ".to_owned());
+    }
+    match (Container::parse(&reference.dxil), Container::parse(&candidate.dxil)) {
+        (Ok(r), Ok(c)) => {
+            let keep = |p: &&larp_shader::Part<'_>| !BODY_PARTS.contains(&p.fourcc.0);
+            let rp: Vec<_> = r.parts.iter().filter(keep).map(|p| (p.fourcc.0, p.data)).collect();
+            let cp: Vec<_> = c.parts.iter().filter(keep).map(|p| (p.fourcc.0, p.data)).collect();
+            if rp.len() != cp.len() {
+                out.push(format!("{} interface parts vs {}", rp.len(), cp.len()));
+            }
+            for ((rf, rd), (cf, cd)) in rp.iter().zip(&cp) {
+                if rf != cf || rd != cd {
+                    out.push(format!("part {} differs", String::from_utf8_lossy(rf)));
+                }
+            }
+            let dxil = FourCC(*b"DXIL");
+            if c.part(dxil).is_none() {
+                out.push("no DXIL part".to_owned());
+            }
+        }
+        (r, c) => out.push(format!("container parse: reference {:?}, candidate {:?}", r.is_ok(), c.is_ok())),
+    }
+    out
+}
+
+struct CountHook(Rc<RefCell<usize>>);
+
+impl Hook for CountHook {
+    fn before_clean_up(&mut self, _: &mut Bridge<'_>) {}
+    fn after_clean_up(&mut self, br: &mut Bridge<'_>) {
+        *self.0.borrow_mut() = br.reached_insts();
+    }
+}
+
+/// Today's translation of `container` and `main`'s reached instructions in its finished
+/// module (the same count as [`Candidate::final_insts`]).
+pub fn final_reference_insts(container: &[u8]) -> Result<(HostShader, usize), ShaderError> {
+    let n = Rc::new(RefCell::new(0));
+    let (r, _) = with_hook(Box::new(CountHook(n.clone())), || larp_shader::emit::translate(container));
+    let k = *n.borrow();
+    r.map(|s| (s, k))
+}

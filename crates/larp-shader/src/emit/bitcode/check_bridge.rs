@@ -99,6 +99,13 @@ pub(crate) fn instructions(m: &Module) -> usize {
 pub struct Kept(Module);
 
 #[cfg(feature = "decomp")]
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Kept({} instructions)", self.0.insts.len())
+    }
+}
+
+#[cfg(feature = "decomp")]
 impl Kept {
     /// The module as it is now.
     pub fn of(bridge: &super::bridge::Bridge<'_>) -> Kept {

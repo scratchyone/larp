@@ -1216,7 +1216,6 @@ impl<'a> Machine<'a> {
     }
 }
 
-#[cfg(test)]
 /// Whether every value `m` reads is made where every path to the read has
 /// made it (SSA dominance), each block's own values before their reads.
 pub(crate) fn check_dominance(m: &Module) -> Result<(), String> {

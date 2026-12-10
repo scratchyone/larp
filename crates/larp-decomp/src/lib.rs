@@ -5,10 +5,14 @@
 //! Modules by owner: `ir`, `dump`, `lift` (T1). Others add theirs (`facts`, `idiom`,
 //! `opt`, `emit_dxil`, `check`, `wave`).
 
+pub mod candidate;
 pub mod check;
 pub mod dump;
+pub mod emit_dxil;
 pub mod ir;
 pub mod lift;
+pub mod splice;
+pub mod structurize;
 
 pub use ir::{Function, Inst, Op, Origin, Region, Scalar, Ty, Uniformity, V, Var};
 pub use lift::{LiftError, LiftInput, Lifted, lift};

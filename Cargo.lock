@@ -248,8 +248,10 @@ dependencies = [
 name = "larp-decomp"
 version = "0.1.0"
 dependencies = [
+ "larp-midir",
  "larp-shader",
  "rdna2-sem",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -321,6 +323,14 @@ dependencies = [
  "thiserror",
  "tracing",
  "windows-sys",
+]
+
+[[package]]
+name = "larp-midir"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "larp-shader",
 ]
 
 [[package]]

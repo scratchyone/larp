@@ -104,6 +104,8 @@ mod bitcode;
 /// The decompiler's door into the DXIL module (`larp-decomp`).
 #[cfg(feature = "decomp")]
 pub use bitcode::bridge as decomp_bridge;
+#[cfg(feature = "decomp")]
+pub use bitcode::bridge as midir_bridge;
 #[cfg(test)]
 mod lane_reach_tests;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
@@ -500,6 +502,15 @@ pub fn root_dwords_share(stage: HwStage) -> u32 {
         HwStage::Cs => 64,
         _ => 32,
     }
+}
+
+/// The native program [`translate`] works on and its SSA form, for larp-decomp.
+#[cfg(feature = "decomp")]
+pub fn decomp_input(container: &[u8]) -> Result<(crate::native::NativeProgram, crate::ir::Program), ShaderError> {
+    let c = Container::parse(container)?;
+    let native = translated_program(&c)?;
+    let p = crate::spill::build(&native)?;
+    Ok((native, p))
 }
 
 fn translate_once(container: &[u8]) -> Result<HostShader, ShaderError> {

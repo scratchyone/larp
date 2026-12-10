@@ -978,12 +978,28 @@ impl Shader {
         // validator compares the flags with what the code uses).
         self.set_opt_context();
         #[cfg(feature = "decomp")]
-        super::bitcode::bridge::before(&mut self.m);
+        let hooked = super::bitcode::bridge::before(&mut self.m);
         if passes != 0 {
             self.m.optimise(passes);
             #[cfg(feature = "decomp")]
             super::bitcode::bridge::after(&mut self.m);
             let used = self.m.usage();
+            // A decompiler hook may have put in code that uses a feature the lowering's
+            // did not: declare what the code uses (the interface check compares SFI0).
+            #[cfg(feature = "decomp")]
+            if hooked {
+                for (flag, on) in [
+                    (flags::WAVE_OPS, used.wave_ops),
+                    (flags::INT64, used.int64),
+                    (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
+                    (flags::RESOURCE_HEAP, used.heap_views),
+                    (flags::SAMPLER_HEAP, used.heap_samplers),
+                ] {
+                    if on {
+                        self.flags |= flag;
+                    }
+                }
+            }
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),

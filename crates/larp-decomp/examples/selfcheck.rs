@@ -1,5 +1,7 @@
 //! selfcheck <created-shaders.bin> <out.csv> [threads] [every]
 //!
+//! `LIFT=1`: the candidate is T1's lift + T3's emitter (`check::LiftEmit`).
+//!
 //! Runs the checker (`larp_decomp::check`) over a shader dump with the
 //! reference's own module as the candidate (`SelfCheck`): which modules the
 //! SMT translation validation can encode and prove, how long validation
@@ -11,7 +13,7 @@ use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use larp_decomp::check::{Pipeline, Policy, SelfCheck, Verdict, translate_measured_with};
+use larp_decomp::check::{LiftEmit, Pipeline, Policy, SelfCheck, Verdict, translate_measured_with};
 
 fn category(v: &Verdict) -> String {
     let r = v.reason();
@@ -60,8 +62,11 @@ fn main() {
                     let Some(&i) = idx.get(k) else { break };
                     let c = cs[i];
                     let r = std::panic::catch_unwind(|| {
-                        let mut p = SelfCheck;
-                        let m = translate_measured_with(c, &mut p as &mut dyn Pipeline, &policy);
+                        let m = if std::env::var("LIFT").is_ok_and(|v| v == "1") {
+                            translate_measured_with(c, &mut LiftEmit as &mut dyn Pipeline, &policy)
+                        } else {
+                            translate_measured_with(c, &mut SelfCheck as &mut dyn Pipeline, &policy)
+                        };
                         let same = match (&m.reference, &m.lifted_dxil) {
                             (Ok(h), Some(d)) => (h.dxil == *d).to_string(),
                             _ => String::new(),

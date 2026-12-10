@@ -126,13 +126,6 @@ pub struct Bridge<'a> {
     m: &'a mut Module,
 }
 
-impl Bridge<'_> {
-    /// The module itself, for the checker (`check_bridge`).
-    pub(crate) fn module(&self) -> &Module {
-        self.m
-    }
-}
-
 fn val(v: V) -> Val {
     match v {
         V::Global(i) => Val::Global(i),
@@ -317,6 +310,54 @@ impl Bridge<'_> {
         }
     }
 
+    /// Which DXIL value the lowering gave each machine SSA value (`ir::Value` index,
+    /// value, whether it is a lane bit rather than an i32), as the lowering left the
+    /// module: valid in `before_clean_up` (the clean-up renumbers). Taken once.
+    pub fn reference_values(&self) -> Vec<(u32, Val, bool)> {
+        VALUES.with(|x| std::mem::take(&mut *x.borrow_mut())).into_iter().map(|(i, v, b)| (i, val(v), b)).collect()
+    }
+
+    /// The machine instruction (`ir` block, index) each instruction of the lowered module
+    /// was made for (`u32::MAX` for none), valid in `before_clean_up`. Taken once.
+    pub fn reference_origins(&self) -> Vec<(u32, u32)> {
+        let mut o = ORIGINS.with(|x| std::mem::take(&mut *x.borrow_mut()));
+        o.resize(self.m.insts.len(), (u32::MAX, u32::MAX));
+        o
+    }
+
+    /// The module behind the bridge (for the checker's copies, `check_bridge`).
+    #[allow(dead_code)]
+    pub(crate) fn module(&self) -> &Module {
+        self.m
+    }
+
+    /// The type id of constant `c`.
+    pub fn const_type(&self, c: u32) -> u32 {
+        self.m.consts[c as usize].0.0
+    }
+
+    /// The integer value of constant `v`, when it is one.
+    pub fn const_int(&self, v: Val) -> Option<i64> {
+        match v {
+            Val::Const(c) => match self.m.consts[c as usize].1 {
+                Const::Int(x) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The type id of global `g` as a value (a pointer to its type in its space).
+    pub fn global_ptr_type(&self, g: u32) -> u32 {
+        self.m.globals[g as usize].ptr.0
+    }
+
+    /// The type id of function `f` as a value (a pointer to its function type).
+    pub fn func_type(&mut self, f: u32) -> u32 {
+        let ty = self.m.funcs[f as usize].ty;
+        self.m.ty(TypeDef::Ptr(ty, 0)).0
+    }
+
     /// The id of a type, declared if it is new.
     pub fn intern_type(&mut self, t: &TyDef) -> u32 {
         self.m.ty(type_def(t)).0
@@ -428,6 +469,44 @@ pub trait Hook {
 
 thread_local! {
     static HOOK: RefCell<Option<Box<dyn Hook>>> = const { RefCell::new(None) };
+    static VALUES: RefCell<Vec<(u32, V, bool)>> = const { RefCell::new(Vec::new()) };
+    static ORIGIN: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((u32::MAX, u32::MAX)) };
+    static ORIGINS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The machine instruction (`ir` block, index) the lowering is on; `u32::MAX` between.
+pub(crate) fn set_origin(block: u32, inst: u32) {
+    if installed() {
+        ORIGIN.with(|o| o.set((block, inst)));
+    }
+}
+
+/// Records the current origin for instruction `i` of the module being made.
+pub(crate) fn note_origin(i: u32) {
+    let (b, k) = ORIGIN.with(|o| o.get());
+    if b == u32::MAX && i != 0 {
+        return;
+    }
+    ORIGINS.with(|o| {
+        let mut o = o.borrow_mut();
+        if i == 0 {
+            o.clear();
+        }
+        if o.len() <= i as usize {
+            o.resize(i as usize + 1, (u32::MAX, u32::MAX));
+        }
+        o[i as usize] = (b, k);
+    });
+}
+
+/// Whether a hook is installed on this thread.
+pub(crate) fn installed() -> bool {
+    HOOK.with(|h| h.borrow().is_some())
+}
+
+/// The lowering's map from machine SSA values to DXIL values, for the hook.
+pub(crate) fn set_values(v: Vec<(u32, V, bool)>) {
+    VALUES.with(|x| *x.borrow_mut() = v);
 }
 
 /// Runs `f` with `hook` installed on this thread; gives the hook back.
@@ -438,18 +517,39 @@ pub fn with_hook<R>(hook: Box<dyn Hook>, f: impl FnOnce() -> R) -> (R, Box<dyn H
     (r, hook)
 }
 
-pub(crate) fn before(m: &mut Module) {
+/// Runs the installed hook's `before_clean_up`; whether a hook is installed (its code
+/// may have replaced the lowering's, so the declared features follow the code).
+pub(crate) fn before(m: &mut Module) -> bool {
     HOOK.with(|h| {
         if let Some(hook) = h.borrow_mut().as_mut() {
             hook.before_clean_up(&mut Bridge { m });
+            true
+        } else {
+            false
         }
-    });
+    })
 }
 
-pub(crate) fn after(m: &mut Module) {
+/// [`before`] for `after_clean_up`.
+pub(crate) fn after(m: &mut Module) -> bool {
     HOOK.with(|h| {
         if let Some(hook) = h.borrow_mut().as_mut() {
             hook.after_clean_up(&mut Bridge { m });
+            true
+        } else {
+            false
         }
-    });
+    })
+}
+
+/// A pass over the cleaned-up module behind a bridge: whether it changed
+/// the module. It leaves the module whole either way.
+pub type Pass = fn(&mut Bridge<'_>) -> bool;
+
+static PRESSURE: std::sync::OnceLock<Pass> = std::sync::OnceLock::new();
+
+/// Registers the pass larp-midir's `install` names (kept for its API; nothing in the
+/// translation runs it on this branch).
+pub fn register_pressure(pass: Pass) {
+    let _ = PRESSURE.set(pass);
 }
