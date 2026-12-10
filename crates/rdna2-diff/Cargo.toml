@@ -1,0 +1,15 @@
+[package]
+name = "rdna2-diff"
+description = "Level-C differential harness: synthetic single-instruction GFX10 programs through larp's translation, executed exactly on the CPU, against rdna2-sem's concrete reading."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-shader = { workspace = true, features = ["harness"] }
+rdna2-sem = { path = "../rdna2-sem" }
+
+[lints]
+workspace = true

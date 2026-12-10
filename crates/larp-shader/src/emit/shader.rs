@@ -329,7 +329,7 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "harness"))]
 thread_local! {
     /// For tests on this thread: the module the last [`Shader::finish`] wrote.
     pub(crate) static LAST_MODULE: std::cell::RefCell<Option<Module>> = const { std::cell::RefCell::new(None) };
@@ -1323,7 +1323,7 @@ impl Shader {
         // DXC's optimizer over the module (opt-in, `super::dxc`).
         let for_dxc = super::dxc_o3()
             .then(|| container::program(kind << 16 | 0x66, &self.m.write_for_dxc()));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "harness"))]
         LAST_MODULE.with(|last| *last.borrow_mut() = Some(std::mem::take(&mut self.m)));
 
         let mut features = 0u64;

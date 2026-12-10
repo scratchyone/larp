@@ -38,6 +38,9 @@ windows = { workspace = true, features = [
 host = ["dep:windows"]
 # Debugging switches (emitted-module dumps and the like).
 diagnostics = []
+# The differential harness against rdna2-sem (`emit::harness`): the module a
+# translation wrote, and an exact CPU executor of it.
+harness = []
 
 [lints]
 workspace = true

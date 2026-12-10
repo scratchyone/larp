@@ -97,6 +97,8 @@
 //!   It binds nothing.
 
 mod alike;
+#[cfg(feature = "harness")]
+pub mod harness;
 mod bitcode;
 #[cfg(test)]
 mod lane_reach_tests;

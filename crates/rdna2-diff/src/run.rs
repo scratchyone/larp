@@ -1,0 +1,428 @@
+//! One opcode in one form: the program, its translation, the runs, and the
+//! comparison with rdna2-sem's concrete reading.
+
+use larp_shader::emit::harness::{self, Buffer, Denorm, HostModel, Lanes, NanRule, ResKey, Rounding, Translated, ZeroOrder};
+use larp_shader::gfx10::Encoding;
+use rdna2_sem::bv::C;
+use rdna2_sem::ops::{Def, LaneIn, Op, Ty};
+
+use crate::enc::{self, Mods, VCC};
+use crate::inputs::{self, Rng};
+use crate::prog::{self, LANES, MARKER, RECORD_DWORDS};
+
+/// The title's FLOAT_MODE (larp `emit/lower.rs`): f32 denormals flushed in and
+/// out, f16/f64 kept, round to nearest even everywhere.
+pub const TITLE_MODE: u32 = 0xC0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Form {
+    /// The VOP3 encoding (else the short one).
+    pub e64: bool,
+    pub wave64: bool,
+    pub mods: Mods,
+}
+
+impl Form {
+    pub fn label(&self) -> String {
+        let m = self.mods;
+        let mut s = format!("{} w{}", if self.e64 { "e64" } else { "e32" }, if self.wave64 { 64 } else { 32 });
+        for (n, v) in [("abs", m.abs), ("neg", m.neg), ("omod", m.omod), ("opsel", m.opsel)] {
+            if v != 0 {
+                s += &format!(" {n}={v}");
+            }
+        }
+        if m.clamp {
+            s += " clamp";
+        }
+        s
+    }
+}
+
+/// The best guess at NVIDIA's D3D12 behaviour (unverified, see the report):
+/// f32 denormals flushed under DXIL's "any", f16/f64 kept, the canonical NaN,
+/// `FMad` fused, -0 below +0, f32→f16 toward zero.
+pub const NV_GUESS: HostModel = HostModel {
+    f32_denorm: Denorm::Flush,
+    f16_denorm: Denorm::Preserve,
+    f64_denorm: Denorm::Preserve,
+    nan: NanRule::Canonical,
+    fmad_fused: true,
+    zero_order: ZeroOrder::Signed,
+    f32_to_f16: Rounding::TowardZero,
+};
+
+/// Every model the host-defined search tries.
+pub fn models() -> Vec<HostModel> {
+    let mut v = Vec::new();
+    for f32_denorm in [Denorm::Flush, Denorm::Preserve] {
+        for f16_denorm in [Denorm::Preserve, Denorm::Flush] {
+            for nan in [NanRule::Canonical, NanRule::Propagate] {
+                for fmad_fused in [true, false] {
+                    for zero_order in [ZeroOrder::Signed, ZeroOrder::First, ZeroOrder::Second] {
+                        for f32_to_f16 in [Rounding::TowardZero, Rounding::NearestEven] {
+                            v.push(HostModel { f32_denorm, f16_denorm, f64_denorm: f16_denorm, nan, fmad_fused, zero_order, f32_to_f16 });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
+/// How a model differs from [`NV_GUESS`], in words.
+pub fn knobs(m: &HostModel) -> String {
+    let g = NV_GUESS;
+    let mut v = Vec::new();
+    if m.f32_denorm != g.f32_denorm {
+        v.push("f32 denormals kept");
+    }
+    if m.f16_denorm != g.f16_denorm {
+        v.push("f16/f64 denormals flushed");
+    }
+    if m.nan != g.nan {
+        v.push("NaN propagated");
+    }
+    if m.fmad_fused != g.fmad_fused {
+        v.push("FMad unfused");
+    }
+    if m.zero_order != g.zero_order {
+        v.push(if m.zero_order == ZeroOrder::First { "min/max ±0: first" } else { "min/max ±0: second" });
+    }
+    if m.f32_to_f16 != g.f32_to_f16 {
+        v.push("f32→f16 to nearest");
+    }
+    v.join(", ")
+}
+
+/// Classes of a case's outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Class {
+    Match,
+    /// Equal under another host model (the knobs named).
+    Host(String),
+    /// Both NaN with different payloads under every model.
+    NanPayload,
+    /// An approximate DXIL operation decided the bits.
+    Approx,
+    /// No model gives rdna2-sem's bits: a semantics bug or a larp deviation, to triage.
+    Unexplained,
+}
+
+#[derive(Debug, Clone)]
+pub struct Example {
+    pub src: Vec<u64>,
+    pub want_d: Option<u64>,
+    pub got_d: Option<u64>,
+    pub want_sd: Option<u64>,
+    pub got_sd: Option<u64>,
+    pub class: Class,
+}
+
+#[derive(Debug, Default)]
+pub struct Report {
+    pub cases: u64,
+    pub counts: std::collections::BTreeMap<Class, u64>,
+    pub examples: Vec<Example>,
+    pub dx_ops: Vec<u32>,
+    pub undefined: Vec<String>,
+    pub error: Option<String>,
+    pub sp3: Vec<String>,
+    pub approximate: bool,
+    /// Matching cases that would differ if the host kept f32 denormals.
+    pub needs_ftz: u64,
+}
+
+/// The body for `op` in `form`, or why there is none.
+pub fn body(op: &Op, form: Form) -> Result<Vec<u32>, String> {
+    let place = *enc::places().get(op.name).ok_or("not an ALU opcode the decoder names")?;
+    let bit_src: Vec<bool> = op.src.iter().map(|t| *t == Ty::Bit).collect();
+    let vsrc = |k: usize| if bit_src.get(k) == Some(&true) { VCC } else { prog::vsrc(k) };
+    let n = op.src.len();
+    let srcs = [vsrc(0), if n > 1 { vsrc(1) } else { 0 }, if n > 2 { vsrc(2) } else { 0 }];
+    let srcs = srcs.map(|s| if s == 0 { enc::ic(0) } else { s });
+    let has_d = op.dst.is_some();
+    let m = form.mods;
+    if form.e64 || matches!(place.enc, Encoding::Vop3 | Encoding::Vop3p) {
+        if !form.e64 {
+            return Err("only an e64 form".into());
+        }
+        if place.enc == Encoding::Vop3p {
+            return Ok(enc::vop3p(place.op, prog::DST, srcs, m));
+        }
+        let e = enc::e64_op(place).ok_or("no e64 form")?;
+        return Ok(match (place.enc, has_d, op.sd) {
+            (Encoding::Vopc, _, _) => enc::vop3(e, VCC as u8, None, srcs, m),
+            (_, true, true) => enc::vop3(e, prog::DST, Some(VCC as u8), srcs, m),
+            _ => enc::vop3(e, prog::DST, None, srcs, m),
+        });
+    }
+    if m != Mods::default() {
+        return Err("modifiers need the e64 form".into());
+    }
+    match place.enc {
+        Encoding::Vop1 if n == 1 => Ok(enc::vop1(place.op, prog::DST, srcs[0])),
+        Encoding::Vopc if n == 2 => Ok(enc::vopc(place.op, srcs[0], prog::SRC[1])),
+        Encoding::Vop2 if n == 2 || (n == 3 && bit_src[2]) => Ok(enc::vop2(place.op, prog::DST, srcs[0], prog::SRC[1])),
+        Encoding::Vop2 if n == 3 && op.name.contains("mac") => {
+            let mov = enc::places()["v_mov_b32"].op;
+            let mut w = enc::vop1(mov, prog::DST, prog::vsrc(2));
+            if op.src[2].width() == 64 {
+                w.extend(enc::vop1(mov, prog::DST + 1, prog::vsrc(2) + 1));
+            }
+            w.extend(enc::vop2(place.op, prog::DST, srcs[0], prog::SRC[1]));
+            Ok(w)
+        }
+        _ => Err(format!("no e32 form generated for {:?} with {n} sources", place.enc)),
+    }
+}
+
+/// The forms of `op` to try: e32 where it has one, e64, each at wave32 and wave64.
+pub fn forms(op: &Op) -> Vec<Form> {
+    let mut v = Vec::new();
+    for wave64 in [false, true] {
+        for e64 in [false, true] {
+            let f = Form { e64, wave64, mods: Mods { opsel_hi: 7, ..Mods::default() } };
+            let f = if enc::places().get(op.name).is_some_and(|p| p.enc == Encoding::Vop3p) { f } else { Form { mods: Mods::default(), ..f } };
+            if body(op, f).is_ok() {
+                v.push(f);
+            }
+        }
+    }
+    v
+}
+
+pub fn translate(op: &Op, form: Form) -> Result<(Translated, Vec<String>), String> {
+    let body = body(op, form)?;
+    let d_dwords = op.dst.map_or(0, |t| if t.width() == 64 { 2 } else { 1 });
+    let code = prog::program(&body, d_dwords, op.sd);
+    let sp3 = enc::check(&body, form.wave64)?;
+    let t = harness::translate(&prog::native(&code, form.wave64)).map_err(|e| format!("translate: {e}"))?;
+    Ok((t, sp3))
+}
+
+fn wmask(w: u32) -> u64 {
+    if w >= 64 { !0 } else { (1 << w) - 1 }
+}
+
+/// The reference result of one lane: (`d`, `sd`).
+pub fn reference(op: &Op, src: &[u64], mode: u32) -> (Option<u64>, Option<u64>) {
+    let src: Vec<C> = op.src.iter().zip(src).map(|(t, &x)| C::new(t.width(), u128::from(x & wmask(t.width())))).collect();
+    let out = (op.c)(&LaneIn { mode: C::u32(mode), src });
+    (out.d.map(|c| c.v as u64), out.sd.map(|c| c.v as u64))
+}
+
+/// Runs a batch of up to [`LANES`] cases under `host`: per lane (`d`, `sd`), `None` where
+/// the lane did not finish (no marker).
+fn execute(t: &Translated, op: &Op, cases: &[Vec<u64>], host: &HostModel, rng_hi: u64, out: &mut Report) -> Result<Vec<Option<(u64, u64)>>, String> {
+    let mut data = vec![0u32; LANES as usize * RECORD_DWORDS];
+    for (lane, case) in cases.iter().enumerate() {
+        let r = &mut data[lane * RECORD_DWORDS..][..RECORD_DWORDS];
+        for (k, (ty, &x)) in op.src.iter().zip(case).enumerate() {
+            if *ty == Ty::Bit {
+                r[6] = x as u32 & 1;
+                continue;
+            }
+            let x = match ty.width() {
+                // The register's other half holds noise, which a 16-bit read must ignore.
+                16 => (x & 0xFFFF) | ((rng_hi.rotate_left(lane as u32 * 3 + k as u32) & 0xFFFF) << 16),
+                _ => x,
+            };
+            r[2 * k] = x as u32;
+            r[2 * k + 1] = (x >> 32) as u32;
+        }
+    }
+    let mut buffers = vec![Buffer { key: ResKey::Heap(0), data }];
+    let lanes = Lanes { threads: [LANES, 1, 1], group: [0; 3], wave: 32 };
+    let o = t.run(&lanes, &mut buffers, host)?;
+    for d in o.dx_ops {
+        if !out.dx_ops.contains(&d) {
+            out.dx_ops.push(d);
+        }
+    }
+    if !o.approximate.is_empty() {
+        out.approximate = true;
+    }
+    for u in o.undefined {
+        if out.undefined.len() < 8 && !out.undefined.contains(&u) {
+            out.undefined.push(u);
+        }
+    }
+    let data = &buffers[0].data;
+    Ok((0..cases.len())
+        .map(|lane| {
+            let r = &data[lane * RECORD_DWORDS..][..RECORD_DWORDS];
+            (r[11] == MARKER).then(|| (u64::from(r[8]) | u64::from(r[9]) << 32, u64::from(r[10])))
+        })
+        .collect())
+}
+
+fn is_nan(t: Ty, x: u64) -> bool {
+    match t {
+        Ty::F16 => x & 0x7C00 == 0x7C00 && x & 0x3FF != 0,
+        Ty::F32 => x & 0x7F80_0000 == 0x7F80_0000 && x & 0x7F_FFFF != 0,
+        Ty::F64 => x & 0x7FF0_0000_0000_0000 == 0x7FF0_0000_0000_0000 && x & 0xF_FFFF_FFFF_FFFF != 0,
+        Ty::Pk16 => is_nan(Ty::F16, x & 0xFFFF) || is_nan(Ty::F16, x >> 16),
+        _ => false,
+    }
+}
+
+/// Compares one lane: `Some(nan_only)` when they differ (`nan_only`: only in
+/// the payload of NaNs both sides give).
+fn differs(op: &Op, want: (Option<u64>, Option<u64>), got: (u64, u64)) -> Option<bool> {
+    let mut diff = false;
+    let mut nan_only = true;
+    if let (Some(w), Some(t)) = (want.0, op.dst) {
+        let g = got.0 & wmask(t.width());
+        if g != w {
+            diff = true;
+            nan_only &= if t == Ty::Pk16 { pk_nan_only(g, w) } else { is_nan(t, g) && is_nan(t, w) };
+        }
+    }
+    if let Some(w) = want.1
+        && got.1 & 1 != w
+    {
+        diff = true;
+        nan_only = false;
+    }
+    diff.then_some(nan_only)
+}
+
+fn pk_nan_only(g: u64, w: u64) -> bool {
+    [0, 16].iter().all(|&s| {
+        let (a, b) = (g >> s & 0xFFFF, w >> s & 0xFFFF);
+        a == b || (is_nan(Ty::F16, a) && is_nan(Ty::F16, b))
+    })
+}
+
+/// The cases for `op`: every combination of edge values when that is at most
+/// `limit_edges`, else random edge combinations, then `random` random cases.
+pub fn cases(op: &Op, random: u64, seed: u64) -> Vec<Vec<u64>> {
+    let mut r = Rng::new(seed);
+    let edges: Vec<Vec<u64>> = op.src.iter().map(|&t| inputs::edges(t)).collect();
+    let total: u64 = edges.iter().map(|e| e.len() as u64).product();
+    let mut v = Vec::new();
+    if total <= 200_000 {
+        for mut k in 0..total {
+            let mut c = Vec::new();
+            for e in &edges {
+                c.push(e[(k % e.len() as u64) as usize]);
+                k /= e.len() as u64;
+            }
+            v.push(c);
+        }
+    } else {
+        for _ in 0..200_000 {
+            v.push(edges.iter().map(|e| e[(r.next() % e.len() as u64) as usize]).collect());
+        }
+    }
+    for _ in 0..random {
+        v.push(op.src.iter().map(|&t| inputs::random(t, &mut r)).collect());
+    }
+    v
+}
+
+/// Runs `op` in `form` over `cases` and classifies every lane.
+pub fn check(op: &Op, form: Form, cases: &[Vec<u64>], keep_examples: usize) -> Report {
+    let mut rep = Report::default();
+    let (t, sp3) = match translate(op, form) {
+        Ok(x) => x,
+        Err(e) => {
+            rep.error = Some(e);
+            return rep;
+        }
+    };
+    rep.sp3 = sp3;
+    let all = models();
+    let approximate_def = matches!(op.def, Def::Uf(_));
+    let mut hi = Rng::new(0x5151);
+    for batch in cases.chunks(LANES as usize) {
+        let noise = hi.next();
+        let got = match execute(&t, op, batch, &NV_GUESS, noise, &mut rep) {
+            Ok(g) => g,
+            Err(e) => {
+                rep.error = Some(format!("execute: {e}"));
+                return rep;
+            }
+        };
+        let want: Vec<_> = batch.iter().map(|c| reference(op, c, TITLE_MODE)).collect();
+        let keep = HostModel { f32_denorm: Denorm::Preserve, ..NV_GUESS };
+        let kept = execute(&t, op, batch, &keep, noise, &mut Report::default()).ok();
+        let mut pending: Vec<usize> = Vec::new();
+        for (lane, g) in got.iter().enumerate() {
+            rep.cases += 1;
+            match g {
+                None => {
+                    *rep.counts.entry(Class::Unexplained).or_default() += 1;
+                    if rep.examples.len() < keep_examples {
+                        rep.examples.push(Example { src: batch[lane].clone(), want_d: want[lane].0, got_d: None, want_sd: want[lane].1, got_sd: None, class: Class::Unexplained });
+                    }
+                }
+                Some(g) => match differs(op, want[lane], *g) {
+                    None => {
+                        *rep.counts.entry(Class::Match).or_default() += 1;
+                        if let Some(Some(k)) = kept.as_ref().map(|k| k[lane])
+                            && differs(op, want[lane], k).is_some()
+                        {
+                            rep.needs_ftz += 1;
+                        }
+                    }
+                    Some(_) => pending.push(lane),
+                },
+            }
+        }
+        if pending.is_empty() {
+            continue;
+        }
+        // Other host models, for the lanes that differ.
+        let mut explained: Vec<Option<Class>> = vec![None; batch.len()];
+        let mut nan_only = vec![true; batch.len()];
+        for &lane in &pending {
+            if let Some(g) = got[lane]
+                && differs(op, want[lane], g) == Some(false)
+            {
+                nan_only[lane] = false;
+            }
+        }
+        for m in all.iter().skip(1) {
+            if pending.iter().all(|&l| explained[l].is_some()) {
+                break;
+            }
+            let Ok(g2) = execute(&t, op, batch, m, noise, &mut Report::default()) else { continue };
+            for &lane in &pending {
+                if explained[lane].is_some() {
+                    continue;
+                }
+                if let Some(g) = g2[lane] {
+                    match differs(op, want[lane], g) {
+                        None => explained[lane] = Some(Class::Host(knobs(m))),
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        for &lane in &pending {
+            let class = match explained[lane].take() {
+                Some(c) => c,
+                None if nan_only[lane] => Class::NanPayload,
+                None if rep.approximate || approximate_def => Class::Approx,
+                None => Class::Unexplained,
+            };
+            *rep.counts.entry(class.clone()).or_default() += 1;
+            let have = rep.examples.iter().filter(|e| e.class == class).count();
+            if have < keep_examples {
+                let g = got[lane].expect("finished");
+                rep.examples.push(Example {
+                    src: batch[lane].clone(),
+                    want_d: want[lane].0,
+                    got_d: op.dst.map(|t| g.0 & wmask(t.width())),
+                    want_sd: want[lane].1,
+                    got_sd: op.sd.then_some(g.1),
+                    class,
+                });
+            }
+        }
+    }
+    rep.dx_ops.sort_unstable();
+    rep
+}
