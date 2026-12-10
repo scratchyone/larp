@@ -60,19 +60,24 @@ pub enum View {
     /// DXGI format.
     Typed { format: u32 },
     /// An image of `dim` (the MIMG dim field: 0 1D, 1 2D, 2 3D, 3 cube, 4 1D
-    /// array, 5 2D array): width, height, and depth or layers; four floats a texel.
-    Image { dim: u8, size: [u32; 3] },
+    /// array, 5 2D array): width, height, and depth or layers, and its DXGI
+    /// format: four floats a texel ([`R32G32B32A32_FLOAT`]), or [`R32_UINT`]
+    /// for an image the code takes atomics on.
+    Image { dim: u8, size: [u32; 3], format: u32 },
 }
 
 /// DXGI_FORMAT_R32_FLOAT.
 pub const R32_FLOAT: u32 = 41;
 /// DXGI_FORMAT_R32G32B32A32_FLOAT.
 pub const R32G32B32A32_FLOAT: u32 = 2;
+/// DXGI_FORMAT_R32_UINT.
+pub const R32_UINT: u32 = 42;
 
 /// Bytes of an element of a typed view's float format (R32G32B32A32 2,
 /// R32G32B32 6, R32G32 16, R32 41).
 pub fn format_bytes(format: u32) -> u32 {
     match format {
+        R32_UINT => 4,
         2 => 16,
         6 => 12,
         16 => 8,
@@ -90,13 +95,13 @@ impl View {
             5 => [64, 64, 8],
             _ => [64, 64, 1],
         };
-        View::Image { dim: dim & 7, size }
+        View::Image { dim: dim & 7, size, format: R32G32B32A32_FLOAT }
     }
 
     /// Bytes of the buffer, or of the image's texels row by row.
     pub fn bytes(self, buffer_bytes: usize) -> usize {
         match self {
-            View::Image { size: [w, h, d], .. } => (w * h * d * 16) as usize,
+            View::Image { size: [w, h, d], format, .. } => (w * h * d * format_bytes(format)) as usize,
             _ => buffer_bytes,
         }
     }
@@ -133,6 +138,8 @@ pub struct World {
     /// The program's thread-group size.
     pub threads: [u32; 3],
     pub seed: u64,
+    /// Table entries (root parameter, entry) the code takes as different views.
+    pub conflicts: Vec<(u8, u32)>,
 }
 
 /// Bounds of the world, from the program's `.meta` sidecar when it has one.
@@ -204,9 +211,25 @@ fn first_entry(table_offset_dwords: u32) -> u32 {
 /// (`resource::track`) to the scalar load of the descriptor, and taken from
 /// the instruction that uses it. Empty where the program cannot be traced.
 pub fn views(p: &NativeProgram) -> BTreeMap<(u8, u32), View> {
-    let mut out = BTreeMap::new();
-    let Ok(prog) = larp_shader::spill::build(p) else { return out };
-    let Ok(res) = larp_shader::resource::track(&prog, &p.layout, p.stage, None) else { return out };
+    views_and_conflicts(p).0
+}
+
+/// [`views`], and the entries the code takes as two different views (an
+/// image read as 2D in one place and as a cube in another, say): undefined
+/// on a host, where one view has one dimension and format.
+pub fn views_and_conflicts(p: &NativeProgram) -> (BTreeMap<(u8, u32), View>, Vec<(u8, u32)>) {
+    let (v, c, _) = view_uses(p);
+    (v, c)
+}
+
+/// [`views_and_conflicts`], and each use: (root parameter, entry, instruction, view).
+pub fn view_uses(p: &NativeProgram) -> (BTreeMap<(u8, u32), View>, Vec<(u8, u32)>, Vec<(u8, u32, &'static str, View)>) {
+    let mut uses = Vec::new();
+    let mut out: BTreeMap<(u8, u32), View> = BTreeMap::new();
+    let mut conflicts = Vec::new();
+    let empty = (BTreeMap::new(), Vec::new(), Vec::new());
+    let Ok(prog) = larp_shader::spill::build(p) else { return empty };
+    let Ok(res) = larp_shader::resource::track(&prog, &p.layout, p.stage, None) else { return empty };
     for d in &res.descriptors {
         if d.role != larp_shader::resource::Role::Resource {
             continue;
@@ -214,6 +237,10 @@ pub fn views(p: &NativeProgram) -> BTreeMap<(u8, u32), View> {
         let Some(inst) = prog.blocks.get(d.site.0).and_then(|b| b.insts.get(d.site.1)) else { continue };
         let name = inst.name();
         let view = match &inst.fields {
+            larp_shader::gfx10::Fields::Image { dim, .. } if name.starts_with("image_atomic") => {
+                let View::Image { dim, size, .. } = View::image(*dim) else { unreachable!() };
+                View::Image { dim, size, format: R32_UINT }
+            }
             larp_shader::gfx10::Fields::Image { dim, .. } => View::image(*dim),
             larp_shader::gfx10::Fields::Buffer { format: None, .. }
                 if name.starts_with("buffer_load_format") || name.starts_with("buffer_store_format") =>
@@ -238,17 +265,46 @@ pub fn views(p: &NativeProgram) -> BTreeMap<(u8, u32), View> {
                 continue;
             }
             let byte = addr.offset.wrapping_add(u32::from(*first) * 4);
-            out.entry((param.slot, byte / 32)).or_insert(view);
+            let at = (param.slot, byte / 32);
+            uses.push((at.0, at.1, name, view));
+            match out.get(&at) {
+                None => {
+                    out.insert(at, view);
+                }
+                // A raw access to a typed view's buffer is one the host serves either way.
+                Some(&old) if old == view || matches!((old, view), (View::Typed { .. } | View::Raw { .. }, View::Raw { .. })) => {}
+                Some(&View::Raw { .. }) if matches!(view, View::Typed { .. }) => {
+                    out.insert(at, view);
+                }
+                // Fewer channels read from a wider format: the widest view serves all.
+                Some(&View::Typed { format: a }) if let View::Typed { format: b } = view => {
+                    if format_bytes(b) > format_bytes(a) {
+                        out.insert(at, view);
+                    }
+                }
+                // Atomics need a one-channel integer image; other accesses read its x.
+                Some(&View::Image { dim: da, format: fa, .. }) if let View::Image { dim: db, format: fb, .. } = view && da == db => {
+                    if fb == R32_UINT && fa != R32_UINT {
+                        out.insert(at, view);
+                    }
+                }
+                Some(_) => {
+                    if !conflicts.contains(&at) {
+                        conflicts.push(at);
+                    }
+                }
+            }
         }
     }
-    out
+    (out, conflicts, uses)
 }
 
 /// The world of `p` for `seed`.
 pub fn world(p: &NativeProgram, seed: u64, bounds: &Bounds) -> World {
-    let mut views = views(p);
+    let (mut views, mut conflicts) = views_and_conflicts(p);
     for &(slot, byte, v) in &bounds.views {
         views.insert((slot, byte / 32), v);
+        conflicts.retain(|&c| c != (slot, byte / 32));
     }
     let mut constants = BTreeMap::new();
     let mut buffers: BTreeMap<BufKey, ConsoleBuffer> = BTreeMap::new();
@@ -303,7 +359,7 @@ pub fn world(p: &NativeProgram, seed: u64, bounds: &Bounds) -> World {
     };
     let mut r = Rng::stream(seed, "groups");
     let groups = bounds.dispatch.unwrap_or([1 + r.below(u64::from(bounds.max_groups)) as u32, 1, 1]);
-    World { constants, buffers: buffers.into_values().collect(), groups, threads, seed }
+    World { constants, buffers: buffers.into_values().collect(), groups, threads, seed, conflicts }
 }
 
 fn buffer(seed: u64, key: BufKey, kind: ResourceType, view: View, bounds: &Bounds) -> ConsoleBuffer {

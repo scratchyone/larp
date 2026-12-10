@@ -7,7 +7,9 @@
 //! Layout of `DIR/<program>/s<seed>/`:
 //! - `world.txt`: `groups X Y Z`, `threads X Y Z`, then one
 //!   `const <root parameter> <dword> <hex value>` line per root constant and
-//!   one `buffer <key> <kind> <rw|ro> <file>` line per buffer;
+//!   one `buffer <key> <kind> <rw|ro> <file> <view>` line per buffer (view
+//!   `raw:<stride>`, `typed:<DXGI format>` or `image:<dim>:<w>x<h>x<depth or layers>:<DXGI format>`,
+//!   images stored row by row);
 //! - `<key>.in`: each buffer's bytes before the run (keys as
 //!   [`BufKey`]'s `Display`, e.g. `table0[0]`);
 //! - `<key>.out`: written by the oracle, each writable buffer afterwards.
@@ -17,7 +19,7 @@ use std::path::Path;
 
 use larp_shader::native::ResourceType;
 
-use super::world::{BufKey, World};
+use super::world::{BufKey, View, World};
 
 fn kind_text(k: ResourceType) -> String {
     match k {
@@ -26,6 +28,14 @@ fn kind_text(k: ResourceType) -> String {
         ResourceType::Cbv => "cbv".into(),
         ResourceType::Sampler => "sampler".into(),
         ResourceType::Other(n) => format!("other{n}"),
+    }
+}
+
+fn view_text(v: View) -> String {
+    match v {
+        View::Raw { stride } => format!("raw:{stride}"),
+        View::Typed { format } => format!("typed:{format}"),
+        View::Image { dim, size: [w, h, d], format } => format!("image:{dim}:{w}x{h}x{d}:{format}"),
     }
 }
 
@@ -41,10 +51,11 @@ pub fn write_world(dir: &Path, w: &World) -> std::io::Result<()> {
     for b in &w.buffers {
         let file = format!("{}.in", b.key);
         t.push_str(&format!(
-            "buffer {} {} {} {file}\n",
+            "buffer {} {} {} {file} {}\n",
             b.key,
             kind_text(b.kind),
-            if b.writable { "rw" } else { "ro" }
+            if b.writable { "rw" } else { "ro" },
+            view_text(b.view)
         ));
         std::fs::write(dir.join(&file), &b.bytes)?;
     }

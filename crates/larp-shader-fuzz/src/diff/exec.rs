@@ -132,7 +132,7 @@ fn format_bytes(format: u32) -> u64 {
 }
 
 /// An image's resource: (dimension, depth or array size).
-fn image_desc(dim: u8, [w, h, d]: [u32; 3], uav: bool) -> D3D12_RESOURCE_DESC {
+fn image_desc(dim: u8, [w, h, d]: [u32; 3], format: u32, uav: bool) -> D3D12_RESOURCE_DESC {
     let (dimension, height) = match dim {
         0 | 4 => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1),
         2 => (D3D12_RESOURCE_DIMENSION_TEXTURE3D, h),
@@ -145,7 +145,7 @@ fn image_desc(dim: u8, [w, h, d]: [u32; 3], uav: bool) -> D3D12_RESOURCE_DESC {
         Height: height,
         DepthOrArraySize: layers as u16,
         MipLevels: 1,
-        Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+        Format: DXGI_FORMAT(format as i32),
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
         Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
@@ -153,9 +153,9 @@ fn image_desc(dim: u8, [w, h, d]: [u32; 3], uav: bool) -> D3D12_RESOURCE_DESC {
     }
 }
 
-fn image_srv(dim: u8, layers: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+fn image_srv(dim: u8, layers: u32, format: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+        Format: DXGI_FORMAT(format as i32),
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         ..Default::default()
     };
@@ -188,8 +188,8 @@ fn image_srv(dim: u8, layers: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     d
 }
 
-fn image_uav(dim: u8, layers: u32) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
-    let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, ..Default::default() };
+fn image_uav(dim: u8, layers: u32, format: u32) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT(format as i32), ..Default::default() };
     match dim {
         0 => d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D,
         2 => {
@@ -211,7 +211,8 @@ fn image_uav(dim: u8, layers: u32) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 
 /// The copies between an image and its bytes at `offset` of `buffer`: one
 /// per array layer (a 3D image in one), rows of 16-byte texels.
-fn image_copies(image: &ID3D12Resource, buffer: &ID3D12Resource, offset: u64, dim: u8, [w, h, d]: [u32; 3]) -> Vec<(D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION)> {
+fn image_copies(image: &ID3D12Resource, buffer: &ID3D12Resource, offset: u64, dim: u8, [w, h, d]: [u32; 3], format: u32) -> Vec<(D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION)> {
+    let texel = super::world::format_bytes(format);
     let (rows, depth, layers) = match dim {
         0 => (1, 1, 1),
         4 => (1, 1, h),
@@ -219,7 +220,7 @@ fn image_copies(image: &ID3D12Resource, buffer: &ID3D12Resource, offset: u64, di
         3 | 5 => (h, 1, d),
         _ => (h, 1, 1),
     };
-    let layer_bytes = u64::from(w * 16 * rows * depth);
+    let layer_bytes = u64::from(w * texel * rows * depth);
     (0..layers)
         .map(|l| {
             let tex = D3D12_TEXTURE_COPY_LOCATION {
@@ -236,11 +237,11 @@ fn image_copies(image: &ID3D12Resource, buffer: &ID3D12Resource, offset: u64, di
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: offset + u64::from(l) * layer_bytes,
                         Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            Format: DXGI_FORMAT(format as i32),
                             Width: w,
                             Height: rows,
                             Depth: depth,
-                            RowPitch: w * 16,
+                            RowPitch: (w * texel).next_multiple_of(256),
                         },
                     },
                 },
@@ -378,7 +379,7 @@ impl Exec {
             *dirty = plan.heap.iter().map(|h| h.0).collect();
             drop(heaps);
             // Images: (resource, span, dim, size).
-            let mut images: Vec<(ID3D12Resource, Span, u8, [u32; 3])> = Vec::new();
+            let mut images: Vec<(ID3D12Resource, Span, u8, [u32; 3], u32)> = Vec::new();
             for &(slot, span, view) in &plan.heap {
                 let n = (span.len / 4) as u32;
                 let w = span.arena == Arena::Write;
@@ -400,20 +401,20 @@ impl Exec {
                             device.CreateShaderResourceView(res, Some(&typed_srv(format, first, n)), at(slot));
                         }
                     }
-                    View::Image { dim, size } => {
+                    View::Image { dim, size, format } => {
                         let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
                         let mut image: Option<ID3D12Resource> = None;
                         device
-                            .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &image_desc(dim, size, w), D3D12_RESOURCE_STATE_COPY_DEST, None, &mut image)
+                            .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &image_desc(dim, size, format, w), D3D12_RESOURCE_STATE_COPY_DEST, None, &mut image)
                             .map_err(err)?;
                         let image = image.ok_or("no image")?;
                         let layers = if dim == 4 { size[1] } else { size[2] };
                         if w {
-                            device.CreateUnorderedAccessView(&image, None, Some(&image_uav(dim, layers)), at(slot));
+                            device.CreateUnorderedAccessView(&image, None, Some(&image_uav(dim, layers, format)), at(slot));
                         } else {
-                            device.CreateShaderResourceView(&image, Some(&image_srv(dim, layers)), at(slot));
+                            device.CreateShaderResourceView(&image, Some(&image_srv(dim, layers, format)), at(slot));
                         }
-                        images.push((image, span, dim, size));
+                        images.push((image, span, dim, size, format));
                     }
                 }
             }
@@ -438,9 +439,9 @@ impl Exec {
                 transition(&read, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                 transition(&write, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ];
-            for (image, span, dim, size) in &images {
+            for (image, span, dim, size, format) in &images {
                 let base = if span.arena == Arena::Write { rlen } else { 0 };
-                for (tex, buf) in image_copies(image, &upload, base + span.offset, *dim, *size) {
+                for (tex, buf) in image_copies(image, &upload, base + span.offset, *dim, *size, *format) {
                     list.CopyTextureRegion(&tex, 0, 0, 0, &buf, None);
                 }
                 let to = if span.arena == Arena::Write {
@@ -480,9 +481,9 @@ impl Exec {
             if wlen > 0 {
                 list.CopyBufferRegion(&back, 0, &write, 0, wlen);
             }
-            for (image, span, dim, size) in images.iter().filter(|i| i.1.arena == Arena::Write) {
+            for (image, span, dim, size, format) in images.iter().filter(|i| i.1.arena == Arena::Write) {
                 list.ResourceBarrier(&[transition(image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                for (tex, buf) in image_copies(image, &back, span.offset, *dim, *size) {
+                for (tex, buf) in image_copies(image, &back, span.offset, *dim, *size, *format) {
                     list.CopyTextureRegion(&buf, 0, 0, 0, &tex, None);
                 }
             }

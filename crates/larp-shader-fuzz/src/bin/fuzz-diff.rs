@@ -3,9 +3,10 @@
 //!
 //! ```text
 //! fuzz-diff translate <corpus> <out> [--wave 32|64] [--title-limit N] [--rev TEXT] [--jobs N]
-//! fuzz-diff exec --corpus C --old A --new B --out DIR [--seeds N] [--dxil dxil.dll] [--oracle DIR] [--dump DIR] [--no-repeat] [--shard I/N]   (Windows / Wine)
+//! fuzz-diff exec --corpus C --old A --new B --out DIR [--seeds N] [--dxil dxil.dll] [--oracle DIR] [--dump DIR] [--no-repeat] [--shard I/N] [--timeout S]   (Windows / Wine)
 //! fuzz-diff report --corpus C --old A --new B --exec DIR [--dxc PATH] [--dxv PATH]
 //! fuzz-diff world --corpus C --out DIR [--seeds N]
+//! fuzz-diff views <container...>
 //! fuzz-diff mkcs <code.bin> <out> [--threads N] [--wave64] [--vgprs N] [--lds BYTES]
 //! ```
 
@@ -166,6 +167,19 @@ fn world_cmd(a: &Args) {
     }
 }
 
+/// `views <container>`: each descriptor use the harness finds, and the view it makes.
+fn views_cmd(a: &Args) {
+    for f in &a.pos {
+        let p = diff::program(&std::fs::read(f).unwrap_or_default()).unwrap_or_else(|e| die(&e));
+        let (views, conflicts, uses) = world::view_uses(&p);
+        println!("{f}:");
+        for (slot, entry, name, view) in uses {
+            println!("  param {slot} entry {entry} (byte {}): {name} -> {view:?}", entry * 32);
+        }
+        println!("  views: {views:?}\n  conflicts: {conflicts:?}");
+    }
+}
+
 fn mkcs(a: &Args) {
     let (code, out) = match a.pos.as_slice() {
         [c, o] => (PathBuf::from(c), PathBuf::from(o)),
@@ -319,7 +333,6 @@ fn exec(a: &Args) {
     eprintln!("device: wave lanes {}..{}", ex.lanes[0], ex.lanes[1]);
     let mut validator = a.get("dxil").map(|p| Validator::load(Some(Path::new(p))).unwrap_or_else(|e| die(&e)));
     let header = "program\tdxv_old\tdxv_new\tpso_old\tpso_new\tseeds\tverdict\tdiff_words\tfirst_diff\toracle_old\toracle_new\texec_ms\tpso_ms";
-    let mut rows = vec![header.to_owned()];
     let t0 = Instant::now();
     // `--shard i/n`: every n-th program from the i-th, for n processes side by side.
     let (shard, shards) = a
@@ -328,8 +341,68 @@ fn exec(a: &Args) {
         .and_then(|(i, n)| Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?)))
         .unwrap_or((0, 1));
     let files: Vec<_> = corpus(&src).into_iter().enumerate().filter(|(i, _)| i % shards == shard).map(|(_, f)| f).collect();
+    // Rows go out as they are made, so a run that a program crashes resumes after it
+    // (`progress.<shard>` names the program in hand; the caller lists it in
+    // `crashed.<shard>` and runs again).
+    let tsv = out.join(if shards > 1 { format!("exec.{shard}.tsv") } else { "exec.tsv".into() });
+    let done: std::collections::BTreeSet<String> = std::fs::read_to_string(&tsv)
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split('\t').next().map(String::from))
+        .collect();
+    // `crashed.<shard>`: `<name>` (the process died on it) or `<name>\thang` (the watchdog stopped it).
+    let crashed_file = out.join(format!("crashed.{shard}"));
+    let crashed: BTreeMap<String, &str> = std::fs::read_to_string(&crashed_file)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| match l.split_once('\t') {
+            Some((n, _)) => (n.to_owned(), "hang"),
+            None => (l.to_owned(), "exec-crash"),
+        })
+        .collect();
+    // `--timeout S` (default 120): a program still running after S seconds is a hang; the
+    // watchdog records it and ends the process, and the caller resumes after it.
+    let limit = a.num("timeout", 120);
+    let current: std::sync::Arc<std::sync::Mutex<Option<(String, Instant)>>> = Default::default();
+    {
+        let current = current.clone();
+        let (crashed_file, progress) = (crashed_file.clone(), out.join(format!("progress.{shard}")));
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if let Some((name, t)) = current.lock().unwrap().clone()
+                && t.elapsed().as_secs() >= limit
+            {
+                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&crashed_file).unwrap();
+                std::io::Write::write_all(&mut f, format!("{name}\thang\n").as_bytes()).unwrap();
+                let _ = std::fs::remove_file(&progress);
+                eprintln!("watchdog: {name} ran past {limit} s");
+                std::process::exit(3);
+            }
+        });
+    }
+    let mut sink = std::fs::OpenOptions::new().create(true).append(true).open(&tsv).unwrap();
+    if done.is_empty() {
+        std::io::Write::write_all(&mut sink, format!("{header}\n").as_bytes()).unwrap();
+    }
+    let progress = out.join(format!("progress.{shard}"));
+    let mut rows: Vec<String> = Vec::new();
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
     for (name, path) in &files {
+        for r in rows.drain(..) {
+            std::io::Write::write_all(&mut sink, format!("{r}\n").as_bytes()).unwrap();
+        }
+        if done.contains(name) {
+            continue;
+        }
+        if let Some(&why) = crashed.get(name) {
+            *tally.entry(why.into()).or_default() += 1;
+            let what = if why == "hang" { "ran past the watchdog's limit" } else { "the executor process died on it" };
+            rows.push(format!("{name}\t-\t-\t-\t-\t0\t{why}\t0\t{what}\t-\t-\t0\t0"));
+            continue;
+        }
+        std::fs::write(&progress, name).unwrap();
+        *current.lock().unwrap() = Some((name.clone(), Instant::now()));
         let t = Instant::now();
         let prog = match diff::program(&std::fs::read(path).unwrap_or_default()) {
             Ok(p) => p,
@@ -377,6 +450,10 @@ fn exec(a: &Args) {
         let mut ran = 0u64;
         let mut oracle_v = ["-".to_owned(), "-".to_owned()];
         match (&po, &pn, &so, &sn) {
+            (Some(Ok(_)), Some(Ok(_)), Some(_), Some(_)) if !world::world(&prog, 0, &b).conflicts.is_empty() => {
+                verdict = "view-conflict".into();
+                first = format!("table entries taken as two different views: {:?}", world::world(&prog, 0, &b).conflicts);
+            }
             (Some(Ok(po)), Some(Ok(pn)), Some(so), Some(sn)) => {
                 for seed in 0..seeds {
                     let w = world::world(&prog, seed, &b);
@@ -462,8 +539,11 @@ fn exec(a: &Args) {
             t.elapsed().as_secs_f64() * 1e3
         ));
     }
-    let tsv = if shards > 1 { format!("exec.{shard}.tsv") } else { "exec.tsv".into() };
-    std::fs::write(out.join(tsv), rows.join("\n") + "\n").unwrap();
+    *current.lock().unwrap() = None;
+    for r in rows.drain(..) {
+        std::io::Write::write_all(&mut sink, format!("{r}\n").as_bytes()).unwrap();
+    }
+    let _ = std::fs::remove_file(&progress);
     let secs = t0.elapsed().as_secs_f64();
     println!(
         "executed {} programs x 2 translations x {seeds} seeds in {secs:.2} s ({:.2} programs/s)",
@@ -492,6 +572,7 @@ fn main() {
         "report" => report(&a),
         "world" => world_cmd(&a),
         "mkcs" => mkcs(&a),
+        "views" => views_cmd(&a),
         _ => die("translate | exec | report | world | mkcs"),
     }
 }
