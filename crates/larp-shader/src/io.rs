@@ -33,7 +33,7 @@
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{Exit, Inst, Program, Reg, Value, operand_reads};
+use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value, operand_reads};
 use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage};
 use crate::resource::Site;
 
@@ -487,7 +487,12 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 .map(move |(i, inst)| ((b, i), inst))
         })
         .filter(|(s, _)| !folded.contains(s))
-        .flat_map(|(_, inst)| inst.reads.iter().map(|r| r.1))
+        .flat_map(|(_, inst)| {
+            inst.reads
+                .iter()
+                .filter(|&&(reg, v)| !only_disabled_lanes_keep(p, &defs, inst, reg, v))
+                .map(|r| r.1)
+        })
         .collect();
     loop {
         let before = used.len();
@@ -511,6 +516,62 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         }
     }
     Ok(io)
+}
+
+/// Whether `inst`'s read of `v` in `reg` is only the old value a VGPR write
+/// keeps in the lanes EXEC disables (see [`crate::ir`]), and no lane can
+/// see it: `inst` overwrites the whole dword without taking it as an
+/// operand, under the same EXEC that `v` was written with. Register reuse
+/// after a first half then no longer reads as a use of it (which made every
+/// interpolation of the attribute read its vertices one by one).
+fn only_disabled_lanes_keep(
+    p: &Program,
+    defs: &std::collections::HashMap<Value, Site>,
+    inst: &Inst,
+    reg: Reg,
+    v: Value,
+) -> bool {
+    let exec = |i: &Inst| (i.read(Reg::S(EXEC)), i.read(Reg::S(EXEC + 1)));
+    matches!(reg, Reg::V(_))
+        && inst.write(reg).is_some()
+        && writes_whole_dwords(inst)
+        && !operand_reads(p, inst).contains(&reg)
+        && defs.get(&v).is_some_and(|&(b, i)| {
+            let def = &p.blocks[b].insts[i];
+            def.read(Reg::S(EXEC)).is_some() && exec(def) == exec(inst)
+        })
+}
+
+/// Whether each VGPR dword `inst` writes gets a whole new value in every
+/// lane EXEC enables. 16-bit results, d16 loads, SDWA destination selects
+/// and DPP (whose lanes without a source may keep the old value) keep part
+/// of the old one.
+fn writes_whole_dwords(inst: &Inst) -> bool {
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Valu(v) => {
+            if v.dpp.is_some() || v.sdwa.is_some_and(|s| s.dst_sel != 6) {
+                return false;
+            }
+            if name.starts_with("v_pk_") || name.starts_with("v_cvt_pk") {
+                return true;
+            }
+            if matches!(name, "v_interp_p1ll_f16" | "v_interp_p1lv_f16") {
+                return true;
+            }
+            // The first type in the name is the destination's.
+            name.split('_')
+                .find(|t| {
+                    t.len() >= 2
+                        && matches!(t.as_bytes()[0], b'f' | b'u' | b'i' | b'b')
+                        && t[1..].bytes().all(|c| c.is_ascii_digit())
+                })
+                .is_some_and(|t| matches!(&t[1..], "32" | "64"))
+        }
+        Fields::Vintrp { .. } => true,
+        Fields::Buffer { .. } | Fields::Ds { .. } => !name.contains("d16"),
+        _ => false,
+    }
 }
 
 /// The pixel input VGPRs that `addr` enables, with their meaning.
@@ -733,5 +794,70 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(&io.interps[..], [(_, Interp::Weighted { .. })]));
+    }
+
+    /// `v_interp_p1ll_f16 v2, v0, attr0.x`, `v_interp_p2_f16 v3, v1,
+    /// attr0.x, v2`, then `then` (which writes v2), exporting v3 and v2.
+    fn f16_pair_then(then: &[u32]) -> Vec<(Site, Interp)> {
+        let mut words = vec![
+            0xD742_0002,
+            0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+            0xD75A_0003,
+            0x040A_0200, // v_interp_p2_f16 v3, attr0.x, v1, v2
+        ];
+        words.extend_from_slice(then);
+        words.extend_from_slice(&[
+            0xF800_180F,
+            0x0202_0303, // exp mrt0, v3, v3, v2, v2 done vm
+            S_ENDPGM,
+        ]);
+        let input = PsInput {
+            fp16: true,
+            ..TEXCOORD
+        };
+        raise(&program(&words), &pixel(vec![input], 2))
+            .unwrap()
+            .interps
+    }
+
+    #[test]
+    fn a_first_half_overwritten_under_its_exec_still_interpolates() {
+        // v_mov_b32 v2, 0: the old v2 survives in no lane.
+        let interps = f16_pair_then(&[0x7E04_0280]);
+        assert!(matches!(&interps[..], [(_, Interp::Interpolated { .. })]));
+    }
+
+    #[test]
+    fn a_first_half_overwritten_under_a_narrower_exec_is_weighted() {
+        // v_cmpx_ne_u32 0, v4, then v_mov_b32 v2, 0: lanes the compare
+        // turns off keep the first half.
+        let interps = f16_pair_then(&[0x7DAA_0880, 0x7E04_0280]);
+        assert!(
+            interps
+                .iter()
+                .any(|(_, i)| matches!(i, Interp::Weighted { .. }))
+        );
+    }
+
+    #[test]
+    fn a_first_half_overwritten_by_a_16_bit_result_is_weighted() {
+        // v_cvt_f16_f32 v2, v5 keeps the first half's high 16 bits.
+        let interps = f16_pair_then(&[0x7E04_1505]);
+        assert!(
+            interps
+                .iter()
+                .any(|(_, i)| matches!(i, Interp::Weighted { .. }))
+        );
+    }
+
+    #[test]
+    fn a_first_half_read_by_its_overwrite_is_weighted() {
+        // v_add_f32 v2, v2, v4 reads the first half in every lane.
+        let interps = f16_pair_then(&[0x0604_0902]);
+        assert!(
+            interps
+                .iter()
+                .any(|(_, i)| matches!(i, Interp::Weighted { .. }))
+        );
     }
 }
