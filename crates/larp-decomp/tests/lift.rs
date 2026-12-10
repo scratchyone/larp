@@ -182,3 +182,14 @@ fn scalar_through_a_divergent_join_is_refused() {
     let r = lift(&LiftInput { program: &p, structured: &st, native: None, io: None, resources: None });
     assert!(matches!(r, Err(larp_decomp::lift::LiftError::Lanes(ref e)) if e.contains("divergent join")), "{:?}", r.err());
 }
+
+/// A scalar counted in a loop lanes leave at different iterations, read after the loop:
+/// the console's value is the wave's last iteration's, not each lane's own.
+#[test]
+fn scalar_out_of_a_divergent_loop_is_refused() {
+    let code: Vec<u8> = programs::SCALAR_OUT_OF_LOOP.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = larp_shader::ir::build(&code, false, 32).expect("ir::build");
+    let st = larp_shader::structure::structure(&p).expect("structure");
+    let r = lift(&LiftInput { program: &p, structured: &st, native: None, io: None, resources: None });
+    assert!(matches!(r, Err(larp_decomp::lift::LiftError::Lanes(ref e)) if e.contains("divergent loop")), "{:?}", r.err());
+}

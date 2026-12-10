@@ -47,6 +47,10 @@ fn one(c: &[u8]) -> Row {
             return row;
         }
     };
+    if std::env::var_os("LIFT_TIMES").is_some() {
+        eprintln!("structure {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+    let t = std::time::Instant::now();
     match lift(&LiftInput { program: &p, structured: &st, native: Some(&native), io: None, resources: None }) {
         Ok(l) => {
             row.ms = t.elapsed().as_secs_f64() * 1e3;
@@ -91,6 +95,11 @@ fn main() {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(c) = cs.get(i) else { break };
                     if i % every != 0 {
+                        continue;
+                    }
+                    if let Ok(only) = std::env::var("LIFT_ONLY")
+                        && !only.split(',').any(|x| x.parse::<usize>() == Ok(i))
+                    {
                         continue;
                     }
                     let t = std::time::Instant::now();

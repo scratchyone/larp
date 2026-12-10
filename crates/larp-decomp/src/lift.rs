@@ -116,6 +116,9 @@ pub fn lift(input: &LiftInput<'_>) -> Result<Lifted, LiftError> {
             })
             .collect(),
     };
+    if let Some(b) = scalar_out_of_divergent_loop(p, st) {
+        return Err(LiftError::Lanes(format!("b{b}: a scalar value out of a divergent loop")));
+    }
     l.entry_inputs();
     let (body, report) = structurize::structurize(&mut l, &cfg).map_err(|e| {
         if let Some(e) = e.strip_prefix("lanes: ") { LiftError::Lanes(e.to_string()) } else { LiftError::Unstructured(e) }
@@ -164,6 +167,8 @@ struct L<'a> {
     /// Values some instruction or phi reads as data (not as a lane mask).
     data_reads: HashSet<Value>,
     casts: HashMap<(V, Ty), V>,
+    /// Masks whose lane bit is being made ([`Self::mask_bit`]), against cycles.
+    in_mask: HashSet<Value>,
     /// The SDWA fields of the VALU instruction being lifted.
     sdwa: Option<larp_shader::gfx10::Sdwa>,
     /// Halves of dwords read in this block: (dword, high) → i16.
@@ -205,6 +210,7 @@ impl<'a> L<'a> {
             vectors: HashMap::new(),
             halves: HashMap::new(),
             sdwa: None,
+            in_mask: HashSet::new(),
             bools: HashMap::new(),
             consts: HashMap::new(),
             lane_id: None,
@@ -455,9 +461,14 @@ impl<'a> L<'a> {
         if let Some(&b) = self.lanebit.get(&v) {
             return Ok(b);
         }
-        if let Some(&b) = self.st.masks.get(&v) {
-            return self.boolean(b);
+        if let Some(&b) = self.st.masks.get(&v)
+            && self.in_mask.insert(v)
+        {
+            let r = self.boolean(b);
+            self.in_mask.remove(&v);
+            return r;
         }
+        // (a mask whose lane boolean is made of whole-quad tests of itself: its data)
         let lo = self.dword_as(v, Ty::I32)?;
         let hi = match self.st.highs.iter().find(|&(_, &l)| l == v) {
             Some((&h, _)) => self.dword_as(h, Ty::I32)?,
@@ -1053,30 +1064,21 @@ impl<'a> L<'a> {
                 }
                 match name {
                     "ds_swizzle_b32" => {
+                        // under a guard: inside `if (guard)`, so the lanes the swizzle sees
+                        // active are EXEC's
                         let x = self.src(inst, data.first().or(addr.as_ref()).ok_or("an operand")?, Ty::I32)?;
                         let old = self.old_dst(inst, dst.as_ref())?;
                         let pattern = u16::from(*offset0) | u16::from(*offset1) << 8;
-                        if guard.is_some() {
-                            return Err("a guarded cross-lane op");
-                        }
-                        let r = self.emit(Op::Lanes(LaneShuffle::Swizzle { pattern }), Ty::I32, vec![x, old]);
-                        self.write_op(inst, dst, r, None)
+                        self.effectful(inst, Op::Lanes(LaneShuffle::Swizzle { pattern }), vec![x, old], dst.as_ref(), guard)
                     }
                     "ds_permute_b32" | "ds_bpermute_b32" => {
-                        if guard.is_some() {
-                            return Err("a guarded cross-lane op");
-                        }
                         let a = self.src(inst, addr.as_ref().ok_or("an address")?, Ty::I32)?;
                         let x = self.src(inst, data.first().ok_or("data")?, Ty::I32)?;
                         let off = self.k32(u32::from(*offset0) | u32::from(*offset1) << 8);
                         let a = self.emit(Op::IAdd, Ty::I32, vec![a, off]);
                         let old = self.old_dst(inst, dst.as_ref())?;
-                        let r = self.emit(
-                            Op::Lanes(LaneShuffle::Permute { backward: name == "ds_bpermute_b32" }),
-                            Ty::I32,
-                            vec![x, a, old],
-                        );
-                        self.write_op(inst, dst, r, None)
+                        let op = Op::Lanes(LaneShuffle::Permute { backward: name == "ds_bpermute_b32" });
+                        self.effectful(inst, op, vec![x, a, old], dst.as_ref(), guard)
                     }
                     _ => {
                         let a = self.src(inst, addr.as_ref().ok_or("an address")?, Ty::I32)?;
@@ -1952,6 +1954,47 @@ impl<'a> L<'a> {
         }
     }
 
+    /// The VOP3-encoded 16-bit interpolations: `p1ll`/`p1lv` give an f32, `p2` an f16
+    /// into half of its VGPR (op_sel bit 3). The attribute operand names the input and its
+    /// half; the other sources are the barycentric and the first step's value.
+    fn interp16(&mut self, inst: &larp_shader::ir::Inst, name: &'static str, v: &Valu, guard: Option<V>) -> Result<(), Why> {
+        let mut attr = None;
+        let mut args = Vec::new();
+        for (k, op) in v.src.iter().enumerate() {
+            match *op {
+                Operand::Attr { index, chan, high } => attr = Some((index, chan, high)),
+                _ => args.push(self.fsrc(inst, v, k, Ty::F32)?),
+            }
+        }
+        let (index, chan, high) = attr.ok_or("an interpolation without an attribute")?;
+        let mode: &'static str = match (name, high) {
+            ("v_interp_p1ll_f16", false) => "p1ll_f16",
+            ("v_interp_p1ll_f16", true) => "p1ll_f16_hi",
+            ("v_interp_p1lv_f16", false) => "p1lv_f16",
+            ("v_interp_p1lv_f16", true) => "p1lv_f16_hi",
+            ("v_interp_p2_f16", false) => "p2_f16",
+            ("v_interp_p2_f16", true) => "p2_f16_hi",
+            _ => return Err("an interpolation op"),
+        };
+        if name == "v_interp_p2_f16" {
+            let mut r = self.emit(Op::Interp { attr: index, chan, mode }, Ty::F32, args);
+            if v.omod != 0 {
+                let k = self.kf32([1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod & 3)]);
+                r = self.emit(Op::FMul, Ty::F32, vec![r, k]);
+            }
+            if v.clamp {
+                r = self.emit(Op::Clamp, Ty::F32, vec![r]);
+            }
+            let h = self.emit(Op::FCvt { round: Round::Nearest }, Ty::F16, vec![r]);
+            return self.write_half(inst, v, h, guard);
+        }
+        if v.omod != 0 || v.clamp {
+            return Err("an output modifier on an interpolation");
+        }
+        let r = self.emit(Op::Interp { attr: index, chan, mode }, Ty::F32, args);
+        self.write_op(inst, &v.dst, r, guard)
+    }
+
     /// VOP3P: two 16-bit lanes; source halves by op_sel (low lane) and op_sel_hi (high
     /// lane), negation by neg_lo/neg_hi.
     fn packed(&mut self, inst: &larp_shader::ir::Inst, name: &'static str, v: &Valu, guard: Option<V>) -> Result<(), Why> {
@@ -1999,6 +2042,9 @@ impl<'a> L<'a> {
     }
 
     fn valu_inner(&mut self, inst: &larp_shader::ir::Inst, name: &'static str, v: &Valu, guard: Option<V>) -> Result<(), Why> {
+        if name.starts_with("v_interp_") {
+            return self.interp16(inst, name, v, guard);
+        }
         if v.omod != 0 && !(name.ends_with("_f32") || name.ends_with("_f64")) || v.omod != 0 && name.starts_with("v_cvt_pk") {
             return Err("an output modifier");
         }
@@ -2015,7 +2061,7 @@ impl<'a> L<'a> {
             return self.half(inst, name, v, guard);
         }
         if let Some(d) = v.dpp {
-            if name == "v_mov_b32" && v.neg == 0 && v.abs == 0 && guard.is_none() {
+            if name == "v_mov_b32" && v.neg == 0 && v.abs == 0 && !v.clamp {
                 let x = self.src_k(inst, &v.src, 0, Ty::I32)?;
                 let old = self.old_dst(inst, v.dst.as_ref())?;
                 let sh = match d {
@@ -2024,8 +2070,8 @@ impl<'a> L<'a> {
                     }
                     Dpp::Lanes { sel, fi } => LaneShuffle::Dpp8 { sel, fi },
                 };
-                let r = self.emit(Op::Lanes(sh), Ty::I32, vec![x, old]);
-                return self.write_op(inst, &v.dst, r, None);
+                // under a guard: inside `if (guard)`, so the active source lanes are EXEC's
+                return self.effectful(inst, Op::Lanes(sh), vec![x, old], v.dst.as_ref(), guard);
             }
             return Err("DPP");
         }
@@ -2625,6 +2671,95 @@ impl Emit for L<'_> {
         let d = self.f.new_value(Ty::I1, Uniformity::Varying);
         (Inst { op: Op::VarGet(v), ty: Ty::I1, dst: Some(d), args: Vec::new(), origin: Origin::NONE }, d)
     }
+}
+
+/// A scalar (wave) value made inside a loop that lanes leave at different iterations and
+/// read after it: on the console the wave computed it until the last lane left, a lane's
+/// own last iteration does not give it. Returns the loop's header.
+fn scalar_out_of_divergent_loop(p: &Program, st: &Structured) -> Option<usize> {
+    let n = p.blocks.len();
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            _ => vec![],
+        }
+    };
+    let mut preds = vec![Vec::new(); n];
+    for b in 0..n {
+        for s in succ(b) {
+            preds[s].push(b);
+        }
+    }
+    // back edges: to a block on the DFS stack
+    let mut state = vec![0u8; n];
+    let mut back = Vec::new();
+    let mut stack = vec![(0usize, 0usize)];
+    state[0] = 1;
+    while let Some(&mut (b, ref mut k)) = stack.last_mut() {
+        let ss = succ(b);
+        if *k < ss.len() {
+            let x = ss[*k];
+            *k += 1;
+            match state[x] {
+                0 => {
+                    state[x] = 1;
+                    stack.push((x, 0));
+                }
+                1 => back.push((b, x)),
+                _ => {}
+            }
+        } else {
+            state[b] = 2;
+            stack.pop();
+        }
+    }
+    let uniform = |b: Bool| st.bools.support(b).into_iter().all(|a| matches!(a, Atom::Uniform(_) | Atom::Constant(_)));
+    let scalar_reg = |r: Reg| !matches!(r, Reg::V(_)) && !is_exec(r);
+    for &(latch, h) in &back {
+        let mut body = vec![false; n];
+        body[h] = true;
+        let mut work = vec![latch];
+        while let Some(x) = work.pop() {
+            if std::mem::replace(&mut body[x], true) {
+                continue;
+            }
+            work.extend(preds[x].iter().copied());
+        }
+        let divergent = (0..n).filter(|&b| body[b]).any(|b| match st.exits[b] {
+            LaneExit::Branch { when, taken, not_taken } => {
+                (!body[taken] || !body[not_taken]) && !st.wide.contains(&b) && !uniform(when)
+            }
+            _ => false,
+        });
+        if !divergent {
+            continue;
+        }
+        let mut made = HashSet::new();
+        for b in (0..n).filter(|&b| body[b]) {
+            for ph in &p.blocks[b].phis {
+                if scalar_reg(ph.reg) {
+                    made.insert(ph.value);
+                }
+            }
+            for inst in &p.blocks[b].insts {
+                for &(r, v) in &inst.writes {
+                    if scalar_reg(r) && !st.masks.contains_key(&v) && !st.highs.contains_key(&v) {
+                        made.insert(v);
+                    }
+                }
+            }
+        }
+        for b in (0..n).filter(|&b| !body[b]) {
+            let blk = &p.blocks[b];
+            let phi_reads = blk.phis.iter().filter(|ph| !st.phi_masks.contains_key(&ph.value)).flat_map(|ph| ph.args.iter());
+            let inst_reads = blk.insts.iter().flat_map(|i| i.reads.iter().map(|r| &r.1));
+            if phi_reads.chain(inst_reads).any(|v| made.contains(v)) {
+                return Some(h);
+            }
+        }
+    }
+    None
 }
 
 /// Values read as data: by any instruction but the mask moves (which the lane form
