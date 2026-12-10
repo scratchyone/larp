@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{BuildMode, GraphicsState, HostPipeline};
+use crate::gpuprof::provenance::Change;
 
 /// Atomic mirror of `Pending::made` for lock-free `is_made` / `peek` fast paths.
 const MADE_NONE: u8 = 0;
@@ -234,6 +235,10 @@ impl Pending {
     fn set_made(&self, val: Option<Arc<HostPipeline>>) {
         let state = if val.is_some() { MADE_SOME } else { MADE_FAILED };
         let mut guard = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(new) = &val {
+            let change = if matches!(&*guard, Some(Some(_))) { Change::Swapped } else { Change::Created };
+            crate::gpuprof::provenance::came_live(change, new);
+        }
         *guard = Some(val);
         self.made_state.store(state, Ordering::Release);
         self.new_made_epoch();
@@ -250,6 +255,7 @@ impl Pending {
         let old = {
             let mut guard = self.made.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(&*guard, Some(Some(_))) {
+                crate::gpuprof::provenance::came_live(Change::Swapped, &val);
                 let old = guard.replace(Some(val)).flatten();
                 self.made_state.store(MADE_SOME, Ordering::Release);
                 self.new_made_epoch();
@@ -312,8 +318,12 @@ impl Pending {
     /// draws drop or, for a quad mask variant, are drawn whole), handing the
     /// one it replaces to the host's retirement (`super::hotreload::put_made_in`).
     pub(super) fn put_made(&self, val: Option<Arc<HostPipeline>>) {
-        if self.get_made().is_some() {
+        let live = self.get_made().is_some();
+        if live {
             super::library::note_let_go(1);
+        }
+        if let Some(new) = &val {
+            crate::gpuprof::provenance::came_live(if live { Change::Swapped } else { Change::Created }, new);
         }
         super::hotreload::put_made_in(&self.made, &self.made_state, (MADE_SOME, MADE_FAILED), val);
         self.new_made_epoch();
@@ -6180,6 +6190,10 @@ mod ready_cache_tests {
             card_name: OnceLock::new(),
             group_base: None,
             group_coarse: None,
+            provenance: crate::gpuprof::provenance::Provenance {
+                generation: crate::gpuprof::provenance::Generation::NewGen,
+                key: Arc::from("test"),
+            },
         })
     }
 
@@ -6198,6 +6212,37 @@ mod ready_cache_tests {
         let name = hp.name.to_string();
         cache.give_back(at, hp);
         Some(name)
+    }
+
+    #[test]
+    fn a_pipeline_made_or_swapped_in_is_written_down_for_the_capture_window() {
+        use crate::gpuprof::provenance::{Generation, changes_between};
+        let _ = crate::host::now_us();
+        std::thread::sleep(Duration::from_millis(2));
+        let from = crate::host::now_us();
+        let p = made("prov-made");
+        assert!(p.swap_made(host("prov-swapped")));
+        p.put_made(Some(host("prov-reloaded")));
+        let quiet = Arc::new(Pending::new(Vec::new(), None));
+        quiet.set_made(None);
+        let window = changes_between(from, crate::host::now_us());
+        let ours = |list: &[crate::gpuprof::provenance::Event]| {
+            list.iter()
+                .filter(|e| e.programs.starts_with("prov-"))
+                .map(|e| (e.programs.clone(), e.generation))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ours(&window.created), vec![("prov-made".to_owned(), Generation::NewGen)]);
+        assert_eq!(
+            ours(&window.swapped),
+            vec![
+                ("prov-swapped".to_owned(), Generation::NewGen),
+                ("prov-reloaded".to_owned(), Generation::NewGen)
+            ]
+        );
+        // Outside the window: nothing of ours.
+        let before = changes_between(0, from.saturating_sub(1));
+        assert!(ours(&before.created).is_empty() && ours(&before.swapped).is_empty());
     }
 
     #[test]
