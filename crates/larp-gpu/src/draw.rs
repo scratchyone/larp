@@ -11628,16 +11628,37 @@ mod command_bench {
     thread_local! {
         /// The stream recorded on this thread: fingerprint, calls.
         static STREAM: Cell<(u64, u64)> = const { Cell::new((0xcbf2_9ce4_8422_2325, 0)) };
+        /// Host calls on this thread by kind (the first word a call folds).
+        static KINDS: [Cell<u64>; 32] = const { [const { Cell::new(0) }; 32] };
     }
 
+    /// One host call: its kind and arguments into the fingerprint.
     fn fold(words: &[u64]) {
+        KINDS.with(|k| {
+            let c = &k[(words[0] as usize).min(31)];
+            c.set(c.get() + 1);
+        });
+        mix(words, 1);
+    }
+
+    /// More of the current call's arguments (array elements): folded, not
+    /// counted as a call.
+    fn fold_data(words: &[u64]) {
+        mix(words, 0);
+    }
+
+    fn mix(words: &[u64], calls: u64) {
         STREAM.with(|s| {
             let (mut h, n) = s.get();
             for &w in words {
                 h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
             }
-            s.set((h, n + 1));
+            s.set((h, n + calls));
         });
+    }
+
+    fn take_kinds() -> [u64; 32] {
+        KINDS.with(|k| std::array::from_fn(|i| k[i].replace(0)))
     }
 
     fn take_stream() -> (u64, u64) {
@@ -11713,7 +11734,7 @@ mod command_bench {
         fold(&[4, u64::from(n)]);
         for i in 0..n as usize {
             // SAFETY: `n` heaps.
-            fold(&[id_of(unsafe { *h.add(i) })]);
+            fold_data(&[id_of(unsafe { *h.add(i) })]);
         }
     }
     fn constants(kind: u64, param: u32, n: u32, data: *const c_void, offset: u32) {
@@ -11721,7 +11742,7 @@ mod command_bench {
         // SAFETY: `n` dwords.
         let words = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), n as usize) };
         for w in words {
-            fold(&[u64::from(*w)]);
+            fold_data(&[u64::from(*w)]);
         }
     }
     unsafe extern "system" fn graphics_constants(_: *mut c_void, p: u32, n: u32, d: *const c_void, o: u32) {
@@ -11761,7 +11782,7 @@ mod command_bench {
         for i in 0..n as usize {
             // SAFETY: `n` views (none when null).
             let v = unsafe { &*v.add(i) };
-            fold(&[v.BufferLocation, u64::from(v.SizeInBytes), u64::from(v.StrideInBytes)]);
+            fold_data(&[v.BufferLocation, u64::from(v.SizeInBytes), u64::from(v.StrideInBytes)]);
         }
     }
     unsafe extern "system" fn index_buffer(_: *mut c_void, v: *const D3D12_INDEX_BUFFER_VIEW) {
@@ -11777,7 +11798,7 @@ mod command_bench {
             // SAFETY: `n` viewports.
             let v = unsafe { &*v.add(i) };
             for f in [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth] {
-                fold(&[u64::from(f.to_bits())]);
+                fold_data(&[u64::from(f.to_bits())]);
             }
         }
     }
@@ -11786,7 +11807,7 @@ mod command_bench {
         for i in 0..n as usize {
             // SAFETY: `n` rectangles.
             let r = unsafe { &*r.add(i) };
-            fold(&[r.left as u64, r.top as u64, r.right as u64, r.bottom as u64]);
+            fold_data(&[r.left as u64, r.top as u64, r.right as u64, r.bottom as u64]);
         }
     }
     unsafe extern "system" fn blend_factor(_: *mut c_void, f: *const f32) {
@@ -11794,7 +11815,7 @@ mod command_bench {
         if !f.is_null() {
             for i in 0..4 {
                 // SAFETY: four floats.
-                fold(&[u64::from(unsafe { *f.add(i) }.to_bits())]);
+                fold_data(&[u64::from(unsafe { *f.add(i) }.to_bits())]);
             }
         }
     }
@@ -12162,6 +12183,36 @@ mod command_bench {
             println!("BENCH draws threads={threads}: {best:.1} ns/draw best, {median:.1} median; stream {fp:016x}, {calls} host calls");
             let (best, median, fp, calls) = measure(&w, threads, 0, 15, reps);
             println!("BENCH dispatches threads={threads}: {best:.1} ns/dispatch best, {median:.1} median; stream {fp:016x}, {calls} host calls");
+        }
+    }
+
+    /// The host calls one frame of the workload makes, by kind (the stubs'
+    /// numbering), per title draw and per dispatch.
+    #[test]
+    #[ignore = "benchmark"]
+    fn command_stream_host_calls() {
+        const NAMES: [&str; 32] = [
+            "?", "SetPipelineState", "SetGraphicsRootSignature", "SetComputeRootSignature", "SetDescriptorHeaps",
+            "SetGraphicsRoot32BitConstants", "SetComputeRoot32BitConstants", "SetGraphicsRoot32BitConstant",
+            "SetComputeRoot32BitConstant", "graphics root CBV", "graphics root SRV", "graphics root UAV", "compute root CBV",
+            "compute root SRV", "compute root UAV", "graphics table", "compute table", "DrawInstanced",
+            "DrawIndexedInstanced", "Dispatch", "IASetPrimitiveTopology", "IASetVertexBuffers", "IASetIndexBuffer",
+            "RSSetViewports", "RSSetScissorRects", "?", "OMSetBlendFactor", "OMSetStencilRef", "DispatchMesh", "?", "?",
+            "other",
+        ];
+        let w = workload(512, 128, 200);
+        for (draws, dispatches) in [(50, 0), (0, 15)] {
+            take_kinds();
+            for k in 0..w.lists.len() {
+                record(&w, k, draws, dispatches);
+            }
+            let kinds = take_kinds();
+            let per = (w.lists.len() * (draws + dispatches)) as f64;
+            let total: u64 = kinds.iter().sum();
+            println!("BENCH calls draws={draws} dispatches={dispatches}: {:.2} host calls per command", total as f64 / per);
+            for (i, n) in kinds.iter().enumerate().filter(|e| *e.1 > 0) {
+                println!("BENCH   {:<32} {:.3} per command", NAMES[i], *n as f64 / per);
+            }
         }
     }
 }
