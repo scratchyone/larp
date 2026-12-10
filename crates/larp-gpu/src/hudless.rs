@@ -117,7 +117,28 @@ struct Copied {
     /// For an HDR replay ([`hdr_replay`]): the title's linear scene texture
     /// (its address) whose copy the replay read; 0 for a plain copy.
     scene: usize,
+    /// The interface composite of the replay's frame was replayed over
+    /// black and white too ([`interface_replay`]): the interface's alpha
+    /// can be read for it ([`Taken::interface`]); set at submission.
+    interface: bool,
 }
+
+/// A frame's colour without the interface, as a present takes it
+/// ([`presented`]).
+pub(crate) struct Taken {
+    pub(crate) texture: ID3D12Resource,
+    /// With HDR10 output, where its frame's interface composite was replayed
+    /// over black and white ([`interface_replay`]): those two pictures, in
+    /// the linear scene's format and of its size (resting in
+    /// [`INTERFACE_REST`]). Where the composite blends the interface as
+    /// `out = colour + (1 - alpha) * under`, the second less the first is
+    /// `1 - alpha` (`crate::uicolour`).
+    pub(crate) interface: Option<[ID3D12Resource; 2]>,
+}
+
+/// The state our replays of the interface composite rest in.
+pub(crate) const INTERFACE_REST: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES =
+    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
 
 /// The copies recorded in lists not submitted yet, and those submitted and
 /// not presented yet, in submission order.
@@ -187,6 +208,12 @@ fn is_interface_composite(pipeline: &HostPipeline) -> bool {
 /// ([`HDR_DISPLAY_OUTPUT`]).
 pub(crate) fn is_hdr_display_output(pipeline: &HostPipeline) -> bool {
     draws_with(pipeline, HDR_DISPLAY_OUTPUT[0], HDR_DISPLAY_OUTPUT[1])
+}
+
+/// Whether `pipeline` is the title's HDR10 interface composite
+/// ([`HDR_INTERFACE_COMPOSITE`]).
+pub(crate) fn is_hdr_interface_composite(pipeline: &HostPipeline) -> bool {
+    draws_with(pipeline, HDR_INTERFACE_COMPOSITE[0], HDR_INTERFACE_COMPOSITE[1])
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
@@ -320,7 +347,7 @@ pub(crate) fn before_target_draw(
     list.hold(Box::new(host_texture));
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy, scene: 0 });
+    pending.push(Copied { id, target: shown, texture: copy, scene: 0, interface: false });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -579,12 +606,16 @@ pub(crate) fn submitted(id: u64, submission_fence: u64) {
                 slot.submitted_fence = slot.submitted_fence.max(submission_fence);
             }
         }
-        if copied.scene != 0 && !take_fresh(copied.scene) {
-            // The replay read a copy no list submitted before it made for
-            // this frame (its interface composite was not drawn, or not
-            // copied): it is no frame without the interface of this one.
-            HUD_COUNTS[HUD_HDR_UNPAIRED].fetch_add(1, Ordering::Relaxed);
-            return;
+        let mut copied = copied;
+        if copied.scene != 0 {
+            let Some(interface) = take_fresh(copied.scene) else {
+                // The replay read a copy no list submitted before it made for
+                // this frame (its interface composite was not drawn, or not
+                // copied): it is no frame without the interface of this one.
+                HUD_COUNTS[HUD_HDR_UNPAIRED].fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            copied.interface = interface;
         }
         let mut submitted = lock(&HUD_SUBMITTED);
         if submitted.len() >= 8 {
@@ -602,6 +633,9 @@ struct HdrScene {
     size: [u32; 2],
     format: i32,
     texture: ID3D12Resource,
+    /// The interface composite's replays over black and white
+    /// ([`interface_replay`]), made at the first.
+    interface: Option<[ID3D12Resource; 2]>,
 }
 
 static HDR_SCENES: Mutex<Vec<HdrScene>> = Mutex::new(Vec::new());
@@ -614,32 +648,35 @@ static HDR_FRESH: Mutex<Fresh> = Mutex::new(Fresh(Vec::new()));
 /// submitted display output that read them, in submission order: a replay
 /// pairs with a copy of its own frame exactly when its scene is here at
 /// its list's submission, whatever order the lists were recorded in.
-struct Fresh(Vec<usize>);
+struct Fresh(Vec<(usize, bool)>);
 
 impl Fresh {
-    /// A list that copied `scene` is submitted.
-    fn made(&mut self, scene: usize) {
-        if scene == 0 || self.0.contains(&scene) {
+    /// A list that copied `scene` is submitted; `interface`: it replayed
+    /// the interface composite over black and white too.
+    fn made(&mut self, scene: usize, interface: bool) {
+        if scene == 0 {
             return;
         }
+        self.0.retain(|&(s, _)| s != scene);
         if self.0.len() >= HDR_SCENES_KEPT {
             self.0.remove(0);
         }
-        self.0.push(scene);
+        self.0.push((scene, interface));
     }
 
     /// A list whose replay read `scene` is submitted: whether a copy made
-    /// for it since the last such list was submitted before it; used up.
-    fn take(&mut self, scene: usize) -> bool {
-        let had = self.0.iter().position(|&s| s == scene).map(|i| self.0.remove(i));
-        had.is_some()
+    /// for it since the last such list was submitted before it (and with
+    /// it, whether its interface composite was replayed); used up.
+    fn take(&mut self, scene: usize) -> Option<bool> {
+        let at = self.0.iter().position(|&(s, _)| s == scene)?;
+        Some(self.0.remove(at).1)
     }
 
     /// A list whose display output read `scene` is submitted (replayed or
     /// not): the copy made before it is this frame's, used up.
     fn read(&mut self, scene: usize) {
         if scene != 0 {
-            self.0.retain(|&s| s != scene);
+            self.0.retain(|&(s, _)| s != scene);
         }
     }
 }
@@ -681,7 +718,7 @@ fn hdr_scene(source: &ID3D12Resource, make: bool) -> Option<ID3D12Resource> {
     if scenes.len() >= HDR_SCENES_KEPT {
         scenes.remove(0);
     }
-    scenes.push(HdrScene { source: at, size, format, texture: texture.clone() });
+    scenes.push(HdrScene { source: at, size, format, texture: texture.clone(), interface: None });
     Some(texture)
 }
 
@@ -804,7 +841,13 @@ pub(crate) fn hdr_replayed(list: &HostList, replay: HdrReplay) {
     list.keep(&replay.scene);
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| replay.id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id: replay.id, target: replay.shown, texture: replay.output, scene: replay.source });
+    pending.push(Copied {
+        id: replay.id,
+        target: replay.shown,
+        texture: replay.output,
+        scene: replay.source,
+        interface: false,
+    });
     drop(pending);
     list.mark_hudless(replay.id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -822,8 +865,8 @@ pub(crate) fn hdr_replayed(list: &HostList, replay: HdrReplay) {
 /// scene texture whose copy it recorded ([`capture_hdr_scene`], 0: none),
 /// counts from here for the replays submitted after it; call before
 /// [`submitted`] of the list's copy.
-pub(crate) fn submitted_hdr_scene(made: usize) {
-    lock(&HDR_FRESH).made(made);
+pub(crate) fn submitted_hdr_scene(made: usize, interface: bool) {
+    lock(&HDR_FRESH).made(made, interface);
 }
 
 /// After [`submitted`] of a host list's copy: `read`, the scene texture
@@ -834,8 +877,54 @@ pub(crate) fn submitted_hdr_read(read: usize) {
 
 /// Whether a list submitted since the last display output that read
 /// `scene` copied it; used up.
-fn take_fresh(scene: usize) -> bool {
+fn take_fresh(scene: usize) -> Option<bool> {
     lock(&HDR_FRESH).take(scene)
+}
+
+/// After the title's HDR interface composite into its linear scene texture
+/// `target` in `list`, in front of which the list copied the scene
+/// ([`capture_hdr_scene`]): our two textures for the composite's replays
+/// over black and white, made at the first (the scene's size and format,
+/// as render targets, resting in [`INTERFACE_REST`]). None where the list
+/// copied no scene, or another, or already replayed the composite.
+pub(crate) fn interface_replay(list: &HostList, target: This) -> Option<[ID3D12Resource; 2]> {
+    let texture = crate::resource::host_resource(target)?;
+    let at = texture.as_raw() as usize;
+    if list.hdr_scene() != at || list.hdr_interface() {
+        return None;
+    }
+    // SAFETY: a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    let size = [desc.Width as u32, desc.Height];
+    let mut scenes = lock(&HDR_SCENES);
+    let scene = scenes.iter_mut().find(|k| k.source == at && k.size == size && k.format == desc.Format.0)?;
+    if scene.interface.is_none() {
+        let mut ours = desc;
+        ours.MipLevels = 1;
+        ours.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        ours.Alignment = 0;
+        let made = [crate::dlssfg::texture(&ours, INTERFACE_REST)?, crate::dlssfg::texture(&ours, INTERFACE_REST)?];
+        scene.interface = Some(made);
+    }
+    scene.interface.clone()
+}
+
+/// The replays of [`interface_replay`] are recorded into `list`.
+pub(crate) fn interface_replayed(list: &HostList, replays: &[ID3D12Resource; 2]) {
+    replays.iter().for_each(|r| list.keep(r));
+    list.mark_hdr_interface();
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if !ONCE.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            "frame generation: the title's HDR interface composite is replayed over black and white for the \
+             interface's colour and alpha (first time)"
+        );
+    }
+}
+
+/// The interface composite's replays kept for scene texture `scene`.
+fn interface_of(scene: usize) -> Option<[ID3D12Resource; 2]> {
+    lock(&HDR_SCENES).iter().find(|k| k.source == scene).and_then(|k| k.interface.clone())
 }
 
 /// At a present of host texture `shown`: it is one the title presents
@@ -843,7 +932,7 @@ fn take_fresh(scene: usize) -> bool {
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Taken> {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
@@ -864,7 +953,7 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         *report = Some(now);
         drop(report);
         let take = |n: usize| HUD_COUNTS[n].swap(0, Ordering::Relaxed);
-        tracing::debug!(
+        tracing::info!(
             copies = take(HUD_COPIES),
             tagged = take(HUD_TAGGED),
             missing = take(HUD_MISSING),
@@ -880,7 +969,10 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| c.texture)
+    first.map(|c| Taken {
+        interface: c.interface.then(|| interface_of(c.scene)).flatten(),
+        texture: c.texture,
+    })
 }
 
 #[cfg(test)]
@@ -912,9 +1004,9 @@ mod hdr_tests {
     /// composite's copy, then the one with the display output's replay.
     fn frame(fresh: &mut Fresh, copied: bool) -> bool {
         if copied {
-            fresh.made(SCENE);
+            fresh.made(SCENE, false);
         }
-        let paired = fresh.take(SCENE);
+        let paired = fresh.take(SCENE).is_some();
         fresh.read(SCENE);
         paired
     }
@@ -939,7 +1031,7 @@ mod hdr_tests {
     #[test]
     fn a_display_output_not_replayed_uses_up_its_frames_copy() {
         let mut fresh = Fresh(Vec::new());
-        fresh.made(SCENE);
+        fresh.made(SCENE, false);
         // No free ring texture: the output was not replayed, but read.
         fresh.read(SCENE);
         assert!(!frame(&mut fresh, false));
@@ -950,26 +1042,40 @@ mod hdr_tests {
         // The replay's list was recorded first (on another thread), the
         // copy's list after it; they are submitted copy first.
         let mut fresh = Fresh(Vec::new());
-        fresh.made(SCENE);
-        assert!(fresh.take(SCENE));
+        fresh.made(SCENE, false);
+        assert!(fresh.take(SCENE).is_some());
         // Submitted the other way round, the replay is not paired.
         let mut fresh = Fresh(Vec::new());
-        assert!(!fresh.take(SCENE));
+        assert!(fresh.take(SCENE).is_none());
         fresh.read(SCENE);
-        fresh.made(SCENE);
+        fresh.made(SCENE, false);
         assert!(!fresh.0.is_empty());
     }
 
     #[test]
     fn scene_textures_are_paired_apart() {
         let mut fresh = Fresh(Vec::new());
-        fresh.made(OTHER);
-        assert!(!fresh.take(SCENE));
-        fresh.made(SCENE);
-        assert!(fresh.take(SCENE));
-        assert!(fresh.take(OTHER));
-        fresh.made(0);
+        fresh.made(OTHER, false);
+        assert!(fresh.take(SCENE).is_none());
+        fresh.made(SCENE, false);
+        assert!(fresh.take(SCENE).is_some());
+        assert!(fresh.take(OTHER).is_some());
+        fresh.made(0, false);
         assert!(fresh.0.is_empty());
+    }
+
+    #[test]
+    fn a_replay_knows_whether_its_frames_interface_was_replayed() {
+        let mut fresh = Fresh(Vec::new());
+        fresh.made(SCENE, true);
+        assert_eq!(fresh.take(SCENE), Some(true));
+        fresh.made(SCENE, false);
+        assert_eq!(fresh.take(SCENE), Some(false));
+        // A later copy of the same scene stands for the frame, as it is.
+        fresh.made(SCENE, true);
+        fresh.made(SCENE, false);
+        assert_eq!(fresh.take(SCENE), Some(false));
+        assert_eq!(fresh.take(SCENE), None);
     }
 
     #[test]

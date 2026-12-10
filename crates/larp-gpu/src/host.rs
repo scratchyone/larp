@@ -3846,6 +3846,9 @@ pub(crate) struct HostList {
     /// its submission.
     hdr_scene: std::sync::atomic::AtomicUsize,
     hdr_read: std::sync::atomic::AtomicUsize,
+    /// It replayed the HDR interface composite over black and white after
+    /// its copy (`crate::hudless::interface_replay`); taken at submission.
+    hdr_interface: std::sync::atomic::AtomicBool,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -8726,6 +8729,7 @@ impl Host {
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 hdr_scene: std::sync::atomic::AtomicUsize::new(0),
                 hdr_read: std::sync::atomic::AtomicUsize::new(0),
+                hdr_interface: std::sync::atomic::AtomicBool::new(false),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
@@ -12666,7 +12670,10 @@ impl Host {
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
-                crate::hudless::submitted_hdr_scene(list.hdr_scene.swap(0, Ordering::Relaxed));
+                crate::hudless::submitted_hdr_scene(
+                    list.hdr_scene.swap(0, Ordering::Relaxed),
+                    list.hdr_interface.swap(false, Ordering::Relaxed),
+                );
                 crate::hudless::submitted(list.take_hudless(), this_submission);
                 crate::hudless::submitted_hdr_read(list.hdr_read.swap(0, Ordering::Relaxed));
             }
@@ -13650,6 +13657,7 @@ impl HostList {
         self.hudless.store(0, Ordering::Relaxed);
         self.hdr_scene.store(0, Ordering::Relaxed);
         self.hdr_read.store(0, Ordering::Relaxed);
+        self.hdr_interface.store(false, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
@@ -14325,6 +14333,17 @@ impl HostList {
     /// The linear HDR scene texture the list's display output read, if any.
     pub(crate) fn hdr_read(&self) -> usize {
         self.hdr_read.load(Ordering::Relaxed)
+    }
+
+    /// The list replayed the HDR interface composite over black and white
+    /// (`crate::hudless::interface_replay`).
+    pub(crate) fn mark_hdr_interface(&self) {
+        self.hdr_interface.store(true, Ordering::Relaxed);
+    }
+
+    /// As [`HostList::mark_hdr_interface`].
+    pub(crate) fn hdr_interface(&self) -> bool {
+        self.hdr_interface.load(Ordering::Relaxed)
     }
 
     /// Marks this host list as title-owned so `Host::submit` may skip it when untouched.
@@ -19182,7 +19201,7 @@ impl Host {
                 scene.color_space,
                 color_space,
                 read_now || !copy_compatible,
-                hudless.clone(),
+                hudless.as_ref().map(|taken| taken.texture.clone()),
             )
         {
             p.meter.frame(p.hwnd);
@@ -19296,7 +19315,7 @@ impl Host {
             // placement, exposure and encoding as the composed back buffer.
             let sl_hudless = if streamline && (!over.is_empty() || hudless.is_some()) {
                 let separate = hudless.as_ref().filter(|_| over.is_empty())
-                    .map(|bare| (bare, D3D12_RESOURCE_STATE_COPY_DEST));
+                    .map(|taken| (&taken.texture, D3D12_RESOURCE_STATE_COPY_DEST));
                 let (bare, source_state) = separate.unwrap_or((texture, D3D12_RESOURCE_STATE_COMMON));
                 let (to_read, from_read) = if separate.is_none() {
                     crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE)
@@ -19320,6 +19339,22 @@ impl Host {
                 made.map(|texture| (texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32))
             } else {
                 None
+            };
+            // With HDR10 output, the interface's colour and alpha (DLSS-G's
+            // `UIColorAndAlpha`) from the frame's interface composite replayed
+            // over black and white (`crate::uicolour`): with the colour
+            // without it, DLSS-G moves the scene and puts the interface back
+            // unmoved (user interface recomposition). Only where the picture
+            // is the back buffer as it is (`whole`), as the replays are of it.
+            let sl_interface = match (&sl_hudless, hudless.as_ref().and_then(|taken| taken.interface.as_ref())) {
+                (Some((bare, _)), Some(replays)) if streamline && whole => {
+                    let (to_read, from_read) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
+                    crate::barriers::record_textures(list, &to_read);
+                    let made = hudless_output.interface(self, list, [width, height], texture, bare, replays);
+                    crate::barriers::record_textures(list, &from_read);
+                    made.map(|texture| (texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32))
+                }
+                _ => None,
             };
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
@@ -19352,7 +19387,9 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    let sl_ui = if color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                    let sl_ui = if sl_interface.is_some() {
+                        sl_interface
+                    } else if color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
                         && over.len() == 1
                         && (over[0].2, over[0].3) == (width, height)
                         && over[0].4.placement.is_whole(u64::from(over[0].2), over[0].3)
@@ -22044,6 +22081,7 @@ pub(crate) mod pix_test_support {
             last_globals: Mutex::default(),
             hdr_scene: std::sync::atomic::AtomicUsize::new(0),
             hdr_read: std::sync::atomic::AtomicUsize::new(0),
+            hdr_interface: std::sync::atomic::AtomicBool::new(false),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),

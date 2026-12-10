@@ -834,6 +834,9 @@ struct State {
     dynamic_offered: bool,
     /// Whether `enable_user_interface_recomposition` was set on the last options call.
     ui_recomp: bool,
+    /// Presents in a row without both the colour without the interface and
+    /// the interface tagged, while recomposition is on ([`keep_recomposing`]).
+    ui_missing: u32,
     /// Back-buffer size given on the last `slDLSSGSetOptions` call.
     color_size: [u32; 2],
     /// The input copies tagged last: kept until a later present.
@@ -926,6 +929,8 @@ fn dynamic_target() -> f32 {
 pub(crate) struct Hudless {
     composer: Option<crate::planes::Composer>,
     output: Option<([u32; 2], DXGI_FORMAT, ID3D12Resource)>,
+    /// The interface's colour and alpha ([`Hudless::interface`]).
+    interface: Option<([u32; 2], ID3D12Resource)>,
 }
 
 impl Hudless {
@@ -997,6 +1002,74 @@ impl Hudless {
             )]);
         }
         recorded.then(|| texture.clone())
+    }
+
+    /// The interface's colour and alpha of the frame (DLSS-G's
+    /// `UIColorAndAlpha`, `crate::uicolour`), of the back buffer's `size`:
+    /// from `shown` (the frame as shown, which is the back buffer, in a
+    /// layout a shader reads), `bare` (this slot's output of
+    /// [`Hudless::record`]) and `replays` (the interface composite over
+    /// black and over white). Recorded on `list`; the output rests in
+    /// NON_PIXEL_SHADER_RESOURCE after it. None where it is not made.
+    pub(crate) fn interface(
+        &mut self,
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        size: [u32; 2],
+        shown: &ID3D12Resource,
+        bare: &ID3D12Resource,
+        replays: &[ID3D12Resource; 2],
+    ) -> Option<ID3D12Resource> {
+        if self.interface.as_ref().is_none_or(|(made, _)| *made != size) {
+            let mut texture = None;
+            // SAFETY: a new texture owned by this completed list slot.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: u64::from(size[0]),
+                        Height: size[1],
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: crate::uicolour::FORMAT,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    None,
+                    &mut texture,
+                )
+            }
+            .inspect_err(|error| once!(warn, %error, "Streamline: could not allocate the interface's colour and alpha"))
+            .ok()?;
+            let texture = texture?;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &texture);
+            self.interface = Some((size, texture));
+        }
+        let (_, output) = self.interface.as_ref()?;
+        // SAFETY: an open list; the output rests in NON_PIXEL_SHADER_RESOURCE
+        // (as made, or as its previous recording left it).
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(
+                output,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        let recorded = crate::uicolour::record(list, size, shown, bare, replays, output);
+        // SAFETY: as above; back to its resting state either way.
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(
+                output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+        }
+        recorded.then(|| output.clone())
     }
 }
 
@@ -1129,10 +1202,26 @@ pub(crate) fn before_present(
             state.kept.remove(0);
         }
     }
-    switch(functions, state, tagged, wanted, size, has_hudless && has_ui);
+    let both = has_hudless && has_ui;
+    state.ui_missing = if both || !state.ui_recomp { 0 } else { state.ui_missing.saturating_add(1) };
+    let recompose = keep_recomposing(both, state.ui_recomp, state.ui_missing);
+    switch(functions, state, tagged, wanted, size, recompose);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
+}
+
+/// Presents in a row without the interface tagged after which user
+/// interface recomposition is turned off again: a frame now and then
+/// without it (its copy not paired, a menu) does not set DLSS-G's options
+/// back and forth.
+const UI_RECOMP_GRACE: u32 = 120;
+
+/// Whether DLSS-G recomposes the interface for this present: `both` the
+/// colour without the interface and the interface are tagged; `on` it
+/// recomposes now; `missing` presents in a row without them since.
+fn keep_recomposing(both: bool, on: bool, missing: u32) -> bool {
+    both || (on && missing < UI_RECOMP_GRACE)
 }
 
 fn switch(
@@ -1473,6 +1562,15 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recomposition_outlasts_a_few_frames_without_the_interface() {
+        assert!(keep_recomposing(true, false, 0));
+        assert!(!keep_recomposing(false, false, 0));
+        assert!(keep_recomposing(false, true, 1));
+        assert!(keep_recomposing(false, true, UI_RECOMP_GRACE - 1));
+        assert!(!keep_recomposing(false, true, UI_RECOMP_GRACE));
+    }
 
     #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {
