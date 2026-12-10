@@ -539,6 +539,8 @@ pub(crate) fn send(host: &crate::host::Host) {
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
     if !unmaps.is_empty() {
+        // `LARP_INCR`: unmapped chunks lose what the card wrote there.
+        crate::incr::untracked(None);
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
     if !maps.is_empty() {

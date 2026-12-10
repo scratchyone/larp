@@ -3962,7 +3962,13 @@ impl State {
                 Root::View(at, size) => m.words([3, *at, *size]),
             };
         }
-        let view = |m: Mix, v: &View, outputs: &mut Vec<This>| -> Mix {
+        // A texture the registry hosts (`crate::texevents`, `crate::mips`):
+        // its host texture's levels arrive and change on their own
+        // schedule, apart from any write of title memory, so no version
+        // names what the card holds of it. Not keyed (not skipped).
+        let mut hosted = false;
+        let mut view = |m: Mix, v: &View, outputs: &mut Vec<This>| -> Mix {
+            hosted |= crate::texevents::takes(v);
             if let View::Unordered(r, _, _) = v
                 && crate::resource::buffer_bytes(*r as This).is_none()
             {
@@ -4014,6 +4020,9 @@ impl State {
                     }
                 }
             }
+        }
+        if hosted {
+            return (0, outputs);
         }
         (m.done(), outputs)
     }
