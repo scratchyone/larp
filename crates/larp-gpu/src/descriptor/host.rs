@@ -2635,6 +2635,36 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     ))
 }
 
+/// The console buffer descriptor (V#) of buffer view `view`, as the
+/// console's runtime writes it into the view's slot: for the Vulkan bridge
+/// (`crate::vk_compute`), whose programs read slots as the hardware does.
+/// `None` for views that are no buffer's and for what a V# cannot say.
+pub(crate) fn buffer_vsharp(view: &View) -> Option<larp_vk_bridge::BufferDesc> {
+    if let View::Constant(address, size) = view {
+        return Some(larp_vk_bridge::BufferDesc::raw(*address, *size));
+    }
+    let (address, _) = buffer_range(view)?;
+    let (unordered, words): (bool, &[u32]) = match view {
+        View::Shader(_, Some(w)) => (false, w),
+        View::Unordered(_, _, Some(w)) => (true, w),
+        View::Placed(unordered, resource, d) if resource[0] == 1 => (*unordered, &d[..10]),
+        _ => return None,
+    };
+    let words: &[u32; 10] = words.try_into().ok()?;
+    let (count, structure, raw, format) = if unordered {
+        let desc = uav_desc(words);
+        // SAFETY: a buffer view's union member.
+        let b = unsafe { desc.Anonymous.Buffer };
+        (u64::from(b.NumElements), b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32)
+    } else {
+        let desc = srv_desc(words);
+        // SAFETY: a buffer view's union member.
+        let b = unsafe { desc.Anonymous.Buffer };
+        (u64::from(b.NumElements), b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32)
+    };
+    larp_vk_bridge::vsharp::of_view(address, count, structure, raw, format)
+}
+
 /// The title memory the host slot of buffer view `view` is made on
 /// (address, bytes): the whole buffer the view is of, which is what
 /// [`make`] finds the host copy by. [`buffer_range`] is the part of it the

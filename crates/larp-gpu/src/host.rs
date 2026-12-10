@@ -3434,6 +3434,9 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        if larp_vk_bridge::enabled() {
+            crate::vk_compute::open(&device, o1.WaveLaneCountMax);
+        }
         let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
         if device
             .CheckFeatureSupport(
@@ -5324,6 +5327,10 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
+    /// The list ends at a dispatch the Vulkan bridge runs
+    /// (`crate::vk_compute`, `LARP_OPT_VK_COMPUTE`): its submission ends a
+    /// group behind it and hands the queue's work to Vulkan there.
+    vulkan: Option<crate::vk_compute::Run>,
 }
 
 /// Batched handle for deferring multiple buffer refreshes / owned holds under one
@@ -5440,6 +5447,7 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
+            vulkan,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -5470,6 +5478,7 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+        *vulkan = None;
     }
 }
 
@@ -11864,6 +11873,7 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
+        vulkan_at: &[(usize, crate::vk_compute::Run)],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
@@ -11871,6 +11881,11 @@ impl Host {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            // A dispatch on Vulkan behind the group: the queue signals the
+            // shared fence, Vulkan runs and signals, the queue waits.
+            for (_, run) in vulkan_at.iter().filter(|(at, _)| *at == end) {
+                crate::vk_compute::run(&self.queues[queue], run);
+            }
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -12847,6 +12862,9 @@ impl Host {
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        // Places in `lists` behind which a dispatch runs on Vulkan
+        // (`crate::vk_compute`), in order.
+        let mut vulkan_at: Vec<(usize, crate::vk_compute::Run)> = Vec::new();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -12914,6 +12932,11 @@ impl Host {
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 lists.push(list.list.cast().ok());
+                if larp_vk_bridge::enabled()
+                    && let Some(run) = list.vulkan()
+                {
+                    vulkan_at.push((lists.len(), run));
+                }
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted_hdr_scene(
@@ -12928,7 +12951,10 @@ impl Host {
             // wait for ends a group: the fence is signalled behind it, and
             // the write counts from there, not from the end of the flight.
             groups_of.push(ends.len());
-            if late && list.ends_at_write() {
+            // A list that ends at a dispatch on Vulkan ends a group too: the
+            // queue hands over to Vulkan behind it ([`Host::send_groups`]).
+            let to_vulkan = vulkan_at.last().is_some_and(|&(at, _)| at == lists.len());
+            if (late && list.ends_at_write()) || to_vulkan {
                 ends.push(lists.len());
             }
         }
@@ -13122,7 +13148,7 @@ impl Host {
                 // start earlier ([`late_met`]); with nothing of its in the
                 // air the submission is one call and one signal, and each
                 // write counts from the flight's fence.
-                if merge_groups(
+                if vulkan_at.is_empty() && merge_groups(
                     crate::perf_flags::opt_merge_groups(),
                     ends.len(),
                     || self.has_flights(crate::queues::other(queue), 0),
@@ -13134,7 +13160,7 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(&mut submitted, queue, &lists, &ends, &vulkan_at)
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -15033,6 +15059,17 @@ impl HostList {
     /// Whether [`HostList::end_at_write`] was said since the list's reset.
     pub(crate) fn ends_at_write(&self) -> bool {
         self.deferred().ends_at_write
+    }
+
+    /// The list ends at a dispatch the Vulkan bridge runs (`crate::list`'s
+    /// cut there, `crate::vk_compute`).
+    pub(crate) fn end_at_vulkan(&self, run: crate::vk_compute::Run) {
+        self.deferred().vulkan = Some(run);
+    }
+
+    /// The dispatch [`HostList::end_at_vulkan`] gave the list since its reset.
+    pub(crate) fn vulkan(&self) -> Option<crate::vk_compute::Run> {
+        self.deferred().vulkan.clone()
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is

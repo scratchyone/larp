@@ -865,6 +865,48 @@ fn end_at_write_with(
     write(WRITE_ENDED);
 }
 
+/// A dispatch the Vulkan bridge runs (`crate::vk_compute`,
+/// `LARP_OPT_VK_COMPUTE`), its binds and its copies into the window already
+/// recorded into list `this`: as at a bottom-of-pipe write ([`end_at_write`]),
+/// the host list so far is closed and kept as a part of its own, which the
+/// submission ends a group behind and hands to Vulkan there
+/// (`crate::host::Host::send_groups`); the title's calls record into a new
+/// host list from here on, which takes what the title set so far and first
+/// copies what the dispatch wrote back into the host copies. Without a new
+/// host list the dispatch runs on D3D12 where it was recorded.
+fn end_at_vulkan(this: This, cut: crate::vk_compute::Cut) {
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    let Some(fresh) = fresh_list(list.kind) else {
+        crate::vk_compute::stays_here(current, &cut);
+        return;
+    };
+    list.state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .flush_kept(current);
+    let open = crate::query::hand_over(current);
+    current.end_at_vulkan(cut.run.clone());
+    current.close();
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    if let Some(host) = list.host.as_ref() {
+        cut.record_back(host);
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+        crate::query::take_over(host, open);
+        replay_open_pix_if(list, host, crate::pix::forward_enabled());
+    }
+}
+
 /// Whether title list `list` recorded a wait for a memory value: then a
 /// submission gives it to its queue part by part ([`detach_parts`]).
 fn waits_in(list: &List) -> bool {
@@ -2736,14 +2778,17 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::split_at_dispatch(this);
         let _zone = larp_tracy::zone_fine!("list: dispatch");
-        super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        dispatch_x(this, x, y, z, false);
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::split_at_dispatch(this);
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        let mut cut = None;
+        with_state(this, |list, s| cut = s.dispatch(list, x, y, z, threads));
+        if let Some(cut) = cut {
+            super::end_at_vulkan(this, cut);
+        }
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.

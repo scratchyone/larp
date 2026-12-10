@@ -94,6 +94,7 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod uicolour;
+mod vk_compute;
 mod host;
 /// The session's `PowerRequestDisplayRequired` request, kept on for a
 /// running title ([`power::acquire`]).
