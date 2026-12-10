@@ -11998,6 +11998,9 @@ mod command_bench {
     thread_local! {
         /// The stream recorded on this thread: fingerprint, calls.
         static STREAM: Cell<(u64, u64)> = const { Cell::new((0xcbf2_9ce4_8422_2325, 0)) };
+        /// What [`record`] leaves out (the breakdown): 0 nothing, 1 the
+        /// draws, 2 every call into the state.
+        static PART: Cell<u8> = const { Cell::new(0) };
         /// Host calls on this thread by kind (the first word a call folds).
         static KINDS: [Cell<u64>; 32] = const { [const { Cell::new(0) }; 32] };
     }
@@ -12359,7 +12362,15 @@ mod command_bench {
     /// host list.
     fn record(w: &Workload, k: usize, draws: usize, dispatches: usize) -> (u64, u64) {
         let (list, state) = &w.lists[k];
-        let with = |f: &mut dyn FnMut(&mut State)| f(&mut state.lock());
+        // (`PART`: 1 leaves out the draws, 2 every call into the state.)
+        let part = PART.with(Cell::get);
+        let with = |f: &mut dyn FnMut(&mut State)| {
+            if part < 2 {
+                f(&mut state.lock());
+            } else {
+                drop(std::hint::black_box(state.lock()));
+            }
+        };
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (k as u64 + 1).wrapping_mul(0xd1b5_4a32_d192_ed03));
         take_stream();
         crate::host::pix_test_support::reopen_for_bench(list);
@@ -12403,7 +12414,9 @@ mod command_bench {
             let cbv = 0x2_0000_0000 + rng.below(1 << 20) * 256;
             with(&mut |s| s.set_view(false, 1, cbv, 256));
             let vertices = 3 * (1 + rng.below(2000) as u32);
-            with(&mut |s| s.draw(list, vertices, 1, 0, 0));
+            if part == 0 {
+                with(&mut |s| s.draw(list, vertices, 1, 0, 0));
+            }
         }
         with(&mut |s| s.flush_batch(list, crate::draw::Why::Close));
         with(&mut |s| s.stream_close());
@@ -12581,6 +12594,26 @@ mod command_bench {
         // And again with the runs warm across recordings of the same lists.
         let (again, _) = fast(true);
         assert_eq!(general, again);
+    }
+
+    /// Where a draw's time goes, one thread, draws only: the harness alone
+    /// (its lock and numbers), the title's state calls without the draws,
+    /// everything, and everything with compiled binds.
+    #[test]
+    #[ignore = "benchmark"]
+    fn command_stream_breakdown() {
+        let w = workload(512, 128, 200);
+        let reps = std::env::var("LARP_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        for round in 0..3 {
+            for (name, part, jit) in [("harness", 2, false), ("state calls", 1, false), ("all", 0, false), ("all, compiled binds", 0, true)] {
+                PART.with(|p| p.set(part));
+                super::JIT_TEST.with(|j| j.set(Some(jit)));
+                let (best, median, fp, calls) = measure(&w, 1, 50, 0, reps);
+                println!("BENCH breakdown round {round} {name}: {best:.1} ns/draw best, {median:.1} median; stream {fp:016x}, {calls} host calls");
+            }
+        }
+        PART.with(|p| p.set(0));
+        super::JIT_TEST.with(|j| j.set(None));
     }
 
     /// With `LARP_CMDSTREAM=<dir> LARP_CMDSTREAM_START=0
