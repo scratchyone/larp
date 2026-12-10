@@ -129,12 +129,7 @@ fn main() {
                             k.dead_min
                         );
                         if zeros {
-                            let mut v = Values::default();
-                            for slot in 0..64u8 {
-                                for entry in 0..64u32 {
-                                    v.views.insert((slot, entry), vec![0u8; 65536]);
-                                }
-                            }
+                            let v = Values { fill: Some(0), ..Values::default() };
                             let (r, g) = spec::with_values(v, || counted(c));
                             match r {
                                 Ok((_, _, z, _)) => l += &format!(",{},{}", row(&z), g.len()),
