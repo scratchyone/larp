@@ -1375,6 +1375,23 @@ mod gpu {
             }
             assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         }
+        /// HOME-3111. `v_fma_mixlo_f16` rounds once, to f16. The lowering takes an f32
+        /// FMad and then rounds that to f16 (`f16_narrow`): two roundings. With f16 sources the
+        /// product is exact, and the f32 sum can land on an f16 halfway point that the exact
+        /// sum is above. 1.03125 * (993/1024 * 2^-11) + 1.0 = 1 + 2^-11 + 2^-26: the f32 sum
+        /// is 1 + 2^-11, a tie that rounds to even (0x3C00); the f16 answer is 0x3C01.
+        #[test]
+        #[ignore = "HOME-3111 repro: fma_mix to f16 rounds twice"]
+        fn fma_mixlo_f16_rounds_once() {
+            // v_fma_mixlo_f16 v0, v1, v2, v3 op_sel_hi:[1,1,1] (each source the low f16 half)
+            let mix: [u32; 2] = [
+                0xCC00_0000 | 0x21 << 16 | 1 << 14,
+                3 << 27 | (256 + 3) << 18 | (256 + 2) << 9 | (256 + 1),
+            ];
+            for (backend, got) in eval_shader(0, &mix, &[[0x3C20, 0x0FC2, 0x3C00, 0]]) {
+                assert_eq!(got[0] & 0xFFFF, 0x3C01, "{backend}: got {:#06x}", got[0] & 0xFFFF);
+            }
+        }
     }
 
     const VCC_LO: u32 = 106;
