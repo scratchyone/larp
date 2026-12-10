@@ -301,6 +301,27 @@ impl Graph {
         let only_b: Vec<String> = sb.difference(&sa).map(name).collect();
         format!(" (vars {} vs {}; only ref [{}] only cand [{}])", sa.len(), sb.len(), only_a.join(" "), only_b.join(" "))
     }
+    /// A bitcast to `ty`: of a multiplexer, the multiplexer of the bitcasts;
+    /// of a bitcast from `ty`, the value itself (bits kept both ways).
+    fn bitcast(&mut self, a: u32, ty: u32) -> Result<u32, String> {
+        match self.defs[a as usize].clone() {
+            Key::Mux(es) => {
+                let mut out = Vec::with_capacity(es.len());
+                for (v, gd) in es {
+                    out.push((gd, self.bitcast(v, ty)?));
+                }
+                self.mux(out)
+            }
+            Key::Op(o, _, xs) if o == "castBitcast" && xs.len() == 1 && self.ty_of(xs[0]) == Some(ty) => Ok(xs[0]),
+            _ => self.node(Key::Op("castBitcast".into(), ty, vec![a])),
+        }
+    }
+    fn ty_of(&self, n: u32) -> Option<u32> {
+        match &self.defs[n as usize] {
+            Key::Op(o, t, _) if !o.starts_with("fn ") && !o.starts_with("global ") => Some(*t),
+            _ => None,
+        }
+    }
     fn fresh(&mut self) -> Result<u32, String> {
         self.fresh += 1;
         self.node(Key::Fresh(self.fresh))
@@ -778,7 +799,11 @@ impl Side<'_> {
             }
             Op::Cast(op, a) => {
                 let a = self.get(g, *a)?;
-                g.node(Key::Op(format!("cast{op:?}"), ty, vec![a]))?
+                if *op == super::Cast::Bitcast && !i1 {
+                    g.bitcast(a, ty)?
+                } else {
+                    g.node(Key::Op(format!("cast{op:?}"), ty, vec![a]))?
+                }
             }
             Op::Extract(a, k) => {
                 let a = self.get(g, *a)?;
