@@ -55,6 +55,7 @@ pub(super) const ARRAY_ALIGNMENT: u64 = 128;
 /// `D3D12_RAYTRACING_OPACITY_MICROMAP_STATE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) enum State {
     Transparent = 0,
     Opaque = 1,
@@ -796,9 +797,12 @@ mod tests {
 
     #[test]
     fn the_curve_is_connected() {
-        // Consecutive micro-triangles share an edge (two corners).
+        // Consecutive micro-triangles touch: they share an edge, except at the step from the
+        // sub-triangle by vertex 1 to the one by vertex 2 of every parent, where they share
+        // the corner between them ((4^level - 1) / 3 such steps).
         for level in 1..=5 {
             let tris = micro_triangles(level);
+            let mut corners_only = 0;
             for w in tris.windows(2) {
                 let shared = w[0]
                     .iter()
@@ -807,8 +811,10 @@ mod tests {
                             .any(|b| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6)
                     })
                     .count();
-                assert_eq!(shared, 2, "level {level}");
+                assert!(shared >= 1, "level {level}");
+                corners_only += usize::from(shared == 1);
             }
+            assert_eq!(corners_only, ((1 << (2 * level)) - 1) / 3, "level {level}");
         }
     }
 
