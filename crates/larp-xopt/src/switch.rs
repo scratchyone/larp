@@ -682,7 +682,7 @@ pub fn recover(
     end: u32,
     insts: &[Instruction],
 ) -> Result<Vec<Switch>, &'static str> {
-    recover_with(pe, begin, end, insts, &[])
+    recover_with(pe, begin, end, insts, &[], None)
 }
 
 /// [`recover`], knowing of `extra` functions besides the image's exception directory (code
@@ -693,6 +693,7 @@ pub fn recover_with(
     end: u32,
     insts: &[Instruction],
     extra: &[RuntimeFunction],
+    alias: Option<Alias<'_>>,
 ) -> Result<Vec<Switch>, &'static str> {
     let base = pe.image_base;
     let f = Body {
@@ -838,7 +839,7 @@ pub fn recover_with(
         }
     }
     // 3. Values that differ once the tables move must not escape.
-    taint(&f, &ins, &switches, extra, &mut factory)?;
+    taint(&f, &ins, &switches, extra, alias, &mut factory)?;
     Ok(switches)
 }
 
@@ -865,10 +866,16 @@ fn reg_lanes(regs: &[usize]) -> u64 {
 
 /// Which of the argument registers a function may read before writing them, per the ABI only
 /// as far as it calls functions this cannot see into.
+/// For the new image: the old image, and each moved function's new entry -> old entry. A call
+/// to a moved function is summarised from its original (the simulation proves the copy runs
+/// the same instructions, and a split copy's fragments are not one range to scan).
+pub type Alias<'a> = (&'a Pe, &'a HashMap<u32, u32>);
+
 struct Callees<'a> {
     pe: &'a Pe,
     starts: Vec<(u32, u32)>,
     memo: HashMap<u32, u64>,
+    alias: Option<(Box<Callees<'a>>, &'a HashMap<u32, u32>)>,
 }
 
 impl<'a> Callees<'a> {
@@ -885,6 +892,7 @@ impl<'a> Callees<'a> {
             pe,
             starts,
             memo: HashMap::new(),
+            alias: None,
         }
     }
 
@@ -899,6 +907,12 @@ impl<'a> Callees<'a> {
         };
         if let Some(&m) = self.memo.get(&rva) {
             return m;
+        }
+        if let Some((old, map)) = &mut self.alias
+            && let Some(&o) = map.get(&rva)
+        {
+            let base = old.pe.image_base;
+            return old.reads(base + o as u64, depth, factory);
         }
         let Ok(k) = self.starts.binary_search_by_key(&rva, |s| s.0) else {
             return all;
@@ -1009,6 +1023,7 @@ fn taint(
     ins: &[Option<State>],
     switches: &[Switch],
     extra: &[RuntimeFunction],
+    alias: Option<Alias<'_>>,
     factory: &mut InstructionInfoFactory,
 ) -> Result<(), &'static str> {
     let insts = f.insts;
@@ -1044,6 +1059,7 @@ fn taint(
         }
     }
     let mut callees = Callees::new(f.pe, extra);
+    callees.alias = alias.map(|(pe, m)| (Box::new(Callees::new(pe, &[])), m));
     #[derive(Clone, Copy, PartialEq)]
     struct T {
         /// Register lanes that may hold a value that differs once the tables move.
@@ -1335,22 +1351,24 @@ impl Pairing {
         oe: u32,
         nb: u32,
         extra: &[RuntimeFunction],
+        alias: &HashMap<u32, u32>,
     ) -> Result<Pairing, String> {
-        let side = |pe: &Pe, b: u32, what: &str, extra: &[RuntimeFunction]| {
+        let old_pe = old;
+        let side = |pe: &Pe, b: u32, what: &str, extra: &[RuntimeFunction], alias: Option<Alias<'_>>| {
             let insts = crate::analyze::decode(pe, b, b + (oe - ob))
                 .ok_or(format!("{what} function does not decode"))?;
             if !has_switch(&insts) {
                 return Ok(Vec::new());
             }
-            recover_with(pe, b, b + (oe - ob), &insts, extra)
+            recover_with(pe, b, b + (oe - ob), &insts, extra, alias)
                 .map_err(|e| format!("{what} function: {e}"))
         };
-        let old = side(old, ob, "old", &[])?;
+        let old = side(old, ob, "old", &[], None)?;
         // A function without tables has nothing to pair (and its copy may be split).
         let new = if old.is_empty() {
             Vec::new()
         } else {
-            side(new, nb, "new", extra)?
+            side(new, nb, "new", extra, Some((old_pe, alias)))?
         };
         Ok(Pairing {
             old,

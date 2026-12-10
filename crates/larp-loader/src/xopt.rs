@@ -116,29 +116,40 @@ pub unsafe fn optimise_layout(image: &LoadedImage, profile: &str) -> Result<Laid
             pins.insert(rf.begin);
         }
     }
-    let an = analyze::analyze(&old, &pins)?;
     let prof = layout::Profile::read(profile)?;
-    let order = layout::order(&an, &prof);
     let split = std::env::var("LARP_XOPT_SPLIT").map_or(true, |v| v.trim() != "0");
-    let plan = rewrite::Plan { order, split, heat: prof.heat.clone() };
-    let probe = rewrite::plan_layout(&old, &an, &plan, (size.div_ceil(1 << 16) << 16) as u32)?;
-    let len = probe.text.len() + 4096;
-    let region = region_above(base, size, len).context("no free block within reach above the image")?;
-    let text_rva = (region - base) as u32;
-    let l = rewrite::plan_layout(&old, &an, &plan, text_rva)?;
-    // Prove it before writing anything.
-    let mut new = old.with_code_at(text_rva, &l.text);
-    for (rva, b) in &l.patches {
-        new.bytes_mut(*rva, b.len() as u32).context("patch outside the image")?.copy_from_slice(b);
-    }
-    let report = validate::validate_with(&old, &new, Some(&l.new_entries))?;
-    drop(new);
-    if !report.failures.is_empty() {
+    // Plan, prove; a function whose own proof fails stays where it is, and the rest is planned
+    // and proven again (at most a few rounds; any other failure leaves everything as it was).
+    let mut dropped = 0;
+    let (l, len, region, report) = loop {
+        let an = analyze::analyze(&old, &pins)?;
+        let plan = rewrite::Plan { order: layout::order(&an, &prof), split, heat: prof.heat.clone() };
+        let probe = rewrite::plan_layout(&old, &an, &plan, (size.div_ceil(1 << 16) << 16) as u32)?;
+        let len = probe.text.len() + 4096;
+        let region = region_above(base, size, len).context("no free block within reach above the image")?;
+        let text_rva = (region - base) as u32;
+        let l = rewrite::plan_layout(&old, &an, &plan, text_rva)?;
+        let mut new = old.with_code_at(text_rva, &l.text);
+        for (rva, b) in &l.patches {
+            new.bytes_mut(*rva, b.len() as u32).context("patch outside the image")?.copy_from_slice(b);
+        }
+        let report = validate::validate_with(&old, &new, Some(&l.new_entries))?;
+        drop(new);
+        if report.failures.is_empty() {
+            break (l, len, region, report);
+        }
+        // SAFETY: our own block, unused.
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(region as *mut c_void, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
         for f in report.failures.iter().take(10) {
             tracing::warn!("xopt: proof failed: {f}");
         }
-        bail!("{} proofs failed; the layout is left as it was", report.failures.len());
-    }
+        let only_functions = report.failed_functions.len() == report.failures.len();
+        if !only_functions || report.failed_functions.is_empty() || dropped >= 3 {
+            bail!("{} proofs failed; the layout is left as it was", report.failures.len());
+        }
+        dropped += 1;
+        pins.extend(report.failed_functions.iter().copied());
+    };
     if report.moved != l.moved.len() {
         bail!("the proof saw {} moved functions, the plan {}", report.moved, l.moved.len());
     }

@@ -47,6 +47,8 @@ pub struct Report {
     pub instructions_paired: usize,
     pub retargeted_sites: usize,
     pub failures: Vec<String>,
+    /// Old entries of moved functions whose own proof failed (the rest may still stand).
+    pub failed_functions: Vec<u32>,
 }
 
 fn decode_at(pe: &Pe, addr: u64) -> Option<Instruction> {
@@ -92,6 +94,7 @@ pub fn validate_with(old: &Pe, new: &Pe, extra: Option<&[RuntimeFunction]>) -> R
         bail!("image bases differ");
     }
     let mut failures = Vec::new();
+    let mut failed_functions = Vec::new();
     let old_pdata = old.pdata();
     let mut fragments = HashSet::new();
     for rf in &old_pdata {
@@ -126,6 +129,7 @@ pub fn validate_with(old: &Pe, new: &Pe, extra: Option<&[RuntimeFunction]>) -> R
     }
     let entry_map: HashMap<u64, u64> = moved.iter().map(|(&o, &(_, n))| (base + o as u64, base + n as u64)).collect();
     let ext = |x: u64| *entry_map.get(&x).unwrap_or(&x);
+    let alias: HashMap<u32, u32> = moved.iter().map(|(&o, &(_, n))| (n, o)).collect();
     // The new table: the file's exception directory, or the table registered beside a mapped image.
     let table: Vec<RuntimeFunction> = match extra {
         None => new.pdata(),
@@ -157,11 +161,11 @@ pub fn validate_with(old: &Pe, new: &Pe, extra: Option<&[RuntimeFunction]>) -> R
     for (&ob, &(rf, nb)) in &moved {
         let (olo, ohi) = (base + rf.begin as u64, base + rf.end as u64);
         let Some(primary) = by_begin.get(&nb).copied() else {
-            failures.push(format!("function {ob:#x}: no table entry at its new entry {nb:#x}"));
+            failures.push(format!("function {ob:#x}: no table entry at its new entry {nb:#x}")); failed_functions.push(ob);
             continue;
         };
         if primary.unwind != rf.unwind {
-            failures.push(format!("function {ob:#x}: new entry has other unwind data"));
+            failures.push(format!("function {ob:#x}: new entry has other unwind data")); failed_functions.push(ob);
             continue;
         }
         let nlo = base + nb as u64;
@@ -171,10 +175,10 @@ pub fn validate_with(old: &Pe, new: &Pe, extra: Option<&[RuntimeFunction]>) -> R
         let mut pair: HashMap<u64, u64> = HashMap::new();
         let mut work = vec![(olo, nlo)];
         let mut fail = None;
-        let mut tables = match switch::Pairing::new(old, new, rf.begin, rf.end, nb, extra.unwrap_or(&[])) {
+        let mut tables = match switch::Pairing::new(old, new, rf.begin, rf.end, nb, extra.unwrap_or(&[]), &alias) {
             Ok(t) => t,
             Err(e) => {
-                failures.push(format!("function {ob:#x}: {e}"));
+                failures.push(format!("function {ob:#x}: {e}")); failed_functions.push(ob);
                 continue;
             }
         };
@@ -256,7 +260,7 @@ pub fn validate_with(old: &Pe, new: &Pe, extra: Option<&[RuntimeFunction]>) -> R
             }
         }
         if let Some(f) = fail {
-            failures.push(format!("function {ob:#x}: {f}"));
+            failures.push(format!("function {ob:#x}: {f}")); failed_functions.push(ob);
         }
         paired_total += pair.len();
     }
@@ -362,5 +366,5 @@ pub fn validate_with(old: &Pe, new: &Pe, extra: Option<&[RuntimeFunction]>) -> R
             failures.push(format!("header byte {k:#x} changed"));
         }
     }
-    Ok(Report { moved: moved.len(), instructions_paired: paired_total, retargeted_sites: retargeted, failures })
+    Ok(Report { moved: moved.len(), instructions_paired: paired_total, retargeted_sites: retargeted, failures, failed_functions })
 }
