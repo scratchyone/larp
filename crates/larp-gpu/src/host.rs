@@ -19764,8 +19764,7 @@ impl Host {
             if let Some(q) = p.present_queue.as_ref().filter(|q| q.presented != 0) {
                 // The back buffer and the tagged textures this copy writes:
                 // not before DLSS-G's work for the last present has run.
-                // SAFETY: our queue and the present queue's fence.
-                if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Wait(&q.fence, q.presented) } {
+                if let Err(e) = self.queues[crate::queues::GRAPHICS].Wait(&q.fence, q.presented) {
                     fail(format_args!("the present's copy could not be put behind the last present ({e})"));
                 }
             }
