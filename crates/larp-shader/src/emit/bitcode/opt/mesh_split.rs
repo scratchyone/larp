@@ -399,6 +399,9 @@ impl Module {
                     Op::Call(f, args) => match (roles[*f as usize], effects[*f as usize]) {
                         (Role::Vertex | Role::Flat | Role::ThreadInGroup | Role::Group | Role::Thread, _) => {}
                         (_, Effect::Lanes) if first_of.contains_key(&i) => reads.push(args[1]),
+                        (_, Effect::Lanes) if self.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst.") => {
+                            return Err("the vertex part reads the first lane of a value not shown alike in the group");
+                        }
                         (_, Effect::Lanes) => return Err("a wave operation in the vertex part"),
                         (_, Effect::Writes) => return Err("the vertex part reads an effect's result"),
                         _ => {}

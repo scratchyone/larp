@@ -527,7 +527,10 @@ fn programs_that_do_not_split_are_refused_with_why() {
         )
     };
     let wave = refused(Shape { wave: true, ..Shape::default() });
-    assert_eq!(wave.0, Some("a wave operation in the vertex part"));
+    assert_eq!(
+        wave.0,
+        Some("the vertex part reads the first lane of a value not shown alike in the group")
+    );
     let other = refused(Shape { other_vertex: true, ..Shape::default() });
     assert_eq!(other.0, Some("a vertex written by another thread"));
     let prim = refused(Shape { prim_out: true, ..Shape::default() });

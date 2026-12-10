@@ -38,6 +38,9 @@ use super::{Effect, effect, successors};
 const MAX_CLONES: usize = 64;
 /// Deepest value chain followed when asking whether every thread computes a value the same.
 const MAX_DEPTH: u32 = 96;
+/// The same for [`Module::group_uniform`] (a split mesh program's first-lane
+/// reads, made of long header decodes).
+const SPLIT_DEPTH: u32 = 2048;
 /// `dx.op.barrier`'s mode for the request read from groupshared memory: the
 /// group's threads meet (1), and groupshared memory is fenced (8), not
 /// device memory.
@@ -318,6 +321,7 @@ impl Module {
             preds: &preds,
             doms: &doms,
             memo: HashMap::new(),
+            limit: MAX_DEPTH,
         };
         let uniform = !self.has_aliasing_memory_write() && uni.value(V::Inst(m0), 0);
         // Otherwise (or when it cannot be made again where the counts go) the
@@ -1046,6 +1050,7 @@ impl Module {
             preds: &preds,
             doms: &doms,
             memo: HashMap::new(),
+            limit: SPLIT_DEPTH,
         };
         values.iter().map(|&v| uni.value(v, 0)).collect()
     }
@@ -1058,6 +1063,8 @@ struct Uniform<'a> {
     preds: &'a [Vec<usize>],
     doms: &'a dyn Fn(usize, usize) -> bool,
     memo: HashMap<u32, bool>,
+    /// Deepest value chain followed.
+    limit: u32,
 }
 
 impl Uniform<'_> {
@@ -1070,7 +1077,7 @@ impl Uniform<'_> {
         if let Some(&u) = self.memo.get(&i) {
             return u;
         }
-        if depth > MAX_DEPTH {
+        if depth > self.limit {
             return false;
         }
         // A cycle through phis is not followed.
