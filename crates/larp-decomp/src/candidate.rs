@@ -175,7 +175,7 @@ impl Hook for EmitHook {
 pub fn candidate(container: &[u8], func: Function, at: At, opt: Opt, env: Box<dyn Env>) -> Result<Candidate, CandidateError> {
     let out = Rc::new(RefCell::new(None));
     let hook = EmitHook { func, at, opt, env: Some(env), out: out.clone(), final_insts: Rc::default(), kept: Rc::default() };
-    finish(container, hook, out)
+    finish(container, hook, out, None)
 }
 
 /// [`candidate`] with machine-model values spliced from the reference's entry block
