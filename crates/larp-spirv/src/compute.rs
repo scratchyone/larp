@@ -316,7 +316,7 @@ pub(super) struct Emit<'a> {
     code_loads: HashMap<usize, Vec<u32>>,
     /// Joined descriptors (by the phi of their first dword) and each edge's first dword.
     desc_phis: HashMap<Value, Vec<Value>>,
-    image_arrays: HashMap<image::Class, (Id, Id)>,
+    image_arrays: HashMap<(image::Class, image::Num), (Id, Id)>,
     sampler_arrays: HashMap<u32, (Id, Id)>,
     /// Values scalar moves set to constants.
     constants: HashMap<Value, u32>,

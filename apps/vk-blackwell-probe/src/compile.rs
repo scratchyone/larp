@@ -22,9 +22,10 @@ pub struct Compiled {
 }
 
 /// What the host gives a translated program (`larp-spirv` `compute/image.rs`): the image
-/// arrays by binding, the sampler heap and the static samplers.
+/// arrays by binding (integer views' arrays 16 and 32 past their float ones), the sampler
+/// heap and the static samplers.
 fn binding_type(b: u32) -> vk::DescriptorType {
-    match b {
+    match if b >= 16 { b % 16 } else { b } {
         0..=2 | 6 | 7 => vk::DescriptorType::SAMPLED_IMAGE,
         3..=5 | 8 | 9 => vk::DescriptorType::STORAGE_IMAGE,
         _ => vk::DescriptorType::SAMPLER,

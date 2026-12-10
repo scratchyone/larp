@@ -112,13 +112,18 @@ impl Emit<'_> {
     }
 
     /// The format's layout: (entry, total bits, numeric kind, channel count).
-    fn layout(&mut self, format: Id) -> (Id, Id, Id, Id) {
+    /// The format table's entry of `format` (its low 7 bits).
+    pub(super) fn format_entry(&mut self, format: Id) -> Id {
         let table = self.format_table();
         let m = self.c_u32(127);
         let f = self.u(op::BITWISE_AND, format, m);
         let pu = self.m.type_pointer(storage::PRIVATE, self.t.u32_);
         let at = self.i(op::ACCESS_CHAIN, pu, &[table, f]);
-        let e = self.i(op::LOAD, self.t.u32_, &[at]);
+        self.i(op::LOAD, self.t.u32_, &[at])
+    }
+
+    fn layout(&mut self, format: Id) -> (Id, Id, Id, Id) {
+        let e = self.format_entry(format);
         let mut total = self.c_u32(0);
         for k in 0..4 {
             let w = self.field(e, 6 * k, 6);

@@ -36,6 +36,7 @@ pub mod op {
     pub const CONSTANT_FALSE: u16 = 42;
     pub const CONSTANT: u16 = 43;
     pub const CONSTANT_COMPOSITE: u16 = 44;
+    pub const CONSTANT_NULL: u16 = 46;
     pub const FUNCTION: u16 = 54;
     pub const FUNCTION_END: u16 = 56;
     pub const FUNCTION_PARAMETER: u16 = 55;
@@ -346,7 +347,11 @@ impl Builder {
         // Constants carry their type before the result id.
         let typed = matches!(
             opcode,
-            op::CONSTANT | op::CONSTANT_TRUE | op::CONSTANT_FALSE | op::CONSTANT_COMPOSITE
+            op::CONSTANT
+                | op::CONSTANT_TRUE
+                | op::CONSTANT_FALSE
+                | op::CONSTANT_COMPOSITE
+                | op::CONSTANT_NULL
         );
         if typed {
             ops.push(operands[0]);
@@ -359,6 +364,10 @@ impl Builder {
         put(&mut self.globals, opcode, &ops);
         self.made.insert((opcode, operands.to_vec()), id);
         id
+    }
+
+    pub fn constant_null(&mut self, ty: Id) -> Id {
+        self.made(op::CONSTANT_NULL, &[ty])
     }
 
     pub fn type_void(&mut self) -> Id {

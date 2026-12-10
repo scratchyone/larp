@@ -37,6 +37,16 @@ pub(super) enum Class {
     Storage1dArray = 9,
 }
 
+/// The numeric type of an image array: float views, and the integer views (title formats
+/// of unsigned or signed integers), which Vulkan reads only through arrays of that type.
+/// An integer array's binding is its float class's plus 16 (unsigned) or 32 (signed).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) enum Num {
+    Float = 0,
+    Uint = 1,
+    Sint = 2,
+}
+
 const SAMPLER_BINDING: u32 = 10;
 /// Samplers the program builds from constants (a root signature's static samplers): the host
 /// makes them from [`crate::Spirv::static_samplers`], in that order.
@@ -66,9 +76,14 @@ enum Kind {
 }
 
 impl Emit<'_> {
-    /// The image type and descriptor array of a class, made once.
+    /// The image type and descriptor array of a class of float views, made once.
     fn image_array(&mut self, class: Class) -> (Id, Id) {
-        if let Some(&x) = self.image_arrays.get(&class) {
+        self.image_array_of(class, Num::Float)
+    }
+
+    /// The image type and descriptor array of a class and numeric type, made once.
+    fn image_array_of(&mut self, class: Class, num: Num) -> (Id, Id) {
+        if let Some(&x) = self.image_arrays.get(&(class, num)) {
             return x;
         }
         let (dim, arrayed, sampled) = match class {
@@ -94,15 +109,29 @@ impl Emit<'_> {
         if sampled == 2 {
             self.m.capability(cap::STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
         }
-        let img = self.m.type_image(self.t.f32_, dim, arrayed, sampled);
+        let ty = match num {
+            Num::Float => self.t.f32_,
+            Num::Uint => self.t.u32_,
+            Num::Sint => self.m.type_int(32, true),
+        };
+        let img = self.m.type_image(ty, dim, arrayed, sampled);
         let arr = self.m.type_runtime_array(img);
         let ptr = self.m.type_pointer(storage::UNIFORM_CONSTANT, arr);
         let var = self.m.global_variable(ptr, storage::UNIFORM_CONSTANT);
         self.m.decorate(var, decoration::DESCRIPTOR_SET, &[0]);
-        self.m.decorate(var, decoration::BINDING, &[class as u32]);
-        self.m.name(var, &format!("{class:?}").to_lowercase());
+        self.m
+            .decorate(var, decoration::BINDING, &[class as u32 + 16 * num as u32]);
+        let suffix = match num {
+            Num::Float => "",
+            Num::Uint => "_uint",
+            Num::Sint => "_sint",
+        };
+        self.m.name(
+            var,
+            &format!("{}{suffix}", format!("{class:?}").to_lowercase()),
+        );
         self.interface_extra.push(var);
-        self.image_arrays.insert(class, (img, var));
+        self.image_arrays.insert((class, num), (img, var));
         (img, var)
     }
 
@@ -185,10 +214,61 @@ impl Emit<'_> {
     }
 
     fn image_of(&mut self, class: Class, slot: Id) -> Id {
-        let (img, var) = self.image_array(class);
+        self.image_of_num(class, Num::Float, slot)
+    }
+
+    fn image_of_num(&mut self, class: Class, num: Num, slot: Id) -> Id {
+        let (img, var) = self.image_array_of(class, num);
         let p = self.m.type_pointer(storage::UNIFORM_CONSTANT, img);
         let at = self.i(op::ACCESS_CHAIN, p, &[var, slot]);
         self.i(op::LOAD, img, &[at])
+    }
+
+    /// Whether the image descriptor in the registers `rsrc` names is of a title format of
+    /// unsigned, or of signed, integers: its FORMAT (T# dword 1 bits 20-28, GFX10's unified
+    /// formats, the buffer formats' numbering below 128) through the format table.
+    fn integer_view(&mut self, inst: &Inst, rsrc: &Operand) -> Result<(Id, Id), Why> {
+        let d1 = self.operand(inst, rsrc, 1)?;
+        let fmt = self.field(d1, 20, 9);
+        let e = self.format_entry(fmt);
+        let limit = self.c_u32(128);
+        let listed = self.cmp(op::U_LESS_THAN, fmt, limit);
+        let numeric = self.field(e, 24, 3);
+        let (four, five) = (self.c_u32(4), self.c_u32(5));
+        let u = self.cmp(op::I_EQUAL, numeric, four);
+        let s = self.cmp(op::I_EQUAL, numeric, five);
+        Ok((self.and(listed, u), self.and(listed, s)))
+    }
+
+    /// `make` for the float, unsigned or signed array, whichever the view's format picks,
+    /// each in a branch of its own (only the array that holds the view is touched); the
+    /// results (four dwords) joined.
+    fn by_view(
+        &mut self,
+        (u, s): (Id, Id),
+        make: &mut dyn FnMut(&mut Self, Num) -> Option<Id>,
+    ) -> Option<Id> {
+        let not_u = self.not(u);
+        let not_s = self.not(s);
+        let float = self.and(not_u, not_s);
+        let only_s = self.and(not_u, s);
+        let mut joined: Option<Id> = None;
+        for (num, c) in [(Num::Float, float), (Num::Uint, u), (Num::Sint, only_s)] {
+            let scope = self.begin_if(c);
+            let r = make(self, num);
+            let otherwise = joined.unwrap_or_else(|| self.m.constant_null(self.t.v4u32));
+            let out = match r {
+                Some(r) => Some(self.end_if(scope, &[(self.t.v4u32, r, otherwise)])[0]),
+                None => {
+                    self.end_if(scope, &[]);
+                    None
+                }
+            };
+            if r.is_some() {
+                joined = out;
+            }
+        }
+        joined
     }
 
     pub(super) fn image(&mut self, inst: &Inst, g: Option<Id>) -> Result<(), Why> {
@@ -210,8 +290,8 @@ impl Emit<'_> {
             unreachable!()
         };
         let name = inst.name();
-        if *a16 || *d16 || *tfe || *lwe {
-            return Err("an image access with a16, d16, TFE or LWE");
+        if *tfe || *lwe {
+            return Err("an image access with TFE or LWE");
         }
         let kind = match name {
             "image_load" => Kind::Load { mip: false },
@@ -285,6 +365,43 @@ impl Emit<'_> {
                 a.push(self.operand(inst, o, k)?);
             }
         }
+        if *a16 {
+            // 16-bit address components, two to a dword, after the 32-bit ones (bias and
+            // depth reference keep 32 bits).
+            let pre = match kind {
+                Kind::Sample { cmp, .. } | Kind::Gather { cmp } => usize::from(cmp),
+                Kind::Implicit { cmp, bias } => usize::from(cmp) + usize::from(bias),
+                _ => 0,
+            };
+            let float = matches!(
+                kind,
+                Kind::Sample { .. } | Kind::Implicit { .. } | Kind::Gather { .. }
+            );
+            let mut wide = a[..pre.min(a.len())].to_vec();
+            for &d in a.iter().skip(pre) {
+                for hi in [false, true] {
+                    let x = if float {
+                        let h = self.half(d, hi);
+                        let f = self.i(op::F_CONVERT, self.t.f32_, &[h]);
+                        self.as_u(f)
+                    } else {
+                        let x = if hi {
+                            let s = self.c_u32(16);
+                            self.u(op::SHIFT_RIGHT_LOGICAL, d, s)
+                        } else {
+                            d
+                        };
+                        let m = self.c_u32(0xFFFF);
+                        self.u(op::BITWISE_AND, x, m)
+                    };
+                    wide.push(x);
+                }
+            }
+            a = wide;
+        }
+        if *d16 && matches!(kind, Kind::Info) {
+            return Err("a 16-bit image size query");
+        }
         let need = coords
             + match kind {
                 Kind::Load { mip } | Kind::Store { mip } => usize::from(mip),
@@ -309,21 +426,41 @@ impl Emit<'_> {
                     Class::Storage1d,
                     Class::Storage1dArray,
                 ][usize::from(shape)];
-                let img = self.image_of(class, slot);
+                let view = self.integer_view(inst, rsrc)?;
                 let c = self.ivec(&a[..coords]);
                 let z = self.c_f32(0.0);
                 let mut texel = [z; 4];
                 for (k, &ch) in channels.iter().enumerate() {
-                    let x = self.operand(inst, data, k as u8)?;
-                    texel[ch as usize] = self.as_f(x);
+                    texel[ch as usize] = if *d16 {
+                        // Two 16-bit channels to a dword.
+                        let x = self.operand(inst, data, (k / 2) as u8)?;
+                        let h = self.half(x, k % 2 == 1);
+                        self.i(op::F_CONVERT, self.t.f32_, &[h])
+                    } else {
+                        let x = self.operand(inst, data, k as u8)?;
+                        self.as_f(x)
+                    };
                 }
                 let t = self.i(op::COMPOSITE_CONSTRUCT, v4f, &texel);
-                let mut ops = vec![img, c, t];
-                if mip {
-                    ops.extend([lod_op, a[coords]]);
-                }
                 let scope = g.map(|g| self.begin_if(g));
-                self.body.put(op::IMAGE_WRITE, &ops);
+                self.by_view(view, &mut |e, num| {
+                    let img = e.image_of_num(class, num, slot);
+                    let t = match num {
+                        Num::Float => t,
+                        Num::Uint => e.i(op::BITCAST, e.t.v4u32, &[t]),
+                        Num::Sint => {
+                            let i32_ = e.m.type_int(32, true);
+                            let v4i = e.m.type_vector(i32_, 4);
+                            e.i(op::BITCAST, v4i, &[t])
+                        }
+                    };
+                    let mut ops = vec![img, c, t];
+                    if mip {
+                        ops.extend([lod_op, a[coords]]);
+                    }
+                    e.body.put(op::IMAGE_WRITE, &ops);
+                    None
+                });
                 if let Some(s) = scope {
                     self.end_if(s, &[]);
                 }
@@ -367,7 +504,16 @@ impl Emit<'_> {
             Class::Sampled1d,
             Class::Sampled1dArray,
         ][usize::from(shape)];
-        let img = self.image_of(class, slot);
+        // A fetch reads the array its view's format picks (`by_view`); the rest read floats.
+        let fetch_view = match kind {
+            Kind::Load { .. } => Some(self.integer_view(inst, rsrc)?),
+            _ => None,
+        };
+        let img = if fetch_view.is_some() {
+            0
+        } else {
+            self.image_of(class, slot)
+        };
         let sampled = match kind {
             Kind::Sample { .. } | Kind::Implicit { .. } | Kind::Gather { .. } => {
                 let s_op = sampler.as_ref().ok_or("a sampler operand")?;
@@ -383,11 +529,13 @@ impl Emit<'_> {
             }
             _ => None,
         };
-        let olds: Vec<Id> = (0..channels.len().max(if matches!(kind, Kind::Gather { .. }) {
+        let results = channels.len().max(if matches!(kind, Kind::Gather { .. }) {
             4
         } else {
             0
-        }))
+        });
+        let regs = if *d16 { results.div_ceil(2) } else { results };
+        let olds: Vec<Id> = (0..regs)
             .map(|k| match inst.read(nth_v(reg, k as u8)) {
                 Some(o) => self.data(o),
                 None => Ok(self.c_u32(0)),
@@ -444,7 +592,29 @@ impl Emit<'_> {
             None => None,
         };
         let texel = match kind {
-            Kind::Load { .. } => self.i(op::IMAGE_FETCH, v4f, &[img, coord, lod_op, lod]),
+            Kind::Load { .. } => {
+                let view = fetch_view.expect("a fetch's view");
+                let raw = self
+                    .by_view(view, &mut |e, num| {
+                        let img = e.image_of_num(class, num, slot);
+                        let ty = match num {
+                            Num::Float => v4f,
+                            Num::Uint => e.t.v4u32,
+                            Num::Sint => {
+                                let i32_ = e.m.type_int(32, true);
+                                e.m.type_vector(i32_, 4)
+                            }
+                        };
+                        let r = e.i(op::IMAGE_FETCH, ty, &[img, coord, lod_op, lod]);
+                        Some(if num == Num::Uint {
+                            r
+                        } else {
+                            e.i(op::BITCAST, e.t.v4u32, &[r])
+                        })
+                    })
+                    .expect("a fetch's texel");
+                self.i(op::BITCAST, v4f, &[raw])
+            }
             Kind::Sample { .. } => {
                 let si = sampled.expect("sampled");
                 match dref {
@@ -504,6 +674,28 @@ impl Emit<'_> {
             let f = self.i(op::COMPOSITE_EXTRACT, self.t.f32_, &[texel, c]);
             words.push(self.as_u(f));
         }
+        // 16-bit results: two to a dword, each the f32 rounded to f16.
+        let words = if *d16 {
+            let v2h = self.t.v2f16;
+            let zero = self.m.constant(self.t.f16_, 0);
+            words
+                .chunks(2)
+                .map(|pair| {
+                    let halves: Vec<Id> = pair
+                        .iter()
+                        .map(|&w| {
+                            let f = self.as_f(w);
+                            self.i(op::F_CONVERT, self.t.f16_, &[f])
+                        })
+                        .collect();
+                    let hi = halves.get(1).copied().unwrap_or(zero);
+                    let p = self.i(op::COMPOSITE_CONSTRUCT, v2h, &[halves[0], hi]);
+                    self.i(op::BITCAST, self.t.u32_, &[p])
+                })
+                .collect()
+        } else {
+            words
+        };
         let words = match scope {
             Some(s) => {
                 let pairs: Vec<(Id, Id, Id)> = words

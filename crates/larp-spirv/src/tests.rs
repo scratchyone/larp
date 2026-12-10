@@ -95,6 +95,15 @@ fn checked(body: &[u32], lds: u32, name: &str) -> Spirv {
     s
 }
 
+/// `OpVariable`s of the Function storage class.
+fn function_variables(s: &Spirv) -> usize {
+    builder::instructions(&s.words)
+        .expect("instructions")
+        .iter()
+        .filter(|&&(op, at)| op == builder::op::VARIABLE && s.words[at + 3] == 7)
+        .count()
+}
+
 fn count(s: &Spirv, opcode: u16) -> usize {
     builder::instructions(&s.words)
         .expect("parses")
@@ -166,6 +175,9 @@ fn per_lane_loop() {
     let s = checked(&body, 0, "loop");
     assert_eq!(s.stats.loops, 1);
     assert_eq!(count(&s, builder::op::LOOP_MERGE), 1);
+    // Values crossing blocks are SSA values: phis, no function variables.
+    assert!(count(&s, builder::op::PHI) > 0);
+    assert_eq!(function_variables(&s), 0);
 }
 
 /// What it does not cover is refused with its reason.
