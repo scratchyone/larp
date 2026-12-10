@@ -20,6 +20,7 @@ struct Row {
     wave64: bool,
     isa: usize,
     dir: usize,
+    live: usize,
     machine: usize,
     result: String,
     names: Vec<(&'static str, usize)>,
@@ -55,6 +56,7 @@ fn one(c: &[u8]) -> Row {
         Ok(l) => {
             row.ms = t.elapsed().as_secs_f64() * 1e3;
             row.dir = l.function.insts().len();
+            row.live = l.function.live_insts();
             row.machine = l.stats.machine_insts;
             if let Ok(dir) = std::env::var("LIFT_DUMP") {
                 let _ = std::fs::write(format!("{dir}/{}.dir", row.isa), l.function.to_string());
@@ -121,7 +123,7 @@ fn main() {
     });
     let mut rows = rows.into_inner().expect("rows");
     rows.sort_by_key(|r| r.0);
-    let mut csv = String::from("i,stage,wave64,isa_insts,dir_insts,machine_ops,lift_ms,result,top_machine\n");
+    let mut csv = String::from("i,stage,wave64,isa_insts,dir_insts,dir_live,machine_ops,lift_ms,result,top_machine\n");
     let mut per: HashMap<String, [usize; 5]> = HashMap::new();
     let mut names: HashMap<&'static str, (usize, usize)> = HashMap::new();
     let mut reasons: HashMap<&'static str, usize> = HashMap::new();
@@ -131,11 +133,12 @@ fn main() {
         let top: Vec<String> = r.names.iter().take(5).map(|(n, c)| format!("{n}:{c}")).collect();
         let _ = writeln!(
             csv,
-            "{i},{},{},{},{},{},{:.2},{},{}",
+            "{i},{},{},{},{},{},{},{:.2},{},{}",
             r.stage,
             u8::from(r.wave64),
             r.isa,
             r.dir,
+            r.live,
             r.machine,
             r.ms,
             r.result,
