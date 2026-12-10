@@ -156,6 +156,34 @@ impl Graph {
         self.keys.insert(k, n);
         Ok(n)
     }
+    /// Where two nodes first differ, walking both (for reasons and debugging).
+    fn diverge(&self, a: u32, b: u32, depth: u32) -> String {
+        let show = |k: &Key| match k {
+            Key::Op(o, t, xs) => format!("{o}:{t}/{}", xs.len()),
+            Key::Bool(x) => format!("bool{x}"),
+            Key::Mux(es) => format!("mux{}", es.len()),
+            Key::Fresh(n) => format!("fresh{n}"),
+        };
+        let (ka, kb) = (&self.defs[a as usize], &self.defs[b as usize]);
+        if depth > 0 {
+            match (ka, kb) {
+                (Key::Op(o, t, xs), Key::Op(p, u, ys)) if o == p && t == u && xs.len() == ys.len() => {
+                    if let Some((&x, &y)) = xs.iter().zip(ys).find(|(x, y)| x != y) {
+                        return format!(" > {o}{}", self.diverge(x, y, depth - 1));
+                    }
+                }
+                (Key::Mux(xs), Key::Mux(ys)) if xs.len() == ys.len() => {
+                    if let Some((&(x, g), &(y, h))) = xs.iter().zip(ys).find(|(x, y)| x.0 != y.0) {
+                        let _ = (g, h);
+                        return format!(" > mux{}", self.diverge(x, y, depth - 1));
+                    }
+                    return " > mux guards".into();
+                }
+                _ => {}
+            }
+        }
+        format!(" : {} vs {}", show(ka), show(kb))
+    }
     fn fresh(&mut self) -> Result<u32, String> {
         self.fresh += 1;
         self.node(Key::Fresh(self.fresh))
@@ -649,7 +677,7 @@ pub(crate) fn replay(reference: &Module, candidate: &Module) -> Result<Replayed,
         }
         if a.args != b.args {
             let j = a.args.iter().zip(&b.args).take_while(|(x, y)| x == y).count();
-            return Err(format!("effect {k} ({}): argument {j} differs", a.what));
+            return Err(format!("effect {k} ({}): argument {j} differs{}", a.what, g.diverge(a.args[j], b.args[j], 12)));
         }
     }
     if re.len() != xe.len() {
