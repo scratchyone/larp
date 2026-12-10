@@ -512,3 +512,45 @@ fn memory_reads_and_writes_are_proven_in_order() {
     });
     refuted(&r, &moved);
 }
+
+#[test]
+fn implicit_derivative_samples_must_not_move_under_a_branch() {
+    // reference: s = sample(x) always; out = c ? s : 0
+    // candidate: if (c) out = sample(x) else out = 0   (derivatives undefined in a split quad)
+    let build = |branch: bool| {
+        let mut k = kit();
+        let f32t = k.f32t;
+        let i32t = k.i32t;
+        let smp_ty = k.m.func_ty(f32t, vec![i32t, f32t]);
+        let smp = k.m.function("dx.op.sample.f32", smp_ty, Some(Attr::ReadOnly), false);
+        let e = k.m.new_block();
+        let (x, y) = (k.load(e, 0), k.load(e, 1));
+        let zero = k.m.f32(0);
+        let c = k.m.cmp(e, pred::OLT, y, zero);
+        let op = k.m.i32(60);
+        if branch {
+            let t = k.m.new_block();
+            let f = k.m.new_block();
+            let j = k.m.new_block();
+            k.m.terminate(e, Term::CondBr(c, t, f));
+            let s = k.m.call(t, smp, vec![op, x]);
+            k.store(t, 0, s);
+            k.m.terminate(t, Term::Br(j));
+            k.store(f, 0, zero);
+            k.m.terminate(f, Term::Br(j));
+            k.m.terminate(j, Term::Ret);
+        } else {
+            let s = k.m.call(e, smp, vec![op, x]);
+            let v = k.m.select(e, c, s, zero);
+            k.store(e, 0, v);
+            k.m.terminate(e, Term::Ret);
+        }
+        k.m
+    };
+    if !have_solver() {
+        return;
+    }
+    let (r, c) = (build(false), build(true));
+    assert!(matches!(prove(&r, &c, Denorm::Preserve, 20_000), Smt::Unsupported(_)));
+    assert_eq!(prove(&r, &r.clone(), Denorm::Preserve, 20_000), Smt::Equal);
+}
