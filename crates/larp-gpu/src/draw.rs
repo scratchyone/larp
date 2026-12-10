@@ -12137,6 +12137,7 @@ mod command_bench {
             with(&mut |s| s.draw(list, vertices, 1, 0, 0));
         }
         with(&mut |s| s.flush_batch(list, crate::draw::Why::Close));
+        with(&mut |s| s.stream_close());
         take_stream()
     }
 
@@ -12285,6 +12286,22 @@ mod command_bench {
             let (best, median, fp, calls) = measure(&w, threads, 0, 15, reps);
             println!("BENCH dispatches threads={threads}: {best:.1} ns/dispatch best, {median:.1} median; stream {fp:016x}, {calls} host calls");
         }
+    }
+
+    /// With `LARP_CMDSTREAM=<dir> LARP_CMDSTREAM_START=0
+    /// LARP_CMDSTREAM_FRAMES=3`: a capture of three frames of the workload
+    /// (`tools/cmdstream/analyze.py`'s smoke test).
+    #[test]
+    #[ignore = "benchmark"]
+    fn command_stream_capture() {
+        let w = workload(512, 128, 200);
+        for f in 0..3 {
+            crate::cmdstream::set_test_frame(f);
+            for k in 0..w.lists.len() {
+                record(&w, k, 50, 15);
+            }
+        }
+        crate::cmdstream::write_now();
     }
 
     /// The host calls one frame of the workload makes, by kind (the stubs'

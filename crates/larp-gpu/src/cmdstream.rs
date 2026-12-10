@@ -114,7 +114,7 @@ pub(crate) fn begin(list: usize) -> Option<Box<Rec>> {
     if config().is_none() {
         return None;
     }
-    let frame = crate::frame::current();
+    let frame = frame_now();
     if !recording(frame) {
         write_if_done(frame);
         return None;
@@ -138,7 +138,24 @@ pub(crate) fn end(rec: Box<Rec>) {
         out.extend_from_slice(&head);
         out.extend_from_slice(&rec.buf);
     }
-    write_if_done(crate::frame::current());
+    write_if_done(frame_now());
+}
+
+/// The frame lists are counted in: the layer's, or the benchmark's own.
+fn frame_now() -> u64 {
+    match TEST_FRAME.load(Ordering::Relaxed) {
+        u64::MAX => crate::frame::current(),
+        f => f,
+    }
+}
+
+static TEST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The benchmark's frame count (`draw::command_bench`), for a capture of
+/// its workload.
+#[cfg(test)]
+pub(crate) fn set_test_frame(frame: u64) {
+    TEST_FRAME.store(frame, Ordering::Relaxed);
 }
 
 fn thread_id() -> u64 {
@@ -153,7 +170,16 @@ fn thread_id() -> u64 {
 
 fn write_if_done(frame: u64) {
     let Some(c) = config() else { return };
-    if frame < c.start + c.frames || WRITTEN.swap(true, Ordering::Relaxed) {
+    if frame < c.start + c.frames {
+        return;
+    }
+    write_now();
+}
+
+/// Writes what was kept now (once), whatever the frame.
+pub(crate) fn write_now() {
+    let Some(c) = config() else { return };
+    if WRITTEN.swap(true, Ordering::Relaxed) {
         return;
     }
     let out = std::mem::take(&mut *OUT.lock().unwrap_or_else(|e| e.into_inner()));
