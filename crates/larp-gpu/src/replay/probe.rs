@@ -57,6 +57,8 @@ pub(crate) struct ListState {
     pub passes: Vec<String>,
     /// Plays only this many work calls.
     pub cut: Option<u32>,
+    /// The event path of the last work call played under the cut.
+    pub cut_at: Option<String>,
 }
 
 /// A submission about to play.
@@ -277,11 +279,15 @@ impl Probe {
                 list.work += 1;
                 let path = list.open.join("/");
                 if !list.passes.contains(&path) {
-                    list.passes.push(path);
+                    list.passes.push(path.clone());
                 }
-                if list.cut.is_some_and(|k| list.work > k) {
-                    list.skipped += 1;
-                    return true;
+                match list.cut {
+                    Some(k) if list.work > k => {
+                        list.skipped += 1;
+                        return true;
+                    }
+                    Some(k) if list.work == k => list.cut_at = Some(path),
+                    _ => {}
                 }
             }
         } else if is_execute(r.table, r.slot) {
@@ -320,7 +326,7 @@ impl Probe {
             .map(|(a, l)| {
                 let mut x = format!("{a:#x}@{}:{}:{}", l.reset_seq, l.work, l.passes.join("|"));
                 if let Some(k) = l.cut {
-                    x.push_str(&format!(" cut {k} skipped {}", l.skipped));
+                    x.push_str(&format!(" cut {k} skipped {} at {}", l.skipped, l.cut_at.as_deref().unwrap_or("-")));
                 }
                 x
             })
@@ -609,7 +615,7 @@ mod tests {
         assert_eq!(&skips[..8], &[false, false, false, true, false, true, false, false]);
         assert_eq!(afters.len(), 1);
         assert_eq!(afters[0].1, After::Checkpoint(5, "cut".into()));
-        assert!(afters[0].0.as_deref().unwrap().contains("cut 1 skipped 2"));
+        assert!(afters[0].0.as_deref().unwrap().contains("cut 1 skipped 2 at Shadows"), "{:?}", afters[0].0);
         // Everything after the cut's submission is skipped.
         assert!(skips[9..].iter().all(|&s| s));
     }
