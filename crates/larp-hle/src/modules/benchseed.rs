@@ -1,33 +1,43 @@
 //! `LARP_BENCH_SEED=<u64>` (decimal or `0x` hex; off without it): the
-//! randomness the title asks the system for and its wall clock made the
-//! same on every boot, for A/B runs of a bench route in a live world.
+//! randomness GTA VI 1.0.2.1 takes from outside itself, and its wall clock,
+//! made the same on every boot, for A/B runs of a bench route in a live
+//! world.
 //!
-//! With the seed set, the title's imports of the system's random sources
-//! (`BCryptGenRandom`, `RtlGenRandom` as `SystemFunction036`, `ProcessPrng`
-//! and the C runtime's `rand_s`) are bound here and give a stream made from
-//! the seed and the place in the title that asks (its offset in the image,
-//! and how many times that place has asked), so that two boots give each
-//! caller the same bytes whatever order the title's threads ask in. The
+//! What the title draws on (read from the 1.0.2.1 executable: its imports,
+//! the call sites of each, and every `rdrand`, `rdseed`, `rdtsc` and
+//! `rdtscp` in its code, of which there are none):
+//!
+//! - `srand(_time64(NULL))`, once, at `+0x23cefb0`: the C runtime's `rand`
+//!   (28 calls in 26 functions) on that thread. Here `srand` is given a
+//!   value made from the seed instead of the time.
+//! - `std::random_device` (`MSVCP140!?_Random_device@std@@YAIXZ`), once,
+//!   at `+0x415e794`: the seed of a global `std::mt19937` (`+0x99fd808`)
+//!   whose draws become uniform doubles (`+0x1cc3e30`, `+0x5a093d0`). Here
+//!   it comes from the seed.
+//! - `BCryptGenRandom`, one place (`+0x216b40b`), and `CoCreateGuid`, two
+//!   (`+0x3db73f5`, `+0x55f385f`): from the seed.
+//! - The wall clock: `_time64` (9 places), `GetSystemTimeAsFileTime` (2),
+//!   `GetSystemTimePreciseAsFileTime` (1), `GetSystemTime` (2),
+//!   `GetLocalTime` (2), `_ftime64` (1), MSVCP140's `_Xtime_get_ticks` (1),
+//!   and `GetTickCount64` (1): they start at [`ANCHOR_UNIX`] (UTC; local
+//!   time is UTC too) and at [`ANCHOR_TICKS`], and run on from the moment
+//!   this module was made.
+//!
+//! The streams are made from the seed, the function, the place in the
+//! title that asks (its offset in the image) and how many times it has
+//! asked, so the order the title's threads ask in does not matter. The
 //! first request from each place is logged (`bench seed: <function> from
-//! title+<offset>`), which is also the audit of what the title draws on.
+//! title+<offset>`).
 //!
-//! The wall clock (`GetSystemTime[Precise]AsFileTime`, `GetSystemTime`,
-//! `GetLocalTime`, `_time64`, `_time32`) starts at a fixed moment,
-//! [`ANCHOR_UNIX`] (UTC; local time is UTC too, so the machine's time zone
-//! makes no difference) and runs on from the moment the module was made;
-//! `GetTickCount[64]` starts at [`ANCHOR_TICKS`] the same way, not at the
-//! machine's uptime. The date, the day of the week and anything the title
-//! derives from them are the same on every boot.
-//!
-//! What this does not pin: `QueryPerformanceCounter` is left as it is (the
-//! title's frame timer, larp's pacing and its game-time watch read it, and
-//! moving it would gain nothing: a seed taken from a running clock differs
-//! between boots by however long the start took), and instructions in the
-//! title's own code (`rdtsc`, `rdrand`) are not calls the loader binds. A
-//! seed the title derives from elapsed time, and the world's own
-//! simulation, which steps with the measured frame time and streams in as
-//! fast as the disk allows, still differ between boots: the same seed
-//! makes the inputs the same, not the traffic frame for frame.
+//! Left alone: `QueryPerformanceCounter` (285 calls in 186 functions, the
+//! frame timer, larp's pacing and its game-time watch among them). None of
+//! the functions that hold a random generator's constants (the 1664525 and
+//! 48271 linear congruential generators, the Mersenne twister's) reads it,
+//! or calls a function that does, so it seeds nothing; it does set how far
+//! the world steps each frame, which no seed can pin. The world's own
+//! generators keep their state in its objects. So the same seed makes the
+//! title's inputs the same, and two boots' traffic still drifts apart as
+//! their frame times and streaming differ.
 
 #![allow(non_snake_case)]
 
@@ -39,11 +49,11 @@ use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
 
-use crate::{HleModule, hle_export, runtime};
+use crate::{HleExport, HleModule, hle_export, runtime};
 
 /// The wall clock's start under a seed: 2026-06-01 12:00:00 UTC.
 pub(crate) const ANCHOR_UNIX: i64 = 1_780_315_200;
-/// `GetTickCount[64]`'s start under a seed (ms): an hour after "boot".
+/// `GetTickCount64`'s start under a seed (ms): an hour after "boot".
 pub(crate) const ANCHOR_TICKS: u64 = 3_600_000;
 /// Seconds from 1601-01-01 (FILETIME's epoch) to 1970-01-01.
 const FILETIME_TO_UNIX: i64 = 11_644_473_600;
@@ -215,7 +225,6 @@ fn write_filetime(out: *mut FILETIME, value: u64) {
 }
 
 const STATUS_INVALID_PARAMETER: i32 = 0xC000_000D_u32 as i32;
-const EINVAL: i32 = 22;
 
 /// `BCryptGenRandom`: the seeded stream, whatever the algorithm or flags.
 extern "system" fn BCryptGenRandom(
@@ -233,43 +242,6 @@ extern "system" fn BCryptGenRandom(
             std::slice::from_raw_parts_mut(buffer, len as usize)
         });
     }
-    0
-}
-
-/// `RtlGenRandom` (`advapi32!SystemFunction036`).
-extern "system" fn SystemFunction036(buffer: *mut u8, len: u32) -> u8 {
-    if buffer.is_null() && len != 0 {
-        return 0;
-    }
-    if len != 0 {
-        // SAFETY: the caller passes `len` writable bytes.
-        fill("RtlGenRandom", unsafe {
-            std::slice::from_raw_parts_mut(buffer, len as usize)
-        });
-    }
-    1
-}
-
-/// `bcryptprimitives!ProcessPrng`.
-extern "system" fn ProcessPrng(buffer: *mut u8, len: usize) -> i32 {
-    if !buffer.is_null() && len != 0 {
-        // SAFETY: the caller passes `len` writable bytes.
-        fill("ProcessPrng", unsafe {
-            std::slice::from_raw_parts_mut(buffer, len)
-        });
-    }
-    1
-}
-
-/// The C runtime's `rand_s`.
-extern "C" fn rand_s(out: *mut u32) -> i32 {
-    if out.is_null() {
-        return EINVAL;
-    }
-    let mut bytes = [0u8; 4];
-    fill("rand_s", &mut bytes);
-    // SAFETY: the caller passes a u32 to fill.
-    unsafe { out.write_unaligned(u32::from_le_bytes(bytes)) };
     0
 }
 
@@ -319,17 +291,6 @@ extern "C" fn _time64(out: *mut i64) -> i64 {
     t
 }
 
-extern "C" fn _time32(out: *mut i32) -> i32 {
-    static FIRST: AtomicBool = AtomicBool::new(false);
-    clock_used("_time32", &FIRST);
-    let t = unix_now() as i32;
-    if !out.is_null() {
-        // SAFETY: the caller passes a time to fill.
-        unsafe { out.write_unaligned(t) };
-    }
-    t
-}
-
 fn ticks_now() -> u64 {
     ANCHOR_TICKS + start().elapsed().as_millis() as u64
 }
@@ -340,10 +301,80 @@ extern "system" fn GetTickCount64() -> u64 {
     ticks_now()
 }
 
-extern "system" fn GetTickCount() -> u32 {
+/// The C runtime's `srand`: the title seeds it with the time; the value
+/// given to the host's is made from the seed (and the place and count).
+extern "C" fn srand(value: u32) {
+    type Srand = extern "C" fn(u32);
+    static HOST: OnceLock<Option<usize>> = OnceLock::new();
+    let mut bytes = [0u8; 4];
+    fill("srand", &mut bytes);
+    let seeded = u32::from_le_bytes(bytes);
     static FIRST: AtomicBool = AtomicBool::new(false);
-    clock_used("GetTickCount", &FIRST);
-    ticks_now() as u32
+    if !FIRST.swap(true, Relaxed) {
+        tracing::info!("bench seed: srand({value}) from the title is srand({seeded})");
+    }
+    if let Some(host) = *HOST.get_or_init(|| crate::host::function("ucrtbase.dll", "srand")) {
+        // SAFETY: the host C runtime's `srand`.
+        let host: Srand = unsafe { std::mem::transmute::<usize, Srand>(host) };
+        host(seeded);
+    }
+}
+
+/// `std::random_device`'s draw (`MSVCP140!?_Random_device@std@@YAIXZ`).
+extern "C" fn random_device() -> u32 {
+    let mut bytes = [0u8; 4];
+    fill("std::random_device", &mut bytes);
+    u32::from_le_bytes(bytes)
+}
+
+/// `CoCreateGuid`: a version 4 GUID from the seed.
+extern "system" fn CoCreateGuid(out: *mut [u8; 16]) -> i32 {
+    const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut g = [0u8; 16];
+    fill("CoCreateGuid", &mut g);
+    // Data3's high nibble (little-endian bytes 6..8) is the version; byte 8 the variant.
+    g[7] = (g[7] & 0x0f) | 0x40;
+    g[8] = (g[8] & 0x3f) | 0x80;
+    // SAFETY: the caller passes a GUID to fill.
+    unsafe { out.write_unaligned(g) };
+    0
+}
+
+/// MSVCP140's `_Xtime_get_ticks`: 100 ns units since 1970 (UTC).
+extern "C" fn _Xtime_get_ticks() -> i64 {
+    static FIRST: AtomicBool = AtomicBool::new(false);
+    clock_used("_Xtime_get_ticks", &FIRST);
+    ANCHOR_UNIX * 10_000_000 + elapsed_100ns()
+}
+
+/// The C runtime's `__timeb64`.
+#[repr(C)]
+struct Timeb64 {
+    time: i64,
+    millitm: u16,
+    timezone: i16,
+    dstflag: i16,
+}
+
+extern "C" fn _ftime64(out: *mut Timeb64) {
+    static FIRST: AtomicBool = AtomicBool::new(false);
+    clock_used("_ftime64", &FIRST);
+    if out.is_null() {
+        return;
+    }
+    let e = elapsed_100ns();
+    // SAFETY: the caller passes a __timeb64 to fill.
+    unsafe {
+        out.write(Timeb64 {
+            time: ANCHOR_UNIX + e / 10_000_000,
+            millitm: (e / 10_000 % 1000) as u16,
+            timezone: 0,
+            dstflag: 0,
+        })
+    };
 }
 
 /// The seeded sources, when `LARP_BENCH_SEED` is set (else not listed at
@@ -354,15 +385,16 @@ pub(crate) fn module() -> Option<HleModule> {
     tracing::info!(
         seed,
         anchor_unix = ANCHOR_UNIX,
-        "bench seed: the title's system randomness comes from the seed, its wall clock starts at 2026-06-01 12:00:00 UTC and its tick count at 1 h (QueryPerformanceCounter, rdtsc and rdrand are not changed); do not save or go online"
+        "bench seed: the title's srand, std::random_device, BCryptGenRandom and CoCreateGuid come from the seed, its wall clock starts at 2026-06-01 12:00:00 UTC and its tick count at 1 h (QueryPerformanceCounter is not changed); do not save or go online"
     );
     Some(HleModule {
         name: "benchseed",
         dlls: &[
             "bcrypt.dll",
-            "bcryptprimitives.dll",
-            "advapi32.dll",
-            "cryptbase.dll",
+            "msvcp140.dll",
+            "ole32.dll",
+            "combase.dll",
+            "api-ms-win-core-com-*",
             "kernel32.dll",
             "kernelbase.dll",
             "api-ms-win-core-sysinfo-*",
@@ -372,17 +404,20 @@ pub(crate) fn module() -> Option<HleModule> {
         ],
         exports: vec![
             hle_export!(BCryptGenRandom),
-            hle_export!(SystemFunction036),
-            hle_export!(ProcessPrng),
-            hle_export!(rand_s),
+            hle_export!(srand),
+            HleExport {
+                name: "?_Random_device@std@@YAIXZ",
+                address: random_device as *const () as usize,
+            },
+            hle_export!(CoCreateGuid),
+            hle_export!(_Xtime_get_ticks),
+            hle_export!(_ftime64),
             hle_export!(GetSystemTimeAsFileTime),
             hle_export!(GetSystemTimePreciseAsFileTime),
             hle_export!(GetSystemTime),
             hle_export!(GetLocalTime),
             hle_export!(_time64),
-            hle_export!(_time32),
             hle_export!(GetTickCount64),
-            hle_export!(GetTickCount),
         ],
     })
 }
@@ -416,7 +451,7 @@ mod tests {
         );
         for other in [
             get(8, "BCryptGenRandom", 0x1234, 0),
-            get(7, "rand_s", 0x1234, 0),
+            get(7, "srand", 0x1234, 0),
             get(7, "BCryptGenRandom", 0x1238, 0),
             get(7, "BCryptGenRandom", 0x1234, 1),
         ] {
@@ -460,6 +495,24 @@ mod tests {
         );
         let feb29 = system_time((FILETIME_TO_UNIX + 951_782_400) as u64 * 10_000_000);
         assert_eq!((feb29.wYear, feb29.wMonth, feb29.wDay), (2000, 2, 29));
+    }
+
+    #[test]
+    fn a_guid_is_version_4_and_ftime_is_the_crts_layout() {
+        let mut g = [0xffu8; 16];
+        assert_eq!(CoCreateGuid(&mut g), 0);
+        assert_eq!(g[7] >> 4, 4, "version 4");
+        assert_eq!(g[8] >> 6, 0b10, "RFC 4122 variant");
+        assert_eq!(std::mem::size_of::<Timeb64>(), 16);
+        let mut t = Timeb64 {
+            time: 0,
+            millitm: 0,
+            timezone: 5,
+            dstflag: 1,
+        };
+        _ftime64(&mut t);
+        assert!(t.time >= ANCHOR_UNIX && t.timezone == 0 && t.dstflag == 0);
+        assert!(_Xtime_get_ticks() >= ANCHOR_UNIX * 10_000_000);
     }
 
     #[test]
