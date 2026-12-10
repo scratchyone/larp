@@ -583,12 +583,45 @@ fn hazards_by_kind() {
     let s = |reads: Vec<Span>, writes: Vec<Span>| Access { reads, writes, unknown: false };
     assert_eq!(s(vec![], vec![(0, 256)]).hazard(&s(vec![(256, 512)], vec![])), None);
     assert_eq!(s(vec![], vec![(0, 257)]).hazard(&s(vec![(256, 512)], vec![])), Some(Hazard::ReadAfterWrite));
-    // Too many spans: unknown.
+    // Too many spans: joined into fewer that cover every one of them.
     let mut many = Access::default();
     for k in 0..=MOST_SPANS as u64 {
         many.read(k * 16, 4);
     }
-    assert!(many.unknown);
+    assert!(!many.unknown);
+    assert!(many.reads.len() <= MOST_SPANS / 2, "{:?}", many.reads);
+    for k in 0..=MOST_SPANS as u64 {
+        let one = s(vec![], vec![(k * 16, k * 16 + 4)]);
+        assert_eq!(many.hazard(&one), Some(Hazard::WriteAfterRead), "span {k} is still read");
+    }
+    assert_eq!(many.hazard(&s(vec![], vec![(MOST_SPANS as u64 * 16 + 4, u64::MAX)])), None, "past the last");
+}
+
+#[test]
+fn joined_spans_cover_every_span_they_join() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..200 {
+        let n = (next() % 300) as usize;
+        let spans: Vec<Span> = (0..n)
+            .map(|_| {
+                let at = next() % (1 << 20);
+                (at, at + next() % 4096)
+            })
+            .collect();
+        let mut joined = spans.clone();
+        coalesce(&mut joined);
+        assert!(joined.len() <= MOST_SPANS / 2, "{}", joined.len());
+        assert!(joined.windows(2).all(|w| w[0].1 < w[1].0), "in order, apart: {joined:?}");
+        for &(s, e) in spans.iter().filter(|s| s.0 < s.1) {
+            assert!(joined.iter().any(|&(t, f)| t <= s && e <= f), "({s}, {e}) not covered by {joined:?}");
+        }
+    }
 }
 
 #[test]
