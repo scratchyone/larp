@@ -3272,8 +3272,15 @@ impl State {
     /// stores with no unordered-access view to make them through, views it
     /// indexes in the heap through the stride table (`SLOT_STRIDES`).
     fn dispatch_access(&self, p: &HostPipeline) -> crate::render_graph::Access {
+        self.stage_access(p, &self.compute)
+    }
+
+    /// [`State::dispatch_access`] of any pipeline's stages, under root
+    /// arguments `roots` (the compute or the graphics ones): what its
+    /// stages' tables and root views name. A draw's own inputs and targets
+    /// are not in it ([`State::tape_cmd`] adds them).
+    fn stage_access(&self, p: &HostPipeline, roots: &[Root]) -> crate::render_graph::Access {
         use crate::render_graph::Access;
-        let roots = &self.compute;
         let mut a = Access::default();
         for stage in &p.stages {
             let t = stage.translated();
@@ -3388,6 +3395,78 @@ impl State {
             }
         }
         a
+    }
+
+    /// The frame tape (`crate::tape`): the title's command `kind` of the
+    /// bound pipeline, with the root arguments, targets, vertex and index
+    /// views set now. Its reads and writes are its stages' views
+    /// ([`State::stage_access`]); a draw's also its vertex and index
+    /// views' bytes, its render targets' and depth texture's memory (read,
+    /// and written: blending reads them; depth written only by a view
+    /// that writes it). Unknown with no host pipeline yet, or one of the
+    /// other kind.
+    pub(crate) fn tape_cmd(&self, kind: &'static str, shape: crate::tape::Shape, compute: bool) -> crate::tape::Cmd {
+        use crate::render_graph::Access;
+        let mut cmd = crate::tape::Cmd::new(kind).shape(shape);
+        let roots = if compute { &self.compute } else { &self.graphics };
+        cmd.roots = Some(roots_hash(roots));
+        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
+            cmd.access = Access::unknown();
+            return cmd;
+        };
+        cmd.programs = p.stages.iter().map(|s| format!("{}:{}", crate::gpuprof::tag(s.shader.stage), s.shader.hash)).collect();
+        if p.compute != compute {
+            cmd.access = Access::unknown();
+            return cmd;
+        }
+        cmd.access = self.stage_access(&p, roots);
+        if compute || cmd.access.unknown {
+            return cmd;
+        }
+        for v in self.vertex.iter().filter(|v| v.address != 0) {
+            if v.size == 0 {
+                cmd.access = Access::unknown();
+                return cmd;
+            }
+            cmd.access.read(v.address, u64::from(v.size));
+        }
+        if matches!(shape, crate::tape::Shape::Indexed { .. }) || kind.starts_with("draw_indexed") {
+            if self.index.address == 0 {
+                cmd.access = Access::unknown();
+                return cmd;
+            }
+            cmd.access.read(self.index.address, u64::from(self.index.size));
+        }
+        for &t in self.targets.iter().filter(|&&t| t != 0) {
+            let Some((at, len)) = crate::resource::texture_span(t as This) else {
+                cmd.access = Access::unknown();
+                return cmd;
+            };
+            cmd.access.read(at, len);
+            cmd.access.write(at, len);
+            let dims = crate::resource::dims(t as This);
+            cmd.targets.push(((at, at + len), dims));
+            cmd.textures.push((t, (at, at + len), dims));
+        }
+        if self.depth != 0 {
+            let Some((at, len)) = crate::resource::texture_span(self.depth as This) else {
+                cmd.access = Access::unknown();
+                return cmd;
+            };
+            cmd.access.read(at, len);
+            let dims = crate::resource::dims(self.depth as This);
+            if self.depth_state == DEPTH_WRITE {
+                cmd.access.write(at, len);
+                cmd.textures.push((self.depth, (at, at + len), dims));
+            }
+            cmd.depth = Some(((at, at + len), dims));
+        }
+        cmd
+    }
+
+    /// The frame tape: the bound render targets and depth, as title resources.
+    pub(crate) fn tape_targets(&self) -> (Vec<usize>, Option<usize>) {
+        (self.targets.clone(), (self.depth != 0).then_some(self.depth))
     }
 
     /// Keeps `unk` for the list, once; whether this was the first time.
@@ -5726,6 +5805,7 @@ impl State {
         let split_large = matches!(p.group_base, Some(_) if x > crate::indirect::PART);
         let can_batch = !cfg!(feature = "diagnostics")
             && !fusion
+            && !crate::tape::timed_now()
             && crate::perf_flags::opt_draw_batch()
             && !split_large
             && !list.queries().open();
@@ -6592,6 +6672,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let can_batch = !cfg!(feature = "diagnostics")
+            && !crate::tape::timed_now()
             && crate::perf_flags::opt_draw_batch()
             && !list.queries().open();
         if can_batch {
@@ -11141,6 +11222,33 @@ mod foreign_work_tests {
         assert_eq!(after, vec![FULL], "a title barrier behind foreign work is recorded");
         assert!(log.failures.lock().unwrap().is_empty(), "{:?}", log.failures.lock().unwrap());
     }
+}
+
+/// The frame tape's hash of root arguments: each slot's kind and values.
+fn roots_hash(roots: &[Root]) -> u64 {
+    let mut bytes = Vec::with_capacity(roots.len() * 12);
+    for root in roots {
+        match root {
+            Root::None => bytes.push(0),
+            Root::Table(at) => {
+                bytes.push(1);
+                bytes.extend_from_slice(&at.to_le_bytes());
+            }
+            Root::Constants(values) => {
+                bytes.push(2);
+                bytes.extend_from_slice(&(values.len() as u32).to_le_bytes());
+                for v in values {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            Root::View(at, size) => {
+                bytes.push(3);
+                bytes.extend_from_slice(&at.to_le_bytes());
+                bytes.extend_from_slice(&size.to_le_bytes());
+            }
+        }
+    }
+    crate::tape::hash(&bytes)
 }
 
 /// `LARP_OPT_PASS_FUSION`: the title memory `view` reads, into `a` (and
