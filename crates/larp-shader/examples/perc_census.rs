@@ -1,0 +1,81 @@
+//! perc_census <created-shaders.bin> <out.csv>
+//!
+//! Translates the containers of a larp `created-shaders.bin` with the
+//! perceptual tier (`LARP_PERCEPTUAL`, read by larp-shader) and writes one row
+//! per container: index, stage, DXIL bytes, and the tier's counts
+//! (`PerceptualStats`). Host settings as larp-gpu sets them on a 5070 Ti
+//! (wave32, hardware f16 RTZ, native 16-bit, NVIDIA). `CENSUS_STRIDE` /
+//! `CENSUS_OFFSET` take containers `i % stride == offset`; `CENSUS_THREADS`
+//! (default all cores). Reads only the file it is given; writes only counts.
+use std::io::Write;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn env<T: std::str::FromStr>(k: &str, d: T) -> T {
+    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    assert!(a.len() == 3, "usage: perc_census <created-shaders.bin> <out.csv>");
+    let bytes = std::fs::read(&a[1]).expect("read corpus");
+    assert!(bytes.starts_with(b"VICPSHD1"), "not a created-shaders.bin");
+    let mut o = 8;
+    let mut cs = Vec::new();
+    while o + 4 <= bytes.len() {
+        let n = u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()) as usize;
+        o += 4;
+        if o + n > bytes.len() {
+            break;
+        }
+        cs.push(&bytes[o..o + n]);
+        o += n;
+    }
+    let (stride, offset): (usize, usize) = (env("CENSUS_STRIDE", 1), env("CENSUS_OFFSET", 0));
+    let pick: Vec<usize> = (0..cs.len()).filter(|&i| i % stride == offset).collect();
+    let threads = env("CENSUS_THREADS", std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let next = AtomicUsize::new(0);
+    let rows = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                larp_shader::emit::set_host_max_wave(32);
+                larp_shader::emit::set_host_hw_f16_rtz(true);
+                larp_shader::emit::set_host_native16(true);
+                larp_shader::emit::set_host_nvidia(true);
+                larp_shader::emit::set_view_heap_limit(999_999);
+                larp_shader::emit::set_view_title_limit(606_782);
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&i) = pick.get(k) else { break };
+                    let _ = larp_shader::emit::take_perceptual_stats();
+                    let r = std::panic::catch_unwind(|| larp_shader::emit::translate(cs[i]));
+                    let st = larp_shader::emit::take_perceptual_stats().unwrap_or_default();
+                    let (stage, bytes, err) = match r {
+                        Ok(Ok(h)) => (format!("{:?}", h.stage), h.dxil.len(), String::new()),
+                        Ok(Err(e)) => (String::new(), 0, e.to_string().replace([',', '\n'], ";")),
+                        Err(_) => (String::new(), 0, "panic".into()),
+                    };
+                    rows.lock().unwrap().push(format!(
+                        "{i},{stage},{bytes},{},{},{},{},{},{},{},{},{err}",
+                        st.insts,
+                        st.float_insts,
+                        st.tolerant_float,
+                        st.guards,
+                        st.tolerant_guards,
+                        st.guards_after,
+                        st.fmads,
+                        st.flagged
+                    ));
+                }
+            });
+        }
+    });
+    let mut rows = rows.into_inner().unwrap();
+    rows.sort_by_key(|r| r.split(',').next().unwrap().parse::<usize>().unwrap());
+    let mut f = std::fs::File::create(&a[2]).unwrap();
+    writeln!(f, "i,stage,dxil_bytes,insts,float_insts,tolerant_float,guards,tolerant_guards,guards_after,fmads,flagged,error").unwrap();
+    for r in rows {
+        writeln!(f, "{r}").unwrap();
+    }
+}
