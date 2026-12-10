@@ -4475,6 +4475,7 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let raw_loads = self.s.m.calls_named("dx.op.rawBufferLoad.");
+        super::spec::note_places(&self.table_cbvs);
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()

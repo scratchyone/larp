@@ -414,7 +414,7 @@ impl Module {
     }
 
     /// See `spec::last_slice_hash`.
-    pub(crate) fn slice_hash(&self, outs: &[u32], prims: &[u32]) -> u64 {
+    pub(crate) fn slice_hash(&self, outs: &[u32], prims: &[u32], places: &[(u8, u32)]) -> u64 {
         use std::hash::{Hash, Hasher};
         fn h<T: Hash>(x: T) -> u64 {
             let mut s = std::collections::hash_map::DefaultHasher::new();
@@ -423,7 +423,7 @@ impl Module {
         }
         let reached = self.reached();
         let mut memo: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
-        fn val(m: &Module, v: V, memo: &mut std::collections::HashMap<u32, u64>) -> u64 {
+        fn val(m: &Module, v: V, memo: &mut std::collections::HashMap<u32, u64>, places: &[(u8, u32)]) -> u64 {
             match v {
                 V::Const(c) => h(("c", format!("{:?}", m.consts.get(c as usize)))),
                 V::Global(g) => h(("g", g)),
@@ -437,26 +437,36 @@ impl Module {
                     let inst = &m.insts[i as usize];
                     let ty = h(format!("{:?}", m.types.get(inst.ty.0 as usize)));
                     let x = match &inst.op {
-                        Op::Bin(b, a, c) => h(("bin", *b as u8, ty, val(m, *a, memo), val(m, *c, memo))),
-                        Op::Cast(k, a) => h(("cast", *k as u8, ty, val(m, *a, memo))),
-                        Op::Cmp(p, a, c) => h(("cmp", *p, val(m, *a, memo), val(m, *c, memo))),
-                        Op::Select(a, b, c) => h(("sel", val(m, *a, memo), val(m, *b, memo), val(m, *c, memo))),
-                        Op::Extract(a, k) => h(("ext", *k, val(m, *a, memo))),
+                        Op::Bin(b, a, c) => h(("bin", *b as u8, ty, val(m, *a, memo, places), val(m, *c, memo, places))),
+                        Op::Cast(k, a) => h(("cast", *k as u8, ty, val(m, *a, memo, places))),
+                        Op::Cmp(p, a, c) => h(("cmp", *p, val(m, *a, memo, places), val(m, *c, memo, places))),
+                        Op::Select(a, b, c) => h(("sel", val(m, *a, memo, places), val(m, *b, memo, places), val(m, *c, memo, places))),
+                        Op::Extract(a, k) => h(("ext", *k, val(m, *a, memo, places))),
+                        Op::Call(_, _)
+                            if m.root_binding(V::Inst(i)).is_some_and(|(slot, class)| {
+                                class == 2 && slot >= i64::from(SLOT_TABLE_CBVS)
+                            }) && m.dx_name(&inst.op).is_some_and(|n| n.starts_with("dx.op.createHandleFromBinding")) =>
+                        {
+                            // A table's constant view by its place, not its root CBV register (the
+                            // registers are numbered by which places a translation reads).
+                            let k = m.root_binding(V::Inst(i)).map_or(0, |(slot, _)| slot - i64::from(SLOT_TABLE_CBVS));
+                            h(("tcbv", places.get(k as usize).copied()))
+                        }
                         Op::Call(f, args) => {
                             let name = m.funcs.get(*f as usize).map(|f| f.name.clone());
-                            let a: Vec<u64> = args.iter().map(|&x| val(m, x, memo)).collect();
+                            let a: Vec<u64> = args.iter().map(|&x| val(m, x, memo, places)).collect();
                             h(("call", name, a))
                         }
                         Op::Phi(inc) => {
-                            let mut a: Vec<u64> = inc.iter().map(|&(x, _)| val(m, x, memo)).collect();
+                            let mut a: Vec<u64> = inc.iter().map(|&(x, _)| val(m, x, memo, places)).collect();
                             a.sort_unstable();
                             h(("phi", ty, a))
                         }
                         Op::Gep(t, a, idx) => {
-                            let ix: Vec<u64> = idx.iter().map(|&x| val(m, x, memo)).collect();
-                            h(("gep", t.0, val(m, *a, memo), ix))
+                            let ix: Vec<u64> = idx.iter().map(|&x| val(m, x, memo, places)).collect();
+                            h(("gep", t.0, val(m, *a, memo, places), ix))
                         }
-                        Op::Load(a) => h(("load", ty, val(m, *a, memo))),
+                        Op::Load(a) => h(("load", ty, val(m, *a, memo, places))),
                         other => h(("other", format!("{other:?}").len())),
                     };
                     memo.insert(i, x);
@@ -487,7 +497,7 @@ impl Module {
                     || name.starts_with("dx.op.setMeshOutputCounts")
                     || name.starts_with("dx.op.emitIndices");
                 if take {
-                    let a: Vec<u64> = args.iter().map(|&x| val(self, x, &mut memo)).collect();
+                    let a: Vec<u64> = args.iter().map(|&x| val(self, x, &mut memo, places)).collect();
                     roots.push(h((name.to_owned(), a)));
                 }
             }

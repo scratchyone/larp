@@ -91,6 +91,7 @@ thread_local! {
     static SLICE_AWARE: Cell<bool> = const { Cell::new(false) };
     static SLICE_HASH: Cell<u64> = const { Cell::new(0) };
     static SLICE_DUMP: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static PLACES: RefCell<Vec<(u8, u32)>> = const { RefCell::new(Vec::new()) };
     static STATS: Cell<Option<(Stats, [Ceiling; 3])>> = const { Cell::new(None) };
 }
 
@@ -166,6 +167,16 @@ pub(super) fn counting_on() -> bool {
 
 pub(super) fn slice_aware() -> bool {
     SLICE_AWARE.with(Cell::get)
+}
+
+pub(super) fn note_places(p: &[(u8, u32)]) {
+    if counting_on() {
+        PLACES.with(|x| *x.borrow_mut() = p.to_vec());
+    }
+}
+
+pub(super) fn places() -> Vec<(u8, u32)> {
+    PLACES.with(|x| x.borrow().clone())
 }
 
 pub(super) fn note_slice_dump(d: Vec<String>) {
