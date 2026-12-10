@@ -322,29 +322,13 @@ impl<'b, 'm> Emitter<'b, 'm> {
         self.push(ty, OpDef::Cmp(pred, a, b))
     }
 
-    /// The negation of an i1: a compare made here inverted (its unordered/ordered
-    /// complement for floats, exact for every input, NaN included), `x` for `x ^ true`,
-    /// else `x ^ true`.
+    /// The negation of an i1: `x` for `x ^ true`, a constant folded, else `x ^ true`.
+    /// (Compares are not inverted here: the clean-up's patterns read the original
+    /// predicates, and an inverted copy of a compare with other uses costs one more.)
     pub fn not1(&mut self, v: Val) -> Result<Val> {
         if let Val::Inst(i) = v {
             let op = self.insts[i as usize].op.clone();
             match op {
-                OpDef::Cmp(p, a, b) if p <= 15 => return self.cmp(15 - p, a, b),
-                OpDef::Cmp(p, a, b) if (32..=41).contains(&p) => {
-                    let q = match p {
-                        32 => 33,
-                        33 => 32,
-                        34 => 37,
-                        37 => 34,
-                        35 => 36,
-                        36 => 35,
-                        38 => 41,
-                        41 => 38,
-                        39 => 40,
-                        _ => 39,
-                    };
-                    return self.cmp(q, a, b);
-                }
                 OpDef::Bin(12, x, y) if self.br.const_int(y).is_some_and(|k| k & 1 == 1) && self.type_of_val(x) == self.type_of_val(v) => {
                     return Ok(x);
                 }
@@ -505,7 +489,18 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 }
                 let c = *self.val(*cond)?.first().ok_or_else(|| EmitError::Malformed("empty cond".into()))?;
                 let (tb, eb, join) = (self.new_block(), self.new_block(), self.new_block());
-                self.terminate(TermDef::CondBr(c, tb, eb));
+                // a branch on `x ^ true` is the branch on `x` with its targets swapped
+                let negated = match c {
+                    Val::Inst(i) => match self.insts[i as usize].op.clone() {
+                        OpDef::Bin(12, x, k) if self.br.const_int(k).is_some_and(|k| k & 1 == 1) && self.type_of_val(x) == self.int_ty(1) => Some(x),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                self.terminate(match negated {
+                    Some(x) => TermDef::CondBr(x, eb, tb),
+                    None => TermDef::CondBr(c, tb, eb),
+                });
                 let entry_defs = self.defs.clone();
                 let mut edges = Vec::new();
                 for (b, body) in [(tb, then), (eb, els)] {
