@@ -229,6 +229,17 @@ pub fn specs(t: &Tiers) -> Vec<Spec> {
         b.r(&format!("sel.hoist.{op}.l"), floats, &format!("(select:{{t}} ?c ({op}:{{t}} ?a ?x) ({op}:{{t}} ?b ?x))"), &format!("({op}:{{t}} (select:{{t}} ?c ?a ?b) ?x)"), &[], "base");
         b.r(&format!("sel.hoist.{op}.r"), floats, &format!("(select:{{t}} ?c ({op}:{{t}} ?x ?a) ({op}:{{t}} ?x ?b))"), &format!("({op}:{{t}} ?x (select:{{t}} ?c ?a ?b))"), &[], "base");
     }
+    // an operation of two selects on one condition is a select of the operation
+    // (with constant arms the arm folds: legacy-multiply guards summed share one guard)
+    for op in ["add", "sub", "mul", "and", "or", "xor"] {
+        b.r(&format!("op.sel.sel.{op}"), ints, &format!("({op}:{{t}} (select:{{t}} ?c ?a ?b) (select:{{t}} ?c ?d ?e))"), &format!("(select:{{t}} ?c ({op}:{{t}} ?a ?d) ({op}:{{t}} ?b ?e))"), &[Const("?a"), Const("?d")], "base");
+        b.r(&format!("op.sel.sel.else.{op}"), ints, &format!("({op}:{{t}} (select:{{t}} ?c ?a ?b) (select:{{t}} ?c ?d ?e))"), &format!("(select:{{t}} ?c ({op}:{{t}} ?a ?d) ({op}:{{t}} ?b ?e))"), &[Const("?b"), Const("?e")], "base");
+    }
+    for op in ["fadd", "fsub", "fmul"] {
+        b.r(&format!("op.sel.sel.{op}"), floats, &format!("({op}:{{t}} (select:{{t}} ?c ?a ?b) (select:{{t}} ?c ?d ?e))"), &format!("(select:{{t}} ?c ({op}:{{t}} ?a ?d) ({op}:{{t}} ?b ?e))"), &[Const("?a"), Const("?d")], "base");
+        b.r(&format!("op.sel.sel.else.{op}"), floats, &format!("({op}:{{t}} (select:{{t}} ?c ?a ?b) (select:{{t}} ?c ?d ?e))"), &format!("(select:{{t}} ?c ({op}:{{t}} ?a ?d) ({op}:{{t}} ?b ?e))"), &[Const("?b"), Const("?e")], "base");
+    }
+
     let tys8 = [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::F16, Ty::F32, Ty::F64];
     for c in ["zext", "sext", "trunc", "bitcast", "uitofp", "sitofp", "fptoui", "fptosi", "fpext", "fptrunc"] {
         for to in tys8 {

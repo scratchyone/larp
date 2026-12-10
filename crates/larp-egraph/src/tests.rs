@@ -78,3 +78,11 @@ fn smt_validates() {
     // the sign fix-up of a uitofp is a no-op in both environments
     assert_eq!(p("(select:f32 (fcmp.oeq:i1 (uitofp:f32 %0:i32) #0:f32) #0:f32 (uitofp:f32 %0:i32))", "(uitofp:f32 %0:i32)"), Verdict::Proven);
 }
+
+#[test]
+fn summed_guards_share_one_guard() {
+    // legacy(a0, b) + legacy(a1, b): the b == 0 test moves out of both terms
+    let g = "(fadd:f32 (select:f32 (or:i1 (fcmp.oeq:i1 %0:f32 #0:f32) (fcmp.oeq:i1 %2:f32 #0:f32)) #0:f32 (fmul:f32 %0:f32 %2:f32)) (select:f32 (or:i1 (fcmp.oeq:i1 %1:f32 #0:f32) (fcmp.oeq:i1 %2:f32 #0:f32)) #0:f32 (fmul:f32 %1:f32 %2:f32)))";
+    let (before, after) = run(g, &[]);
+    assert!(after < before, "{before} -> {after}");
+}
