@@ -9249,6 +9249,9 @@ impl Host {
                 // that this submission's queue (and every later one) goes
                 // behind it ([`Host::behind_copies`]) before the sender has
                 // sent it: the queue waits on the card.
+                // Copies of the submitting thread's own still unsignalled
+                // get their signal first: values go up in the order sent.
+                self.signal_copies();
                 let value = self.copy_sent.fetch_add(1, Ordering::AcqRel) + 1;
                 let _p = part(Part::AsyncPush);
                 copy_async::push(copy_async::Job { number, value, tiles, pieces, up, heap });
@@ -9584,7 +9587,7 @@ impl Host {
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
         crate::submitzones::count(crate::submitzones::Count::Copies, copies.len() as u64);
-        crate::submitzones::count(crate::submitzones::Count::CopyBytes, copies.iter().map(|c| c.len).sum());
+        crate::submitzones::count_with(crate::submitzones::Count::CopyBytes, || copies.iter().map(|c| c.len).sum());
         crate::submitzones::count_classes(copies.iter().map(|c| (c.class as usize, c.len)));
         let runs_timer = crate::submitzones::part(crate::submitzones::Part::CopyRuns);
         let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
