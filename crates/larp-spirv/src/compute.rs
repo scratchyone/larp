@@ -303,6 +303,12 @@ pub(super) struct Emit<'a> {
     origins: HashMap<Value, (Value, u8)>,
     /// Loads (by first value) whose address an image instruction needs.
     addr_needed: HashSet<Value>,
+    /// Scalar loads (by instruction offset) of the constant table after the program's code,
+    /// with the dwords they read ([`code_constants`]); empty when the program's code address
+    /// is used for anything else.
+    code_loads: HashMap<usize, Vec<u32>>,
+    /// Joined descriptors (by the phi of their first dword) and each edge's first dword.
+    desc_phis: HashMap<Value, Vec<Value>>,
     image_arrays: HashMap<image::Class, (Id, Id)>,
     sampler_arrays: HashMap<u32, (Id, Id)>,
     /// Values scalar moves set to constants.
@@ -441,6 +447,50 @@ impl<'a> Emit<'a> {
                 }
             }
         }
+        // Descriptors joined at a block entry (the same descriptor loaded on each path in):
+        // dword k of a phi is dword k of the phi of its first register, where on every edge
+        // the arguments are dwords k and 0 of one load (or of such a phi).
+        let mut desc_phis: HashMap<Value, Vec<Value>> = HashMap::new();
+        loop {
+            let mut changed = false;
+            for b in &p.blocks {
+                for phi in &b.phis {
+                    let Reg::S(r) = phi.reg else { continue };
+                    if origins.contains_key(&phi.value) {
+                        continue;
+                    }
+                    let Some(&(_, k)) = phi.args.first().and_then(|a| origins.get(a)) else {
+                        continue;
+                    };
+                    let Some(base) = r.checked_sub(k) else {
+                        continue;
+                    };
+                    let Some(head) = b.phis.iter().find(|h| h.reg == Reg::S(base)) else {
+                        continue;
+                    };
+                    let firsts: Option<Vec<Value>> = phi
+                        .args
+                        .iter()
+                        .zip(&head.args)
+                        .map(|(a, h)| match (origins.get(a), origins.get(h)) {
+                            (Some(&(f, j)), Some(&(g, 0))) if j == k && f == g && f == *h => {
+                                Some(f)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let Some(firsts) = firsts else { continue };
+                    origins.insert(phi.value, (head.value, k));
+                    if k == 0 {
+                        desc_phis.insert(phi.value, firsts);
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         let mut constants = HashMap::new();
         for b in &p.blocks {
             for inst in &b.insts {
@@ -486,6 +536,7 @@ impl<'a> Emit<'a> {
                 }
             }
         }
+        let code_loads = code_constants(p, &native.code, &mut constants);
         let mut addr_needed = HashSet::new();
         for b in &p.blocks {
             for inst in &b.insts {
@@ -495,7 +546,14 @@ impl<'a> Emit<'a> {
                             && let Some((first, _)) =
                                 inst.read(Reg::S(code)).and_then(|v| origins.get(&v))
                         {
-                            addr_needed.insert(*first);
+                            let mut work = vec![*first];
+                            while let Some(f) = work.pop() {
+                                if addr_needed.insert(f)
+                                    && let Some(args) = desc_phis.get(&f)
+                                {
+                                    work.extend(args.iter().copied());
+                                }
+                            }
                         }
                     }
                 }
@@ -540,6 +598,8 @@ impl<'a> Emit<'a> {
             interface_extra: Vec::new(),
             origins,
             addr_needed,
+            code_loads,
+            desc_phis,
             image_arrays: HashMap::new(),
             sampler_arrays: HashMap::new(),
             constants,
@@ -564,6 +624,13 @@ impl<'a> Emit<'a> {
         };
         let threads = cs.threads;
         let loops = loops(self.st, self.p.blocks.len()).map_err(|w| (0, w))?;
+        // Where a joined descriptor lies is joined with it.
+        for f in self.desc_phis.keys() {
+            if self.addr_needed.contains(f) {
+                self.spill.insert(Key::AddrLo(*f));
+                self.spill.insert(Key::AddrHi(*f));
+            }
+        }
         // Every phi lives in a variable.
         for b in &self.p.blocks {
             for phi in &b.phis {
@@ -1166,6 +1233,15 @@ impl<'a> Emit<'a> {
             let phis = self.p.blocks[s].phis.clone();
             let mut stores = Vec::new();
             for phi in &phis {
+                if let Some(args) = self.desc_phis.get(&phi.value)
+                    && self.addr_needed.contains(&phi.value)
+                {
+                    let f = args[k];
+                    stores.push((Key::AddrLo(phi.value), self.get(Key::AddrLo(f))?));
+                    stores.push((Key::AddrHi(phi.value), self.get(Key::AddrHi(f))?));
+                }
+            }
+            for phi in &phis {
                 let key = self.phi_key(phi.reg, phi.value);
                 let new = match key {
                     Key::MaskPhi(v) => {
@@ -1219,6 +1295,189 @@ impl<'a> Emit<'a> {
         }
         Ok(())
     }
+}
+
+/// The program's reads of the constant table its compiler appended to the code: an
+/// `s_getpc_b64` address (the next instruction's, as a byte offset in `code`), offset by
+/// `s_add_u32`/`s_addc_u32` constants, as the base of `s_load_dword*`. Returns those loads
+/// with their dwords (also entered in `constants`), or nothing when a code address is put to
+/// any other use (the program is then refused at `s_getpc_b64`).
+fn code_constants(
+    p: &Program,
+    code: &[u8],
+    constants: &mut HashMap<Value, u32>,
+) -> HashMap<usize, Vec<u32>> {
+    use larp_shader::gfx10::{Fields, Operand};
+    let konst =
+        |o: &Operand, inst: &larp_shader::ir::Inst, constants: &HashMap<Value, u32>| match *o {
+            Operand::Literal(x) => Some(x),
+            Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+            Operand::Const(c @ 193..=208) => Some((192 - i32::from(c)) as u32),
+            Operand::Scalar { code, .. } => inst
+                .read(Reg::S(code))
+                .and_then(|v| constants.get(&v).copied()),
+            _ => None,
+        };
+    let mut lo: HashMap<Value, i64> = HashMap::new();
+    let mut hi: HashSet<Value> = HashSet::new();
+    // Instructions (by offset) that only carry code addresses.
+    let mut carriers: HashSet<usize> = HashSet::new();
+    loop {
+        let before = lo.len() + hi.len();
+        for b in &p.blocks {
+            for phi in &b.phis {
+                if phi.args.iter().all(|a| hi.contains(a)) {
+                    hi.insert(phi.value);
+                }
+                if let Some(&x) = phi.args.first().and_then(|a| lo.get(a))
+                    && phi.args.iter().all(|a| lo.get(a) == Some(&x))
+                {
+                    lo.insert(phi.value, x);
+                }
+            }
+            for inst in &b.insts {
+                let Fields::Sop {
+                    dst: Some(Operand::Scalar { code: d, .. }),
+                    src,
+                    ..
+                } = &inst.fields
+                else {
+                    continue;
+                };
+                let w = |k: u8| inst.write(Reg::S(d + k));
+                let r = |o: &Operand| match *o {
+                    Operand::Scalar { code, .. } => inst.read(Reg::S(code)),
+                    _ => None,
+                };
+                let at = inst.machine.offset;
+                match inst.name() {
+                    "s_getpc_b64" => {
+                        if let (Some(l), Some(h)) = (w(0), w(1)) {
+                            lo.insert(l, at as i64 + 4);
+                            hi.insert(h);
+                            carriers.insert(at);
+                        }
+                    }
+                    "s_add_u32" | "s_add_i32" if src.len() == 2 => {
+                        for (a, c) in [(&src[0], &src[1]), (&src[1], &src[0])] {
+                            if let (Some(&x), Some(k)) =
+                                (r(a).and_then(|v| lo.get(&v)), konst(c, inst, constants))
+                                && let Some(l) = w(0)
+                            {
+                                lo.insert(l, x + i64::from(k as i32));
+                                carriers.insert(at);
+                            }
+                        }
+                    }
+                    "s_addc_u32" if src.len() == 2 => {
+                        for (a, c) in [(&src[0], &src[1]), (&src[1], &src[0])] {
+                            if r(a).is_some_and(|v| hi.contains(&v))
+                                && konst(c, inst, constants) == Some(0)
+                                && let Some(h) = w(0)
+                            {
+                                hi.insert(h);
+                                carriers.insert(at);
+                            }
+                        }
+                    }
+                    "s_mov_b32" | "s_mov_b64" => {
+                        for k in 0..if inst.name() == "s_mov_b64" { 2 } else { 1 } {
+                            let Some(&Operand::Scalar { code: s, .. }) = src.first() else {
+                                continue;
+                            };
+                            let Some(v) = inst.read(Reg::S(s + k)) else {
+                                continue;
+                            };
+                            if let (Some(&x), Some(t)) = (lo.get(&v), w(k)) {
+                                lo.insert(t, x);
+                                carriers.insert(at);
+                            }
+                            if hi.contains(&v)
+                                && let Some(t) = w(k)
+                            {
+                                hi.insert(t);
+                                carriers.insert(at);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if lo.len() + hi.len() == before {
+            break;
+        }
+    }
+    if lo.is_empty() {
+        return HashMap::new();
+    }
+    let mut loads = HashMap::new();
+    let mut found = Vec::new();
+    for b in &p.blocks {
+        for inst in &b.insts {
+            let code_reads: Vec<Value> = inst
+                .reads
+                .iter()
+                .map(|r| r.1)
+                .filter(|v| lo.contains_key(v) || hi.contains(v))
+                .collect();
+            if code_reads.is_empty() || carriers.contains(&inst.machine.offset) {
+                continue;
+            }
+            let Fields::Smem {
+                data: Some(Operand::Scalar { code: d, dwords }),
+                base: Operand::Scalar { code: s, .. },
+                offset,
+                soffset,
+                ..
+            } = &inst.fields
+            else {
+                return HashMap::new();
+            };
+            if !inst.name().starts_with("s_load_dword") {
+                return HashMap::new();
+            }
+            let (Some(Some(&x)), Some(true)) = (
+                inst.read(Reg::S(*s)).map(|v| lo.get(&v)),
+                inst.read(Reg::S(s + 1)).map(|v| hi.contains(&v)),
+            ) else {
+                return HashMap::new();
+            };
+            let so = match soffset {
+                Operand::Scalar {
+                    code: larp_shader::gfx10::NULL,
+                    ..
+                } => Some(0),
+                o => konst(o, inst, constants),
+            };
+            let Some(so) = so else {
+                return HashMap::new();
+            };
+            let at = (x + i64::from(*offset) + i64::from(so)) & !3;
+            let mut words = Vec::new();
+            for k in 0..i64::from(*dwords) {
+                let o = at + 4 * k;
+                let Some(w) = usize::try_from(o)
+                    .ok()
+                    .and_then(|o| code.get(o..o + 4))
+                    .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+                else {
+                    return HashMap::new();
+                };
+                words.push(w);
+            }
+            found.push((inst, *d, words));
+        }
+    }
+    for (inst, d, words) in found {
+        for (k, &w) in words.iter().enumerate() {
+            if let Some(v) = inst.write(Reg::S(d + k as u8)) {
+                constants.insert(v, w);
+            }
+        }
+        loads.insert(inst.machine.offset, words);
+    }
+    loads
 }
 
 fn self_offset(p: &Program, b: usize) -> usize {

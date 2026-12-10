@@ -483,6 +483,20 @@ impl Emit<'_> {
             unreachable!()
         };
         let name = inst.name();
+        if name == "s_getpc_b64" {
+            // Only the constant table's loads read it (`compute::code_constants`), and those
+            // are constants: the value itself is never used.
+            if self.code_loads.is_empty() {
+                return Err(name);
+            }
+            for &(r, v) in &inst.writes {
+                if matches!(r, Reg::S(_)) {
+                    let z = self.c_u32(0);
+                    self.define(Key::Data(v), z);
+                }
+            }
+            return Ok(());
+        }
         if matches!(name, "s_setreg_imm32_b32" | "s_setreg_b32") {
             let h = u32::from(imm.ok_or("a hardware register write")? as u16);
             let (id, off, size) = (h & 0x3F, h >> 6 & 0x1F, (h >> 11 & 0x1F) + 1);
@@ -1469,8 +1483,10 @@ impl Emit<'_> {
                 }
             }
             "v_swap_b32" => {
-                let (Some(&Operand::Vector { reg: sreg, .. }), Some(Operand::Vector { reg: dreg, .. })) =
-                    (v.src.first(), v.dst)
+                let (
+                    Some(&Operand::Vector { reg: sreg, .. }),
+                    Some(Operand::Vector { reg: dreg, .. }),
+                ) = (v.src.first(), v.dst)
                 else {
                     return Err("v_swap_b32");
                 };
@@ -2279,6 +2295,15 @@ impl Emit<'_> {
         if !name.starts_with("s_load_dword") && !name.starts_with("s_buffer_load_dword") {
             return Err(name);
         }
+        if let Some(words) = self.code_loads.get(&inst.machine.offset).cloned() {
+            for (k, w) in words.into_iter().enumerate() {
+                if let Some(v) = inst.write(Reg::S(dst + k as u8)) {
+                    let c = self.c_u32(w);
+                    self.define(Key::Data(v), c);
+                }
+            }
+            return Ok(());
+        }
         let b0 = self.operand(inst, base, 0)?;
         let b1 = self.operand(inst, base, 1)?;
         let ffff = self.c_u32(0xFFFF);
@@ -2290,20 +2315,6 @@ impl Emit<'_> {
         let not3 = self.c_u32(!3);
         let off = self.u(op::BITWISE_AND, off, not3);
         let buffer = name.starts_with("s_buffer");
-        if !buffer
-            && let Some(first) = inst
-                .write(Reg::S(*dst))
-                .filter(|f| self.addr_needed.contains(f))
-        {
-            {
-                // Where the descriptors lie, for the image instructions that take them.
-                let x = self.i(op::BITCAST, self.t.v2u32, &[addr]);
-                let lo = self.i(op::COMPOSITE_EXTRACT, self.t.u32_, &[x, 0]);
-                let hi = self.i(op::COMPOSITE_EXTRACT, self.t.u32_, &[x, 1]);
-                self.define(Key::AddrLo(first), lo);
-                self.define(Key::AddrHi(first), hi);
-            }
-        }
         let limit = if buffer {
             let num = self.operand(inst, base, 2)?;
             let sixteen = self.c_u32(16);
@@ -2319,11 +2330,24 @@ impl Emit<'_> {
         };
         if !buffer {
             // The signed offset of s_load reaches below the base.
-            let off64 = {
-                let x = self.i(op::BITCAST, self.t.u32_, &[off]);
-                self.zext64(x)
-            };
+            let so64 = self.zext64(so);
+            let imm64 = self.c_u64(i64::from(*offset) as u64);
+            let off64 = self.add64(so64, imm64);
+            let not3 = self.c_u64(!3);
+            let off64 = self.i(op::BITWISE_AND, self.t.u64_, &[off64, not3]);
             addr = self.add64(addr, off64);
+            if let Some(first) = inst
+                .write(Reg::S(*dst))
+                .filter(|f| self.addr_needed.contains(f))
+            {
+                // Where the descriptors lie (offset included), for the image instructions
+                // that take them.
+                let x = self.i(op::BITCAST, self.t.v2u32, &[addr]);
+                let lo = self.i(op::COMPOSITE_EXTRACT, self.t.u32_, &[x, 0]);
+                let hi = self.i(op::COMPOSITE_EXTRACT, self.t.u32_, &[x, 1]);
+                self.define(Key::AddrLo(first), lo);
+                self.define(Key::AddrHi(first), hi);
+            }
         } else {
             let o = self.zext64(off);
             addr = self.add64(addr, o);
