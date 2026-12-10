@@ -125,6 +125,9 @@ pub enum Rule {
     /// A value in the cross-pipeline invariant slice (DESIGN.md 4.1: position, clip/cull,
     /// depth): the reference's own lowering, verbatim.
     InvariantVerbatim,
+    /// A value whose operands the emitter could not resolve (no machine value for them),
+    /// taken whole as the reference's DXIL for the machine value the lift tied to it.
+    SpliceByValue,
 }
 
 /// Resolves the machine-model ops (memory, descriptors, inputs, exports, system values)
@@ -576,6 +579,20 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 let pure = !i.op.has_effect() && !matches!(i.op, Op::VarSet(_));
                 return match i.dst {
                     Some(d) if pure => {
+                        // The lift tied a machine value to this result: the reference's
+                        // DXIL for it stands in for the whole unresolved chain (an f16
+                        // interpolation's dword, the last step of a med3).
+                        if let Ok(out) = env.emit(self, i, &[])
+                            && out.len() == usize::from(i.ty.lanes.max(1))
+                        {
+                            self.rule(Rule::SpliceByValue);
+                            let slot = d.0 as usize;
+                            if self.vals.len() <= slot {
+                                self.vals.resize(slot + 1, None);
+                            }
+                            self.vals[slot] = Some(out);
+                            return Ok(());
+                        }
                         self.poisoned.insert(d.0, why);
                         let t = self.scalar_ty(i.ty.scalar);
                         let u = self.undef_of(t);
@@ -596,7 +613,7 @@ impl<'b, 'm> Emitter<'b, 'm> {
             // A value the environment cannot give stays unresolved until something other
             // than the environment reads it (the environment's splices read the reference's
             // operands, not these): a descriptor dword the reference turned into a handle.
-            Err(why) if to_env && !i.op.has_effect() && i.dst.is_some() => {
+            Err(why) if (to_env || reference_first(&i.op)) && !i.op.has_effect() && i.dst.is_some() => {
                 let d = i.dst.unwrap();
                 self.poisoned.insert(d.0, why);
                 let t = self.scalar_ty(i.ty.scalar);
@@ -1481,6 +1498,7 @@ fn reference_first(op: &Op) -> bool {
             | Op::FirstBit { .. }
             | Op::Barrier
             | Op::Kill
+            | Op::FCmp(Cc::Class)
     )
 }
 
