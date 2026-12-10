@@ -789,14 +789,14 @@ pub fn transfer(dag: &ExprDag, n: NodeId, f: &dyn Fn(NodeId) -> Fact) -> Fact {
         (Op::Const(v), Scalar::I1) if v.len() == 1 => Fact::B(BFact { can_true: v[0] & 1 != 0, can_false: v[0] & 1 == 0 }),
         (Op::FAdd, Scalar::F32) => Fact::F(fadd(af(0).f(), af(1).f())),
         (Op::FSub, Scalar::F32) => Fact::F(fadd(af(0).f(), fneg(af(1).f()))),
-        (Op::FMul, Scalar::F32) => Fact::F(fmul(af(0).f(), af(1).f())),
+        (Op::FMul, Scalar::F32) => Fact::F(square(node, fmul(af(0).f(), af(1).f()))),
         (Op::FMad | Op::Fma, Scalar::F32) => {
             // fused or not: the product's hull is within the rounded product's ± 1 ulp
             let m = fmul(af(0).f(), af(1).f());
             let m = FFact { lo: down(m.lo), hi: up(m.hi), ..m };
             Fact::F(fadd(m, af(2).f()))
         }
-        (Op::MulLegacy, Scalar::F32) => Fact::F(legacy_mul(af(0).f(), af(1).f())),
+        (Op::MulLegacy, Scalar::F32) => Fact::F(square(node, legacy_mul(af(0).f(), af(1).f()))),
         (Op::MadLegacy { .. }, Scalar::F32) => {
             let m = legacy_mul(af(0).f(), af(1).f());
             let m = FFact { lo: down(m.lo), hi: up(m.hi), ..m };
@@ -911,6 +911,16 @@ fn fcmp(cc: Cc, a: FFact, b: FFact) -> BFact {
         _ => (true, true),
     };
     BFact { can_true: t, can_false: fa }
+}
+
+/// `x * x` (one operand twice): the sign bit is clear (or NaN), whatever `x` is.
+fn square(node: &crate::dag::Node, r: FFact) -> FFact {
+    if node.args.len() != 2 || node.args[0] != node.args[1] || !r.numeric() {
+        return r;
+    }
+    let lo = r.lo.max(0.0);
+    let hi = r.hi.max(0.0);
+    FFact { lo, hi, nzero: false, pzero: r.pzero || r.nzero || lo == 0.0, ..r }
 }
 
 /// lower.rs `legacy_mul`: `select(a == 0 || b == 0, +0, a * b)`.
