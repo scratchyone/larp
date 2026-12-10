@@ -533,6 +533,16 @@ impl Enc<'_> {
         } else {
             effect(func)
         };
+        // Implicit derivatives (samples with a computed LOD, calculateLOD,
+        // derivatives) read the quad's other lanes: like wave operations they
+        // must run where every path runs, in the reference's order, with
+        // arguments equal for every input (HOME-3121).
+        if class != Effect::Lanes && quad_dependent(self.m, f, args) {
+            if !block_always {
+                return Err(format!("{} quad-dependent {short} in a block not every path runs", self.tag));
+            }
+            self.lanes.push(LaneOp { what: name.clone(), args: a.iter().map(|(t, w)| Val::S(t.clone(), *w)).collect() });
+        }
         match class {
             Effect::Pure | Effect::Reads => {
                 if let Some(w) = self.width(ty).ok()
@@ -595,6 +605,16 @@ impl Enc<'_> {
         let Val::P(g, at) = self.get(p)? else { return Err("memory access through a non-place".into()) };
         Ok(vec![(bv(u64::from(g), 32), 32), (at, 32)])
     }
+}
+
+/// Whether call `f(args)` reads other lanes of its quad: the samples with
+/// implicit derivatives and LOD ([`super::lane_dependent`]) and the
+/// derivative opcodes of `dx.op.unary` (83-86, DerivCoarseX..DerivFineY).
+fn quad_dependent(m: &Module, f: u32, args: &[V]) -> bool {
+    let name = &m.funcs[f as usize].name;
+    super::lane_dependent(name)
+        || (name.starts_with("dx.op.unary.")
+            && args.first().and_then(|&a| m.int_value(a)).is_some_and(|op| (83..=86).contains(&op)))
 }
 
 /// Blocks in an order where every edge goes forward, or `Err` on a loop.
@@ -766,7 +786,7 @@ fn eval(e: &mut Enc, i: u32, always_block: bool, discards: bool) -> Result<Val, 
             _ => return Err("extract of a scalar".into()),
         },
         Op::Call(f, args) => {
-            let lane = effect(&m.funcs[*f as usize]) == Effect::Lanes;
+            let lane = effect(&m.funcs[*f as usize]) == Effect::Lanes || quad_dependent(m, *f, args);
             if lane && discards {
                 return Err("wave operation in a module that discards".into());
             }
