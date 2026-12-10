@@ -199,7 +199,7 @@ def storage_report(ev, out):
     }
 
 
-def repetition_report(frames, ev, out):
+def repetition_report(frames, ev, out, lap_s):
     R = ev.get("R", [])
     if not R:
         return
@@ -230,20 +230,14 @@ def repetition_report(frames, ev, out):
     if len(pts) < 100:
         return
     us_list = [u for u, _ in pts]
-    lap_of = []
-    lap = 0
-    last = None
-    for u, m in pts:
-        if last is not None and m < last - 10_000:
-            lap += 1
-        lap_of.append(lap)
-        last = m
+    lap_ms = int(lap_s * 1000)
 
     def place(t):
         i = bisect.bisect_right(us_list, t) - 1
         if i < 0:
             return None
-        return lap_of[i], pts[i][1]
+        m = pts[i][1]
+        return m // lap_ms, m % lap_ms
 
     by_lap = defaultdict(lambda: defaultdict(list))
     for p in R:
@@ -277,6 +271,39 @@ def repetition_report(frames, ev, out):
     out["laps"] = res
 
 
+KEY = [
+    "stage_us.texture send", "stage_us.small send", "part_us.mips", "part_us.texture uploads",
+    "tex.make_us_drain", "tex.made_drain", "tex.made_thread",
+    "mips.reads", "mips.read_bytes", "mips.from_kept", "mips.from_shown", "mips.not_found", "mips.detile_us",
+    "mipstream.us", "mipstream.ops",
+    "ds.done", "ds.destination_bytes", "ds.busy_us", "ds.unpack_us", "ds.inflate_us", "ds.stored", "ds.decoded",
+    "title.sleep_us", "d.pso_blocked_us",
+]
+
+
+def lap_report(frames, out, lap_s, budget_ms):
+    """Per lap of the route: frame-time distribution and the means of the key columns."""
+    lap_ms = int(lap_s * 1000)
+    laps = defaultdict(list)
+    last = None
+    for r in frames:
+        m = signed(r.get("g.route_ms", 0))
+        if m <= 0 or r["interval_us"] <= 0:
+            continue
+        laps[m // lap_ms].append(r)
+    res = {}
+    for lap, rows in sorted(laps.items()):
+        iv = [r["interval_us"] / 1000 for r in rows]
+        d = dist(iv)
+        d["over_budget"] = sum(1 for x in iv if x > budget_ms)
+        d["over_50ms"] = sum(1 for x in iv if x > 50)
+        d["over_100ms"] = sum(1 for x in iv if x > 100)
+        d["means"] = {k: round(statistics.fmean(r.get(k, 0) for r in rows), 2) for k in KEY if k in rows[0]}
+        d["max_of"] = {k: max(r.get(k, 0) for r in rows) for k in KEY if k in rows[0]}
+        res[f"lap{lap}"] = d
+    out["laps_frames"] = res
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("tape")
@@ -284,6 +311,7 @@ def main(argv=None):
     ap.add_argument("--from-us", type=int, default=0)
     ap.add_argument("--to-us", type=int, default=1 << 62)
     ap.add_argument("--json")
+    ap.add_argument("--lap-s", type=float, default=320.0)
     a = ap.parse_args(argv)
     d = Path(a.tape)
     frames = [r for r in read_frames(d / "frames.csv") if a.from_us <= r["us"] < a.to_us]
@@ -295,7 +323,8 @@ def main(argv=None):
     frame_report(frames, a.budget_ms, out)
     attribution(frames, a.budget_ms, out)
     storage_report(ev, out)
-    repetition_report(frames, ev, out)
+    repetition_report(frames, ev, out, a.lap_s)
+    lap_report(frames, out, a.lap_s, a.budget_ms)
     text = json.dumps(out, indent=1)
     if a.json:
         Path(a.json).write_text(text)
