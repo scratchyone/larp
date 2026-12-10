@@ -55,7 +55,7 @@ impl Class {
             match kind {
                 "resolve" => Class::Resolve,
                 "barrier" => Class::Barrier,
-                "query" => Class::Query,
+                "query" | "query_resolve" | "write_value" => Class::Query,
                 "rt_build" => Class::RtBuild,
                 "host" => Class::Host,
                 "present" => Class::Present,
@@ -231,11 +231,11 @@ pub struct Ir {
     pub succs: Vec<Vec<u32>>,
 }
 
-fn node_from(cmd: &Cmd, id: usize, frame: usize, q: Queue) -> Node {
+fn node_from(cmd: &Cmd, id: usize, frame: usize, q: Queue, has_wf: bool) -> Node {
     let class = Class::of(&cmd.kind);
     let mw = match &cmd.mw {
         Some(m) => m.clone(),
-        None if kind_must_writes(&cmd.kind) => cmd.w.clone(),
+        None if !has_wf && kind_must_writes(&cmd.kind) => cmd.w.clone(),
         None => Vec::new(),
     };
     Node {
@@ -291,11 +291,20 @@ impl Ir {
     }
 
     pub fn build(tape: &Tape) -> Ir {
-        let mut ir = Ir { cpu_readable: SpanSet::from_spans(&tape.cpu_readable), ..Ir::default() };
+        let mut ir = Ir { warnings: tape.notes.clone(), cpu_readable: SpanSet::from_spans(&tape.cpu_readable), ..Ir::default() };
         for ft in &tape.frames {
             for &(s, e) in &ft.cpu_readable {
                 ir.cpu_readable.insert(s, e);
             }
+        }
+        // Must-writes: the tape's `wf` when it has any (v0.1: r/w are
+        // may-supersets, so a copy's or clear's `w` can be larger than what
+        // it writes); a tape without `wf` anywhere falls back to the kind.
+        let has_wf = tape.frames.iter().any(|f| f.cmds.iter().any(|c| c.mw.is_some()));
+        if !has_wf && tape.frames.iter().any(|f| f.cmds.iter().any(|c| kind_must_writes(&c.kind))) {
+            ir.warnings.push(
+                "tape has no wf (must-write) fields: T2 assumes clears/copies/resolves overwrite their whole w span".into(),
+            );
         }
         // Linearize, with fence vector clocks.
         let mut qpos = [0u64; 3];
@@ -326,69 +335,94 @@ impl Ir {
             for v in by_list.values_mut() {
                 v.sort_by_key(|c| (c.i, c.line));
             }
-            let mut subs: Vec<(usize, &crate::tape::Submit)> = ft.submits.iter().enumerate().collect();
-            subs.sort_by_key(|(n, s)| (s.seq.unwrap_or(u64::MAX), *n));
+            let list_q: HashMap<u64, Queue> = ft.lists.iter().filter_map(|l| l.q.map(|q| (l.l, q))).collect();
+            // Submissions and fence waits/signals in title call order.
+            enum Ev2 {
+                Submit(usize),
+                Sync(usize),
+            }
+            let mut evs: Vec<((u64, usize), Ev2)> = Vec::new();
+            for (n, s) in ft.submits.iter().enumerate() {
+                evs.push(((s.seq.unwrap_or(u64::MAX), s.line), Ev2::Submit(n)));
+            }
+            for (n, s) in ft.syncs.iter().enumerate() {
+                evs.push(((s.seq.unwrap_or(u64::MAX), s.line), Ev2::Sync(n)));
+            }
+            evs.sort_by_key(|e| e.0);
             let mut placed: HashMap<u64, usize> = HashMap::new();
-            let emit = |ir: &mut Ir,
-                            q: Queue,
-                            lists: &[u64],
-                            sub: Option<usize>,
-                            waits: &[(u64, u64)],
-                            signals_out: &[(u64, u64)],
-                            qpos: &mut [u64; 3],
-                            qvc: &mut [[u64; 3]; 3],
-                            signals: &mut HashMap<u64, Vec<(u64, [u64; 3])>>,
-                            placed: &mut HashMap<u64, usize>| {
-                let slot = q.slot().min(2);
-                let mut vc = qvc[slot];
-                for &(fence, v) in waits {
-                    match signals.get(&fence).and_then(|sv| sv.iter().find(|(val, _)| *val >= v)) {
-                        Some((_, svc)) => {
-                            for k in 0..3 {
-                                vc[k] = vc[k].max(svc[k]);
-                            }
+            let wait = |ir: &mut Ir, signals: &HashMap<u64, Vec<(u64, [u64; 3])>>, qvc: &mut [[u64; 3]; 3], slot: usize, fence: u64, v: u64| {
+                match signals.get(&fence).and_then(|sv| sv.iter().find(|(val, _)| *val >= v)) {
+                    Some((_, svc)) => {
+                        for k in 0..3 {
+                            qvc[slot][k] = qvc[slot][k].max(svc[k]);
                         }
-                        None => ir.warnings.push(format!(
-                            "frame {}: wait on fence {fence} >= {v} with no earlier signal (ignored)",
-                            ft.f
-                        )),
                     }
-                }
-                for &l in lists {
-                    if let Some(prev) = placed.get(&l) {
-                        if sub != Some(*prev) || sub.is_none() {
-                            ir.warnings.push(format!("frame {}: list {l} submitted again; its commands are placed once", ft.f));
-                        }
-                        continue;
-                    }
-                    placed.insert(l, sub.unwrap_or(usize::MAX));
-                    let Some(cmds) = by_list.get(&l) else { continue };
-                    for c in cmds {
-                        let id = ir.nodes.len();
-                        let mut n = node_from(c, id, fi, q);
-                        qpos[slot] += 1;
-                        vc[slot] = qpos[slot];
-                        n.pos = qpos[slot];
-                        n.vc = vc;
-                        n.submit = sub;
-                        ir.nodes.push(n);
-                    }
-                }
-                qvc[slot] = vc;
-                for &(fence, v) in signals_out {
-                    signals.entry(fence).or_default().push((v, vc));
+                    None => ir.warnings.push(format!("frame {}: wait on fence {fence} >= {v} with no earlier signal (ignored)", ft.f)),
                 }
             };
-            for (n, s) in &subs {
-                let q = s.q.unwrap_or(Queue::Direct);
-                emit(&mut ir, q, &s.lists, Some(*n), &s.waits, &s.signals, &mut qpos, &mut qvc, &mut signals, &mut placed);
+            let push_node = |ir: &mut Ir, mut n: Node, slot: usize, qpos: &mut [u64; 3], qvc: &mut [[u64; 3]; 3], sub: Option<usize>| {
+                qpos[slot] += 1;
+                qvc[slot][slot] = qpos[slot];
+                n.id = ir.nodes.len();
+                n.pos = qpos[slot];
+                n.vc = qvc[slot];
+                n.submit = sub;
+                ir.nodes.push(n);
+            };
+            let emit_list = |ir: &mut Ir, q: Queue, l: u64, sub: Option<usize>, qpos: &mut [u64; 3], qvc: &mut [[u64; 3]; 3], placed: &mut HashMap<u64, usize>| {
+                if placed.contains_key(&l) {
+                    ir.warnings.push(format!("frame {}: list {l} submitted again; its commands are placed once", ft.f));
+                    return;
+                }
+                placed.insert(l, sub.unwrap_or(usize::MAX));
+                let slot = q.slot().min(2);
+                let Some(cmds) = by_list.get(&l) else { return };
+                for c in cmds {
+                    push_node(ir, node_from(c, 0, fi, q, has_wf), slot, qpos, qvc, sub);
+                }
+            };
+            for (_, e) in &evs {
+                match *e {
+                    Ev2::Submit(n) => {
+                        let s = &ft.submits[n];
+                        let q = s.q.unwrap_or(Queue::Direct);
+                        let slot = q.slot().min(2);
+                        for &(fence, v) in &s.waits {
+                            wait(&mut ir, &signals, &mut qvc, slot, fence, v);
+                        }
+                        for &l in &s.lists {
+                            if s.untaped.contains(&l) {
+                                continue;
+                            }
+                            emit_list(&mut ir, q, l, Some(n), &mut qpos, &mut qvc, &mut placed);
+                        }
+                        for &l in &s.untaped {
+                            // Not on tape: anything could be read or written.
+                            let n2 = Node { frame: fi, q: Some(q), kind: "untaped".into(), class: Some(Class::Other), list: l, u: true, ..Node::default() };
+                            push_node(&mut ir, n2, slot, &mut qpos, &mut qvc, Some(n));
+                            placed.insert(l, n);
+                        }
+                        for &(fence, v) in &s.signals {
+                            signals.entry(fence).or_default().push((v, qvc[slot]));
+                        }
+                    }
+                    Ev2::Sync(n) => {
+                        let s = &ft.syncs[n];
+                        let slot = s.q.unwrap_or(Queue::Direct).slot().min(2);
+                        if s.wait {
+                            wait(&mut ir, &signals, &mut qvc, slot, s.fence, s.v);
+                        } else {
+                            signals.entry(s.fence).or_default().push((s.v, qvc[slot]));
+                        }
+                    }
+                }
             }
             let mut unsubmitted = 0;
             for &l in &list_order {
                 if !placed.contains_key(&l) {
                     unsubmitted += 1;
-                    let q = by_list[&l][0].q.unwrap_or(Queue::Direct);
-                    emit(&mut ir, q, &[l], None, &[], &[], &mut qpos, &mut qvc, &mut signals, &mut placed);
+                    let q = list_q.get(&l).copied().or(by_list[&l][0].q).unwrap_or(Queue::Direct);
+                    emit_list(&mut ir, q, l, None, &mut qpos, &mut qvc, &mut placed);
                 }
             }
             if unsubmitted > 0 && !ft.submits.is_empty() {

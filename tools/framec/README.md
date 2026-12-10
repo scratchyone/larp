@@ -15,15 +15,18 @@ Standalone crate (own `[workspace]`), no Windows or GPU dependencies.
 
 ## Input
 
-Tape v0 (SCR-1641 DESIGN.md section 4): `tape-<frame>.jsonl[.gz]` per frame
-plus optional `meta.json`. Lenient: unknown line types and fields are kept
+Tape v0.1 (SCR-1641 DESIGN.md section 4; v0 also read): `tape-<frame>.jsonl[.gz]`
+per frame, `late.jsonl[.gz]` merged by each line's `f`, optional `meta.json`.
+Given a folder of `tape-<first>-<unixtime>/` captures, the newest is used.
+`wait`/`signal` lines (or v0 inline `waits`/`signals`) order the queues;
+`untaped` lists become unknown-access nodes. Lenient: unknown line types and fields are kept
 (`Node::extra`) or counted. Read in addition to v0:
 
 - `{"t":"oh","l":..,"i":..,"oh":..}` lines are joined onto their command;
   `oh` is `[[w_idx,"hex"]]`, `[[w_idx,"hex",[mip,slice]]]` or one hash.
-- `wf` (alias `mw`): spans the command certainly overwrites. Without it,
-  clears, copies and resolves overwrite their `w`; draws and dispatches
-  only may write.
+- `wf` (alias `mw`): spans the command certainly overwrites. Only `wf`
+  counts when the tape has any; a tape with none falls back to clears,
+  copies and resolves overwriting their whole `w` (warned).
 - `{"t":"present","span":[s,e]}` and meta `present`: the presented image.
 - meta / line `cpu_readable`: memory the CPU may read (always live for T2).
 - `det: false`: program known not to be deterministic.

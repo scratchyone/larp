@@ -21,6 +21,8 @@ pub struct GenParams {
     pub draws: usize,
     pub dispatches: usize,
     pub unknown: usize,
+    /// larp layer commands per frame (`src:"layer"`, accesses unknown), at the frame's end.
+    pub layers: usize,
     pub camera_moving: bool,
     /// Fraction of object constant blocks the CPU rewrites each frame.
     pub dyn_obj_frac: f64,
@@ -37,6 +39,7 @@ impl Default for GenParams {
             draws: 8700,
             dispatches: 3000,
             unknown: 3,
+            layers: 1,
             camera_moving: true,
             dyn_obj_frac: 0.1,
             timestamps: true,
@@ -48,7 +51,7 @@ impl Default for GenParams {
 
 impl GenParams {
     pub fn small() -> GenParams {
-        GenParams { frames: 4, draws: 60, dispatches: 40, unknown: 1, ..GenParams::default() }
+        GenParams { frames: 4, draws: 60, dispatches: 40, unknown: 1, layers: 0, ..GenParams::default() }
     }
 }
 
@@ -113,6 +116,7 @@ struct Gen {
     next_i: std::collections::HashMap<u64, u64>,
     cursor: [u64; 3],
     p: GenParams,
+    f: u64,
 }
 
 fn span_hash(content: &SpanMap<u64>, s: u64, e: u64) -> u64 {
@@ -172,7 +176,7 @@ impl Gen {
         let b = self.cursor[qs];
         self.cursor[qs] += s.dur_ns.max(1);
         let mut o = json!({
-            "t":"cmd","l":s.l,"i":i,"q":s.q,"k":s.k,"src":"title","p":s.p,"shape":s.shape,
+            "t":"cmd","f":self.f,"l":s.l,"i":i,"q":s.q,"k":s.k,"src":"title","p":s.p,"shape":s.shape,
             "r":s.r,"w":s.w,"u":s.u,"rc":format!("{:016x}", s.rc),
         });
         let m = o.as_object_mut().unwrap();
@@ -181,6 +185,9 @@ impl Gen {
         }
         if let Some(d) = s.ds {
             m.insert("ds".into(), json!([d.0, d.1]));
+        }
+        if must {
+            m.insert("wf".into(), json!(s.w));
         }
         if !rh.is_empty() {
             m.insert("rh".into(), json!(rh));
@@ -204,7 +211,7 @@ impl Gen {
         let qs = if q == "compute" { 1 } else { 0 };
         let b = self.cursor[qs];
         self.cursor[qs] += 800;
-        let mut o = json!({"t":"cmd","l":l,"i":i,"q":q,"k":"barrier","src":"title","p":[],"r":[],"w":[],"u":false,
+        let mut o = json!({"t":"cmd","f":self.f,"l":l,"i":i,"q":q,"k":"barrier","src":"title","p":[],"r":[],"w":[],"u":false,
             "bar":{"order":"cs>cs"}});
         if self.p.timestamps {
             o.as_object_mut().unwrap().insert("ts".into(), json!([b, b + 800]));
@@ -251,6 +258,7 @@ pub fn generate(dir: &Path, p: &GenParams) -> Result<(), String> {
         next_i: Default::default(),
         cursor: [0; 3],
         p: p.clone(),
+        f: 0,
     };
     let mut rng = Rng(p.seed);
     // Static assets: content written before the capture.
@@ -263,9 +271,10 @@ pub fn generate(dir: &Path, p: &GenParams) -> Result<(), String> {
         let f = p.first_frame + fi as u64;
         g.lines.clear();
         g.next_i.clear();
+        g.f = f;
         let t0 = fi as u64 * 33_333_333;
         g.cursor = [t0; 3];
-        g.lines.push(json!({"t":"frame","f":f,"cpu_ms":33.3}).to_string());
+        g.lines.push(json!({"t":"frame","f":f,"cpu_ms":33.3,"present_ns":t0 + 33_000_000}).to_string());
         // CPU writes since the previous tape.
         let mut dirty: Vec<Span> = vec![cam.span()];
         let camh = if p.camera_moving { 100 + f } else { 100 };
@@ -279,7 +288,7 @@ pub fn generate(dir: &Path, p: &GenParams) -> Result<(), String> {
         }
         // The journal is per 4 KiB page: whole pages are dirty, the other
         // blocks in them keep their content.
-        g.lines.push(json!({"t":"dirty","spans":dirty}).to_string());
+        g.lines.push(json!({"t":"dirty","f":f,"spans":dirty}).to_string());
         let (l_gfx, l_async, l_post) = (fi as u64 * 10 + 1, fi as u64 * 10 + 2, fi as u64 * 10 + 3);
         // ---- list 1 (direct): shadows + gbuffer.
         let cascades = 4;
@@ -368,9 +377,34 @@ pub fn generate(dir: &Path, p: &GenParams) -> Result<(), String> {
         g.cmd(Spec { l: l_post, q: "direct", k: "clear_uav", p: vec![], shape: json!(null), r: vec![], w: vec![debug.span()], u: false, rt: vec![], ds: None, rc: 0, dur_ns: 3000 });
         g.cmd(Spec { l: l_post, q: "direct", k: "dispatch", p: prog("debug_vis", 0), shape: json!([8, 8, 1]), r: vec![hdr.span()], w: vec![debug.span()], u: false, rt: vec![], ds: None, rc: 0, dur_ns: 15_000 });
         g.cmd(Spec { l: l_post, q: "direct", k: "query", p: vec![], shape: json!(null), r: vec![], w: vec![query.span()], u: false, rt: vec![], ds: None, rc: 0, dur_ns: 100 });
-        g.lines.push(json!({"t":"submit","q":"direct","lists":[l_gfx],"waits":[],"signals":[],"seq":fi * 3}).to_string());
-        g.lines.push(json!({"t":"submit","q":"compute","lists":[l_async],"waits":[],"signals":[[7, fi + 1]],"seq":fi * 3 + 1}).to_string());
-        g.lines.push(json!({"t":"submit","q":"direct","lists":[l_post],"waits":[[7, fi + 1]],"signals":[],"seq":fi * 3 + 2}).to_string());
+        for _ in 0..p.layers {
+            let i = {
+                let e = g.next_i.entry(0).or_insert(0);
+                *e += 1;
+                *e - 1
+            };
+            let b = g.cursor[0];
+            g.cursor[0] += 30_000;
+            let mut o = json!({"t":"cmd","f":f,"l":0,"i":i,"q":"direct","k":"layer: present","src":"layer","p":[],"r":[],"w":[],"u":true});
+            if p.timestamps {
+                o.as_object_mut().unwrap().insert("ts".into(), json!([b, b + 30_000]));
+            }
+            g.lines.push(o.to_string());
+        }
+        // Title call order: submits, fence signal and wait (v0.1 lines), then larp's layer list.
+        let seq = fi as u64 * 10;
+        let list = |l: u64, q: &str, s: u64| json!({"t":"list","f":f,"l":l,"seq":s,"at":0,"q":q}).to_string();
+        g.lines.push(json!({"t":"submit","f":f,"seq":seq,"q":"direct","lists":[l_gfx]}).to_string());
+        g.lines.push(list(l_gfx, "direct", seq));
+        g.lines.push(json!({"t":"submit","f":f,"seq":seq + 1,"q":"compute","lists":[l_async]}).to_string());
+        g.lines.push(list(l_async, "compute", seq + 1));
+        g.lines.push(json!({"t":"signal","f":f,"seq":seq + 2,"q":"compute","fence":7,"v":fi + 1}).to_string());
+        g.lines.push(json!({"t":"wait","f":f,"seq":seq + 3,"q":"direct","fence":7,"v":fi + 1}).to_string());
+        g.lines.push(json!({"t":"submit","f":f,"seq":seq + 4,"q":"direct","lists":[l_post]}).to_string());
+        g.lines.push(list(l_post, "direct", seq + 4));
+        if p.layers > 0 {
+            g.lines.push(json!({"t":"submit","f":f,"seq":seq + 5,"q":"direct","lists":[0]}).to_string());
+        }
         g.lines.push(json!({"t":"present","span":[ldr.at, ldr.at + ldr.len]}).to_string());
         let path = dir.join(format!("tape-{f}.jsonl.gz"));
         let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
