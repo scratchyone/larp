@@ -1562,8 +1562,9 @@ fn buffer_location(b: &Buffer, t: &Texture, layout: BufferLayout, region: TexReg
                 Offset: layout.offset,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                     Format: footprint_format(t, region.plane),
-                    Width: region.width,
-                    Height: region.height,
+                    // Whole blocks: a block-compressed mip's edge may be part of one.
+                    Width: region.width.div_ceil(t.desc.format.block()) * t.desc.format.block(),
+                    Height: region.height.div_ceil(t.desc.format.block()) * t.desc.format.block(),
                     Depth: region.depth,
                     RowPitch: layout.row_pitch,
                 },
