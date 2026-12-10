@@ -697,6 +697,28 @@ impl Module {
                 }
                 continue;
             }
+            // A first-lane read of such a value; a read of memory nothing in the
+            // program writes, at such a place; a handle or constant buffer read.
+            if let Op::Call(f, args) = &self.insts[i as usize].op {
+                let name = self.funcs[*f as usize].name.as_str();
+                let s = name.strip_prefix("dx.op.").unwrap_or(name);
+                let first = s.starts_with("waveReadLaneFirst.");
+                let fixed = s.starts_with("cbufferLoadLegacy")
+                    || s == "createHandleFromBinding"
+                    || s == "createHandleFromHeap"
+                    || s == "annotateHandle";
+                let read = (s.starts_with("rawBufferLoad") || s.starts_with("bufferLoad"))
+                    && args.get(1).is_some_and(|&h| self.is_readonly_srv(h))
+                    && !self.has_aliasing_memory_write();
+                if first {
+                    stack.push(args[1]);
+                    continue;
+                }
+                if fixed || read {
+                    stack.extend(args[1..].iter().copied().filter(|a| !matches!(a, V::Const(_))));
+                    continue;
+                }
+            }
             if !self.lane_free_op(i) {
                 debug_split(|| {
                     let name = match &self.insts[i as usize].op {
