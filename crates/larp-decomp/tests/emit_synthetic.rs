@@ -240,7 +240,7 @@ fn a_machine_op_falls_back_whole() {
 fn wave_ops_emit_and_verify() {
     let mut b = B::new();
     let x = b.k32(5);
-    let lane = b.op(Op::SysVal(larp_decomp::ir::SysVal::LaneId), Ty::I32, &[]);
+    let lane = b.op(Op::LaneId, Ty::I32, &[]);
     let odd = b.op(Op::And, Ty::I32, &[lane, x]);
     let zero = b.k32(0);
     let c = b.op(Op::ICmp(Cc::Ne), Ty::I1, &[odd, zero]);

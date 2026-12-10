@@ -1075,7 +1075,7 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 let lane = self.dx_op("waveGetLaneIndex", 3, t, 111, &[])?;
                 out.push(self.dx_op("waveReadLaneFirst.i32", 2, t, 118, &[lane])?);
             }
-            Op::SysVal(SysVal::LaneId) => {
+            Op::LaneId => {
                 self.rule(Rule::WaveOp);
                 self.stats.wave_ops = true;
                 let t = self.int_ty(32);
