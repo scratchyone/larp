@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! fuzz-diff translate <corpus> <out> [--wave 32|64] [--title-limit N] [--rev TEXT] [--jobs N]
-//! fuzz-diff exec --corpus C --old A --new B --out DIR [--seeds N] [--dxil dxil.dll] [--oracle DIR] [--dump DIR] [--no-repeat] [--shard I/N] [--timeout S]   (Windows / Wine)
+//! fuzz-diff exec --corpus C --old A --new B --out DIR [--seeds N] [--dxil dxil.dll] [--oracle DIR] [--dump DIR] [--no-repeat] [--nan-equal] [--shard I/N] [--timeout S]   (Windows / Wine)
 //! fuzz-diff report --corpus C --old A --new B --exec DIR [--dxc PATH] [--dxv PATH]
 //! fuzz-diff world --corpus C --out DIR [--seeds N]
 //! fuzz-diff views <container...>
@@ -321,6 +321,8 @@ fn exec(a: &Args) {
     let oracle_dir = a.get("oracle").map(PathBuf::from);
     let dump_dir = a.get("dump").map(PathBuf::from);
     let repeat = !a.flags.iter().any(|f| f == "no-repeat");
+    // `--nan-equal`: two f32 NaNs (any payload, any sign) compare equal.
+    let nan_equal = a.flags.iter().any(|f| f == "nan-equal");
     std::fs::create_dir_all(&out).unwrap();
     let (co, cn) = (config(&old), config(&new));
     let title: u32 = co.get("title_limit").and_then(|v| v.parse().ok()).unwrap_or(1024);
@@ -332,7 +334,7 @@ fn exec(a: &Args) {
     let ex = diff::exec::Exec::new().unwrap_or_else(|e| die(&format!("no D3D12 device: {e}")));
     eprintln!("device: wave lanes {}..{}", ex.lanes[0], ex.lanes[1]);
     let mut validator = a.get("dxil").map(|p| Validator::load(Some(Path::new(p))).unwrap_or_else(|e| die(&e)));
-    let header = "program\tdxv_old\tdxv_new\tpso_old\tpso_new\tseeds\tverdict\tdiff_words\tfirst_diff\toracle_old\toracle_new\texec_ms\tpso_ms";
+    let header = "program\tdxv_old\tdxv_new\tpso_old\tpso_new\tseeds\tverdict\tdiff_words\tnon_nan_words\tfirst_diff\toracle_old\toracle_new\texec_ms\tpso_ms";
     let t0 = Instant::now();
     // `--shard i/n`: every n-th program from the i-th, for n processes side by side.
     let (shard, shards) = a
@@ -398,7 +400,7 @@ fn exec(a: &Args) {
         if let Some(&why) = crashed.get(name) {
             *tally.entry(why.into()).or_default() += 1;
             let what = if why == "hang" { "ran past the watchdog's limit" } else { "the executor process died on it" };
-            rows.push(format!("{name}\t-\t-\t-\t-\t0\t{why}\t0\t{what}\t-\t-\t0\t0"));
+            rows.push(format!("{name}\t-\t-\t-\t-\t0\t{why}\t0\t0\t{what}\t-\t-\t0\t0"));
             continue;
         }
         std::fs::write(&progress, name).unwrap();
@@ -407,7 +409,7 @@ fn exec(a: &Args) {
         let prog = match diff::program(&std::fs::read(path).unwrap_or_default()) {
             Ok(p) => p,
             Err(e) => {
-                rows.push(format!("{name}\t-\t-\t-\t-\t0\tbad-container\t0\t{e}\t-\t-\t0\t0"));
+                rows.push(format!("{name}\t-\t-\t-\t-\t0\tbad-container\t0\t0\t{e}\t-\t-\t0\t0"));
                 continue;
             }
         };
@@ -447,6 +449,7 @@ fn exec(a: &Args) {
         let mut verdict = "same".to_owned();
         let mut first = String::new();
         let mut words = 0usize;
+        let mut real_words = 0usize;
         let mut ran = 0u64;
         let mut oracle_v = ["-".to_owned(), "-".to_owned()];
         match (&po, &pn, &so, &sn) {
@@ -462,13 +465,22 @@ fn exec(a: &Args) {
                     ran += 1;
                     // A program whose result depends on the order its threads run in
                     // (racing stores) differs from itself: no translation is to blame.
-                    if repeat
-                        && let (Ok(o), Ok(again)) = (&ro, run(so, po))
-                        && let Some((k, at, x, y)) = diff::first_difference(o, &again)
-                    {
-                        verdict = "racy".into();
-                        first = format!("seed{seed} old twice: {k}+{at:#x} {x:08x} vs {y:08x}");
-                        break;
+                    if repeat {
+                        let mut unsteady = None;
+                        if let (Ok(o), Ok(again)) = (&ro, run(so, po))
+                            && let Some(d) = diff::first_difference_nan(o, &again, nan_equal)
+                        {
+                            unsteady = Some(("old", d));
+                        } else if let (Ok(n), Ok(again)) = (&rn, run(sn, pn))
+                            && let Some(d) = diff::first_difference_nan(n, &again, nan_equal)
+                        {
+                            unsteady = Some(("new", d));
+                        }
+                        if let Some((side, (k, at, x, y))) = unsteady {
+                            verdict = "racy".into();
+                            first = format!("seed{seed} {side} twice: {k}+{at:#x} {x:08x} vs {y:08x}");
+                            break;
+                        }
                     }
                     match (ro, rn) {
                         (Ok(o), Ok(n)) => {
@@ -491,7 +503,7 @@ fn exec(a: &Args) {
                                     }
                                 }
                             }
-                            if let Some((k, at, x, y)) = diff::first_difference(&o, &n) {
+                            if let Some((k, at, x, y)) = diff::first_difference_nan(&o, &n, nan_equal) {
                                 if verdict == "same" {
                                     verdict = "DIFFERS".into();
                                     first = format!("seed{seed} {k}+{at:#x} old={x:08x} new={y:08x}");
@@ -503,7 +515,8 @@ fn exec(a: &Args) {
                                         }
                                     }
                                 }
-                                words += diff::differing_words(&o, &n);
+                                words += diff::differing_words(&o, &n).0;
+                                real_words += diff::differing_words(&o, &n).1;
                             }
                         }
                         (Err(e), _) => {
@@ -531,7 +544,7 @@ fn exec(a: &Args) {
         }
         *tally.entry(verdict.clone()).or_default() += 1;
         rows.push(format!(
-            "{name}\t{dxv_o}\t{dxv_n}\t{}\t{}\t{ran}\t{verdict}\t{words}\t{first}\t{}\t{}\t{:.1}\t{pso_ms:.1}",
+            "{name}\t{dxv_o}\t{dxv_n}\t{}\t{}\t{ran}\t{verdict}\t{words}\t{real_words}\t{first}\t{}\t{}\t{:.1}\t{pso_ms:.1}",
             ptxt(&po),
             ptxt(&pn),
             oracle_v[0],
@@ -565,7 +578,7 @@ fn exec(_: &Args) {
 fn main() {
     let v: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = v.first() else { die("translate | exec | report | world | mkcs") };
-    let a = args(&v[1..], &["wave64", "no-repeat"]);
+    let a = args(&v[1..], &["wave64", "no-repeat", "nan-equal"]);
     match cmd.as_str() {
         "translate" => translate(&a),
         "exec" => exec(&a),

@@ -65,8 +65,10 @@ lavapipe reports compute subgroups of `LP_NATIVE_VECTOR_WIDTH / 32` lanes (8 wit
 translation that declares `WaveSize(32)` is refused. With `LP_NATIVE_VECTOR_WIDTH=1024` it reports
 32 lanes, but llvmpipe still compiles compute shaders 16 lanes wide (`lp_state_cs.c` caps
 `cs_type.length` at 16): lanes 16–31 of every wave silently run nothing. The patch lifts that cap
-(and the texture-function caps) to 64 and `LP_MAX_VECTOR_WIDTH` to 2048. Raising
-`LP_MIN_VECTOR_ALIGN` as well broke texel fetches, so it stays 64.
+(and the texture-function caps) to 64 and `LP_MAX_VECTOR_WIDTH` to 1024 (exactly 32 lanes).
+Measured dead ends: `LP_MAX_VECTOR_WIDTH` 2048 segfaults lavapipe on about half of the generated
+programs (even ones that run at 8 lanes), and raising `LP_MIN_VECTOR_ALIGN` breaks texel fetches.
+So waves of 64 do not run; the host wave is 32, as on NVIDIA.
 
 Known-answer checks of the executor (synthetic, `tools/check_*.py`):
 - `check_wave32.py` on `tools/demo/wave.s`: readfirstlane, ballot + popcount, DPP `row_shr:1`
