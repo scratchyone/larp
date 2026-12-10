@@ -66,12 +66,16 @@ struct Lifted {
     system: HashSet<u8>,
 }
 
-fn build(c: &[u8]) -> Result<Lifted, String> {
+fn build(c: &[u8], lift_it: bool) -> Result<Lifted, String> {
     let cont = Container::parse(c).map_err(|e| e.to_string())?;
     let (native, p) = larp_shader::emit::decomp_input(c).map_err(|e| format!("input: {e}"))?;
-    let st = larp_shader::structure::structure(&p).map_err(|e| format!("structure: {e}"))?;
     let io = io::raise(&p, &native).ok();
-    let l = lift(&LiftInput { program: &p, structured: &st, native: Some(&native), io: None, resources: None }).map_err(|e| e.to_string())?;
+    let function = if lift_it {
+        let st = larp_shader::structure::structure(&p).map_err(|e| format!("structure: {e}"))?;
+        lift(&LiftInput { program: &p, structured: &st, native: Some(&native), io: None, resources: None }).map_err(|e| e.to_string())?.function
+    } else {
+        larp_decomp::Function::new(p.wave64)
+    };
     let sig = |f| cont.part(f).map(|x| signature(x.data)).unwrap_or_default();
     let (isg, osg, psg) = (sig(FourCC::ISG1), sig(FourCC::OSG1), sig(FourCC::PSG1));
     let mut reads: HashMap<Sem, u8> = HashMap::new();
@@ -112,12 +116,12 @@ fn build(c: &[u8]) -> Result<Lifted, String> {
             params.insert(o.param, ((n.clone(), *i), o.fp16));
         }
     }
-    Ok(Lifted { native, function: l.function, reads, params, system })
+    Ok(Lifted { native, function, reads, params, system })
 }
 
 fn analyse(c: &[u8], union: Option<&HashMap<Sem, u8>>) -> Row {
     let mut row = Row::default();
-    let l = match build(c) {
+    let l = match build(c, true) {
         Ok(l) => l,
         Err(e) => {
             row.result = e.replace([',', '\n'], ";");
@@ -236,7 +240,7 @@ fn main() {
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&i) = ps_needed.get(k) else { break };
-                    if let Ok(Ok(l)) = std::panic::catch_unwind(|| build(cs[i])) {
+                    if let Ok(Ok(l)) = std::panic::catch_unwind(|| build(cs[i], false)) {
                         ps_reads.lock().expect("m").insert(i, l.reads);
                     }
                 }
@@ -256,7 +260,42 @@ fn main() {
             Some((*f, u))
         })
         .collect();
-    let rows = Mutex::new(Vec::new());
+    // Rows are appended as they finish, with a started log, so a run that dies (a stack
+    // overflow in the lift cannot be caught) is resumed: done rows are kept, and the
+    // programs that were started but not done are recorded as crashed and skipped.
+    let rows_path = out.join("rows.csv");
+    let started_path = out.join("started.log");
+    let mut done: HashSet<usize> = HashSet::new();
+    let mut lines: Vec<String> = Vec::new();
+    if let Ok(t) = std::fs::read_to_string(&rows_path) {
+        for l in t.lines().skip(1) {
+            if let Some(i) = l.split(',').next().and_then(|x| x.parse().ok()) {
+                done.insert(i);
+                lines.push(l.to_string());
+            }
+        }
+    }
+    let mut crashed: Vec<usize> = Vec::new();
+    if let Ok(t) = std::fs::read_to_string(&started_path) {
+        for i in t.lines().filter_map(|l| l.parse::<usize>().ok()) {
+            if !done.contains(&i) {
+                crashed.push(i);
+            }
+        }
+    }
+    {
+        let mut f = std::fs::File::create(&rows_path).expect("csv");
+        writeln!(f, "i,stage,result,dir,user_sgprs,zero_after,zero_pruned,zero_folds,ones_after,ones_pruned,cut_after,cut_channels,cut_exports").expect("w");
+        for l in &lines {
+            writeln!(f, "{l}").expect("w");
+        }
+        for i in &crashed {
+            writeln!(f, "{i},,lift crashed (stack overflow),0,0,0,0,0,0,0,,0,0").expect("w");
+            done.insert(*i);
+        }
+    }
+    let rows_f = Mutex::new(std::fs::OpenOptions::new().append(true).open(&rows_path).expect("csv"));
+    let started_f = Mutex::new(std::fs::File::create(&started_path).expect("log"));
     let next = AtomicUsize::new(0);
     let t0 = std::time::Instant::now();
     std::thread::scope(|s| {
@@ -265,25 +304,59 @@ fn main() {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(c) = cs.get(i) else { break };
+                    if done.contains(&i) {
+                        continue;
+                    }
+                    {
+                        let mut g = started_f.lock().expect("log");
+                        writeln!(g, "{i}").expect("w");
+                        g.flush().expect("flush");
+                    }
                     let r = std::panic::catch_unwind(|| analyse(c, unions.get(&i))).unwrap_or_else(|_| Row { result: "panic".into(), ..Row::default() });
-                    rows.lock().expect("rows").push((i, r));
+                    let mut g = rows_f.lock().expect("rows");
+                    writeln!(
+                        g,
+                        "{i},{},{},{},{},{},{},{},{},{},{},{},{}",
+                        r.stage, r.result, r.dir, r.user_sgprs, r.zero_after, r.zero_pruned, r.zero_folds, r.ones_after, r.ones_pruned,
+                        r.cut_after.map_or(String::new(), |x| x.to_string()), r.cut_channels, r.cut_exports
+                    )
+                    .expect("w");
+                    g.flush().expect("flush");
                 }
             }).expect("thread");
         }
     });
-    let mut rows = rows.into_inner().expect("rows");
-    rows.sort_by_key(|r| r.0);
-    let mut f = std::fs::File::create(out.join("rows.csv")).expect("csv");
-    writeln!(f, "i,stage,result,dir,user_sgprs,zero_after,zero_pruned,zero_folds,ones_after,ones_pruned,cut_after,cut_channels,cut_exports").expect("w");
+    // Totals from the file (this run and earlier ones).
+    let text = std::fs::read_to_string(&rows_path).expect("csv");
+    let mut rows: Vec<(usize, Row)> = Vec::new();
+    for l in text.lines().skip(1) {
+        let v: Vec<&str> = l.split(',').collect();
+        let n = |k: usize| v.get(k).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+        let stage: &'static str = match v.get(1).copied().unwrap_or("") {
+            "vs" => "vs",
+            "ps" => "ps",
+            "cs" => "cs",
+            "ms" => "ms",
+            "other" => "other",
+            _ => "",
+        };
+        rows.push((n(0), Row {
+            stage,
+            result: v.get(2).unwrap_or(&"").to_string(),
+            dir: n(3),
+            user_sgprs: n(4),
+            zero_after: n(5),
+            zero_pruned: n(6),
+            zero_folds: n(7),
+            ones_after: n(8),
+            ones_pruned: n(9),
+            cut_after: v.get(10).and_then(|x| x.parse().ok()),
+            cut_channels: n(11),
+            cut_exports: n(12),
+        }));
+    }
     let mut per: HashMap<&str, [usize; 10]> = HashMap::new();
-    for (i, r) in &rows {
-        writeln!(
-            f,
-            "{i},{},{},{},{},{},{},{},{},{},{},{},{}",
-            r.stage, r.result, r.dir, r.user_sgprs, r.zero_after, r.zero_pruned, r.zero_folds, r.ones_after, r.ones_pruned,
-            r.cut_after.map_or(String::new(), |x| x.to_string()), r.cut_channels, r.cut_exports
-        )
-        .expect("w");
+    for (_, r) in &rows {
         let e = per.entry(if r.result == "ok" { r.stage } else { "failed" }).or_default();
         e[0] += 1;
         if r.result != "ok" {
