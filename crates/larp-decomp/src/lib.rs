@@ -5,7 +5,9 @@
 //! Modules by owner: `ir`, `dump`, `lift` (T1). Others add theirs (`facts`, `idiom`,
 //! `opt`, `emit_dxil`, `check`, `wave`).
 
+pub mod candidate;
 pub mod dump;
+pub mod emit_dxil;
 pub mod ir;
 pub mod lift;
 

@@ -310,6 +310,33 @@ impl Bridge<'_> {
         }
     }
 
+    /// The type id of constant `c`.
+    pub fn const_type(&self, c: u32) -> u32 {
+        self.m.consts[c as usize].0.0
+    }
+
+    /// The integer value of constant `v`, when it is one.
+    pub fn const_int(&self, v: Val) -> Option<i64> {
+        match v {
+            Val::Const(c) => match self.m.consts[c as usize].1 {
+                Const::Int(x) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The type id of global `g` as a value (a pointer to its type in its space).
+    pub fn global_ptr_type(&self, g: u32) -> u32 {
+        self.m.globals[g as usize].ptr.0
+    }
+
+    /// The type id of function `f` as a value (a pointer to its function type).
+    pub fn func_type(&mut self, f: u32) -> u32 {
+        let ty = self.m.funcs[f as usize].ty;
+        self.m.ty(TypeDef::Ptr(ty, 0)).0
+    }
+
     /// The id of a type, declared if it is new.
     pub fn intern_type(&mut self, t: &TyDef) -> u32 {
         self.m.ty(type_def(t)).0
