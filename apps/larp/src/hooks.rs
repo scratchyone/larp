@@ -2697,6 +2697,42 @@ pub fn time_step(blake3_hex: &str, base: usize) {
     );
 }
 
+/// Says every 10 s how fast the title's game time ran against the wall
+/// clock (1.000 is real time; 0 while the game is paused), so a frame rate's
+/// game speed is read from the log (`LARP_TIME_STEP`). Read only. Call
+/// before the title runs.
+pub fn game_time_watch(blake3_hex: &str, base: usize) {
+    let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.time_step) else { return };
+    let at = base + t.game_time;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base` for the whole run; two aligned u32s of its .data, read while
+    // the title writes them (a torn pair only mislabels one line).
+    let read = move || unsafe { (std::ptr::read_volatile(at as *const u32), std::ptr::read_volatile((at + 4) as *const u32)) };
+    let started = std::thread::Builder::new().name("larp-game-time".to_owned()).spawn(move || {
+        let (mut ms, mut frames) = read();
+        let mut wall = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let (now_ms, now_frames) = read();
+            let elapsed = wall.elapsed().as_secs_f64() * 1000.0;
+            if now_frames != frames
+                && let Some(rate) = larp_game::hooks::game_time_rate(ms, now_ms, elapsed)
+            {
+                let frames_run = now_frames.wrapping_sub(frames);
+                tracing::info!(
+                    "game time: {rate:.3} of real time ({} game ms in {elapsed:.0} ms, {frames_run} frames, {:.1} a second)",
+                    now_ms.wrapping_sub(ms),
+                    f64::from(frames_run) * 1000.0 / elapsed
+                );
+            }
+            (ms, frames, wall) = (now_ms, now_frames, std::time::Instant::now());
+        }
+    });
+    if let Err(error) = started {
+        tracing::warn!("game time: not watched, its thread did not start: {error}");
+    }
+}
+
 #[cfg(test)]
 mod time_step_tests {
     use super::time_step_measured;

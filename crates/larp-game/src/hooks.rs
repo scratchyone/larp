@@ -739,8 +739,9 @@ pub struct LodScale {
 /// minimum step instead, the step is the measured frame time from 1/3000 s
 /// to the title's own 1/15 s cap, real time at any frame rate from 15 up.
 ///
-/// The places are leonida's (`nite/leonida` 2694497e, `frame_step.h`,
-/// measured under VIctory on 1.0.2.1); the code here is ours.
+/// The places (and the game time set's at `+0xabbef40`) are leonida's
+/// (`nite/leonida` 2694497e and 34d47268, `frame_step.h`, measured under
+/// VIctory on 1.0.2.1); the code here is ours.
 #[derive(Debug, Clone, Copy)]
 pub struct TimeStep {
     /// The time sets' and the camera's floor loads: offset in the image and
@@ -751,6 +752,17 @@ pub struct TimeStep {
     /// Offset in the image of the timer's minimum step (a f32, 1/30 in the
     /// file) they read once patched.
     pub min_step: usize,
+    /// Offset in the image of the game time set's millisecond count (a
+    /// u32, its frame count the u32 after it), which the layer watches
+    /// against the wall clock.
+    pub game_time: usize,
+}
+
+/// Game time over wall time for `game_ms` milliseconds of the title's game
+/// time (a wrapping count: `before`, `after`) in `wall_ms` of the wall
+/// clock; `None` for no wall time.
+pub fn game_time_rate(before: u32, after: u32, wall_ms: f64) -> Option<f64> {
+    (wall_ms > 0.0).then(|| f64::from(after.wrapping_sub(before)) / wall_ms)
 }
 
 /// The length of `vmovss xmmN, dword [rip + disp32]`.
@@ -1921,6 +1933,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         floors: [(0x222_605A, 4), (0x222_6854, 1)],
         nominal: 0x684_9844,
         min_step: 0x684_7660,
+        game_time: 0xABB_EF40,
     }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
@@ -2284,6 +2297,11 @@ mod tests {
             assert_eq!(stock[..4].len() + 4, VMOVSS_RIP_LEN);
         }
         assert_eq!(t.min_step_stock(), [0x89, 0x88, 0x08, 0x3D]);
+        assert_eq!(t.game_time, 0xABB_EF40);
+        assert_eq!(game_time_rate(1_000, 11_000, 10_000.0), Some(1.0));
+        assert_eq!(game_time_rate(u32::MAX - 999, 9_000, 10_000.0), Some(1.0));
+        assert_eq!(game_time_rate(0, 15_400, 10_000.0), Some(1.54));
+        assert_eq!(game_time_rate(0, 1, 0.0), None);
         assert_eq!(vmovss_rip(0, 8, 0), None);
     }
 
