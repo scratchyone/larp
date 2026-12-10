@@ -637,7 +637,8 @@ fn quad<D: Device>(h: &Harness<D>, mode: u32) -> Result<Vec<u8>> {
         l.set_descriptor_heaps(&h.res, &h.smp);
         l.push(0, &push_words([22, 0, 0, 0], [0; 4], QUAD_COLOR));
         viewport::<D>(l, W);
-        l.set_index_buffer(&ib, 0, IndexFormat::U16);
+        if !v.contains('i') { l.set_index_buffer(&ib, 0, IndexFormat::U16); }
+        if v.contains('p') { l.push(0, &push_words([22, 0, 0, 0], [0; 4], QUAD_COLOR)); }
         match mode {
             0 => {
                 l.push(4, &[4]);
