@@ -142,12 +142,16 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
     "LARP_CLASSIFIER_UINT",
+    "LARP_CNDMASK_BITS",
+    "LARP_GATHER_LEVEL_CLAMP",
     "LARP_HW_F16_RTZ",
     "LARP_IEEE_MUL",
+    "LARP_INT_IMAGE_STORE",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_SWIZZLE_EXEC",
 ];
 
 /// Content-addressed BLAKE3 digest of emitted host DXIL stage bytecode.

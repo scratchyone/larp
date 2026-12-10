@@ -2571,6 +2571,64 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// For tests on this thread: opt-in correctness switches taken as on ([`opt_in`]).
+    static TEST_OPT_IN: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_opt_in(names: &[&'static str]) {
+    TEST_OPT_IN.with(|t| *t.borrow_mut() = names.to_vec());
+}
+
+/// An opt-in correctness switch (`name=1` or `on`; off by default). Each is read by every
+/// translation, so it is one of [`crate::SWITCHES`] (the shader cache keeps runs with and
+/// without it apart).
+fn opt_in(name: &'static str, asked: &'static std::sync::OnceLock<bool>) -> bool {
+    #[cfg(test)]
+    if TEST_OPT_IN.with(|t| t.borrow().contains(&name)) {
+        return true;
+    }
+    *asked.get_or_init(|| {
+        std::env::var(name).is_ok_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on")
+        })
+    })
+}
+
+/// `LARP_CNDMASK_BITS`: `abs`/`neg` on `v_cndmask_b32` and `v_mov_b32` are done on the
+/// sign bit, as the console does (larpcity/larp#2095 item 1), instead of as host float
+/// `fabs` and `-0 - x`, which may flush a denormal or quiet a NaN.
+pub fn cndmask_bits() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    opt_in("LARP_CNDMASK_BITS", &ASKED)
+}
+
+/// `LARP_SWIZZLE_EXEC`: every program's `ds_swizzle_b32` reads 0 from a source lane
+/// outside EXEC, as the console does; without it only the programs whose rules say
+/// `swizzle_exec` do.
+pub fn swizzle_exec_everywhere() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    opt_in("LARP_SWIZZLE_EXEC", &ASKED)
+}
+
+/// `LARP_INT_IMAGE_STORE`: an `image_store` whose four channels are copies of one
+/// bit-assembled word is stored as integers (`textureStore.i32`, larpcity/larp#2098), so
+/// the word's bits are not taken for a float.
+pub fn int_image_store() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    opt_in("LARP_INT_IMAGE_STORE", &ASKED)
+}
+
+/// `LARP_GATHER_LEVEL_CLAMP`: `image_gather4_l`/`_l_o` keep their level within the view's
+/// levels (past the last, the console reads the last; the host reads zeros).
+pub fn gather_level_clamp() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    opt_in("LARP_GATHER_LEVEL_CLAMP", &ASKED)
+}
+
+#[cfg(test)]
 pub(crate) fn set_test_ieee_mul(on: Option<bool>) -> Option<bool> {
     TEST_IEEE_MUL.replace(on)
 }
@@ -5385,6 +5443,36 @@ impl<'a> Lower<'a> {
         self.s.m.cast(self.cur, Cast::Bitcast, f, self.s.t.i32)
     }
 
+    /// Source `k` as bits, with any SDWA selection and its `abs`/`neg` modifiers done on the
+    /// sign bit, as the console does for the ops that move bits (`v_mov_b32`,
+    /// `v_cndmask_b32`): a host `fabs`/`fneg` may flush a denormal or quiet a NaN.
+    fn src_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let mut x = match self.src0 {
+            Some(x) if k == 0 => x,
+            _ => {
+                let x = self.operand(inst, &op)?;
+                match Self::sdwa_src(inst, k) {
+                    Some((sel, sext)) => self.select_bits(x, sel, sext),
+                    None => x,
+                }
+            }
+        };
+        let c = self.cur;
+        if v.abs >> k & 1 != 0 {
+            let m = self.s.m.i32(0x7FFF_FFFF);
+            x = self.s.m.bin(c, Bin::And, x, m);
+        }
+        if v.neg >> k & 1 != 0 {
+            let m = self.s.m.i32(0x8000_0000);
+            x = self.s.m.bin(c, Bin::Xor, x, m);
+        }
+        Ok(x)
+    }
+
     /// The SDWA operand selection of source `k`: a byte or word of the
     /// dword, zero- or sign-extended (none: the whole dword).
     fn sdwa_src(inst: &Inst, k: usize) -> Option<(u8, bool)> {
@@ -7811,7 +7899,7 @@ impl<'a> Lower<'a> {
             // this is right where every lane of the wave is at this instruction; a lane that
             // left through a branch is read as the host gives it, as before.
             let x = match guard {
-                Some(g) if self.rules.swizzle_exec => {
+                Some(g) if self.rules.swizzle_exec || swizzle_exec_everywhere() => {
                     let z = self.s.m.i32(0);
                     self.s.m.select(c, g, x, z)
                 }
@@ -11439,6 +11527,14 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_mov_b32" => {
+                if (v.abs != 0 || v.neg != 0) && cndmask_bits() {
+                    let a = self.src_bits(inst, 0)?;
+                    if v.clamp || v.omod != 0 {
+                        let a = self.as_float(a);
+                        return float(self, a);
+                    }
+                    return int(self, a);
+                }
                 if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
                     let a = f(self, 0)?;
                     return float(self, a);
@@ -12033,6 +12129,11 @@ impl<'a> Lower<'a> {
                     }
                     None => return Err(UNTRACKED),
                 };
+                if (v.abs != 0 || v.neg != 0) && cndmask_bits() {
+                    let (a, bb) = (self.src_bits(inst, 0)?, self.src_bits(inst, 1)?);
+                    let r = self.s.m.select(c, cond, bb, a);
+                    return int(self, r);
+                }
                 if v.abs != 0 || v.neg != 0 {
                     let (a, bb) = (f(self, 0)?, f(self, 1)?);
                     let r = self.s.m.select(c, cond, bb, a);
@@ -17314,6 +17415,42 @@ mod int_image_load_tests {
         ] {
             assert_eq!(super::user_zero_for(nvidia, stage), wanted, "nvidia {nvidia}, {stage:?}");
         }
+    }
+
+    /// `v_cmp_eq_u32 vcc_lo, 0, v5; v_cndmask_b32_e64 v0, v5, -|v1|, vcc_lo` (abs and neg on
+    /// source 1).
+    fn cndmask_abs_neg_body() -> [u32; 3] {
+        [
+            0x3E << 25 | 0xC2 << 17 | 5 << 9 | 128,
+            0x35 << 26 | 0x101 << 16 | 2 << 8,
+            2 << 29 | 106 << 18 | (256 + 1) << 9 | (256 + 5),
+        ]
+    }
+
+    #[test]
+    fn cndmask_abs_neg_are_float_ops_by_default() {
+        super::set_test_opt_in(&[]);
+        let names = dxil_names(&emit_image_load_cs(&cndmask_abs_neg_body()));
+        assert!(names.iter().any(|n| n == "dx.op.unary.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn cndmask_bits_moves_abs_neg_on_the_sign_bit() {
+        super::set_test_opt_in(&["LARP_CNDMASK_BITS"]);
+        let names = dxil_names(&emit_image_load_cs(&cndmask_abs_neg_body()));
+        super::set_test_opt_in(&[]);
+        assert!(!names.iter().any(|n| n == "dx.op.unary.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn cndmask_bits_moves_v_mov_abs_neg_on_the_sign_bit() {
+        // VOP3 `v_mov_b32_e64 v0, -|v5|` (op 0x181, abs bit 0, neg bit 0).
+        let w0 = 0x35u32 << 26 | 0x181 << 16 | 1 << 8;
+        let w1 = 1u32 << 29 | (256 + 5);
+        super::set_test_opt_in(&["LARP_CNDMASK_BITS"]);
+        let names = dxil_names(&emit_image_load_cs(&[w0, w1]));
+        super::set_test_opt_in(&[]);
+        assert!(!names.iter().any(|n| n == "dx.op.unary.f32"), "{names:?}");
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
