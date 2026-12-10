@@ -12,7 +12,7 @@
 
 use std::time::Instant;
 
-use larp_decomp::candidate::{CandidateError, candidate_spliced, final_reference_insts, interface_diff};
+use larp_decomp::candidate::{CandidateError, candidate_spliced, final_reference_insts, interface_diff, take_last_diff};
 use larp_decomp::lift::{LiftInput, lift};
 
 fn containers(path: &str) -> Vec<Vec<u8>> {
@@ -63,6 +63,7 @@ fn row(i: usize, c: &[u8]) -> String {
     }
     let machine = l.function.machine_ops();
     let first_machine = l.stats.machine_by_name.first().map(|(n, k)| format!("{n}x{k}")).unwrap_or_default();
+    let _ = take_last_diff();
     let t2 = Instant::now();
     let r = candidate_spliced(c, l.function, Some(larp_midir::Mode::Auto));
     let ms_emit = t2.elapsed().as_secs_f64() * 1e3;
@@ -72,7 +73,10 @@ fn row(i: usize, c: &[u8]) -> String {
                 let _ = std::fs::write(format!("{dir}/{i}.cand.dxil"), &cand.shader.dxil);
                 let _ = std::fs::write(format!("{dir}/{i}.ref.dxil"), &reference.dxil);
             }
-            let diff = interface_diff(&reference, &cand.shader).join(";");
+            let mut diff = interface_diff(&reference, &cand.shader).join(";");
+            if let Some(d) = take_last_diff() {
+                diff = format!("{diff} INTERP-DIFF {}", short(&d));
+            }
             format!(
                 "{i}\t{stage}\t{ref_final}\tlifted\t{machine}\tok\t{}\t{}\t{ms_ref:.1}/{ms_lift:.1}/{ms_emit:.1}\t{}{}",
                 cand.final_insts,
