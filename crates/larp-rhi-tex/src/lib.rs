@@ -6,8 +6,17 @@
 //! addresses passed as buffer device addresses in push data (V1-abi 4b).
 //! `shaders/build.sh` makes the SPIR-V from larp-gpu's file; nothing in it is
 //! written by hand.
+//!
+//! [`through`] is `larp-gpu` `texture::alias` and the buffer half of
+//! `host::record_twin_copy`: every level and layer of one texture copied as it
+//! is into another of the same texel width through a buffer, at D3D12's
+//! copy footprints. On Vulkan it is also the only exact route from a depth
+//! plane into a colour twin (no depth-to-colour image copies without
+//! VK_KHR_maintenance8).
 
 use larp_rhi::{CommandList, ComputeDesc, Device, ShaderCode};
+
+pub mod through;
 
 /// The SPIR-V of `larp-gpu/src/gpu_detile.hlsl` with buffer-address bindings.
 pub const DETILE_SPIRV: &[u8] = include_bytes!("../shaders/detile.spv");

@@ -355,6 +355,7 @@ dependencies = [
  "anyhow",
  "larp-formats",
  "larp-rhi",
+ "larp-vkfmt",
 ]
 
 [[package]]

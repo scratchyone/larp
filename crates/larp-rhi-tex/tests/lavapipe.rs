@@ -510,3 +510,308 @@ fn the_detiler_matches_larp_formats_on_real_layouts() {
     );
     assert!(done > 100);
 }
+
+mod through {
+    use super::*;
+    use larp_rhi::{
+        ClearValue, Format, Layout, Placement, Rect, TexRegion, TextureBarrier, TextureDesc,
+        TextureDim, TextureUsage, TextureView,
+    };
+    use larp_rhi_tex::through;
+    use larp_vkfmt::footprint::Placed;
+
+    fn harness() -> Option<Harness<VkDevice>> {
+        match VkDevice::new(&Options {
+            resource_slots: 4096,
+            sampler_slots: 64,
+            ..Default::default()
+        }) {
+            Ok(d) => Some(Harness::new(d).unwrap()),
+            Err(e) => {
+                eprintln!("no Vulkan device ({e}): skipped");
+                None
+            }
+        }
+    }
+
+    fn tb<'a>(
+        t: &'a <VkDevice as Device>::Texture,
+        from: Layout,
+        to: Layout,
+        discard: bool,
+    ) -> TextureBarrier<'a, VkDevice> {
+        TextureBarrier {
+            sync_before: Stage::ALL,
+            sync_after: Stage::ALL,
+            access_before: if from == Layout::Undefined {
+                Access::NONE
+            } else {
+                Access::COMMON
+            },
+            access_after: Access::COMMON,
+            layout_before: from,
+            layout_after: to,
+            texture: t,
+            range: larp_rhi::SubRange::ALL,
+            discard,
+        }
+    }
+
+    /// `from` filled with random bytes at its footprints, copied into `to`
+    /// through a buffer, read back at `to`'s footprints: every part's rows
+    /// hold the bytes put in.
+    fn alias(h: &Harness<VkDevice>, from_desc: TextureDesc, to_desc: TextureDesc) {
+        let plan = through::plan(&from_desc, 0, &to_desc).expect("plan");
+        let from = h
+            .dev
+            .create_texture(&from_desc, Placement::Committed)
+            .unwrap();
+        let to = h
+            .dev
+            .create_texture(&to_desc, Placement::Committed)
+            .unwrap();
+        let mut r = Rng(plan.bytes ^ 0x1234_5678);
+        let bytes: Vec<u8> = (0..plan.bytes).map(|_| r.next() as u8).collect();
+        let up = h.upload(&bytes).unwrap();
+        let mid = h
+            .device_buffer(plan.bytes, BufferUsage::COPY_SRC | BufferUsage::COPY_DST)
+            .unwrap();
+        let rb = h.readback(plan.bytes).unwrap();
+        h.run(QueueKind::Graphics, |l| {
+            l.barriers(
+                &[],
+                &[],
+                &[
+                    tb(&from, Layout::Undefined, Layout::CopyDest, true),
+                    tb(&to, Layout::Undefined, Layout::CopyDest, true),
+                ],
+            );
+            for (p, _) in &plan.parts {
+                let region = TexRegion {
+                    ..TexRegion::whole(&from_desc, p.mip, p.layer)
+                };
+                l.copy_buffer_to_texture(
+                    &up,
+                    larp_rhi::BufferLayout {
+                        offset: p.offset,
+                        row_pitch: p.row_pitch,
+                        rows: p.height,
+                    },
+                    &from,
+                    region,
+                );
+            }
+            l.barriers(
+                &[],
+                &[],
+                &[tb(&from, Layout::CopyDest, Layout::CopySource, false)],
+            );
+            through::record::<VkDevice>(l, &plan, &from, &from_desc, 0, &to, &to_desc, &mid);
+            l.barriers(
+                &[],
+                &[],
+                &[tb(&to, Layout::CopyDest, Layout::CopySource, false)],
+            );
+            for (q, p) in &plan.parts {
+                let p = &Placed {
+                    mip: p.mip,
+                    layer: p.layer,
+                    ..*q
+                };
+                l.copy_texture_to_buffer(
+                    &to,
+                    TexRegion::whole(&to_desc, p.mip, p.layer),
+                    &rb,
+                    larp_rhi::BufferLayout {
+                        offset: p.offset,
+                        row_pitch: p.row_pitch,
+                        rows: p.height,
+                    },
+                );
+            }
+        })
+        .unwrap();
+        let got = h.read(&rb, plan.bytes as usize);
+        for (a, b) in &plan.parts {
+            for z in 0..a.depth as u64 {
+                for y in 0..a.rows as u64 {
+                    let (oa, ob) = (
+                        a.offset + (z * a.rows as u64 + y) * a.row_pitch as u64,
+                        b.offset + (z * b.rows as u64 + y) * b.row_pitch as u64,
+                    );
+                    assert_eq!(
+                        &got[ob as usize..(ob + a.row_bytes) as usize],
+                        &bytes[oa as usize..(oa + a.row_bytes) as usize],
+                        "{:?} -> {:?}: mip {} layer {} row {y} slice {z}",
+                        from_desc.format,
+                        to_desc.format,
+                        a.mip,
+                        a.layer
+                    );
+                }
+            }
+        }
+    }
+
+    fn d(
+        format: Format,
+        dim: TextureDim,
+        w: u32,
+        h: u32,
+        d: u32,
+        mips: u32,
+        usage: TextureUsage,
+    ) -> TextureDesc {
+        TextureDesc {
+            dim,
+            depth_or_layers: d,
+            mips,
+            ..TextureDesc::d2(format, w, h, usage)
+        }
+    }
+
+    #[test]
+    fn alias_copies_move_every_level_and_layer_as_it_is() {
+        let Some(h) = harness() else { return };
+        let s = TextureUsage::SAMPLED | TextureUsage::STORAGE;
+        // The title's pair: R32_UINT written, read as R9G9B9E5 (when the
+        // texture's host copy is not castable).
+        alias(
+            &h,
+            d(Format::Dxgi(42), TextureDim::D2, 37, 19, 3, 4, s),
+            d(
+                Format::Dxgi(67),
+                TextureDim::D2,
+                37,
+                19,
+                3,
+                4,
+                TextureUsage::SAMPLED,
+            ),
+        );
+        // A volume (its slices are one part), and block compression with odd sizes.
+        alias(
+            &h,
+            d(Format::Dxgi(42), TextureDim::D3, 20, 12, 9, 3, s),
+            d(Format::Dxgi(41), TextureDim::D3, 20, 12, 9, 3, s),
+        );
+        alias(
+            &h,
+            d(
+                Format::Dxgi(71),
+                TextureDim::D2,
+                37,
+                19,
+                2,
+                3,
+                TextureUsage::SAMPLED,
+            ),
+            d(
+                Format::Dxgi(72),
+                TextureDim::D2,
+                37,
+                19,
+                2,
+                3,
+                TextureUsage::SAMPLED,
+            ),
+        );
+        // A part count texture::alias declines.
+        assert!(
+            through::plan(
+                &d(Format::Dxgi(42), TextureDim::D2, 8, 8, 1, 2, s),
+                0,
+                &d(Format::Dxgi(67), TextureDim::D2, 8, 8, 1, 1, s)
+            )
+            .is_none()
+        );
+    }
+
+    /// `host::record_twin_copy`'s stencil route: a D24S8 texture's stencil
+    /// plane into its R8 typeless twin, through a buffer.
+    #[test]
+    fn a_stencil_plane_goes_into_its_twin() {
+        let Some(h) = harness() else { return };
+        let (w, ht) = (24u32, 10u32);
+        let dd = TextureDesc::d2(
+            Format::D24UnormS8Uint,
+            w,
+            ht,
+            TextureUsage::DEPTH_STENCIL | TextureUsage::SAMPLED,
+        );
+        let td = TextureDesc::d2(
+            Format::Dxgi(60),
+            w,
+            ht,
+            TextureUsage::STORAGE | TextureUsage::SAMPLED,
+        );
+        let plan = through::plan(&dd, 1, &td).expect("plan");
+        let depth = h.dev.create_texture(&dd, Placement::Committed).unwrap();
+        let twin = h.dev.create_texture(&td, Placement::Committed).unwrap();
+        let mid = h
+            .device_buffer(plan.bytes, BufferUsage::COPY_SRC | BufferUsage::COPY_DST)
+            .unwrap();
+        let rb = h.readback(256 * ht as u64).unwrap();
+        let v = TextureView::target(&depth, 0, 0);
+        h.run(QueueKind::Graphics, |l| {
+            l.barriers(
+                &[],
+                &[],
+                &[
+                    tb(&depth, Layout::Undefined, Layout::DepthWrite, true),
+                    tb(&twin, Layout::Undefined, Layout::CopyDest, true),
+                ],
+            );
+            l.clear_texture(
+                v,
+                Layout::DepthWrite,
+                ClearValue::DepthStencil(Some(0.5), Some(7)),
+                &[],
+            );
+            l.clear_texture(
+                v,
+                Layout::DepthWrite,
+                ClearValue::DepthStencil(None, Some(0xe1)),
+                &[Rect {
+                    x: 4,
+                    y: 1,
+                    width: 9,
+                    height: 5,
+                }],
+            );
+            l.barriers(
+                &[],
+                &[],
+                &[tb(&depth, Layout::DepthWrite, Layout::CopySource, false)],
+            );
+            through::record::<VkDevice>(l, &plan, &depth, &dd, 1, &twin, &td, &mid);
+            l.barriers(
+                &[],
+                &[],
+                &[tb(&twin, Layout::CopyDest, Layout::CopySource, false)],
+            );
+            l.copy_texture_to_buffer(
+                &twin,
+                TexRegion::whole(&td, 0, 0),
+                &rb,
+                larp_rhi::BufferLayout {
+                    offset: 0,
+                    row_pitch: 256,
+                    rows: ht,
+                },
+            );
+        })
+        .unwrap();
+        let got = h.read(&rb, 256 * ht as usize);
+        for y in 0..ht {
+            for x in 0..w {
+                let want = if (4..13).contains(&x) && (1..6).contains(&y) {
+                    0xe1
+                } else {
+                    7
+                };
+                assert_eq!(got[(y * 256 + x) as usize], want, "({x}, {y})");
+            }
+        }
+    }
+}
