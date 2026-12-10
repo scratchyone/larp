@@ -14,6 +14,7 @@ fn main() {
     let (mut random, mut seed, mut keep) = (100_000u64, 1u64, 4usize);
     let mut reference = run::Reference::Lane;
     let mut shard = (0usize, 1usize);
+    let mut edges = 50_000u64;
     let mut names = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -24,6 +25,7 @@ fn main() {
                 let v = args.next().expect("--mode M");
                 run::set_mode(u32::from_str_radix(v.trim_start_matches("0x"), 16).expect("hex MODE"));
             }
+            "--edges" => edges = args.next().and_then(|x| x.parse().ok()).expect("--edges N"),
             "--shard" => {
                 let v = args.next().expect("--shard k/n");
                 let (k, n) = v.split_once('/').expect("k/n");
@@ -52,7 +54,7 @@ fn main() {
             println!("| {} | - | 0 | | | | | | | | {} |", op.name, run::body(op, run::Form { salu: false, e64: true, wave64: false, mods: Default::default(), exec: 0 }).err().unwrap_or_default());
             continue;
         }
-        let cases = run::cases(op, random, seed);
+        let cases = run::cases_capped(op, random, seed, edges);
         for f in forms {
             let t0 = std::time::Instant::now();
             let r = run::check_with(op, f, &cases, keep, reference);
