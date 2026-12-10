@@ -1,4 +1,4 @@
-//! encode-llvm-check <cases per opcode> <out dir>
+//! `encode-llvm-check <cases per opcode> <out dir>`
 //! Writes random legal instances of every opcode larp decodes, encoded with
 //! `encode`, for an independent cross-check with LLVM's disassembler
 //! (scripts/encode_llvm_check.py): `<out>/cases.tsv` (id, encoding, form,
