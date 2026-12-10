@@ -13,7 +13,8 @@
 //! float images and texel buffers hold values in [0, 1), integer ones small
 //! integers. The grid covers 64 x 64 x 1 threads.
 //!
-//! Prints `same <bytes>` (exit 0), `differ ...` (exit 1) or `error ...` (exit 2).
+//! Prints `same <bytes>` (exit 0), `differ ...` (exit 1), `error ...` (exit 2) or
+//! `nondeterministic ...` (exit 3: module a disagrees with itself).
 
 use std::collections::BTreeMap;
 
@@ -559,6 +560,13 @@ fn main() {
             let seed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let ra = run(&gpu, &a, &res, &refl, seed).context("module a")?;
             let rb = run(&gpu, &b, &res, &refl, seed).context("module b")?;
+            // Module a again: a pass whose writes race on these inputs is not
+            // deterministic, and then a difference says nothing of b.
+            let ra2 = run(&gpu, &a, &res, &refl, seed).context("module a, again")?;
+            if ra.iter().zip(&ra2).any(|(x, y)| x.1 != y.1) {
+                println!("nondeterministic: module a differs from itself on seed {seed:#x} (racing writes on these inputs)");
+                return Ok(3);
+            }
             if ra.is_empty() {
                 println!("error nothing writable");
                 return Ok(2);

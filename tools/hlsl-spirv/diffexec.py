@@ -144,7 +144,7 @@ def main():
         recs = list(ex.map(lambda d: one(d, a), dirs))
     for r in recs:
         print(f"{r['id']:44} {r['status'][:400]}" + (f"  (dxc-only: {r['dxc_only']})" if r.get("dxc_only") else ""))
-    summ = {k: sum(1 for r in recs if r["status"].startswith(k)) for k in ("same", "differ", "skipped", "unmapped")}
+    summ = {k: sum(1 for r in recs if r["status"].startswith(k)) for k in ("same", "differ", "nondeterministic", "skipped", "unmapped")}
     summ["other"] = len(recs) - sum(summ.values())
     summ["total"] = len(recs)
     print(json.dumps(summ))
