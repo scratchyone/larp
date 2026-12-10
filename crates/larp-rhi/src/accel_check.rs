@@ -157,7 +157,38 @@ fn compare(what: &str, hits: &[u8], grid_z: f32) -> Result<()> {
     Ok(())
 }
 
-pub fn rayquery<D>(h: &Harness<D>) -> Result<Vec<u8>>
+/// A device buffer for compacted sizes: D3D12 writes post-build information
+/// only into a buffer it can write as unordered access, never a readback one.
+pub fn post_buffer<D: Device>(h: &Harness<D>, bytes: u64) -> Result<D::Buffer> {
+    h.dev.create_buffer(
+        &BufferDesc {
+            size: bytes,
+            usage: BufferUsage::STORAGE,
+            mem: MemKind::Device,
+        },
+        Placement::Committed,
+    )
+}
+
+/// The first `n` qwords of `post`, after the builds that wrote them.
+pub fn read_post<D>(h: &Harness<D>, post: &D::Buffer, n: usize) -> Result<Vec<u64>>
+where
+    D: AccelDevice,
+    D::List: AccelList<D>,
+{
+    let rb = h.readback(8 * n as u64)?;
+    h.run(QueueKind::Graphics, |l| {
+        l.accel_barrier();
+        l.copy_buffer(post, 0, &rb, 0, 8 * n as u64);
+    })?;
+    Ok(h.read(&rb, 8 * n)
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect())
+}
+
+/// The traces' bytes, and the problems that did not stop them (compacted sizes).
+pub fn rayquery<D>(h: &Harness<D>) -> Result<(Vec<u8>, Vec<String>)>
 where
     D: RayQueryProbe,
     D::List: AccelList<D>,
@@ -240,7 +271,7 @@ where
     let blas_buf = store(first * 2)?;
     let blas = dev.create_accel(AccelKind::Bottom, &blas_buf, 0, bs.result)?;
     let clone = dev.create_accel(AccelKind::Bottom, &blas_buf, first, bs.result)?;
-    let sizes = h.readback(16)?;
+    let sizes = post_buffer(h, 16)?;
     eprintln!(
         "# structure address == buffer address + offset: {} {}",
         dev.accel_address(&blas) == a(&blas_buf),
@@ -260,18 +291,22 @@ where
         l.copy_accel(&clone, &blas, false);
         l.accel_barrier();
     })?;
-    let compacted = u64::from_le_bytes(h.read(&sizes, 8).try_into().unwrap());
-    ensure!(
-        compacted > 0 && compacted <= bs.result,
-        "compacted size {compacted} of {}",
-        bs.result
-    );
-    let compact_buf = store(compacted.next_multiple_of(ACCEL_ALIGN))?;
-    let compact = dev.create_accel(AccelKind::Bottom, &compact_buf, 0, compacted)?;
-    h.run(QueueKind::Graphics, |l| {
-        l.copy_accel(&compact, &blas, true);
-        l.accel_barrier();
-    })?;
+    // A bad compacted size is a problem of its own; the traversal checks go on
+    // without the compacted copy, so two backends' traces still compare.
+    let mut problems = Vec::new();
+    let compacted = read_post(h, &sizes, 1)?[0];
+    let compact = if compacted > 0 && compacted <= bs.result {
+        let compact_buf = store(compacted.next_multiple_of(ACCEL_ALIGN))?;
+        let compact = dev.create_accel(AccelKind::Bottom, &compact_buf, 0, compacted)?;
+        h.run(QueueKind::Graphics, |l| {
+            l.copy_accel(&compact, &blas, true);
+            l.accel_barrier();
+        })?;
+        Some((compact_buf, compact))
+    } else {
+        problems.push(format!("compacted size {compacted} of {}", bs.result));
+        None
+    };
 
     let probe = dev.create_probe()?;
     let hits = dev.create_buffer(
@@ -352,16 +387,15 @@ where
         cloned == built,
         "the clone traces differently from its source"
     );
-    let compacted_hits = trace(&compact, true)?;
+    let compacted_hits = trace(compact.as_ref().map_or(&clone, |c| &c.1), true)?;
     ensure!(
         compacted_hits == built,
         "the compacted structure (or the updated top level) traces differently"
     );
-    let top_compacted = u64::from_le_bytes(h.read(&sizes, 16)[8..].try_into().unwrap());
-    ensure!(
-        top_compacted > 0,
-        "no compacted size after the top level's update"
-    );
+    let top_compacted = read_post(h, &sizes, 2)?[1];
+    if top_compacted == 0 {
+        problems.push("no compacted size after the top level's update".into());
+    }
     all.extend_from_slice(&built);
 
     // Bottom-level update in place: the grid moves to z = 0.25.
@@ -383,7 +417,7 @@ where
     let updated = trace(&blas, false)?;
     compare("updated", &updated, 0.25)?;
     all.extend_from_slice(&updated);
-    Ok(all)
+    Ok((all, problems))
 }
 
 /// Build cost of one bottom level of `n` x `n` quads (2n^2 triangles), in ms of
@@ -461,7 +495,7 @@ where
     )?;
     let at = dev.device_address(&scratch).next_multiple_of(align);
     let accel = dev.create_accel(AccelKind::Bottom, &buf, 0, s.result)?;
-    let sizes = h.readback(8)?;
+    let sizes = post_buffer(h, 8)?;
     let start = std::time::Instant::now();
     for _ in 0..runs {
         h.run(QueueKind::Graphics, |l| {
@@ -477,6 +511,6 @@ where
         })?;
     }
     let ms = start.elapsed().as_secs_f64() * 1e3 / runs as f64;
-    let compacted = u64::from_le_bytes(h.read(&sizes, 8).try_into().unwrap());
+    let compacted = read_post(h, &sizes, 1)?[0];
     Ok((s, compacted, ms))
 }

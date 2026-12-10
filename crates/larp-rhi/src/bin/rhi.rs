@@ -39,7 +39,13 @@ where
     };
     let mut bad = 0;
     match larp_rhi::accel_check::rayquery(&h) {
-        Ok(bytes) => println!("{:<24} ok   {} {}", "rayquery", blake3::hash(&bytes).to_hex(), bytes.len()),
+        Ok((bytes, problems)) => {
+            println!("{:<24} ok   {} {}", "rayquery", blake3::hash(&bytes).to_hex(), bytes.len());
+            for p in &problems {
+                bad += 1;
+                println!("{:<24} FAIL {p}", "compaction");
+            }
+        }
         Err(e) => { bad += 1; println!("{:<24} FAIL {e:#}", "rayquery") }
     }
     for n in [16u32, 128, 512] {

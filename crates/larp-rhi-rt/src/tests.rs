@@ -72,7 +72,8 @@ use larp_rhi::vk::Buffer;
 #[test]
 fn rt_sequence_matches_direct_traces() -> Result<()> {
     let Some(h) = device() else { return Ok(()) };
-    let reference = rayquery(&h)?;
+    let (reference, problems) = rayquery(&h)?;
+    assert!(problems.is_empty(), "{problems:?}");
     let dev = &h.dev;
     let a = |b: &Buffer| dev.device_address(b);
 
@@ -122,7 +123,7 @@ fn rt_sequence_matches_direct_traces() -> Result<()> {
     let sizes = dxr.prebuild(dev, AccelKind::Bottom, BUILD_FLAGS, &bottom)?;
     let blas_len = sizes.result.next_multiple_of(256);
     let blas_at = base;
-    let post = h.readback(16)?;
+    let post = post_buffer(&h, 16)?;
     h.run(QueueKind::Graphics, |l| {
         let d = BuildDesc {
             dest: blas_at,
@@ -136,7 +137,7 @@ fn rt_sequence_matches_direct_traces() -> Result<()> {
         dxr.build(dev, l, &d, Some((&post, 0))).expect("build");
         l.accel_barrier();
     })?;
-    let compacted = u64::from_le_bytes(h.read(&post, 8).try_into().unwrap());
+    let compacted = read_post(&h, &post, 1)?[0];
     let compact_at = blas_at + blas_len;
     let compact_len = compacted.next_multiple_of(256);
     h.run(QueueKind::Graphics, |l| {
