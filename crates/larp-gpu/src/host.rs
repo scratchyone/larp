@@ -11637,6 +11637,26 @@ impl Host {
         }
     }
 
+    /// The replay lab (`crate::replay::card`): waits until every flight has
+    /// landed and both host queues have run everything sent to them, under
+    /// the submission lock, so nothing is sent meanwhile.
+    pub(crate) fn replay_drain(&self) {
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        self.settle(&mut submitted, crate::queues::WHY_SETUP);
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            let value = submitted[queue];
+            // SAFETY: our fence and event; the event is the submission
+            // lock's, which is held.
+            unsafe {
+                if self.fences[queue].GetCompletedValue() < value
+                    && self.fences[queue].SetEventOnCompletion(value, self.event).is_ok()
+                {
+                    wait_card(self.event, "the replay lab's drain");
+                }
+            }
+        }
+    }
+
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
