@@ -2308,6 +2308,83 @@ pub(crate) fn held_texture(address: usize) -> Option<Held> {
     (all.contains(&address) && object::add_ref_alive(this)).then_some(Held(this))
 }
 
+/// A title texture as the replay lab's card state sees it
+/// (`crate::replay::card`): what names it in both processes and its host
+/// side.
+pub(crate) struct ReplayTexture {
+    pub(crate) held: Held,
+    /// Its memory's title address, or its loaded handle's value.
+    pub(crate) address: u64,
+    /// The words of its description, for the key's variant.
+    pub(crate) words: [u64; 11],
+    /// For a texture [`texture_at`] made: the description it was asked
+    /// with ([`PLACED_TEXTURES`]' key).
+    pub(crate) placed: Option<[u32; 14]>,
+    pub(crate) made: Option<Made>,
+    pub(crate) host_written: bool,
+    pub(crate) evented: bool,
+    pub(crate) locked: bool,
+}
+
+/// Every live title texture, with its host side if made (`make`: made now
+/// if not). Only the replay lab calls it, between submissions with every
+/// queue idle.
+pub(crate) fn replay_textures(make: bool) -> Vec<ReplayTexture> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let placed: std::collections::HashMap<usize, [u32; 14]> =
+        PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&(_, d), &p)| (p, d)).collect();
+    let alive: Vec<usize> = textures().iter().copied().collect();
+    let mut out = Vec::with_capacity(alive.len());
+    for address in alive {
+        let Some(held) = held_texture(address) else { continue };
+        let this = held.get();
+        let r = resource(this);
+        let d = &r.desc;
+        let words = [
+            u64::from(d.dimension),
+            d.alignment,
+            d.width,
+            u64::from(d.height),
+            u64::from(d.depth_or_array_size),
+            u64::from(d.mip_levels),
+            u64::from(d.format),
+            u64::from(d.sample_count),
+            u64::from(d.sample_quality),
+            u64::from(d.layout),
+            u64::from(d.flags),
+        ];
+        let made = hosted(this, make);
+        out.push(ReplayTexture {
+            address: r.data() as u64,
+            words,
+            placed: placed.get(&address).copied(),
+            made,
+            host_written: r.host.host_written.load(Relaxed),
+            evented: r.host.evented.load(Relaxed),
+            locked: r.host.locked.load(Relaxed),
+            held,
+        });
+    }
+    out
+}
+
+/// The replay lab puts back what the run's texture had beside its bytes:
+/// written by the host by a copy or resolve, written by a lock of the
+/// title's.
+pub(crate) fn replay_restore(this: This, host_written: bool, locked: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return;
+    }
+    let host = &resource(this).host;
+    if host_written {
+        host.host_written.store(true, Relaxed);
+    }
+    if locked {
+        host.locked.store(true, Relaxed);
+    }
+}
+
 /// Whether `this` is one of our resources (a pointer the title hands back).
 pub(crate) fn is_resource(this: This) -> bool {
     // SAFETY: the caller's pointer is an object of ours or null.

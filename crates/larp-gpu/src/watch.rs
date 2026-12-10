@@ -534,6 +534,19 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     ))
 }
 
+/// For the replay lab's seed (`crate::replay::card::restored_stamps`): the
+/// number of the asking that stands now, made 1 by an asking with nothing
+/// in it if none was made yet, so a stamp of it is below every write found
+/// from here on.
+pub(crate) fn replay_stamp() -> u64 {
+    let mut j = journal_write();
+    let (now, bumped) = crate::replay::card::stamp_now(j.asked);
+    if bumped {
+        j.asked = now;
+    }
+    now
+}
+
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
 

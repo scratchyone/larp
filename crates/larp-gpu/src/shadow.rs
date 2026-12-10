@@ -5244,6 +5244,107 @@ pub(crate) fn near(va: u64) -> String {
     text
 }
 
+/// Every host copy of title memory alive (title buffers' and windows'),
+/// for the replay lab's card state (`crate::replay::card`). Only it calls
+/// this, between submissions with every queue idle.
+pub(crate) fn replay_copies() -> Vec<Arc<Shadow>> {
+    let mut out: Vec<Arc<Shadow>> = buffers().values().filter_map(|e| e.shadow.clone()).collect();
+    out.extend(LOOSE.lock().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    out
+}
+
+/// The replay lab's view of a copy (`crate::replay::card`).
+impl Shadow {
+    /// The title range it holds: start and length.
+    pub(crate) fn replay_range(&self) -> (u64, u64) {
+        (self.start, self.len)
+    }
+
+    /// A window of title memory outside buffers.
+    pub(crate) fn replay_window(&self) -> bool {
+        self.window
+    }
+
+    /// Where it lives: 0 the PC's memory (a buffer's), 1 the PC's memory (a
+    /// window), 2 the card's memory the CPU maps, 3 a card side, 4 owned,
+    /// 5 the fed heap, 6 an uploaded buffer object, 7 pieces.
+    pub(crate) fn replay_placement(&self) -> u8 {
+        if self.pieces {
+            7
+        } else if self.uploaded.is_some() {
+            6
+        } else if self.fed {
+            5
+        } else if self.owned {
+            4
+        } else if self.card.is_some() {
+            3
+        } else if self.mapped {
+            2
+        } else if self.window {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Whether the card holds the only true copy of its bytes (title memory
+    /// does not): owned and taken copies, readback objects, the fed heap
+    /// (what shaders write stays in it), pieces.
+    pub(crate) fn replay_card_only(&self) -> bool {
+        (self.owned && self.uploaded.is_none()) || self.readback.is_some() || self.pieces
+    }
+
+    /// The bytes it holds of the title range, as many as the host buffer
+    /// has (from its start: a title address inside is the same offset).
+    pub(crate) fn replay_bytes(&self) -> u64 {
+        self.len.min(self.host_shape().0)
+    }
+
+    /// Per 64 KiB page from `start / PAGE`: whether the copy's bytes there
+    /// are not title memory's (never copied, or written by the title since
+    /// it was copied: [`Shadow::stale_why`]'s test). Asks the write watch,
+    /// which keeps what it finds in its journal for every other copy.
+    /// Unwatched memory and copies nothing refreshes from memory are stale
+    /// throughout.
+    pub(crate) fn replay_stale(&self) -> Vec<bool> {
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if self.unwatched() || self.replay_card_only() || self.data.is_null() {
+            return vec![true; copied.len()];
+        }
+        let base = self.start as usize / PAGE;
+        let written: std::collections::HashMap<usize, u64> = crate::watch::writes(
+            self.start as usize,
+            (self.start + self.len) as usize,
+        )
+        .map(|(_, w)| w.into_iter().collect())
+        .unwrap_or_default();
+        copied
+            .iter()
+            .enumerate()
+            .map(|(i, &at)| crate::replay::card::page_stale(at, written.get(&(base + i)).copied().unwrap_or(0)))
+            .collect()
+    }
+
+    /// Sets the per-page stamps a seed restores
+    /// (`crate::replay::card::restored_stamps`). Whether the count matched.
+    pub(crate) fn replay_set_stamps(&self, stamps: &[u64]) -> bool {
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        if copied.len() != stamps.len() {
+            return false;
+        }
+        copied.copy_from_slice(stamps);
+        true
+    }
+
+    /// The copy's bytes in the PC's memory, which the CPU may read and
+    /// write: a title buffer's or a window's copy there (not mapped card
+    /// memory, not a card side's staging).
+    pub(crate) fn replay_cpu(&self) -> Option<*mut u8> {
+        (!self.data.is_null() && !self.mapped && self.card.is_none() && !self.replay_card_only()).then_some(self.data)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
