@@ -150,6 +150,8 @@ pub(crate) struct Capture {
     /// Timestamps used of those the heap holds.
     pub(crate) stamps_used: u32,
     pub(crate) stamps_cap: u32,
+    /// The frames before the key, headed first in the text.
+    pub(crate) retro: Option<super::retro::Snapshot>,
 }
 
 pub(crate) const QUEUES: [&str; 2] = ["direct", "compute"];
@@ -456,7 +458,7 @@ fn cut(text: &str, width: usize) -> String {
 pub(crate) fn render(c: &Capture) -> String {
     let s = sum(c);
     let total = s.measured_ms;
-    let mut o = String::new();
+    let mut o = c.retro.as_ref().map(super::retro::render).unwrap_or_default();
     let _ = writeln!(
         o,
         "=== gpu_profile: one-frame GPU timestamp capture (frame {}) ===",

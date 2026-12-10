@@ -920,6 +920,14 @@ pub(crate) fn rolling_progress() -> Option<[u64; 2]> {
     (rolling::enabled() && queued > 0).then(|| [m.drawn_upgraded.load(Relaxed), queued])
 }
 
+/// Rolling upgrades of all pipelines so far: swapped in, queued, and of
+/// those swapped in the live ones replaced (the profile key's retrospective).
+pub(crate) fn rolling_totals() -> [u64; 3] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let m = &rolling::METRICS;
+    [m.total_upgraded.load(Relaxed), m.total_queued.load(Relaxed), m.live_swapped.load(Relaxed)]
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(feature = "diagnostics")]

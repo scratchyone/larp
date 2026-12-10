@@ -7031,6 +7031,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    crate::gpuprof::retro::settled(why, us);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -11404,6 +11405,7 @@ impl Host {
         self.object_send(this_submission, coalesce_pre.then_some(&mut pre_lists));
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
+        crate::gpuprof::retro::submission(runs.len());
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
@@ -11807,7 +11809,9 @@ impl Host {
                     writes.push((at, what, bytes, mark));
                 }
             }
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let prep = (prepared - started).saturating_sub(settled).as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(prep, Ordering::Relaxed);
+            crate::gpuprof::retro::prepared(prep);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -11936,6 +11940,8 @@ impl Host {
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        crate::gpuprof::retro::prepared((prepared - started).as_micros() as u64);
+        crate::gpuprof::retro::waited(gpu.as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<std::sync::Arc<str>> = runs
@@ -15311,6 +15317,8 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    /// The last frames' records, for the profile key's retrospective.
+    retro: crate::gpuprof::retro::Ring,
 }
 
 impl Meter {
@@ -15326,6 +15334,7 @@ impl Meter {
             intervals: Vec::new(),
             caption: None,
             plots: Plots::new(),
+            retro: crate::gpuprof::retro::Ring::new(),
         }
     }
 
@@ -15365,8 +15374,14 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
-        if let Some(before) = self.presented.replace(now) {
+        let before = self.presented.replace(now);
+        if let Some(before) = before {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        }
+        let at_us = now_us();
+        self.retro.frame(crate::frame::current(), at_us, before.map(|b| now - b));
+        if crate::gpuprof::armed() {
+            crate::gpuprof::keep_retro(self.retro.snapshot(at_us));
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -18091,6 +18106,16 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+/// Of [`Host::video_memory`]'s last look: the card's budget, its memory in
+/// use and the shared memory in use, in bytes (0: no look yet).
+static VIDEO_MEMORY_SEEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The card's and the shared memory in use at the last look the layer took
+/// (no query of its own), in bytes.
+pub(crate) fn video_memory_seen() -> [u64; 2] {
+    [1, 2].map(|i| VIDEO_MEMORY_SEEN[i].load(Ordering::Relaxed))
+}
+
 impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
@@ -18115,9 +18140,8 @@ impl Host {
         // the first world frame in seven runs, and the memory line,
         // seconds later, was the first to show it. We reserve nothing
         // and make the swap chain once, at the start.)
-        static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
-        let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
+        let last = [0, 1, 2].map(|i| VIDEO_MEMORY_SEEN[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
             tracing::debug!(
                 "card memory: the system changed its budget from {} MB to {} MB (frame {}); at the last look {} MB of \
