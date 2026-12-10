@@ -9385,6 +9385,10 @@ impl<'a> Lower<'a> {
         {
             self.note_constants(src, Some(base.saturating_add(4 * count)));
             let h = self.s.root_cbv_handle(super::shader::SLOT_TABLE_CBVS + k);
+            // Rows of floats read as integers, as the raw loads' are (the clean-up retypes
+            // what float uses read).
+            let f32 = self.s.t.f32;
+            let ret = self.s.m.named_struct("dx.types.CBufRet.f32", vec![f32; 4]);
             let mut rows: HashMap<u32, V> = HashMap::new();
             for j in 0..count {
                 let byte = base + 4 * j;
@@ -9392,12 +9396,13 @@ impl<'a> Lower<'a> {
                     Some(&r) => r,
                     None => {
                         let ri = self.s.m.i32(byte >> 4);
-                        let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, ri]);
+                        let r = self.s.op(c, "cbufferLoadLegacy.f32", Attr::ReadOnly, ret, 59, &[h, ri]);
                         rows.insert(byte >> 4, r);
                         r
                     }
                 };
                 let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                let x = self.as_int(x);
                 self.write(inst, Reg::S(code + j as u8), x, None);
             }
             return Ok(());
