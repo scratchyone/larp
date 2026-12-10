@@ -48,12 +48,14 @@ fn fence_reached(observed: u64, expected: u64) -> bool {
 }
 
 extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+    let entered = std::time::Instant::now();
     let fallback = || {
         FALLBACKS.fetch_add(1, Ordering::Relaxed);
         type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
         // SAFETY: the installed detour saved the original with this ABI.
         let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
         original(obj, expected, desc, mode);
+        larp_gpu::gpuprof::title_fence_waited(entered.elapsed().as_micros() as u64);
     };
     if obj.is_null() || desc.is_null() {
         return fallback();
@@ -91,6 +93,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         }
         if fence_reached(observed, expected) {
             SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            larp_gpu::gpuprof::title_fence_waited(entered.elapsed().as_micros() as u64);
             return;
         }
     }
@@ -102,6 +105,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return fallback();
         }
         if fence_reached(observed, expected) {
+            larp_gpu::gpuprof::title_fence_waited(entered.elapsed().as_micros() as u64);
             let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
             let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
             if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits.is_multiple_of(4096) {
