@@ -223,7 +223,25 @@ pub(crate) fn interface(m: &Module) -> String {
     for (name, nodes) in &m.named {
         let _ = write!(out, "!{name} = ");
         for &n in nodes {
-            md(m, n, 0, &mut out);
+            if name == "dx.entryPoints"
+                && let MdDef::Node(ops) = &m.mds[n.0 as usize]
+            {
+                // the entry: every operand as is but the shader flags, which
+                // [`shader_flags`] gives (a candidate may drop features it no
+                // longer uses)
+                out.push_str("entry{");
+                for (k, op) in ops.iter().enumerate() {
+                    match op {
+                        Some(x) if k == 4 => props_without_flags(m, *x, &mut out, md),
+                        Some(x) => md(m, *x, 0, &mut out),
+                        None => out.push_str("null"),
+                    }
+                    out.push_str(", ");
+                }
+                out.push('}');
+            } else {
+                md(m, n, 0, &mut out);
+            }
             out.push(' ');
         }
         out.push('\n');
@@ -240,8 +258,65 @@ pub(crate) fn interface(m: &Module) -> String {
     out
 }
 
+type MdPrint = fn(&Module, super::Md, u32, &mut String);
+
+/// An entry's properties (tag, value pairs) but the shader flags (tag 0).
+fn props_without_flags(m: &Module, props: super::Md, out: &mut String, md: MdPrint) {
+    let super::MdDef::Node(xs) = &m.mds[props.0 as usize] else {
+        md(m, props, 0, out);
+        return;
+    };
+    out.push_str("props{");
+    let mut k = 0;
+    while k < xs.len() {
+        let tag = xs[k].and_then(|t| md_int(m, t));
+        if tag == Some(0) {
+            k += 2;
+            continue;
+        }
+        match xs[k] {
+            Some(x) => md(m, x, 0, out),
+            None => out.push_str("null"),
+        }
+        out.push_str(", ");
+        k += 1;
+    }
+    out.push('}');
+}
+
+fn md_int(m: &Module, k: super::Md) -> Option<i64> {
+    match &m.mds[k.0 as usize] {
+        super::MdDef::Value(_, v) => m.int_value(*v),
+        _ => None,
+    }
+}
+
+/// The shader flags the entry point declares (property tag 0), 0 if none.
+pub(crate) fn shader_flags(m: &Module) -> u64 {
+    for (name, nodes) in &m.named {
+        if name != "dx.entryPoints" {
+            continue;
+        }
+        for &n in nodes {
+            let super::MdDef::Node(ops) = &m.mds[n.0 as usize] else { continue };
+            let Some(Some(props)) = ops.get(4) else { continue };
+            let super::MdDef::Node(xs) = &m.mds[props.0 as usize] else { continue };
+            for pair in xs.chunks(2) {
+                if pair[0].and_then(|t| md_int(m, t)) == Some(0) {
+                    return pair.get(1).copied().flatten().and_then(|v| md_int(m, v)).unwrap_or(0) as u64;
+                }
+            }
+        }
+    }
+    0
+}
+
 #[cfg(feature = "decomp")]
 impl Kept {
+    /// [`shader_flags`] of the kept module.
+    pub fn shader_flags(&self) -> u64 {
+        shader_flags(&self.0)
+    }
     /// [`interface`] of the kept module.
     pub fn interface(&self) -> String {
         interface(&self.0)

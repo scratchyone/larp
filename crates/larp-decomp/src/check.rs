@@ -4,7 +4,9 @@
 //! "Proven" here means, for one shader, all of:
 //! 1. **Interface (B.1):** every [`HostShader`] field but the DXIL bytes is
 //!    equal; every container part but `DXIL`, `HASH`, `ILDB` and `ILDN` is
-//!    byte-equal, and the DXIL part's program version too; the module's
+//!    byte-equal, but `SFI0` (and the entry's shader flags), where the
+//!    candidate may drop features it no longer uses and never add one; the
+//!    DXIL part's program version is equal; the module's
 //!    interface (named metadata: entry point, signatures, resources, flags;
 //!    globals) is equal as text.
 //! 1b. **Invariant slice (DESIGN.md 4.1):** the code that makes SV_Position,
@@ -147,6 +149,15 @@ pub fn interface_diff(reference: &HostShader, candidate: &HostShader) -> Result<
         if fa != fb {
             return Err(format!("part {} against {}", String::from_utf8_lossy(fa), String::from_utf8_lossy(fb)));
         }
+        if fa == b"SFI0" && da.len() == 8 && db.len() == 8 {
+            // feature flags: the candidate may drop features it no longer
+            // uses, never declare one the reference lacks
+            let (r, c) = (u64::from_le_bytes(da[..].try_into().unwrap()), u64::from_le_bytes(db[..].try_into().unwrap()));
+            if c & !r != 0 {
+                return Err(format!("SFI0 adds features {:#x}", c & !r));
+            }
+            continue;
+        }
         if da != db {
             return Err(format!("part {} differs", String::from_utf8_lossy(fa)));
         }
@@ -170,7 +181,10 @@ pub fn validate(e: &Evidence<'_>, policy: &Policy) -> Report {
         ms_diff: 0.0,
     };
     report.interface = interface_diff(e.reference, e.candidate).and_then(|()| {
-        if e.reference_module.interface() == e.candidate_module.interface() {
+        let (r, c) = (e.reference_module.shader_flags(), e.candidate_module.shader_flags());
+        if c & !r != 0 {
+            Err(format!("shader flags add {:#x}", c & !r))
+        } else if e.reference_module.interface() == e.candidate_module.interface() {
             Ok(())
         } else {
             Err("module metadata or globals differ".into())
