@@ -3,6 +3,9 @@
 #
 #   diff-revs.sh --old <rev>[+<patch>] --new <rev>[+<patch>] --corpus <dir> --work <dir> [--seeds N] [--jobs N]
 #
+# OLD_ENV / NEW_ENV (e.g. NEW_ENV="LARP_OPT_MEM_GROUPS=1") are set only for that side's translate,
+# so an opt-in lowering bit can be tested against the same revision with it off.
+#
 # For each side: a git worktree of <rev> under <work>, this checkout's crates/larp-shader-fuzz
 # laid over it (so any revision gets the same `fuzz-diff translate`), the optional patch applied,
 # `fuzz-diff` built and run (`translate`). Then the harness's own Windows build runs both
@@ -42,7 +45,8 @@ side() { # side <label> <rev[+patch]>
   cp "$CARGO_TARGET_DIR/release/fuzz-diff" "$work/bin/fuzz-diff-$label"
   echo "[$label] $spec built in $(echo "$(date +%s.%N) - $t0" | bc) s"
   rm -rf "$work/run-$label"
-  "$work/bin/fuzz-diff-$label" translate "$corpus" "$work/run-$label" --rev "$spec ($(git -C "$wt" rev-parse --short HEAD))" --jobs "$jobs"
+  local extra=""; [ "$label" = old ] && extra=${OLD_ENV:-}; [ "$label" = new ] && extra=${NEW_ENV:-}
+  env $extra "$work/bin/fuzz-diff-$label" translate "$corpus" "$work/run-$label" --rev "$spec ($(git -C "$wt" rev-parse --short HEAD))${extra:+ $extra}" --jobs "$jobs"
 }
 side old "$old"
 side new "$new"
