@@ -7304,11 +7304,12 @@ impl Module {
             .enumerate()
             .map(|(i, f)| (f.name.clone(), i as u32))
             .collect();
-        // Instructions that left their block keep a stale number: nothing
-        // reads them again.
+        // Instructions that left their block keep a stale number, which may
+        // lie past the end of an earlier, longer table: nothing reads them
+        // again.
         for inst in &mut self.insts {
             if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
+                && used.get(*f as usize) == Some(&true)
             {
                 *f = new[*f as usize];
             }
@@ -10108,10 +10109,9 @@ impl Module {
             }
         };
 
-        let empty_nz: &[bool] = &[];
         let empty_users: &[Vec<u32>] = &[];
         let init_nz = vec![false; n_insts];
-        let base_nz = if bit_alg { &init_nz[..] } else { empty_nz };
+        let base_nz = &init_nz[..];
 
         for b in 0..self.blocks.len() {
             for &p in &self.blocks[b].phis {
