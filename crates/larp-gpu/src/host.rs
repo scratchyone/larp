@@ -2789,6 +2789,11 @@ pub(crate) fn mip_ops_queued() {
     mipstream::queued();
 }
 
+/// The mip stream's counts on the stream tape.
+pub(crate) fn mip_stream_tape_group() {
+    mipstream::tape_group();
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
 
     HOST.get_or_init(|| match create() {
