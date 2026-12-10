@@ -19,7 +19,7 @@ extern "system" fn w_device_0(this: This, iid: *const u8, out: *mut u8) -> i32 {
     r.p(this);
     r.bytes(iid, 16);
     let ret = f(this, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -60,7 +60,7 @@ extern "system" fn w_list_0(this: This, iid: *const u8, out: *mut u8) -> i32 {
     r.p(this);
     r.bytes(iid, 16);
     let ret = f(this, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -101,7 +101,7 @@ extern "system" fn w_newer_list_0(this: This, iid: *const u8, out: *mut u8) -> i
     r.p(this);
     r.bytes(iid, 16);
     let ret = f(this, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -142,7 +142,7 @@ extern "system" fn w_allocator_0(this: This, iid: *const u8, out: *mut u8) -> i3
     r.p(this);
     r.bytes(iid, 16);
     let ret = f(this, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -183,7 +183,7 @@ extern "system" fn w_queue_0(this: This, iid: *const u8, out: *mut u8) -> i32 {
     r.p(this);
     r.bytes(iid, 16);
     let ret = f(this, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -224,7 +224,7 @@ extern "system" fn w_newer_queue_0(this: This, iid: *const u8, out: *mut u8) -> 
     r.p(this);
     r.bytes(iid, 16);
     let ret = f(this, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -265,7 +265,7 @@ extern "system" fn w_fence_0(this: This, iid: *const u8, out: *mut u8) -> i32 {
     r.p(this);
     r.bytes(iid, 16);
     let ret = f(this, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -306,7 +306,7 @@ extern "system" fn w_descriptor_heap_0(this: This, iid: *const u8, out: *mut u8)
     r.p(this);
     r.bytes(iid, 16);
     let ret = f(this, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -347,7 +347,7 @@ extern "system" fn w_heap_0(this: This, iid: *const u8, out: *mut u8) -> i32 {
     r.p(this);
     r.bytes(iid, 16);
     let ret = f(this, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -388,7 +388,7 @@ extern "system" fn w_resource_0(this: This, iid: *const u8, out: *mut u8) -> i32
     r.p(this);
     r.bytes(iid, 16);
     let ret = f(this, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -429,7 +429,7 @@ extern "system" fn w_pipeline_0(this: This, iid: *const u8, out: *mut u8) -> i32
     r.p(this);
     r.bytes(iid, 16);
     let ret = f(this, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -470,7 +470,7 @@ extern "system" fn w_root_0(this: This, iid: *const u8, out: *mut u8) -> i32 {
     r.p(this);
     r.bytes(iid, 16);
     let ret = f(this, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -511,7 +511,7 @@ extern "system" fn w_query_0(this: This, iid: *const u8, out: *mut u8) -> i32 {
     r.p(this);
     r.bytes(iid, 16);
     let ret = f(this, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -552,7 +552,7 @@ extern "system" fn w_signature_0(this: This, iid: *const u8, out: *mut u8) -> i3
     r.p(this);
     r.bytes(iid, 16);
     let ret = f(this, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -594,7 +594,7 @@ extern "system" fn w_device_8(dev: This, desc: *const u8, iid: *const u8, out: *
     { let n: usize = { 16 }; r.bytes(desc, n); }
     r.bytes(iid, 16);
     let ret = f(dev, desc, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -610,7 +610,7 @@ extern "system" fn w_device_9(dev: This, kind: u32, iid: *const u8, out: *mut u8
     r.v(kind);
     r.bytes(iid, 16);
     let ret = f(dev, kind, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -626,7 +626,7 @@ extern "system" fn w_device_10(dev: This, desc: *const u8, iid: *const u8, out: 
     custom::enc_graphics(&mut r, dev as u64, desc);
     r.bytes(iid, 16);
     let ret = f(dev, desc, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -642,7 +642,7 @@ extern "system" fn w_device_11(dev: This, desc: *const u8, iid: *const u8, out: 
     custom::enc_compute(&mut r, dev as u64, desc);
     r.bytes(iid, 16);
     let ret = f(dev, desc, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -661,7 +661,7 @@ extern "system" fn w_device_12(dev: This, nodes: u32, kind: u32, allocator: This
     r.p(pipeline);
     r.bytes(iid, 16);
     let ret = f(dev, nodes, kind, allocator, pipeline, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -678,7 +678,7 @@ extern "system" fn w_device_14(dev: This, desc: *const u8, iid: *const u8, out: 
     r.bytes(iid, 16);
     custom::pre_descriptor_heap(dev, desc, iid, out);
     let ret = f(dev, desc, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -696,7 +696,7 @@ extern "system" fn w_device_16(dev: This, nodes: u32, blob: *const u8, size: usi
     r.v(size);
     r.bytes(iid, 16);
     let ret = f(dev, nodes, blob, size, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -840,7 +840,7 @@ extern "system" fn w_device_27(dev: This, heap: *const u8, heap_flags: u32, desc
     { let n: usize = { 20 }; r.bytes(clear, n); }
     r.bytes(iid, 16);
     let ret = f(dev, heap, heap_flags, desc, state, clear, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -856,7 +856,7 @@ extern "system" fn w_device_28(dev: This, desc: *const u8, iid: *const u8, out: 
     { let n: usize = { 48 }; r.bytes(desc, n); }
     r.bytes(iid, 16);
     let ret = f(dev, desc, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -876,7 +876,7 @@ extern "system" fn w_device_29(dev: This, heap: This, offset: u64, desc: *const 
     { let n: usize = { 20 }; r.bytes(clear, n); }
     r.bytes(iid, 16);
     let ret = f(dev, heap, offset, desc, state, clear, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -893,7 +893,7 @@ extern "system" fn w_device_36(dev: This, initial: u64, flags: u32, iid: *const 
     r.v(flags);
     r.bytes(iid, 16);
     let ret = f(dev, initial, flags, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -909,7 +909,7 @@ extern "system" fn w_device_39(dev: This, desc: *const u8, iid: *const u8, out: 
     { let n: usize = { 12 }; r.bytes(desc, n); }
     r.bytes(iid, 16);
     let ret = f(dev, desc, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -926,7 +926,7 @@ extern "system" fn w_device_41(dev: This, desc: *const u8, root: This, iid: *con
     r.p(root);
     r.bytes(iid, 16);
     let ret = f(dev, desc, root, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -942,7 +942,7 @@ extern "system" fn w_device_48(dev: This, desc: *const u8, iid: *const u8, out: 
     { let n: usize = { 16 }; r.bytes(desc, n); }
     r.bytes(iid, 16);
     let ret = f(dev, desc, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -973,7 +973,7 @@ extern "system" fn w_device_62(dev: This, desc: *const u8, extensions: u32, exte
     r.v(extensions);
     r.bytes(iid, 16);
     let ret = f(dev, desc, extensions, extended, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -1021,7 +1021,7 @@ extern "system" fn w_device_73(dev: This, desc: *const u8, allocator: This, pipe
     r.p(pipeline);
     r.bytes(iid, 16);
     let ret = f(dev, desc, allocator, pipeline, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -1041,7 +1041,7 @@ extern "system" fn w_device_76(dev: This, heap: *const u8, heap_flags: u32, desc
     { let n: usize = { 20 }; r.bytes(clear, n); }
     r.bytes(iid, 16);
     let ret = f(dev, heap, heap_flags, desc, state, clear, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -1107,7 +1107,7 @@ extern "system" fn w_device_86(dev: This, desc: *const u8, iid: *const u8, out: 
     custom::enc_stream(&mut r, dev as u64, desc);
     r.bytes(iid, 16);
     let ret = f(dev, desc, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -1130,7 +1130,7 @@ extern "system" fn w_device_127(dev: This, heap: *const u8, heap_flags: u32, des
     { let n: usize = { let castable_count = castable_count as usize; castable_count*4 }; r.bytes(castable, n); }
     r.bytes(iid, 16);
     let ret = f(dev, heap, heap_flags, desc, layout, clear, protected, castable_count, castable, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret
@@ -1150,7 +1150,7 @@ extern "system" fn w_device_133(dev: This, address: u64, desc: *const u8, layout
     r.bytes(iid, 16);
     custom::pre_at_address(dev, address, desc, layout, clear, iid, out);
     let ret = f(dev, address, desc, layout, clear, iid, out);
-    r.p(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
+    r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
     r.finish();
     ret

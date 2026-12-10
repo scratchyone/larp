@@ -253,7 +253,7 @@ def emit(out):
         w(f'    let ret = f({names});\n')
         for a, b, e in args:
             if e == 'oo':
-                w(f'    r.p(if {a}.is_null() {{ 0 }} else {{ unsafe {{ {a}.cast::<u64>().read_unaligned() }} }});\n')
+                w(f'    r.v::<u64>(if {a}.is_null() {{ 0 }} else {{ unsafe {{ {a}.cast::<u64>().read_unaligned() }} }});\n')
         if ret:
             if ret == 'mp':
                 w('    r.p(ret);\n')
