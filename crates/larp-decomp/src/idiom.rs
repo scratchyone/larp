@@ -235,12 +235,16 @@ fn with_sinks(dag: &ExprDag, sinks: &[NodeId]) -> ExprDag {
 /// sink stays only while its value is still sign-dead (and, for a product, NaN-free in its
 /// zero case) in that graph. `facts` must be [`crate::facts::solve`] of `dag`.
 pub fn find(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
+    let users = dag.users();
+    // facts of the graph with `s` applied: re-solved from `facts` through `s`'s cone only
+    let solve = |d: &ExprDag, s: &[NodeId]| crate::facts::solve_from(d, facts, s, &users);
     let mut sinks: Vec<NodeId> = Vec::new();
     let mut cur = find_once(dag, facts);
     for _ in 0..8 {
         let new: Vec<NodeId> = cur.iter().filter(|r| is_sink(r.rule)).map(|r| r.node).collect();
-        let d = with_sinks(dag, &sinks.iter().chain(&new).copied().collect::<Vec<_>>());
-        let t = crate::facts::solve(&d);
+        let all: Vec<NodeId> = sinks.iter().chain(&new).copied().collect();
+        let d = with_sinks(dag, &all);
+        let t = solve(&d, &all);
         let dead = sign_dead(&d, &t);
         let mut keep: Vec<NodeId> = sinks
             .iter()
@@ -258,7 +262,7 @@ pub fn find(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
         keep.sort();
         keep.dedup();
         let d = with_sinks(dag, &keep);
-        let t = crate::facts::solve(&d);
+        let t = solve(&d, &keep);
         let rest = find_once(&d, &t);
         let stable = keep == sinks && rest.iter().all(|r| !is_sink(r.rule));
         sinks = keep;

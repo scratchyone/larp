@@ -879,13 +879,39 @@ pub fn solve(dag: &ExprDag) -> FactTable {
 /// way is a certificate only together with the same hypotheses ([`check_with`]), which a
 /// runtime guard must establish (speculation tiers; never used for a static rewrite).
 pub fn solve_with(dag: &ExprDag, hyp: &dyn Fn(NodeId) -> Option<Fact>) -> FactTable {
+    let facts: Vec<Fact> = dag.nodes.iter().map(|x| Fact::bottom(x.ty)).collect();
+    let all: Vec<NodeId> = (0..dag.nodes.len() as u32).map(NodeId).collect();
+    iterate(dag, facts, &all, &dag.users(), hyp)
+}
+
+/// Re-solves `dag` starting from `from`, a table for a graph that differs from `dag` only
+/// in the ops of `changed` (same node ids): only `changed` and what depends on them are
+/// re-evaluated. Facts only grow from `from`, so the result is a post-fixpoint of `dag`
+/// (sound, [`check`]s), at most as precise as a fresh [`solve`].
+pub fn solve_from(dag: &ExprDag, from: &FactTable, changed: &[NodeId], users: &[Vec<NodeId>]) -> FactTable {
+    iterate(dag, from.facts.clone(), changed, users, &|_| None)
+}
+
+/// Round-robin in node order to a post-fixpoint, re-evaluating only nodes whose args
+/// changed since they were last evaluated (the same table a full round-robin reaches).
+fn iterate(dag: &ExprDag, mut facts: Vec<Fact>, seeds: &[NodeId], users: &[Vec<NodeId>], hyp: &dyn Fn(NodeId) -> Option<Fact>) -> FactTable {
     let n = dag.nodes.len();
-    let mut facts: Vec<Fact> = dag.nodes.iter().map(|x| Fact::bottom(x.ty)).collect();
     let mut changes = vec![0u32; n];
     let mut frozen = vec![false; n];
-    loop {
-        let mut changed = false;
-        for i in 0..n {
+    let mut dirty = vec![false; n];
+    let mut lo = n;
+    for s in seeds {
+        dirty[s.ix()] = true;
+        lo = lo.min(s.ix());
+    }
+    while lo < n {
+        let start = lo;
+        lo = n;
+        for i in start..n {
+            if !dirty[i] {
+                continue;
+            }
+            dirty[i] = false;
             if frozen[i] {
                 continue;
             }
@@ -905,10 +931,15 @@ pub fn solve_with(dag: &ExprDag, hyp: &dyn Fn(NodeId) -> Option<Fact>) -> FactTa
                 facts[i] = Fact::top(dag.nodes[i].ty);
                 frozen[i] = true;
             }
-            changed = true;
-        }
-        if !changed {
-            break;
+            for u in &users[i] {
+                let k = u.ix();
+                if !dirty[k] {
+                    dirty[k] = true;
+                    if k <= i {
+                        lo = lo.min(k);
+                    }
+                }
+            }
         }
     }
     FactTable { facts }
