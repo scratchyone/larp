@@ -1927,6 +1927,9 @@ impl<'f> SpirvEmitter<'f> {
                 self.ballot(tr)?
             }
             Reg::S(127) => self.k32(0),
+            // A thread id component the hardware does not load (TIDIG count) in a group that
+            // is 1 wide there: 0 either way.
+            Reg::V(r) if r < 3 && !st.synthetic && st.threads[usize::from(r)] <= 1 => self.k32(0),
             Reg::V(r) if st.synthetic => {
                 let lane = self.lane()?;
                 let (a, b) = (self.k32(0x0100_0193), self.k32((u32::from(r) + 1).wrapping_mul(0x9E37_79B9)));
