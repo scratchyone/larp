@@ -22,6 +22,7 @@
 pub mod copy_sender;
 pub mod pool;
 pub mod sparse;
+pub mod va_map;
 
 use std::sync::Arc;
 
@@ -34,7 +35,7 @@ pub use pool::{Kind, Pooled, Pools};
 pub enum HostBuffer<D: Device> {
     Pooled(Pooled<D>),
     Committed {
-        buffer: D::Buffer,
+        buffer: Arc<D::Buffer>,
         mapped: Option<*mut u8>,
         size: u64,
     },
@@ -56,6 +57,15 @@ impl<D: Device> HostBuffer<D> {
         match self {
             HostBuffer::Pooled(p) => p.mapped(),
             HostBuffer::Committed { mapped, .. } => *mapped,
+        }
+    }
+    /// The buffer, shared: a host handle's Vulkan arm. The memory behind it
+    /// stays while this `HostBuffer` lives; drop it only once no other
+    /// holder remains (`Arc::strong_count` is 1).
+    pub fn shared(&self) -> Arc<D::Buffer> {
+        match self {
+            HostBuffer::Pooled(p) => p.shared(),
+            HostBuffer::Committed { buffer, .. } => buffer.clone(),
         }
     }
     pub fn pooled(&self) -> bool {
@@ -307,7 +317,7 @@ impl<D: Device> Memory<D> {
             bail!("{kind:?} buffer not mapped");
         }
         Ok(HostBuffer::Committed {
-            buffer,
+            buffer: Arc::new(buffer),
             mapped,
             size,
         })
@@ -397,7 +407,7 @@ impl<D: Device> Memory<D> {
             .set_buffer_residency(&buffer, larp_rhi::Residency::Elevated);
         let mapped = Some(self.dev.mapped(&buffer)?);
         Some(HostBuffer::Committed {
-            buffer,
+            buffer: Arc::new(buffer),
             mapped,
             size,
         })

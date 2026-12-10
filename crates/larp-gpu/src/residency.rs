@@ -329,3 +329,39 @@ mod tests {
         assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");
     }
 }
+
+/// [`set_resource`] for a host buffer of either backend: on Vulkan the same
+/// tier through VK_EXT_pageable_device_local_memory (committed buffers only,
+/// as on D3D12; placed ones take their heap's).
+#[cfg(feature = "vulkan")]
+// Callers move onto it in the hook pass (P5-memory.md).
+#[allow(dead_code)]
+pub(crate) fn set_host_buffer(device: &ID3D12Device, buffer: &crate::host_handle::HostBuffer, priority: Priority) {
+    use larp_rhi::Device;
+    match buffer {
+        crate::host_handle::HostBuffer::D3d12(r) => set_resource(device, r, priority),
+        crate::host_handle::HostBuffer::Vk(b) => {
+            if enabled()
+                && let Some(w) = crate::vkmem::get()
+            {
+                w.dev.set_buffer_residency(b, crate::vkmem::residency(priority));
+            }
+        }
+    }
+}
+
+/// The Vulkan host sets the same tiers in the same order (`crate::vkmem`).
+#[cfg(all(test, feature = "vulkan"))]
+mod vk_twin {
+    use super::*;
+
+    #[test]
+    fn tiers_keep_their_order() {
+        let tiers = [Priority::Low, Priority::Elevated, Priority::Critical];
+        for w in tiers.windows(2) {
+            assert!((w[0].raw().0 as u32) < (w[1].raw().0 as u32));
+            assert!(crate::vkmem::residency(w[0]) < crate::vkmem::residency(w[1]));
+        }
+        assert_eq!(Priority::Elevated.raw().0 as u32, 0x9000_0000);
+    }
+}

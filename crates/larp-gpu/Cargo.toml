@@ -38,6 +38,7 @@ larp-rhi = { path = "../larp-rhi", optional = true }
 larp-rhi-rec = { path = "../larp-rhi-rec", optional = true }
 larp-rhi-prof = { path = "../larp-rhi-prof", optional = true }
 larp-vkpipe = { path = "../larp-vkpipe", optional = true }
+larp-rhi-mem = { path = "../larp-rhi-mem", optional = true }
 
 # D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
 [build-dependencies]
@@ -60,9 +61,9 @@ aftermath = []
 test-shim = []
 # The Vulkan host backend (HOME-3062's native-Vulkan effort; `host_handle`,
 # `LARP_BACKEND=vulkan`): recording (`draw/vk_sink.rs`), profiling and VRS
-# (`gpuprof`, `vrs`) and larp's own passes as SPIR-V (`spirv/`). Off: the D3D12
+# (`gpuprof`, `vrs`), host memory (`vkmem.rs`, larp-rhi-mem) and larp's own passes as SPIR-V (`spirv/`). Off: the D3D12
 # build's sections are unchanged (DESIGN §7's masked bar).
-vulkan = ["dep:larp-rhi", "dep:larp-rhi-rec", "dep:larp-rhi-prof", "dep:larp-vkpipe"]
+vulkan = ["dep:larp-rhi", "dep:larp-rhi-rec", "dep:larp-rhi-prof", "dep:larp-vkpipe", "dep:larp-rhi-mem"]
 
 [lints]
 workspace = true

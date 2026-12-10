@@ -345,7 +345,7 @@ impl<D: Device> Pools<D> {
                     None
                 };
                 Some(Pooled {
-                    buffer: Some(buffer),
+                    buffer: Some(Arc::new(buffer)),
                     mapped,
                     piece: Piece {
                         pools: self.clone(),
@@ -429,7 +429,7 @@ impl<D: Device> Drop for Piece<D> {
 /// A buffer placed in a piece of a heap of ours. Dropping it destroys the
 /// buffer, then gives the piece back.
 pub struct Pooled<D: Device> {
-    buffer: Option<D::Buffer>,
+    buffer: Option<Arc<D::Buffer>>,
     mapped: Option<*mut u8>,
     piece: Piece<D>,
 }
@@ -443,6 +443,11 @@ unsafe impl<D: Device> Sync for Pooled<D> {}
 impl<D: Device> Pooled<D> {
     pub fn buffer(&self) -> &D::Buffer {
         self.buffer.as_ref().expect("live")
+    }
+    /// The buffer, shared (a host handle's Vulkan arm). The piece goes back
+    /// when this `Pooled` drops: drop it only once no other holder remains.
+    pub fn shared(&self) -> Arc<D::Buffer> {
+        self.buffer.clone().expect("live")
     }
     /// Its CPU mapping (upload, read-back and shared kinds).
     pub fn mapped(&self) -> Option<*mut u8> {

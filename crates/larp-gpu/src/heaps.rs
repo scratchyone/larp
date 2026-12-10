@@ -589,3 +589,85 @@ mod tests {
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &HEAP)]);
     }
 }
+
+/// [`buffer`] on the backend the host device was made on (`host_handle`):
+/// a piece of a heap of ours either way. On Vulkan the piece is
+/// larp-rhi-mem's (same sizes and rules) and comes with its mapping for the
+/// mapped kinds; it goes back once no handle holds the buffer
+/// (`vkmem::sweep`). `None`: the caller commits, as before.
+#[cfg(feature = "vulkan")]
+// Callers move onto it in the hook pass (P5-memory.md).
+#[allow(dead_code)]
+#[track_caller]
+pub(crate) fn host_buffer(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<(crate::host_handle::HostBuffer, Option<*mut u8>)> {
+    use crate::host_handle::{Backend, HostBuffer};
+    match crate::host_handle::backend() {
+        Backend::D3d12 => buffer(device, kind, pool, size, state, flags).map(|b| (HostBuffer::D3d12(b), None)),
+        Backend::Vulkan => {
+            use larp_rhi::BufferUsage as U;
+            let mut usage = U::COPY_SRC | U::COPY_DST;
+            if flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+                usage |= U::STORAGE | U::INDIRECT | U::INDEX | U::VERTEX;
+            }
+            // Not counted in `crate::hostmem` yet (P5-memory.md, open items).
+            let _ = pool;
+            crate::vkmem::piece(kind, size, usage)
+        }
+    }
+}
+
+/// The Vulkan host's heaps (`larp_rhi_mem::pool`) decide as these do.
+#[cfg(all(test, feature = "vulkan"))]
+mod vk_twin {
+    use super::*;
+    use larp_rhi_mem::pool;
+
+    #[test]
+    fn sizes_and_piece_lengths_match() {
+        assert_eq!((HEAP, MOST, STEP), (pool::HEAP, pool::MOST, pool::STEP));
+        for size in [0, 1, STEP - 1, STEP, STEP + 1, MOST - 1, MOST, MOST + 1, 3 * MOST] {
+            assert_eq!(piece_len(size), pool::piece_len(size, pool::MOST), "size {size}");
+        }
+    }
+
+    #[test]
+    fn free_lists_take_and_give_back_alike() {
+        let mut seed = 0x2545_f491_u64;
+        let mut rand = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..200 {
+            let first = (1 + rand(8)) * STEP;
+            let (mut ours, mut theirs) = (Free::first_taken(HEAP, first), pool::Free::first_taken(HEAP, first));
+            let mut held = vec![(0, first)];
+            for _ in 0..300 {
+                if rand(3) > 0 || held.is_empty() {
+                    let len = (1 + rand(64)) * STEP;
+                    let (a, b) = (ours.fit(len), theirs.fit(len));
+                    assert_eq!(a, b, "fit {len}");
+                    if let Some((at, n)) = a {
+                        ours.take(at, n, len);
+                        theirs.take(at, n, len);
+                        held.push((at, len));
+                    }
+                } else {
+                    let (at, len) = held.swap_remove(rand(held.len() as u64) as usize);
+                    ours.give_back(at, len);
+                    theirs.give_back(at, len);
+                }
+                assert_eq!(ours.bytes, theirs.bytes());
+                assert_eq!(ours.empty(HEAP), theirs.empty(HEAP));
+            }
+        }
+    }
+}

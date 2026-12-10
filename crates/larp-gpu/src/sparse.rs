@@ -653,3 +653,100 @@ mod span_tests {
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
     }
 }
+
+/// A reserved buffer on the backend the host device was made on
+/// (`host_handle`): this module's [`Sparse`] on D3D12, larp-rhi-mem's on
+/// Vulkan (same chunks, spans, idle unbinding; binds through
+/// `vkQueueBindSparse`, ordered by a timeline value, [`host_send`]).
+#[cfg(feature = "vulkan")]
+// Callers move onto it in the hook pass (P5-memory.md).
+#[allow(dead_code)]
+pub(crate) enum HostSparse {
+    D3d12(Arc<Sparse>),
+    Vk(crate::host_handle::HostBuffer, Arc<larp_rhi_mem::sparse::Sparse<larp_rhi::vk::VkDevice>>),
+}
+
+/// A span of a [`HostSparse`].
+#[cfg(feature = "vulkan")]
+// Callers move onto it in the hook pass (P5-memory.md).
+#[allow(dead_code)]
+pub(crate) enum HostSpan {
+    D3d12(Span),
+    Vk(larp_rhi_mem::sparse::Span<larp_rhi::vk::VkDevice>),
+}
+
+#[cfg(feature = "vulkan")]
+// Callers move onto it in the hook pass (P5-memory.md).
+#[allow(dead_code)]
+impl HostSparse {
+    /// [`Sparse::new`] on the host's backend. `None`: the caller makes the
+    /// buffer whole, as before.
+    pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<HostSparse> {
+        match crate::host_handle::backend() {
+            crate::host_handle::Backend::D3d12 => Sparse::new(size, chunk, state, class).map(HostSparse::D3d12),
+            crate::host_handle::Backend::Vulkan => {
+                if chunk == 0 || !chunk.is_multiple_of(TILE) {
+                    return None;
+                }
+                crate::vkmem::reserved(size, chunk, class).map(|(h, s)| HostSparse::Vk(h, s))
+            }
+        }
+    }
+
+    /// The buffer (its width the size asked for, on its chunk).
+    pub(crate) fn buffer(&self) -> crate::host_handle::HostBuffer {
+        match self {
+            HostSparse::D3d12(s) => crate::host_handle::HostBuffer::D3d12(s.resource().clone()),
+            HostSparse::Vk(h, _) => h.clone(),
+        }
+    }
+
+    /// [`Sparse::span`] on the host's backend.
+    pub(crate) fn span(&self, at: u64, len: u64) -> Option<HostSpan> {
+        match self {
+            HostSparse::D3d12(s) => s.span(at, len).map(HostSpan::D3d12),
+            HostSparse::Vk(_, s) => crate::vkmem::span(s, at, len).map(HostSpan::Vk),
+        }
+    }
+}
+
+/// [`send`] on Vulkan: the pending binds go to the graphics queue; the
+/// submission being prepared waits on the returned value on
+/// `vkmem::binds_timeline()`, and the `Sent`'s pieces and buffers go to the
+/// layer's retire. `None`: nothing pending, or a D3D12 host (use [`send`]).
+#[cfg(feature = "vulkan")]
+// Callers move onto it in the hook pass (P5-memory.md).
+#[allow(dead_code)]
+pub(crate) fn host_send() -> Option<larp_rhi_mem::sparse::Sent<larp_rhi::vk::VkDevice>> {
+    match crate::host_handle::backend() {
+        crate::host_handle::Backend::D3d12 => None,
+        crate::host_handle::Backend::Vulkan => crate::vkmem::send_binds(),
+    }
+}
+
+/// The Vulkan host's reserved buffers (`larp_rhi_mem::sparse`) cut spans and
+/// widths as these do.
+#[cfg(all(test, feature = "vulkan"))]
+mod vk_twin {
+    use super::*;
+    use larp_rhi_mem::sparse as vk;
+
+    #[test]
+    fn constants_and_chunking_match() {
+        assert_eq!((TILE, IDLE_US), (vk::TILE, vk::IDLE_US));
+        let chunks = [1, 4, TILE, 2 * TILE, 16 * TILE];
+        let points = [0, 1, 3, 4, 5, TILE - 1, TILE, TILE + 1, 31 * TILE, u64::MAX / 2, u64::MAX - 1, u64::MAX];
+        for &chunk in &chunks {
+            for &size in &points {
+                assert_eq!(round_up_to_chunk(size, chunk), vk::round_up_to_chunk(size, chunk), "{size} {chunk}");
+            }
+            for &width in &[chunk, 3 * chunk, 32 * TILE] {
+                for &at in &points {
+                    for &len in &points {
+                        assert_eq!(span_chunks(width, chunk, at, len), vk::span_chunks(width, chunk, at, len), "{width} {chunk} {at} {len}");
+                    }
+                }
+            }
+        }
+    }
+}

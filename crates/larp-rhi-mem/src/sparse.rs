@@ -455,6 +455,10 @@ impl<D: Device> Sparse<D> {
     pub fn buffer(&self) -> &D::Buffer {
         &self.buffer
     }
+    /// The buffer, shared (a host handle's Vulkan arm).
+    pub fn shared(&self) -> Arc<D::Buffer> {
+        self.buffer.clone()
+    }
     pub fn width(&self) -> u64 {
         self.width
     }
