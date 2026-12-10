@@ -164,3 +164,8 @@ fn guarded_w64() {
 fn scalar_in_divergent() {
     check(programs::SCALAR_IN_DIVERGENT, false);
 }
+
+#[test]
+fn scalar_if_else() {
+    check(programs::SCALAR_IF_ELSE, false);
+}
