@@ -19,6 +19,7 @@ pub const RHI_HEAPS: Heaps = Heaps {
     cbv: (2, 0),
     sampler: (3, 0),
     static_samplers: 4,
+    buffer_offsets: (5, 0),
 };
 
 #[test]

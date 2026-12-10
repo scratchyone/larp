@@ -5,6 +5,7 @@
 use larp_rhi::vk::pipe::{TitleDesc, TitleForm};
 use larp_rhi::vk::{Options, VkDevice};
 use larp_vkpipe::d3d;
+use larp_vkpipe::root::StaticSampler;
 
 fn words(b: &[u8]) -> Vec<u32> {
     b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
@@ -36,7 +37,30 @@ fn input_layout() -> Vec<u8> {
 
 #[test]
 fn title_pipelines_in_every_form() {
-    let Ok(dev) = VkDevice::new(&Options { resource_slots: 256, sampler_slots: 16, ..Default::default() }) else {
+    every_form(Options { resource_slots: 256, sampler_slots: 16, ..Default::default() }, &[]);
+}
+
+/// On the title layout (H3): set 0 and an embedded static sampler set 1 per pipeline.
+#[test]
+fn title_pipelines_on_the_title_layout() {
+    let linear_clamp = StaticSampler {
+        filter: 0x15,
+        address: [3; 3],
+        mip_lod_bias: 0,
+        max_anisotropy: 1,
+        compare: 0,
+        border: 0,
+        min_lod: 0,
+        max_lod: f32::MAX.to_bits(),
+        register: 0,
+        space: 2,
+        visibility: 0,
+    };
+    every_form(Options { resource_slots: 256, sampler_slots: 16, title_slots: (64, 16), ..Default::default() }, &[linear_clamp]);
+}
+
+fn every_form(options: Options, static_samplers: &[StaticSampler]) {
+    let Ok(dev) = VkDevice::new(&options) else {
         eprintln!("no Vulkan device: skipped");
         return;
     };
@@ -78,12 +102,12 @@ fn title_pipelines_in_every_form() {
         for bl in [&b0, &b1] {
             let owned = graphics(bl);
             let subs: Vec<(i32, &[u8])> = owned.iter().map(|(k, b)| (*k, b.as_slice())).collect();
-            let desc = TitleDesc { subobjects: &subs, spirv: &spirv, label: "test" };
+            let desc = TitleDesc { subobjects: &subs, spirv: &spirv, static_samplers, label: "test" };
             dev.create_title_pipeline(&lib, &desc, form).unwrap_or_else(|e| panic!("{form:?}: {e:#}"));
         }
     }
     let subs: Vec<(i32, &[u8])> = vec![(d3d::CS, CS)];
-    dev.create_title_pipeline(&lib, &TitleDesc { subobjects: &subs, spirv: &spirv, label: "cs" }, TitleForm::Monolithic).expect("compute");
+    dev.create_title_pipeline(&lib, &TitleDesc { subobjects: &subs, spirv: &spirv, static_samplers, label: "cs" }, TitleForm::Monolithic).expect("compute");
     let written = lib.save(&dir).expect("cache saved");
     assert!(written >= 32, "a cache has at least its header");
     drop(lib);

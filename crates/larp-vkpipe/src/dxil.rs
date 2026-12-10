@@ -152,6 +152,9 @@ pub struct Heaps {
     pub sampler: (u32, u32),
     /// The set of the embedded immutable samplers; static sampler `i` is binding `i`.
     pub static_samplers: u32,
+    /// dxil-spirv's offset buffer for heap SSBOs (each descriptor's element offset and size,
+    /// vkd3d-proton's descriptor offsets); where the heap's buffer descriptors keep it.
+    pub buffer_offsets: (u32, u32),
 }
 
 /// What one conversion needs besides the DXIL.
@@ -241,7 +244,8 @@ unsafe extern "C" fn remap_srv(u: *mut c_void, b: *const D3dBinding, out: *mut S
             None => return 0,
         }
     };
-    unsafe { out.write(SrvVkBinding { buffer, offset: VkBinding::default() }) };
+    let (set, binding) = c.plan.heaps.buffer_offsets;
+    unsafe { out.write(SrvVkBinding { buffer, offset: VkBinding { set, binding, ..Default::default() } }) };
     1
 }
 
@@ -262,7 +266,8 @@ unsafe extern "C" fn remap_uav(u: *mut c_void, b: *const UavD3dBinding, out: *mu
             None => return 0,
         }
     };
-    unsafe { out.write(UavVkBinding { buffer, counter: VkBinding::default(), offset: VkBinding::default() }) };
+    let (set, binding) = c.plan.heaps.buffer_offsets;
+    unsafe { out.write(UavVkBinding { buffer, counter: VkBinding::default(), offset: VkBinding { set, binding, ..Default::default() } }) };
     1
 }
 
