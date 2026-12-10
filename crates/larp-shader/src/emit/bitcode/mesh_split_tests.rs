@@ -391,12 +391,18 @@ fn check_split(
             let g = (seed as u32).wrapping_mul(7919).wrapping_add(k * 13) % 4096;
             let slots = index_slots(&cs, seed, narrow, g, LANES, MAX_PRIMS);
             let base = u64::from(g) * u64::from(LANES);
-            for t in &slots {
-                assert!(has_area(t) || *t == [base; 3], "seed {seed} group {g}: slot {t:?}");
-            }
-            let got: Vec<[u64; 3]> = slots.into_iter().filter(has_area).collect();
+            let got: Vec<[u64; 3]> = slots.iter().copied().filter(has_area).collect();
             for (n, mesh) in std::iter::once(ms).chain(reference.iter().copied()).enumerate() {
                 let r = run_mesh(mesh, seed, narrow, g, LANES);
+                // Slot by slot: the primitive emitted there, else degenerate.
+                for (p, t) in slots.iter().enumerate() {
+                    let p = p as u64;
+                    let want = match r.slots.get(&p) {
+                        Some(x) if p < r.counts.1 => x.map(|i| base + i),
+                        _ => [base; 3],
+                    };
+                    assert_eq!(*t, want, "seed {seed} group {g} mesh program {n}: slot {p}");
+                }
                 let want = mesh_list(&r, u64::from(g), u64::from(LANES));
                 assert_eq!(got, want, "seed {seed} group {g} mesh program {n}: primitives");
                 if n > 0 {
