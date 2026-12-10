@@ -16207,6 +16207,122 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
+/// Where every fence of the host's queues stands, for a stall
+/// (`crate::stall::say`) and a card wait that does not end ([`wait_card`]):
+/// per queue, what the card has run against what was signalled on it, the
+/// last value of another fence this layer told it to wait for and whether
+/// the card got there, and the head of the line of flights. A queue that
+/// has not run everything signalled on it while every wait of ours on it
+/// is met stands at a wait that is not ours (Streamline's DLSS-G, the
+/// driver), or at work that does not end. Taken without blocking: a lock
+/// some stuck thread holds is said as held.
+pub(crate) fn fences_report() -> Vec<String> {
+    let Some(host) = host() else { return Vec::new() };
+    let mut out = Vec::new();
+    // SAFETY: plain queries of our fences.
+    let done = |f: &ID3D12Fence| unsafe { f.GetCompletedValue() };
+    // SAFETY: a plain query.
+    let removed = unsafe { host.device.GetDeviceRemovedReason() };
+    let waited = host.waited.try_lock().ok().map(|w| *w);
+    let copy_waited = host.copy_waited.try_lock().ok().map(|w| *w);
+    let copy_done = done(&host.copy_fence);
+    let copy_sent = host.copy_sent.load(Ordering::Acquire);
+    let tiles_done = done(&host.tiles_fence);
+    let tiles_sent = host.tiles_sent.load(Ordering::Relaxed);
+    let tiles_waited = host.tiles_waited.load(Ordering::Relaxed);
+    let fetch = RELAY_FETCH.try_lock().ok().map(|m| m.as_ref().map(|m| (done(&m.fence), m.value, m.told)));
+    let completed = [0, 1].map(|q| done(&host.fences[q]));
+    let mut stuck_not_ours = Vec::new();
+    for q in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+        let other = crate::queues::other(q);
+        let signalled = host.signalled[q].load(Ordering::Acquire);
+        let mut ours: Vec<(String, bool)> = Vec::new();
+        if let Some(w) = waited {
+            ours.push((format!("{} fence {} (at {})", crate::queues::name(other), w[q], completed[other]), completed[other] >= w[q]));
+        }
+        if let Some(w) = copy_waited {
+            ours.push((format!("copy fence {} (at {copy_done})", w[q]), copy_done >= w[q]));
+        }
+        if q == crate::queues::COMPUTE
+            && let Some(Some((at, _, told))) = fetch
+        {
+            ours.push((format!("relay fetch fence {told} (at {at})"), at >= told));
+        }
+        let unmet: Vec<&str> = ours.iter().filter(|(_, met)| !met).map(|(s, _)| s.as_str()).collect();
+        let behind = completed[q] < signalled;
+        out.push(format!(
+            "fence: {} queue at {} of {signalled} signalled ({}); waits of ours on it: {}{}",
+            crate::queues::name(q),
+            completed[q],
+            if behind { format!("{} behind", signalled - completed[q]) } else { "all run".to_owned() },
+            if ours.is_empty() { "unknown (lock held)".to_owned() } else { ours.iter().map(|(s, m)| format!("{s} {}", if *m { "met" } else { "NOT met" })).collect::<Vec<_>>().join(", ") },
+            if waited.is_none() || copy_waited.is_none() { "; a wait lock is held" } else { "" },
+        ));
+        if behind && unmet.is_empty() && waited.is_some() && copy_waited.is_some() {
+            stuck_not_ours.push(crate::queues::name(q));
+        }
+    }
+    out.push(format!(
+        "fence: copy queue at {copy_done} of {copy_sent} signalled; its wait for the tile mappings {tiles_waited} (tiles fence at {tiles_done} of {tiles_sent}) {}; its waits for the host queues: graphics/compute fences at {:?} of {:?} signalled",
+        if tiles_done >= tiles_waited { "met" } else { "NOT met" },
+        completed,
+        [0, 1].map(|q| host.signalled[q].load(Ordering::Acquire)),
+    ));
+    match fetch {
+        Some(Some((at, value, told))) => out.push(format!("fence: relay fetch at {at} of {value} signalled on the graphics queue (compute told to wait for {told})")),
+        Some(None) => {}
+        None => out.push("fence: relay fetch lock held".to_owned()),
+    }
+    match LINE.try_lock() {
+        Ok(line) => {
+            let head: Vec<String> = line
+                .line
+                .iter()
+                .take(6)
+                .map(|item| match item {
+                    Late::Run(f) => format!(
+                        "flight {} on {} at fence {} ({}, {} lists)",
+                        f.number,
+                        crate::queues::name(f.queue),
+                        f.fence,
+                        if completed[f.queue] >= f.fence { "run" } else { "not run" },
+                        f.lists.len()
+                    ),
+                    Late::Write(at, _, bytes, after) => format!("write {at:#x} ({bytes} bytes) after fence {after}"),
+                    Late::Signal(_, value) => format!("title fence signal {value}"),
+                })
+                .collect();
+            out.push(format!(
+                "line: {} items, {} lists, settling {}, {} in hand; head: {}",
+                line.line.len(),
+                line.lists,
+                line.settling,
+                line.in_hand.len(),
+                if head.is_empty() { "empty".to_owned() } else { head.join("; ") }
+            ));
+        }
+        Err(_) => out.push("line: lock held".to_owned()),
+    }
+    out.push(format!(
+        "present: {}; streamline {}",
+        crate::stall::present_now(),
+        if crate::slfg::live() { crate::slfg::status().unwrap_or_default() } else { "not in".to_owned() }
+    ));
+    if let Err(e) = removed {
+        out.push(format!("verdict: the host device is removed ({e})"));
+    } else if !stuck_not_ours.is_empty() {
+        out.push(format!(
+            "verdict: the {} queue has not run what was signalled on it, yet every wait of ours on it is met: it stands at a wait that is not ours (Streamline's DLSS-G or Reflex on the proxied direct queue, the driver) or at work that does not end",
+            stuck_not_ours.join(" and ")
+        ));
+    } else if completed.iter().zip([0, 1].map(|q| host.signalled[q].load(Ordering::Acquire))).all(|(c, s)| *c >= s) && copy_done >= copy_sent {
+        out.push("verdict: every host queue has run all that was signalled on it: the card is not what waits".to_owned());
+    } else {
+        out.push("verdict: a queue waits on a wait of ours that is not met (see the NOT met lines)".to_owned());
+    }
+    out
+}
+
 /// Diagnostics: the rest of a wait for the card that already took long, in
 /// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
 /// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
@@ -16244,6 +16360,9 @@ fn wait_card(event: HANDLE, what: &'static str) {
             return;
         }
         tracing::warn!(what, "card wait: not ended after 10 s");
+        for line in fences_report() {
+            tracing::warn!(what, "card wait: {line}");
+        }
         unfinished_flights();
         wait_long(event, what);
         tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
@@ -19741,14 +19860,17 @@ impl Host {
                     } else {
                         None
                     };
+                    let _in = crate::stall::doing(crate::stall::Doing::Streamline, crate::stall::SL_BEFORE_PRESENT);
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height], sl_hudless, sl_ui, p.hwnd);
                 }
                 let mark = if streamline { crate::slfg::present_mark() } else { crate::slfg::PRESENT_MARK };
                 let profiled = crate::gpuprof::recording();
                 crate::gpuprof::around(&self.device, &self.queues[crate::queues::GRAPHICS], mark, || {
+                    let _in = crate::stall::presenting(frame);
                     presented(p.swap_chain.Present(0, present_flags()));
                 });
                 if streamline {
+                    let _in = crate::stall::doing(crate::stall::Doing::Streamline, crate::stall::SL_AFTER_PRESENT);
                     crate::slfg::after_present();
                     if profiled {
                         tracing::info!(

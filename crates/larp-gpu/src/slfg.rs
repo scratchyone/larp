@@ -873,6 +873,7 @@ fn hold_reflex_limit(limit: u32) {
 pub(crate) fn reflex_sleep(frame: u64) -> i32 {
     let (Some(sl), Some(sleep)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.reflex_sleep)) else { return -1 };
     let Some(token) = frame_token(sl, index(frame)) else { return -1 };
+    let _in = crate::stall::doing(crate::stall::Doing::Streamline, crate::stall::SL_REFLEX_SLEEP);
     // SAFETY: a live frame token.
     unsafe { sleep(token) }
 }
@@ -881,6 +882,7 @@ pub(crate) fn reflex_sleep(frame: u64) -> i32 {
 pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
     let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker)) else { return -1 };
     let Some(token) = frame_token(sl, index(frame)) else { return -1 };
+    let _in = crate::stall::doing(crate::stall::Doing::Streamline, crate::stall::SL_PCL_MARKER);
     // SAFETY: a live frame token.
     unsafe { marker(kind, token) }
 }

@@ -49,11 +49,24 @@ pub(crate) enum Doing {
     PipelineWait,
     /// Making a pipeline on this thread (a draw or dispatch waits for it).
     PipelineMake,
+    /// In the swap chain's Present (Streamline's, with its frame
+    /// generation, or the system's); argument: the frame.
+    Present,
+    /// In a call into Streamline other than the Present (its options and
+    /// tags before the Present, Reflex's sleep and markers); argument:
+    /// which ([`SL_BEFORE_PRESENT`] and on).
+    Streamline,
 }
+
+/// [`Doing::Streamline`]'s arguments.
+pub(crate) const SL_BEFORE_PRESENT: u64 = 1;
+pub(crate) const SL_AFTER_PRESENT: u64 = 2;
+pub(crate) const SL_REFLEX_SLEEP: u64 = 3;
+pub(crate) const SL_PCL_MARKER: u64 = 4;
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 12] = [
+        const ALL: [Doing; 14] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -66,6 +79,8 @@ impl Doing {
             Doing::WideWait,
             Doing::PipelineWait,
             Doing::PipelineMake,
+            Doing::Present,
+            Doing::Streamline,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -147,6 +162,49 @@ fn slot() -> Option<&'static Slot> {
     i.ok().and_then(|i| SLOT.get(i as usize))
 }
 
+/// The swap chain's Presents: begun, ended, and since when the one not
+/// ended began ([`COARSE`] ms; 0: none in a Present) and on which thread.
+static PRESENTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What [`presenting`] returns: the Present ended when dropped.
+pub(crate) struct InPresent(#[allow(dead_code)] Noted);
+
+impl Drop for InPresent {
+    fn drop(&mut self) {
+        PRESENTS[1].fetch_add(1, Relaxed);
+        PRESENTS[2].store(0, Relaxed);
+    }
+}
+
+/// A Present of frame `frame` begins on this thread: noted in its slot
+/// ([`Doing::Present`]) and in [`PRESENTS`] until what this returns is
+/// dropped.
+pub(crate) fn presenting(frame: u64) -> InPresent {
+    PRESENTS[0].fetch_add(1, Relaxed);
+    PRESENTS[3].store(u64::from(thread_id()), Relaxed);
+    PRESENTS[2].store(coarse().max(1), Relaxed);
+    InPresent(doing(Doing::Present, frame))
+}
+
+/// The Presents for a stall's report.
+pub(crate) fn present_now() -> String {
+    let (begun, ended, since, thread) = (
+        PRESENTS[0].load(Relaxed),
+        PRESENTS[1].load(Relaxed),
+        PRESENTS[2].load(Relaxed),
+        PRESENTS[3].load(Relaxed),
+    );
+    if since == 0 {
+        format!("{begun} begun, all ended (last on thread {thread})")
+    } else {
+        format!(
+            "{begun} begun, {ended} ended; thread {thread} \"{}\" in a Present for {} ms",
+            name_of(thread as u32),
+            now_ms().saturating_sub(since)
+        )
+    }
+}
+
 /// What [`doing`] returns: puts the slot back as it was when dropped.
 pub(crate) struct Noted {
     before: Option<(u32, u64, u64)>,
@@ -174,6 +232,8 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::WideWait => at!("wait: the other threads' refresh jobs"),
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
+        Doing::Present => at!("swap chain Present"),
+        Doing::Streamline => at!("a call into Streamline"),
     })
 }
 
@@ -293,7 +353,7 @@ pub(crate) fn start() {
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if said == 2 {
+                    if said == 2 || cfg!(feature = "diagnostics") {
                         stacks("still no frame");
                     }
                 }
@@ -382,7 +442,8 @@ pub(crate) fn say(why: &str) {
     }
     // What waiting queues hold: a title thread may wait for a fence whose
     // signal a queue holds behind a wait (`crate::queue::held_report`).
-    let queues = crate::queue::held_report();
+    let mut queues = crate::queue::held_report();
+    queues.extend(crate::host::fences_report());
     let locks = crate::watch::locks_state();
     let taker = |w: usize| {
         let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));
