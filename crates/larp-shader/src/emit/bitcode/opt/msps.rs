@@ -119,33 +119,17 @@ impl Module {
         any
     }
 
-    fn remat_round(&mut self) -> bool {
+    /// SSA liveness: the values live into and out of each block of `order`
+    /// (`placed`: each instruction's block).
+    fn liveness(&self, order: &[usize], placed: &[usize]) -> (Vec<Bits>, Vec<Bits>) {
         let n = self.blocks.len();
-        let (_, _, hdr_loops, order, _) = self.natural_loops();
-        let mut enclosing: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (hdr, members) in hdr_loops.iter().enumerate() {
-            for &m in members {
-                enclosing[m].push(hdr);
-            }
-        }
-        let mut reached = vec![false; n];
-        for &b in &order {
-            reached[b] = true;
-        }
         let n_insts = self.insts.len();
-        let mut placed = vec![usize::MAX; n_insts];
-        for &b in &order {
-            for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
-                placed[id as usize] = b;
-            }
-        }
-
         // SSA liveness at block entries and exits.
         let mut upward = vec![Bits::new(n_insts); n];
         let mut defined = vec![Bits::new(n_insts); n];
         // (successor's phi incoming from `b`) values, live out of `b`.
         let mut phi_out = vec![Bits::new(n_insts); n];
-        for &b in &order {
+        for &b in order {
             for &p in &self.blocks[b].phis {
                 defined[b].set(p);
                 if let Op::Phi(inc) = &self.insts[p as usize].op {
@@ -196,6 +180,31 @@ impl Module {
                 }
             }
         }
+        (live_in, live_out)
+    }
+
+    fn remat_round(&mut self) -> bool {
+        let n = self.blocks.len();
+        let (_, _, hdr_loops, order, _) = self.natural_loops();
+        let mut enclosing: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (hdr, members) in hdr_loops.iter().enumerate() {
+            for &m in members {
+                enclosing[m].push(hdr);
+            }
+        }
+        let mut reached = vec![false; n];
+        for &b in &order {
+            reached[b] = true;
+        }
+        let n_insts = self.insts.len();
+        let mut placed = vec![usize::MAX; n_insts];
+        for &b in &order {
+            for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                placed[id as usize] = b;
+            }
+        }
+
+        let (_, live_out) = self.liveness(&order, &placed);
 
         // Use sites: (block, user instruction or None for a phi incoming
         // from that block).
@@ -258,9 +267,9 @@ impl Module {
                 }
                 // A use as a phi's incoming value from `d` itself is a use in
                 // `d` (live out of it), kept.
-                // The tree made again: `v` and the cheap operands only it
-                // reads (they die where it is made), operands first; its
-                // leaves are the other operands.
+                // The chain made again: `v` and, at each link, one cheap
+                // operand only that link reads (it dies where it is made);
+                // its leaves are the other operands.
                 let mut tree: Vec<u32> = vec![v];
                 let mut k = 0;
                 while k < tree.len() && tree.len() < MAX_TREE {
@@ -280,10 +289,10 @@ impl Module {
                             inner.push(u);
                         }
                     });
-                    for u in inner {
-                        if tree.len() < MAX_TREE {
-                            tree.push(u);
-                        }
+                    // A chain: one value made on the way at a time, in
+                    // the place of the one it is made for.
+                    if let Some(&u) = inner.first() {
+                        tree.push(u);
                     }
                 }
                 let mut operands: Vec<u32> = Vec::new();
@@ -404,5 +413,53 @@ impl Module {
             }
         }
         true
+    }
+
+    /// The most values (of integer and float types but `i1`) live at once
+    /// at any point of the program.
+    #[cfg(test)]
+    pub(crate) fn max_live_for_tests(&self) -> usize {
+        let (_, _, _, order, _) = self.natural_loops();
+        let mut placed = vec![usize::MAX; self.insts.len()];
+        for &b in &order {
+            for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                placed[id as usize] = b;
+            }
+        }
+        let (_, live_out) = self.liveness(&order, &placed);
+        let counts = |id: u32| {
+            matches!(
+                self.types.get(self.insts[id as usize].ty.0 as usize),
+                Some(TypeDef::Int(8 | 16 | 32 | 64) | TypeDef::Half | TypeDef::Float | TypeDef::Double)
+            )
+        };
+        let mut peak = 0;
+        for &b in &order {
+            let mut live = live_out[b].clone();
+            let mut cur = (0..self.insts.len() as u32).filter(|&i| live.get(i) && counts(i)).count();
+            if let Some(Term::CondBr(V::Inst(c), _, _)) = self.blocks[b].term
+                && !live.get(c)
+            {
+                live.set(c);
+                cur += usize::from(counts(c));
+            }
+            peak = peak.max(cur);
+            for &id in self.blocks[b].body.iter().rev() {
+                if live.get(id) {
+                    live.0[id as usize / 64] &= !(1 << (id % 64));
+                    cur -= usize::from(counts(id));
+                }
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v
+                        && !live.get(u)
+                    {
+                        live.set(u);
+                        cur += usize::from(counts(u));
+                    }
+                });
+                peak = peak.max(cur);
+            }
+        }
+        peak
     }
 }
