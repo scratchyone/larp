@@ -3700,10 +3700,26 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
+            // A stage that reads its tables through lists reads the entries
+            // its code loads from (`crate::render_graph::reach`): of its
+            // own code, as the translation tracks it.
+            let reach = if plan.lists {
+                if t.replaced
+                    || stage.shader.hot_reloaded()
+                    || t.host.slot_views.iter().any(|v| v.1 == larp_shader::emit::EVERY_ENTRY)
+                {
+                    return Access::unknown();
+                }
+                match stage.shader.table_reach() {
+                    Ok(reach) => Some(reach),
+                    Err(_) => return Access::unknown(),
+                }
+            } else {
+                None
+            };
             // Heap-indexed views (`SLOT_STRIDES`) have no `used` entry.
             if t.stores_by_address
                 || plan.memory
-                || plan.lists
                 || t.host.root_srvs.contains(&larp_shader::emit::SLOT_STRIDES)
                 || plan.structures
                 || stage.walks_listed
@@ -3725,6 +3741,8 @@ impl State {
                             return Access::unknown();
                         }
                     }
+                    // The entries the code reads, below.
+                    (RootType::Table, ResourceType::Srv | ResourceType::Uav | ResourceType::Cbv) if reach.is_some() => {}
                     (RootType::Table, kind @ (ResourceType::Srv | ResourceType::Uav | ResourceType::Cbv)) => {
                         let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
                             return Access::unknown();
@@ -3739,6 +3757,29 @@ impl State {
                         }
                     }
                     _ => return Access::unknown(),
+                }
+            }
+            if let Some(reach) = reach {
+                let rooted = |slot: &u8| {
+                    [&stage.root_cbvs, &stage.root_srvs, &stage.root_uavs].iter().any(|vs| vs.iter().any(|v| v.0 == *slot))
+                };
+                if !reach.roots.iter().all(rooted) {
+                    return Access::unknown();
+                }
+                let table = |slot: u8| match roots.get(usize::from(slot)) {
+                    Some(&Root::Table(table)) => Some(table),
+                    _ => None,
+                };
+                match crate::render_graph::reach::table_spans(
+                    reach,
+                    table,
+                    crate::descriptor::view,
+                    view_spans,
+                    writes,
+                    &mut a,
+                ) {
+                    Some(n) => unordered += n,
+                    None => return Access::unknown(),
                 }
             }
             let views = stage.root_cbvs.iter().chain(&stage.root_srvs).map(|v| (v.0, false));

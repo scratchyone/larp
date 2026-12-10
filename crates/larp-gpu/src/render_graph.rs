@@ -39,9 +39,31 @@
 /// A range of title memory, `[start, end)`.
 pub(crate) type Span = (u64, u64);
 
-/// Past this many spans on a side, an access is kept as unknown: hazard
-/// checks stay short, and the answer stays safe.
+/// Past this many spans on a side, an access's spans are joined into fewer
+/// that cover them ([`coalesce`]): hazard checks stay short, and the answer
+/// stays safe (more memory, never less).
 const MOST_SPANS: usize = 64;
+
+/// `spans` as at most half of [`MOST_SPANS`] spans that cover every byte
+/// they did: in order, those that meet or touch joined, then the two
+/// nearest each other joined until few enough are left.
+fn coalesce(spans: &mut Vec<Span>) {
+    spans.retain(|s| s.0 < s.1);
+    spans.sort_unstable();
+    let mut out: Vec<Span> = Vec::with_capacity(spans.len());
+    for &(s, e) in spans.iter() {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    while out.len() > MOST_SPANS / 2 {
+        let Some(i) = (1..out.len()).min_by_key(|&i| out[i].0 - out[i - 1].1) else { break };
+        out[i - 1].1 = out[i].1;
+        out.remove(i);
+    }
+    *spans = out;
+}
 
 /// What a dispatch, or the work since a compute ordering, reads and writes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -85,8 +107,11 @@ impl Access {
     }
 
     fn cap(&mut self) {
-        if self.reads.len() > MOST_SPANS || self.writes.len() > MOST_SPANS {
-            *self = Access::unknown();
+        if self.reads.len() > MOST_SPANS {
+            coalesce(&mut self.reads);
+        }
+        if self.writes.len() > MOST_SPANS {
+            coalesce(&mut self.writes);
         }
     }
 
@@ -472,6 +497,7 @@ fn overlap(a: &[Span], b: &[Span]) -> u64 {
 }
 
 pub(crate) mod fusion;
+pub(crate) mod reach;
 
 #[cfg(test)]
 mod tests;
