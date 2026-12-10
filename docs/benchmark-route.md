@@ -120,15 +120,20 @@ bench route: scout: at 1350.2, -95.4, 3.1 heading 270 (1.0 m above the ground); 
 `LARP_BENCH_FRAME_LOCK=<fps>` (e.g. `60`) runs the flight on the game's
 frame count, frame over fps, instead of the wall clock: frame n after the
 start is the same view on every run, however fast each run renders. Use
-it with `LARP_CAPTURE` (and `LARP_CAPTURE_WORLD=1`,
-`LARP_CAPTURE_WORLD_EVERY=1`) to capture frame-matched sequences of two
-builds or settings for a wipe or a side-by-side video. The line after
-`start` gives the game frame and the presented frame the flight started
-at (the captures' `frame-<n>.png` count presented frames):
+it to capture frame-matched sequences of two builds or settings for a wipe
+or a side-by-side video: with `LARP_CAPTURE=<folder>` and
+`LARP_CAPTURE_FRAMES=<n>`, an empty file named `now` put in the folder
+captures the next n presented frames as `frame-<presented frame>.png`.
+The line after `start`, and a `frame mark` line every 300 game frames, give
+the game frame and the presented frame together, so a captured frame maps
+to the flight's frame (game frame minus the start's):
 
 ```
 bench route: reflections: clock locked to game frames at 60 fps game_frame=48211 presented_frame=48230 lap_s=150.7
+bench route: reflections: frame mark game_frame=48511 presented_frame=48530
 ```
+
+`ab-bench.ps1 -Capture` (the A/B harness) does this and pairs the frames.
 
 ## If it stops
 
