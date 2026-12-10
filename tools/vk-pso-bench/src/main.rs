@@ -761,12 +761,15 @@ fn state(c: &Ctx, p: &Pipe, vs: Option<&[u32]>) -> State {
     }
 }
 
-const DYNAMIC: [vk::DynamicState; 5] = [
+/// The list state D3D12 keeps out of a PSO (HOME-3073's draw-state contract).
+const DYNAMIC: [vk::DynamicState; 7] = [
     vk::DynamicState::VIEWPORT,
     vk::DynamicState::SCISSOR,
     vk::DynamicState::STENCIL_REFERENCE,
     vk::DynamicState::BLEND_CONSTANTS,
     vk::DynamicState::DEPTH_BOUNDS,
+    vk::DynamicState::PRIMITIVE_TOPOLOGY,
+    vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE,
 ];
 
 unsafe fn module(c: &Ctx, words: &[u32]) -> Result<vk::ShaderModule, String> {
@@ -816,7 +819,7 @@ unsafe fn graphics(c: &Ctx, l: &Layout, p: &Pipe, shaders: &HashMap<u64, Shader>
         if let Some(op) = st.logic {
             cb = cb.logic_op_enable(true).logic_op(op);
         }
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&DYNAMIC);
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(if p.is_mesh() { &DYNAMIC[..5] } else { &DYNAMIC[..] });
         let mut rendering = vk::PipelineRenderingCreateInfo::default();
         if matches!(part, Part::Whole | Part::Output) {
             rendering = rendering.color_attachment_formats(&st.colors).depth_attachment_format(st.depth_format).stencil_attachment_format(st.stencil_format);
