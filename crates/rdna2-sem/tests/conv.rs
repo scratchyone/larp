@@ -384,8 +384,9 @@ fn r_pk_minmax(a: u32, b: u32, max: bool, m: Md) -> u32 {
     if m.ieee && snan(b) {
         return b | 0x200;
     }
+    // two NaNs: S0 (measured; the guide's pseudocode says S1)
     if nan16(a) {
-        return b;
+        return if nan16(b) { a } else { b };
     }
     if nan16(b) {
         return a;
@@ -1074,6 +1075,50 @@ fn hw_cubema_directed() {
     }
 }
 
+/// v_pk_min/max_f16 with and without op_sel / neg / clamp, every f16 denormal mode
+/// at IEEE 0/1 and DX10_CLAMP 0/1, gfx1036 (tests/data/anyps5_pk_minmax.txt). The
+/// VOP3P operand building and clamp (valu's job) are done here by hand.
+#[test]
+fn hw_pk_minmax() {
+    let (min, max) = (op("v_pk_min_f16"), op("v_pk_max_f16"));
+    let neg = |x: u32| x ^ 0x8000;
+    let clamp = |r: u32, dx10: bool| {
+        let h = |x: u32| {
+            if nan16(x) {
+                if dx10 { 0 } else { x }
+            } else if x & 0x8000 != 0 {
+                0
+            } else {
+                x.min(0x3c00)
+            }
+        };
+        h(r >> 16) << 16 | h(r & 0xffff)
+    };
+    let mut n = 0;
+    for line in include_str!("data/anyps5_pk_minmax.txt").lines().filter(|l| !l.starts_with('#')) {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let (ieee, dx10, den) = (w[0] == "1", w[1] == "1", w[2].parse::<u32>().unwrap());
+        let v: Vec<u32> = w[3..7].iter().map(|x| u32::from_str_radix(x, 16).unwrap()).collect();
+        let e: Vec<u32> = w[8..12].iter().map(|x| u32::from_str_radix(x, 16).unwrap()).collect();
+        let (lo, hi) = (|x: u32| x & 0xffff, |x: u32| x >> 16);
+        for r16 in 0..4u32 {
+            let raw = (ieee as u32) << 9 | (dx10 as u32) << 8 | den << 6 | r16 << 2;
+            let run = |o: &Op, a: u32, b: u32| ours(o, &[a as u64, b as u64], raw) as u32;
+            let c0 = run(&min, v[0], v[1]);
+            let c1 = run(&max, v[0], v[1]);
+            // src0 = v4: lo ← neg(hi(v4)), hi ← lo(v4); src1 = v6: lo ← lo(v6), hi ← neg(hi(v6))
+            let s0 = lo(v[0]) << 16 | neg(hi(v[0]));
+            let s1 = neg(hi(v[2])) << 16 | lo(v[2]);
+            let c2 = clamp(run(&max, s0, s1), dx10);
+            // src1 = v7 with its low half negated
+            let c3 = clamp(run(&min, v[1], v[3] ^ 0x8000), dx10);
+            assert_eq!([c0, c1, c2, c3], [e[0], e[1], e[2], e[3]], "{line} (round16 {r16})");
+            n += 1;
+        }
+    }
+    assert_eq!(n, 256 * 4);
+}
+
 /// Measured single rows quoted in AnyPS5's notes (gfx1036/gfx1030).
 #[test]
 fn hw_rows() {
@@ -1415,5 +1460,104 @@ fn conv_ternary_random_large() {
             }
         });
         eprintln!("{name}: {n} ok in {:?}", t0.elapsed());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Solver proofs: the conv ops agree with the other families' definitions where
+// the ISA says they compute the same thing (skipped without a solver).
+
+mod proofs {
+    use rdna2_sem::bv::{Bv, S};
+    use rdna2_sem::ops::{self, LaneIn};
+    use rdna2_sem::prove::{equiv, Verdict};
+
+    fn solver_ok() -> bool {
+        let s = std::env::var("RDNA2_SEM_SOLVER").unwrap_or_else(|_| "bitwuzla".into());
+        let p = s.split_whitespace().next().unwrap().to_string();
+        std::process::Command::new(p).arg("--version").output().is_ok()
+    }
+    fn lane(name: &str, mode: &S, src: Vec<S>) -> S {
+        (ops::find(name).unwrap().s)(&LaneIn { mode: mode.clone(), src }).d.unwrap()
+    }
+    fn nan(w: u32, x: &S) -> S {
+        let (e, m) = if w == 16 { (14, 10) } else { (30, 23) };
+        Bv::eq(&x.extract(e, m), &S::ones(e - m + 1)).band(&x.extract(m - 1, 0).any())
+    }
+    fn inf(w: u32, x: &S) -> S {
+        let (e, m) = if w == 16 { (14, 10) } else { (30, 23) };
+        Bv::eq(&x.extract(e, m), &S::ones(e - m + 1)).band(&x.extract(m - 1, 0).is_zero())
+    }
+    /// Open with HOME-3025/HOME-2982: fp::fma gives the default NaN for ∞ × NaN + −∞
+    /// where the first-NaN rule gives the NaN. Excluded until settled.
+    fn no_nan_with_inf(w: u32, xs: &[S]) -> S {
+        let any = |f: &dyn Fn(&S) -> S| xs.iter().fold(S::f(), |a, x| a.bor(&f(x)));
+        any(&|x| nan(w, x)).band(&any(&|x| inf(w, x))).not()
+    }
+    fn proven(a: &S, b: &S, assume: &[S], what: &str) {
+        let v = equiv(a, b, assume);
+        assert_eq!(v, Verdict::Proven, "{what}");
+    }
+
+    /// Each lane of v_pk_{add,mul,min,max}_f16 is the scalar f16 op (farith), for
+    /// every MODE and both halves.
+    #[test]
+    fn packed_lanes_are_scalar_f16() {
+        if !solver_ok() {
+            eprintln!("no solver: skipped");
+            return;
+        }
+        let (m, a, b) = (S::var("mode", 32), S::var("a", 32), S::var("b", 32));
+        for (pk, sc) in [("v_pk_add_f16", "v_add_f16"), ("v_pk_mul_f16", "v_mul_f16"), ("v_pk_min_f16", "v_min_f16"), ("v_pk_max_f16", "v_max_f16")] {
+            let p = lane(pk, &m, vec![a.clone(), b.clone()]);
+            for (hi, lo) in [(15, 0), (31, 16)] {
+                let (x, y) = (a.extract(hi, lo), b.extract(hi, lo));
+                let s = lane(sc, &m, vec![x.clone(), y.clone()]);
+                proven(&p.extract(hi, lo), &s, &[], &format!("{pk} [{hi}:{lo}] vs {sc}"));
+            }
+        }
+    }
+
+    /// v_pk_fma_f16's low lane is v_fma_f16.
+    #[test]
+    fn packed_fma_lane_is_scalar_fma() {
+        if !solver_ok() {
+            return;
+        }
+        let (m, a, b, c) = (S::var("mode", 32), S::var("a", 32), S::var("b", 32), S::var("c", 32));
+        let p = lane("v_pk_fma_f16", &m, vec![a.clone(), b.clone(), c.clone()]);
+        let s = lane("v_fma_f16", &m, vec![a.extract(15, 0), b.extract(15, 0), c.extract(15, 0)]);
+        let ok = no_nan_with_inf(16, &[a.extract(15, 0), b.extract(15, 0), c.extract(15, 0)]);
+        proven(&p.extract(15, 0), &s, &[ok], "v_pk_fma_f16 lo vs v_fma_f16");
+    }
+
+    /// v_fma_mix_f32 with f32 sources and no modifiers is v_fma_f32; v_interp_p1_f32
+    /// is v_fma_f32(P10, I, P0) (the fused-interp policy).
+    #[test]
+    fn mix_and_interp_are_fma_f32() {
+        if !solver_ok() {
+            return;
+        }
+        let (m, a, b, c) = (S::var("mode", 32), S::var("a", 32), S::var("b", 32), S::var("c", 32));
+        let f = lane("v_fma_f32", &m, vec![a.clone(), b.clone(), c.clone()]);
+        let mix = lane("v_fma_mix_f32", &m, vec![a.clone(), b.clone(), c.clone(), S::lit(16, 0)]);
+        let ok = no_nan_with_inf(32, &[a.clone(), b.clone(), c.clone()]);
+        proven(&mix, &f, std::slice::from_ref(&ok), "v_fma_mix_f32 (f32 sources) vs v_fma_f32");
+        let ip = lane("v_interp_p1_f32", &m, vec![b.clone(), c.clone(), a.clone()]);
+        proven(&ip, &f, &[ok], "v_interp_p1_f32 vs v_fma_f32");
+    }
+
+    /// f16 → f32 → f16 is the identity on non-NaN halves with f16 denormals kept.
+    #[test]
+    fn f16_round_trip() {
+        if !solver_ok() {
+            return;
+        }
+        let (m, h) = (S::var("mode", 32), S::var("h", 16));
+        let w = lane("v_cvt_f32_f16", &m, vec![h.clone()]);
+        let back = lane("v_cvt_f16_f32", &m, vec![w]);
+        let keep16 = Bv::eq(&m.extract(7, 6), &S::lit(2, 3));
+        let not_nan = h.extract(14, 0).ule(&S::lit(15, 0x7c00));
+        proven(&back, &h, &[keep16, not_nan], "cvt_f16_f32(cvt_f32_f16(h)) == h");
     }
 }
