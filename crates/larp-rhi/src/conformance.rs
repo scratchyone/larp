@@ -1,0 +1,653 @@
+//! Checks every backend must pass, with outputs both backends must produce
+//! byte for byte. Each check verifies what it can against values computed
+//! here and returns the bytes it read back; `rhi conform` prints their
+//! blake3 per check so two backends' runs diff line by line.
+
+use anyhow::{Context, bail, ensure};
+
+use crate::*;
+
+pub mod shaders {
+    use crate::ShaderCode;
+    macro_rules! shader {
+        ($name:ident, $file:literal) => {
+            pub const $name: ShaderCode<'static> = ShaderCode {
+                dxil: include_bytes!(concat!("../shaders/", $file, ".dxil")),
+                spirv: include_bytes!(concat!("../shaders/", $file, ".spv")),
+            };
+        };
+    }
+    shader!(CS_FILL, "cs_fill");
+    shader!(CS_TEX, "cs_tex");
+    shader!(CS_IMG, "cs_img");
+    shader!(VS_PULL, "vs_pull");
+    shader!(PS_COLOR, "ps_color");
+}
+
+/// One check's result: the bytes it read back.
+pub struct Outcome {
+    pub name: &'static str,
+    pub result: Result<Vec<u8>>,
+}
+
+pub type Check<D> = (&'static str, fn(&Harness<D>) -> Result<Vec<u8>>);
+
+/// What every check shares: the device, its heaps and a timeline.
+pub struct Harness<D: Device> {
+    pub dev: D,
+    pub res: D::DescriptorHeap,
+    pub smp: D::DescriptorHeap,
+    pub tl: D::Timeline,
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl<D: Device> Harness<D> {
+    pub fn new(dev: D) -> Result<Self> {
+        let res = dev.create_descriptor_heap(DescriptorHeapKind::Resource, 1024)?;
+        let smp = dev.create_descriptor_heap(DescriptorHeapKind::Sampler, 16)?;
+        let tl = dev.create_timeline(0)?;
+        Ok(Harness { dev, res, smp, tl, next: std::sync::atomic::AtomicU64::new(1) })
+    }
+
+    pub fn upload(&self, bytes: &[u8]) -> Result<D::Buffer> {
+        let b = self.dev.create_buffer(
+            &BufferDesc { size: bytes.len().max(4) as u64, usage: BufferUsage::COPY_SRC | BufferUsage::INDEX, mem: MemKind::Upload },
+            Placement::Committed,
+        )?;
+        let p = self.dev.mapped(&b).context("upload buffer not mapped")?;
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
+        Ok(b)
+    }
+
+    pub fn readback(&self, size: u64) -> Result<D::Buffer> {
+        self.dev.create_buffer(&BufferDesc { size, usage: BufferUsage::COPY_DST, mem: MemKind::Readback }, Placement::Committed)
+    }
+
+    pub fn read(&self, b: &D::Buffer, size: usize) -> Vec<u8> {
+        let p = self.dev.mapped(b).expect("readback not mapped");
+        unsafe { std::slice::from_raw_parts(p, size) }.to_vec()
+    }
+
+    pub fn device_buffer(&self, size: u64, usage: BufferUsage) -> Result<D::Buffer> {
+        self.dev.create_buffer(&BufferDesc { size, usage, mem: MemKind::Device }, Placement::Committed)
+    }
+
+    /// Records one list on `queue`, submits it and waits for it.
+    pub fn run(&self, queue: QueueKind, record: impl FnOnce(&mut D::List)) -> Result<()> {
+        let mut list = self.dev.create_list(queue)?;
+        list.begin()?;
+        record(&mut list);
+        list.end()?;
+        let v = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.dev.submit(queue, &[&list], &[], &[(&self.tl, v)])?;
+        ensure!(self.dev.wait_timeline(&self.tl, v, 20_000)?, "timeline {v} not reached in 20 s");
+        Ok(())
+    }
+
+    pub fn fence_value(&self) -> u64 {
+        self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+fn words(b: &[u8]) -> Vec<u32> {
+    b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
+fn uav_flush<D: Device>() -> GlobalBarrier {
+    GlobalBarrier {
+        sync_before: Stage::ALL,
+        sync_after: Stage::ALL,
+        access_before: Access::UNORDERED_ACCESS | Access::COPY_DEST | Access::RENDER_TARGET | Access::DEPTH_WRITE,
+        access_after: Access::UNORDERED_ACCESS
+            | Access::COPY_SOURCE
+            | Access::COPY_DEST
+            | Access::SHADER_RESOURCE
+            | Access::INDIRECT_ARGUMENT
+            | Access::INDEX_BUFFER,
+    }
+}
+
+fn tex_barrier<'a, D: Device>(t: &'a D::Texture, from: Layout, to: Layout) -> TextureBarrier<'a, D> {
+    let acc = |l: Layout| match l {
+        Layout::Undefined => Access::NONE,
+        Layout::Common => Access::COMMON,
+        Layout::RenderTarget => Access::RENDER_TARGET,
+        Layout::UnorderedAccess => Access::UNORDERED_ACCESS,
+        Layout::DepthWrite => Access::DEPTH_WRITE,
+        Layout::DepthRead => Access::DEPTH_READ,
+        Layout::ShaderResource => Access::SHADER_RESOURCE,
+        Layout::CopySource => Access::COPY_SOURCE,
+        Layout::CopyDest => Access::COPY_DEST,
+        Layout::Present => Access::NONE,
+    };
+    TextureBarrier {
+        sync_before: if from == Layout::Undefined { Stage::NONE } else { Stage::ALL },
+        sync_after: Stage::ALL,
+        access_before: acc(from),
+        access_after: acc(to),
+        layout_before: from,
+        layout_after: to,
+        texture: t,
+        range: SubRange::ALL,
+        discard: from == Layout::Undefined,
+    }
+}
+
+/// Push words: a (4), b (4), color (4 floats).
+fn push_words(a: [u32; 4], b: [u32; 4], color: [f32; 4]) -> [u32; 12] {
+    let mut w = [0u32; 12];
+    w[..4].copy_from_slice(&a);
+    w[4..8].copy_from_slice(&b);
+    for i in 0..4 {
+        w[8 + i] = color[i].to_bits();
+    }
+    w
+}
+
+pub fn checks<D: Device>() -> Vec<Check<D>> {
+    vec![
+        ("buffer_copy", buffer_copy::<D>),
+        ("compute_fill", compute_fill::<D>),
+        ("compute_queue_timeline", compute_queue_timeline::<D>),
+        ("dispatch_indirect", dispatch_indirect::<D>),
+        ("placed_alias", placed_alias::<D>),
+        ("sparse_buffer", sparse_buffer::<D>),
+        ("texture_roundtrip", texture_roundtrip::<D>),
+        ("texture_copy", texture_copy::<D>),
+        ("sample_texture", sample_texture::<D>),
+        ("storage_image", storage_image::<D>),
+        ("draw_cull_winding", draw_cull_winding::<D>),
+        ("draw_depth", draw_depth::<D>),
+        ("draw_indexed_indirect", draw_indexed_indirect::<D>),
+        ("timestamps", timestamps::<D>),
+    ]
+}
+
+pub fn run_all<D: Device>(h: &Harness<D>, filter: Option<&str>) -> Vec<Outcome> {
+    checks::<D>()
+        .into_iter()
+        .filter(|(n, _)| filter.is_none_or(|f| n.contains(f)))
+        .map(|(name, f)| Outcome {
+            name,
+            result: std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(h)))
+                .unwrap_or_else(|p| Err(anyhow::anyhow!("panic: {:?}", p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))))),
+        })
+        .collect()
+}
+
+fn buffer_copy<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let data: Vec<u8> = (0..65536u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    let up = h.upload(&data)?;
+    let mid = h.device_buffer(data.len() as u64, BufferUsage::COPY_SRC | BufferUsage::COPY_DST)?;
+    let rb = h.readback(data.len() as u64)?;
+    h.run(QueueKind::Copy, |l| {
+        l.copy_buffer(&up, 0, &mid, 0, data.len() as u64);
+        l.barriers(&[uav_flush::<D>()], &[], &[]);
+        l.copy_buffer(&mid, 0, &rb, 0, data.len() as u64);
+    })?;
+    let out = h.read(&rb, data.len());
+    ensure!(out == data, "copied bytes differ");
+    Ok(out)
+}
+
+fn fill_pipeline<D: Device>(h: &Harness<D>) -> Result<D::Pipeline> {
+    h.dev.create_compute_pipeline(&ComputeDesc { code: shaders::CS_FILL, subgroup: None, label: "cs_fill" })
+}
+
+fn compute_fill<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let n = 1000u32;
+    let p = fill_pipeline(h)?;
+    let b = h.device_buffer(4096, BufferUsage::STORAGE)?;
+    let rb = h.readback(4096)?;
+    h.dev.write_descriptor(&h.res, 3, View::StorageBuffer { buffer: &b, offset: 0, size: 4096 });
+    h.run(QueueKind::Graphics, |l| {
+        l.set_pipeline(&p);
+        l.set_descriptor_heaps(&h.res, &h.smp);
+        l.push(0, &push_words([3, 7, 11, n], [0; 4], [0.0; 4]));
+        l.dispatch(n.div_ceil(64), 1, 1);
+        l.barriers(&[uav_flush::<D>()], &[], &[]);
+        l.copy_buffer(&b, 0, &rb, 0, 4096);
+    })?;
+    let out = h.read(&rb, n as usize * 4);
+    for (i, w) in words(&out).iter().enumerate() {
+        ensure!(*w == i as u32 * 7 + 11, "word {i} = {w}");
+    }
+    Ok(out)
+}
+
+fn compute_queue_timeline<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let n = 4096u32;
+    let p = fill_pipeline(h)?;
+    let b = h.device_buffer(n as u64 * 4, BufferUsage::STORAGE)?;
+    let rb = h.readback(n as u64 * 4)?;
+    h.dev.write_descriptor(&h.res, 4, View::StorageBuffer { buffer: &b, offset: 0, size: n as u64 * 4 });
+    let t = h.dev.create_timeline(0)?;
+    let mut a = h.dev.create_list(QueueKind::Compute)?;
+    a.begin()?;
+    a.set_pipeline(&p);
+    a.set_descriptor_heaps(&h.res, &h.smp);
+    a.push(0, &push_words([4, 3, 5, n], [0; 4], [0.0; 4]));
+    a.dispatch(n / 64, 1, 1);
+    a.end()?;
+    let mut c = h.dev.create_list(QueueKind::Graphics)?;
+    c.begin()?;
+    c.barriers(&[uav_flush::<D>()], &[], &[]);
+    c.copy_buffer(&b, 0, &rb, 0, n as u64 * 4);
+    c.end()?;
+    // Both go in before the host signal they hang on: order comes from the
+    // timeline only (compute first, so a device whose kinds share one queue
+    // cannot deadlock).
+    h.dev.submit(QueueKind::Compute, &[&a], &[(&t, 1)], &[(&t, 2)])?;
+    h.dev.submit(QueueKind::Graphics, &[&c], &[(&t, 2)], &[(&t, 3)])?;
+    ensure!(h.dev.timeline_value(&t) == 0, "timeline moved before the host signal");
+    h.dev.signal_timeline(&t, 1)?;
+    ensure!(h.dev.wait_timeline(&t, 3, 20_000)?, "timeline 3 not reached");
+    let out = h.read(&rb, n as usize * 4);
+    for (i, w) in words(&out).iter().enumerate() {
+        ensure!(*w == i as u32 * 3 + 5, "word {i} = {w}");
+    }
+    Ok(out)
+}
+
+fn dispatch_indirect<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let p = fill_pipeline(h)?;
+    let args = h.upload(&[2u32, 1, 1].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>())?;
+    let argb = h.device_buffer(12, BufferUsage::INDIRECT | BufferUsage::COPY_DST)?;
+    let b = h.device_buffer(1024, BufferUsage::STORAGE)?;
+    let rb = h.readback(1024)?;
+    h.dev.write_descriptor(&h.res, 5, View::StorageBuffer { buffer: &b, offset: 0, size: 1024 });
+    h.run(QueueKind::Graphics, |l| {
+        l.copy_buffer(&args, 0, &argb, 0, 12);
+        l.barriers(&[uav_flush::<D>()], &[], &[]);
+        l.set_pipeline(&p);
+        l.set_descriptor_heaps(&h.res, &h.smp);
+        l.push(0, &push_words([5, 1, 100, 256], [0; 4], [0.0; 4]));
+        l.dispatch_indirect(&argb, 0);
+        l.barriers(&[uav_flush::<D>()], &[], &[]);
+        l.copy_buffer(&b, 0, &rb, 0, 1024);
+    })?;
+    let out = h.read(&rb, 1024);
+    for (i, w) in words(&out).iter().enumerate() {
+        let want = if i < 128 { i as u32 + 100 } else { 0 };
+        if i < 128 {
+            ensure!(*w == want, "word {i} = {w}, want {want}");
+        }
+    }
+    Ok(out[..512].to_vec())
+}
+
+fn placed_alias<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let desc = BufferDesc { size: 65536, usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC, mem: MemKind::Device };
+    let (size, align) = h.dev.buffer_footprint(&desc);
+    ensure!(size >= 65536 && align.is_power_of_two(), "footprint {size} {align}");
+    let heap = h.dev.create_heap(&HeapDesc { size: 1 << 20, mem: MemKind::Device, usage: HeapUse::Buffers })?;
+    let a = h.dev.create_buffer(&desc, Placement::Placed(&heap, 65536))?;
+    let b = h.dev.create_buffer(&desc, Placement::Placed(&heap, 65536))?;
+    ensure!(h.dev.device_address(&a) != 0, "placed buffer without an address");
+    let p = fill_pipeline(h)?;
+    let rb = h.readback(65536)?;
+    h.dev.write_descriptor(&h.res, 6, View::StorageBuffer { buffer: &a, offset: 0, size: 65536 });
+    h.run(QueueKind::Graphics, |l| {
+        l.set_pipeline(&p);
+        l.set_descriptor_heaps(&h.res, &h.smp);
+        l.push(0, &push_words([6, 0x9e37_79b9, 1, 16384], [0; 4], [0.0; 4]));
+        l.dispatch(16384 / 64, 1, 1);
+        l.barriers(&[uav_flush::<D>()], &[], &[]);
+        l.copy_buffer(&b, 0, &rb, 0, 65536);
+    })?;
+    let out = h.read(&rb, 65536);
+    for (i, w) in words(&out).iter().enumerate() {
+        let want = (i as u32).wrapping_mul(0x9e37_79b9).wrapping_add(1);
+        ensure!(*w == want, "alias word {i} = {w:#x}, want {want:#x}");
+    }
+    Ok(out)
+}
+
+fn sparse_buffer<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let caps = h.dev.caps();
+    if !caps.sparse_buffers {
+        bail!("no sparse buffers");
+    }
+    let g = caps.sparse_granule;
+    ensure!(g.is_power_of_two() && g >= 4096, "granule {g:#x}");
+    let desc = BufferDesc { size: 4 * g, usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC | BufferUsage::COPY_DST, mem: MemKind::Device };
+    let r = h.dev.create_buffer(&desc, Placement::Reserved)?;
+    let heap = h.dev.create_heap(&HeapDesc { size: 2 * g, mem: MemKind::Device, usage: HeapUse::Buffers })?;
+    let v = h.fence_value();
+    h.dev.bind_sparse(
+        QueueKind::Graphics,
+        &r,
+        &[
+            SparseBind { offset: g, size: g, memory: Some((&heap, 0)) },
+            SparseBind { offset: 3 * g, size: g, memory: Some((&heap, g)) },
+        ],
+        &[],
+        &[(&h.tl, v)],
+    )?;
+    ensure!(h.dev.wait_timeline(&h.tl, v, 20_000)?, "bind not done");
+    let pattern: Vec<u8> = (0..2 * g as usize).map(|i| (i * 7 + (i >> 9)) as u8).collect();
+    let up = h.upload(&pattern)?;
+    let rb = h.readback(2 * g)?;
+    h.run(QueueKind::Graphics, |l| {
+        l.copy_buffer(&up, 0, &r, g, g);
+        l.copy_buffer(&up, g, &r, 3 * g, g);
+        l.barriers(&[uav_flush::<D>()], &[], &[]);
+        l.copy_buffer(&r, 3 * g, &rb, 0, g);
+        l.copy_buffer(&r, g, &rb, g, g);
+    })?;
+    let out = h.read(&rb, 2 * g as usize);
+    let g = g as usize;
+    ensure!(out[..g] == pattern[g..], "second bound range differs");
+    ensure!(out[g..] == pattern[..g], "first bound range differs");
+    // Return the pattern of a 64 KiB granule so backends with other granules still compare.
+    Ok(out[..65536.min(g)].to_vec())
+}
+
+fn texels(w: u32, h: u32) -> Vec<u8> {
+    (0..w * h * 4).map(|i| ((i * 37) ^ (i >> 3)) as u8).collect()
+}
+
+/// Uploads RGBA8 texels into a new texture, left in `ends`.
+fn make_texture<D: Device>(h: &Harness<D>, w: u32, ht: u32, usage: TextureUsage, ends: Layout) -> Result<(D::Texture, Vec<u8>)> {
+    let desc = TextureDesc::d2(Format::Rgba8Unorm, w, ht, usage);
+    let t = h.dev.create_texture(&desc, Placement::Committed)?;
+    let data = texels(w, ht);
+    let pitch = aligned_row_pitch(Format::Rgba8Unorm, w);
+    let mut staged = vec![0u8; (pitch * ht) as usize];
+    for y in 0..ht as usize {
+        staged[y * pitch as usize..][..w as usize * 4].copy_from_slice(&data[y * w as usize * 4..][..w as usize * 4]);
+    }
+    let up = h.upload(&staged)?;
+    h.run(QueueKind::Graphics, |l| {
+        l.barriers(&[], &[], &[tex_barrier::<D>(&t, Layout::Undefined, Layout::CopyDest)]);
+        l.copy_buffer_to_texture(&up, BufferLayout { offset: 0, row_pitch: pitch, rows: ht }, &t, TexRegion::whole(&desc, 0, 0));
+        l.barriers(&[], &[], &[tex_barrier::<D>(&t, Layout::CopyDest, ends)]);
+    })?;
+    Ok((t, data))
+}
+
+/// Reads an RGBA8-sized texture back, packed rows.
+fn read_texture<D: Device>(h: &Harness<D>, t: &D::Texture, desc: &TextureDesc, from: Layout) -> Result<Vec<u8>> {
+    let bpt = desc.format.bytes();
+    let pitch = aligned_row_pitch(desc.format, desc.width);
+    let rb = h.readback((pitch * desc.height) as u64)?;
+    h.run(QueueKind::Graphics, |l| {
+        l.barriers(&[], &[], &[tex_barrier::<D>(t, from, Layout::CopySource)]);
+        l.copy_texture_to_buffer(t, TexRegion::whole(desc, 0, 0), &rb, BufferLayout { offset: 0, row_pitch: pitch, rows: desc.height });
+    })?;
+    let raw = h.read(&rb, (pitch * desc.height) as usize);
+    let row = (desc.width * bpt) as usize;
+    Ok((0..desc.height as usize).flat_map(|y| raw[y * pitch as usize..][..row].to_vec()).collect())
+}
+
+fn texture_roundtrip<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let (t, data) = make_texture(h, 37, 19, TextureUsage::SAMPLED, Layout::CopyDest)?;
+    let desc = TextureDesc::d2(Format::Rgba8Unorm, 37, 19, TextureUsage::SAMPLED);
+    let out = read_texture(h, &t, &desc, Layout::CopyDest)?;
+    ensure!(out == data, "texture bytes differ");
+    Ok(out)
+}
+
+fn texture_copy<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let (src, data) = make_texture(h, 32, 16, TextureUsage::SAMPLED, Layout::CopySource)?;
+    let desc = TextureDesc::d2(Format::Rgba8Unorm, 32, 16, TextureUsage::SAMPLED);
+    let dst = h.dev.create_texture(&desc, Placement::Committed)?;
+    h.run(QueueKind::Graphics, |l| {
+        l.barriers(&[], &[], &[tex_barrier::<D>(&dst, Layout::Undefined, Layout::CopyDest)]);
+        let r = TexRegion::whole(&desc, 0, 0);
+        l.copy_texture(&src, r, &dst, r);
+    })?;
+    let out = read_texture(h, &dst, &desc, Layout::CopyDest)?;
+    ensure!(out == data, "texture copy differs");
+    Ok(out)
+}
+
+fn sample_texture<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let (w, ht) = (16u32, 8u32);
+    let (t, data) = make_texture(h, w, ht, TextureUsage::SAMPLED, Layout::ShaderResource)?;
+    let p = h.dev.create_compute_pipeline(&ComputeDesc { code: shaders::CS_TEX, subgroup: None, label: "cs_tex" })?;
+    let size = (w * ht * 32) as u64;
+    let b = h.device_buffer(size, BufferUsage::STORAGE)?;
+    let rb = h.readback(size)?;
+    h.dev.write_descriptor(&h.res, 10, View::SampledTexture { texture: &t, mip: 0, mips: 1 });
+    h.dev.write_descriptor(&h.res, 11, View::StorageBuffer { buffer: &b, offset: 0, size });
+    h.dev.write_descriptor(&h.smp, 2, View::Sampler(SamplerDesc { filter: Filter::Point, address: AddressMode::Clamp }));
+    h.run(QueueKind::Graphics, |l| {
+        l.set_pipeline(&p);
+        l.set_descriptor_heaps(&h.res, &h.smp);
+        l.push(0, &push_words([10, 2, 11, 0], [w, ht, 0, 0], [0.0; 4]));
+        l.dispatch(w / 8, ht / 8, 1);
+        l.barriers(&[uav_flush::<D>()], &[], &[]);
+        l.copy_buffer(&b, 0, &rb, 0, size);
+    })?;
+    let out = h.read(&rb, size as usize);
+    let f = words(&out);
+    for i in 0..(w * ht) as usize {
+        for c in 0..4 {
+            let want = data[i * 4 + c] as f32 / 255.0;
+            let (load, smp) = (f32::from_bits(f[i * 8 + c]), f32::from_bits(f[i * 8 + 4 + c]));
+            ensure!((load - want).abs() < 1e-6, "texel {i}.{c}: load {load} want {want}");
+            ensure!(load.to_bits() == smp.to_bits(), "texel {i}.{c}: sample {smp} != load {load}");
+        }
+    }
+    Ok(out)
+}
+
+fn storage_image<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let (w, ht) = (24u32, 16u32);
+    let desc = TextureDesc::d2(Format::Rgba8Unorm, w, ht, TextureUsage::STORAGE);
+    let t = h.dev.create_texture(&desc, Placement::Committed)?;
+    let p = h.dev.create_compute_pipeline(&ComputeDesc { code: shaders::CS_IMG, subgroup: None, label: "cs_img" })?;
+    h.dev.write_descriptor(&h.res, 12, View::StorageTexture { texture: &t, mip: 0 });
+    h.run(QueueKind::Graphics, |l| {
+        l.barriers(&[], &[], &[tex_barrier::<D>(&t, Layout::Undefined, Layout::UnorderedAccess)]);
+        l.set_pipeline(&p);
+        l.set_descriptor_heaps(&h.res, &h.smp);
+        l.push(0, &push_words([12, 77, 0, 0], [w, ht, 0, 0], [0.0; 4]));
+        l.dispatch(w / 8, ht / 8, 1);
+    })?;
+    let out = read_texture(h, &t, &desc, Layout::UnorderedAccess)?;
+    for y in 0..ht {
+        for x in 0..w {
+            let o = ((y * w + x) * 4) as usize;
+            ensure!(out[o..o + 4] == [x as u8, y as u8, 77, 255], "texel {x},{y} = {:?}", &out[o..o + 4]);
+        }
+    }
+    Ok(out)
+}
+
+fn vertex_buffer<D: Device>(h: &Harness<D>, verts: &[[f32; 4]], slot: u32) -> Result<D::Buffer> {
+    let bytes: Vec<u8> = verts.iter().flatten().flat_map(|f| f.to_le_bytes()).collect();
+    let up = h.upload(&bytes)?;
+    let b = h.device_buffer(bytes.len() as u64, BufferUsage::STORAGE)?;
+    h.run(QueueKind::Graphics, |l| {
+        l.copy_buffer(&up, 0, &b, 0, bytes.len() as u64);
+        l.barriers(&[uav_flush::<D>()], &[], &[]);
+    })?;
+    h.dev.write_descriptor(&h.res, slot, View::StorageBuffer { buffer: &b, offset: 0, size: bytes.len() as u64 });
+    Ok(b)
+}
+
+fn color_pipeline<D: Device>(h: &Harness<D>, cull: Cull, depth: Option<DepthState>) -> Result<D::Pipeline> {
+    h.dev.create_graphics_pipeline(&GraphicsDesc {
+        vs: shaders::VS_PULL,
+        ps: Some(shaders::PS_COLOR),
+        topology: Topology::TriangleList,
+        cull,
+        front_ccw: false,
+        depth_clip: true,
+        targets: &[ColorTarget { format: Format::Rgba8Unorm, blend: None, write_mask: 0xf }],
+        depth,
+        label: "color",
+    })
+}
+
+const W: u32 = 16;
+
+fn viewport<D: Device>(l: &mut D::List, w: u32) {
+    l.set_viewport(Viewport { x: 0.0, y: 0.0, width: w as f32, height: w as f32, min_depth: 0.0, max_depth: 1.0 });
+    l.set_scissor(Rect { x: 0, y: 0, width: w, height: w });
+}
+
+/// The lower-left triangle (clockwise on screen) drawn with back culling and
+/// with front culling; red where drawn.
+fn draw_cull_winding<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let vb = vertex_buffer(h, &[[-1.0, -1.0, 0.5, 1.0], [-1.0, 1.0, 0.5, 1.0], [1.0, -1.0, 0.5, 1.0]], 20)?;
+    let mut out = Vec::new();
+    for (cull, drawn) in [(Cull::Back, true), (Cull::Front, false)] {
+        let p = color_pipeline(h, cull, None)?;
+        let desc = TextureDesc::d2(Format::Rgba8Unorm, W, W, TextureUsage::RENDER_TARGET);
+        let rt = h.dev.create_texture(&desc, Placement::Committed)?;
+        h.run(QueueKind::Graphics, |l| {
+            l.barriers(&[], &[], &[tex_barrier::<D>(&rt, Layout::Undefined, Layout::RenderTarget)]);
+            l.begin_render(&RenderDesc {
+                colors: &[RenderTarget { texture: &rt, mip: 0, layer: 0, load: LoadOp::Clear([0.0, 0.0, 1.0, 1.0]), store: true }],
+                depth: None,
+                width: W,
+                height: W,
+            });
+            l.set_pipeline(&p);
+            l.set_descriptor_heaps(&h.res, &h.smp);
+            l.push(0, &push_words([20, 0, 0, 0], [0; 4], [1.0, 0.0, 0.0, 1.0]));
+            viewport::<D>(l, W);
+            l.draw(3, 1, 0, 0);
+            l.end_render();
+        })?;
+        let px = read_texture(h, &rt, &desc, Layout::RenderTarget)?;
+        for y in 0..W {
+            for x in 0..W {
+                if x == y {
+                    continue;
+                }
+                let o = ((y * W + x) * 4) as usize;
+                let red = px[o..o + 4] == [255, 0, 0, 255];
+                let want = drawn && x < y;
+                ensure!(red == want, "{cull:?}: pixel {x},{y} = {:?}", &px[o..o + 4]);
+            }
+        }
+        out.extend(px);
+    }
+    let _ = vb;
+    Ok(out)
+}
+
+fn draw_depth<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let full = |z: f32| [[-1.0, -1.0, z, 1.0], [-1.0, 3.0, z, 1.0], [3.0, -1.0, z, 1.0]];
+    let mut v = Vec::new();
+    v.extend(full(0.5));
+    v.extend(full(0.75));
+    v.extend([[-1.0, -1.0, 0.25, 1.0], [-1.0, 1.0, 0.25, 1.0], [1.0, -1.0, 0.25, 1.0]]);
+    let _vb = vertex_buffer(h, &v, 21)?;
+    let ds = DepthState { format: Format::D32Float, test: true, write: true, compare: Compare::Less };
+    let p = color_pipeline(h, Cull::None, Some(ds))?;
+    let cdesc = TextureDesc::d2(Format::Rgba8Unorm, W, W, TextureUsage::RENDER_TARGET);
+    let ddesc = TextureDesc::d2(Format::D32Float, W, W, TextureUsage::DEPTH_STENCIL);
+    let rt = h.dev.create_texture(&cdesc, Placement::Committed)?;
+    let db = h.dev.create_texture(&ddesc, Placement::Committed)?;
+    h.run(QueueKind::Graphics, |l| {
+        l.barriers(
+            &[],
+            &[],
+            &[
+                tex_barrier::<D>(&rt, Layout::Undefined, Layout::RenderTarget),
+                tex_barrier::<D>(&db, Layout::Undefined, Layout::DepthWrite),
+            ],
+        );
+        l.begin_render(&RenderDesc {
+            colors: &[RenderTarget { texture: &rt, mip: 0, layer: 0, load: LoadOp::Clear([0.0; 4]), store: true }],
+            depth: Some(DepthTarget { texture: &db, mip: 0, layer: 0, load: DepthLoad::Clear(1.0, 0), store: true, read_only: false }),
+            width: W,
+            height: W,
+        });
+        l.set_pipeline(&p);
+        l.set_descriptor_heaps(&h.res, &h.smp);
+        viewport::<D>(l, W);
+        for (i, c) in [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]].iter().enumerate() {
+            l.push(0, &push_words([21, i as u32 * 3, 0, 0], [0; 4], *c));
+            l.draw(3, 1, 0, 0);
+        }
+        l.end_render();
+    })?;
+    let color = read_texture(h, &rt, &cdesc, Layout::RenderTarget)?;
+    let depth = read_texture(h, &db, &ddesc, Layout::DepthWrite)?;
+    let dz = words(&depth);
+    for y in 0..W {
+        for x in 0..W {
+            if x == y {
+                continue;
+            }
+            let i = (y * W + x) as usize;
+            let (wc, wz) = if x < y { ([0u8, 0, 255, 255], 0.25f32) } else { ([255, 0, 0, 255], 0.5) };
+            ensure!(color[i * 4..i * 4 + 4] == wc, "color {x},{y} = {:?}", &color[i * 4..i * 4 + 4]);
+            ensure!(dz[i] == wz.to_bits(), "depth {x},{y} = {}", f32::from_bits(dz[i]));
+        }
+    }
+    let mut out = color;
+    out.extend(depth);
+    Ok(out)
+}
+
+fn draw_indexed_indirect<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    // A quad as two indexed triangles from four vertices, drawn indirectly.
+    let _vb = vertex_buffer(h, &[[-0.5, -0.5, 0.0, 1.0], [-0.5, 0.5, 0.0, 1.0], [0.5, 0.5, 0.0, 1.0], [0.5, -0.5, 0.0, 1.0]], 22)?;
+    let idx: Vec<u8> = [0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
+    let ib = h.upload(&idx)?;
+    let args: Vec<u8> = [6u32, 1, 0, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let up = h.upload(&args)?;
+    let ab = h.device_buffer(20, BufferUsage::INDIRECT | BufferUsage::COPY_DST)?;
+    let p = color_pipeline(h, Cull::None, None)?;
+    let desc = TextureDesc::d2(Format::Rgba8Unorm, W, W, TextureUsage::RENDER_TARGET);
+    let rt = h.dev.create_texture(&desc, Placement::Committed)?;
+    h.run(QueueKind::Graphics, |l| {
+        l.copy_buffer(&up, 0, &ab, 0, 20);
+        l.barriers(&[uav_flush::<D>()], &[], &[tex_barrier::<D>(&rt, Layout::Undefined, Layout::RenderTarget)]);
+        l.begin_render(&RenderDesc {
+            colors: &[RenderTarget { texture: &rt, mip: 0, layer: 0, load: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]), store: true }],
+            depth: None,
+            width: W,
+            height: W,
+        });
+        l.set_pipeline(&p);
+        l.set_descriptor_heaps(&h.res, &h.smp);
+        l.push(0, &push_words([22, 0, 0, 0], [0; 4], [0.2, 0.4, 0.6, 0.8]));
+        viewport::<D>(l, W);
+        l.set_index_buffer(&ib, 0, IndexFormat::U16);
+        l.draw_indexed_indirect(&ab, 0, 1);
+        l.end_render();
+    })?;
+    let px = read_texture(h, &rt, &desc, Layout::RenderTarget)?;
+    for y in 0..W {
+        for x in 0..W {
+            let o = ((y * W + x) * 4) as usize;
+            let inside = (4..12).contains(&x) && (4..12).contains(&y);
+            let want: [u8; 4] = if inside { [51, 102, 153, 204] } else { [0, 0, 0, 255] };
+            ensure!(px[o..o + 4] == want, "pixel {x},{y} = {:?}", &px[o..o + 4]);
+        }
+    }
+    Ok(px)
+}
+
+fn timestamps<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let pool = h.dev.create_query_pool(QueryKind::Timestamp, 4)?;
+    let rb = h.readback(32)?;
+    let p = fill_pipeline(h)?;
+    let b = h.device_buffer(1 << 20, BufferUsage::STORAGE)?;
+    h.dev.write_descriptor(&h.res, 7, View::StorageBuffer { buffer: &b, offset: 0, size: 1 << 20 });
+    h.run(QueueKind::Graphics, |l| {
+        l.reset_queries(&pool, 0, 2);
+        l.timestamp(&pool, 0);
+        l.set_pipeline(&p);
+        l.set_descriptor_heaps(&h.res, &h.smp);
+        l.push(0, &push_words([7, 1, 0, 1 << 18], [0; 4], [0.0; 4]));
+        l.dispatch((1 << 18) / 64, 1, 1);
+        l.timestamp(&pool, 1);
+        l.resolve_queries(&pool, 0, 2, &rb, 0);
+    })?;
+    let out = h.read(&rb, 16);
+    let t0 = u64::from_le_bytes(out[..8].try_into().unwrap());
+    let t1 = u64::from_le_bytes(out[8..16].try_into().unwrap());
+    ensure!(t1 >= t0 && t0 != 0, "timestamps {t0} {t1}");
+    ensure!(h.dev.caps().timestamp_hz[0] > 0, "no timestamp frequency");
+    // Times differ run to run: nothing to compare across backends.
+    Ok(Vec::new())
+}

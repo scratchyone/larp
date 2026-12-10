@@ -260,7 +260,6 @@ pub struct List {
     inner: Arc<Inner>,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
-    queue: QueueKind,
     graphics: bool,
     point: vk::PipelineBindPoint,
 }
@@ -308,12 +307,12 @@ pub fn format(f: Format) -> vk::Format {
     }
 }
 
-fn stages(s: Sync, graphics: bool) -> vk::PipelineStageFlags2 {
+fn stages(s: Stage, graphics: bool) -> vk::PipelineStageFlags2 {
     use vk::PipelineStageFlags2 as P;
     if s.is_empty() {
         return P::NONE;
     }
-    if s.contains(Sync::ALL) {
+    if s.contains(Stage::ALL) {
         return P::ALL_COMMANDS;
     }
     let mut f = P::NONE;
@@ -322,34 +321,34 @@ fn stages(s: Sync, graphics: bool) -> vk::PipelineStageFlags2 {
             *f |= bits
         }
     };
-    if s.contains(Sync::DRAW) {
+    if s.contains(Stage::DRAW) {
         g(&mut f, P::ALL_GRAPHICS);
     }
-    if s.contains(Sync::INDEX_INPUT) {
+    if s.contains(Stage::INDEX_INPUT) {
         g(&mut f, P::INDEX_INPUT);
     }
-    if s.contains(Sync::VERTEX_SHADING) {
+    if s.contains(Stage::VERTEX_SHADING) {
         g(&mut f, P::PRE_RASTERIZATION_SHADERS);
     }
-    if s.contains(Sync::PIXEL_SHADING) {
+    if s.contains(Stage::PIXEL_SHADING) {
         g(&mut f, P::FRAGMENT_SHADER);
     }
-    if s.contains(Sync::DEPTH_STENCIL) {
+    if s.contains(Stage::DEPTH_STENCIL) {
         g(&mut f, P::EARLY_FRAGMENT_TESTS | P::LATE_FRAGMENT_TESTS);
     }
-    if s.contains(Sync::RENDER_TARGET) {
+    if s.contains(Stage::RENDER_TARGET) {
         g(&mut f, P::COLOR_ATTACHMENT_OUTPUT);
     }
-    if s.contains(Sync::COMPUTE_SHADING) {
+    if s.contains(Stage::COMPUTE_SHADING) {
         f |= P::COMPUTE_SHADER;
     }
-    if s.contains(Sync::COPY) {
+    if s.contains(Stage::COPY) {
         f |= P::ALL_TRANSFER;
     }
-    if s.contains(Sync::EXECUTE_INDIRECT) {
+    if s.contains(Stage::EXECUTE_INDIRECT) {
         f |= P::DRAW_INDIRECT;
     }
-    if s.contains(Sync::ALL_SHADING) {
+    if s.contains(Stage::ALL_SHADING) {
         f |= P::COMPUTE_SHADER;
         g(&mut f, P::PRE_RASTERIZATION_SHADERS | P::FRAGMENT_SHADER);
     }
@@ -1203,7 +1202,6 @@ impl Device for VkDevice {
             inner: self.inner.clone(),
             pool,
             cmd,
-            queue,
             graphics: slot.flags.contains(vk::QueueFlags::GRAPHICS),
             point: vk::PipelineBindPoint::COMPUTE,
         })

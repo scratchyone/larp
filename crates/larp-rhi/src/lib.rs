@@ -19,6 +19,7 @@
 //! Nothing in `larp-gpu` depends on this crate yet: the shipping D3D12 path is
 //! untouched (`docs/backend-rhi.md`).
 
+pub mod bench;
 pub mod conformance;
 #[cfg(windows)]
 pub mod d3d12;
@@ -129,7 +130,7 @@ flags!(
 
 flags!(
     /// Pipeline stages a barrier orders (D3D12_BARRIER_SYNC / VkPipelineStageFlags2).
-    Sync:
+    Stage:
     ALL = 1,
     DRAW = 2,
     INDEX_INPUT = 4,
@@ -180,15 +181,15 @@ pub enum Layout {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GlobalBarrier {
-    pub sync_before: Sync,
-    pub sync_after: Sync,
+    pub sync_before: Stage,
+    pub sync_after: Stage,
     pub access_before: Access,
     pub access_after: Access,
 }
 
 pub struct BufferBarrier<'a, D: Device> {
-    pub sync_before: Sync,
-    pub sync_after: Sync,
+    pub sync_before: Stage,
+    pub sync_after: Stage,
     pub access_before: Access,
     pub access_after: Access,
     pub buffer: &'a D::Buffer,
@@ -211,8 +212,8 @@ impl SubRange {
 }
 
 pub struct TextureBarrier<'a, D: Device> {
-    pub sync_before: Sync,
-    pub sync_after: Sync,
+    pub sync_before: Stage,
+    pub sync_after: Stage,
     pub access_before: Access,
     pub access_after: Access,
     pub layout_before: Layout,
