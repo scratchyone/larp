@@ -177,6 +177,10 @@ struct Config {
     /// (`play::Options::trim`).
     window: Option<u64>,
     after: Option<u64>,
+    /// `LARP_REPLAY_WINDOW=route[:<seconds>]`: the window opens at the
+    /// first present that many seconds (default 10) after a bench route's
+    /// flight starts ([`route_started`]).
+    route_delay: Option<std::time::Duration>,
     /// The frame the window opened at (0: not yet).
     opened: std::sync::atomic::AtomicU64,
 }
@@ -252,14 +256,17 @@ pub(crate) fn init() {
         // `LARP_REPLAY_WINDOW=<frame>`, or `arm`: the first present after a
         // file `<dir>/arm` appears. `LARP_REPLAY_AFTER=<frames>`: the capture
         // ends that many frames after the window (else at `last`).
-        let window = match std::env::var("LARP_REPLAY_WINDOW").ok().as_deref() {
+        let window_env = std::env::var("LARP_REPLAY_WINDOW").ok();
+        let route_delay = window_env.as_deref().and_then(route_delay);
+        let window = match window_env.as_deref() {
             Some("arm") => Some(u64::MAX),
+            _ if route_delay.is_some() => Some(u64::MAX - 1),
             Some(v) => v.parse().ok(),
             None => None,
         };
         let after = std::env::var("LARP_REPLAY_AFTER").ok().and_then(|v| v.parse().ok());
         mem::LEAN.store(std::env::var("LARP_REPLAY_LEAN").is_ok_and(|v| v == "1"), Ordering::Relaxed);
-        Some(Config { dir, last, window, after, opened: std::sync::atomic::AtomicU64::new(0) })
+        Some(Config { dir, last, window, after, route_delay, opened: std::sync::atomic::AtomicU64::new(0) })
     });
 }
 
@@ -306,7 +313,9 @@ pub(crate) fn frame_presented() {
     };
     let opens = config.is_some_and(|config| {
         config.opened.load(Ordering::Relaxed) == 0
-            && (config.window == Some(frame) || (config.window == Some(u64::MAX) && config.dir.join("arm").exists()))
+            && (config.window == Some(frame)
+                || (config.window == Some(u64::MAX) && config.dir.join("arm").exists())
+                || config.route_delay.is_some_and(route_due))
     });
     // The card's state is read here (the oracle's frame, the window's
     // pack) with the title's other submissions held ([`gate`]).
@@ -355,6 +364,30 @@ fn finish(config: &Config) {
     }
     let (pages, saved) = mem::unchanged();
     tracing::info!(bytes, frames = FRAME.load(Ordering::Relaxed), unchanged_pages = pages, unchanged_mb = saved >> 20, "replay capture: done");
+}
+
+/// `route` or `route:<seconds>`: the delay after a bench route's start.
+fn route_delay(text: &str) -> Option<std::time::Duration> {
+    let rest = text.trim().strip_prefix("route")?;
+    let seconds: f64 = match rest.strip_prefix(':') {
+        Some(s) => s.trim().parse().ok()?,
+        None if rest.is_empty() => 10.0,
+        None => return None,
+    };
+    (seconds >= 0.0 && seconds.is_finite()).then(|| std::time::Duration::from_secs_f64(seconds))
+}
+
+static ROUTE_STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// A bench route's flight starts (`larp-hle` `benchroute`, its
+/// `bench route: <name>: start` line): `LARP_REPLAY_WINDOW=route` counts
+/// from here (the first start only).
+pub fn route_started() {
+    let _ = ROUTE_STARTED.set(std::time::Instant::now());
+}
+
+fn route_due(delay: std::time::Duration) -> bool {
+    ROUTE_STARTED.get().is_some_and(|at| at.elapsed() >= delay)
 }
 
 /// `LARP_REPLAY_ORACLE`'s frames: `<first>:<end>`, or `window` (the

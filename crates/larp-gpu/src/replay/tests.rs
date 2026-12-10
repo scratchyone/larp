@@ -133,3 +133,14 @@ fn the_live_oracle_takes_a_range_or_the_window() {
     assert_eq!(super::oracle_frames("arm"), None);
     assert_eq!(super::oracle_frames("1:x"), None);
 }
+
+#[test]
+fn the_window_follows_a_route_start_after_a_delay() {
+    use std::time::Duration;
+    assert_eq!(super::route_delay("route"), Some(Duration::from_secs(10)));
+    assert_eq!(super::route_delay("route:2.5"), Some(Duration::from_millis(2500)));
+    assert_eq!(super::route_delay("route:0"), Some(Duration::ZERO));
+    assert_eq!(super::route_delay("routes"), None);
+    assert_eq!(super::route_delay("route:-1"), None);
+    assert_eq!(super::route_delay("120"), None);
+}

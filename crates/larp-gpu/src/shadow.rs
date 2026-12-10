@@ -5360,13 +5360,6 @@ impl Shadow {
     pub(crate) fn replay_seeded_on_card(&self) {
         clear_bufobj_mirror(self);
     }
-
-    /// The copy's bytes in the PC's memory, which the CPU may read and
-    /// write: a title buffer's or a window's copy there (not mapped card
-    /// memory, not a card side's staging).
-    pub(crate) fn replay_cpu(&self) -> Option<*mut u8> {
-        (!self.data.is_null() && !self.mapped && self.card.is_none() && !self.replay_card_only()).then_some(self.data)
-    }
 }
 
 #[cfg(test)]
