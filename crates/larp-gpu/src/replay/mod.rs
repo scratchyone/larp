@@ -193,6 +193,15 @@ pub(crate) fn init() {
         );
         r.raw(meta.as_bytes());
         r.finish();
+        // `LARP_REPLAY_ORACLE=<first>:<end>`: the golden oracle of those
+        // frames (as `larp replay` writes it), into `<dir>/golden`.
+        if let Some((a, b)) = std::env::var("LARP_REPLAY_ORACLE").ok().and_then(|v| {
+            let (a, b) = v.split_once(':')?;
+            Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))
+        }) && let Err(e) = bench::start(&dir.join("golden"), Some((a, b)), 0)
+        {
+            tracing::error!(%e, "replay capture: no golden oracle");
+        }
         tracing::info!(dir = %dir.display(), last, methods = methods::METHODS.len(), "replay capture: recording from here");
         Some(Config { dir, last })
     });
@@ -235,6 +244,7 @@ pub(crate) fn remapped(at: usize, len: usize) {
 /// ends.
 pub(crate) fn frame_presented() {
     let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+    bench::presented();
     let mut r = rec::Rec::event(rec::Ev::Frame);
     r.v(frame);
     r.finish();
@@ -249,6 +259,9 @@ fn finish(config: &Config) {
         return;
     }
     rec::Rec::event(rec::Ev::End).finish();
+    if let Err(e) = bench::finish() {
+        tracing::error!(%e, "replay capture: the golden oracle's files");
+    }
     let bytes = rec::close();
     if let Err(e) = std::fs::write(config.dir.join("ranges.tsv"), mem::ranges_tsv()) {
         tracing::error!(%e, "replay capture: ranges.tsv not written");
