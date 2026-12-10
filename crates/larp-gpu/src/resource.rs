@@ -449,7 +449,7 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let (_, twin) = host_side_twinned(this)?;
     #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -467,7 +467,7 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let (_, twin) = host_side_twinned(this)?;
     let twin = twin?;
     #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
@@ -1337,6 +1337,9 @@ struct Hosted {
     clear: Option<[u32; 5]>,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
+    /// For a depth texture with unordered access: its colour twin was
+    /// asked for ([`host_side_twinned`]), made or refused; not tried again.
+    twin_tried: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// Its contents come from the title's events (`crate::texevents`). Its
@@ -1713,7 +1716,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
             )
         });
-        let twin = twin_texture(&r.desc, &texture);
+        // The twin waits for its first use (`host_side_twinned`): the title
+        // gives nearly every shadow map unordered access and writes few of
+        // them as such (one run: 314 depth textures with twins, 304 MiB,
+        // four copies a frame between them).
+        let twin = if eager_twins() {
+            r.host.twin_tried.store(true, Relaxed);
+            twin_texture(&r.desc, &texture)
+        } else {
+            None
+        };
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
@@ -2250,6 +2262,34 @@ pub(crate) fn host_side(this: This) -> Option<Made> {
     hosted(this, true)
 }
 
+/// `LARP_TWINS_EAGER=1`: every depth texture with unordered access gets its
+/// colour twin with its host copy, as before twins waited for a use.
+fn eager_twins() -> bool {
+    static EAGER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EAGER.get_or_init(|| std::env::var("LARP_TWINS_EAGER").is_ok_and(|v| v == "1"))
+}
+
+/// [`host_side`], with the colour twin of a depth texture with unordered
+/// access made now if it is not yet: for every use that reaches the twin (an
+/// unordered access view, a barrier into or out of unordered access). Until
+/// then the twin holds nothing anyone reads: it is given the depth texture
+/// at each barrier into unordered access, and only what shaders write
+/// through its views goes back.
+pub(crate) fn host_side_twinned(this: This) -> Option<Made> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let made = host_side(this)?;
+    let r = resource(this);
+    if made.1.is_some() || r.desc.flags & 6 != 6 || r.host.twin_tried.load(Relaxed) {
+        return Some(made);
+    }
+    let mut lock = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((host, twin)) = lock.as_mut() else { return Some(made) };
+    if twin.is_none() && !r.host.twin_tried.swap(true, Relaxed) {
+        *twin = twin_texture(&r.desc, &host.texture);
+    }
+    lock.clone()
+}
+
 /// Whether the host wrote texture `this` by a copy or resolve
 /// ([`Hosted::host_written`]). `this` is a live resource.
 pub(crate) fn host_wrote(this: This) -> bool {
@@ -2641,6 +2681,7 @@ fn new_resource(
             // then color or depth and stencil: 5 words) or null.
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             refused: std::sync::atomic::AtomicBool::new(false),
+            twin_tried: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
