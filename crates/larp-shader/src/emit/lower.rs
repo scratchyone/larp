@@ -7230,6 +7230,19 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, old, field)
     }
 
+    /// The f32 output modifier (1 ×2, 2 ×4, 3 ÷2): a zero result scales to +0,
+    /// and a nonzero one keeps its sign through the product's rounding and flush
+    /// (RDNA2, IEEE off with f32 denormals flushed).
+    fn omod(&mut self, f: V, k: u8) -> V {
+        let c = self.cur;
+        let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
+        let kf = self.s.m.f32(factor.to_bits());
+        let r = self.s.m.bin(c, Bin::Mul, f, kf);
+        let zero = self.s.m.f32(0);
+        let is_zero = self.s.m.cmp(c, pred::OEQ, f, zero);
+        self.s.m.select(c, is_zero, zero, r)
+    }
+
     fn write_f(&mut self, inst: &Inst, f: V, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -7237,11 +7250,7 @@ impl<'a> Lower<'a> {
         let mut f = f;
         match v.omod {
             0 => {}
-            k => {
-                let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
-                let c = self.s.m.f32(factor.to_bits());
-                f = self.s.m.bin(self.cur, Bin::Mul, f, c);
-            }
+            k => f = self.omod(f, k),
         }
         if v.clamp {
             f = self.unary(7, f);
@@ -11595,9 +11604,12 @@ impl<'a> Lower<'a> {
                 let ymaj = self.s.m.cmp(c, pred::OGE, ay, ax);
                 let zero = self.s.m.f32(0);
                 let neg = |l: &mut Self, v: V| l.s.m.cmp(c, pred::OLT, v, zero);
+                // a sign flip of the raw bits: no flush, NaNs kept as they are
                 let minus = |l: &mut Self, v: V| {
-                    let z = l.s.m.f32(0x8000_0000);
-                    l.s.m.bin(c, Bin::Sub, z, v)
+                    let x = l.as_int(v);
+                    let s = l.s.m.i32(0x8000_0000);
+                    let x = l.s.m.bin(c, Bin::Xor, x, s);
+                    l.as_float(x)
                 };
                 let pick = |l: &mut Self, zv: V, yv: V, xv: V| {
                     let t = l.s.m.select(c, ymaj, yv, xv);
@@ -11634,9 +11646,12 @@ impl<'a> Lower<'a> {
                         pick(self, my, yf, my)
                     }
                     _ => {
+                        // a zero major axis gives +0
                         let t = pick(self, z, y, x);
                         let two = self.s.m.f32(2.0f32.to_bits());
-                        self.s.m.bin(c, Bin::Mul, t, two)
+                        let r = self.s.m.bin(c, Bin::Mul, t, two);
+                        let is_zero = self.s.m.cmp(c, pred::OEQ, t, zero);
+                        self.s.m.select(c, is_zero, zero, r)
                     }
                 };
                 float(self, r)
@@ -12956,11 +12971,7 @@ impl<'a> Lower<'a> {
         let float_result = |l: &mut Self, mut f: V| -> Result<(), Why> {
             match v.omod {
                 0 => {}
-                k => {
-                    let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
-                    let k = l.s.m.f32(factor.to_bits());
-                    f = l.s.m.bin(l.cur, Bin::Mul, f, k);
-                }
+                k => f = l.omod(f, k),
             }
             if v.clamp {
                 f = l.unary(7, f);
