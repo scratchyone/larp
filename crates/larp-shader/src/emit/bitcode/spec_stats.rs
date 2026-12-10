@@ -1,7 +1,10 @@
 //! Counts of a finished module for value specialisation (`emit::spec`).
 
 use super::{Attr, Cast, Const, Module, Op, Term, TypeDef, V, successors};
-use crate::emit::shader::{ROOT_CBV_SPACE, USER_DATA_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, SLOT_TABLE_CBVS};
+use crate::emit::shader::{ROOT_CBV_SPACE, USER_DATA_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+
+/// No root CBVs of table constants on this line (`b224` up on stage2-v21.3).
+const SLOT_TABLE_CBVS: u8 = 224;
 use crate::emit::spec::{Ceiling, Stats};
 
 impl Module {
@@ -34,7 +37,6 @@ impl Module {
                 }
             }
         }
-        s.peak = self.live_peak();
         s
     }
 
