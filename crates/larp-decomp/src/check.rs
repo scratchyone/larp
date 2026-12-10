@@ -156,6 +156,12 @@ pub fn interface_diff(reference: &HostShader, candidate: &HostShader) -> Result<
             if c & !r != 0 {
                 return Err(format!("SFI0 adds features {:#x}", c & !r));
             }
+            // minimum precision (0x10) and native 16-bit ops (0x400000) change how
+            // the driver computes, not just what it allows: never dropped
+            const KEEP: u64 = 0x10 | 0x40_0000;
+            if (r ^ c) & KEEP != 0 {
+                return Err(format!("SFI0 changes precision features {:#x}", (r ^ c) & KEEP));
+            }
             continue;
         }
         if da != db {
@@ -167,6 +173,23 @@ pub fn interface_diff(reference: &HostShader, candidate: &HostShader) -> Result<
         return Err("DXIL program version differs".into());
     }
     Ok(())
+}
+
+/// The output signature ids whose values other pipelines must match bit for
+/// bit, from the container's `OSG1` part (the module the checker sees is
+/// snapshotted before its signature metadata exists, HOME-3120 V1). `OSG1`
+/// rows are sorted by register, not by signature id, so when any row is a
+/// position (1), clip (2), cull (3), depth (65-67) or other written system
+/// value (64-70), every output counts as invariant (`u64::MAX`): stricter
+/// than needed, never weaker.
+pub fn invariant_output_ids(shader: &HostShader) -> Vec<u64> {
+    let Ok(c) = Container::parse(&shader.dxil) else { return vec![u64::MAX] };
+    let Some(p) = c.parts.iter().find(|p| &p.fourcc.0 == b"OSG1") else { return Vec::new() };
+    let d = p.data;
+    let u32_at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let (Some(n), Some(first)) = (u32_at(0), u32_at(4)) else { return vec![u64::MAX] };
+    let any = (0..n as usize).any(|k| matches!(u32_at(first as usize + 32 * k + 12).unwrap_or(1), 1..=3 | 64..=70));
+    if any { vec![u64::MAX] } else { Vec::new() }
 }
 
 /// Checks one candidate (layers B.1, B.3, B.4; see the module notes).
@@ -197,12 +220,18 @@ pub fn validate(e: &Evidence<'_>, policy: &Policy) -> Report {
     // Cross-pipeline invariance (DESIGN.md 4.1): positions, clip/cull
     // distances and depth must reach the driver as the very instructions the
     // reference hands it, so every other pipeline sharing them still matches.
-    if e.reference_module.invariant_slice() != e.candidate_module.invariant_slice() {
+    let ids = invariant_output_ids(e.reference);
+    if e.reference_module.invariant_slice_for(&ids) != e.candidate_module.invariant_slice_for(&ids) {
         report.verdict = Verdict::Failed("invariant slice (position/depth/clip/cull) not instruction-identical".into());
         return report;
     }
     let t = Instant::now();
     report.smt = prove_kept(e.reference_module, e.candidate_module, policy.smt_ms);
+    if let Some(Smt::Differ(model)) = report.smt.iter().find(|s| matches!(s, Smt::Differ(_))) {
+        // a counterexample in any reading fails the shader; no certificate overrides it
+        report.verdict = Verdict::Failed(format!("smt counterexample: {}", model.replace('\n', " ")));
+        return report;
+    }
     if !e.regions.is_empty() && report.smt.iter().any(|s| matches!(s, Smt::Unsupported(_) | Smt::Unknown(_))) {
         // the certificate stands in for the whole-module query, re-checked here
         let by_regions = prove_regions_kept(e.reference_module, e.candidate_module, e.regions, policy.smt_ms);
