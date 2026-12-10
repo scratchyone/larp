@@ -8946,13 +8946,11 @@ impl Host {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
         }
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
-                return Some(i);
-            }
-            let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
-            seen.push(Seen { hosted: hosted.clone(), texture });
-            Some(seen.len() - 1)
+        fn find(seen: &mut SeenTextures<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
+            seen.find_or_push(std::sync::Arc::as_ptr(hosted) as usize, || {
+                let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+                Some(Seen { hosted: hosted.clone(), texture })
+            })
         }
         // Only synchronize copy_queue behind GRAPHICS/COMPUTE if any copy/upload
         // writes into a texture that was already made visible to shaders.
@@ -8969,9 +8967,9 @@ impl Host {
         let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
             fail(format_args!("copy list is no ID3D12GraphicsCommandList7"));
         };
-        let mut seen: Vec<Seen> = Vec::new();
+        let mut seen: SeenTextures<Seen> = SeenTextures::default();
         let mut shows = Vec::new();
-        let mut buffers = Vec::new();
+        let mut buffers = UploadBuffers::default();
         let mut planner = MipCopyPlanner::default();
         // SAFETY: `list` is open on a copy allocator; live textures in COMMON
         // layout and upload buffers (retired below); Copy-queue Enhanced Global
@@ -8989,7 +8987,7 @@ impl Host {
                 for op in &ops {
                     match op {
                         Op::Upload { into, buffer, copies } => {
-                            buffers.push(buffer.clone());
+                            buffers.push(buffer);
                             let Some(i) = find(&mut seen, into) else { continue };
                             if let Some(barrier) = planner.before_upload(i) {
                                 emit_barrier(barrier);
@@ -9061,15 +9059,15 @@ impl Host {
         COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
         COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         keep_copy(number, (lease, list));
-        for s in &seen {
+        for s in seen.iter() {
             s.hosted.drained();
         }
-        for (handle, hosted) in &shows {
+        for (_, hosted) in &shows {
             hosted.set_sent(number);
-            crate::texevents::handle_sent(*handle, hosted);
-            crate::mips::sent(*handle);
         }
-        for buffer in buffers {
+        crate::texevents::handles_sent(&shows);
+        crate::mips::sent_all(shows.iter().map(|(handle, _)| *handle));
+        for buffer in buffers.take() {
             retire(buffer);
         }
         drop(seen);
@@ -9101,19 +9099,20 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        fn find(seen: &mut SeenTextures<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            if let Some(i) = seen.position(key) {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             // Tier 4 tiled residency views share one underlying ID3D12Resource;
             // deduplicate by raw COM pointer so state transitions stay exact.
-            if let Some(i) = seen.iter().position(|s| s.texture.as_raw() == texture.as_raw()) {
+            if let Some(i) = seen.by_resource(texture.as_raw() as usize) {
                 return Some(i);
             }
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
-            seen.push(Seen { hosted: hosted.clone(), texture, state });
-            Some(seen.len() - 1)
+            let resource = texture.as_raw() as usize;
+            Some(seen.push(key, Some(resource), Seen { hosted: hosted.clone(), texture, state }))
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -9127,9 +9126,9 @@ impl Host {
         };
         let coalesced = pre.is_some();
         crate::cardzones::layer(&list, !coalesced, "layer: mip handles' copies");
-        let mut seen: Vec<Seen> = Vec::new();
+        let mut seen: SeenTextures<Seen> = SeenTextures::default();
         let mut shows = Vec::new();
-        let mut buffers = Vec::new();
+        let mut buffers = UploadBuffers::default();
         let mut unmaps = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
         // upload/scratch buffers (retired below, held until then), footprints
@@ -9141,7 +9140,7 @@ impl Host {
                     match op {
                         Op::MapTiles { .. } => {}
                         Op::Upload { into, buffer, copies } => {
-                            buffers.push(buffer.clone());
+                            buffers.push(buffer);
                             let Some(i) = find(&mut seen, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
@@ -9162,7 +9161,7 @@ impl Host {
                             }
                         }
                         Op::GpuDetile { into, src_buffer, src_offset, dst_total_bytes, dispatches, copies } => {
-                            buffers.push(src_buffer.clone());
+                            buffers.push(src_buffer);
                             let Some(i) = find(&mut seen, into) else { continue };
                             let Some(scratch) = crate::gpu_detile::alloc_scratch(&self.device, *dst_total_bytes) else {
                                 tracing::warn!(bytes = *dst_total_bytes, "gpu_detile: scratch UAV allocation failed; skipping mip upload");
@@ -9171,7 +9170,7 @@ impl Host {
                             let src_va = src_buffer.GetGPUVirtualAddress() + *src_offset;
                             let dst_va = scratch.GetGPUVirtualAddress();
                             if !crate::gpu_detile::record(&list, src_va, dst_va, dispatches, *dst_total_bytes) {
-                                buffers.push(scratch);
+                                buffers.push(&scratch);
                                 continue;
                             }
                             barriers.push(transition(
@@ -9194,7 +9193,7 @@ impl Host {
                                 };
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
-                            buffers.push(scratch);
+                            buffers.push(&scratch);
                         }
                         Op::Copy { from, into, subresources } => {
                             let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
@@ -9259,19 +9258,19 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
-        for s in &seen {
+        for s in seen.iter() {
             s.hosted.drained();
         }
-        for (handle, hosted) in &shows {
+        for (_, hosted) in &shows {
             hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
         }
+        // One exchanged with no drain's copies behind it waited behind
+        // the handle's entry: it is the entry from here on, before the
+        // handle's slots are made again below.
+        crate::texevents::handles_sent(&shows);
+        // A loaded handle's upload is on the queue ahead of anything
+        // sent from here on (`crate::mips::level_image`).
+        crate::mips::sent_all(shows.iter().map(|(handle, _)| *handle));
         for (tiled, keep_from) in unmaps {
             tiled.schedule_unmap_finer_than(keep_from, number.saturating_add(1));
         }
@@ -9280,7 +9279,7 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
-        for buffer in buffers {
+        for buffer in buffers.take() {
             retire(buffer);
         }
         drop(seen);
@@ -19114,16 +19113,123 @@ pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
     upper.contains("RTX 50")
 }
 
+/// The textures a mip drain (`Host::mips_send`) has looked up, in the order
+/// first seen, found again by identity (an `Arc<Hosted>`'s address, and on
+/// the graphics path also the texture's COM pointer) with one hash lookup:
+/// a drain of N ops no longer scans every texture seen so far for each op,
+/// which was O(N²) on the submitting thread when thousands of streamed mips
+/// land in one drain.
+struct SeenTextures<T> {
+    items: Vec<T>,
+    by_key: FastMap<usize, usize>,
+    by_resource: FastMap<usize, usize>,
+}
+
+impl<T> Default for SeenTextures<T> {
+    fn default() -> Self {
+        SeenTextures { items: Vec::new(), by_key: FastMap::default(), by_resource: FastMap::default() }
+    }
+}
+
+impl<T> SeenTextures<T> {
+    fn position(&self, key: usize) -> Option<usize> {
+        self.by_key.get(&key).copied()
+    }
+
+    fn by_resource(&self, resource: usize) -> Option<usize> {
+        self.by_resource.get(&resource).copied()
+    }
+
+    /// Adds `item` under `key` (and `resource`, the first to name it keeps
+    /// it); its index.
+    fn push(&mut self, key: usize, resource: Option<usize>, item: T) -> usize {
+        let i = self.items.len();
+        self.items.push(item);
+        self.by_key.insert(key, i);
+        if let Some(resource) = resource {
+            self.by_resource.entry(resource).or_insert(i);
+        }
+        i
+    }
+
+    /// The index under `key`, or `make`'s item added under it (`None`, and
+    /// nothing remembered, if `make` has none).
+    fn find_or_push(&mut self, key: usize, make: impl FnOnce() -> Option<T>) -> Option<usize> {
+        if let Some(i) = self.position(key) {
+            return Some(i);
+        }
+        Some(self.push(key, None, make()?))
+    }
+}
+
+impl<T> std::ops::Deref for SeenTextures<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.items
+    }
+}
+
+impl<T> std::ops::DerefMut for SeenTextures<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.items
+    }
+}
+
+/// Objects a drain holds until its submission finishes, each once: the
+/// streamed mips' uploads are mostly cut from one 32 MiB arena
+/// (`crate::texevents::upload_memory`), so a drain of thousands of uploads
+/// names a handful of buffers. One reference and one [`retire`] (a lock
+/// and a box) per buffer instead of per upload.
+struct Distinct<T> {
+    items: Vec<T>,
+    keys: FastSet<usize>,
+}
+
+impl<T> Default for Distinct<T> {
+    fn default() -> Self {
+        Distinct { items: Vec::new(), keys: FastSet::default() }
+    }
+}
+
+impl<T> Distinct<T> {
+    fn insert_with(&mut self, key: usize, make: impl FnOnce() -> T) {
+        if self.keys.insert(key) {
+            self.items.push(make());
+        }
+    }
+
+    fn take(self) -> Vec<T> {
+        self.items
+    }
+}
+
+type UploadBuffers = Distinct<ID3D12Resource>;
+
+impl UploadBuffers {
+    fn push(&mut self, buffer: &ID3D12Resource) {
+        self.insert_with(buffer.as_raw() as usize, || buffer.clone());
+    }
+}
+
 /// Tracks per-texture access (`Source` / `Dest`) inside a single Copy-queue
 /// mip upload command list (`Host::mips_send_copy_queue`), emitting minimal
 /// Copy-queue-legal Enhanced Global Barriers (`SYNC_COPY -> SYNC_COPY`) only
 /// on intra-batch RAW, WAW, or WAR hazards while every texture remains in
 /// `D3D12_BARRIER_LAYOUT_COMMON` with zero layout transitions.
+///
+/// Each barrier starts a new epoch instead of clearing every texture's
+/// bits, and the access mask since the last barrier is kept as it grows:
+/// a drain of N uploads with B hazards costs O(N + B), not O(N × B).
 #[derive(Default)]
 struct MipCopyPlanner {
-    /// Per-texture index access bitmask since the last barrier:
-    /// bit 0 = `COPY_SOURCE`, bit 1 = `COPY_DEST`.
-    access: Vec<u8>,
+    /// Per-texture index (epoch of its bits, access bitmask in that
+    /// epoch): bit 0 = `COPY_SOURCE`, bit 1 = `COPY_DEST`.
+    access: Vec<(u32, u8)>,
+    /// The epoch since the last barrier; bits of an older one are clear.
+    epoch: u32,
+    /// The OR of every texture's access since the last barrier, as
+    /// `crate::barriers` access bits.
+    pending: u32,
 }
 
 impl MipCopyPlanner {
@@ -19131,35 +19237,37 @@ impl MipCopyPlanner {
     const DST: u8 = 2;
 
     fn get(&self, idx: usize) -> u8 {
-        self.access.get(idx).copied().unwrap_or(0)
+        self.access.get(idx).filter(|(epoch, _)| *epoch == self.epoch).map_or(0, |&(_, bits)| bits)
     }
 
     fn set(&mut self, idx: usize, bit: u8) {
         if idx >= self.access.len() {
-            self.access.resize(idx + 1, 0);
+            self.access.resize(idx + 1, (0, 0));
         }
-        self.access[idx] |= bit;
+        let entry = &mut self.access[idx];
+        if entry.0 != self.epoch {
+            *entry = (self.epoch, 0);
+        }
+        entry.1 |= bit;
+        self.pending |= if bit & Self::SRC != 0 { crate::barriers::ACCESS_COPY_SOURCE } else { 0 }
+            | if bit & Self::DST != 0 { crate::barriers::ACCESS_COPY_DEST } else { 0 };
     }
 
-    fn pending_access(&self) -> u32 {
-        let mut mask = 0u32;
-        for &a in &self.access {
-            if a & Self::SRC != 0 {
-                mask |= crate::barriers::ACCESS_COPY_SOURCE;
-            }
-            if a & Self::DST != 0 {
-                mask |= crate::barriers::ACCESS_COPY_DEST;
-            }
+    /// The access since the last barrier, which ends here.
+    fn barrier(&mut self) -> u32 {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            // Wrapped: no stale entry may read as current.
+            self.access.fill((u32::MAX, 0));
         }
-        mask
+        std::mem::take(&mut self.pending)
     }
 
     /// Returns a Copy-queue Enhanced Global Barrier if uploading into `dst`
     /// hazards with an earlier read or write of `dst` in the same copy list.
     fn before_upload(&mut self, dst: usize) -> Option<D3D12_GLOBAL_BARRIER> {
         let barrier = if self.get(dst) != 0 {
-            let before = self.pending_access();
-            self.access.fill(0);
+            let before = self.barrier();
             Some(crate::barriers::copy_queue_barrier(
                 before,
                 crate::barriers::ACCESS_COPY_DEST,
@@ -19177,8 +19285,7 @@ impl MipCopyPlanner {
         let raw = self.get(src) & Self::DST != 0;
         let dst_hazard = self.get(dst) != 0;
         let barrier = if raw || dst_hazard {
-            let before = self.pending_access();
-            self.access.fill(0);
+            let before = self.barrier();
             Some(crate::barriers::copy_queue_barrier(
                 before,
                 crate::barriers::ACCESS_COPY_SOURCE | crate::barriers::ACCESS_COPY_DEST,
@@ -19227,6 +19334,190 @@ mod mip_copy_planner_tests {
         assert_eq!(b.SyncAfter.0 as u32, SYNC_COPY);
         assert_eq!(b.AccessBefore.0 as u32, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST);
         assert_eq!(b.AccessAfter.0 as u32, ACCESS_COPY_DEST);
+    }
+
+    /// The planner as it was (clears every texture's bits and ORs them all
+    /// at each barrier), for equivalence and timing.
+    #[derive(Default)]
+    struct ScanPlanner(Vec<u8>);
+
+    impl ScanPlanner {
+        fn pending(&self) -> u32 {
+            self.0.iter().fold(0, |m, &a| {
+                m | if a & 1 != 0 { ACCESS_COPY_SOURCE } else { 0 } | if a & 2 != 0 { ACCESS_COPY_DEST } else { 0 }
+            })
+        }
+        fn set(&mut self, i: usize, bit: u8) {
+            if i >= self.0.len() {
+                self.0.resize(i + 1, 0);
+            }
+            self.0[i] |= bit;
+        }
+        fn upload(&mut self, dst: usize) -> Option<(u32, u32)> {
+            let b = (self.0.get(dst).copied().unwrap_or(0) != 0).then(|| {
+                let before = self.pending();
+                self.0.fill(0);
+                (before, ACCESS_COPY_DEST)
+            });
+            self.set(dst, 1 << 1);
+            b
+        }
+        fn copy(&mut self, src: usize, dst: usize) -> Option<(u32, u32)> {
+            let raw = self.0.get(src).copied().unwrap_or(0) & 2 != 0;
+            let b = (raw || self.0.get(dst).copied().unwrap_or(0) != 0).then(|| {
+                let before = self.pending();
+                self.0.fill(0);
+                (before, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST)
+            });
+            self.set(src, 1);
+            self.set(dst, 2);
+            b
+        }
+    }
+
+    fn access(b: Option<D3D12_GLOBAL_BARRIER>) -> Option<(u32, u32)> {
+        b.map(|b| (b.AccessBefore.0 as u32, b.AccessAfter.0 as u32))
+    }
+
+    /// A streaming drain's op mix: mostly uploads, some into a texture an
+    /// earlier read of the drain already filled, some inherited-level copies.
+    fn drain_ops(n: usize, textures: usize, seed: u32) -> Vec<(bool, usize, usize)> {
+        let mut rng = seed;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng as usize
+        };
+        (0..n).map(|_| (next() % 8 == 0, next() % textures, next() % textures)).collect()
+    }
+
+    #[test]
+    fn epoch_planner_matches_clearing_planner_on_streaming_drains() {
+        for (n, textures, seed) in [(64, 8, 1), (500, 200, 2), (2000, 1500, 3), (3000, 3000, 4), (400, 3, 5)] {
+            let (mut new, mut old) = (MipCopyPlanner::default(), ScanPlanner::default());
+            let mut barriers = 0;
+            for (copy, a, b) in drain_ops(n, textures, seed) {
+                let (got, want) = if copy && a != b {
+                    (access(new.before_copy(a, b)), old.copy(a, b))
+                } else {
+                    (access(new.before_upload(a)), old.upload(a))
+                };
+                assert_eq!(got, want, "n={n} textures={textures}");
+                barriers += usize::from(want.is_some());
+            }
+            assert!(barriers > 0);
+        }
+    }
+
+    #[test]
+    fn epoch_planner_starts_each_epoch_clear_after_wrapping() {
+        let mut p = MipCopyPlanner { epoch: u32::MAX, ..Default::default() };
+        assert!(p.before_upload(0).is_none());
+        assert!(p.before_upload(1).is_none());
+        // The barrier wraps the epoch to 0: neither texture's bits survive.
+        assert!(p.before_upload(0).is_some());
+        assert_eq!(p.epoch, 0);
+        assert!(p.before_upload(1).is_none());
+        assert!(p.before_upload(2).is_none());
+    }
+
+    #[test]
+    fn seen_textures_find_each_texture_once_and_alias_shared_resources() {
+        let mut seen: SeenTextures<u32> = SeenTextures::default();
+        let mut made = 0;
+        for key in [7usize, 9, 7, 11, 9, 7] {
+            seen.find_or_push(key, || {
+                made += 1;
+                Some(key as u32)
+            });
+        }
+        assert_eq!(made, 3);
+        assert_eq!(&*seen, &[7, 9, 11]);
+        assert_eq!(seen.find_or_push(13, || None), None);
+        assert_eq!(seen.position(13), None);
+        // A second view of one resource keeps the first's index.
+        let i = seen.push(21, Some(0xAB), 21);
+        assert_eq!(seen.by_resource(0xAB), Some(i));
+        seen.push(22, Some(0xAB), 22);
+        assert_eq!(seen.by_resource(0xAB), Some(i));
+        seen[0] = 70;
+        assert_eq!(seen[seen.position(7).unwrap()], 70);
+    }
+
+    #[test]
+    fn distinct_keeps_the_first_of_each_key_in_order() {
+        let mut d: Distinct<&str> = Distinct::default();
+        for (key, item) in [(1, "arena a"), (1, "arena a again"), (2, "own"), (1, "a"), (3, "arena b")] {
+            d.insert_with(key, || item);
+        }
+        assert_eq!(d.take(), ["arena a", "own", "arena b"]);
+    }
+
+    /// `cargo xwin test -p larp-gpu --lib mip_drain_bookkeeping_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore = "single-thread CPU timing, no title or GPU"]
+    fn mip_drain_bookkeeping_timing() {
+        use std::hint::black_box;
+        use std::sync::Arc;
+        use std::time::Instant;
+        for (n, textures) in [(256, 200), (1024, 800), (4096, 3000), (8192, 6000)] {
+            let hosted: Vec<Arc<u64>> = (0..textures as u64).map(Arc::new).collect();
+            let ops = drain_ops(n, textures, 0x5eed);
+            let best = |f: &dyn Fn() -> usize| {
+                (0..5)
+                    .map(|_| {
+                        let t = Instant::now();
+                        black_box(f());
+                        t.elapsed().as_secs_f64() * 1e3
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            let before = best(&|| {
+                let mut seen: Vec<Arc<u64>> = Vec::new();
+                let mut planner = ScanPlanner::default();
+                let mut buffers = Vec::new();
+                let mut barriers = 0;
+                for &(copy, a, b) in &ops {
+                    let mut find = |h: &Arc<u64>| match seen.iter().position(|s| Arc::ptr_eq(s, h)) {
+                        Some(i) => i,
+                        None => {
+                            seen.push(h.clone());
+                            seen.len() - 1
+                        }
+                    };
+                    let i = find(&hosted[a]);
+                    buffers.push(hosted[0].clone());
+                    barriers += usize::from(if copy {
+                        let j = find(&hosted[b]);
+                        i != j && planner.copy(i, j).is_some()
+                    } else {
+                        planner.upload(i).is_some()
+                    });
+                }
+                barriers + buffers.len()
+            });
+            let after = best(&|| {
+                let mut seen: SeenTextures<Arc<u64>> = SeenTextures::default();
+                let mut planner = MipCopyPlanner::default();
+                let mut buffers: Distinct<Arc<u64>> = Distinct::default();
+                let mut barriers = 0;
+                for &(copy, a, b) in &ops {
+                    let mut find =
+                        |h: &Arc<u64>| seen.find_or_push(Arc::as_ptr(h) as usize, || Some(h.clone())).unwrap();
+                    let i = find(&hosted[a]);
+                    buffers.insert_with(Arc::as_ptr(&hosted[0]) as usize, || hosted[0].clone());
+                    barriers += usize::from(if copy {
+                        let j = find(&hosted[b]);
+                        i != j && planner.before_copy(i, j).is_some()
+                    } else {
+                        planner.before_upload(i).is_some()
+                    });
+                }
+                barriers + buffers.take().len()
+            });
+            println!("mip drain ops={n} textures={textures} before_ms={before:.3} after_ms={after:.3} speedup={:.1}x", before / after);
+        }
     }
 
     #[test]
