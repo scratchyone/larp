@@ -9289,6 +9289,20 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        // A table's constant view read at offsets the code fixes, with the values one
+        // execution saw ([`super::spec`]).
+        if let Some(base) = constant
+            && super::spec::on()
+            && let Some(place) = self.table_place(src)
+            && let Some(words) =
+                (0..count).map(|j| super::spec::value(place, base + 4 * j)).collect::<Option<Vec<u32>>>()
+        {
+            for (j, w) in words.into_iter().enumerate() {
+                let x = self.s.m.i32(w);
+                self.write(inst, Reg::S(code + j as u8), x, None);
+            }
+            return Ok(());
+        }
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
