@@ -818,6 +818,13 @@ pub struct Structured {
 }
 
 impl Structured {
+    /// The lane boolean of a mask read as (low, high) dwords (`None` high: wave32 or a
+    /// low dword alone), for larp-decomp.
+    #[cfg(feature = "decomp")]
+    pub fn mask_of(&self, low: Value, high: Option<Value>) -> Option<Bool> {
+        self.mask_bits(low, high)
+    }
+
     pub(crate) fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
         match high {
             Some(high) => self.paired_masks.get(&(low, high)),

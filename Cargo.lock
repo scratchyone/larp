@@ -239,6 +239,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-decomp"
+version = "0.1.0"
+dependencies = [
+ "larp-shader",
+]
+
+[[package]]
 name = "larp-formats"
 version = "0.1.0"
 
@@ -269,7 +276,6 @@ dependencies = [
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
- "mimalloc",
  "tracing",
  "windows",
  "windows-sys",
