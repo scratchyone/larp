@@ -912,6 +912,9 @@ pub struct Caps {
     /// Granule of sparse binding (queried, never assumed).
     pub sparse_granule: u64,
     pub sparse_buffers: bool,
+    /// Unbound sparse buffer pages read zero and drop writes (Vulkan
+    /// residencyNonResidentStrict, D3D12 tiled resources tier 2).
+    pub sparse_unbound_zero: bool,
     pub mesh_shaders: bool,
     pub shader_objects: bool,
     pub subgroup_sizes: (u32, u32),
