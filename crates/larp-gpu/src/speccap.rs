@@ -21,7 +21,7 @@
 //! Folder (`LARP_SPECCAP_DIR`, else `speccap-<unix seconds>` in the data
 //! folder):
 //! - `execs.tsv`: one line per execution, in submission order within a list
-//!   (see the header line and [`exec_line`]).
+//!   (see its header line).
 //! - `blobs.bin` + `blobs.tsv`: every distinct byte string once (hash,
 //!   offset, length).
 //! - `card.tsv`: the sampled executions' card bytes per view.
