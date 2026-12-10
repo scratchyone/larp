@@ -44,10 +44,17 @@ pub(crate) fn opt_async_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     opt_copy_batch()
         && *ON.get_or_init(|| {
-            let on = larp_core::switch::on("LARP_OPT_ASYNC_COPY");
+            let on = async_copy_said(std::env::var_os("LARP_OPT_ASYNC_COPY").as_deref());
             tracing::info!(on, "perf: copy-queue batch sent from its own thread (LARP_OPT_ASYNC_COPY)");
             on
         })
+}
+
+/// `LARP_OPT_ASYNC_COPY`'s value read with the shared switch words
+/// (`larp_core::switch`): `1`/`on`/`true`/`yes` on, unset or
+/// `0`/`off`/`false`/`no` off.
+fn async_copy_said(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::value_on("LARP_OPT_ASYNC_COPY", value)
 }
 
 #[inline]
@@ -269,6 +276,19 @@ pub(crate) fn opt_merge_groups() -> bool {
 mod tests {
     use super::{flag_on, flag_on_default_off};
     use std::ffi::OsStr;
+
+    /// `LARP_OPT_ASYNC_COPY` reads the shared switch words: `off`/`false`/`no` are off,
+    /// `true`/`yes`/`on`/`1` on, unset off (HOME-3118).
+    #[test]
+    fn async_copy_reads_the_shared_switch_words() {
+        for off in ["0", "off", "OFF", "false", "no", " 0 ", ""] {
+            assert!(!super::async_copy_said(Some(OsStr::new(off))), "{off:?} should read off");
+        }
+        for on in ["1", "on", "true", "TRUE", "yes", " 1 "] {
+            assert!(super::async_copy_said(Some(OsStr::new(on))), "{on:?} should read on");
+        }
+        assert!(!super::async_copy_said(None), "unset is off");
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {

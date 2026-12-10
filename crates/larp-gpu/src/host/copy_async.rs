@@ -152,13 +152,19 @@ pub(super) fn drain() {
 /// would otherwise stay pending, and the next [`drain`] (under the
 /// submission lock) would wait for it forever.
 fn send_or_fail(job: Job) {
+    send_catching(job, send, |what| super::fail(format_args!("the copy sender panicked sending a batch ({what})")));
+}
+
+/// Sends `job` with `send`; a panic in it is caught and handed, as text, to
+/// `failed` (which ends the process in [`send_or_fail`]).
+fn send_catching<J>(job: J, send: impl FnOnce(J), failed: impl FnOnce(String)) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| send(job))) {
         let what = panic
             .downcast_ref::<&str>()
             .map(|s| (*s).to_owned())
             .or_else(|| panic.downcast_ref::<String>().cloned())
             .unwrap_or_default();
-        super::fail(format_args!("the copy sender panicked sending a batch ({what})"));
+        failed(what);
     }
 }
 

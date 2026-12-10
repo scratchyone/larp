@@ -2,7 +2,7 @@
 //! are sent in and the copy fence values they signal, and what [`drain`]
 //! waits for.
 
-use super::Sender;
+use super::{Sender, send_catching};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -135,4 +135,24 @@ fn copy_sender_drain_covers_batches_from_several_threads() {
     s.drain(|| ());
     assert_eq!(fence.signalled.load(Ordering::Acquire), 1_000);
     assert_eq!(fence.order.lock().unwrap().len(), 1_000);
+}
+
+/// A panic while sending a batch reaches the failure (which ends the
+/// process) with its text, instead of killing only the sender thread and
+/// leaving the batch pending for a `drain` that would never return.
+#[test]
+fn copy_sender_panic_reaches_the_failure_with_its_text() {
+    let failed = Mutex::new(None);
+    send_catching(7u64, |_| panic!("batch {} lost", 7), |what| *failed.lock().unwrap() = Some(what));
+    assert_eq!(failed.lock().unwrap().as_deref(), Some("batch 7 lost"));
+
+    let failed = Mutex::new(None);
+    send_catching(1u64, |_| std::panic::panic_any("plain"), |what| *failed.lock().unwrap() = Some(what));
+    assert_eq!(failed.lock().unwrap().as_deref(), Some("plain"));
+
+    let called = AtomicBool::new(false);
+    let sent = AtomicU64::new(0);
+    send_catching(3u64, |v| sent.store(v, Ordering::Relaxed), |_| called.store(true, Ordering::Relaxed));
+    assert_eq!(sent.load(Ordering::Relaxed), 3);
+    assert!(!called.load(Ordering::Relaxed), "a batch sent without a panic is no failure");
 }
