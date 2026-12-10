@@ -487,44 +487,158 @@ pub fn branch_facts(br: &mut Bridge<'_>) -> usize {
         facts[b] = f;
     }
     let mut count = 0;
+    // facts in, and i1 and/or/xor/select with a constant operand folded (alias), in reverse
+    // post-order so an alias is known before its uses
+    let mut alias: HashMap<u32, Val> = HashMap::new();
+    let konst = |v: Val| is_true(v).or_else(|| if v == kt { Some(true) } else if v == kf { Some(false) } else { None });
     for &b in &rpo {
-        if facts[b].is_empty() && blocks[b].phis.is_empty() {
-            continue;
-        }
-        let fb = &facts[b];
-        for &i in &blocks[b].body {
-            let sub = |v: &mut Val, count: &mut usize| {
-                if let Val::Inst(x) = *v
-                    && let Some(&k) = fb.get(&x)
-                {
-                    *v = if k { kt } else { kf };
-                    *count += 1;
+        let fb = facts[b].clone();
+        let resolve = |v: Val, alias: &HashMap<u32, Val>, fb: &HashMap<u32, bool>, count: &mut usize| -> Val {
+            let mut v = v;
+            while let Val::Inst(x) = v {
+                if let Some(&a) = alias.get(&x) {
+                    v = a;
+                } else {
+                    break;
                 }
-            };
-            match &mut insts[i as usize].op {
-                OpDef::Bin(c, a, b2) if *c == 10 || *c == 11 || *c == 12 => {
-                    sub(a, &mut count);
-                    sub(b2, &mut count);
-                }
-                OpDef::Select(c, _, _) => sub(c, &mut count),
-                _ => {}
             }
-        }
+            if let Val::Inst(x) = v
+                && let Some(&k) = fb.get(&x)
+            {
+                *count += 1;
+                return if k { kt } else { kf };
+            }
+            v
+        };
         for &ph in &blocks[b].phis {
             if let OpDef::Phi(xs) = &mut insts[ph as usize].op {
                 for (v, from) in xs.iter_mut() {
-                    if let Val::Inst(x) = *v
-                        && let Some(&k) = facts.get(*from).and_then(|f| f.get(&x))
-                    {
-                        *v = if k { kt } else { kf };
-                        count += 1;
+                    let ff = facts.get(*from).cloned().unwrap_or_default();
+                    *v = resolve(*v, &alias, &ff, &mut count);
+                }
+            }
+        }
+        for &i in &blocks[b].body {
+            let ty = insts[i as usize].ty;
+            let mut op = insts[i as usize].op.clone();
+            let use_facts = ty == i1 || matches!(op, OpDef::Select(..));
+            let empty = HashMap::new();
+            let ff = if use_facts { &fb } else { &empty };
+            match &mut op {
+                OpDef::Bin(_, a, c) | OpDef::Cmp(_, a, c) | OpDef::Store(a, c) | OpDef::AtomicRmw(_, a, c) => {
+                    *a = resolve(*a, &alias, ff, &mut count);
+                    *c = resolve(*c, &alias, ff, &mut count);
+                }
+                OpDef::Cast(_, a) | OpDef::Extract(a, _) | OpDef::Load(a) => *a = resolve(*a, &alias, &empty, &mut count),
+                OpDef::Select(c, a, d) => {
+                    *c = resolve(*c, &alias, &fb, &mut count);
+                    *a = resolve(*a, &alias, &empty, &mut count);
+                    *d = resolve(*d, &alias, &empty, &mut count);
+                }
+                OpDef::CmpXchg(a, c, d) => {
+                    *a = resolve(*a, &alias, &empty, &mut count);
+                    *c = resolve(*c, &alias, &empty, &mut count);
+                    *d = resolve(*d, &alias, &empty, &mut count);
+                }
+                OpDef::Call(_, xs) => xs.iter_mut().for_each(|x| *x = resolve(*x, &alias, &empty, &mut count)),
+                OpDef::Gep(_, a, xs) => {
+                    *a = resolve(*a, &alias, &empty, &mut count);
+                    xs.iter_mut().for_each(|x| *x = resolve(*x, &alias, &empty, &mut count));
+                }
+                OpDef::Phi(_) => {}
+            }
+            let folded = match op {
+                OpDef::Bin(code @ (10 | 11 | 12), a, c) if ty == i1 => match (code, konst(a), konst(c)) {
+                    (10, Some(true), _) => Some(c),
+                    (10, _, Some(true)) => Some(a),
+                    (10, Some(false), _) | (10, _, Some(false)) => Some(kf),
+                    (11, Some(false), _) => Some(c),
+                    (11, _, Some(false)) => Some(a),
+                    (11, Some(true), _) | (11, _, Some(true)) => Some(kt),
+                    (12, Some(false), _) => Some(c),
+                    (12, _, Some(false)) => Some(a),
+                    (12, Some(true), Some(true)) => Some(kf),
+                    _ => None,
+                },
+                OpDef::Select(c, a, d) => match konst(c) {
+                    Some(true) => Some(a),
+                    Some(false) => Some(d),
+                    None if a == d => Some(a),
+                    None => None,
+                },
+                _ => None,
+            };
+            if let Some(v) = folded {
+                alias.insert(i, v);
+            }
+            insts[i as usize].op = op;
+        }
+    }
+    // phis read values defined anywhere: resolve aliases once more; terminators too
+    let mut blocks = blocks;
+    for b in 0..n {
+        for &ph in &blocks[b].phis.clone() {
+            if let OpDef::Phi(xs) = &mut insts[ph as usize].op {
+                for (v, _) in xs.iter_mut() {
+                    while let Val::Inst(x) = *v {
+                        match alias.get(&x) {
+                            Some(&a) => *v = a,
+                            None => break,
+                        }
                     }
                 }
             }
         }
+        if let Some(TermDef::CondBr(c, t, e)) = blocks[b].term {
+            let mut c = c;
+            while let Val::Inst(x) = c {
+                match alias.get(&x) {
+                    Some(&a) => c = a,
+                    None => break,
+                }
+            }
+            blocks[b].term = Some(TermDef::CondBr(c, t, e));
+        }
     }
+    if count == 0 && alias.is_empty() {
+        return 0;
+    }
+    dce(&mut insts, &mut blocks);
+    count += alias.len();
     if count > 0 {
         br.replace_code(insts, blocks);
     }
     count
+}
+
+/// Removes instructions without uses and without effects (arithmetic, compares, casts,
+/// selects, parts of results, phis; calls only to functions marked readnone).
+fn dce(insts: &mut [InstDef], blocks: &mut [BlockDef]) {
+    let _ = insts;
+    loop {
+        let mut used = vec![false; insts.len()];
+        for bd in blocks.iter() {
+            for &i in bd.phis.iter().chain(&bd.body) {
+                operands(&insts[i as usize].op, |v| {
+                    if let Val::Inst(x) = v {
+                        used[x as usize] = true;
+                    }
+                });
+            }
+            if let Some(TermDef::CondBr(Val::Inst(x), ..)) = bd.term {
+                used[x as usize] = true;
+            }
+        }
+        let pure = |i: u32| matches!(insts[i as usize].op, OpDef::Bin(c, ..) if !(3..=6).contains(&c)) || matches!(insts[i as usize].op, OpDef::Cast(..) | OpDef::Cmp(..) | OpDef::Select(..) | OpDef::Extract(..) | OpDef::Phi(_));
+        let mut gone = 0;
+        for bd in blocks.iter_mut() {
+            let before = bd.phis.len() + bd.body.len();
+            bd.phis.retain(|&i| used[i as usize] || !pure(i));
+            bd.body.retain(|&i| used[i as usize] || !pure(i));
+            gone += before - bd.phis.len() - bd.body.len();
+        }
+        if gone == 0 {
+            return;
+        }
+    }
 }

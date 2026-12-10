@@ -169,6 +169,9 @@ impl Hook for EmitHook {
         // T3c: again on the cleaned-up body (the clean-up folds discard conditions to
         // constants and empties blocks).
         if matches!(self.out.borrow().as_ref(), Some(Ok(_))) {
+            if std::env::var_os("SHRINK_NO_FACTS").is_none() {
+                crate::shrink::branch_facts(br);
+            }
             crate::shrink::cfg(br);
         }
         *self.final_insts.borrow_mut() = br.reached_insts();
