@@ -15,6 +15,7 @@ use larp_shader::{ResourceType, RootType, UsedResource};
 
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::View;
+use crate::gpuprof::export::{Work, group_threads};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -6067,6 +6068,7 @@ impl State {
             );
             self.invalidate_vrs_image();
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            crate::cardzones::work(list, || Work::dispatch([x, y, z], group_threads(p)));
             return;
         }
         self.flush_batch(list, Why::Unbatched);
@@ -6116,6 +6118,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        crate::cardzones::work(list, || Work::dispatch([x, y, z], group_threads(p)));
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -7001,6 +7004,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::cardzones::work(list, || Work::mesh([x, 1, 1]));
             true
         } else {
             false
@@ -9015,6 +9019,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::cardzones::work(list, || Work::draw(count, instances, false));
         }
         self.queried(list, ran);
         if !ran {
@@ -9322,6 +9327,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::cardzones::work(list, || Work::draw(indices, instances, true));
         }
         self.queried(list, ran);
         if !ran {
@@ -9621,6 +9627,7 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        crate::cardzones::work(list, || Work::indirect(max));
         Prepare::Ready
     }
 }

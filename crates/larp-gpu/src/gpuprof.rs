@@ -29,6 +29,7 @@
 //! Off, a mark reads [`active`] once (behind `crate::cardzones`' own
 //! check) and a present reads one flag ([`frame`]).
 
+pub(crate) mod export;
 pub(crate) mod provenance;
 pub(crate) mod report;
 pub(crate) mod retro;
@@ -116,13 +117,22 @@ pub fn title_slept(us: u64) {
 /// Asks for the next frame to be captured (the key). Ignored while a
 /// capture is still being read back.
 pub fn arm() {
+    arm_as(export::Trigger::now(export::Source::Key, None));
+}
+
+/// [`arm`] by `trigger`: whether the arm was taken.
+pub(crate) fn arm_as(trigger: export::Trigger) -> bool {
+    let source = trigger.source.label();
     if ACTIVE.load(Relaxed) || ARMED.swap(true, Relaxed) {
-        tracing::info!("gpu_profile: a capture is still being read back; key ignored");
-        return;
+        tracing::info!(source, "gpu_profile: a capture is still being read back; arm ignored");
+        return false;
     }
+    let (qpc, label) = (trigger.qpc, trigger.label.clone().unwrap_or_default());
+    lock().trigger = Some(trigger);
     WAKE.store(true, Relaxed);
-    tracing::info!("gpu_profile: armed for next frame");
+    tracing::info!(source, qpc, label = %label, "gpu_profile: armed for next frame");
     toast("gpu_profile: armed for next frame");
+    true
 }
 
 // ----------------------------------------------------------------------------
@@ -486,6 +496,10 @@ struct State {
     retro: Option<retro::Snapshot>,
     /// `crate::host::now_us` when the captured frame began and ended.
     recorded_us: (u64, u64),
+    /// What armed the next capture.
+    trigger: Option<export::Trigger>,
+    /// The capture's clocks and trigger, for its JSON.
+    taken: Option<export::Taken>,
 }
 
 // SAFETY: the COM objects are free-threaded.
@@ -501,6 +515,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     toast: None,
     retro: None,
     recorded_us: (0, 0),
+    trigger: None,
+    taken: None,
 });
 
 fn lock() -> std::sync::MutexGuard<'static, State> {
@@ -552,6 +568,7 @@ fn turn(frame: u64) {
             (state.phase, state.frame, state.presents) = (Phase::Recording, frame, 0);
             let now = crate::host::now_us();
             state.recorded_us = (now, now);
+            state.taken = Some(export::Taken::start(state.trigger.take()));
             ACTIVE.store(true, Relaxed);
             RECORDING.store(true, Relaxed);
         }
@@ -568,9 +585,11 @@ fn turn(frame: u64) {
                 ACTIVE.store(false, Relaxed);
                 state.phase = Phase::Idle;
                 let capture = finish(&mut state, open);
+                let mut taken = state.taken.take().unwrap_or_default();
+                taken.finish();
                 std::thread::Builder::new()
                     .name("larp gpu_profile".into())
-                    .spawn(move || write(&capture))
+                    .spawn(move || write(&capture, &taken))
                     .ok();
             }
         }
@@ -630,6 +649,12 @@ fn finish(state: &mut State, open: u64) -> report::Capture {
     }
 }
 
+/// About once a second, at a present: the arms that need no key
+/// ([`export::second`]).
+pub(crate) fn second(now: Instant) {
+    export::second(now, folder);
+}
+
 /// The folder `last.log` is in: `logs` beside larp's folder or in it, else
 /// `LARP_DATA_DIR`'s `logs` or the folder itself, else the working folder.
 fn folder() -> PathBuf {
@@ -653,7 +678,7 @@ fn folder() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn write(capture: &report::Capture) {
+fn write(capture: &report::Capture, taken: &export::Taken) {
     let text = report::render(capture);
     for line in text.lines() {
         tracing::info!("{line}");
@@ -663,6 +688,7 @@ fn write(capture: &report::Capture) {
         Ok(()) => tracing::info!(path = %path.display(), "gpu_profile: written"),
         Err(e) => tracing::warn!(path = %path.display(), error = %e, "gpu_profile: not written"),
     }
+    export::write(&folder(), capture, taken);
     let s = report::sum(capture);
     let valid = provenance::Summary::of(capture).valid();
     toast(&format!(
