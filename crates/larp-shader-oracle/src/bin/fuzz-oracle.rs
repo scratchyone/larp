@@ -51,7 +51,7 @@ fn program(name: &str, dir: &Path, container: &Path, cfg: &oracle::Config) -> Ve
             }
         }
         std::fs::write(dir.join("oracle-unsupported"), format!("oracle-unsupported: {why}\n")).unwrap();
-        lines.push(format!("{name}\t-\tunsupported\t0\t0\t{}", why.replace(['\t', '\n'], " ")));
+        lines.push(format!("{name}\t-\tunsupported\t0\t0\t{}\t-", why.replace(['\t', '\n'], " ")));
     };
     let bytes = match std::fs::read(container) {
         Ok(b) => b,
@@ -91,8 +91,9 @@ fn program(name: &str, dir: &Path, container: &Path, cfg: &oracle::Config) -> Ve
                 } else {
                     std::fs::write(d.join("oracle-inexact"), inexact.join("\n") + "\n").unwrap();
                 }
+                let texel_reads = o.texel_reads;
                 lines.push(format!(
-                    "{name}\t{seed}\t{}\t{}\t{ms}\t{}",
+                    "{name}\t{seed}\t{}\t{}\t{ms}\t{}\t{texel_reads}",
                     if inexact.is_empty() { "ok" } else { "inexact" },
                     o.steps,
                     inexact.join(",")
@@ -174,7 +175,7 @@ fn main() {
         count("inexact"),
         count("unsupported")
     );
-    let mut t = String::from("program\tseed\tstatus\tsteps\tms\tnote\n");
+    let mut t = String::from("program\tseed\tstatus\tsteps\tms\tnote\ttexel_reads\n");
     for l in &lines {
         t.push_str(l);
         t.push('\n');

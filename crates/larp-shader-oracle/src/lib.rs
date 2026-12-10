@@ -185,6 +185,9 @@ pub struct Outcome {
     pub inexact: BTreeMap<String, u64>,
     /// Instructions run, over all waves.
     pub steps: u64,
+    /// Texel reads from the world's images (an executor that permutes image
+    /// reads, like the shipped 32-lane lavapipe build, cannot be judged there).
+    pub texel_reads: u64,
 }
 
 // ---- initial contents, given to the interpreter's uninterpreted functions ----
@@ -204,6 +207,7 @@ struct Init {
     images: BTreeMap<u128, Image>,
     inexact: BTreeMap<String, u64>,
     undecided: BTreeSet<String>,
+    texel_reads: u64,
 }
 
 thread_local! {
@@ -260,7 +264,10 @@ fn model(name: &str, args: &[C], w: u32) -> C {
             // LDS before any write: the generator writes before it reads; a
             // world that did not would differ on hardware too.
             rdna2_sem::mem::UF_LDS => C::new(8, 0),
-            rdna2_sem::mem::image::UF_TEXEL => C::new(128, texel(&init, args)),
+            rdna2_sem::mem::image::UF_TEXEL => {
+                init.texel_reads += 1;
+                C::new(128, texel(&init, args))
+            }
             n if TRANSCENDENTAL.contains(&n) => {
                 *init.inexact.entry(n.to_owned()).or_default() += 1;
                 rdna2_sem::uf::reference(n, args, w)
@@ -470,7 +477,7 @@ pub fn run(p: &NativeProgram, world: &WorldFiles, cfg: &Config) -> Result<Outcom
     init.inexact.clear();
     INIT.with(|i| *i.borrow_mut() = init);
     bv::set_uf_model(Some(model));
-    let result = (|| -> Result<(u64, Vec<(String, Vec<u8>)>), Unsupported> {
+    let result = (|| -> Result<(u64, Vec<(String, Vec<u8>)>, u64), Unsupported> {
         let mut ext = MemExt::new(MemState::<C>::new(lds_bytes, Policy::RDNA2));
         let mut cache: BTreeMap<u64, Instruction> = BTreeMap::new();
         let mut steps = 0u64;
@@ -552,6 +559,7 @@ pub fn run(p: &NativeProgram, world: &WorldFiles, cfg: &Config) -> Result<Outcom
                 }
             }
         }
+        let reads = INIT.with(|i| i.borrow().texel_reads);
         // Outputs.
         let mut outs = Vec::new();
         for b in placed.iter().filter(|b| b.writable) {
@@ -576,11 +584,10 @@ pub fn run(p: &NativeProgram, world: &WorldFiles, cfg: &Config) -> Result<Outcom
             };
             outs.push((b.name.clone(), bytes));
         }
-        Ok((steps, outs))
+        Ok((steps, outs, reads))
     })();
     bv::set_uf_model(None);
-    let inexact = INIT.with(|i| std::mem::take(&mut i.borrow_mut().inexact));
-    INIT.with(|i| *i.borrow_mut() = Init::default());
-    let (steps, outputs) = result?;
-    Ok(Outcome { outputs, inexact, steps })
+    let inexact = INIT.with(|i| std::mem::take(&mut *i.borrow_mut()).inexact);
+    let (steps, outputs, texel_reads) = result?;
+    Ok(Outcome { outputs, inexact, steps, texel_reads })
 }
