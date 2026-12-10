@@ -94,9 +94,16 @@ impl EmitHook {
         let f = std::mem::replace(&mut self.func, Function::new(false));
         // A pixel program whose lanes the reference discards (EXEC kills it lowers as
         // `discard`) but whose DIR has no kill would keep those pixels: fall back.
-        if reference_discards(br) && !has_kill(&f) {
+        let discards = reference_discards(br);
+        if discards && !has_kill(&f) {
             *self.out.borrow_mut() = Some(Err(EmitError::Unsupported("the reference discards; the DIR has no kill".into())));
             return;
+        }
+        // The checker holds every branch condition instruction-identical where the program
+        // has an invariant output or discards: emit those slices verbatim too.
+        let mut f = f;
+        if discards || !f.invariant.is_empty() {
+            f.mark_invariant_with(true);
         }
         let opt = self.opt;
         let mut splice;

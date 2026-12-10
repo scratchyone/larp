@@ -710,11 +710,20 @@ impl Function {
     /// Marks [`Self::invariant`]: the backward slice of the position (`exp pos0-3`: position
     /// and clip/cull distances) and depth (`exp mrtz`) exports.
     pub fn mark_invariant(&mut self) {
+        self.mark_invariant_with(false);
+    }
+
+    /// [`Self::mark_invariant`], and with `branches` also the backward slice of every
+    /// branch condition and kill: what the checker holds instruction-identical in a
+    /// program that writes position/depth or discards (which pixels survive is shared
+    /// with a depth prepass of the same draw).
+    pub fn mark_invariant_with(&mut self, branches: bool) {
         let mut def: std::collections::HashMap<V, &Inst> = std::collections::HashMap::new();
         let mut sets: std::collections::HashMap<Var, Vec<&Inst>> = std::collections::HashMap::new();
         let mut work: Vec<V> = Vec::new();
         fn walk<'a>(
             rs: &'a [Region],
+            branches: bool,
             conds: &mut Vec<V>,
             def: &mut std::collections::HashMap<V, &'a Inst>,
             sets: &mut std::collections::HashMap<Var, Vec<&'a Inst>>,
@@ -738,21 +747,28 @@ impl Function {
                                 work.extend(i.args.iter().copied());
                                 work.extend(conds.iter().copied());
                             }
+                            if branches && matches!(i.op, Op::Kill) {
+                                work.extend(i.args.iter().copied());
+                                work.extend(conds.iter().copied());
+                            }
                         }
                     }
                     Region::If { cond, then, els } => {
+                        if branches {
+                            work.push(*cond);
+                        }
                         conds.push(*cond);
-                        walk(then, conds, def, sets, work, set_conds);
-                        walk(els, conds, def, sets, work, set_conds);
+                        walk(then, branches, conds, def, sets, work, set_conds);
+                        walk(els, branches, conds, def, sets, work, set_conds);
                         conds.pop();
                     }
-                    Region::Loop(b) => walk(b, conds, def, sets, work, set_conds),
+                    Region::Loop(b) => walk(b, branches, conds, def, sets, work, set_conds),
                     _ => {}
                 }
             }
         }
         let mut set_conds = std::collections::HashMap::new();
-        walk(&self.body, &mut Vec::new(), &mut def, &mut sets, &mut work, &mut set_conds);
+        walk(&self.body, branches, &mut Vec::new(), &mut def, &mut sets, &mut work, &mut set_conds);
         let mut seen = std::collections::HashSet::new();
         let mut vars_seen = std::collections::HashSet::new();
         while let Some(v) = work.pop() {
