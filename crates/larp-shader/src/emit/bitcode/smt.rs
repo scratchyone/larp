@@ -1114,9 +1114,14 @@ pub fn solve(q: &str, timeout_ms: u64) -> Smt {
         Ok(c) => c,
         Err(e) => return Smt::Unknown(format!("no solver ({prog}): {e}")),
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(q.as_bytes());
-    }
+    // fed from its own thread: z3 works through the query as it reads it, so a
+    // blocking write would hold this thread past the limit below
+    let writer = child.stdin.take().map(|mut stdin| {
+        let q = q.to_string();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(q.as_bytes());
+        })
+    });
     // z3's own limit is soft: past it (and a grace second) the solver is
     // killed, and a killed or crashed solver is no answer, never a proof
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms + 1000);
@@ -1136,11 +1141,17 @@ pub fn solve(q: &str, timeout_ms: u64) -> Smt {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
+                if let Some(w) = writer {
+                    let _ = w.join();
+                }
                 return Smt::Unknown("solver killed at the time limit".into());
             }
         }
     }
     let text = reader.join().unwrap_or_default();
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
     let out = std::process::Output { status: child.wait().unwrap_or_else(|_| std::process::ExitStatus::default()), stdout: text.into_bytes(), stderr: Vec::new() };
     let text = String::from_utf8_lossy(&out.stdout);
     let ok = out.status.success();
