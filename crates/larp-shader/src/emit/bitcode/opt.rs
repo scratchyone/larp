@@ -13895,6 +13895,78 @@ mod cfg_tests {
         }
     }
 
+    /// SCR-1655 red team: a module with a position output (signature 0) and
+    /// one more effect whose float math decides geometry without being a
+    /// stored invariant output or a branch: `extra` builds it from `v`
+    /// (= s0 * s1 + s2). Returns the FMads left after the clean-up.
+    fn scr1655_fmads_after(extra: &dyn Fn(&mut Module, usize, V, Ty, Ty, Ty)) -> usize {
+        let mut m = Module::default();
+        m.invariant_outputs = vec![0];
+        let i8t = m.ty(TypeDef::Int(8));
+        let i32t = m.ty(TypeDef::Int(32));
+        let f32t = m.ty(TypeDef::Float);
+        let voidt = m.ty(TypeDef::Void);
+        let src_f_ty = m.ty(TypeDef::Func(f32t, vec![i32t]));
+        let src_f = m.function("src_f", src_f_ty, Some(Attr::ReadOnly), false);
+        let sv_ty = m.ty(TypeDef::Func(voidt, vec![i32t, i32t, i32t, i8t, f32t, i32t]));
+        let sv = m.function("dx.op.storeVertexOutput.f32", sv_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+        let _main = m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let (k0, k171) = (m.i32(0), m.i32(171));
+        let c0 = m.i8(0);
+        let src: Vec<V> = (0..4).map(|i| {
+            let k = m.i32(i);
+            m.call(b, src_f, vec![k])
+        }).collect();
+        m.call(b, sv, vec![k171, k0, k0, c0, src[3], k0]);
+        let mul = m.bin(b, Bin::Mul, src[0], src[1]);
+        let v = m.bin(b, Bin::Add, mul, src[2]);
+        extra(&mut m, b, v, i32t, voidt, i8t);
+        m.terminate(b, Term::Ret);
+        m.optimise(DEAD | FOLD | GUARDED_FUSE);
+        m.insts.iter().filter(|inst| {
+            matches!(&inst.op, Op::Call(f, args)
+                if m.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                    && args.first().and_then(|&a| m.int_k(a)).is_some_and(|(_, k)| k == 46))
+        }).count()
+    }
+
+    /// A mesh program's culling test (`v < 0` culls the primitive, as a
+    /// select feeding emitIndices) decides coverage as much as the position
+    /// does: a depth pre-pass program and a main-pass program that fuse it
+    /// differently keep different triangles.
+    #[test]
+    fn scr1655_a_mesh_cull_test_stays_unfused() {
+        let n = scr1655_fmads_after(&|m, b, v, i32t, voidt, _| {
+            let ty = m.ty(TypeDef::Func(voidt, vec![i32t, i32t, i32t, i32t, i32t]));
+            let emit = m.function("dx.op.emitIndices", ty, Some(Attr::NoUnwind), false);
+            let zero = m.f32(0);
+            let culled = m.cmp(b, pred::OLT, v, zero);
+            let (k169, k0, k1, k2) = (m.i32(169), m.i32(0), m.i32(1), m.i32(2));
+            let c1 = m.select(b, culled, k0, k1);
+            let c2 = m.select(b, culled, k0, k2);
+            m.call(b, emit, vec![k169, k0, k0, c1, c2]);
+        });
+        assert_eq!(n, 0, "the cull test's fmul + fadd was fused");
+    }
+
+    /// A depth-writing pixel program's discard decides whether the depth is
+    /// written at all.
+    #[test]
+    fn scr1655_a_discard_test_stays_unfused() {
+        let n = scr1655_fmads_after(&|m, b, v, i32t, voidt, _| {
+            let i1 = m.ty(TypeDef::Int(1));
+            let ty = m.ty(TypeDef::Func(voidt, vec![i32t, i1]));
+            let discard = m.function("dx.op.discard", ty, Some(Attr::NoUnwind), false);
+            let half = m.f32(0.5f32.to_bits());
+            let cut = m.cmp(b, pred::OLT, v, half);
+            let k82 = m.i32(82);
+            m.call(b, discard, vec![k82, cut]);
+        });
+        assert_eq!(n, 0, "the alpha test's fmul + fadd was fused");
+    }
+
     #[test]
     fn guarded_fuse_keeps_only_the_invariant_slice_unfused() {
         let mut m = Module::default();
