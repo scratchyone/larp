@@ -175,9 +175,8 @@ fn alu_program() -> Function {
     b.region(Region::Loop(body));
     let out = b.op(Op::VarGet(v), Ty::I32, &[]);
     let vec = b.op(Op::Vector, Ty::v(Scalar::I32, 2), &[out, x]);
-    let as64 = b.op(Op::Bitcast, Ty::I64, &[vec]);
-    let back = b.op(Op::Bitcast, Ty::v(Scalar::F16, 4), &[as64]);
-    let _ = b.op(Op::Extract(3), Ty::F16, &[back]);
+    let fl = b.op(Op::Bitcast, Ty::v(Scalar::F32, 2), &[vec]);
+    let _ = b.op(Op::Extract(1), Ty::F32, &[fl]);
     b.finish()
 }
 
@@ -205,6 +204,24 @@ fn alu_program_emits_verified_with_the_reference_interface() {
         eprintln!("{at:?}: rules {:?}", cand.emit.rules);
     }
     dump("reference", &reference.dxil);
+}
+
+/// 64-bit and 16-bit values in the body change the container's feature flags (SFI0): the
+/// interface check must catch it (such a candidate falls back unless the reference
+/// declares the same features).
+#[test]
+fn new_features_show_in_the_interface_diff() {
+    let mut b = B::new();
+    let x = b.k32(3);
+    let vec = b.op(Op::Vector, Ty::v(Scalar::I32, 2), &[x, x]);
+    let as64 = b.op(Op::Bitcast, Ty::I64, &[vec]);
+    let back = b.op(Op::Bitcast, Ty::v(Scalar::F16, 4), &[as64]);
+    let _ = b.op(Op::Extract(3), Ty::F16, &[back]);
+    let c = reference_container();
+    let reference = larp_shader::emit::translate(&c).unwrap();
+    let cand = candidate_alu(&c, b.finish(), At::AfterCleanUp).expect("candidate");
+    assert_eq!(cand.verified, Ok(()));
+    assert_eq!(interface_diff(&reference, &cand.shader), vec!["part SFI0 differs".to_owned()]);
 }
 
 #[test]
