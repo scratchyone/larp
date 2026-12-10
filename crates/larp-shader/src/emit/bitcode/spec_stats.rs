@@ -14,7 +14,7 @@ impl Module {
     }
 
     /// Whether the module calls a function whose name starts with `prefix`.
-    pub(crate) fn calls_named(&self, prefix: &str) -> bool {
+    pub(crate) fn has_call_named(&self, prefix: &str) -> bool {
         self.insts.iter().any(|i| self.dx_name(&i.op).is_some_and(|n| n.starts_with(prefix)))
     }
 
