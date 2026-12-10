@@ -166,9 +166,17 @@ fn main() {
     let mut rows = rows.into_inner().unwrap();
     rows.sort_by_key(|r| r.i);
     let mut f = std::fs::File::create(out.join("shaders.csv")).unwrap();
-    writeln!(f, "i,stage,container_bytes,code_bytes,machine_ins,ir_ins,dxil_ins,dxil_bytes,translate_ms,cost_proxy,error").unwrap();
+    #[cfg(feature = "attrib")]
+    let roles: &[&str] = &larp_shader::emit::attrib::ROLES;
+    #[cfg(not(feature = "attrib"))]
+    let roles: &[&str] = &[];
+    write!(f, "i,stage,container_bytes,code_bytes,machine_ins,ir_ins,dxil_ins,dxil_bytes,translate_ms,cost_proxy,error").unwrap();
+    for r in roles {
+        write!(f, ",role_{r}").unwrap();
+    }
+    writeln!(f).unwrap();
     for r in &rows {
-        writeln!(
+        write!(
             f,
             "{},{},{},{},{},{},{},{},{:.2},{:.0},{}",
             r.i,
@@ -184,6 +192,11 @@ fn main() {
             r.error
         )
         .unwrap();
+        for role in roles {
+            let n: u64 = r.attr.iter().filter(|a| a.1 == *role).map(|a| u64::from(a.3)).sum();
+            write!(f, ",{n}").unwrap();
+        }
+        writeln!(f).unwrap();
     }
     if cfg!(feature = "attrib") {
         let mut agg: HashMap<(&str, &str, &str, &str), u64> = HashMap::new();

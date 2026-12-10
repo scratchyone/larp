@@ -49,6 +49,21 @@ for r in cols:
         cells.append(f"{100*role_tot[s][r]/max(t,1):.1f}% ({role_tot[s][r]})")
     out.append(f"| {r} | " + " | ".join(cells) + " |")
 
+if 'role_core' in rows[0]:
+    out.append("\n## Role shares weighted by compile-cost proxy (each shader's roles × ins^0.12)\n")
+    out.append("| role | " + " | ".join(stages + ['all']) + " |")
+    out.append("|---|" + "---|" * (len(stages) + 1))
+    wt = {}
+    for s in stages + ['all']:
+        rs = [r for r in ok if s == 'all' or r['stage'] == s]
+        w = collections.Counter()
+        for r in rs:
+            k = max(int(r['dxil_ins']), 1) ** 0.12
+            for ro in ROLES: w[ro] += int(r.get('role_' + ro, 0) or 0) * k
+        wt[s] = w
+    for ro in cols:
+        out.append(f"| {ro} | " + " | ".join(f"{100*wt[s][ro]/max(sum(wt[s].values()),1):.1f}%" for s in stages + ['all']) + " |")
+
 occ = {(o['stage'], o['console_op']): int(o['occurrences']) for o in ops}
 for o in ops:
     occ[('all', o['console_op'])] = occ.get(('all', o['console_op']), 0) + int(o['occurrences'])
