@@ -82,6 +82,11 @@ impl Category {
             Some(Kind::Compute) => return Category::Compute,
             None => {}
         }
+        // The title's own commands after its upscaler dispatch, named for
+        // where they stand: no DLSS work (the name would read as one).
+        if name == crate::cardzones::AFTER_UPSCALER {
+            return Category::Other;
+        }
         let n = name.to_ascii_lowercase();
         if n.starts_with("present") {
             Category::Present
@@ -769,6 +774,13 @@ fn compute_by_calls(o: &mut String, s: &Sums) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_titles_work_after_its_upscaler_is_not_counted_as_dlss() {
+        assert_eq!(Category::of(None, crate::cardzones::AFTER_UPSCALER), Category::Other);
+        assert_eq!(Category::of(None, "layer: upscaler (DLSS-RR)"), Category::Upscale);
+        assert_eq!(Category::of(None, crate::dlss::CARD_UPSCALING), Category::Upscale);
+    }
 
     fn draw(pass: &str, ps: &str, calls: u32, start: u64, end: u64) -> Stretch {
         Stretch {
