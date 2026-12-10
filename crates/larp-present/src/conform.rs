@@ -301,7 +301,7 @@ impl<D: Device> Harness<D> {
         Ok(Self { dev, tl, next: std::cell::Cell::new(1) })
     }
 
-    fn upload(&self, bytes: &[u8]) -> Result<D::Buffer> {
+    pub(crate) fn upload(&self, bytes: &[u8]) -> Result<D::Buffer> {
         let b = self.dev.create_buffer(
             &BufferDesc { size: bytes.len().max(4) as u64, usage: BufferUsage::COPY_SRC, mem: MemKind::Upload },
             larp_rhi::Placement::Committed,
@@ -397,6 +397,7 @@ pub fn run_all<D: Device>(dev: D, ps: ShaderCode<'static>, filter: Option<&str>)
         out.push((case.name, capture(&h, &mut composer, &case)));
     }
     out.extend(crate::conform_ui::run_all(&h, filter));
+    out.extend(crate::conform_overlay::run_all(&h, filter));
     Ok(out)
 }
 
@@ -414,6 +415,7 @@ pub fn outputs() -> Vec<(&'static str, PlaneFormat)> {
         .into_iter()
         .map(|c| (c.name, c.out))
         .chain(crate::conform_ui::cases().into_iter().map(|c| (c.name, PlaneFormat::Rgba16Float)))
+        .chain(crate::conform_overlay::cases().into_iter().map(|c| (c.name, c.back.format)))
         .collect()
 }
 

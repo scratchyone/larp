@@ -15,10 +15,12 @@
 //! regenerate.
 
 pub mod conform;
+pub mod conform_overlay;
 pub mod conform_ui;
 #[cfg(windows)]
 pub mod d3d12_ref;
 pub mod model;
+pub mod overlay;
 pub mod planes;
 pub mod shaders;
 pub mod uicolour;

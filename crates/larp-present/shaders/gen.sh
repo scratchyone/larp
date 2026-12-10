@@ -8,7 +8,8 @@
 #   planes_ps_muladd.spv the composite's pixel stage with Fma split (unfma.py)
 #   sources.blake3       hash of each HLSL text, checked by a unit test
 # Needs: wine, FXCRUN (fxcrun.exe, a D3DCompile driver), D3DCOMPILER (Microsoft's
-# d3dcompiler_47.dll), DXBC2SPV (dxbc2spv built against vkd3d-shader >= 1.20),
+# d3dcompiler_47.dll), DXBC2SPV (dxbc2spv built against vkd3d-shader >= 1.20
+# with vkd3d-srv-ssbo.patch),
 # spirv-val, python3 with blake3.
 set -e
 cd "$(dirname "$0")"
@@ -20,6 +21,8 @@ PASSES="
 planes_vs         planes.rs    SOURCE         corner  vs_5_1 0    0    0        96
 planes_ps         planes.rs    SOURCE         texel   ps_5_1 2    0    1        96
 uicolour_cs       uicolour.rs  SOURCE         main    cs_5_1 3    1    0        16
+overlay_vs        overlay.rs   SOURCE         corner  vs_5_1 2    0    0        48
+overlay_ps        overlay.rs   SOURCE         shade   ps_5_1 2    0    0        48
 "
 : > sources.blake3
 echo "$PASSES" | while read -r name file const entry target srvs uavs samplers push; do
@@ -32,6 +35,8 @@ open(sys.argv[3], "w", newline="").write(m.group(2))
 EOF
   wine "$FXCRUN" "$D3DCOMPILER" "$tmp/$name.hlsl" "$entry" "$target" "$name.dxbc" 2>/dev/null
   "$DXBC2SPV" "$name.dxbc" "$name.spv" "$srvs" "$uavs" "$samplers" "$push"
+  # vkd3d decorates a shared runtime-array type once per buffer view; keep one.
+  spirv-opt --skip-validation --remove-duplicates "$name.spv" -o "$name.spv"
   spirv-val --target-env vulkan1.3 "$name.spv"
   printf '%s %s %s\n' "$file" "$const" "$(python3 -c "import blake3,sys; print(blake3.blake3(open(sys.argv[1],'rb').read()).hexdigest())" "$tmp/$name.hlsl")" >> sources.blake3
 done

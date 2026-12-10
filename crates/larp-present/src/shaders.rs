@@ -6,6 +6,7 @@ use larp_rhi::ShaderCode;
 const SOURCES: &[(&str, &str)] = &[
     ("planes.rs", include_str!("../../larp-gpu/src/planes.rs")),
     ("uicolour.rs", include_str!("../../larp-gpu/src/uicolour.rs")),
+    ("overlay.rs", include_str!("../../larp-gpu/src/overlay.rs")),
 ];
 
 /// `file const blake3` per HLSL text the committed binaries were made from.
@@ -67,6 +68,16 @@ pub const PLANES_PS_MULADD: ShaderCode<'static> =
 pub const UICOLOUR_CS: ShaderCode<'static> = ShaderCode {
     dxil: include_bytes!("../shaders/uicolour_cs.dxbc"),
     spirv: include_bytes!("../shaders/uicolour_cs.spv"),
+};
+
+/// `overlay.rs` `blend::SOURCE` (`corner`/`shade`): raw t0/t1, 48 push bytes.
+pub const OVERLAY_VS: ShaderCode<'static> = ShaderCode {
+    dxil: include_bytes!("../shaders/overlay_vs.dxbc"),
+    spirv: include_bytes!("../shaders/overlay_vs.spv"),
+};
+pub const OVERLAY_PS: ShaderCode<'static> = ShaderCode {
+    dxil: include_bytes!("../shaders/overlay_ps.dxbc"),
+    spirv: include_bytes!("../shaders/overlay_ps.spv"),
 };
 
 #[cfg(test)]

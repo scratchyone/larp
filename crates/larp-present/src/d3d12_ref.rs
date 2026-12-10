@@ -594,6 +594,149 @@ fn capture_ui(gpu: &mut Gpu, root: &ID3D12RootSignature, pso: &ID3D12PipelineSta
     Ok(bytes)
 }
 
+/// `larp-gpu` `overlay::blend`: root signature from the pixel shader's
+/// `[RootSignature]`, its blend state, root SRVs by address.
+fn overlay_pipeline(gpu: &Gpu, root: &ID3D12RootSignature, vs: &[u8], ps: &[u8], format: DXGI_FORMAT) -> Result<ID3D12PipelineState> {
+    let code = |b: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() };
+    let mut blend = D3D12_BLEND_DESC::default();
+    blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: true.into(),
+        SrcBlend: D3D12_BLEND_SRC_ALPHA,
+        DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+        BlendOp: D3D12_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D12_BLEND_ZERO,
+        DestBlendAlpha: D3D12_BLEND_ONE,
+        BlendOpAlpha: D3D12_BLEND_OP_ADD,
+        RenderTargetWriteMask: 0x7,
+        ..Default::default()
+    };
+    let mut formats = [DXGI_FORMAT(0); 8];
+    formats[0] = format;
+    Ok(unsafe {
+        gpu.device.CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            VS: code(vs),
+            PS: code(ps),
+            BlendState: blend,
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            RTVFormats: formats,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        })?
+    })
+}
+
+fn capture_overlay(gpu: &mut Gpu, root: &ID3D12RootSignature, vs: &[u8], ps: &[u8], c: &crate::conform_overlay::OverlayCase) -> Result<Vec<u8>> {
+    let [w, h] = c.size;
+    let format = dxgi(c.back.format);
+    let pipeline = overlay_pipeline(gpu, root, vs, ps, format)?;
+    let back_desc = tex_desc(format, w, h, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    let back = gpu.committed(D3D12_HEAP_TYPE_DEFAULT, &back_desc, D3D12_RESOURCE_STATE_COPY_DEST, None)?;
+    // The back buffer's starting image, uploaded as the planes are.
+    let start = gpu.upload_plane(&c.back)?;
+    let (pic, pic_pitch) = crate::conform_overlay::picture_bytes(c);
+    let picture = gpu.committed(D3D12_HEAP_TYPE_UPLOAD, &buffer_desc(pic.len() as u64), D3D12_RESOURCE_STATE_GENERIC_READ, None)?;
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        picture.Map(0, None, Some(&mut ptr))?;
+        std::ptr::copy_nonoverlapping(pic.as_ptr(), ptr.cast::<u8>(), pic.len());
+        picture.Unmap(0, None);
+    }
+    let at = c.at;
+    let size = (c.picture.width, c.picture.height);
+    let hdr = c.hdr;
+    let float = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let linear = if float && hdr { 2 } else { u32::from(float) };
+    let hdr10 = format == DXGI_FORMAT_R10G10B10A2_UNORM && hdr;
+    let pq = hdr10 && c.exact;
+    let rect = RECT { left: at.0 as i32, top: at.1 as i32, right: (at.0 + size.0).min(w) as i32, bottom: (at.1 + size.1).min(h) as i32 };
+    let region = ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
+    let under_pitch = (region.0 * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    let under = if pq {
+        Some(gpu.committed(D3D12_HEAP_TYPE_DEFAULT, &buffer_desc(u64::from(under_pitch) * u64::from(region.1)), D3D12_RESOURCE_STATE_COPY_DEST, None)?)
+    } else {
+        None
+    };
+    let words = [at.0, at.1, pic_pitch, linear, size.0.max(1), size.1.max(1), if pq { 1 } else if hdr10 { 2 } else { 0 }, c.paper_white.to_bits(), under_pitch];
+    let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut total = 0;
+    unsafe { gpu.device.GetCopyableFootprints(&back_desc, 0, 1, 0, Some(&mut fp), None, None, Some(&mut total)) };
+    let rb = gpu.committed(D3D12_HEAP_TYPE_READBACK, &buffer_desc(total), D3D12_RESOURCE_STATE_COPY_DEST, None)?;
+    let rtv = gpu.rtv(0, &back);
+    gpu.submit(|list| unsafe {
+        list.ResourceBarrier(&[transition(&start, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.CopyResource(&back, &start);
+        if let Some(under) = &under {
+            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(under),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: region.0, Height: region.1, Depth: 1, RowPitch: under_pitch },
+                    },
+                },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&back),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let area = D3D12_BOX { left: rect.left as u32, top: rect.top as u32, front: 0, right: rect.right as u32, bottom: rect.bottom as u32, back: 1 };
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&area));
+            list.ResourceBarrier(&[
+                transition(under, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                transition(&back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            ]);
+        } else {
+            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        }
+        list.SetGraphicsRootSignature(root);
+        list.SetPipelineState(&pipeline);
+        list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+        list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
+        list.SetGraphicsRootShaderResourceView(2, under.as_ref().unwrap_or(&picture).GetGPUVirtualAddress());
+        list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
+        list.RSSetScissorRects(&[rect]);
+        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list.DrawInstanced(3, 1, 0, 0);
+        list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&rb),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&back),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        Ok(())
+    })?;
+    let row = (w * c.back.format.bytes()) as usize;
+    let mut bytes = Vec::with_capacity(row * h as usize);
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        rb.Map(0, None, Some(&mut ptr))?;
+        for y in 0..h as usize {
+            bytes.extend_from_slice(std::slice::from_raw_parts(ptr.cast::<u8>().add(fp.Offset as usize + y * fp.Footprint.RowPitch as usize), row));
+        }
+        rb.Unmap(0, None);
+    }
+    Ok(bytes)
+}
+
 /// Runs every case on the first adapter (`PRESENT_REF_WARP=1`: WARP).
 pub fn run_all(filter: Option<&str>) -> Result<(String, Vec<(&'static str, Result<Vec<u8>>)>)> {
     let (mut gpu, name) = Gpu::new()?;
@@ -614,6 +757,16 @@ pub fn run_all(filter: Option<&str>) -> Result<(String, Vec<(&'static str, Resul
         };
         for case in ui {
             out.push((case.name, capture_ui(&mut gpu, &root, &pso, &case)));
+        }
+    }
+    let panels: Vec<_> = crate::conform_overlay::cases().into_iter().filter(|c| filter.is_none_or(|f| c.name.contains(f))).collect();
+    if !panels.is_empty() {
+        let source = crate::shaders::hlsl("overlay.rs", "SOURCE").context("overlay.rs SOURCE")?;
+        let vs = compile(source, s!("corner"), s!("vs_5_1"))?;
+        let ps = compile(source, s!("shade"), s!("ps_5_1"))?;
+        let root: ID3D12RootSignature = unsafe { gpu.device.CreateRootSignature(0, &ps[..])? };
+        for c in panels {
+            out.push((c.name, capture_overlay(&mut gpu, &root, &vs, &ps, &c)));
         }
     }
     Ok((name, out))
