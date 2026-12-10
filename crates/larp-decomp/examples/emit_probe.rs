@@ -33,7 +33,7 @@ fn containers(path: &str) -> Vec<Vec<u8>> {
 }
 
 fn short(s: &str) -> String {
-    s.chars().filter(|c| *c != '\t' && *c != '\n').take(70).collect()
+    s.chars().filter(|c| *c != '\t' && *c != '\n').take(150).collect()
 }
 
 fn row(i: usize, c: &[u8]) -> String {
@@ -67,6 +67,9 @@ fn row(i: usize, c: &[u8]) -> String {
         larp_decomp::idiom::rewrite_function(&mut function).log.len()
     };
     if std::env::var_os("EMIT_PROBE_DIR").is_some() {
+        let mut fnat: Vec<u32> = function.facts_native.iter().map(|v| v.0).collect();
+        fnat.sort();
+        eprintln!("facts_native {fnat:?}");
         eprintln!("{}", function);
     }
     let machine = function.machine_ops();
@@ -84,7 +87,7 @@ fn row(i: usize, c: &[u8]) -> String {
             let mut diff = interface_diff(reference, &cand.shader).join(";");
             diff = format!("{diff} t2:{nt2} fn:{}", cand.emit.discharged);
             if cand.emit.native_isa_semantic > 0 {
-                diff = format!("{diff} native-isa:{}", cand.emit.native_isa_semantic);
+                diff = format!("{diff} native-isa:{} {:?}", cand.emit.native_isa_semantic, cand.emit.native_isa_ops);
             }
             if let Some(d) = take_last_diff() {
                 diff = format!("{diff} INTERP-DIFF {}", d.chars().take(400).collect::<String>());

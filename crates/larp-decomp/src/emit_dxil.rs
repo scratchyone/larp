@@ -37,6 +37,17 @@ pub enum EmitError {
     Malformed(String),
 }
 
+impl EmitError {
+    /// The same reason, naming what read the unresolved value.
+    pub fn read_by(&self, reader: &str) -> EmitError {
+        match self {
+            EmitError::Env(s) => EmitError::Env(format!("{s} [read by {reader}]")),
+            EmitError::Unsupported(s) => EmitError::Unsupported(format!("{s} [read by {reader}]")),
+            other => other.clone(),
+        }
+    }
+}
+
 impl std::fmt::Display for EmitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -164,6 +175,8 @@ pub struct EmitStats {
     /// ISA-semantic ops emitted in the emitter's own form because the environment had
     /// no reference lowering for them (T4: these need the rule proofs).
     pub native_isa_semantic: usize,
+    /// Which ops those were (op name → count), for the probe.
+    pub native_isa_ops: BTreeMap<String, usize>,
     /// Whether the code uses wave or quad ops (the container's feature flags must then
     /// declare them; see [`emit`]).
     pub wave_ops: bool,
@@ -475,7 +488,7 @@ impl<'b, 'm> Emitter<'b, 'm> {
             }
             Region::If { cond, then, els } => {
                 if let Some(why) = self.poisoned.get(&cond.0) {
-                    return Err(why.clone());
+                    return Err(why.read_by("a branch"));
                 }
                 let c = *self.val(*cond)?.first().ok_or_else(|| EmitError::Malformed("empty cond".into()))?;
                 let (tb, eb, join) = (self.new_block(), self.new_block(), self.new_block());
@@ -607,7 +620,7 @@ impl<'b, 'm> Emitter<'b, 'm> {
                         self.vals[slot] = Some(vec![u; usize::from(i.ty.lanes.max(1))]);
                         Ok(())
                     }
-                    _ => Err(why),
+                    _ => Err(why.read_by(&crate::splice::op_name(&i.op))),
                 };
             }
             args.push(self.val(a)?.clone());
@@ -682,6 +695,7 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 Err(_) => {}
             }
             self.stats.native_isa_semantic += 1;
+            *self.stats.native_isa_ops.entry(crate::splice::op_name(&i.op)).or_default() += 1;
         }
         let s = i.ty.scalar;
         let n = usize::from(i.ty.lanes.max(1));

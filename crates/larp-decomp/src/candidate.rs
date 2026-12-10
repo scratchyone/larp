@@ -89,7 +89,7 @@ impl EmitHook {
         }
         let reference = br.reached_insts();
         let diff = std::env::var_os("EMIT_DIFF").is_some();
-        let seeds = 0..4u64;
+        let seeds = 0..std::env::var("EMIT_DIFF_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(4u64);
         let ref_runs: Vec<_> = if diff { seeds.clone().map(|k| br.record(k, 200_000, u64::MAX)).collect() } else { Vec::new() };
         let f = std::mem::replace(&mut self.func, Function::new(false));
         // A pixel program whose lanes the reference discards (EXEC kills it lowers as
