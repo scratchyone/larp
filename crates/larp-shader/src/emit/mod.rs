@@ -101,6 +101,9 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+/// Buffer accesses whose lowering differs from the RDNA2 ISA (HOME-3113).
+#[cfg(test)]
+mod memory_isa_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;

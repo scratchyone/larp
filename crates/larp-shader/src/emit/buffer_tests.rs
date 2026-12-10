@@ -891,6 +891,51 @@ mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// `tbuffer_load_format_d16_xy` returns its two channels as 16-bit
+    /// halves of one VGPR, x in the low half (RDNA2 ISA 8.1.4, "D16
+    /// Instructions"; MTBUF opcode 9). The lowering takes `d16` only from
+    /// names starting `buffer_` (`lower.rs` `buffer`), so the tbuffer form
+    /// goes through `format_load` as `tbuffer_load_format_xy` and writes
+    /// x as a 32-bit value into `v0` (its write of `v1` is dropped: the
+    /// instruction names one VGPR). HOME-3113.
+    #[test]
+    fn tbuffer_d16_loads_pack_two_channels_into_one_vgpr() {
+        // (format, the dword stored, the VGPR the console loads):
+        // 16_16_FLOAT (1.0, 2.0) and 16_16_UINT (1, 2).
+        let cases: &[(u8, u32, u32)] = &[(29, 0x4000_3C00, 0x4000_3C00), (27, 0x0002_0001, 0x0002_0001)];
+        let mut wrong = Vec::new();
+        for &(format, stored, want) in cases {
+            let shader = tbuffer_load_of_v1(0x09, format);
+            run_cases(&shader, &[[stored, 0, 0, 0]], |backend, _, got| {
+                if got != want {
+                    wrong.push(format!("{backend}: format {format} of {stored:#010x}: {got:#010x}, want {want:#010x}"));
+                }
+            });
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Two lanes of one wave `buffer_store_byte` different values (1 and 2)
+    /// to the same byte: the console writes one of them (each lane's store
+    /// is one write of the byte). The lowering writes a byte as two atomic
+    /// operations on its dword, an AND clearing it and an OR setting it
+    /// (`lower.rs` `buffer`, the narrow store); both lanes' ANDs run, then
+    /// both ORs, and the byte becomes 1 | 2 = 3, a value no lane stored.
+    /// HOME-3113.
+    #[test]
+    fn byte_stores_of_two_lanes_to_one_byte_leave_one_lanes_value() {
+        // v_add_nc_u32 v6, 1, v0 (v0: the lane's x id); buffer_store_byte
+        // v6, off, s[8:11], 0 offset:64; buffer_load_dword v0, off,
+        // s[8:11], 0 offset:64; every lane then stores v0 at byte 0.
+        let mut body = vec![0x25 << 25 | 6 << 17 | 129];
+        body.extend(mubuf(0x18, 6, 0, 8, false, 64));
+        body.extend(mubuf(0x0C, 0, 0, 8, false, 64));
+        let shader = build_cs_with(&body, false, [2, 1, 1], false, false);
+        run_cases(&shader, &[[0, 0, 0, 0]], |backend, _, got| {
+            assert!(matches!(got & 0xFF, 1 | 2), "{backend}: byte {:#x}, want 1 or 2", got & 0xFF);
+        });
+    }
+
     /// A point sample at a named level, of an immediate sampler whose truncation bit is
     /// clear, at u = n * (1 / w) (a texel's left edge but for the float error) reads texel n,
     /// as the console's rounding sampler does: the host's truncating one read n - 1 for most
