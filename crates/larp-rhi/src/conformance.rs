@@ -158,6 +158,7 @@ pub fn checks<D: Device>() -> Vec<Check<D>> {
         ("storage_image", storage_image::<D>),
         ("draw_cull_winding", draw_cull_winding::<D>),
         ("draw_depth", draw_depth::<D>),
+        ("draw_quad", draw_quad::<D>),
         ("draw_indexed", draw_indexed::<D>),
         ("draw_indexed_indirect", draw_indexed_indirect::<D>),
         ("timestamps", timestamps::<D>),
@@ -588,20 +589,27 @@ fn draw_depth<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn draw_quad<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    quad::<D>(h, 0)
+}
+
 fn draw_indexed<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
-    quad::<D>(h, false)
+    quad::<D>(h, 1)
 }
 
 fn draw_indexed_indirect<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
-    quad::<D>(h, true)
+    quad::<D>(h, 2)
 }
 
 const QUAD_COLOR: [f32; 4] = [1.0, 0.0, 1.0, 1.0];
 const QUAD_UNORM: [u8; 4] = [255, 0, 255, 255];
 
-fn quad<D: Device>(h: &Harness<D>, indirect: bool) -> Result<Vec<u8>> {
+fn quad<D: Device>(h: &Harness<D>, mode: u32) -> Result<Vec<u8>> {
     // A quad as two indexed triangles from four vertices, drawn indirectly.
-    let _vb = vertex_buffer(h, &[[-0.5, -0.5, 0.5, 1.0], [-0.5, 0.5, 0.5, 1.0], [0.5, 0.5, 0.5, 1.0], [0.5, -0.5, 0.5, 1.0]], 22)?;
+    let corners = [[-0.5, -0.5, 0.5, 1.0], [-0.5, 0.5, 0.5, 1.0], [0.5, 0.5, 0.5, 1.0], [0.5, -0.5, 0.5, 1.0]];
+    let mut verts = corners.to_vec();
+    verts.extend([0usize, 1, 2, 0, 2, 3].map(|i| corners[i]));
+    let _vb = vertex_buffer(h, &verts, 22)?;
     let idx: Vec<u8> = [0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
     let ib = h.upload(&idx)?;
     let args: Vec<u8> = [6u32, 1, 0, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -624,10 +632,13 @@ fn quad<D: Device>(h: &Harness<D>, indirect: bool) -> Result<Vec<u8>> {
         l.push(0, &push_words([22, 0, 0, 0], [0; 4], QUAD_COLOR));
         viewport::<D>(l, W);
         l.set_index_buffer(&ib, 0, IndexFormat::U16);
-        if indirect {
-            l.draw_indexed_indirect(&ab, 0, 1);
-        } else {
-            l.draw_indexed(6, 1, 0, 0, 0);
+        match mode {
+            0 => {
+                l.push(4, &[4]);
+                l.draw(6, 1, 0, 0);
+            }
+            1 => l.draw_indexed(6, 1, 0, 0, 0),
+            _ => l.draw_indexed_indirect(&ab, 0, 1),
         }
         l.end_render();
     })?;
