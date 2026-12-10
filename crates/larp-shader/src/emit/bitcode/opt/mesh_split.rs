@@ -634,7 +634,16 @@ impl Module {
                 _ => false,
             }
         }
-        // Check the way from `x` down to group and index values.
+        // Check the way from `x` down to group and index values; a join is
+        // such a value when its values are and every branch since its
+        // block's immediate dominator goes the same way in each run (no loop).
+        let mut block_of: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &p in &blk.phis {
+                block_of.insert(p, b);
+            }
+        }
+        let (idom, _, _, _, preds) = self.natural_loops();
         let mut stack = vec![x];
         let mut done: HashSet<u32> = HashSet::new();
         while let Some(v) = stack.pop() {
@@ -653,6 +662,35 @@ impl Module {
                 });
                 if !same {
                     return false;
+                }
+                continue;
+            }
+            if let Op::Phi(inc) = &self.insts[i as usize].op {
+                let Some(&b) = block_of.get(&i) else { return false };
+                let top = idom[b];
+                if top == usize::MAX {
+                    return false;
+                }
+                let mut region: HashSet<usize> = HashSet::new();
+                let mut walk = vec![b];
+                while let Some(y) = walk.pop() {
+                    for &p in &preds[y] {
+                        if p == b {
+                            return false;
+                        }
+                        if region.insert(p) && p != top {
+                            walk.push(p);
+                        }
+                    }
+                }
+                region.insert(top);
+                for r in region {
+                    if let Some(Term::CondBr(c, ..)) = self.blocks[r].term {
+                        stack.push(c);
+                    }
+                }
+                for &(v, _) in inc {
+                    stack.push(v);
                 }
                 continue;
             }
