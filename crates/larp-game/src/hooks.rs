@@ -407,6 +407,23 @@ pub struct UpscalerMode {
     pub reset_request: usize,
 }
 
+/// `LARP_PRESET_DUMP` (`apps/larp` `preset_dump`): the boot's overlay of
+/// the platform's settings preset and the title's preset apply.
+#[derive(Debug, Clone, Copy)]
+pub struct PresetDump {
+    /// `frame_settings_overlay_platform_preset_q(manager, block) -> u32`:
+    /// the key by platform tier (`0xbeefbabe` Series X, `0xdeadbeef`
+    /// Series S) written at block+0x6F0, then the preset apply with it.
+    pub overlay: Function,
+    /// `frame_settings_mgr_apply_preset(manager, key, block) -> u32`, the
+    /// manager's vt+0xE8: the entry of `platform:/data/settings/presets.zmt`
+    /// under `key` loaded over `block` by the parser.
+    pub apply: Function,
+    /// Offset in the manager of the presets' hash map (group count, then
+    /// the groups' address at +8).
+    pub map_at: usize,
+}
+
 /// `LARP_DRS_DIAG` (`larp_gpu::drsdiag`): the title's render size and the
 /// refresh of its render phases' viewports from it.
 #[derive(Debug, Clone, Copy)]
@@ -1507,6 +1524,7 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub drs_diag: Option<DrsDiag>,
+    pub preset_dump: Option<PresetDump>,
     pub frame_reset: Option<FrameReset>,
     pub capacities: Option<Capacities>,
     /// The title's 16-bit range allocator: its slot ensure wrapped in the
@@ -1985,6 +2003,18 @@ const HOOKS: &[Hooks] = &[Hooks {
         watermark: 0x908_F02E,
         head_a: 0x908_F030,
         head_b: 0x908_F032,
+    }),
+    preset_dump: Some(PresetDump {
+        // push rsi; push rdi; sub rsp, 28h.
+        overlay: Function { rva: 0x5B5_6BC0, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        // push r15; push r14; push rsi; push rdi; push rbp; push rbx; sub rsp, 48h
+        // (compared only: called, not detoured).
+        apply: Function {
+            rva: 0x1D7_04F0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48],
+            rip_relative: &[],
+        },
+        map_at: 0x2470,
     }),
     drs_diag: Some(DrsDiag {
         render_size: 0x99F_ECF8,
