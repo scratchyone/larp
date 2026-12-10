@@ -23,8 +23,27 @@ use larp_game::settings::{SETTINGS, Setting};
 /// forwarded directly to the title's original `CTextDatabase::Lookup`.
 const SYNTH_HASH_BASE: u32 = 0xAB10_0000;
 const SYNTH_HASH_END: u32 = SYNTH_HASH_BASE + 0x0100;
+/// The PC tab's groups, in order: group `i`'s header is text hash
+/// `SYNTH_HASH_BASE + i`.
+const GROUPS: &[&str] = &[
+    "UPSCALING",
+    "FRAME GENERATION",
+    "OUTPUT",
+    "IMAGE",
+    "ADVANCED GRAPHICS",
+    "OTHER",
+];
 const GROUP_HASH: u32 = SYNTH_HASH_BASE;
-const GROUP_TITLE: &str = "LARP DISPLAY";
+const GROUP_TITLE: &str = GROUPS[0];
+/// The PC tab's own label.
+const TAB_LABEL_HASH: u32 = SYNTH_HASH_BASE + 0x10;
+const TAB_LABEL: &str = "PC";
+/// The first hash handed to row texts.
+const FIRST_ROW_TEXT: u32 = SYNTH_HASH_BASE + 0x11;
+/// `joaat("larp")`: the PC tab's id among the settings app's categories.
+const PC_TAB_ID: u32 = 0x7A20_EF7B;
+/// `joaat("pc")`: the key a category carries beside its id.
+const PC_TAB_KEY: u32 = 0x4675_0AA6;
 
 /// Larp-owned Display settings surfaced in `Settings -> Display`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,18 +64,35 @@ enum WidgetKind {
 struct DisplayEntry {
     key: &'static str,
     kind: WidgetKind,
+    /// Index into [`GROUPS`].
+    group: u8,
 }
 
+const fn step(key: &'static str, group: u8) -> DisplayEntry {
+    DisplayEntry { key, kind: WidgetKind::Stepper, group }
+}
+
+/// Every row of the PC tab, by group: larp's tested options, then the
+/// title's own quality fields whose effect HOME-3013 read in the code.
 const DISPLAY_ENTRIES: &[DisplayEntry] = &[
-    DisplayEntry { key: "upscaler", kind: WidgetKind::Stepper },
-    DisplayEntry { key: "upscaler_mode", kind: WidgetKind::Stepper },
-    DisplayEntry { key: "frame_generation", kind: WidgetKind::Stepper },
-    DisplayEntry { key: "frame_generator", kind: WidgetKind::Stepper },
-    DisplayEntry { key: "reflex", kind: WidgetKind::Stepper },
-    DisplayEntry { key: "frame_rate", kind: WidgetKind::Stepper },
-    DisplayEntry { key: "upscaler_sharpening", kind: WidgetKind::Stepper },
-    DisplayEntry { key: "exposure", kind: WidgetKind::Stepper },
-    DisplayEntry { key: "texture_detail", kind: WidgetKind::Stepper },
+    step("upscaler", 0),
+    step("upscaler_mode", 0),
+    step("upscaler_sharpening", 0),
+    step("ray_reconstruction", 0),
+    step("scaling_mode", 0),
+    step("frame_generation", 1),
+    step("frame_generation_mode", 1),
+    step("frame_generation_target", 1),
+    step("frame_generator", 1),
+    step("reflex", 1),
+    step("frame_rate", 2),
+    step("sync_interval", 2),
+    step("resolution", 2),
+    step("exposure", 2),
+    step("hud_placement", 2),
+    step("hud_scale", 2),
+    step("taa", 3),
+    step("texture_detail", 3),
     DisplayEntry {
         key: "motion_blur",
         kind: WidgetKind::Toggle {
@@ -64,12 +100,29 @@ const DISPLAY_ENTRIES: &[DisplayEntry] = &[
             on_idx: 2,
             default_on: true,
         },
+        group: 3,
     },
+    step("motion_blur_limit", 3),
+    step("motion_blur_scale", 3),
+    step("directional_shadow_quality", 4),
+    step("local_shadow_quality", 4),
+    step("rt_directional_shadows", 4),
+    step("rt_local_shadows", 4),
+    step("global_illumination_quality", 4),
+    step("bvh_quality", 4),
+    step("reflection_quality", 4),
+    step("volumetrics_lighting_quality", 4),
+    step("tree_quality", 4),
+    step("texture_level_bias", 4),
+    step("first_person", 5),
+    step("nvapi_cvv", 5),
+    step("language", 5),
 ];
 
 struct ItemSpec {
     key: &'static str,
     kind: WidgetKind,
+    group: u8,
     item_id: u32,
     label_hash: u32,
     /// Alternate synthetic GXT2 hash resolving identically to `label_hash`;
@@ -93,6 +146,7 @@ struct HookState {
 
 static STATE: OnceLock<HookState> = OnceLock::new();
 static ORIG_LOAD_CATEGORY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_BUILD_CATEGORIES: AtomicUsize = AtomicUsize::new(0);
 
 static VTABLES_INIT: AtomicBool = AtomicBool::new(false);
 static mut CUSTOM_TOGGLE_MAIN_VT: [usize; 10] = [0; 10];
@@ -165,38 +219,51 @@ fn localized_about(def: &Setting) -> String {
     larp_core::i18n::lookup(&key).unwrap_or(def.about).to_owned()
 }
 
-/// Formats a concise right-pane description directly from `larp_game::settings::Setting`
-/// using the active `larp_core::i18n` locale.
+/// The row's help in the title's own description pane, as F10 gives it for
+/// the highlighted row: what the option does, when a change takes effect,
+/// whose the default is, the values offered and, for the title's own fields
+/// whose effect is not read yet, that note.
 fn format_description(def: &Setting, kind: WidgetKind) -> String {
+    let mut lines = Vec::new();
     let about = localized_about(def);
-    match kind {
-        WidgetKind::Toggle { .. } => about,
-        WidgetKind::Stepper => {
-            let default_word = larp_core::i18n::text("menu.value.default");
-            let mut choices = Vec::with_capacity(def.choices.len() + 1);
-            choices.push(format!("1={default_word}"));
-            for (i, ch) in def.choices.iter().enumerate() {
-                let text = larp_hle::settings::display_choice(def.target, ch.text);
-                choices.push(format!("{}={text}", i + 2));
-            }
-            if about.is_empty() {
-                choices.join(", ")
-            } else {
-                format!("{} — {about}", choices.join(", "))
-            }
+    if !about.is_empty() {
+        lines.push(about);
+    }
+    lines.push(larp_hle::settings::effect_text(def.when));
+    let layer = def.target.layer_default().is_some();
+    lines.push(
+        larp_core::i18n::text(if layer { "look.default.layer" } else { "look.default.title" }).to_owned(),
+    );
+    if let WidgetKind::Stepper = kind {
+        let names: Vec<String> = def
+            .choices
+            .iter()
+            .map(|ch| larp_hle::settings::display_choice(def.target, ch.text))
+            .collect();
+        if !names.is_empty() {
+            lines.push(names.join(" · "));
         }
     }
+    if def.page == larp_game::settings::Page::Untested {
+        lines.push(larp_core::i18n::text("menu.page_about.untested").to_owned());
+    }
+    lines.join("~n~")
 }
 
 /// Builds the immutable text table and item specs from `SETTINGS` using the
 /// active `larp_core::i18n` locale.
 fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
     let mut texts = HashMap::new();
-    if let Ok(c) = CString::new(GROUP_TITLE) {
-        texts.insert(GROUP_HASH, c);
+    for (i, title) in GROUPS.iter().enumerate() {
+        if let Ok(c) = CString::new(*title) {
+            texts.insert(SYNTH_HASH_BASE + i as u32, c);
+        }
+    }
+    if let Ok(c) = CString::new(TAB_LABEL) {
+        texts.insert(TAB_LABEL_HASH, c);
     }
 
-    let mut next_hash = SYNTH_HASH_BASE + 1;
+    let mut next_hash = FIRST_ROW_TEXT;
     let mut alloc_text = |s: &str| -> u32 {
         let h = next_hash;
         next_hash += 1;
@@ -237,6 +304,7 @@ fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
         items.push(ItemSpec {
             key: entry.key,
             kind: entry.kind,
+            group: entry.group,
             item_id: SYNTH_HASH_BASE + 0x1000 + idx as u32,
             label_hash,
             alt_label_hash,
@@ -309,6 +377,20 @@ pub fn install(blake3_hex: &str, base: usize) {
         return;
     }
 
+    let bc = &meta.build_categories;
+    // SAFETY: as above.
+    if let Err(e) = unsafe {
+        larp_loader::detour(
+            base + bc.rva,
+            bc.entry,
+            bc.rip_relative,
+            hook_build_categories as *const () as usize,
+            &ORIG_BUILD_CATEGORIES,
+        )
+    } {
+        tracing::warn!("display_menu: build_categories at title+{:#x} refused ({e}); no PC tab", bc.rva);
+    }
+
     let _ = STATE.set(HookState {
         base,
         meta,
@@ -316,7 +398,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         items,
     });
     tracing::info!(
-        "display_menu: hooked Settings -> Display ({} larp options)",
+        "display_menu: hooked Settings -> PC ({} larp options)",
         DISPLAY_ENTRIES.len()
     );
 }
@@ -717,6 +799,30 @@ unsafe fn try_append_built_item(
     }
 }
 
+type AddCategoryFn = unsafe extern "C" fn(*mut c_void, *const u32, u32, u32, u32);
+
+/// After the title's settings tab list is built: one more tab, ours, added
+/// by the title's own `AddCategory` after its own tabs.
+unsafe extern "C" fn hook_build_categories(provider: *mut c_void) {
+    let orig = ORIG_BUILD_CATEGORIES.load(Ordering::Acquire);
+    if orig != 0 {
+        // SAFETY: trampoline produced by `larp_loader::detour` for this exact signature.
+        let f: unsafe extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(orig) };
+        unsafe { f(provider) };
+    }
+    let Some(st) = STATE.get() else { return };
+    if provider.is_null() {
+        return;
+    }
+    let id = PC_TAB_ID;
+    // SAFETY: the title's own adder, on the provider its builder was given,
+    // with the arguments the builder passes for each of its tabs.
+    unsafe {
+        let add: AddCategoryFn = std::mem::transmute(st.base + st.meta.add_category);
+        add(provider, &id, PC_TAB_KEY, TAB_LABEL_HASH, st.meta.category_layout_default);
+    }
+}
+
 unsafe extern "C" fn hook_load_category(list: *mut c_void, tab_id: *const u32) {
     let orig = ORIG_LOAD_CATEGORY.load(Ordering::Acquire);
     if orig != 0 {
@@ -730,33 +836,34 @@ unsafe extern "C" fn hook_load_category(list: *mut c_void, tab_id: *const u32) {
     let Some(st) = STATE.get() else { return };
     // SAFETY: `tab_id` is non-null, passed by the title's `LoadCategory` caller.
     let tid = unsafe { tab_id.read_unaligned() };
-    if tid != st.meta.display_tab_id {
+    if tid != PC_TAB_ID {
         return;
     }
 
     // SAFETY: we are on the UI thread immediately after the title finished
-    // populating `list` for the Display tab.
+    // populating `list` for our tab (which it leaves empty).
     unsafe {
         init_custom_vtables(st.base, &st.meta);
         let find_or_create: FindOrCreateGroupFn =
             std::mem::transmute(st.base + st.meta.find_or_create_group);
-        let desc = [GROUP_HASH, 0u32];
-        let grp = find_or_create(list, &desc);
-        if grp.is_null() {
-            return;
-        }
-        // Guard against duplicate injection if `LoadCategory` is ever re-entered
-        // on a group that already holds items.
-        if ((grp as usize + 4) as *const u32).read_unaligned() != 0 {
-            return;
-        }
-
         let mut added = 0u32;
-        for spec in &st.items {
-            if try_append_built_item(st.base, &st.meta, grp, || {
-                build_item(st.base, &st.meta, spec)
-            }) {
-                added += 1;
+        for g in 0..GROUPS.len() {
+            let desc = [SYNTH_HASH_BASE + g as u32, 0u32];
+            let grp = find_or_create(list, &desc);
+            if grp.is_null() {
+                continue;
+            }
+            // Guard against duplicate injection if `LoadCategory` is ever re-entered
+            // on a group that already holds items.
+            if ((grp as usize + 4) as *const u32).read_unaligned() != 0 {
+                continue;
+            }
+            for spec in st.items.iter().filter(|it| usize::from(it.group) == g) {
+                if try_append_built_item(st.base, &st.meta, grp, || {
+                    build_item(st.base, &st.meta, spec)
+                }) {
+                    added += 1;
+                }
             }
         }
         if added > 0 {
@@ -799,9 +906,13 @@ mod tests {
             let desc = texts.get(&item.desc_hash).expect("desc registered");
             assert!(!label.as_bytes().is_empty(), "empty label for {}", item.key);
             assert!(!desc.as_bytes().is_empty(), "empty desc for {}", item.key);
+            let def = SETTINGS.iter().find(|d| d.key == item.key).expect("in SETTINGS");
+            if !def.about.is_empty() {
+                assert!(desc.to_str().unwrap().starts_with(localized_about(def).as_str()), "F10 help lost for {}", item.key);
+            }
             if matches!(item.kind, WidgetKind::Stepper) {
                 let s = desc.to_str().unwrap();
-                assert!(s.starts_with("1=default,"), "missing choice legend for {}: {s}", item.key);
+                assert!(s.contains("~n~"), "no effect line after the help for {}: {s}", item.key);
                 assert!(item.value_labels.len() >= 2, "missing value labels for {}", item.key);
                 assert!(
                     item.value_labels[0].to_str().unwrap().ends_with(": Default"),

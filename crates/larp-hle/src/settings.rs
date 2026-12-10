@@ -443,6 +443,11 @@ fn ours_status(target: Target) -> String {
 
 pub use extra::{env_chooses, set_by_menu, shader_heap_is};
 
+/// When a change of an option reaches the picture, as F10 says it (localised).
+pub fn effect_text(when: larp_game::settings::When) -> String {
+    file::when_localized(when)
+}
+
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
     settings.with_file_name("menu_style.ini")

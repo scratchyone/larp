@@ -1478,6 +1478,13 @@ pub struct DisplayMenu {
     pub vt_int_inner: usize,
     /// Tab ID hash for `Settings -> Display`.
     pub display_tab_id: u32,
+    /// The settings app's tab list builder (`provider`): clears the tabs and
+    /// adds the title's own, one `add_category` each.
+    pub build_categories: Function,
+    /// `AddCategory(provider, &id, key, label_hash, layout)`.
+    pub add_category: usize,
+    /// The `DEFAULT` tab layout (`joaat("default")`).
+    pub category_layout_default: u32,
     /// UI template hash (`+0x34`) for native boolean toggles.
     pub toggle_type_hash: u32,
 }
@@ -2080,6 +2087,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         vt_int_main: 0x061C_ACA0,
         vt_int_inner: 0x061C_ACF0,
         display_tab_id: 0x8CB1_18F1,
+        build_categories: Function {
+            rva: 0x023A_5590,
+            // push rsi; push rdi; sub rsp, 58h.
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x58],
+            rip_relative: &[],
+        },
+        add_category: 0x023A_5790,
+        category_layout_default: 0xE4DF_46D5,
         toggle_type_hash: 0x21FD_55A2,
     }),
     // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at
