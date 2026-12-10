@@ -2174,6 +2174,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_scene_library_parses_and_pins_the_built_ins_it_copies() {
+        let library = include_str!("../../../tools/scenelib/library.ini");
+        let scenes = scene::parse_file(library, "library").expect("the scene library parses");
+        let get = |name: &str| scenes.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name}")).clone();
+        let same = |copy: &str, built: &str| {
+            let (mut a, mut b) = (get(copy), builtin(built).unwrap());
+            a.name.clear();
+            a.about.clear();
+            b.name.clear();
+            b.about.clear();
+            // No pitch is the default pitch, which downtown names.
+            if a.pitch.is_none() && b.pitch == Some(scene::DEFAULT_PITCH) {
+                a.pitch = b.pitch;
+            }
+            assert_eq!(a, b, "{copy} is {built}");
+        };
+        same("city_day", "downtown");
+        same("city_night_rain", "reflections");
+        same("marina_water", "reflections_water");
+        same("golf_foliage", "lod_foliage");
+        let storm = get("beach_storm");
+        assert_eq!(storm.weather, "am_thunder_storm");
+        assert_eq!(storm.path, builtin("volumetrics").unwrap().path);
+        // Every library scene is a benchmark run needing only the natives the
+        // menu's default route has checked.
+        let checked = extra_natives(&Route::Fly(builtin(benchmark::DEFAULT_ROUTE).unwrap()));
+        for s in &scenes {
+            let wanted = extra_natives(&Route::Fly(s.clone()));
+            assert!(wanted.iter().all(|n| checked.iter().any(|c| c.name == n.name)), "{}", s.name);
+        }
+    }
+
+    #[test]
     fn the_routes_are_downtown_the_showcases_and_scout() {
         assert!(matches!(asked(None), Ok(None)));
         assert!(matches!(asked(Some(" ")), Ok(None)));

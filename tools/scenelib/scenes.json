@@ -1,0 +1,307 @@
+{
+  "schema": "scenelib-1",
+  "scene_file": "library.ini",
+  "defaults": {
+    "seed": 1,
+    "warmup_s": 10,
+    "measure_s": 30,
+    "shots_s": [
+      12,
+      30
+    ],
+    "capture_at_s": 12,
+    "capture_frames": 90,
+    "oracle": "window:6",
+    "env": {
+      "LARP_FRAME_GENERATION": "off"
+    }
+  },
+  "limits": {
+    "boot_to_world_s": 300,
+    "scene_s": 180,
+    "capture_bytes": 32212254720,
+    "library_bytes": 161061273600,
+    "drive_free_floor_bytes": 42949672960,
+    "replay_s": 300
+  },
+  "log_checks": {
+    "stop": [
+      "(?i)device[ _-]?removed|DXGI_ERROR_DEVICE|0x887A000[567]",
+      "panicked at",
+      "bench route: stopped",
+      "bench route: off",
+      "benchmark: off",
+      "benchmark: playlist broken off",
+      "replay capture: the stream could not be written",
+      "card's state could not be taken"
+    ],
+    "fail": [
+      "\\bERROR\\b",
+      "(?i)device[ _-]?removed|DXGI_ERROR_DEVICE|0x887A000[567]",
+      "panicked at",
+      "bench route: stopped",
+      "bench route: off",
+      "benchmark: off",
+      "benchmark: playlist broken off",
+      "replay capture: the stream could not be written",
+      "card's state could not be taken"
+    ],
+    "warn": [
+      "streamed memory: .*refused",
+      "\\bWARN\\b"
+    ]
+  },
+  "scenes": [
+    {
+      "name": "city_day",
+      "batch": 1,
+      "tags": [
+        "city",
+        "day",
+        "aerial",
+        "fast",
+        "streaming"
+      ],
+      "what": "Downtown flight, noon, clear: 40 m over the ground, 2400 m square at 30 m/s, camera sweeping (copy of built-in downtown).",
+      "clock": "12:00",
+      "weather": "sunny",
+      "note": "HOME-3145's downtown lean capture (built-in downtown) is the same scene; reuse it as this scene's first capture once it verifies."
+    },
+    {
+      "name": "city_night_rain",
+      "batch": 1,
+      "tags": [
+        "city",
+        "night",
+        "rain",
+        "reflections",
+        "eye-level"
+      ],
+      "what": "Shore Drive walk north at eye level, 21:30 heavy rain, held 8 s at the Ocean View Hotel (copy of built-in reflections).",
+      "clock": "21:30",
+      "weather": "am_heavyrain"
+    },
+    {
+      "name": "marina_water",
+      "batch": 1,
+      "tags": [
+        "water",
+        "boats",
+        "golden-hour",
+        "reflections"
+      ],
+      "what": "Low pass 3.5 m over Vice Beach Marina's basin into the low sun, 17:30 sunny (copy of built-in reflections_water).",
+      "clock": "17:30",
+      "weather": "sunny"
+    },
+    {
+      "name": "golf_foliage",
+      "batch": 1,
+      "tags": [
+        "foliage",
+        "lod",
+        "day"
+      ],
+      "what": "Glide 3 m over Leaf Links Golf Club at 13:00, looking at the Washington Beach towers (copy of built-in lod_foliage).",
+      "clock": "13:00",
+      "weather": "sunny"
+    },
+    {
+      "name": "beach_storm",
+      "batch": 1,
+      "tags": [
+        "beach",
+        "storm",
+        "rain",
+        "lightning",
+        "foliage"
+      ],
+      "what": "Beach walk 2.5 m up looking west through the palms, 16:00 thunderstorm (volumetrics path, new weather).",
+      "clock": "16:00",
+      "weather": "am_thunder_storm"
+    }
+  ],
+  "planned": [
+    {
+      "name": "city_night_clear",
+      "tags": [
+        "city",
+        "night"
+      ],
+      "needs": "nothing new: city_day's path at 23:00 am_clear"
+    },
+    {
+      "name": "city_fog_dusk",
+      "tags": [
+        "city",
+        "fog"
+      ],
+      "needs": "nothing new: city_day's path at 19:00 am_fog"
+    },
+    {
+      "name": "shore_morning_shadows",
+      "tags": [
+        "city",
+        "shadows",
+        "palms"
+      ],
+      "needs": "nothing new: built-in shadows path, 09:30 sunny"
+    },
+    {
+      "name": "beach_sunset_haze",
+      "tags": [
+        "beach",
+        "volumetrics"
+      ],
+      "needs": "nothing new: built-in volumetrics path, 18:45 am_mixed"
+    },
+    {
+      "name": "beach_hurricane",
+      "tags": [
+        "beach",
+        "storm",
+        "wind"
+      ],
+      "needs": "nothing new: volumetrics path, hurricane"
+    },
+    {
+      "name": "marina_night",
+      "tags": [
+        "water",
+        "night",
+        "lights"
+      ],
+      "needs": "nothing new: marina path at 22:00 am_clear"
+    },
+    {
+      "name": "golf_fog_dawn",
+      "tags": [
+        "foliage",
+        "fog"
+      ],
+      "needs": "nothing new: golf path at 06:30 am_fog"
+    },
+    {
+      "name": "shore_crowd_noon",
+      "tags": [
+        "crowds",
+        "beach"
+      ],
+      "needs": "nothing new: shadows path at 14:00 sunny (people come with the seeded world; not spawned)"
+    },
+    {
+      "name": "vice_timelapse",
+      "tags": [
+        "timelapse",
+        "sky",
+        "water"
+      ],
+      "needs": "cinematic preset (fixed camera, clock sweep); free script camera untested in game"
+    },
+    {
+      "name": "car_paint_orbit",
+      "tags": [
+        "vehicle",
+        "close-up"
+      ],
+      "needs": "cinematic preset (orbit camera, car subject); untested in game"
+    },
+    {
+      "name": "character_close_up",
+      "tags": [
+        "character",
+        "hair",
+        "skin"
+      ],
+      "needs": "cinematic preset character_hair_shadows; untested in game"
+    },
+    {
+      "name": "swamp_everglades",
+      "tags": [
+        "swamp",
+        "foliage",
+        "water"
+      ],
+      "needs": "coordinates: one scout boot (LARP_BENCH_ROUTE=scout) or the community map's places.csv"
+    },
+    {
+      "name": "interior_lit",
+      "tags": [
+        "interior",
+        "lit"
+      ],
+      "needs": "coordinates of a lit interior; check the path camera's focus streams the interior in"
+    },
+    {
+      "name": "interior_dark",
+      "tags": [
+        "interior",
+        "dark"
+      ],
+      "needs": "coordinates of a dark interior (garage, warehouse)"
+    },
+    {
+      "name": "highway_fast",
+      "tags": [
+        "fast",
+        "driving",
+        "streaming"
+      ],
+      "needs": "highway coordinates for a ground-level path at 35-45 m/s"
+    },
+    {
+      "name": "aircraft_view",
+      "tags": [
+        "aerial",
+        "aircraft"
+      ],
+      "needs": "a plane or helicopter model key (scout logs it from inside one); else a high path camera stands in"
+    },
+    {
+      "name": "boat_ride",
+      "tags": [
+        "water",
+        "boat"
+      ],
+      "needs": "a boat model key (car_model) and a water path"
+    },
+    {
+      "name": "explosions",
+      "tags": [
+        "particles",
+        "explosions"
+      ],
+      "needs": "code: ADD_EXPLOSION / particle natives in benchroute (not wired)"
+    },
+    {
+      "name": "cutscene",
+      "tags": [
+        "cinematic",
+        "cutscene"
+      ],
+      "needs": "code or a save at a cutscene trigger; the title's opening in-engine cutscene is reachable from a new game only"
+    },
+    {
+      "name": "start_screen",
+      "tags": [
+        "menu"
+      ],
+      "needs": "no route: a capture window by frame (LARP_REPLAY_WINDOW=<frame>) at the start screen, as cap1"
+    },
+    {
+      "name": "pause_menu",
+      "tags": [
+        "menu"
+      ],
+      "needs": "the runner to press Esc in the world (input injection), or a native to open the pause menu"
+    },
+    {
+      "name": "map_screen",
+      "tags": [
+        "menu",
+        "map"
+      ],
+      "needs": "as pause_menu, then the map tab"
+    }
+  ]
+}
