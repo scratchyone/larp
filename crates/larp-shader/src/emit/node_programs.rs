@@ -87,8 +87,8 @@ fn log2(n: u32) -> u32 {
 }
 
 /// The console program of `kind` for a group of `threads` (each a power
-/// of two).
-pub fn program(kind: Kind, threads: [u32; 3]) -> NativeProgram {
+/// of two), in console waves of 64 lanes with `wave64`, else 32.
+pub fn program(kind: Kind, threads: [u32; 3], wave64: bool) -> NativeProgram {
     let [lx, ly, _] = threads.map(log2);
     let lt = log2(threads.iter().product());
     let mut w = vec![
@@ -147,7 +147,7 @@ pub fn program(kind: Kind, threads: [u32; 3]) -> NativeProgram {
     let lds_bytes: u32 = if kind == Kind::Lds { threads.iter().product::<u32>() * 4 } else { 0 };
     NativeProgram {
         stage: HwStage::Cs,
-        wave64: false,
+        wave64,
         vgprs: 16,
         layout: vec![
             RootParam {
