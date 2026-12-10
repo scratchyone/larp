@@ -1,7 +1,7 @@
 #!/bin/bash
 # Differential run of two larp translator revisions on a corpus of console containers.
 #
-#   diff-revs.sh --old <rev>[+<patch>] --new <rev>[+<patch>] --corpus <dir> --work <dir> [--seeds N] [--jobs N]
+#   diff-revs.sh --old <rev>[+<patch>] --new <rev>[+<patch>] --corpus <dir> --work <dir> [--seeds N] [--jobs N] [--translate-only]
 #
 # OLD_ENV / NEW_ENV (e.g. NEW_ENV="LARP_OPT_MEM_GROUPS=1") are set only for that side's translate,
 # so an opt-in lowering bit can be tested against the same revision with it off.
@@ -18,11 +18,11 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 harness=$(cd "$here/.." && pwd)            # crates/larp-shader-fuzz
 repo=$(cd "$harness/../.." && pwd)
-seeds=4; jobs=$(nproc); old=""; new=""; corpus=""; work=""
+seeds=4; jobs=$(nproc); old=""; new=""; corpus=""; work=""; tonly=""
 while [ $# -gt 0 ]; do
   case $1 in
     --old) old=$2; shift 2;; --new) new=$2; shift 2;; --corpus) corpus=$(realpath "$2"); shift 2;;
-    --work) mkdir -p "$2"; work=$(realpath "$2"); shift 2;; --seeds) seeds=$2; shift 2;; --jobs) jobs=$2; shift 2;;
+    --work) mkdir -p "$2"; work=$(realpath "$2"); shift 2;; --translate-only) tonly=1; shift;; --seeds) seeds=$2; shift 2;; --jobs) jobs=$2; shift 2;;
     *) echo "unknown $1"; exit 2;;
   esac
 done
@@ -50,6 +50,11 @@ side() { # side <label> <rev[+patch]>
 }
 side old "$old"
 side new "$new"
+# How many translations the change touches at all (identical DXIL needs no execution).
+nd=0; nt=0
+for f in "$work"/run-old/*.dxil; do nt=$((nt + 1)); cmp -s "$f" "$work/run-new/$(basename "$f")" || nd=$((nd + 1)); done
+echo "dxil: $nd of $nt translations differ between old and new"
+if [ -n "$tonly" ]; then exit 0; fi
 
 # The harness: this checkout, Windows build.
 (cd "$repo" && cargo build -q --release -p larp-shader-fuzz --features exec --target x86_64-pc-windows-gnu --bin fuzz-diff)
