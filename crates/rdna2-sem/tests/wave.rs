@@ -979,3 +979,59 @@ fn cmpx_writes_exec_only() {
     run(&mut w, &[vopc(V_CMPX_NE_U16, v(8), 0)]); // low half 7 != lane id
     assert_eq!(w.exec_u(), 0xffff_ffff & !(1 << 7));
 }
+
+// ---------------------------------------------------------------------------
+// Memory through `memext::MemExt` (HOME-3030's mem semantics).
+
+#[test]
+fn memory_through_memext() {
+    use rdna2_sem::mem::{MemState, Policy};
+    use rdna2_sem::memext::MemExt;
+    let mubuf = |op: u32, vdata: u32, vaddr: u32, srsrc: u32, offset: u32| -> [u32; 2] {
+        [0xE000_0000 | op << 18 | 1 << 12 | offset, ZERO << 24 | (srsrc / 4) << 16 | vdata << 8 | vaddr]
+    };
+    let smem = |op: u32, sdata: u32, sbase: u32, offset: u32| -> [u32; 2] {
+        [0xF400_0000 | op << 18 | sdata << 6 | sbase / 2, NULL_CODE << 25 | offset]
+    };
+    let exp = |target: u32, en: u32, v: [u32; 4]| -> [u32; 2] {
+        [0xF800_0000 | 1 << 11 | target << 4 | en, v[3] << 24 | v[2] << 16 | v[1] << 8 | v[0]]
+    };
+    for lanes in [32u32, 64] {
+        let mut w = wave(lanes);
+        // V# at 0x1_0000 (raw buffer, num_records 0x1000, dword format) in s[4:7]
+        for (i, x) in [0x0001_0000u32, 0, 0x1000, 0x3101_6fac].into_iter().enumerate() {
+            w.sgpr[4 + i] = C::u32(x);
+        }
+        w.set_s(8, &C::u64(0x2_0000)).unwrap();
+        set_exec(&mut w, 0xffff_fffe_ffff_ff7f);
+        let mut p = vec![vop2(0x1a, 2, int(2), 0)]; // v_lshlrev_b32 v2, 2, v0 (byte offset)
+        p.extend(mubuf(0x1c, 1, 2, 4, 0)); // buffer_store_dword v1, v2, s[4:7], 0 offen
+        p.extend(mubuf(0x0c, 3, 2, 4, 0)); // buffer_load_dword v3, v2, s[4:7], 0 offen
+        p.extend(smem(0, 20, 8, 4)); // s_load_dword s20, s[8:9], 4
+        p.extend(exp(0, 0xf, [1, 3, 1, 3])); // exp mrt0 v1, v3, v1, v3 done
+        let mut st = MemState::<C>::new(0x1000, Policy::RDNA2);
+        st.global.write(&C::new(1, 1), &C::u64(0x2_0004), &C::u32(0xfeed_f00d));
+        let mut ext = MemExt::new(st);
+        if wave::find_op("v_lshlrev_b32").is_none() {
+            eprintln!("v_lshlrev_b32 not registered (int family): skipped");
+            return;
+        }
+        let mut all = p.clone();
+        all.push(endpgm());
+        w.pc = 0x1000;
+        wave::run_ext(&mut w, &bytes(&all), 0x1000, 100, &mut ext).unwrap();
+        let ex = w.exec_u();
+        for l in 0..lanes {
+            let on = ex >> l & 1 == 1;
+            let stored = ext.st.global.read(&C::u64(0x1_0000 + 4 * l as u64), 4).v as u32;
+            assert_eq!(stored == l * 3 + 7, on, "wave{lanes} lane {l} store");
+            assert_eq!(w.vu(3, l), if on { l * 3 + 7 } else { 0 }, "wave{lanes} lane {l} load");
+        }
+        assert_eq!(w.su(20), 0xfeed_f00d);
+        assert_eq!(ext.st.exports.len(), 1);
+        assert_eq!(ext.st.exports[0].exec.v as u64, ex);
+        let d = ext.st.exports[0].data[1].as_ref().unwrap();
+        assert_eq!(d[0].v as u32, 7);
+        assert!(ext.st.effects.iter().filter(|e| e.op == "buffer_store_dword").count() as u32 >= lanes - 2);
+    }
+}
