@@ -146,7 +146,10 @@ pub fn rewrite(pe: &Pe, an: &Analysis, plan: &Plan) -> Result<Rewritten> {
             if let Ok(Some((o, t))) = outbound_field(&i, &offs, lo, base + oe as u64) {
                 let new_ip = base + nb as u64 + (i.ip() - lo);
                 let end = new_ip + i.len() as u64;
-                let disp = map(t) as i64 - end as i64;
+                // Branches go straight to a moved function's new entry; an address taken as data
+                // (lea, a memory operand) keeps its value, the old entry, so pointers compare equal.
+                let to = if i.is_ip_rel_memory_operand() { t } else { map(t) };
+                let disp = to as i64 - end as i64;
                 if disp < i32::MIN as i64 || disp > i32::MAX as i64 {
                     bail!("displacement out of range at {:#x}", i.ip());
                 }

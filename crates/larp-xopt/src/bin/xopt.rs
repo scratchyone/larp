@@ -6,13 +6,9 @@
 //!
 //! `--pin` lists function RVAs (hex, one per line, `#` comments) that must
 //! stay where they are (code the host patches or hooks). The profile is
-//! `cpusample.py profile` output: samples per function and call edges.
+//! `cpusample.py profile` output: samples per function and call edges (text).
 
-mod analyze;
-mod layout;
-mod pe;
-mod rewrite;
-mod validate;
+use larp_xopt::{analyze, layout, pe, rewrite, validate};
 
 use std::collections::{BTreeMap, HashSet};
 

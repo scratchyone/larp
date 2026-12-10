@@ -5,17 +5,13 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, Result};
-use serde::Deserialize;
+use anyhow::{Context, Result, bail};
 
 use crate::analyze::Analysis;
 
-#[derive(Deserialize)]
-struct Raw {
-    functions: HashMap<String, u64>,
-    edges: Vec<(String, String, String, u64)>,
-}
-
+/// A sampled profile of one image, in RVAs. Text, one record per line:
+/// `f <function> <samples>` and `e <caller function> <callee function> <samples>`
+/// (hex RVAs, `#` comments), as `tools/cpusample/cpusample.py profile` writes it.
 pub struct Profile {
     pub functions: HashMap<u32, u64>,
     /// (caller function, callee function) -> samples
@@ -27,17 +23,24 @@ fn hex(s: &str) -> Result<u32> {
 }
 
 impl Profile {
-    pub fn read(path: &str) -> Result<Profile> {
-        let raw: Raw = serde_json::from_slice(&std::fs::read(path).with_context(|| path.to_string())?)?;
+    pub fn parse(text: &str) -> Result<Profile> {
         let mut functions = HashMap::new();
-        for (k, v) in raw.functions {
-            functions.insert(hex(&k)?, v);
-        }
         let mut edges = HashMap::new();
-        for (caller, _site, callee, n) in raw.edges {
-            *edges.entry((hex(&caller)?, hex(&callee)?)).or_insert(0) += n;
+        for line in text.lines() {
+            let l = line.split('#').next().unwrap_or("").trim();
+            let w: Vec<&str> = l.split_whitespace().collect();
+            match w.as_slice() {
+                [] => {}
+                ["f", f, n] => *functions.entry(hex(f)?).or_insert(0) += n.parse::<u64>()?,
+                ["e", a, b, n] => *edges.entry((hex(a)?, hex(b)?)).or_insert(0) += n.parse::<u64>()?,
+                _ => bail!("bad profile line: {line}"),
+            }
         }
         Ok(Profile { functions, edges })
+    }
+
+    pub fn read(path: &str) -> Result<Profile> {
+        Profile::parse(&std::fs::read_to_string(path).with_context(|| path.to_string())?)
     }
 
     pub fn samples(&self, f: u32) -> u64 {

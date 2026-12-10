@@ -361,10 +361,15 @@ def profile(args):
             fc, fr_ = img.func_of(callee), img.func_of(caller)
             if fc is not None and fr_ is not None:
                 edges[(fr_, caller, fc)] += 1
-    json.dump(dict(module=tm, leaf={hex(k): v for k, v in leaf.items()},
-                   functions={hex(k): v for k, v in fn.items()},
-                   edges=[[hex(a), hex(b), hex(c), n] for (a, b, c), n in edges.items()]),
-              open(args.out, 'w'))
+    with open(args.out, 'w') as o:
+        o.write(f'# xopt profile of {tm} from {args.file}\n')
+        for k, v in sorted(fn.items()):
+            o.write(f'f {k:x} {v}\n')
+        per = collections.Counter()
+        for (a, _site, c), n in edges.items():
+            per[(a, c)] += n
+        for (a, c), n in sorted(per.items()):
+            o.write(f'e {a:x} {c:x} {n}\n')
     print(f'{len(leaf)} leaf addresses, {len(fn)} functions, {len(edges)} call edges -> {args.out}')
 
 
