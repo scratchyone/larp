@@ -45,6 +45,12 @@ pub struct LaneCounts {
     pub after_alu: u32,
     /// Distinct factors the accumulators read.
     pub factors: u32,
+    /// Guards left out: a tested constant; behind an effect in their block (next round's);
+    /// in a region the lane would not make cheaper.
+    pub skip_const: u32,
+    pub skip_unprofitable: u32,
+    /// Selects of `+0.0` and a product whose condition is not a zero test of its factors.
+    pub unmatched: u32,
 }
 
 thread_local! {
@@ -117,10 +123,38 @@ impl Module {
             .count() as u32
     }
 
+    /// `select(c, +0.0, x * y)` with `c` not a zero test of `x` or `y`.
+    fn count_unmatched_zero_selects(&self) -> u32 {
+        let reached = self.reached();
+        let mut n = 0;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                if let Op::Select(_, t, V::Inst(p)) = self.insts[i as usize].op
+                    && self.float_k(t).map(f32::to_bits) == Some(0)
+                    && matches!(self.insts[p as usize].op, Op::Bin(Bin::Mul, ..))
+                    && self.legacy_guard(i).is_none()
+                {
+                    n += 1;
+                    if std::env::var_os("LANE_DEBUG").is_some() {
+                        let Op::Select(c, ..) = self.insts[i as usize].op else { unreachable!() };
+                        if let V::Inst(ci) = c {
+                            eprintln!("unmatched cond {:?}", self.insts[ci as usize].op);
+                        }
+                    }
+                }
+            }
+        }
+        n
+    }
+
     /// Splits every block's guarded legacy multiplies into a fast lane and an exact
     /// fallback ([`LEGACY_LANE`](super::LEGACY_LANE)).
     pub(crate) fn legacy_lane(&mut self) -> bool {
         let mut counts = LaneCounts { guards: self.count_legacy_guards(), ..Default::default() };
+        counts.unmatched = self.count_unmatched_zero_selects();
         let effects = self.effects();
         let movable_call: Vec<bool> = self
             .funcs
@@ -183,6 +217,7 @@ impl Module {
                 // A tested constant decides the guard: zero always fires, a normal never does
                 // (`FINITE_MUL` has those); keep any guard on a constant out.
                 if g.tested.iter().any(|&x| self.float_k(x).is_some()) {
+                    counts.skip_const += 1;
                     continue;
                 }
                 cond_nodes.extend(nodes);
@@ -281,6 +316,10 @@ impl Module {
         let after = work + 3 * nf - 1 + 1;
         let after_alu = work_alu + 2 * nf - 1 + 1;
         if after_alu >= before_alu {
+            counts.skip_unprofitable += laned.len() as u32;
+            if std::env::var_os("LANE_DEBUG").is_some() {
+                eprintln!("unprofitable: guards {} work {} conds {} factors {} region {}", laned.len(), work, slow_conds.len(), nf, region.len());
+            }
             return None;
         }
         // Build: the fast side stays in `b`, the slow side is `slow`, `join` takes the tail.
