@@ -194,6 +194,10 @@ pub const MS_PS_REMAT: u32 = 8_388_608;
 /// are that value ([`Module::eliminate_uniform_wave_reads`] in its graphics
 /// form).
 pub const MS_PS_UNIFORM: u32 = 16_777_216;
+/// DXC's LLVM optimizer over the written module (`emit::dxc`), opt-in
+/// (`LARP_OPT_DXC_O3=1`, [`crate::emit::shader_opt`]): not a pass of
+/// [`MODULE`], and not one `LARP_SHADER_OPT` turns on.
+pub const DXC_O3: u32 = 536_870_912;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD

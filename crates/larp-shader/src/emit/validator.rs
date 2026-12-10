@@ -10,10 +10,10 @@ use std::path::PathBuf;
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
-type Hresult = i32;
+pub(super) type Hresult = i32;
 
 #[repr(C)]
-struct Guid(u32, u16, u16, [u8; 8]);
+pub(super) struct Guid(pub(super) u32, pub(super) u16, pub(super) u16, pub(super) [u8; 8]);
 
 const CLSID_DXC_VALIDATOR: Guid = Guid(
     0x8ca3_e215,
@@ -34,14 +34,14 @@ type CreateInstance =
     unsafe extern "system" fn(*const Guid, *const Guid, *mut *mut c_void) -> Hresult;
 
 /// COM object: a pointer to a table of method pointers.
-type Object = *mut *const usize;
+pub(super) type Object = *mut *const usize;
 
-unsafe fn method<F: Copy>(obj: Object, slot: usize) -> F {
+pub(super) unsafe fn method<F: Copy>(obj: Object, slot: usize) -> F {
     // SAFETY: the caller names a slot of the object's interface.
     unsafe { std::mem::transmute_copy(&*(*obj).add(slot)) }
 }
 
-unsafe fn release(obj: Object) {
+pub(super) unsafe fn release(obj: Object) {
     if !obj.is_null() {
         // SAFETY: slot 2 of every COM interface is Release.
         unsafe { method::<unsafe extern "system" fn(Object) -> u32>(obj, 2)(obj) };
@@ -51,7 +51,7 @@ unsafe fn release(obj: Object) {
 /// An `IDxcBlob` over our bytes: QueryInterface, AddRef, Release,
 /// GetBufferPointer, GetBufferSize. Lives on the caller's stack.
 #[repr(C)]
-struct Blob {
+pub(super) struct Blob {
     vtable: *const BlobVtable,
     data: *mut u8,
     len: usize,
@@ -107,6 +107,17 @@ static BLOB_VTABLE: BlobVtable = BlobVtable {
     ptr: blob_ptr,
     len: blob_len,
 };
+
+impl Blob {
+    /// A blob over `bytes`, which must outlive every call it is passed to.
+    pub(super) fn new(bytes: &mut [u8]) -> Self {
+        Blob {
+            vtable: &BLOB_VTABLE,
+            data: bytes.as_mut_ptr(),
+            len: bytes.len(),
+        }
+    }
+}
 
 pub struct Validator {
     object: Object,
@@ -164,11 +175,7 @@ impl Validator {
     /// Validates `container` and signs it in place; the error text if it
     /// is rejected.
     pub fn validate(&mut self, container: &mut [u8]) -> Result<(), String> {
-        let mut blob = Blob {
-            vtable: &BLOB_VTABLE,
-            data: container.as_mut_ptr(),
-            len: container.len(),
-        };
+        let mut blob = Blob::new(container);
         // SAFETY: IDxcValidator::Validate (slot 3) with our blob; then
         // IDxcOperationResult GetStatus (3) and GetErrorBuffer (5), and
         // IDxcBlob GetBufferPointer (3) / GetBufferSize (4).

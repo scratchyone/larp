@@ -105,6 +105,7 @@ pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
+pub mod dxc;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
@@ -235,7 +236,28 @@ pub fn loop_report() -> bool {
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| {
+        let passes = parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref());
+        if switch_on(std::env::var("LARP_OPT_DXC_O3").ok().as_deref()) {
+            passes | bitcode::opt::DXC_O3
+        } else {
+            passes
+        }
+    })
+}
+
+/// Whether DXC's optimizer runs over translated shaders
+/// (`LARP_OPT_DXC_O3`, [`dxc`]).
+pub fn dxc_o3() -> bool {
+    shader_opt() & bitcode::opt::DXC_O3 != 0
+}
+
+/// Whether an opt-in switch's value turns it on: `1`, `on` or `true`
+/// (trimmed); off when unset or anything else.
+fn switch_on(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or

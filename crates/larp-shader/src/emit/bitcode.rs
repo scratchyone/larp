@@ -26,6 +26,8 @@ mod bfe_tests;
 mod bloat_tests;
 #[cfg(test)]
 mod native16_tests;
+#[cfg(test)]
+mod dxc_tests;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -280,11 +282,37 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+/// Whether `name` is a `dx.op` function whose result reads the other lanes
+/// of the quad: the samples that take implicit derivatives and the level
+/// of detail (`OP::IsDxilOpGradient`). The lowering makes derivatives of
+/// its own from quad reads, which are not `readnone` or `readonly` and so
+/// already stay where they are; DXIL's `derivCoarseX` and the like share
+/// their function (`dx.op.unary.f32`) with other operations and are not
+/// emitted.
+pub(crate) fn gradient_op(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("dx.op.") else { return false };
+    let class = rest.split('.').next().unwrap_or_default();
+    matches!(
+        class,
+        "sample" | "sampleBias" | "sampleCmp" | "sampleCmpBias" | "calculateLOD" | "writeSamplerFeedback" | "writeSamplerFeedbackBias"
+    )
+}
+
 struct Func {
     name: String,
     ty: Ty,
     attr: Option<Attr>,
     body: bool,
+}
+
+impl Func {
+    /// The attribute list (group) the function record names: its own
+    /// [`Attr`]'s, or with `convergent` that group's convergent twin (5-7)
+    /// for a [`gradient_op`].
+    fn attr_list(&self, convergent: bool) -> u64 {
+        let attr = self.attr.map_or(0, |a| a as u64);
+        if convergent && (1..=3).contains(&attr) && gradient_op(&self.name) { attr + 4 } else { attr }
+    }
 }
 
 /// A metadata node operand.
@@ -1051,6 +1079,18 @@ impl Module {
     }
 
     pub fn write(&self) -> Vec<u8> {
+        self.write_with(false)
+    }
+
+    /// The bitcode [`super::dxc`] gives DXC's optimizer: as [`Self::write`],
+    /// with the `dx.op` functions whose result depends on the neighbouring
+    /// lanes of the quad ([`gradient_op`]) also `convergent`, so that no
+    /// pass moves them into control flow fewer lanes take.
+    pub(crate) fn write_for_dxc(&self) -> Vec<u8> {
+        self.write_with(true)
+    }
+
+    fn write_with(&self, convergent: bool) -> Vec<u8> {
         let est_words = self
             .insts
             .len()
@@ -1065,14 +1105,20 @@ impl Module {
         w.enter(MODULE_BLOCK, 3);
         w.record(1, &[1]); // VERSION: relative value ids
 
-        // Attribute groups 1-4 and one list per group.
-        w.enter(PARAMATTR_GROUP_BLOCK, 3);
-        for (id, kinds) in [
-            (1, &[18u64, 20][..]),
+        // Attribute groups 1-4 (5-7: 1-3 and `convergent`, for DXC's
+        // optimizer only) and one list per group.
+        let groups: &[(u64, &[u64])] = &[
+            (1, &[18, 20]),
             (2, &[18]),
             (3, &[18, 21]),
             (4, &[12, 18]),
-        ] {
+            (5, &[18, 20, 43]),
+            (6, &[18, 43]),
+            (7, &[18, 21, 43]),
+        ];
+        let groups = if convergent { groups } else { &groups[..4] };
+        w.enter(PARAMATTR_GROUP_BLOCK, 3);
+        for &(id, kinds) in groups {
             r.clear();
             r.extend([id, 0xFFFF_FFFF]);
             for &k in kinds {
@@ -1082,7 +1128,7 @@ impl Module {
         }
         w.exit();
         w.enter(PARAMATTR_BLOCK, 3);
-        for id in 1..=4 {
+        for &(id, _) in groups {
             w.record(2, &[id]);
         }
         w.exit();
@@ -1150,7 +1196,7 @@ impl Module {
         for f in &self.funcs {
             // [type, cc, isproto, linkage, paramattr, align, section,
             // visibility, gc, unnamed_addr, prologue, dllstorage, comdat, prefix]
-            let attr = f.attr.map_or(0, |a| a as u64);
+            let attr = f.attr_list(convergent);
             w.record(
                 8,
                 &[
