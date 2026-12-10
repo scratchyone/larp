@@ -37,7 +37,22 @@ blackwell-probe spirv in.dxil out.spv                       # the conversion alo
 `--no-robust` (turn off buffer robustness; on by default because D3D12
 buffer views are bounds-checked), `--filter SUBSTR`, `--limit N`,
 `--keep-driver-cache` (by default `__GL_SHADER_DISK_CACHE=0` so every
-pipeline is a cold compile).
+pipeline is a cold compile), `--validate` (Khronos validation layer; its
+messages land in each row's notes), `--any-wave` (do not enforce a
+required wave size, for test drivers whose subgroup size is not 32).
+
+## Testing without an NVIDIA GPU
+
+Mesa's RADV in null-hardware mode is a real shader compiler that exposes
+`VK_KHR_pipeline_executable_properties`, so the whole path runs on any
+Linux box (the numbers are then AMD's: VGPRs, ACO instructions):
+
+```sh
+RADV_FORCE_FAMILY=navi31 blackwell-probe measure DIR --device RADV --validate
+blackwell-probe measure DIR --device llvmpipe --validate --any-wave   # lavapipe: mesh shaders, no statistics
+```
+
+The Windows build also runs under Wine this way (winevulkan).
 
 Files are paired by their path relative to the given directory, so a
 `LARP_SHADER_SAVE` dump from two builds pairs up by name.
@@ -109,7 +124,7 @@ Groups of 32 threads (one wave32 warp) are capped at 24 warps (50%) by the
 ```sh
 ./fetch-dxil-spirv.sh                     # pinned dxil-spirv + submodules into third_party/
 cargo build --release                     # Linux
-cargo xwin build --release --target x86_64-pc-windows-msvc   # Windows exe from Linux
+cargo xwin build --release --target x86_64-pc-windows-msvc   # Windows exe from Linux (needs the VC++ 2015-2022 runtime on the target)
 cargo build --release --no-default-features                  # estimator only, no C++ or Vulkan
 cargo test --no-default-features          # model, container, SPIR-V and report tests
 ```

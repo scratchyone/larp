@@ -67,7 +67,10 @@ fn main() {
             cfg.define("DXIL_SPIRV_CLI", "OFF")
                 .profile("Release")
                 .build_target("dxil-spirv-c-static");
-            if !msvc {
+            if msvc {
+                // clang-cl takes dxil-spirv's GCC/Clang branch, which leaves out NOMINMAX.
+                cfg.cxxflag("-DNOMINMAX").cflag("-DNOMINMAX").cxxflag("-D_CRT_SECURE_NO_WARNINGS");
+            } else {
                 cfg.define("CMAKE_POSITION_INDEPENDENT_CODE", "ON");
             }
             cfg.build().join("build")
