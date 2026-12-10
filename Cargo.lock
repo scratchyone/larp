@@ -277,6 +277,7 @@ dependencies = [
  "larp-gpu",
  "larp-pipeline",
  "larp-rhi",
+ "larp-rhi-prof",
  "larp-rhi-rec",
  "larp-shader",
  "larp-tracy",
@@ -362,6 +363,14 @@ dependencies = [
 
 [[package]]
 name = "larp-rhi-mem"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "larp-rhi",
+]
+
+[[package]]
+name = "larp-rhi-prof"
 version = "0.1.0"
 dependencies = [
  "anyhow",
