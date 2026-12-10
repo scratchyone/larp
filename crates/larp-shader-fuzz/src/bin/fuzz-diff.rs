@@ -497,7 +497,9 @@ fn exec(a: &Args) {
                                 && let Some(c) = oracle::read_outputs(&d.join(name).join(format!("s{seed}")), &w)
                             {
                                 for (i, r) in [&o, &n].into_iter().enumerate() {
-                                    let same = diff::first_difference(&c, r).is_none();
+                                    // The fault list is the host's, not a console buffer.
+                                    let r: Vec<_> = r.iter().filter(|(k, _)| *k != world::BufKey::Faults).cloned().collect();
+                                    let same = diff::first_difference_nan(&c, &r, nan_equal).is_none();
                                     if oracle_v[i] != "DIFFERS" {
                                         oracle_v[i] = if same { "same" } else { "DIFFERS" }.into();
                                     }
