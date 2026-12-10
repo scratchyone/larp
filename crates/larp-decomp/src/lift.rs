@@ -845,7 +845,6 @@ impl<'a> L<'a> {
     fn scalar_phi(&self, ph: &larp_shader::ir::Phi) -> bool {
         !matches!(ph.reg, Reg::V(_))
             && !is_exec(ph.reg)
-            && !self.st.phi_masks.contains_key(&ph.value)
             && !self.st.masks.contains_key(&ph.value)
             && !self.st.highs.contains_key(&ph.value)
             && !self.nodata.contains(&ph.value)
