@@ -45,6 +45,8 @@ cc = "1"
 larp-shader = { workspace = true, features = ["host"] }
 # Turns `test-shim` on for this crate's tests and for nothing else.
 larp-gpu = { path = ".", features = ["test-shim"] }
+# The Vulkan recording's mock device (`draw/batch_model_tests.rs`, feature `vulkan`).
+larp-rhi-rec = { path = "../larp-rhi-rec", features = ["mock"] }
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

@@ -9,7 +9,8 @@ pub mod recorder;
 pub use layout::{LayoutError, ParamKind, PushLayout};
 pub use recorder::{Action, Depth, Identity, Point, RecordArg, Recorder, Resolve, Stats, Target, Unsupported};
 
-#[cfg(test)]
+/// The op-recording mock device (for tests here and in `larp-gpu`).
+#[cfg(any(test, feature = "mock"))]
 pub mod mock;
 #[cfg(test)]
 mod tests;

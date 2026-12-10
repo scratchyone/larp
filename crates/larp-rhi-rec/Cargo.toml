@@ -10,5 +10,9 @@ publish.workspace = true
 [dependencies]
 larp-rhi = { path = "../larp-rhi" }
 
+[features]
+# The op-recording mock device, for other crates' tests.
+mock = []
+
 [lints]
 workspace = true
