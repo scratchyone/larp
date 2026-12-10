@@ -50,12 +50,12 @@ device = [
     ('DEVICE', 12, 'create_list', [DEV, ('nodes', 'u32', 'v'), ('kind', 'u32', 'v'), ('allocator', 'This', 'o'), ('pipeline', 'This', 'o'), IID, OUT], 'i32'),
     ('DEVICE', 14, 'create_descriptor_heap', [DEV, ('desc', 'p', 'b:32'), IID, OUT], 'i32', 'pre:descriptor_heap', 'post:descriptor_heap'),
     ('DEVICE', 16, 'create_root', [DEV, ('nodes', 'u32', 'v'), ('blob', 'p', 'b:size'), ('size', 'usize', 'v'), IID, OUT], 'i32'),
-    ('DEVICE', 17, 'create_cbv', [DEV, ('desc', 'p', 'b:16'), ('handle', 'u64', 'v')], ''),
-    ('DEVICE', 18, 'create_srv', [DEV, ('resource', 'This', 'o'), ('desc', 'p', 'b:40'), ('handle', 'u64', 'v')], ''),
-    ('DEVICE', 19, 'create_uav', [DEV, ('resource', 'This', 'o'), ('counter', 'This', 'o'), ('desc', 'p', 'b:40'), ('handle', 'u64', 'v')], ''),
+    ('DEVICE', 17, 'create_cbv', [DEV, ('desc', 'p', 'b:16'), ('handle', 'u64', 'v')], '', 'post:slot:handle'),
+    ('DEVICE', 18, 'create_srv', [DEV, ('resource', 'This', 'o'), ('desc', 'p', 'b:40'), ('handle', 'u64', 'v')], '', 'post:slot:handle'),
+    ('DEVICE', 19, 'create_uav', [DEV, ('resource', 'This', 'o'), ('counter', 'This', 'o'), ('desc', 'p', 'b:40'), ('handle', 'u64', 'v')], '', 'post:slot:handle'),
     ('DEVICE', 20, 'create_rtv', [DEV, ('resource', 'This', 'o'), ('desc', 'p', 'b:24'), ('handle', 'u64', 'v')], ''),
     ('DEVICE', 21, 'create_dsv', [DEV, ('resource', 'This', 'o'), ('desc', 'p', 'b:24'), ('handle', 'u64', 'v')], ''),
-    ('DEVICE', 22, 'create_sampler', [DEV, ('desc', 'p', 'b:52'), ('handle', 'u64', 'v')], ''),
+    ('DEVICE', 22, 'create_sampler', [DEV, ('desc', 'p', 'b:52'), ('handle', 'u64', 'v')], '', 'post:slot:handle'),
     ('DEVICE', 23, 'copy_descriptors', [DEV, ('dst_ranges', 'u32', 'v'), ('dst_starts', 'p', 'b:dst_ranges*8'), ('dst_sizes', 'p', 'b:dst_ranges*4'),
                                         ('src_ranges', 'u32', 'v'), ('src_starts', 'p', 'b:src_ranges*8'), ('src_sizes', 'p', 'b:src_ranges*4'), ('kind', 'u32', 'v')], ''),
     ('DEVICE', 24, 'copy_descriptors_simple', [DEV, ('count', 'u32', 'v'), ('dst', 'u64', 'v'), ('src', 'u64', 'v'), ('kind', 'u32', 'v')], ''),
@@ -66,10 +66,10 @@ device = [
     ('DEVICE', 39, 'create_query_heap', [DEV, ('desc', 'p', 'b:12'), IID, OUT], 'i32'),
     ('DEVICE', 41, 'create_signature', [DEV, ('desc', 'p', 'c:signature'), ('root', 'This', 'o'), IID, OUT], 'i32'),
     ('DEVICE', 48, 'create_queue_x', [DEV, ('desc', 'p', 'b:16'), IID, OUT], 'i32'),
-    ('DEVICE', 61, 'create_sampler_x', [DEV, ('desc', 'p', 'b:108'), ('handle', 'u64', 'v')], ''),
+    ('DEVICE', 61, 'create_sampler_x', [DEV, ('desc', 'p', 'b:108'), ('handle', 'u64', 'v')], '', 'post:slot:handle'),
     ('DEVICE', 62, 'create_compute_x', [DEV, ('desc', 'p', 'c:compute'), ('extensions', 'u32', 'v'), ('extended', 'p', 'null'), IID, OUT], 'i32'),
-    ('DEVICE', 70, 'create_placed_srv', [DEV, ('resource', 'p', 'b:56'), ('desc', 'p', 'b:64'), ('handle', 'u64', 'v')], ''),
-    ('DEVICE', 71, 'create_placed_uav', [DEV, ('resource', 'p', 'b:56'), ('desc', 'p', 'b:64'), ('handle', 'u64', 'v')], ''),
+    ('DEVICE', 70, 'create_placed_srv', [DEV, ('resource', 'p', 'b:56'), ('desc', 'p', 'b:64'), ('handle', 'u64', 'v')], '', 'post:slot:handle'),
+    ('DEVICE', 71, 'create_placed_uav', [DEV, ('resource', 'p', 'b:56'), ('desc', 'p', 'b:64'), ('handle', 'u64', 'v')], '', 'post:slot:handle'),
     ('DEVICE', 73, 'create_list_x', [DEV, ('desc', 'p', 'b:16'), ('allocator', 'This', 'o'), ('pipeline', 'This', 'o'), IID, OUT], 'i32'),
     ('DEVICE', 76, 'create_committed_x', [DEV, ('heap', 'p', 'b:20'), ('heap_flags', 'u32', 'v'), ('desc', 'p', 'b:56'), ('state', 'u32', 'v'), ('clear', 'p', 'b:20'), IID, OUT], 'i32'),
     ('DEVICE', 78, 'frame_set_interval', [DEV, ('output', 'This', 'v'), ('length', 'u32', 'v'), ('period', 'u32', 'v'), ('flags', 'u32', 'v')], 'i32'),
@@ -263,7 +263,11 @@ def emit(out):
             else:
                 w('    r.v(ret);\n')
         for h in post:
-            w(f'    custom::post_{h}(&mut r, ret, {names});\n')
+            if ':' in h:
+                n, arg = h.split(':')
+                w(f'    custom::post_{n}(&mut r, {arg} as u64);\n')
+            else:
+                w(f'    custom::post_{h}(&mut r, ret, {names});\n')
         w('    r.finish();\n')
         w('    ret\n')
         w('}\n\n')
@@ -326,7 +330,11 @@ def emit(out):
                 w(f'            let was: {RUST[ret]} = rd.v();\n')
                 w(f'            super::play::returned({T[t]}, {slot}, was as u64, ret as u64);\n')
         for h in post:
-            w(f'            custom::play_post_{h}(rd, ret, {names});\n')
+            if ':' in h:
+                n, arg = h.split(':')
+                w(f'            custom::play_post_{n}(rd, {arg} as u64);\n')
+            else:
+                w(f'            custom::play_post_{h}(rd, ret, {names});\n')
         w('            Ok(())\n')
         w('        }\n')
     w('        _ => Err(format!("no player for table {table} slot {slot}")),\n')

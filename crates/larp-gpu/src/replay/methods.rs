@@ -714,6 +714,7 @@ extern "system" fn w_device_17(dev: This, desc: *const u8, handle: u64) {
     { let n: usize = { 16 }; r.bytes(desc, n); }
     r.v(handle);
     let ret = f(dev, desc, handle);
+    custom::post_slot(&mut r, handle as u64);
     r.finish();
     ret
 }
@@ -729,6 +730,7 @@ extern "system" fn w_device_18(dev: This, resource: This, desc: *const u8, handl
     { let n: usize = { 40 }; r.bytes(desc, n); }
     r.v(handle);
     let ret = f(dev, resource, desc, handle);
+    custom::post_slot(&mut r, handle as u64);
     r.finish();
     ret
 }
@@ -745,6 +747,7 @@ extern "system" fn w_device_19(dev: This, resource: This, counter: This, desc: *
     { let n: usize = { 40 }; r.bytes(desc, n); }
     r.v(handle);
     let ret = f(dev, resource, counter, desc, handle);
+    custom::post_slot(&mut r, handle as u64);
     r.finish();
     ret
 }
@@ -789,6 +792,7 @@ extern "system" fn w_device_22(dev: This, desc: *const u8, handle: u64) {
     { let n: usize = { 52 }; r.bytes(desc, n); }
     r.v(handle);
     let ret = f(dev, desc, handle);
+    custom::post_slot(&mut r, handle as u64);
     r.finish();
     ret
 }
@@ -961,6 +965,7 @@ extern "system" fn w_device_61(dev: This, desc: *const u8, handle: u64) {
     { let n: usize = { 108 }; r.bytes(desc, n); }
     r.v(handle);
     let ret = f(dev, desc, handle);
+    custom::post_slot(&mut r, handle as u64);
     r.finish();
     ret
 }
@@ -993,6 +998,7 @@ extern "system" fn w_device_70(dev: This, resource: *const u8, desc: *const u8, 
     { let n: usize = { 64 }; r.bytes(desc, n); }
     r.v(handle);
     let ret = f(dev, resource, desc, handle);
+    custom::post_slot(&mut r, handle as u64);
     r.finish();
     ret
 }
@@ -1008,6 +1014,7 @@ extern "system" fn w_device_71(dev: This, resource: *const u8, desc: *const u8, 
     { let n: usize = { 64 }; r.bytes(desc, n); }
     r.v(handle);
     let ret = f(dev, resource, desc, handle);
+    custom::post_slot(&mut r, handle as u64);
     r.finish();
     ret
 }
@@ -4443,6 +4450,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, *const u8, u64) = unsafe { std::mem::transmute(super::play::method(dev, 17)) };
             let ret = f(dev, desc, handle);
+            custom::play_post_slot(rd, handle as u64);
             Ok(())
         }
         (0, 18) => {
@@ -4454,6 +4462,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, This, *const u8, u64) = unsafe { std::mem::transmute(super::play::method(dev, 18)) };
             let ret = f(dev, resource, desc, handle);
+            custom::play_post_slot(rd, handle as u64);
             Ok(())
         }
         (0, 19) => {
@@ -4466,6 +4475,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, This, This, *const u8, u64) = unsafe { std::mem::transmute(super::play::method(dev, 19)) };
             let ret = f(dev, resource, counter, desc, handle);
+            custom::play_post_slot(rd, handle as u64);
             Ok(())
         }
         (0, 20) => {
@@ -4498,6 +4508,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, *const u8, u64) = unsafe { std::mem::transmute(super::play::method(dev, 22)) };
             let ret = f(dev, desc, handle);
+            custom::play_post_slot(rd, handle as u64);
             Ok(())
         }
         (0, 23) => {
@@ -4651,6 +4662,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, *const u8, u64) = unsafe { std::mem::transmute(super::play::method(dev, 61)) };
             let ret = f(dev, desc, handle);
+            custom::play_post_slot(rd, handle as u64);
             Ok(())
         }
         (0, 62) => {
@@ -4679,6 +4691,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, *const u8, *const u8, u64) = unsafe { std::mem::transmute(super::play::method(dev, 70)) };
             let ret = f(dev, resource, desc, handle);
+            custom::play_post_slot(rd, handle as u64);
             Ok(())
         }
         (0, 71) => {
@@ -4690,6 +4703,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, *const u8, *const u8, u64) = unsafe { std::mem::transmute(super::play::method(dev, 71)) };
             let ret = f(dev, resource, desc, handle);
+            custom::play_post_slot(rd, handle as u64);
             Ok(())
         }
         (0, 73) => {

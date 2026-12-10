@@ -281,6 +281,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                                 // SAFETY: committed above, at the run's address.
                                 unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), p, part.len()) };
                             }
+                            translate_records(from, part.len() as u64);
                         }
                         memory_bytes += u64::from(len);
                     }
@@ -681,4 +682,62 @@ pub fn apply_run_settings(dir: &std::path::Path) -> anyhow::Result<Vec<String>> 
         }
     }
     Ok(applied)
+}
+
+/// The tag every view record starts with (`crate::descriptor`).
+const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+
+/// Descriptor records: the run's (entry, generation) → the player's, where
+/// the player's table gave a view another entry than the run's (entries are
+/// handed out in the order views are first seen, across the title's
+/// threads, and freed with resources the player keeps), and the descriptor
+/// heaps' ranges, whose run bytes are translated by it.
+#[derive(Default)]
+struct Records {
+    entries: HashMap<(u32, u32), (u32, u32)>,
+    heaps: BTreeMap<u64, (u64, u64)>,
+}
+
+static RECORDS: Mutex<Option<Records>> = Mutex::new(None);
+
+pub(crate) fn record_made(run: [u32; 3], ours: [u32; 3]) {
+    if run[0] != VIEW_TAG || ours[0] != VIEW_TAG || run == ours {
+        return;
+    }
+    note("a view's record names another entry than the run's (translated)");
+    RECORDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entries.insert((run[1], run[2]), (ours[1], ours[2]));
+}
+
+pub(crate) fn record_heap(start: u64, len: u64, stride: u64) {
+    RECORDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().heaps.insert(start, (len, stride));
+}
+
+/// The run's bytes just written at `[at, at + len)`: records in descriptor
+/// heaps there name the player's entries.
+fn translate_records(at: u64, len: u64) {
+    let guard = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(r) = guard.as_ref() else { return };
+    if r.entries.is_empty() {
+        return;
+    }
+    let end = at + len;
+    let first = r.heaps.range(..=at).next_back().map_or(at, |(&s, _)| s);
+    for (&start, &(hlen, stride)) in r.heaps.range(first..end) {
+        let (from, to) = (at.max(start), end.min(start + hlen));
+        if from >= to {
+            continue;
+        }
+        let mut slot = start + (from - start).div_ceil(stride) * stride;
+        while slot + 12 <= to {
+            // SAFETY: a slot of a descriptor heap inside bytes just written.
+            let w = unsafe { (slot as *mut [u32; 3]).read_unaligned() };
+            if w[0] == VIEW_TAG
+                && let Some(&(i, g)) = r.entries.get(&(w[1], w[2]))
+            {
+                // SAFETY: as above.
+                unsafe { (slot as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, g]) };
+            }
+            slot += stride;
+        }
+    }
 }

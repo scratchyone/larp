@@ -428,14 +428,40 @@ pub(super) fn play_post_descriptor_heap(_: &mut Rd<'_>, ret: i32, _: This, desc:
         return;
     }
     let (kind, count): (u32, u32) = (read(desc, 0), read(desc, 4));
-    if kind != 2 && kind != 3 {
-        return;
-    }
     let heap = read::<u64>(out, 0) as This;
     let Some(len) = crate::descriptor::heap_bytes(kind, count) else { return };
     // The heap's first CPU handle (slot 9).
     let start: extern "system" fn(This) -> u64 =
         // SAFETY: a descriptor heap's slot 9 is its CPU start, of this signature.
         unsafe { std::mem::transmute(super::play::method(heap, 9)) };
-    super::play::ours_alone(start(heap), len);
+    let start = start(heap);
+    match kind {
+        2 | 3 => super::play::ours_alone(start, len),
+        // Views (32-byte records) and samplers (16).
+        0 => super::play::record_heap(start, len, 32),
+        1 => super::play::record_heap(start, len, 16),
+        _ => {}
+    }
+}
+
+/// After a view is made at descriptor slot `handle`: the record's first
+/// three words (tag, entry, generation) as the run wrote them.
+pub(super) fn post_slot(r: &mut Rec, handle: u64) {
+    r.v(slot_words(handle));
+}
+
+/// The player's record at the same slot against the run's: the run's entry
+/// names the player's from now on in any bytes of the run's descriptor
+/// memory (`play::Records`).
+pub(super) fn play_post_slot(rd: &mut Rd<'_>, handle: u64) {
+    let run: [u32; 3] = rd.v();
+    super::play::record_made(run, slot_words(handle));
+}
+
+fn slot_words(handle: u64) -> [u32; 3] {
+    if handle == 0 {
+        return [0; 3];
+    }
+    // SAFETY: a descriptor slot the call just wrote (at least 12 bytes).
+    unsafe { (handle as *const [u32; 3]).read_unaligned() }
 }
