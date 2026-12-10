@@ -398,3 +398,25 @@ pub(super) fn post_fence_release(_: &mut Rec, left: u32, this: This) {
 }
 
 pub(super) fn play_post_fence_release(_: &mut Rd<'_>, _: u32, _: This) {}
+
+pub(super) fn post_descriptor_heap(_: &mut Rec, _: i32, _: This, _: *const u8, _: *const u8, _: *mut u8) {}
+
+/// A render target or depth view heap the player made: its records hold
+/// object addresses (`crate::descriptor::RtvRecord`), the player's own, so
+/// the run's bytes are never written over them.
+pub(super) fn play_post_descriptor_heap(_: &mut Rd<'_>, ret: i32, _: This, desc: *const u8, _: *const u8, out: *mut u8) {
+    if ret != 0 || desc.is_null() || out.is_null() {
+        return;
+    }
+    let (kind, count): (u32, u32) = (read(desc, 0), read(desc, 4));
+    if kind != 2 && kind != 3 {
+        return;
+    }
+    let heap = read::<u64>(out, 0) as This;
+    let Some(len) = crate::descriptor::heap_bytes(kind, count) else { return };
+    // The heap's first CPU handle (slot 9).
+    let start: extern "system" fn(This) -> u64 =
+        // SAFETY: a descriptor heap's slot 9 is its CPU start, of this signature.
+        unsafe { std::mem::transmute(super::play::method(heap, 9)) };
+    super::play::ours_alone(start(heap), len);
+}
