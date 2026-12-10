@@ -71,7 +71,8 @@ pub const RT0_ALPHA: u32 = 128;
 /// with no proof that `0 * Inf` / `0 * NaN` cannot happen (where it does, the
 /// legacy `+0` becomes NaN). Only the perceptual verification can accept it.
 pub const UNGUARD: u32 = 256;
-/// Each tolerant colour or texture store writes `0` for a NaN (two
+/// Each tolerant colour or texture store (not a mesh program's vertex
+/// output: its pixel stage's stores do it) writes `0` for a NaN (two
 /// instructions a store), so a NaN [`UNGUARD`] lets in stays one pixel and
 /// never reaches an upscaler's history.
 pub const SCRUB: u32 = 512;
@@ -769,6 +770,12 @@ impl Module {
                     continue;
                 };
                 let name = &self.funcs[f as usize].name;
+                // A vertex output's NaN reaches only tolerant pixel values,
+                // which the pixel stage's own stores scrub.
+                if name.contains("VertexOutput.") {
+                    k += 1;
+                    continue;
+                }
                 let slots: Vec<usize> = if name.contains("Output.") {
                     vec![4]
                 } else {
