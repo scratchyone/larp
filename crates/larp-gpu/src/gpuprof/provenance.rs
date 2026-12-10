@@ -20,7 +20,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::report::Capture;
 
@@ -70,11 +70,17 @@ impl Provenance {
         }
     }
 
-    /// Served from an older translator's `.plib` entry `plib_name`.
+    /// Served from an older translator's `.plib` entry `plib_name` (its
+    /// name kept only while [`tracking`]).
     pub(crate) fn old_gen(plib_name: &str) -> Provenance {
+        static NONE: OnceLock<Arc<str>> = OnceLock::new();
         Provenance {
             generation: Generation::FallbackOldGen,
-            key: Arc::from(format!("plib:{plib_name}")),
+            key: if tracking() {
+                Arc::from(format!("plib:{plib_name}"))
+            } else {
+                NONE.get_or_init(|| Arc::from("plib")).clone()
+            },
         }
     }
 
@@ -125,8 +131,19 @@ static EVENTS: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
 static LOST: AtomicU64 = AtomicU64::new(0);
 static LOST_AT_US: AtomicU64 = AtomicU64::new(0);
 
+/// `LARP_GPU_PROFILE_PROVENANCE=1` (opt-in): pipelines coming into use are
+/// written down for the captures' provenance line. Off, nothing is kept and
+/// a capture's window says nothing of them (its line is not VALID).
+pub(crate) fn tracking() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_GPU_PROFILE_PROVENANCE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// `p` came into use now.
 pub(crate) fn came_live(change: Change, p: &crate::pipeline::host::HostPipeline) {
+    if !tracking() {
+        return;
+    }
     note(Event {
         at_us: crate::host::now_us(),
         change,

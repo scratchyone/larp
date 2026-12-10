@@ -14330,9 +14330,14 @@ impl HostList {
         sub: [u32; 6],
         discard: bool,
     ) {
-        if sub == crate::barriers::WHOLE && !discard && self.twin_fresh(depth, twin) {
+        let mode = crate::perf_flags::opt_twin_fresh();
+        if mode != crate::perf_flags::TwinFresh::Off
+            && sub == crate::barriers::WHOLE
+            && !discard
+            && self.twin_fresh(depth, twin)
+        {
             crate::resource::TWINS_FRESH.fetch_add(1, Ordering::Relaxed);
-            if crate::perf_flags::opt_twin_fresh() {
+            if mode == crate::perf_flags::TwinFresh::Skip {
                 return;
             }
         }
@@ -14361,7 +14366,9 @@ impl HostList {
         if !self.twin_copy(depth, twin, sub, false) {
             return;
         }
-        self.note_fresh_twin(depth, twin, sub);
+        if crate::perf_flags::opt_twin_fresh() != crate::perf_flags::TwinFresh::Off {
+            self.note_fresh_twin(depth, twin, sub);
+        }
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
@@ -17335,11 +17342,14 @@ impl Meter {
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
             );
-            tracing::info!(
-                "depth twins per frame: {twin_to_colour:.1} copies into twins ({fresh:.1} of them into twins that held \
-                 their texture already, {}), {twin_to_depth:.1} copies back, {planes:.1} depth planes drawn",
-                if crate::perf_flags::opt_twin_fresh() { "left out" } else { "made all the same" },
-            );
+            let fresh_mode = crate::perf_flags::opt_twin_fresh();
+            if fresh_mode != crate::perf_flags::TwinFresh::Off {
+                tracing::info!(
+                    "depth twins per frame: {twin_to_colour:.1} copies into twins ({fresh:.1} of them into twins that \
+                     held their texture already, {}), {twin_to_depth:.1} copies back, {planes:.1} depth planes drawn",
+                    if fresh_mode == crate::perf_flags::TwinFresh::Skip { "left out" } else { "made all the same" },
+                );
+            }
             tracing::debug!(
                 "depth textures with unordered access, so far: {du0} made, bound as depth {du1} times, cleared as depth \
                  {du2} times, unordered views refused {du3} times; depth twins: {} alive, {} depth textures left without \

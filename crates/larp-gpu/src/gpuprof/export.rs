@@ -569,6 +569,12 @@ pub(crate) fn parse_arm_file(text: &str) -> Option<String> {
     (!line.is_empty()).then(|| line.chars().take(200).collect())
 }
 
+/// `LARP_GPU_PROFILE_ARM_FILE=1` (opt-in): [`second`] looks for [`ARM_FILE`].
+fn arm_file_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_GPU_PROFILE_ARM_FILE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// About once a second, at a present: arms a capture if [`ARM_FILE`] is in
 /// `folder` (deleting it once the arm is taken; one that comes while a
 /// capture is still read stays for the next second), or once when
@@ -595,6 +601,9 @@ pub(crate) fn second(now: Instant, folder: impl FnOnce() -> std::path::PathBuf) 
         ))
     {
         AFTER_DONE.store(true, Relaxed);
+    }
+    if !arm_file_on() {
+        return;
     }
     let path = folder().join(ARM_FILE);
     let Ok(text) = std::fs::read_to_string(&path) else {
