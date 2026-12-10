@@ -17,6 +17,13 @@ pub(crate) enum Side {
     MipsHandOutLoaded = 7,
     MipsReadInto = 8,
     MipsLanded = 9,
+    PiecesOpen = 10,
+    PiecesClasses = 11,
+    PiecesMake = 12,
+    PiecesUnmade = 13,
+    PiecesEnded = 14,
+    PiecesFilled = 15,
+    PiecesReleased = 16,
     // Ray-tracing structures (`crate::bvh`'s hooks, HOME-3145): 20 on, so
     // HOME-3048's kinds below 20 never meet them.
     RtHooked = 20,
@@ -31,6 +38,42 @@ pub(crate) enum Side {
     ItemCopy = 28,
     ItemFree = 29,
     TextureBuffer = 30,
+}
+
+/// A call with plain words.
+pub(crate) fn words(side: Side, w: &[u64]) {
+    if let Some(mut r) = rec(side) {
+        for &x in w {
+            r.v(x);
+        }
+        r.finish();
+    }
+}
+
+/// A call with plain words, then `len` bytes of title memory at `at` (what
+/// the call reads there), then a result.
+pub(crate) fn words_bytes(side: Side, w: &[u64], at: usize, len: usize, result: u64) {
+    if let Some(mut r) = rec(side) {
+        for &x in w {
+            r.v(x);
+        }
+        r.bytes(at as *const u8, len);
+        r.v(result);
+        r.finish();
+    }
+}
+
+/// Puts recorded title memory back at the run's address.
+fn put_bytes(at: u64, rd: &mut Rd<'_>) {
+    let (bytes, n) = rd.bytes();
+    if bytes.is_null() || n == 0 {
+        return;
+    }
+    let p = super::play::commit(at as usize, n);
+    if !p.is_null() {
+        // SAFETY: committed at the run's address.
+        unsafe { std::ptr::copy_nonoverlapping(bytes, p, n) };
+    }
 }
 
 fn rec(side: Side) -> Option<Rec> {
@@ -418,6 +461,36 @@ pub(crate) fn play(rd: &mut Rd<'_>, buffers: &mut Buffers) -> Result<(), String>
             }
             let into = crate::mips::destination(at as usize, n);
             crate::mips::landed(into, ok != 0);
+        }
+        s if s == Side::PiecesOpen as u16 => {
+            let (base, len): (u64, u64) = (rd.v(), rd.v());
+            crate::pieces::open(base as usize, len as usize);
+        }
+        s if s == Side::PiecesClasses as u16 => {
+            let (a, b): (u64, u64) = (rd.v(), rd.v());
+            crate::pieces::classes(a as usize, b as usize);
+        }
+        s if s == Side::PiecesMake as u16 => {
+            let (object, vtable, system, len, bind): (u64, u64, u64, u64, u64) = (rd.v(), rd.v(), rd.v(), rd.v(), rd.v());
+            put_bytes(system, rd);
+            let was: u64 = rd.v();
+            let got = crate::pieces::make(object as usize, vtable as usize, system as usize, len as usize, bind as u16).unwrap_or(0);
+            super::play::returned(super::rec::T_EVENT, Ev::Side as u16, was, got);
+        }
+        s if s == Side::PiecesUnmade as u16 => crate::pieces::unmade(rd.v()),
+        s if s == Side::PiecesEnded as u16 => {
+            let (object, system): (u64, u64) = (rd.v(), rd.v());
+            crate::pieces::ended(object as usize, system as usize);
+        }
+        s if s == Side::PiecesFilled as u16 => {
+            let (system, len): (u64, u64) = (rd.v(), rd.v());
+            put_bytes(system, rd);
+            let _: u64 = rd.v();
+            crate::pieces::filled(system as usize, len as usize);
+        }
+        s if s == Side::PiecesReleased as u16 => {
+            let (system, len): (u64, u64) = (rd.v(), rd.v());
+            crate::pieces::released(system as usize, len as usize);
         }
         s if s >= Side::RtHooked as u16 => play_rt(s, rd)?,
         _ => return Err(format!("unknown side call {side}")),

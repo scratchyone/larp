@@ -212,6 +212,12 @@ pub trait Sink {
     /// One piece: its key, the bookkeeping that goes with it ([`Meta`],
     /// encoded) and its bytes.
     fn put(&mut self, key: &Key, meta: &[u8], bytes: &[u8]) -> anyhow::Result<()>;
+
+    /// Whether the piece's resource is read at all (its subresource
+    /// aside): a sink for a few pieces spares the card the rest.
+    fn wants(&self, _key: &Key) -> bool {
+        true
+    }
 }
 
 /// Where [`seed`] takes the pieces from.
