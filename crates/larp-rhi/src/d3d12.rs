@@ -390,9 +390,9 @@ impl D3d12Device {
             }
             let (adapter, adapter_name) = chosen.ok_or_else(|| anyhow!("no DXGI adapter"))?;
             let mut device: Option<ID3D12Device> = None;
-            if let Err(e) = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) {
+            if let Err(e) = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device) {
                 // Some layers (vkd3d-proton over DXVK's DXGI) only take the default adapter.
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device)
                     .with_context(|| format!("D3D12CreateDevice on {adapter_name}: {e}; default adapter"))?;
             }
             let device = device.ok_or_else(|| anyhow!("no device"))?;
