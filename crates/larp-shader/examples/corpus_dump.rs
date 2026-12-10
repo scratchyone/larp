@@ -5,7 +5,6 @@
 //! Empty cells are `\N`. Container hash = first 16 hex of blake3(container), as larp logs it.
 use larp_shader::gfx10::{self, Dpp, Fields, Operand};
 use larp_shader::native::StageIo;
-use std::fmt::Write as _;
 use std::io::{BufWriter, Write};
 
 const N: &str = "\\N";
@@ -306,38 +305,35 @@ fn main() {
                 let words = i.words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ");
                 let ca = c.cache.unwrap_or_default();
                 let hc = c.cache.is_some();
-                let _ = write!(
-                    line,
-                    "{pid}\t{idx}\t{}\t{:?}\t{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                    i.offset,
-                    i.encoding,
-                    i.opcode,
-                    i.words.len(),
-                    dst.as_ref().map_or(N.to_string(), opnd),
-                    dst.as_ref().map_or(N, kind),
-                    s(0), sk(0), si(0),
-                    s(1), sk(1), si(1),
-                    s(2), sk(2), si(2),
-                    s(3),
-                    srcs.len(),
-                    c.carry.as_ref().map_or(N.to_string(), opnd),
+                let st = |v: &str| v.to_string();
+                let cols: Vec<String> = vec![
+                    pid.to_string(), idx.to_string(), i.offset.to_string(), format!("{:?}", i.encoding), st(name),
+                    i.opcode.to_string(), i.words.len().to_string(),
+                    dst.as_ref().map_or(st(N), opnd), st(dst.as_ref().map_or(N, kind)),
+                    s(0), st(sk(0)), si(0),
+                    s(1), st(sk(1)), si(1),
+                    s(2), st(sk(2)), si(2),
+                    s(3), srcs.len().to_string(),
+                    c.carry.as_ref().map_or(st(N), opnd),
                     opt(c.imm),
                     opt(c.neg), opt(c.abs), opt(c.neg_hi), opt(c.opsel), opt(c.opsel_hi),
                     opt(c.clamp.map(b)), opt(c.omod),
-                    c.sdwa.as_deref().unwrap_or(N), c.dpp.as_deref().unwrap_or(N),
+                    st(c.sdwa.as_deref().unwrap_or(N)), st(c.dpp.as_deref().unwrap_or(N)),
                     opt(c.offset), opt(c.offset0), opt(c.offset1), opt(c.gds.map(b)),
-                    c.soffset.as_ref().map_or(N.to_string(), opnd), c.soffset.as_ref().map_or(N, kind),
-                    c.addr.as_ref().map_or(c.addr_list.clone().unwrap_or(N.to_string()), opnd),
-                    c.rsrc.as_ref().map_or(N.to_string(), opnd), c.saddr.as_ref().map_or(N.to_string(), opnd),
-                    c.sampler.as_ref().map_or(N.to_string(), opnd),
+                    c.soffset.as_ref().map_or(st(N), opnd), st(c.soffset.as_ref().map_or(N, kind)),
+                    c.addr.as_ref().map_or(c.addr_list.clone().unwrap_or(st(N)), opnd),
+                    c.rsrc.as_ref().map_or(st(N), opnd), c.saddr.as_ref().map_or(st(N), opnd),
+                    c.sampler.as_ref().map_or(st(N), opnd),
                     opt(c.offen.map(b)), opt(c.idxen.map(b)), opt(c.format), opt(c.lds.map(b)), opt(c.tfe.map(b)),
-                    opt(c.dmask), c.dim.unwrap_or(N), opt(c.unorm.map(b)), opt(c.r128.map(b)), opt(c.a16.map(b)), opt(c.d16.map(b)), opt(c.lwe.map(b)),
-                    if hc { b(ca.glc) } else { N }, if hc { b(ca.slc) } else { N }, if hc { b(ca.dlc) } else { N },
+                    opt(c.dmask), st(c.dim.unwrap_or(N)), opt(c.unorm.map(b)), opt(c.r128.map(b)), opt(c.a16.map(b)), opt(c.d16.map(b)), opt(c.lwe.map(b)),
+                    st(if hc { b(ca.glc) } else { N }), st(if hc { b(ca.slc) } else { N }), st(if hc { b(ca.dlc) } else { N }),
                     opt(c.target), opt(c.en), opt(c.compr.map(b)), opt(c.done.map(b)), opt(c.vm.map(b)),
                     opt(hw_id), opt(hw_off), opt(hw_size), opt(setval),
-                    b(wr_vcc), b(wr_exec), b(wr_scc), b(rd_vcc), b(rd_exec),
+                    st(b(wr_vcc)), st(b(wr_exec)), st(b(wr_scc)), st(b(rd_vcc)), st(b(rd_exec)),
                     text,
-                );
+                ];
+                line.push_str(&cols.join("\t"));
+                line.push('\n');
                 let _ = words;
                 insts.write_all(line.as_bytes()).unwrap();
             }
