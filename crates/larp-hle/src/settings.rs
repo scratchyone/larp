@@ -1651,6 +1651,46 @@ mod tests {
         let _ = state().take();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A row an environment variable fixes, as the native settings rows see
+    /// it: the variable's value, locked, and a change refused without a
+    /// write to `settings.ini` (F10 refuses it the same way).
+    #[test]
+    fn an_env_fixed_setting_shows_the_env_value_and_refuses_changes() {
+        let _test_guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("larp-settings-env-lock-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.ini");
+        let _ = std::fs::remove_file(&path);
+        let def = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("frame_rate exists");
+        let sixty = def.choices.iter().position(|c| c.value == 60.0).expect("60 is offered");
+        *state() = Some(State {
+            path: path.clone(),
+            file: file::File::parse(""),
+            opts: vec![Opt {
+                def,
+                wanted: Some(0),
+                running: Some(0),
+                queued: None,
+                title: None,
+                env: Some(("60".to_owned(), 60.0)),
+            }],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        });
+        assert!(super::setting_locked("frame_rate"));
+        assert_eq!(super::get_setting_choice("frame_rate"), Some(sixty + 1));
+        assert!(!super::set_setting_choice("frame_rate", 1));
+        assert!(!super::set_setting_choice("frame_rate", 0));
+        assert_eq!(super::get_setting_choice("frame_rate"), Some(sixty + 1));
+        assert!(!path.exists(), "a refused change wrote settings.ini");
+        assert_eq!(state().as_ref().map(|s| s.opts[0].wanted), Some(Some(0)));
+        assert!(!super::setting_locked("no_such_setting"));
+        let _ = state().take();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

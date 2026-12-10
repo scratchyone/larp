@@ -34,7 +34,9 @@ const GROUPS: &[&str] = &[
     "ADVANCED GRAPHICS",
     "OTHER",
 ];
+#[cfg(test)]
 const GROUP_HASH: u32 = SYNTH_HASH_BASE;
+#[cfg(test)]
 const GROUP_TITLE: &str = GROUPS[0];
 /// The PC tab's own label.
 const TAB_LABEL_HASH: u32 = SYNTH_HASH_BASE + 0x10;
@@ -970,7 +972,10 @@ mod tests {
         let mut seen_text_hashes = HashSet::new();
         let mut seen_item_ids = HashSet::new();
 
-        assert!(seen_text_hashes.insert(GROUP_HASH));
+        for g in 0..GROUPS.len() as u32 {
+            assert!(seen_text_hashes.insert(SYNTH_HASH_BASE + g));
+        }
+        assert!(seen_text_hashes.insert(TAB_LABEL_HASH));
         for item in &items {
             assert!((SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&item.label_hash));
             assert!((SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&item.alt_label_hash));
