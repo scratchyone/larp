@@ -1232,3 +1232,57 @@ fn memory_through_memext() {
         );
     }
 }
+
+/// HOME-3032's hardware rows: v_alignbit op_sel picks the shift byte of S2 (AnyPS5
+/// Vop3AlignOpSel, gfx1035); an inline float on an f16 v_fma_mix source reads as
+/// f16 (Leonida test_alu_vop3_mods_hw.py, gfx1036).
+#[test]
+fn align_op_sel_and_fma_mix_inline_constants() {
+    const V_ALIGNBIT_B32: u32 = 0x14e;
+    let mut w = wave(32);
+    fill(&mut w, 4, 0xc000_1234);
+    fill(&mut w, 5, 0x73ab_4876);
+    fill(&mut w, 6, 0x0408_2408);
+    let mut p = vop3(
+        V_ALIGNBIT_B32,
+        11,
+        [v(4), v(5), v(6)],
+        M {
+            opsel: 1,
+            ..M::default()
+        },
+    )
+    .to_vec();
+    p.extend(vop3(
+        V_ALIGNBIT_B32,
+        12,
+        [v(4), v(5), v(6)],
+        M {
+            opsel: 0b1001,
+            ..M::default()
+        },
+    ));
+    run(&mut w, &p);
+    assert_eq!(w.vu(11, 0), 0x473a_b487);
+    assert_eq!(w.vu(12, 0), 0xb487_0000);
+    // v_fma_mix_f32 v4, 1.0, 1.0, -v1 op_sel_hi:[1,1,1] (VOP3P 0x20)
+    let mix = |s: [u32; 3], neg: u32| -> [u32; 2] {
+        [
+            0xCC00_0000 | 0x20 << 16 | 1 << 14 | 4,
+            neg << 29 | 3 << 27 | s[2] << 18 | s[1] << 9 | s[0],
+        ]
+    };
+    let mut w = wave(32);
+    w.mode = C::u32(0x1c0);
+    fill(&mut w, 1, 0x4100_c380);
+    w.sgpr[7] = C::u32(0x3c00);
+    fill(&mut w, 2, 0x3c00);
+    run(&mut w, &mix([ONE_F, ONE_F, v(1)], 0b100));
+    assert_eq!(w.vu(4, 0), 0x4098_0000);
+    let mut w = wave(32);
+    w.mode = C::u32(0x1c0);
+    fill(&mut w, 1, 0x4100_c380);
+    w.sgpr[7] = C::u32(0x0000_0000);
+    run(&mut w, &mix([v(1), 7, ONE_F], 0));
+    assert_eq!(w.vu(4, 0), 0x3f80_0000);
+}

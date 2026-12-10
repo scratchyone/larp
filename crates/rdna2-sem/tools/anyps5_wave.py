@@ -5,7 +5,8 @@ GPL-2.0) from a local checkout into the line format tests/hw_wave.rs reads.
 AnyPS5 pins these tests' expectation tables as measured on RDNA2 (gfx1036,
 docs/dev/HW_ORACLE.md and docs/dev/debt/*). The output holds their programs,
 inputs and measured results; it is test data kept out of this repository (see
-tests/hw_wave.rs). Usage: anyps5_wave.py <AnyPS5 checkout> <out.txt>
+tests/hw_wave.rs, which reads $RDNA2_SEM_HW_DATA/anyps5_wave.txt).
+Usage: anyps5_wave.py <AnyPS5 checkout> <out.txt>
 """
 import os, re, sys
 
@@ -51,10 +52,16 @@ for f in ['Dpp16InactiveSource', 'Dpp16RowShareXmask', 'Permlane16', 'DsSwizzle'
     emit(f, 'w32', 'Wave32Code', 32, 'c0', 'Rows', 'Expected32')
     emit(f, 'w64', 'Wave64Code', 64, 'c0', 'Rows', 'Expected64')
 for lanes in (32, 64):
-    emit('Dpp8', f'w{lanes}', f'Wave{lanes}Code', lanes, 'c0', 'Rows', f'Expected{lanes}', nop_at=0xac, skip_col=6)
+    emit('Dpp8', f'w{lanes}', f'Wave{lanes}Code', lanes, 'c0', 'Rows', f'Expected{lanes}')
     emit('DsSwizzle', f'fft{lanes}', f'FftWave{lanes}Code', lanes, 'c0', 'Rows', f'FftExpected{lanes}')
-for f in ['DsPermute', 'SdwaIntegerSelectors']:
+for f in ['DsPermute', 'SdwaIntegerSelectors', 'Dpp16Operands', 'DppReversedSource1']:
     emit(f, 'w32', 'Code', 32, 'c0', 'Rows', 'Expected')
+# Result modifiers. MODE spec: FLOAT_MODE hex, then n = DX10_CLAMP off, i = IEEE on.
+emit('F32ResultClamp', 'c0', 'Code', 32, 'c0', 'Rows', 'Expected', mask='Checked')
+emit('Dx10Clamp', 'dx10', 'Code', 32, 'c0', 'Rows', 'ExpectedDx10')
+emit('Dx10Clamp', 'nodx10', 'Code', 32, 'c0n', 'Rows', 'ExpectedNoDx10')
+for m, e in (('c0', 'Expected'), ('f0', 'ExpectedKept'), ('c0i', 'ExpectedIeee'), ('f0i', 'ExpectedIeee')):
+    emit('F32OutputModifier', m, 'Code', 32, m, 'Rows', e, mask='Checked')
 # IntegerSourceModifiers: 16 source pairs repeated over 32 lanes, FLOAT_MODE 0x00.
 src = open(D + 'IntegerSourceModifiers.cpp').read()
 t = tables(src)

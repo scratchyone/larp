@@ -201,8 +201,9 @@ pub fn s_bfm_b32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
 ///
 /// The guide writes the mask as `(1 << width) - 1`, undefined in C for a width of
 /// 32 or more; this reads it as all ones there (the field runs to bit 31), the value
-/// a 32-bit shift that clears at or beyond the width gives. Unmeasured on hardware;
-/// the corpus's uses, if any, of widths >= 32 are the case to measure.
+/// a 32-bit shift that clears at or beyond the width gives. Measured for the signed
+/// form on gfx1035 (AnyPS5): offset 23, width 37 of 0xbde5c099 gives 0xffffff7b,
+/// the arithmetic shift; the unsigned form is read the same way, unmeasured.
 fn bfe_fields<B: Bv>(i: &LaneIn<B>) -> (B, B) {
     (field(&i.src[1], 5, 32), i.src[1].extract(22, 16).zext(32))
 }
