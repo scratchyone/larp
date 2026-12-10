@@ -606,7 +606,7 @@ pub(crate) fn state_layout_for(state: u32, compute: bool) -> u32 {
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
+pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
@@ -1492,6 +1492,9 @@ pub(crate) enum Wait {
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
+    /// Before the output hashes read the copies `crate::outhash` made.
+    #[cfg(feature = "diagnostics")]
+    HashBefore,
 }
 
 impl Wait {
@@ -1524,6 +1527,8 @@ impl Wait {
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            #[cfg(feature = "diagnostics")]
+            Wait::HashBefore => Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] },
         }
     }
 
@@ -1536,6 +1541,7 @@ impl Wait {
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
             Wait::Dump => "before the dump's copies of the draw above",
+            Wait::HashBefore => "before the output hashes",
         }
     }
 
@@ -1546,7 +1552,7 @@ impl Wait {
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
-            Wait::Dump => stats::SITE_DUMP,
+            Wait::Dump | Wait::HashBefore => stats::SITE_DUMP,
         }
     }
 }

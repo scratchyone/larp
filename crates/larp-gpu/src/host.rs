@@ -13814,6 +13814,12 @@ impl HostList {
         self.allocator_kind == crate::allocators::COMPUTE
     }
 
+    /// A list of the copy queue's.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn is_copy(&self) -> bool {
+        self.allocator_kind == crate::allocators::COPY
+    }
+
     /// Defers a Direct-only texture barrier recorded on a `COMPUTE` list so
     /// `Host::submit` executes it on `GRAPHICS` with cross-queue fence sync.
     pub(crate) fn defer_direct_barrier(&self, barrier: crate::barriers::DeferredTextureBarrier) {
@@ -14134,6 +14140,23 @@ impl HostList {
             .map_or(crate::barriers::LAYOUT_UNDEFINED, |&(_, l)| l);
         for (held, sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             if std::sync::Arc::ptr_eq(held, copy) && crate::barriers::holds_first(*sub) {
+                layout = *stated;
+            }
+        }
+        layout
+    }
+
+    /// Diagnostics (`crate::outhash`): the host layout subresource `index`
+    /// of `copy` is in at this point of the list's recording, as
+    /// [`HostList::layout_now_first`] has subresource 0's.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn layout_now_sub(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, index: u32) -> u32 {
+        let [mips, slices, _] = copy.shape();
+        let holds = |sub: [u32; 6]| crate::outhash::sub_holds(sub, index, mips, slices);
+        let mut layout =
+            copy.layouts().iter().find(|(sub, _)| holds(*sub)).map_or(crate::barriers::LAYOUT_UNDEFINED, |&(_, l)| l);
+        for (held, sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if std::sync::Arc::ptr_eq(held, copy) && holds(*sub) {
                 layout = *stated;
             }
         }
@@ -17072,6 +17095,8 @@ impl Meter {
         crate::constcheck::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::passrec::line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::outhash::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::line(frames);
         #[cfg(feature = "diagnostics")]
