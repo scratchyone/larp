@@ -1319,6 +1319,62 @@ mod gpu {
                 "LARP_IEEE_MUL=1 must shrink DXIL by dropping the zero guard"
             );
         }
+
+        /// HOME-3111. RDNA2 `v_med3_f32` with no NaN input: `max3 == S0 ? max(S1, S2) :
+        /// max3 == S1 ? max(S0, S2) : max(S0, S1)`, and `v_max_f32` orders -0 below +0
+        /// (`lower.rs` `max_min`). So the clamp idiom `med3(x, 0, 1.0)` of x = -0 is +0, and
+        /// `med3(-0, -0, 1.0)` is -0. The generic `med3` lowering takes DXIL FMin/FMax, whose
+        /// zero sign the host picks (`med3_bit2_matches_baseline...` above tolerates it).
+        #[test]
+        #[ignore = "HOME-3111 repro: med3 zero sign is the host's, not RDNA2's"]
+        fn med3_orders_negative_zero_below_positive_zero() {
+            let clamp = vop3_med3(0, vgpr(1), 128, 242); // v_med3_f32 v0, v1, 0, 1.0
+            let three = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3)); // v_med3_f32 v0, v1, v2, v3
+            let one = 1.0f32.to_bits();
+            let cases: [(&[u32], [u32; 4], u32); 4] = [
+                (&clamp, [0x8000_0000, 0, 0, 0], 0x0000_0000),
+                (&three, [0x8000_0000, 0x0000_0000, one, 0], 0x0000_0000),
+                (&three, [0x0000_0000, 0x8000_0000, one, 0], 0x0000_0000),
+                (&three, [0x8000_0000, 0x8000_0000, one, 0], 0x8000_0000),
+            ];
+            let mut wrong = Vec::new();
+            for (body, case, want) in cases {
+                for (backend, got) in eval_shader(0, body, &[case]) {
+                    if got[0] != want {
+                        wrong.push(format!("{backend}: med3 {case:08x?} = {:#010x}, want {want:#010x}", got[0]));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        /// HOME-3111. A VOP3 `neg` input modifier flips the sign bit and nothing else
+        /// (LLVM's AMDGPU backend folds its bit-exact `fneg` into `v_cndmask_b32`'s source
+        /// modifiers). `fsrc` (`lower.rs`) lowers it as `fsub -0.0, x`, which a host that
+        /// flushes f32 denormals flushes and which IEEE 754 lets return a NaN of either sign.
+        #[test]
+        #[ignore = "HOME-3111 repro: neg modifier lowered as an fsub, not a sign flip"]
+        fn cndmask_neg_modifier_flips_only_the_sign_bit() {
+            // v_cmp_eq_u32 vcc, 0, v2
+            let cmp: u32 = 0x7C00_0000 | 0x0C2 << 17 | 2 << 9 | 128;
+            // v_cndmask_b32 v0, v3, -v1, vcc (VOP3 0x101, neg on src1)
+            let sel: [u32; 2] = [
+                0x35 << 26 | 0x101 << 16,
+                1 << 30 | 106 << 18 | (256 + 1) << 9 | (256 + 3),
+            ];
+            let body = [cmp, sel[0], sel[1]];
+            let inputs = [0x0000_0001u32, 0x007F_FFFF, 0x8000_0001, 0x7FC0_0001, 0xFFC0_0000, 0x3F80_0000, 0x0000_0000];
+            let cases: Vec<[u32; 4]> = inputs.iter().map(|&a| [a, 0, 0, 0]).collect();
+            let mut wrong = Vec::new();
+            for (backend, got) in eval_shader(0, &body, &cases) {
+                for (&a, g) in inputs.iter().zip(got) {
+                    if g != a ^ 0x8000_0000 {
+                        wrong.push(format!("{backend}: -{a:#010x} = {g:#010x}, want {:#010x}", a ^ 0x8000_0000));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
     }
 
     const VCC_LO: u32 = 106;
