@@ -1765,7 +1765,9 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let idle_ms = idle_wait_ms(crate::host::relieving(), || {
+            crate::host::ram_idle_ms(crate::host::available_physical_ram())
+        });
         // With the card's memory at its target, a window whose copy is in
         // it goes after the shortest wait, whatever the PC's memory says.
         let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
@@ -5467,9 +5469,24 @@ pub(crate) fn near(va: u64) -> String {
     text
 }
 
+/// How long a window has to have been idle before [`let_go_idle`] lets it
+/// go: the shortest wait when the host refused memory a moment ago
+/// (`crate::host::relieve`), whatever the PC's free memory says (`by_ram`,
+/// not asked then).
+fn idle_wait_ms(relieving: bool, by_ram: impl FnOnce() -> u64) -> u64 {
+    if relieving { 2_000 } else { by_ram() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relief_takes_the_shortest_idle_wait_and_does_not_ask_for_free_memory() {
+        assert_eq!(idle_wait_ms(true, || panic!("free memory is not asked for under relief")), 2_000);
+        assert_eq!(idle_wait_ms(false, || 30_000), 30_000);
+        assert_eq!(idle_wait_ms(false, || 2_000), 2_000);
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
