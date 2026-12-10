@@ -43,6 +43,40 @@ struct QueueSlot {
     family: u32,
     flags: vk::QueueFlags,
     lock: Mutex<()>,
+    /// A timeline every submission on the queue signals, so sparse binds
+    /// (which Vulkan does not order against submissions) can be ordered
+    /// on it, as D3D12 orders UpdateTileMappings (HOME-3124 H2).
+    order: vk::Semaphore,
+    /// The last value signalled on `order`, and binds later submissions must wait for.
+    state: Mutex<(u64, Vec<(vk::Semaphore, u64)>)>,
+}
+
+impl QueueSlot {
+    /// The next submission's ordering: what it waits for and the value it signals.
+    fn next_submit(&self) -> (Vec<(vk::Semaphore, u64)>, u64) {
+        let mut st = self.state.lock().unwrap();
+        st.0 += 1;
+        (std::mem::take(&mut st.1), st.0)
+    }
+    /// A bind ordered on this queue and run on `exec`: it waits for everything
+    /// submitted here so far, and what is submitted here next waits for it.
+    fn order_bind(&self, exec: &QueueSlot) -> ((vk::Semaphore, u64), (vk::Semaphore, u64)) {
+        let wait = {
+            let st = self.state.lock().unwrap();
+            (self.order, st.0)
+        };
+        let signal = if std::ptr::eq(self, exec) {
+            let mut st = self.state.lock().unwrap();
+            st.0 += 1;
+            (self.order, st.0)
+        } else {
+            let mut st = exec.state.lock().unwrap();
+            st.0 += 1;
+            (exec.order, st.0)
+        };
+        self.state.lock().unwrap().1.push(signal);
+        (wait, signal)
+    }
 }
 
 pub(crate) struct Inner {
@@ -102,6 +136,13 @@ impl Drop for Inner {
             self.device.destroy_pipeline_layout(self.layout, None);
             for l in self.set_layouts {
                 self.device.destroy_descriptor_set_layout(l, None);
+            }
+            let mut done: Vec<vk::Semaphore> = Vec::new();
+            for q in &self.queues {
+                if !done.contains(&q.order) {
+                    done.push(q.order);
+                    self.device.destroy_semaphore(q.order, None);
+                }
             }
             if let Some(t) = self.title.take() {
                 self.device.destroy_pipeline_layout(t.layout, None);
@@ -1068,11 +1109,16 @@ impl VkDevice {
             slots
                 .entry((f, i))
                 .or_insert_with(|| {
+                    let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+                    let order = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }
+                        .expect("queue order timeline");
                     Arc::new(QueueSlot {
                         queue: unsafe { device.get_device_queue(f, i) },
                         family: f,
                         flags: families[f as usize].queue_flags,
                         lock: Mutex::new(()),
+                        order,
+                        state: Mutex::new((0, Vec::new())),
                     })
                 })
                 .clone()
@@ -1789,10 +1835,15 @@ impl Device for VkDevice {
         let slot = &self.inner.queues[queue as usize];
         let cmds: Vec<vk::CommandBufferSubmitInfo> =
             lists.iter().map(|l| vk::CommandBufferSubmitInfo::default().command_buffer(l.cmd)).collect();
-        let w = Self::timeline_infos(waits, vk::PipelineStageFlags2::ALL_COMMANDS);
-        let s = Self::timeline_infos(signals, vk::PipelineStageFlags2::ALL_COMMANDS);
-        let info = vk::SubmitInfo2::default().command_buffer_infos(&cmds).wait_semaphore_infos(&w).signal_semaphore_infos(&s);
+        let mut w = Self::timeline_infos(waits, vk::PipelineStageFlags2::ALL_COMMANDS);
+        let mut s = Self::timeline_infos(signals, vk::PipelineStageFlags2::ALL_COMMANDS);
         let _g = slot.lock.lock().unwrap();
+        let (binds, value) = slot.next_submit();
+        for (sem, v) in binds {
+            w.push(vk::SemaphoreSubmitInfo::default().semaphore(sem).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+        }
+        s.push(vk::SemaphoreSubmitInfo::default().semaphore(slot.order).value(value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+        let info = vk::SubmitInfo2::default().command_buffer_infos(&cmds).wait_semaphore_infos(&w).signal_semaphore_infos(&s);
         unsafe { self.inner.device.queue_submit2(slot.queue, &[info], vk::Fence::null()) }.context("vkQueueSubmit2")?;
         Ok(())
     }
@@ -1805,7 +1856,8 @@ impl Device for VkDevice {
         waits: &[(&Timeline, u64)],
         signals: &[(&Timeline, u64)],
     ) -> Result<()> {
-        let mut slot = &self.inner.queues[queue as usize];
+        let asked = &self.inner.queues[queue as usize];
+        let mut slot = asked;
         if !slot.flags.contains(vk::QueueFlags::SPARSE_BINDING) {
             slot = &self.inner.queues[QueueKind::Graphics as usize];
             if !slot.flags.contains(vk::QueueFlags::SPARSE_BINDING) {
@@ -1825,17 +1877,24 @@ impl Device for VkDevice {
             raw.push(vk::SparseMemoryBind { resource_offset: b.offset, size: b.size, memory, memory_offset, flags: Default::default() });
         }
         let buf_binds = [vk::SparseBufferMemoryBindInfo::default().buffer(buffer.raw).binds(&raw)];
-        let wsem: Vec<vk::Semaphore> = waits.iter().map(|(t, _)| t.raw).collect();
-        let wval: Vec<u64> = waits.iter().map(|(_, v)| *v).collect();
-        let ssem: Vec<vk::Semaphore> = signals.iter().map(|(t, _)| t.raw).collect();
-        let sval: Vec<u64> = signals.iter().map(|(_, v)| *v).collect();
+        let _g = slot.lock.lock().unwrap();
+        let (after, done) = asked.order_bind(slot);
+        let mut wsem: Vec<vk::Semaphore> = waits.iter().map(|(t, _)| t.raw).collect();
+        let mut wval: Vec<u64> = waits.iter().map(|(_, v)| *v).collect();
+        let mut ssem: Vec<vk::Semaphore> = signals.iter().map(|(t, _)| t.raw).collect();
+        let mut sval: Vec<u64> = signals.iter().map(|(_, v)| *v).collect();
+        if after.1 > 0 {
+            wsem.push(after.0);
+            wval.push(after.1);
+        }
+        ssem.push(done.0);
+        sval.push(done.1);
         let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wval).signal_semaphore_values(&sval);
         let info = vk::BindSparseInfo::default()
             .wait_semaphores(&wsem)
             .signal_semaphores(&ssem)
             .buffer_binds(&buf_binds)
             .push_next(&mut tl);
-        let _g = slot.lock.lock().unwrap();
         unsafe { self.inner.device.queue_bind_sparse(slot.queue, &[info], vk::Fence::null()) }.context("vkQueueBindSparse")?;
         Ok(())
     }
@@ -1879,7 +1938,8 @@ impl Device for VkDevice {
         waits: &[(&Timeline, u64)],
         signals: &[(&Timeline, u64)],
     ) -> Result<()> {
-        let mut slot = &self.inner.queues[queue as usize];
+        let asked = &self.inner.queues[queue as usize];
+        let mut slot = asked;
         if !slot.flags.contains(vk::QueueFlags::SPARSE_BINDING) {
             slot = &self.inner.queues[QueueKind::Graphics as usize];
             if !slot.flags.contains(vk::QueueFlags::SPARSE_BINDING) {
@@ -1923,10 +1983,18 @@ impl Device for VkDevice {
             .collect();
         let image_binds = [vk::SparseImageMemoryBindInfo::default().image(texture.raw).binds(&image)];
         let opaque_binds = [vk::SparseImageOpaqueMemoryBindInfo::default().image(texture.raw).binds(&opaque)];
-        let wsem: Vec<vk::Semaphore> = waits.iter().map(|(t, _)| t.raw).collect();
-        let wval: Vec<u64> = waits.iter().map(|(_, v)| *v).collect();
-        let ssem: Vec<vk::Semaphore> = signals.iter().map(|(t, _)| t.raw).collect();
-        let sval: Vec<u64> = signals.iter().map(|(_, v)| *v).collect();
+        let _g = slot.lock.lock().unwrap();
+        let (after, done) = asked.order_bind(slot);
+        let mut wsem: Vec<vk::Semaphore> = waits.iter().map(|(t, _)| t.raw).collect();
+        let mut wval: Vec<u64> = waits.iter().map(|(_, v)| *v).collect();
+        let mut ssem: Vec<vk::Semaphore> = signals.iter().map(|(t, _)| t.raw).collect();
+        let mut sval: Vec<u64> = signals.iter().map(|(_, v)| *v).collect();
+        if after.1 > 0 {
+            wsem.push(after.0);
+            wval.push(after.1);
+        }
+        ssem.push(done.0);
+        sval.push(done.1);
         let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wval).signal_semaphore_values(&sval);
         let mut info = vk::BindSparseInfo::default().wait_semaphores(&wsem).signal_semaphores(&ssem).push_next(&mut tl);
         if !image.is_empty() {
@@ -1935,7 +2003,6 @@ impl Device for VkDevice {
         if !opaque.is_empty() {
             info = info.image_opaque_binds(&opaque_binds);
         }
-        let _g = slot.lock.lock().unwrap();
         unsafe { self.inner.device.queue_bind_sparse(slot.queue, &[info], vk::Fence::null()) }.context("vkQueueBindSparse")?;
         Ok(())
     }
