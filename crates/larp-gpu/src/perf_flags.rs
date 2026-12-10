@@ -285,6 +285,26 @@ mod tests {
     }
 }
 
+/// `LARP_FRAMEC_SCHED=1`: the title's compute dispatches recorded in
+/// dependence levels (`crate::framec`), opt-in.
+#[inline]
+pub(crate) fn framec_sched() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && env_bool_default_off(
+            &ON,
+            "LARP_FRAMEC_SCHED",
+            "framec: record the title's compute dispatches in dependence levels, one barrier per level, opt-in",
+        )
+}
+
+/// Whether the title's global barrier calls are offered to the render graph
+/// or the level scheduler (`crate::barriers::Owe`).
+#[inline]
+pub(crate) fn owes_barriers() -> bool {
+    opt_pass_fusion() || framec_sched()
+}
+
 #[inline]
 pub(crate) fn opt_pass_fusion() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

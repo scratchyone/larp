@@ -3071,7 +3071,7 @@ extern "system" fn wait_value64(
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
-    let fusion = crate::perf_flags::opt_pass_fusion();
+    let fusion = crate::perf_flags::owes_barriers();
     if count > 0 && crate::asyncsplit::on() {
         split_at(this, crate::asyncsplit::Op::Barrier(crate::barriers::split_class(count, groups)));
     }

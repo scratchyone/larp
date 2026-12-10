@@ -3758,10 +3758,12 @@ impl DirectDeferred {
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
-    pub(crate) list: ID3D12GraphicsCommandList,
+    /// Through `crate::framec::Hooked`: with `LARP_FRAMEC_SCHED`, recording
+    /// anything first records the dispatches the list's window holds.
+    pub(crate) list: crate::framec::Hooked<ID3D12GraphicsCommandList>,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
-    pub(crate) list7: ID3D12GraphicsCommandList7,
+    pub(crate) list7: crate::framec::Hooked<ID3D12GraphicsCommandList7>,
     /// The `crate::allocators` kind (`DIRECT` or `COMPUTE`) that created this
     /// list, its prelude, and its list behind.
     allocator_kind: usize,
@@ -8785,9 +8787,10 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            let sched = crate::perf_flags::framec_sched().then(|| crate::framec::Sched::new(&list, &list7));
             Ok(HostList {
-                list,
-                list7,
+                list: crate::framec::Hooked::new(list, sched.clone()),
+                list7: crate::framec::Hooked::new(list7, sched),
                 allocator_kind: kind,
                 direct_deferred: Mutex::default(),
                 joins: std::sync::atomic::AtomicBool::new(false),
@@ -22427,8 +22430,8 @@ pub(crate) mod pix_test_support {
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw) };
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw) };
         HostList {
-            list,
-            list7,
+            list: crate::framec::Hooked::new(list, None),
+            list7: crate::framec::Hooked::new(list7, None),
             allocator_kind: crate::allocators::DIRECT,
             direct_deferred: Mutex::default(),
             joins: std::sync::atomic::AtomicBool::new(false),
