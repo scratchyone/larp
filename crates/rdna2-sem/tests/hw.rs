@@ -15,7 +15,8 @@ struct Row {
     file: String,
     op: String,
     mods: String,
-    mode: u32,
+    /// None when the source does not say which MODE the hardware ran with.
+    mode: Option<u32>,
     src: Vec<u128>,
     dinit: Option<u128>,
     d: Option<u128>,
@@ -56,7 +57,7 @@ fn load() -> Vec<Row> {
                 file: p.file_name().unwrap().to_string_lossy().into(),
                 op: get("op").into(),
                 mods: get("mods").into(),
-                mode: hex(get("mode")).expect("mode") as u32,
+                mode: if get("mode") == "unk" { None } else { Some(hex(get("mode")).expect("mode") as u32) },
                 src: get("src").split(',').filter(|s| !s.is_empty()).map(|s| hex(s).unwrap()).collect(),
                 dinit: hex(get("dinit")),
                 d: hex(get("d")),
@@ -102,6 +103,7 @@ struct Tally {
     uf_differs: usize,
     needs_valu: usize,
     shape: usize,
+    mode_unknown: usize,
     gpus: std::collections::BTreeSet<String>,
 }
 
@@ -126,8 +128,17 @@ fn hardware_vectors() {
             t.shape += 1;
             continue;
         };
+        let float = op.src.iter().chain(op.dst.iter()).any(|t| t.is_float());
+        let mode = match r.mode {
+            Some(m) => m,
+            None if !float => 0,
+            None => {
+                t.mode_unknown += 1;
+                continue;
+            }
+        };
         t.run += 1;
-        let out = (op.c)(&LaneIn { mode: C::u32(r.mode), src });
+        let out = (op.c)(&LaneIn { mode: C::u32(mode), src });
         let mut bad = Vec::new();
         if let (Some(want), Some(got), Some(ty)) = (r.d, &out.d, op.dst) {
             let w = if ty == Ty::Bit { 1 } else { ty.width() };
@@ -149,13 +160,13 @@ fn hardware_vectors() {
             t.known += 1;
         } else {
             t.disagree += 1;
-            failures.push(format!("{} [{}] mode {:#x} src {:x?}: {} ({}; {} {})", r.op, r.asm, r.mode, r.src, bad.join(", "), r.gpu, r.file, r.reference));
+            failures.push(format!("{} [{}] mode {:x?} src {:x?}: {} ({}; {} {})", r.op, r.asm, r.mode, r.src, bad.join(", "), r.gpu, r.file, r.reference));
         }
     }
-    println!("{:<24} {:>5} {:>5} {:>6} {:>6} {:>5} {:>6} {:>6} {:>5}  gpus", "op", "rows", "run", "agree", "differ", "known", "uf~", "valu", "shape");
+    println!("{:<24} {:>5} {:>5} {:>6} {:>6} {:>5} {:>6} {:>6} {:>5} {:>5}  gpus", "op", "rows", "run", "agree", "differ", "known", "uf~", "valu", "shape", "mode?");
     for (name, t) in &tally {
         let reg = if registry.contains_key(name.as_str()) { "" } else { "  (not registered)" };
-        println!("{:<24} {:>5} {:>5} {:>6} {:>6} {:>5} {:>6} {:>6} {:>5}  {}{}", name, t.rows, t.run, t.agree, t.disagree, t.known, t.uf_differs, t.needs_valu, t.shape, t.gpus.iter().cloned().collect::<Vec<_>>().join(","), reg);
+        println!("{:<24} {:>5} {:>5} {:>6} {:>6} {:>5} {:>6} {:>6} {:>5} {:>5}  {}{}", name, t.rows, t.run, t.agree, t.disagree, t.known, t.uf_differs, t.needs_valu, t.shape, t.mode_unknown, t.gpus.iter().cloned().collect::<Vec<_>>().join(","), reg);
     }
     for f in &failures {
         println!("DISAGREE {f}");
