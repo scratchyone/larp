@@ -504,6 +504,9 @@ impl<'a> Tracer<'a> {
                 let block = &self.p.blocks[b];
                 for phi in &block.phis {
                     let own = Term::Value(phi.value);
+                    if o[phi.value.0 as usize] == Some(own) {
+                        continue;
+                    }
                     let mut args = phi
                         .args
                         .iter()

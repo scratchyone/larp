@@ -14355,6 +14355,10 @@ impl<'a> Lower<'a> {
             5 => (7, 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
+        // DXIL gathers from 2D, 2D-array and cube views only.
+        if name.starts_with("image_gather") && !matches!(kind, 2 | 5 | 7) {
+            return Err("a gather from a 1D or 3D image");
+        }
         // Address VGPRs in order.
         let mut regs = Vec::new();
         for a in addr {
@@ -17339,6 +17343,10 @@ mod int_image_load_tests {
     }
 
     fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
+        try_lower_image_load_cs_with(load, body).expect("lower")
+    }
+
+    fn try_lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Result<super::Lowered, crate::ShaderError> {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -17427,7 +17435,38 @@ mod int_image_load_tests {
             prims: Vec::new(),
             mesh_stride: 0,
         })
-        .expect("lower")
+    }
+
+    /// `image_gather4_lz` (red, dmask 1) into `vdata` at `vaddr` with view `srsrc` and
+    /// sampler `ssamp`, of dimension `dim` (0 1D, 1 2D, 2 3D).
+    const fn image_gather4_lz(vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8, dim: u32) -> [u32; 2] {
+        [
+            0x3C << 26 | 0x5F << 18 | 1 << 8 | dim << 3,
+            ((ssamp as u32 >> 2) & 0x1F) << 21 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    #[test]
+    fn a_gather_from_a_1d_or_3d_image_is_refused() {
+        for dim in [0, 2] {
+            let r = try_lower_image_load_cs_with(image_gather4_lz(5, 1, 16, 16, dim), &[vop1(0x001, 0, 256 + 5)]);
+            let e = r.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains("a gather from a 1D or 3D image"), "dim {dim}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_swap_of_a_register_with_itself_keeps_it() {
+        // v_swap_b32 v5, v5 after the load, then v0 = v5 is stored.
+        let l = try_lower_image_load_cs_with(
+            image_load_2d(5, 1, 16, 1),
+            &[vop1(0x065, 5, 256 + 5), vop1(0x001, 0, 256 + 5)],
+        );
+        assert!(l.is_ok(), "{:?}", l.err().map(|e| e.to_string()));
+        let p = crate::ir::build(&[vop1(0x065, 5, 256 + 5), S_ENDPGM].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>(), false, 8)
+            .expect("ir::build");
+        let swap = &p.blocks[0].insts[0];
+        assert_eq!(swap.writes.len(), 1, "{:?}", swap.writes);
     }
 
     /// The program's user data and DXIL, lowered with user-data rows adding the host's zero
