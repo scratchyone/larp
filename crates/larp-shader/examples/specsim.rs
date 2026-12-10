@@ -119,7 +119,7 @@ fn main() {
                     Err(e) => format!("{i},{h},,,,,,,,,,,,,,{e}"),
                     Ok((stage, _, s, k)) => {
                         let mut l = format!(
-                            "{i},{h},{stage},{},{},{},{},{},{},{},{}",
+                            "{i},{h},{stage},{},{},{},{},{},{},{}",
                             row(&s),
                             k.seeds,
                             k.int_ops,
