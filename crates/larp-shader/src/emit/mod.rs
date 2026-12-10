@@ -97,6 +97,7 @@
 //!   It binds nothing.
 
 mod alike;
+pub mod attrib;
 mod bitcode;
 #[cfg(test)]
 mod lane_reach_tests;
