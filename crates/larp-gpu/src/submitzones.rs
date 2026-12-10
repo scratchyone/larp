@@ -236,8 +236,36 @@ pub(crate) enum Count {
     CopyBytes,
     CopyLists,
     Sends,
+    HeapCopies,
+    HeapKB,
+    ObjectCopies,
+    ObjectKB,
+    TakenCopies,
+    TakenKB,
+    PiecesCopies,
+    PiecesKB,
 }
-const COUNTS: [&str; 4] = ["copies", "copy KB", "copy lists", "owned sends"];
+const COUNTS: [&str; 12] = [
+    "copies",
+    "copy KB",
+    "copy lists",
+    "owned sends",
+    "fed heap copies",
+    "fed heap KB",
+    "object copies",
+    "object KB",
+    "taken copies",
+    "taken KB",
+    "pieces copies",
+    "pieces KB",
+];
+
+/// [`Count`]'s copies and KB of a copy class (`crate::host::CopyClass` order).
+pub(crate) fn count_class(class: usize, len: u64) {
+    let i = Count::HeapCopies as usize + 2 * class.min(3);
+    COUNT_N[i].fetch_add(1, Ordering::Relaxed);
+    COUNT_N[i + 1].fetch_add(len, Ordering::Relaxed);
+}
 static COUNT_N: [AtomicU64; COUNTS.len()] = [const { AtomicU64::new(0) }; COUNTS.len()];
 
 pub(crate) fn count(c: Count, n: u64) {
@@ -278,7 +306,8 @@ pub(crate) fn parts_line(frames: f64) -> Option<String> {
         .collect();
     let counts: Vec<String> = (0..COUNTS.len())
         .map(|i| {
-            let v = if i == Count::CopyBytes as usize { counts[i] as f64 / 1024.0 } else { counts[i] as f64 };
+            let kb = i == Count::CopyBytes as usize || (i >= Count::HeapCopies as usize && (i - Count::HeapCopies as usize) % 2 == 1);
+            let v = if kb { counts[i] as f64 / 1024.0 } else { counts[i] as f64 };
             format!("{} {:.1}", COUNTS[i], v / frames)
         })
         .collect();
