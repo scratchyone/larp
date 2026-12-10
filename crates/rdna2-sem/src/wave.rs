@@ -380,11 +380,15 @@ fn sopp<B: Reading>(
         "s_cbranch_execz" => w.exec().is_zero(),
         "s_cbranch_execnz" => w.exec().any(),
         // Debugger branches: no debugger is attached, so they never branch.
-        "s_cbranch_cdbgsys" | "s_cbranch_cdbguser" | "s_cbranch_cdbgsys_or_user" | "s_cbranch_cdbgsys_and_user" => {
+        "s_cbranch_cdbgsys"
+        | "s_cbranch_cdbguser"
+        | "s_cbranch_cdbgsys_or_user"
+        | "s_cbranch_cdbgsys_and_user" => {
             return Ok(Flow::Next);
         }
-        "s_nop" | "s_waitcnt" | "s_barrier" | "s_sendmsg" | "s_inst_prefetch" | "s_code_end"
-        | "s_setprio" | "s_sleep" | "s_icache_inv" | "s_ttracedata" | "s_dcache_inv" => {
+        "s_nop" | "s_clause" | "s_waitcnt" | "s_waitcnt_depctr" | "s_barrier" | "s_sendmsg"
+        | "s_inst_prefetch" | "s_code_end" | "s_setprio" | "s_sleep" | "s_icache_inv"
+        | "s_ttracedata" | "s_dcache_inv" => {
             return Ok(Flow::Next);
         }
         "s_round_mode" => {
@@ -630,11 +634,16 @@ fn salu<B: Reading>(
             return unsupported(format!("{name} with a symbolic M0"));
         };
         let m0 = m0 as usize;
-        let Some(Operand::Scalar { code: s0, .. }) = src.first() else {
-            return unsupported(format!("{name} source"));
+        let Some(op0) = src.first() else {
+            return unsupported(format!("{name}: no source"));
         };
         let d = d.unwrap() as usize;
-        let s0 = *s0 as usize;
+        // s_movreld takes any scalar source; the others index S0's register.
+        let s0 = match op0 {
+            Operand::Scalar { code, .. } => *code as usize,
+            _ if rest.starts_with("d_") => usize::MAX,
+            _ => return unsupported(format!("{name}: a non-register relative source")),
+        };
         let (n, so, dof) = match rest {
             "s_b32" => (1, m0, 0),
             "s_b64" => (2, m0, 0),
@@ -643,12 +652,30 @@ fn salu<B: Reading>(
             "sd_2_b32" => (1, m0 & 0x3ff, m0 >> 16 & 0x3ff),
             _ => return unsupported(name),
         };
-        let (from, to) = (s0 + so, d + dof);
-        let legal = |base: usize, at: usize| if base < 106 { at + n <= 106 } else { at + n <= 128 };
-        if !legal(s0, from) || !legal(d, to) {
-            return unsupported(format!("{name}: index out of the SGPR range"));
+        // The ranges are SGPRs 0-105 with VCC, then the rest (guide 3.6.1). A 64-bit
+        // index is rounded down to even, and a destination past its range is not
+        // written (AnyPS5 ScalarRelativeIndexing, measured).
+        let legal = |base: usize, at: usize| {
+            if base < 108 {
+                at + n <= 108
+            } else {
+                at + n <= 128
+            }
+        };
+        let even = |x: usize| if n == 2 { x & !1 } else { x };
+        let to = even(d + dof);
+        let v = if s0 == usize::MAX {
+            scalar_src(w, op0, 32 * n as u32, LitKind::Unsigned)?
+        } else {
+            let from = even(s0 + so);
+            if !legal(s0, from) {
+                return unsupported(format!("{name}: source index out of the SGPR range"));
+            }
+            w.s_n(from as u8, n as u32)?
+        };
+        if !legal(d, to) {
+            return Ok(Flow::Next);
         }
-        let v = w.s_n(from as u8, n as u32)?;
         w.set_s(to as u8, &v)?;
         return Ok(Flow::Next);
     }
@@ -835,7 +862,10 @@ pub fn run_ext(
                     // here): decode this one instruction, a SOPP branch with its
                     // offset zeroed and the real one kept aside.
                     Err(e) => {
-                        let bad = || RunError::Decode { pc, why: e.to_string() };
+                        let bad = || RunError::Decode {
+                            pc,
+                            why: e.to_string(),
+                        };
                         let mut words: Vec<u32> = code[off as usize..]
                             .chunks_exact(4)
                             .take(6)
@@ -846,11 +876,25 @@ pub fn run_ext(
                             imm_of.insert(pc, w0 as u16);
                             words = vec![w0 & 0xffff_0000];
                         }
-                        words.push(0xBF81_0000);
-                        let bytes: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
-                        let i = gfx10::decode(&bytes).ok().and_then(|l| l.into_iter().find(|i| i.offset == 0));
+                        // The shortest prefix that decodes to one whole instruction,
+                        // so no following branch is walked.
+                        let i = (1..=words.len()).find_map(|n| {
+                            let mut b = words[..n].to_vec();
+                            b.push(0xBF81_0000);
+                            let bytes: Vec<u8> = b.iter().flat_map(|x| x.to_le_bytes()).collect();
+                            gfx10::decode(&bytes)
+                                .ok()?
+                                .into_iter()
+                                .find(|i| i.offset == 0 && i.words.len() == n)
+                        });
                         let i = i.ok_or_else(bad)?;
-                        cache.insert(pc, Instruction { offset: off as usize, ..i });
+                        cache.insert(
+                            pc,
+                            Instruction {
+                                offset: off as usize,
+                                ..i
+                            },
+                        );
                     }
                 }
                 match cache.get(&pc) {
