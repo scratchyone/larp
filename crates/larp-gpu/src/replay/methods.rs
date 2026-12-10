@@ -2116,6 +2116,7 @@ extern "system" fn w_queue_10(this: This, count: u32, lists: *const u8) {
     { let n: usize = { let count = count as usize; count*8 }; r.bytes(lists, n); }
     custom::pre_execute(this, count, lists);
     let ret = f(this, count, lists);
+    custom::post_execute(&mut r, ret, this, count, lists);
     r.finish();
     ret
 }
@@ -2263,6 +2264,7 @@ extern "system" fn w_queue_33(this: This, count: u32, lists: *const u8, token: u
     r.v(flags);
     custom::pre_execute_x(this, count, lists, token, flags);
     let ret = f(this, count, lists, token, flags);
+    custom::post_execute_x(&mut r, ret, this, count, lists, token, flags);
     r.finish();
     ret
 }
@@ -3224,6 +3226,7 @@ extern "system" fn w_newer_queue_10(this: This, count: u32, lists: *const u8) {
     { let n: usize = { let count = count as usize; count*8 }; r.bytes(lists, n); }
     custom::pre_execute(this, count, lists);
     let ret = f(this, count, lists);
+    custom::post_execute(&mut r, ret, this, count, lists);
     r.finish();
     ret
 }
@@ -3371,6 +3374,7 @@ extern "system" fn w_newer_queue_35(this: This, count: u32, lists: *const u8, to
     r.v(flags);
     custom::pre_execute_x(this, count, lists, token, flags);
     let ret = f(this, count, lists, token, flags);
+    custom::post_execute_x(&mut r, ret, this, count, lists, token, flags);
     r.finish();
     ret
 }
@@ -5521,6 +5525,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, *const u8) = unsafe { std::mem::transmute(super::play::method(this, 10)) };
             let ret = f(this, count, lists);
+            custom::play_post_execute(rd, ret, this, count, lists);
             Ok(())
         }
         (4, 11) => {
@@ -5635,6 +5640,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, *const u8, u64, u32) = unsafe { std::mem::transmute(super::play::method(this, 33)) };
             let ret = f(this, count, lists, token, flags);
+            custom::play_post_execute_x(rd, ret, this, count, lists, token, flags);
             Ok(())
         }
         (2, 9) => {
@@ -6335,6 +6341,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, *const u8) = unsafe { std::mem::transmute(super::play::method(this, 10)) };
             let ret = f(this, count, lists);
+            custom::play_post_execute(rd, ret, this, count, lists);
             Ok(())
         }
         (5, 11) => {
@@ -6449,6 +6456,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, *const u8, u64, u32) = unsafe { std::mem::transmute(super::play::method(this, 35)) };
             let ret = f(this, count, lists, token, flags);
+            custom::play_post_execute_x(rd, ret, this, count, lists, token, flags);
             Ok(())
         }
         (5, 14) => {
