@@ -19,27 +19,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::{Interface, PCSTR, s};
 
-const HLSL: &str = r#"
-cbuffer D : register(b0) { uint4 d0; uint4 d1; };
-cbuffer M : register(b1) { float4 m[4]; };
-cbuffer P : register(b2) { float4 pc; };
-Texture2D<float4> T : register(t0);
-struct O { float4 pos : SV_Position; float4 c : C; };
-O vs(uint id : SV_VertexID) {
-    O o;
-    float2 xy = float2(id & 1, id >> 1) * 1e-4 + float2(d0.x & 1, d1.y & 1) * 1e-5;
-    o.pos = float4(xy, 0.5, 1);
-    o.c = m[d1.x & 3] * VARIANT;
-    return o;
-}
-float4 ps(O i) : SV_Target { return i.c + pc * VARIANT + T.Load(int3(0, 0, 0)); }
-RWByteAddressBuffer U : register(u0);
-cbuffer C : register(b0) { uint4 c[3]; };
-[numthreads(64, 1, 1)]
-void cs(uint3 t : SV_DispatchThreadID) {
-    if (c[0].x == 0xdeadbeef) U.Store(t.x * 4, c[1].y + VARIANT);
-}
-"#;
+const HLSL: &str = include_str!("bench.hlsl");
+
+include!(concat!(env!("OUT_DIR"), "/dxil.rs"));
 
 const VARIANTS: usize = 16;
 const ROOTS: usize = 16;
@@ -48,7 +30,14 @@ const CPSOS: usize = 8;
 const RT: u32 = 64;
 const CB_SLOTS: u64 = 4096;
 
+/// The shader: DXIL built by `DXC` at build time when it was set (signed by
+/// its libdxil), else compiled now by d3dcompiler (SM 5.1).
 fn compile(entry: PCSTR, target: PCSTR, variant: usize) -> Vec<u8> {
+    if let Some(dxil) = DXIL {
+        // SAFETY: a static C string.
+        let name = unsafe { entry.to_string() }.unwrap_or_default();
+        return dxil(&name, variant).to_vec();
+    }
     let value = format!("{}.0\0", variant + 1);
     let macros = [
         D3D_SHADER_MACRO { Name: s!("VARIANT"), Definition: PCSTR(value.as_ptr()) },
@@ -111,7 +100,7 @@ fn descriptor(kind: D3D12_ROOT_PARAMETER_TYPE, reg: u32, vis: D3D12_SHADER_VISIB
 fn graphics_root(device: &ID3D12Device, extra: usize) -> ID3D12RootSignature {
     let range = D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1, ..Default::default() };
     let mut params = vec![
-        constants(0, 8, D3D12_SHADER_VISIBILITY_VERTEX),
+        constants(0, 8, D3D12_SHADER_VISIBILITY_ALL),
         descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 1, D3D12_SHADER_VISIBILITY_ALL),
         constants(2, 4, D3D12_SHADER_VISIBILITY_PIXEL),
         D3D12_ROOT_PARAMETER {
@@ -177,6 +166,8 @@ enum Cmd {
     Table(u32),
     Draw(u32),
     DrawIndexed(u32),
+    MPso(u16),
+    Mesh(u32),
     CPso(u16),
     CConst([u32; 12]),
     Uav,
@@ -201,6 +192,7 @@ struct Shape {
     draws: usize,
     dispatches: usize,
     run_max: u64,
+    mesh: bool,
 }
 
 /// One frame's lists, title-shaped: compute first (a pipeline every two
@@ -240,7 +232,7 @@ fn generate(shape: &Shape, frame: u64) -> Vec<Vec<Cmd>> {
                 if left == 0 {
                     pso = ((base + rng.below(16)) % PSOS as u64) as u16;
                     left = 1 + rng.below(shape.run_max);
-                    v.push(Cmd::Pso(pso));
+                    v.push(if shape.mesh && pso % 4 == 3 { Cmd::MPso(pso) } else { Cmd::Pso(pso) });
                     let r = pso % ROOTS as u16;
                     if r != root {
                         root = r;
@@ -261,7 +253,13 @@ fn generate(shape: &Shape, frame: u64) -> Vec<Vec<Cmd>> {
                 }
                 v.push(Cmd::Cbv(par.below(CB_SLOTS)));
                 let n = 3 * (1 + rng.below(4) as u32);
-                v.push(if pso % 2 == 0 { Cmd::DrawIndexed(n) } else { Cmd::Draw(n) });
+                v.push(if shape.mesh && pso % 4 == 3 {
+                    Cmd::Mesh(n / 3)
+                } else if pso % 2 == 0 {
+                    Cmd::DrawIndexed(n)
+                } else {
+                    Cmd::Draw(n)
+                });
             }
             v
         })
@@ -276,12 +274,15 @@ struct Kit {
     event: HANDLE,
     roots: Vec<ID3D12RootSignature>,
     psos: Vec<ID3D12PipelineState>,
+    /// Mesh pipelines at the indices `generate` makes mesh (every 4th), when
+    /// the device has mesh shaders and the shaders are DXIL.
+    mesh_psos: Vec<Option<ID3D12PipelineState>>,
     croot: ID3D12RootSignature,
     cpsos: Vec<ID3D12PipelineState>,
     heap: ID3D12DescriptorHeap,
     srv_base: u64,
     srv_step: u64,
-    cb: ID3D12Resource,
+    _cb: ID3D12Resource,
     cb_base: u64,
     uav: ID3D12Resource,
     ib_view: D3D12_INDEX_BUFFER_VIEW,
@@ -290,6 +291,7 @@ struct Kit {
     _rtv_heap: ID3D12DescriptorHeap,
     ei_sig_draw: Vec<ID3D12CommandSignature>,
     ei_sig_indexed: Vec<ID3D12CommandSignature>,
+    ei_sig_mesh: Vec<Option<ID3D12CommandSignature>>,
     queries: ID3D12QueryHeap,
     readback: ID3D12Resource,
     ts_freq: u64,
@@ -299,11 +301,47 @@ struct Kit {
 const EI_HEAD: usize = 8 * 4 + 8 + 4 * 4;
 const EI_DRAW: usize = EI_HEAD + 16;
 const EI_INDEXED: usize = EI_HEAD + 20;
+const EI_MESH: usize = EI_HEAD + 12;
 
-fn make_kit() -> Kit {
+/// A stream subobject: its type, then its description, pointer-aligned.
+#[repr(C, align(8))]
+struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
+
+#[repr(C)]
+struct MeshStream {
+    root: Sub<*mut c_void>,
+    ms: Sub<D3D12_SHADER_BYTECODE>,
+    ps: Sub<D3D12_SHADER_BYTECODE>,
+    blend: Sub<D3D12_BLEND_DESC>,
+    mask: Sub<u32>,
+    raster: Sub<D3D12_RASTERIZER_DESC>,
+    targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+    samples: Sub<DXGI_SAMPLE_DESC>,
+}
+
+fn has_mesh(device: &ID3D12Device) -> bool {
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    // SAFETY: the matching structure and size.
+    let ok = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, std::ptr::from_mut(&mut o).cast(), size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>() as u32)
+    };
+    ok.is_ok() && o.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED && DXIL.is_some()
+}
+
+fn make_kit(debug: bool) -> Kit {
+    if debug {
+        let mut d: Option<ID3D12Debug> = None;
+        // SAFETY: an out pointer.
+        match unsafe { D3D12GetDebugInterface(&mut d) } {
+            Ok(()) => unsafe { d.unwrap().EnableDebugLayer() },
+            Err(e) => println!("debug,no debug layer: {e}"),
+        }
+    }
     let mut dev: Option<ID3D12Device> = None;
     // SAFETY: the default adapter.
-    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.expect("D3D12CreateDevice");
+    // (11_0: what a software Vulkan under vkd3d offers, for a smoke run.)
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).or_else(|_| D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev)) }
+        .expect("D3D12CreateDevice");
     let device = dev.unwrap();
     // SAFETY: standard object creation with valid descriptions.
     unsafe {
@@ -346,6 +384,49 @@ fn make_kit() -> Kit {
                 desc.BlendState.RenderTarget[0].LogicOp = D3D12_LOGIC_OP_NOOP;
                 let p: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc).expect("graphics pso");
                 p
+            })
+            .collect::<Vec<_>>();
+        let mesh = has_mesh(&device);
+        let msc: Vec<_> = if mesh { (0..VARIANTS).map(|i| compile(s!("ms"), s!("ms_6_5"), i)).collect() } else { Vec::new() };
+        let mesh_psos = (0..PSOS)
+            .map(|i| {
+                if !mesh || i % 4 != 3 {
+                    return None;
+                }
+                let mut blend = D3D12_BLEND_DESC::default();
+                blend.RenderTarget[0].RenderTargetWriteMask = 0xf;
+                blend.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+                blend.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO;
+                blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+                blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+                blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
+                blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                blend.RenderTarget[0].LogicOp = D3D12_LOGIC_OP_NOOP;
+                let mut targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+                targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                let mut stream = MeshStream {
+                    root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, roots[i % ROOTS].as_raw()),
+                    ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE { pShaderBytecode: msc[(i / 4) % VARIANTS].as_ptr().cast(), BytecodeLength: msc[(i / 4) % VARIANTS].len() }),
+                    ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE { pShaderBytecode: ps[(i / 4) % VARIANTS].as_ptr().cast(), BytecodeLength: ps[(i / 4) % VARIANTS].len() }),
+                    blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
+                    mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, u32::MAX),
+                    raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC {
+                        FillMode: D3D12_FILL_MODE_SOLID,
+                        CullMode: D3D12_CULL_MODE_NONE,
+                        DepthBias: i as i32,
+                        DepthClipEnable: true.into(),
+                        ..Default::default()
+                    }),
+                    targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
+                    samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }),
+                };
+                let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                    SizeInBytes: size_of::<MeshStream>(),
+                    pPipelineStateSubobjectStream: std::ptr::from_mut(&mut stream).cast(),
+                };
+                let d2: ID3D12Device2 = device.cast().unwrap();
+                let p: ID3D12PipelineState = d2.CreatePipelineState(&desc).expect("mesh pso");
+                Some(p)
             })
             .collect();
         let croot = compute_root(&device);
@@ -414,7 +495,7 @@ fn make_kit() -> Kit {
             .unwrap();
         let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
         device.CreateRenderTargetView(&rt, None, rtv);
-        let sig = |root: &ID3D12RootSignature, indexed: bool| -> ID3D12CommandSignature {
+        let sig = |root: &ID3D12RootSignature, kind: u8| -> ID3D12CommandSignature {
             let args = [
                 D3D12_INDIRECT_ARGUMENT_DESC {
                     Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
@@ -433,12 +514,12 @@ fn make_kit() -> Kit {
                     },
                 },
                 D3D12_INDIRECT_ARGUMENT_DESC {
-                    Type: if indexed { D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED } else { D3D12_INDIRECT_ARGUMENT_TYPE_DRAW },
+                    Type: [D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH][kind as usize],
                     ..Default::default()
                 },
             ];
             let desc = D3D12_COMMAND_SIGNATURE_DESC {
-                ByteStride: if indexed { EI_INDEXED } else { EI_DRAW } as u32,
+                ByteStride: [EI_DRAW, EI_INDEXED, EI_MESH][kind as usize] as u32,
                 NumArgumentDescs: 4,
                 pArgumentDescs: args.as_ptr(),
                 NodeMask: 0,
@@ -447,8 +528,9 @@ fn make_kit() -> Kit {
             device.CreateCommandSignature(&desc, root, &mut out).expect("command signature");
             out.unwrap()
         };
-        let ei_sig_draw = roots.iter().map(|r| sig(r, false)).collect();
-        let ei_sig_indexed = roots.iter().map(|r| sig(r, true)).collect();
+        let ei_sig_draw = roots.iter().map(|r| sig(r, 0)).collect();
+        let ei_sig_indexed = roots.iter().map(|r| sig(r, 1)).collect();
+        let ei_sig_mesh = roots.iter().map(|r| mesh.then(|| sig(r, 2))).collect();
         let mut queries: Option<ID3D12QueryHeap> = None;
         device
             .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut queries)
@@ -463,12 +545,13 @@ fn make_kit() -> Kit {
             event,
             roots,
             psos,
+            mesh_psos,
             croot,
             cpsos,
             heap,
             srv_base,
             srv_step,
-            cb,
+            _cb: cb,
             cb_base,
             uav,
             ib_view,
@@ -477,6 +560,7 @@ fn make_kit() -> Kit {
             _rtv_heap: rtv_heap,
             ei_sig_draw,
             ei_sig_indexed,
+            ei_sig_mesh,
             queries: queries.unwrap(),
             readback,
             ts_freq,
@@ -512,6 +596,8 @@ impl Kit {
 
     /// Records `cmds` as direct host calls into `l` (a direct list or a bundle).
     fn play(&self, l: &ID3D12GraphicsCommandList, cmds: &[Cmd]) -> u64 {
+        let l6: Option<ID3D12GraphicsCommandList6> =
+            if cmds.iter().any(|c| matches!(c, Cmd::Mesh(_))) { l.cast().ok() } else { None };
         // SAFETY: a recording list; every argument is valid for the layouts.
         unsafe {
             for c in cmds {
@@ -525,6 +611,8 @@ impl Kit {
                     Cmd::Table(i) => l.SetGraphicsRootDescriptorTable(3, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.srv_base + u64::from(i) * self.srv_step }),
                     Cmd::Draw(n) => l.DrawInstanced(n, 1, 0, 0),
                     Cmd::DrawIndexed(n) => l.DrawIndexedInstanced(n, 1, 0, 0, 0),
+                    Cmd::MPso(p) => l.SetPipelineState(self.mesh_psos[p as usize].as_ref().unwrap()),
+                    Cmd::Mesh(x) => l6.as_ref().unwrap().DispatchMesh(x, 1, 1),
                     Cmd::CPso(p) => l.SetPipelineState(&self.cpsos[p as usize]),
                     Cmd::CConst(v) => l.SetComputeRoot32BitConstants(0, 12, v.as_ptr().cast(), 0),
                     Cmd::Uav => l.SetComputeRootUnorderedAccessView(1, self.uav.GetGPUVirtualAddress()),
@@ -542,7 +630,8 @@ impl Kit {
 struct EiRun {
     head: Vec<Cmd>,
     root: u16,
-    indexed: bool,
+    /// 0 draw, 1 indexed, 2 mesh.
+    kind: u8,
     args: Vec<u8>,
     count: u32,
 }
@@ -559,12 +648,12 @@ fn compile_ei(cmds: &[Cmd], cb_base: u64) -> (Vec<Cmd>, Vec<EiRun>) {
     for c in cmds {
         match *c {
             Cmd::CRoot | Cmd::CPso(_) | Cmd::CConst(_) | Cmd::Uav | Cmd::Dispatch(_) => direct.push(*c),
-            Cmd::Pso(_) | Cmd::Table(_) | Cmd::Root(_) => {
+            Cmd::Pso(_) | Cmd::MPso(_) | Cmd::Table(_) | Cmd::Root(_) => {
                 if let Cmd::Root(r) = *c {
                     root = r;
                 }
                 if !open {
-                    runs.push(EiRun { head: Vec::new(), root, indexed: false, args: Vec::new(), count: 0 });
+                    runs.push(EiRun { head: Vec::new(), root, kind: 0, args: Vec::new(), count: 0 });
                     open = true;
                 }
                 let run = runs.last_mut().unwrap();
@@ -574,10 +663,14 @@ fn compile_ei(cmds: &[Cmd], cb_base: u64) -> (Vec<Cmd>, Vec<EiRun>) {
             Cmd::Const8(v) => c8 = v,
             Cmd::Const4(v) => c4 = v,
             Cmd::Cbv(slot) => cbv = cb_base + slot * 256,
-            Cmd::Draw(n) | Cmd::DrawIndexed(n) => {
+            Cmd::Draw(n) | Cmd::DrawIndexed(n) | Cmd::Mesh(n) => {
                 open = false;
                 let run = runs.last_mut().unwrap();
-                run.indexed = matches!(c, Cmd::DrawIndexed(_));
+                run.kind = match c {
+                    Cmd::Draw(_) => 0,
+                    Cmd::DrawIndexed(_) => 1,
+                    _ => 2,
+                };
                 for w in c8 {
                     run.args.extend_from_slice(&w.to_le_bytes());
                 }
@@ -585,7 +678,11 @@ fn compile_ei(cmds: &[Cmd], cb_base: u64) -> (Vec<Cmd>, Vec<EiRun>) {
                 for w in c4 {
                     run.args.extend_from_slice(&w.to_le_bytes());
                 }
-                if run.indexed {
+                if run.kind == 2 {
+                    for w in [n, 1, 1] {
+                        run.args.extend_from_slice(&w.to_le_bytes());
+                    }
+                } else if run.kind == 1 {
                     for w in [n, 1, 0, 0, 0] {
                         run.args.extend_from_slice(&w.to_le_bytes());
                     }
@@ -745,7 +842,11 @@ fn run_ei(kit: &mut Kit, shape: &Shape, frames: usize, ts: &Lists) -> Row {
                 for r in runs {
                     n += kit.play(l, &r.head);
                     std::ptr::copy_nonoverlapping(r.args.as_ptr(), mapped.cast::<u8>().add(at), r.args.len());
-                    let sig = if r.indexed { &kit.ei_sig_indexed[r.root as usize] } else { &kit.ei_sig_draw[r.root as usize] };
+                    let sig = match r.kind {
+                        0 => &kit.ei_sig_draw[r.root as usize],
+                        1 => &kit.ei_sig_indexed[r.root as usize],
+                        _ => kit.ei_sig_mesh[r.root as usize].as_ref().unwrap(),
+                    };
                     l.ExecuteIndirect(sig, r.count, &argbuf, at as u64, None, 0);
                     at += r.args.len();
                     n += 1;
@@ -852,8 +953,9 @@ fn run_reuse(kit: &mut Kit, shape: &Shape, frames: usize, ts: &Lists) -> Row {
 
 /// One call class in a tight loop of `n` calls into one list, after the
 /// state it needs: ns per call (median of `reps`), Close included.
-fn iso(kit: &mut Kit, name: &str, n: usize, reps: usize, f: &dyn Fn(&Kit, &ID3D12GraphicsCommandList, usize)) {
+fn iso(kit: &mut Kit, name: &str, n: usize, reps: usize, f: &dyn Fn(&Kit, &ID3D12GraphicsCommandList6, usize)) {
     let ls = lists(kit, 1, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let l6: ID3D12GraphicsCommandList6 = ls.lists[0].cast().expect("a list 6");
     let l = &ls.lists[0];
     let mut v = Vec::new();
     for _ in 0..reps + 2 {
@@ -870,7 +972,7 @@ fn iso(kit: &mut Kit, name: &str, n: usize, reps: usize, f: &dyn Fn(&Kit, &ID3D1
             l.SetComputeRootUnorderedAccessView(1, kit.uav.GetGPUVirtualAddress());
             let t0 = Instant::now();
             for i in 0..n {
-                f(kit, l, i);
+                f(kit, &l6, i);
             }
             l.Close().unwrap();
             v.push(now_ns(t0) / n as f64);
@@ -880,6 +982,29 @@ fn iso(kit: &mut Kit, name: &str, n: usize, reps: usize, f: &dyn Fn(&Kit, &ID3D1
     }
     v.drain(..2);
     println!("iso,{name},{:.1}", median(v));
+}
+
+/// The debug layer's stored messages (`--debug`), printed and counted.
+fn debug_messages(device: &ID3D12Device) {
+    let Ok(q) = device.cast::<ID3D12InfoQueue>() else {
+        println!("debug,no info queue");
+        return;
+    };
+    // SAFETY: sizes from the queue; buffers of those sizes.
+    unsafe {
+        let n = q.GetNumStoredMessages();
+        println!("debug,messages={n}");
+        for i in 0..n.min(40) {
+            let mut len = 0usize;
+            let _ = q.GetMessage(i, None, &mut len);
+            let mut buf = vec![0u64; len.div_ceil(8)];
+            let m = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+            if q.GetMessage(i, Some(m), &mut len).is_ok() {
+                let text = std::ffi::CStr::from_ptr((*m).pDescription.cast()).to_string_lossy();
+                println!("debug,{:?},{text}", (*m).Severity);
+            }
+        }
+    }
 }
 
 fn main() {
@@ -898,9 +1023,13 @@ fn main() {
         draws: value("--draws").unwrap_or(50) as usize,
         dispatches: value("--dispatches").unwrap_or(15) as usize,
         run_max: value("--run-max").unwrap_or(7),
+        mesh: false,
     };
     let started = Instant::now();
-    let mut kit = make_kit();
+    let debug = args.iter().any(|a| a == "--debug");
+    let mut kit = make_kit(debug);
+    let mut shape = shape;
+    shape.mesh = kit.mesh_psos.iter().any(Option::is_some) && !args.iter().any(|a| a == "--no-mesh");
     // SAFETY: an adapter description query.
     let adapter = unsafe {
         let luid = kit.device.GetAdapterLuid();
@@ -910,7 +1039,10 @@ fn main() {
         String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string()
     };
     println!("adapter,{adapter}");
-    println!("shape,lists={},draws={},dispatches={},run_max={},frames={frames}", shape.lists, shape.draws, shape.dispatches, shape.run_max);
+    println!(
+        "shape,lists={},draws={},dispatches={},run_max={},mesh={},frames={frames}",
+        shape.lists, shape.draws, shape.dispatches, shape.run_max, shape.mesh
+    );
     let ts = timestamp_lists(&kit);
     if want("iso") {
         let n = 20_000;
@@ -948,6 +1080,17 @@ fn main() {
             l.SetPipelineState(&k.psos[(i * ROOTS) % PSOS]);
             l.DrawInstanced(3, 1, 0, 0)
         });
+        if shape.mesh {
+            iso(&mut kit, "Constants(8)+DispatchMesh pair", n, reps, &|k, l, i| unsafe {
+                if i == 0 {
+                    l.SetPipelineState(k.mesh_psos[3].as_ref().unwrap());
+                }
+                let mut v = c8;
+                v[0] = i as u32;
+                l.SetGraphicsRoot32BitConstants(0, 8, v.as_ptr().cast(), 0);
+                l.DispatchMesh(1, 1, 1)
+            });
+        }
         iso(&mut kit, "SetComputeRoot32BitConstants(12)+Dispatch pair", n, reps, &|k, l, i| unsafe {
             if i == 0 {
                 l.SetPipelineState(&k.cpsos[0]);
@@ -972,6 +1115,9 @@ fn main() {
     }
     if want("reuse") {
         rows.push(run_reuse(&mut kit, &shape, frames, &ts));
+    }
+    if debug {
+        debug_messages(&kit.device);
     }
     println!("# mode,name,record ns/command,submit ns/command,host calls/command,gpu ms/frame,commands/frame");
     for r in &rows {
