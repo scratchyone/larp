@@ -420,7 +420,7 @@ impl Module {
                     };
                     let ok = alike || way.is_some_and(|w| self.first_comes(c, w, &roles, lanes, wave));
                     if !ok {
-                        debug_split(|| format!("first-lane read {i}: branch {a} on {:?}", c));
+                        debug_split(|| format!("first-lane read {i}: branch {a} on {}", self.expr(c, 5)));
                     }
                     ok
                 }
@@ -1057,6 +1057,29 @@ impl Module {
             (Some(a), Some(b)) => a <= b,
             _ => false,
         })
+    }
+
+    /// `v` written out to depth `d` (for `LARP_SPLIT_DEBUG`).
+    fn expr(&self, v: V, d: u32) -> String {
+        match v {
+            V::Const(_) => self.int_value(v).map_or("k".into(), |k| k.to_string()),
+            V::Inst(i) if d > 0 => {
+                let op = &self.insts[i as usize].op;
+                let name = match op {
+                    Op::Call(f, _) => self.funcs[*f as usize].name.trim_start_matches("dx.op.").to_string(),
+                    Op::Bin(b, ..) => format!("{b:?}"),
+                    Op::Cmp(p, ..) => format!("cmp{p}"),
+                    Op::Cast(c, _) => format!("{c:?}"),
+                    Op::Phi(_) => "phi".into(),
+                    o => format!("{:?}", std::mem::discriminant(o)),
+                };
+                let mut args = Vec::new();
+                for_each_operand(op, |o| args.push(self.expr(o, d - 1)));
+                format!("{name}#{i}({})", args.join(","))
+            }
+            V::Inst(i) => format!("#{i}"),
+            _ => "g".into(),
+        }
     }
 
     /// Whether instruction `i` reads nothing but its operands (no memory, no
