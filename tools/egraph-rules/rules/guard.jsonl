@@ -1,0 +1,8 @@
+{"id":"guard.nonneg.fmax","ty":"f32","lhs":"(select (or (fcmp.oeq ?a 0.0) (fcmp.oeq ?b 0.0)) 0.0 (fmul ?a ?b))","rhs":"(dx.fmax 0.0 (fmul ?a ?b))","cond":["(nonneg ?a)","(nonneg ?b)"]}
+{"id":"guard.nonneg.fmax.f16","ty":"f16","lhs":"(select (or (fcmp.oeq ?a 0.0) (fcmp.oeq ?b 0.0)) 0.0 (fmul ?a ?b))","rhs":"(dx.fmax 0.0 (fmul ?a ?b))","cond":["(nonneg ?a)","(nonneg ?b)"]}
+{"id":"guard.self","ty":["f32","f16"],"lhs":"(select (or (fcmp.oeq ?a 0.0) (fcmp.oeq ?a 0.0)) 0.0 (fmul ?a ?a))","rhs":"(fmul ?a ?a)"}
+{"id":"guard.nonzero_b","ty":["f32","f16"],"lhs":"(select (or (fcmp.oeq ?a 0.0) (fcmp.oeq ?b 0.0)) 0.0 (fmul ?a ?b))","rhs":"(select (fcmp.oeq ?a 0.0) 0.0 (fmul ?a ?b))","cond":["(nonzero ?b)"]}
+{"id":"guard.comm","ty":["f32","f16"],"lhs":"(select (or (fcmp.oeq ?a 0.0) (fcmp.oeq ?b 0.0)) 0.0 (fmul ?a ?b))","rhs":"(select (or (fcmp.oeq ?b 0.0) (fcmp.oeq ?a 0.0)) 0.0 (fmul ?b ?a))"}
+{"id":"signfix.fadd","ty":"f32","lhs":"(select (fcmp.oeq ?a 0.0) 0.0 ?a)","rhs":"(fadd ?a 0.0)","cond":["(notnan ?a)"]}
+{"id":"mad.nonneg.fmax","ty":"f32","lhs":"(fadd (select (or (fcmp.oeq ?a 0.0) (fcmp.oeq ?b 0.0)) 0.0 (fmul ?a ?b)) ?c)","rhs":"(fadd (dx.fmax 0.0 (fmul ?a ?b)) ?c)","cond":["(nonneg ?a)","(nonneg ?b)"]}
+{"id":"sat.minmax","ty":"f32","lhs":"(dx.fmin (dx.fmax ?x 0.0) 1.0)","rhs":"(dx.saturate ?x)"}

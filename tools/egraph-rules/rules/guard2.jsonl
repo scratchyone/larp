@@ -1,0 +1,1 @@
+{"id": "target.guard.eq0.finite", "category": "guard", "ty": "i1", "lhs": "(fcmp.oeq (select (or (fcmp.oeq ?a 0.0) (fcmp.oeq ?b 0.0)) 0.0 (fmul ?a ?b)) 0.0)", "rhs": "(fcmp.oeq (fmul ?a ?b) 0.0)", "cond": ["(finite ?a)", "(finite ?b)"], "vars": {"?a": "f32", "?b": "f32"}}
