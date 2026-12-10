@@ -277,6 +277,11 @@ impl Pending {
         &self.shaders
     }
 
+    /// Its graphics state (none for compute, or a quad mask variant's).
+    pub(super) fn graphics(&self) -> Option<&GraphicsState> {
+        self.graphics.as_deref()
+    }
+
     /// Whether it is a quad mask variant (`super::quad_pipeline`).
     pub(super) fn is_quad_variant(&self) -> bool {
         self.base.is_some()
