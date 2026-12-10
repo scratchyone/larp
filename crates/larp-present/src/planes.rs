@@ -323,6 +323,7 @@ impl<D: Device> Composer<D> {
                 depth: None,
                 width: size[0],
                 height: size[1],
+            shading_rate_image: None,
             });
             list.set_pipeline(pipeline);
             list.set_descriptor_heaps(heap, self.samplers.as_ref().expect("prepared"));
