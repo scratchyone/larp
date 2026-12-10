@@ -515,6 +515,7 @@ fn r_cube(which: u32, s: &[u32], m: Md) -> u32 {
         flush32(s[2], false),
     );
     let (x, y, z) = (f32::from_bits(xb), f32::from_bits(yb), f32::from_bits(zb));
+    // the face is chosen on flushed sources; sc/tc pass the raw source bits (measured)
     let zmaj = z.abs() >= x.abs() && z.abs() >= y.abs();
     let ymaj = !zmaj && y.abs() >= x.abs();
     let fix = |v: u32| if nan32(v) { q32(v, m.ieee) } else { v };
@@ -532,22 +533,22 @@ fn r_cube(which: u32, s: &[u32], m: Md) -> u32 {
         .to_bits(),
         1 => {
             if zmaj {
-                if z < 0.0 { neg(xb) } else { fix(xb) }
+                if z < 0.0 { neg(s[0]) } else { fix(s[0]) }
             } else if ymaj {
-                fix(xb)
+                fix(s[0])
             } else if x < 0.0 {
-                fix(zb)
+                fix(s[2])
             } else {
-                neg(zb)
+                neg(s[2])
             }
         }
         2 => {
             if zmaj {
-                neg(yb)
+                neg(s[1])
             } else if ymaj {
-                if y < 0.0 { neg(zb) } else { fix(zb) }
+                if y < 0.0 { neg(s[2]) } else { fix(s[2]) }
             } else {
-                neg(yb)
+                neg(s[1])
             }
         }
         _ => {
@@ -1117,6 +1118,179 @@ fn hw_pk_minmax() {
         }
     }
     assert_eq!(n, 256 * 4);
+}
+
+fn hex_rows(text: &str) -> Vec<Vec<u32>> {
+    text.lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| l.split_whitespace().filter(|w| *w != "->").map(|w| u32::from_str_radix(w, 16).unwrap()).collect())
+        .collect()
+}
+
+/// v_fract/floor/ceil_f32 in f32 denormal modes 0, 1, 2 at IEEE 0 and 1
+/// (tests/data/anyps5_fract_floor_ceil_den.txt, gfx1036).
+#[test]
+fn hw_fract_floor_ceil_denormal_modes() {
+    let ops = [op("v_fract_f32"), op("v_floor_f32"), op("v_ceil_f32")];
+    let rows = hex_rows(include_str!("data/anyps5_fract_floor_ceil_den.txt"));
+    assert_eq!(rows.len(), 64);
+    for r in &rows {
+        for den in [0u32, 1, 2] {
+            for ieee in [0u32, 1 << 9] {
+                let raw = 0xc0 | den << 4 | ieee;
+                let col = if den == 1 { 1 } else { 4 };
+                for (k, o) in ops.iter().enumerate() {
+                    let got = ours(o, &[r[0] as u64], raw) as u32;
+                    assert_eq!(got, r[col + k], "{} {:#x} mode {raw:#x}", o.name, r[0]);
+                }
+            }
+        }
+    }
+}
+
+/// v_cvt_pk_u8_f32 in every f32 round and denormal mode at IEEE 0/1
+/// (tests/data/anyps5_cvt_pk_u8.txt, gfx1030/gfx1010).
+#[test]
+fn hw_cvt_pk_u8() {
+    let o = op("v_cvt_pk_u8_f32");
+    let rows = hex_rows(include_str!("data/anyps5_cvt_pk_u8.txt"));
+    assert_eq!(rows.len(), 38);
+    for r in &rows {
+        for den in 0..4u32 {
+            for round in 0..4u32 {
+                for ieee in [0u32, 1 << 9] {
+                    let raw = 0xc0 | den << 4 | round | ieee;
+                    let want = r[1 + round as usize + if den & 1 == 1 { 4 } else { 0 }];
+                    let got = ours(&o, &[r[0] as u64, 0, 0], raw) as u32;
+                    assert_eq!(got, want, "pk_u8 {:#x} mode {raw:#x}", r[0]);
+                }
+            }
+        }
+    }
+}
+
+/// v_cvt_f16_f32 in all 16 f16 round/denormal combinations (f32 denormals
+/// flushed); the clamp rows' inputs are in [0, 1], where clamp changes nothing
+/// (tests/data/anyps5_cvt_f16_f32.txt, gfx1030).
+#[test]
+fn hw_cvt_f16_f32() {
+    let o = op("v_cvt_f16_f32");
+    let rows = hex_rows(include_str!("data/anyps5_cvt_f16_f32.txt"));
+    assert_eq!(rows.len(), 28);
+    for r in &rows {
+        if r[1] == 1 {
+            assert!(r[0] <= 0x3f80_0000, "a clamp row outside [0, 1]");
+        }
+        for round16 in 0..4u32 {
+            for den16 in 0..4u32 {
+                let raw = round16 << 2 | den16 << 6 | 1 << 8;
+                let got = ours(&o, &[r[0] as u64], raw) as u32;
+                assert_eq!(got, r[2 + (round16 * 4 + den16) as usize], "cvt_f16_f32 {:#x} mode {raw:#x}", r[0]);
+            }
+        }
+    }
+}
+
+/// v_fma_mixlo/mixhi_f16 with f32, f16 and mixed sources in every f16 round mode,
+/// f16 and f32 denormals flushed (tests/data/anyps5_fma_mix16.txt, gfx1036).
+#[test]
+fn hw_fma_mix16_flushed() {
+    let (lo, hi) = (op("v_fma_mixlo_f16"), op("v_fma_mixhi_f16"));
+    let rows = hex_rows(include_str!("data/anyps5_fma_mix16.txt"));
+    assert_eq!(rows.len(), 16);
+    for r in &rows {
+        let s: Vec<u64> = r[..4].iter().map(|&x| x as u64).collect();
+        for round16 in 0..4u32 {
+            for ieee in [0u32, 1 << 9] {
+                let raw = round16 << 2 | ieee | 1 << 8;
+                let e = &r[4 + 4 * round16 as usize..8 + 4 * round16 as usize];
+                let mut got = Vec::new();
+                for ctl in [0u64, 0x38, 0x29] {
+                    let d = ours(&lo, &[s[0], s[1], s[2], ctl, 0xabcd_0000], raw) as u32;
+                    assert_eq!(d >> 16, 0xabcd, "mixlo keeps the high half");
+                    got.push(d & 0xffff);
+                }
+                let d = ours(&hi, &[s[0], s[1], s[2], 0x36, s[3]], raw) as u32;
+                assert_eq!(d & 0xffff, r[3] & 0xffff, "mixhi keeps the low half");
+                got.push(d >> 16);
+                assert_eq!(got, e, "{:08x?} round16 {round16} ieee {}", &r[..4], ieee >> 9);
+            }
+        }
+    }
+}
+
+/// Plain v_pk_add/mul/fma_f16 in every f16 round mode, f16 denormals kept
+/// (tests/data/anyps5_pk_arith.txt, gfx1036).
+#[test]
+fn hw_pk_arith() {
+    let ops = [op("v_pk_add_f16"), op("v_pk_mul_f16"), op("v_pk_fma_f16")];
+    let rows = hex_rows(include_str!("data/anyps5_pk_arith.txt"));
+    assert_eq!(rows.len(), 47);
+    for r in &rows {
+        let o = &ops[r[0] as usize];
+        let ieees: &[u32] = if r[0] == 2 { &[0] } else { &[0, 1] };
+        for round16 in 0..4u32 {
+            for &ieee in ieees {
+                let raw = 0x30 | round16 << 2 | 3 << 6 | ieee << 9 | 1 << 8;
+                let src: Vec<u64> = r[1..1 + o.src.len()].iter().map(|&x| x as u64).collect();
+                let want = r[4 + round16 as usize] | if ieee == 1 { r[8] } else { 0 };
+                let got = ours(o, &src, raw) as u32;
+                assert_eq!(got, want, "{} {:08x?} round16 {round16} ieee {ieee}", o.name, &r[1..4]);
+            }
+        }
+    }
+}
+
+/// The cube ops plain, with clamp, and with neg/abs source modifiers, at IEEE 0
+/// and 1 (tests/data/anyps5_cube.txt, gfx1036). Source modifiers and clamp
+/// (DX10_CLAMP=1) are applied here by hand, as valu would.
+#[test]
+fn hw_cube() {
+    let ops = [op("v_cubeid_f32"), op("v_cubesc_f32"), op("v_cubetc_f32"), op("v_cubema_f32")];
+    let rows = hex_rows(include_str!("data/anyps5_cube.txt"));
+    assert_eq!(rows.len(), 32);
+    // per source: 0 plain, 1 neg, 2 abs
+    let mods: [[u8; 3]; 8] = [[1, 2, 0], [2, 1, 1], [1, 1, 2], [2, 0, 1], [1, 1, 1], [0, 1, 2], [2, 0, 1], [1, 2, 0]];
+    let m = |x: u32, k: u8| match k {
+        1 => x ^ 0x8000_0000,
+        2 => x & 0x7fff_ffff,
+        _ => x,
+    };
+    let clamp = |r: u32| if nan32(r) || r >> 31 == 1 { 0 } else { r.min(0x3f80_0000) };
+    for r in &rows {
+        for ieee in [0u32, 1] {
+            let raw = 0xc0 | 1 << 8 | ieee << 9;
+            let e = &r[3 + 16 * ieee as usize..19 + 16 * ieee as usize];
+            for col in 0..16 {
+                let o = &ops[col % 4];
+                let mk = if col < 8 { [0, 0, 0] } else { mods[col - 8] };
+                let src: Vec<u64> = (0..3).map(|k| m(r[k], mk[k]) as u64).collect();
+                let mut got = ours(o, &src, raw) as u32;
+                if (4..8).contains(&col) || col >= 12 {
+                    got = clamp(got);
+                }
+                assert_eq!(got, e[col], "{} col {col} {:08x?} ieee {ieee}", o.name, &r[..3]);
+            }
+        }
+    }
+}
+
+/// v_fma_mix_f32 with f16 NaN sources, op_sel / op_sel_hi / neg / abs forms, at
+/// IEEE 0 and 1 (tests/data/anyps5_fma_mix_nan.txt, gfx1031).
+#[test]
+fn hw_fma_mix_nan_sources() {
+    let o = op("v_fma_mix_f32");
+    let ctls: [u64; 8] = [0x38, 0xf8, 0xb38, 0x3f, 0x18, 0xb0, 0x2c, 0x260];
+    let rows = hex_rows(include_str!("data/anyps5_fma_mix_nan.txt"));
+    assert_eq!(rows.len(), 16);
+    for r in &rows {
+        for (table, raw) in [(0usize, 0xc0u32), (0, 0xf0), (1, 0xc0 | 1 << 9), (1, 0xf0 | 1 << 9), (2, 1 << 9)] {
+            for (col, &ctl) in ctls.iter().enumerate() {
+                let got = ours(&o, &[r[0] as u64, r[1] as u64, r[2] as u64, ctl], raw | 1 << 8) as u32;
+                assert_eq!(got, r[3 + 8 * table + col], "mix col {col} {:08x?} mode {raw:#x}", &r[..3]);
+            }
+        }
+    }
 }
 
 /// Measured single rows quoted in AnyPS5's notes (gfx1036/gfx1030).
