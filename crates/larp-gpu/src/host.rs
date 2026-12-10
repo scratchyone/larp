@@ -3846,8 +3846,9 @@ pub(crate) struct HostList {
     /// its submission.
     hdr_scene: std::sync::atomic::AtomicUsize,
     hdr_read: std::sync::atomic::AtomicUsize,
-    /// It replayed the HDR interface composite over black and white after
-    /// its copy (`crate::hudless::interface_replay`); taken at submission.
+    /// It replayed the HDR interface composite for what it leaves under the
+    /// interface after its copy (`crate::hudless::under_replay`); taken at
+    /// submission.
     hdr_interface: std::sync::atomic::AtomicBool,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
@@ -8560,6 +8561,7 @@ impl Host {
                 tier = caps.tier,
                 tile_size = caps.tile_size,
                 additional_rates = caps.additional_rates,
+                sum_combiner = caps.sum_combiner,
                 enabled = crate::perf_flags::vrs() && caps.tier2(),
                 "host device: variable rate shading"
             );
@@ -14335,8 +14337,8 @@ impl HostList {
         self.hdr_read.load(Ordering::Relaxed)
     }
 
-    /// The list replayed the HDR interface composite over black and white
-    /// (`crate::hudless::interface_replay`).
+    /// The list replayed the HDR interface composite for what it leaves
+    /// under the interface (`crate::hudless::under_replay`).
     pub(crate) fn mark_hdr_interface(&self) {
         self.hdr_interface.store(true, Ordering::Relaxed);
     }
@@ -16826,6 +16828,7 @@ impl Meter {
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
+        crate::vrs::line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
@@ -19340,17 +19343,18 @@ impl Host {
             } else {
                 None
             };
-            // With HDR10 output, the interface's colour and alpha (DLSS-G's
-            // `UIColorAndAlpha`) from the frame's interface composite replayed
-            // over black and white (`crate::uicolour`): with the colour
-            // without it, DLSS-G moves the scene and puts the interface back
-            // unmoved (user interface recomposition). Only where the picture
-            // is the back buffer as it is (`whole`), as the replays are of it.
-            let sl_interface = match (&sl_hudless, hudless.as_ref().and_then(|taken| taken.interface.as_ref())) {
-                (Some((bare, _)), Some(replays)) if streamline && whole => {
+            // The interface's colour and alpha (DLSS-G's `UIColorAndAlpha`),
+            // from what the frame's interface composite left of what lies
+            // under the interface (`crate::uicolour`), with HDR10 output or
+            // without: with the colour without it, DLSS-G moves the scene
+            // and puts the interface back unmoved (user interface
+            // recomposition). Only where the picture is the back buffer as it
+            // is (`whole`), as the replay is of it.
+            let sl_interface = match (&sl_hudless, hudless.as_ref().and_then(|taken| taken.under.as_ref())) {
+                (Some((bare, _)), Some(under)) if streamline && whole => {
                     let (to_read, from_read) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                     crate::barriers::record_textures(list, &to_read);
-                    let made = hudless_output.interface(self, list, [width, height], texture, bare, replays);
+                    let made = hudless_output.interface(self, list, [width, height], texture, bare, under);
                     crate::barriers::record_textures(list, &from_read);
                     made.map(|texture| (texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32))
                 }

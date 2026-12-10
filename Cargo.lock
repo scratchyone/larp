@@ -342,6 +342,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-spirv"
+version = "0.1.0"
+dependencies = [
+ "larp-shader",
+]
+
+[[package]]
 name = "larp-stub"
 version = "0.1.0"
 dependencies = [

@@ -1008,9 +1008,10 @@ impl Hudless {
     /// `UIColorAndAlpha`, `crate::uicolour`), of the back buffer's `size`:
     /// from `shown` (the frame as shown, which is the back buffer, in a
     /// layout a shader reads), `bare` (this slot's output of
-    /// [`Hudless::record`]) and `replays` (the interface composite over
-    /// black and over white). Recorded on `list`; the output rests in
-    /// NON_PIXEL_SHADER_RESOURCE after it. None where it is not made.
+    /// [`Hudless::record`]) and `under` (what the interface composite left
+    /// of what lies under the interface, `crate::hudless::Taken::under`).
+    /// Recorded on `list`; the output rests in NON_PIXEL_SHADER_RESOURCE
+    /// after it. None where it is not made.
     pub(crate) fn interface(
         &mut self,
         host: &crate::host::Host,
@@ -1018,7 +1019,7 @@ impl Hudless {
         size: [u32; 2],
         shown: &ID3D12Resource,
         bare: &ID3D12Resource,
-        replays: &[ID3D12Resource; 2],
+        under: &ID3D12Resource,
     ) -> Option<ID3D12Resource> {
         if self.interface.as_ref().is_none_or(|(made, _)| *made != size) {
             let mut texture = None;
@@ -1060,7 +1061,7 @@ impl Hudless {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )]);
         }
-        let recorded = crate::uicolour::record(list, size, shown, bare, replays, output);
+        let recorded = crate::uicolour::record(list, size, shown, bare, under, output);
         // SAFETY: as above; back to its resting state either way.
         unsafe {
             list.ResourceBarrier(&[crate::host::transition(

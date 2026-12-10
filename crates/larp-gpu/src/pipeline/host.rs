@@ -164,6 +164,53 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+/// The blend of a pipeline's "under" variant, of a pipeline that blends
+/// into `targets` targets as `blend` says: its source term taken out
+/// (source factor zero), so that drawn over a target cleared to one, its
+/// red channel is the factor the pipeline's blend gives what lies under
+/// (`out = src * f(src) + under * g(src)` leaves `g(src)`). Exactly what
+/// the pipeline's draw over white less its draw over black leaves, in one
+/// draw into one channel. None where the pipeline draws into several
+/// targets, does not blend, blends by a logic operation, gives what lies
+/// under a factor that is not one number for all channels of the source
+/// alone (one of the destination, a colour) or combines the terms other
+/// than by adding them or taking the source term from the other.
+pub(crate) fn under_blend(blend: &D3D12_BLEND_DESC, targets: u32) -> Option<D3D12_BLEND_DESC> {
+    let title = blend.RenderTarget[0];
+    if targets != 1 || !title.BlendEnable.as_bool() || title.LogicOpEnable.as_bool() {
+        return None;
+    }
+    let per_pixel = matches!(
+        title.DestBlend,
+        D3D12_BLEND_ZERO
+            | D3D12_BLEND_ONE
+            | D3D12_BLEND_SRC_ALPHA
+            | D3D12_BLEND_INV_SRC_ALPHA
+            | D3D12_BLEND_SRC1_ALPHA
+            | D3D12_BLEND_INV_SRC1_ALPHA
+    );
+    if !per_pixel || !matches!(title.BlendOp, D3D12_BLEND_OP_ADD | D3D12_BLEND_OP_REV_SUBTRACT) {
+        return None;
+    }
+    let ours = D3D12_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: true.into(),
+        LogicOpEnable: false.into(),
+        SrcBlend: D3D12_BLEND_ZERO,
+        DestBlend: title.DestBlend,
+        BlendOp: title.BlendOp,
+        SrcBlendAlpha: D3D12_BLEND_ZERO,
+        DestBlendAlpha: D3D12_BLEND_ONE,
+        BlendOpAlpha: D3D12_BLEND_OP_ADD,
+        LogicOp: D3D12_LOGIC_OP_NOOP,
+        RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_RED.0 as u8,
+    };
+    Some(D3D12_BLEND_DESC {
+        AlphaToCoverageEnable: blend.AlphaToCoverageEnable,
+        IndependentBlendEnable: false.into(),
+        RenderTarget: [ours; 8],
+    })
+}
+
 impl GraphicsState {
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
@@ -295,6 +342,42 @@ impl GraphicsState {
                 InstanceDataStepRate: f[5],
             })
             .collect();
+    }
+
+    /// The state of the "under" variant of a pipeline drawing into one
+    /// target ([`under_blend`]): the same but for its blend and its one
+    /// target, of `format`. None where its blend gives what lies under no
+    /// factor of the source alone, or it draws into several targets or
+    /// samples.
+    pub(crate) fn under_variant(&self, format: DXGI_FORMAT) -> Option<GraphicsState> {
+        if self.samples.Count != 1 {
+            return None;
+        }
+        let blend = under_blend(&self.blend, self.targets.NumRenderTargets)?;
+        let names = self.names.clone();
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(&names)
+            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(name.as_ptr().cast()), ..*e })
+            .collect();
+        let mut targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+        targets.RTFormats[0] = format;
+        Some(GraphicsState {
+            blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+            described: OnceLock::new(),
+        })
     }
 
     /// Everything the state holds, as text: part of a pipeline's name in
