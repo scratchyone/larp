@@ -7434,6 +7434,9 @@ impl State {
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
+            if uav_formats::on() {
+                uav_formats::note(self.pipeline, t, slot, heap, first, &self.built_ref(compute, at).entries);
+            }
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
@@ -12162,6 +12165,74 @@ mod command_bench {
             println!("BENCH draws threads={threads}: {best:.1} ns/draw best, {median:.1} median; stream {fp:016x}, {calls} host calls");
             let (best, median, fp, calls) = measure(&w, threads, 0, 15, reps);
             println!("BENCH dispatches threads={threads}: {best:.1} ns/dispatch best, {median:.1} median; stream {fp:016x}, {calls} host calls");
+        }
+    }
+}
+
+/// `LARP_LOG_UAV_FORMATS=<hash>[,<hash>...]` (16 hex digits each): for a
+/// dispatch or draw of a listed program, one log line per unordered view
+/// entry of each view table it reads, with the format the title gave the
+/// view (once per program, root parameter, entry and format). Says which
+/// channel class a program's image and typed buffer stores really land in.
+mod uav_formats {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    fn listed() -> &'static [String] {
+        static LIST: OnceLock<Vec<String>> = OnceLock::new();
+        LIST.get_or_init(|| {
+            std::env::var("LARP_LOG_UAV_FORMATS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| h.len() == 16)
+                .collect()
+        })
+    }
+
+    pub(super) fn on() -> bool {
+        !listed().is_empty()
+    }
+
+    pub(super) fn note(
+        pipeline: usize,
+        t: &crate::pipeline::Translated,
+        root: u8,
+        heap: &crate::descriptor::Heap,
+        first: u32,
+        entries: &[u32],
+    ) {
+        let program = super::program_of(pipeline, t).to_ascii_lowercase();
+        if !listed().iter().any(|h| program.contains(h.as_str())) {
+            return;
+        }
+        static SAID: Mutex<Option<HashSet<(String, u8, u32, u32)>>> = Mutex::new(None);
+        for &e in entries {
+            if super::entry_kind(e) != larp_shader::ResourceType::Uav {
+                continue;
+            }
+            let k = e & crate::tablefill::INDEX;
+            let view = heap.handle(first + k).and_then(crate::descriptor::view);
+            let (format, what) = match &view {
+                Some(v) => (crate::descriptor::host::unordered_format(v).unwrap_or(0), format!("{v:?}")),
+                None => (0, "no view".to_owned()),
+            };
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if !said.get_or_insert_with(HashSet::new).insert((program.clone(), root, k, format)) {
+                continue;
+            }
+            drop(said);
+            let what: String = what.chars().take(160).collect();
+            tracing::info!(
+                program = %program,
+                replaced = t.replaced,
+                root,
+                entry = k,
+                byte = k * 32,
+                format,
+                host_format = crate::resource::pc_format(format),
+                "uav formats: {what}"
+            );
         }
     }
 }

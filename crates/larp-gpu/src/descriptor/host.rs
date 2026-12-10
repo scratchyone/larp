@@ -4570,7 +4570,7 @@ fn channels(format: u32) -> Option<Channels> {
 /// The format the title names for unordered view `view`: its description's,
 /// or the resource description's for a placed view that names none. `None`
 /// where it names none.
-fn unordered_format(view: &View) -> Option<u32> {
+pub(crate) fn unordered_format(view: &View) -> Option<u32> {
     let format = match view {
         View::Unordered(_, _, Some(desc)) => desc[0],
         View::Placed(true, resource, desc) if desc[0] == 0 => resource[8],
