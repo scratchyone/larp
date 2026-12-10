@@ -103,6 +103,12 @@ struct Enc<'a> {
     out: &'a mut String,
     ufs: &'a mut HashMap<String, String>,
     fresh: &'a mut u32,
+    /// Undefined values by use, shared by the two sides: each use in the
+    /// candidate is its own free value; the reference's k-th use takes the
+    /// candidate's k-th (a choice the reference allows), so a proof holds
+    /// for every value the candidate's undefs take.
+    undefs: &'a mut Vec<(u32, String)>,
+    undef_at: usize,
     vals: HashMap<u32, Val>,
     events: Vec<Event>,
     lanes: Vec<LaneOp>,
@@ -215,7 +221,19 @@ impl Enc<'_> {
             }
             Const::Half(h) => Ok(Val::S(bv(u64::from(h), 16), 16)),
             Const::Float(f) => Ok(Val::S(bv(u64::from(f), 32), 32)),
-            Const::Undef => self.shape(t, &mut |e, w| e.fresh(&format!("(_ BitVec {w})"))),
+            Const::Undef => self.shape(t, &mut |e, w| {
+                let k = e.undef_at;
+                e.undef_at += 1;
+                match e.undefs.get(k) {
+                    Some((uw, name)) if *uw == w => name.clone(),
+                    Some(_) => e.fresh(&format!("(_ BitVec {w})")),
+                    None => {
+                        let name = e.fresh(&format!("(_ BitVec {w})"));
+                        e.undefs.push((w, name.clone()));
+                        name
+                    }
+                }
+            }),
             Const::Aggregate(xs) => xs.iter().map(|&x| self.constant(x)).collect::<Result<_, _>>().map(Val::A),
         }
     }
@@ -740,6 +758,7 @@ pub(crate) fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, Strin
     let mut out = String::from("(set-logic ALL)\n");
     let mut ufs = HashMap::new();
     let mut fresh = 0;
+    let mut undefs = Vec::new();
     let mut sides = Vec::new();
     for (tag, m) in [("reference", r), ("candidate", x)] {
         let mut e = Enc {
@@ -749,6 +768,8 @@ pub(crate) fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, Strin
             out: &mut out,
             ufs: &mut ufs,
             fresh: &mut fresh,
+            undefs: &mut undefs,
+            undef_at: 0,
             vals: HashMap::new(),
             events: Vec::new(),
             lanes: Vec::new(),
@@ -1036,6 +1057,7 @@ pub(crate) fn region_query(r: &Module, x: &Module, regions: &[Region], den: Deno
     let mut out = String::from("(set-logic ALL)\n");
     let mut ufs = HashMap::new();
     let mut fresh = 0;
+    let mut undefs = Vec::new();
     let mut ok = Vec::new();
     for (g, (sr, sx)) in regions.iter().zip(&sets) {
         let mut leaves = Vec::new();
@@ -1055,6 +1077,8 @@ pub(crate) fn region_query(r: &Module, x: &Module, regions: &[Region], den: Deno
                 out: &mut out,
                 ufs: &mut ufs,
                 fresh: &mut fresh,
+                undefs: &mut undefs,
+                undef_at: 0,
                 vals: HashMap::new(),
                 events: Vec::new(),
                 lanes: Vec::new(),

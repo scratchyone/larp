@@ -15,8 +15,8 @@ use larp_decomp::check::{Pipeline, Policy, SelfCheck, Verdict, translate_measure
 
 fn category(v: &Verdict) -> String {
     let r = v.reason();
-    let r = r.split(['(', ':', '%']).take(2).collect::<Vec<_>>().join(":");
-    r.chars().take(80).collect::<String>().replace([',', '\n', '"'], ";")
+    let r = r.split(['(', '%']).next().unwrap_or("").to_string();
+    r.chars().take(110).collect::<String>().replace([',', '\n', '"'], ";")
 }
 
 fn main() {
