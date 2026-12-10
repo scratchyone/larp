@@ -340,6 +340,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-shader-fuzz"
+version = "0.1.0"
+dependencies = [
+ "larp-shader",
+ "zlib-rs",
+]
+
+[[package]]
 name = "larp-tracy"
 version = "0.1.0"
 dependencies = [

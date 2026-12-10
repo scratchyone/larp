@@ -1,0 +1,12 @@
+[package]
+name = "larp-shader-fuzz"
+description = "Synthetic GFX10 (RDNA2) console shader programs: a profile-matched generator and a differential harness for translator changes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-shader.workspace = true
+zlib-rs.workspace = true
