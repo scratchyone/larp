@@ -2070,7 +2070,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
-    crate::list::with_state(title_list, |list, state| {
+    crate::list::with_state_foreign(title_list, |list, state| {
         ran = true;
         // The title's draws held for a batch run before NGX's work, with
         // their own pipeline and roots still set.

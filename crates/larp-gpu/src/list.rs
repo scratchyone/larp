@@ -136,6 +136,10 @@ struct List {
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
     open_events: std::sync::Mutex<OpenEvents>,
+    /// Where the recording is for the async splitter
+    /// (`crate::asyncsplit`): in a direct part, a span, or a direct part
+    /// that runs beside a span.
+    split: crate::asyncsplit::Splitter,
 }
 
 #[derive(Default)]
@@ -177,6 +181,108 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+/// [`with_state`] for work of the layer's own recorded in the middle of a
+/// title list (an upscaler's, `crate::dlss`, `crate::fsr`): an async span
+/// is closed and joined first (`crate::asyncsplit`).
+pub(crate) fn with_state_foreign(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    split_at(this, crate::asyncsplit::Op::Other);
+    with_state(this, f);
+}
+
+/// The async splitter's cuts for `op`, made before `op` is recorded
+/// (`crate::asyncsplit`). Only graphics lists are split.
+fn split_at(this: This, op: crate::asyncsplit::Op) {
+    if this.is_null() || !crate::asyncsplit::on() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if list.kind == 2 {
+        return;
+    }
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    // (An open query's counting goes on in the next part: never on a
+    // compute list.)
+    let can_open = !current.queries().open();
+    let steps = list.split.step(op, can_open, crate::asyncsplit::decide, crate::asyncsplit::finished);
+    for step in steps.iter() {
+        if step.apply {
+            split_cut(list, step.cut);
+        }
+    }
+}
+
+/// [`split_at`] for a dispatch: the span's key is the title pipeline it
+/// runs.
+fn split_at_dispatch(this: This) {
+    if this.is_null() || !crate::asyncsplit::on() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let key = unsafe { &(*this.cast::<List>()).state }
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pipeline_key();
+    split_at(this, crate::asyncsplit::Op::Dispatch(key));
+}
+
+/// Makes `cut` in the recording of `list` (`crate::asyncsplit::Cut`): the
+/// host list so far is closed and kept as a part ([`Part`]), and the
+/// title's calls record into a new one, a compute list for a span, a
+/// direct list after it; a direct list after a join runs behind the
+/// compute queue (`crate::host::HostList::set_joins`). What the title set
+/// is set again on the new list (`crate::draw::State::replay`).
+fn split_cut(list: &mut List, cut: crate::asyncsplit::Cut) {
+    use crate::asyncsplit::Cut;
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    {
+        let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.flush_batch(current, crate::draw::Why::Close);
+        state.flush_kept(current);
+    }
+    let joins = matches!(cut, Cut::Join | Cut::CloseAndJoin);
+    if cut == Cut::Join && !current.is_compute() && current.untouched() {
+        current.set_joins();
+        return;
+    }
+    let to_compute = cut == Cut::OpenSpan;
+    let fresh = fresh_list(if to_compute { 2 } else { list.kind }).filter(|f| f.is_compute() == to_compute);
+    let Some(fresh) = fresh else {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        match cut {
+            // The span stays in the direct list: it is measured only.
+            Cut::OpenSpan => list.split.unapply(),
+            // The whole part beside the span goes behind it instead.
+            Cut::Join => current.set_joins(),
+            Cut::CloseSpan | Cut::CloseAndJoin => ONCE.call_once(|| {
+                tracing::error!("async split: no direct host list after a span; the span's list records on (said once)")
+            }),
+        }
+        return;
+    };
+    // The title's queries open here go on in the next part (none is open
+    // across a span: `split_at`).
+    let open = crate::query::hand_over(current);
+    current.close();
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    if let Some(host) = list.host.as_ref() {
+        if joins {
+            host.set_joins();
+        }
+        list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(host);
+        crate::query::take_over(host, open);
+        replay_open_pix_if(list, host, crate::pix::forward_enabled());
+    }
 }
 
 /// Flushes any buffered `ExecuteIndirect` draw/dispatch batch on `this` before
@@ -267,6 +373,8 @@ pub(crate) fn with_recording<R>(
     if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
         return None;
     }
+    // Work of the layer's own in the middle of the list: never in a span.
+    split_at(this, crate::asyncsplit::Op::Other);
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
@@ -977,6 +1085,7 @@ fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
+        split: crate::asyncsplit::Splitter::default(),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -1005,6 +1114,7 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
+    split_at(this, crate::asyncsplit::Op::End);
     if let Some(host) = host_list(this) {
         // SAFETY: the title passes one of our lists.
         let state = unsafe { &(*this.cast::<List>()).state };
@@ -1040,6 +1150,14 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        // A recording reset inside a span records on in a direct list.
+        list.split.reset();
+        if list.kind != 2
+            && list.host.as_ref().is_some_and(|h| h.is_compute())
+            && let Some(direct) = spare_list(list.kind)
+        {
+            list.host = Some(direct);
+        }
     }
     with_state(this, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
@@ -1191,6 +1309,7 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    split_at(this, crate::asyncsplit::Op::Other);
     thread_local! {
         static SCRATCH: std::cell::RefCell<(Vec<crate::barriers::Transition>, Vec<Barrier>)> =
             const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
@@ -1392,6 +1511,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     flush_pending_barrier(this, crate::draw::Why::Copy);
     if let Some(list) = host_list(this)
@@ -1419,6 +1539,7 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     flush_pending_barrier(this, crate::draw::Why::Copy);
     let Some(list) = host_list(this) else {
@@ -1456,6 +1577,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+    split_at(this, crate::asyncsplit::Op::Other);
     copy_resource(this, dst, src);
 }
 
@@ -1481,6 +1603,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     flush_pending_barrier(this, crate::draw::Why::Copy);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -1827,6 +1950,7 @@ extern "system" fn copy_texture_region_x(
     source_box: *const [u32; 6],
     _flags: u32,
 ) {
+    split_at(this, crate::asyncsplit::Op::Other);
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
@@ -1838,6 +1962,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: resolve");
     flush_pending_barrier(this, crate::draw::Why::Copy);
     if let Some(list) = host_list(this)
@@ -1910,6 +2035,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: clear");
     flush_pending(this, crate::draw::Why::Copy);
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
@@ -1966,6 +2092,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: clear");
     flush_pending(this, crate::draw::Why::Copy);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
@@ -2017,6 +2144,7 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     flush_pending_barrier(this, crate::draw::Why::Copy);
     if let Some(list) = host_list(this)
@@ -2097,6 +2225,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    split_at(this, crate::asyncsplit::Op::Other);
     flush_pending(this, crate::draw::Why::Query);
     if let Some(host) = host_list(this)
         && !host.is_compute()
@@ -2107,6 +2236,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    split_at(this, crate::asyncsplit::Op::Other);
     flush_pending(this, crate::draw::Why::Query);
     if let Some(host) = host_list(this)
         && !host.is_compute()
@@ -2136,6 +2266,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
@@ -2190,6 +2321,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
+    split_at(this, crate::asyncsplit::Op::Neutral);
     with_state(this, |_, state| state.set_pipeline(pipeline));
 }
 
@@ -2201,6 +2333,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// uses barriers). The cache action records nothing (the host's barriers
 /// make memory visible).
 extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    split_at(this, crate::asyncsplit::Op::Other);
     #[cfg(feature = "diagnostics")]
     if let Some(list) = host_list(this) {
         crate::barriers::sync_seen(list, true, flags, control, "nothing recorded");
@@ -2211,6 +2344,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    split_at(this, crate::asyncsplit::Op::Other);
     flush_pending_barrier(this, crate::draw::Why::Barrier);
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
@@ -2285,6 +2419,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        super::split_at(this, crate::asyncsplit::Op::GraphicsState);
         with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
@@ -2292,23 +2427,28 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
+        super::split_at(this, crate::asyncsplit::Op::GraphicsState);
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
         with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        super::split_at(this, crate::asyncsplit::Op::GraphicsState);
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        super::split_at(this, crate::asyncsplit::Op::GraphicsState);
         with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        super::split_at(this, crate::asyncsplit::Op::GraphicsState);
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        super::split_at(this, crate::asyncsplit::Op::GraphicsState);
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     /// `ID3D12GraphicsCommandList5::RSSetShadingRate(baseShadingRate, combiners)`.
@@ -2317,6 +2457,7 @@ mod state {
         base_rate: u32,
         combiners: *const [u32; 2],
     ) {
+        super::split_at(this, crate::asyncsplit::Op::GraphicsState);
         // SAFETY: the title passes either null (default PASSTHROUGH combiners)
         // or a pointer to 2 `D3D12_SHADING_RATE_COMBINER` dwords.
         let combiners = unsafe { combiners.as_ref().copied() };
@@ -2324,6 +2465,7 @@ mod state {
     }
     /// `ID3D12GraphicsCommandList5::RSSetShadingRateImage(shadingRateImage)`.
     pub(super) extern "system" fn shading_rate_image(this: This, image: This) {
+        super::split_at(this, crate::asyncsplit::Op::GraphicsState);
         with_state(this, |list, s| s.set_shading_rate_image(list, image));
     }
     /// Xbox-specific `ID3D12GraphicsCommandList5::RSSetShadingRateX`: logged once
@@ -2464,6 +2606,7 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
+        super::split_at(this, crate::asyncsplit::Op::GraphicsState);
         let _zone = larp_tracy::zone_fine!("list: targets");
         // A copy of the handles, on the stack up to the eight targets a
         // list sets at most.
@@ -2508,6 +2651,7 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        super::split_at(this, crate::asyncsplit::Op::Draw);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
@@ -2517,18 +2661,21 @@ mod state {
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        super::split_at_dispatch(this);
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
+        super::split_at_dispatch(this);
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        super::split_at(this, crate::asyncsplit::Op::Draw);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if y * z != 1 {
@@ -2551,6 +2698,7 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        super::split_at(this, crate::asyncsplit::Op::Draw);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if indirect != 0 {
@@ -2572,6 +2720,7 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        super::split_at(this, crate::asyncsplit::Op::Draw);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
@@ -2607,6 +2756,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
@@ -2809,6 +2959,7 @@ extern "system" fn wait_value(
     mask: u32,
     _flags: u32,
 ) {
+    split_at(this, crate::asyncsplit::Op::Other);
     wait_for(this, address, comparison, u64::from(reference), Some(mask));
 }
 extern "system" fn wait_value64(
@@ -2818,6 +2969,7 @@ extern "system" fn wait_value64(
     reference: u64,
     _flags: u32,
 ) {
+    split_at(this, crate::asyncsplit::Op::Other);
     wait_for(this, address, comparison, reference, None);
 }
 
@@ -2828,6 +2980,9 @@ extern "system" fn wait_value64(
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
+    if count > 0 && crate::asyncsplit::on() {
+        split_at(this, crate::asyncsplit::Op::Barrier(crate::barriers::split_class(count, groups)));
+    }
     if count > 0 {
         flush_pending_barrier(this, crate::draw::Why::Barrier);
     }
@@ -2860,11 +3015,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    split_at(this, crate::asyncsplit::Op::Other);
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    split_at(this, crate::asyncsplit::Op::Other);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
@@ -3217,6 +3374,7 @@ mod pix_table_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            split: crate::asyncsplit::Splitter::default(),
         })
     }
 
