@@ -65,6 +65,10 @@ pub(crate) struct Pending {
     maker: AtomicU32,
     made_state: AtomicU8,
     made: Mutex<Option<Option<Arc<HostPipeline>>>>,
+    /// Changes (to a value no other pipeline ever had) with every change of
+    /// `made`: what a recording's cache of host pipelines (`ReadyCache`)
+    /// checks an entry by, lock-free.
+    made_epoch: AtomicU64,
     /// Monotonic tick of the last draw/dispatch that used this pipeline.
     last_used: AtomicU64,
     /// Frame number of the last draw/dispatch/creation that used this pipeline.
@@ -135,6 +139,7 @@ impl Pending {
             maker: AtomicU32::new(0),
             made_state: AtomicU8::new(MADE_NONE),
             made: Mutex::new(None),
+            made_epoch: AtomicU64::new(next_made_epoch()),
             last_used: AtomicU64::new(0),
             last_frame: AtomicU64::new(0),
             in_resident: AtomicBool::new(false),
@@ -166,6 +171,7 @@ impl Pending {
             maker: AtomicU32::new(0),
             made_state: AtomicU8::new(MADE_NONE),
             made: Mutex::new(None),
+            made_epoch: AtomicU64::new(next_made_epoch()),
             last_used: AtomicU64::new(0),
             last_frame: AtomicU64::new(0),
             in_resident: AtomicBool::new(false),
@@ -206,11 +212,16 @@ impl Pending {
             .and_then(|opt| opt.as_ref().cloned())
     }
 
+    fn new_made_epoch(&self) {
+        self.made_epoch.store(next_made_epoch(), Ordering::Release);
+    }
+
     fn set_made(&self, val: Option<Arc<HostPipeline>>) {
         let state = if val.is_some() { MADE_SOME } else { MADE_FAILED };
         let mut guard = self.made.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(val);
         self.made_state.store(state, Ordering::Release);
+        self.new_made_epoch();
     }
 
     /// Atomically replaces a live resident `Arc<HostPipeline>` in place after a
@@ -226,6 +237,7 @@ impl Pending {
             if matches!(&*guard, Some(Some(_))) {
                 let old = guard.replace(Some(val)).flatten();
                 self.made_state.store(MADE_SOME, Ordering::Release);
+                self.new_made_epoch();
                 old
             } else {
                 None
@@ -284,6 +296,7 @@ impl Pending {
             super::library::note_let_go(1);
         }
         super::hotreload::put_made_in(&self.made, &self.made_state, (MADE_SOME, MADE_FAILED), val);
+        self.new_made_epoch();
         self.rolling_stale.store(false, Ordering::Release);
     }
 
@@ -314,6 +327,7 @@ impl Pending {
         if matches!(&*guard, Some(Some(_))) {
             *guard = None;
             self.made_state.store(MADE_NONE, Ordering::Release);
+            self.new_made_epoch();
             super::library::note_let_go(1);
             if self.proactive_mesh.swap(false, Ordering::Relaxed) {
                 KEPT_PROACTIVE_MESH.fetch_sub(1, Ordering::Relaxed);
@@ -1087,6 +1101,13 @@ static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 static EVICTED: AtomicU64 = AtomicU64::new(0);
 static USE_TICK: AtomicU64 = AtomicU64::new(1);
+/// The source of `Pending::made_epoch`s: never the same twice in a run, so
+/// a pipeline released and another made at its address is told apart.
+static MADE_EPOCHS: AtomicU64 = AtomicU64::new(1);
+
+fn next_made_epoch() -> u64 {
+    MADE_EPOCHS.fetch_add(1, Ordering::Relaxed)
+}
 static RESIDENT: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
 
 fn parse_resident_max(raw: Option<&str>, fix_enabled: bool) -> usize {
@@ -1292,14 +1313,110 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     }
     let out = p.get_made();
     if out.is_some() {
+        note_used(p, frame);
+    }
+    out
+}
+
+/// A draw or dispatch in `frame` used `p`'s host pipeline: its place in the
+/// order of eviction, taken at its first use in a frame (one shared tick per
+/// pipeline and frame, not one per call: a frame's uses tie and the frames
+/// order them), and its rolling upgrade queued if it awaits one.
+#[inline]
+fn note_used(p: &Arc<Pending>, frame: u64) {
+    if p.last_frame.load(Ordering::Relaxed) != frame {
         p.last_used.store(USE_TICK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
         p.last_frame.store(frame, Ordering::Relaxed);
+    }
+    if p.rolling_stale.load(Ordering::Acquire) {
         let tier = if p.computes() { ROLLING_ACTIVE_COMPUTE } else { ROLLING_DRAWN };
-        if p.rolling_stale.load(Ordering::Acquire) && p.rolling_state.load(Ordering::Relaxed) < tier {
+        if p.rolling_state.load(Ordering::Relaxed) < tier {
             enqueue_bg_rolling_upgrade(p, tier);
         }
     }
-    out
+}
+
+/// A recording's cache of the host pipelines [`ready`] gave it, by title
+/// pipeline: a hit costs two atomic loads and no lock, no reference count
+/// and no shared counter, where [`ready`] locks `made`, clones the pipeline
+/// and takes a tick every call. An entry stands while its pipeline's
+/// `made_epoch` does (any change of `made`, a rolling swap, an eviction or
+/// a reload, gives it a new one, never seen before). Holding the host
+/// pipelines keeps them alive no longer than the recording does: the
+/// recording's list keeps every pipeline it bound anyway, and
+/// [`ReadyCache::clear`] runs at each reset.
+#[derive(Default)]
+pub(crate) struct ReadyCache {
+    slots: Vec<ReadySlot>,
+}
+
+// SAFETY: as `Pending`'s: host pipelines are free-threaded D3D12 objects,
+// shared between threads through `Pending::made` already.
+unsafe impl Send for ReadyCache {}
+
+#[derive(Default)]
+struct ReadySlot {
+    key: usize,
+    epoch: u64,
+    made: Option<Arc<HostPipeline>>,
+}
+
+/// Direct-mapped: a frame's alternating compute pipelines are a few dozen.
+pub(crate) const READY_SLOTS: usize = 128;
+
+impl ReadyCache {
+    #[inline]
+    fn slot_of(key: usize) -> usize {
+        // Fibonacci hashing: heap addresses spread over every slot.
+        (key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize >> (usize::BITS - READY_SLOTS.trailing_zeros())
+    }
+
+    /// [`ready`] for `p`, from the cache where its entry stands. The host
+    /// pipeline is lent out of its slot (no reference count touched): give
+    /// it back with [`ReadyCache::give_back`].
+    #[inline]
+    pub(crate) fn take(&mut self, p: &Arc<Pending>) -> Option<(usize, Arc<HostPipeline>)> {
+        if self.slots.is_empty() {
+            self.slots.resize_with(READY_SLOTS, ReadySlot::default);
+        }
+        let key = Arc::as_ptr(p) as usize;
+        let at = Self::slot_of(key);
+        let epoch = p.made_epoch.load(Ordering::Acquire);
+        let slot = &mut self.slots[at];
+        if slot.key == key
+            && slot.epoch == epoch
+            && let Some(made) = slot.made.take()
+        {
+            if p.rolling_stale.load(Ordering::Relaxed) {
+                p.rolling_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            note_used(p, crate::frame::current());
+            return Some((at, made));
+        }
+        // (The epoch read before `made` is: a change in between leaves an
+        // entry that misses next time, never one that hits stale.)
+        let made = ready(p)?;
+        let slot = &mut self.slots[at];
+        slot.key = key;
+        slot.epoch = epoch;
+        slot.made = None;
+        Some((at, made))
+    }
+
+    /// Puts back what [`ReadyCache::take`] lent from slot `at`.
+    #[inline]
+    pub(crate) fn give_back(&mut self, at: usize, made: Arc<HostPipeline>) {
+        if let Some(slot) = self.slots.get_mut(at) {
+            slot.made = Some(made);
+        }
+    }
+
+    /// Lets every host pipeline go (a recording's reset), keeping the room.
+    pub(crate) fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = ReadySlot::default();
+        }
+    }
 }
 
 /// Starts making `p` for a draw about to ask for it ([`ready`]), without
@@ -5210,5 +5327,245 @@ mod tests {
         assert_eq!(rolling_pace_ms_for(40, false), 40);
         assert_eq!(rolling_pace_ms_for(0, true), 0);
         assert_eq!(rolling_pace_ms_for(0, false), 0);
+    }
+}
+
+#[cfg(test)]
+mod ready_cache_tests {
+    use super::*;
+    use std::ffi::c_void;
+    use windows::core::{GUID, HRESULT, IUnknown, Interface};
+
+    /// A COM object that answers nothing and counts nothing: what a host
+    /// pipeline's PSO and root signature stand for where no call reaches
+    /// them (no D3D12 device under Wine).
+    #[repr(C)]
+    struct Inert {
+        methods: &'static InertMethods,
+    }
+
+    #[repr(C)]
+    struct InertMethods {
+        query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    unsafe extern "system" fn inert_query(_: *mut c_void, _: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        // SAFETY: COM contract: `out` is valid.
+        unsafe { *out = std::ptr::null_mut() };
+        windows::Win32::Foundation::E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn inert_count(_: *mut c_void) -> u32 {
+        1
+    }
+
+    static INERT_METHODS: InertMethods = InertMethods { query: inert_query, add_ref: inert_count, release: inert_count };
+    static INERT: Inert = Inert { methods: &INERT_METHODS };
+
+    fn inert<T: Interface>() -> T {
+        // SAFETY: a static COM object whose reference counting does nothing.
+        unsafe { T::from_raw(std::ptr::from_ref(&INERT).cast_mut().cast()) }
+    }
+
+    fn host(name: &str) -> Arc<HostPipeline> {
+        Arc::new(HostPipeline {
+            compute: true,
+            mesh: false,
+            pso: inert(),
+            root: inert(),
+            pso_unk: Some(inert::<IUnknown>()),
+            root_unk: Some(inert::<IUnknown>()),
+            split_signature: OnceLock::new(),
+            stages: Vec::new(),
+            slots: 0,
+            inputs: Vec::new(),
+            rects: false,
+            name: Arc::from(name),
+            state: String::new(),
+            samples: 1,
+            sample_mask: u32::MAX,
+            quad_stage: false,
+            card_name: OnceLock::new(),
+            group_base: None,
+        })
+    }
+
+    /// A pipeline a dispatch already asked for, made: what [`ready`] answers
+    /// without waiting or writing anything down.
+    fn made(name: &str) -> Arc<Pending> {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.asked.store(0, Ordering::Relaxed);
+        p.noted.store(true, Ordering::Relaxed);
+        p.set_made(Some(host(name)));
+        p
+    }
+
+    fn name_of(cache: &mut ReadyCache, p: &Arc<Pending>) -> Option<String> {
+        let (at, hp) = cache.take(p)?;
+        let name = hp.name.to_string();
+        cache.give_back(at, hp);
+        Some(name)
+    }
+
+    #[test]
+    fn ready_cache_answers_as_ready_does_and_follows_every_change_of_made() {
+        let a = made("a");
+        let b = made("b");
+        let mut cache = ReadyCache::default();
+        for _ in 0..3 {
+            assert_eq!(name_of(&mut cache, &a).as_deref(), Some("a"));
+            assert_eq!(name_of(&mut cache, &b).as_deref(), Some("b"));
+        }
+        // A hit lends the very host pipeline `ready` gives.
+        let (at, lent) = cache.take(&a).unwrap();
+        assert!(Arc::ptr_eq(&lent, &ready(&a).unwrap()));
+        cache.give_back(at, lent);
+
+        // A rolling swap: the next take sees the new one.
+        assert!(a.swap_made(host("a2")));
+        assert_eq!(name_of(&mut cache, &a).as_deref(), Some("a2"));
+        // A reload's put.
+        a.put_made(Some(host("a3")));
+        assert_eq!(name_of(&mut cache, &a).as_deref(), Some("a3"));
+        // Not makeable any more: no host pipeline, as `ready` says.
+        b.set_made(None);
+        assert_eq!(name_of(&mut cache, &b), None);
+        assert!(ready(&b).is_none());
+
+        // Cleared, it holds no host pipeline, and answers as before.
+        cache.clear();
+        assert!(cache.slots.iter().all(|s| s.made.is_none() && s.key == 0));
+        assert_eq!(name_of(&mut cache, &a).as_deref(), Some("a3"));
+    }
+
+    #[test]
+    fn a_pipeline_made_again_at_the_same_address_is_another_entry() {
+        let mut cache = ReadyCache::default();
+        let a = made("old");
+        assert_eq!(name_of(&mut cache, &a).as_deref(), Some("old"));
+        let key = Arc::as_ptr(&a) as usize;
+        let epoch = a.made_epoch.load(Ordering::Relaxed);
+        drop(a);
+        // Whatever lands at the address, its epoch was never seen before.
+        let b = made("new");
+        assert_ne!(b.made_epoch.load(Ordering::Relaxed), epoch);
+        if Arc::as_ptr(&b) as usize == key {
+            assert_eq!(name_of(&mut cache, &b).as_deref(), Some("new"));
+        }
+        assert_eq!(name_of(&mut cache, &b).as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn colliding_pipelines_share_a_slot_and_still_answer_right() {
+        let mut cache = ReadyCache::default();
+        let pipes: Vec<_> = (0..4 * READY_SLOTS).map(|i| made(&format!("p{i}"))).collect();
+        for round in 0..2 {
+            for (i, p) in pipes.iter().enumerate() {
+                assert_eq!(name_of(&mut cache, p), Some(format!("p{i}")), "round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn use_ticks_once_per_pipeline_and_frame() {
+        let p = made("p");
+        p.last_frame.store(0, Ordering::Relaxed);
+        note_used(&p, 10);
+        let first = p.last_used.load(Ordering::Relaxed);
+        for _ in 0..100 {
+            note_used(&p, 10);
+        }
+        assert_eq!(p.last_used.load(Ordering::Relaxed), first);
+        assert_eq!(p.last_frame.load(Ordering::Relaxed), 10);
+        note_used(&p, 11);
+        assert!(p.last_used.load(Ordering::Relaxed) > first);
+        assert_eq!(p.last_frame.load(Ordering::Relaxed), 11);
+    }
+
+    /// `ready`'s tail before the cache: a use tick per call.
+    fn ready_ticking_every_call(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
+        if p.rolling_stale.load(Ordering::Relaxed) {
+            p.rolling_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        if p.asked.load(Ordering::Relaxed) != u64::MAX && p.noted.load(Ordering::Relaxed) {
+            let out = p.get_made();
+            if out.is_some() {
+                p.last_used.store(USE_TICK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+                p.last_frame.store(crate::frame::current(), Ordering::Relaxed);
+                let tier = if p.computes() { ROLLING_ACTIVE_COMPUTE } else { ROLLING_DRAWN };
+                if p.rolling_stale.load(Ordering::Acquire) && p.rolling_state.load(Ordering::Relaxed) < tier {
+                    enqueue_bg_rolling_upgrade(p, tier);
+                }
+            }
+            return out;
+        }
+        ready(p)
+    }
+
+    /// ns per dispatch for the host pipeline look-up of 10,000 dispatches
+    /// alternating over `n` compute pipelines, on `threads` recording
+    /// threads at once (each its own recording's cache, the pipelines
+    /// shared), best of `reps`.
+    fn per_dispatch(n: usize, threads: usize, how: u8) -> f64 {
+        const DISPATCHES: usize = 10_000;
+        let reps = 30;
+        let pipes: Arc<Vec<Arc<Pending>>> = Arc::new((0..n).map(|i| made(&format!("cs{i}"))).collect());
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let runs: Vec<_> = (0..threads)
+            .map(|t| {
+                let (pipes, barrier) = (Arc::clone(&pipes), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    let mut cache = ReadyCache::default();
+                    let mut best = f64::MAX;
+                    for _ in 0..reps {
+                        barrier.wait();
+                        let start = Instant::now();
+                        let mut sink = 0usize;
+                        for i in 0..DISPATCHES {
+                            // Alternating, a stride apart per thread.
+                            let p = &pipes[(i * 7 + t) % pipes.len()];
+                            match how {
+                                0 => {
+                                    let hp = ready_ticking_every_call(p).unwrap();
+                                    sink ^= std::hint::black_box(&*hp).slots as usize;
+                                }
+                                1 => {
+                                    let hp = ready(p).unwrap();
+                                    sink ^= std::hint::black_box(&*hp).slots as usize;
+                                }
+                                _ => {
+                                    let (at, hp) = cache.take(p).unwrap();
+                                    sink ^= std::hint::black_box(&*hp).slots as usize;
+                                    cache.give_back(at, hp);
+                                }
+                            }
+                        }
+                        std::hint::black_box(sink);
+                        best = best.min(start.elapsed().as_nanos() as f64 / DISPATCHES as f64);
+                    }
+                    best
+                })
+            })
+            .collect();
+        let all: Vec<f64> = runs.into_iter().map(|r| r.join().unwrap()).collect();
+        all.iter().sum::<f64>() / all.len() as f64
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run explicitly with --release --ignored --nocapture"]
+    fn bench_ready_cache_10k_alternating_dispatches() {
+        println!("host pipeline look-up per dispatch, 10,000 dispatches alternating over N compute pipelines (ns, best of 30, mean over threads)");
+        println!("{:>4} {:>8} {:>12} {:>14} {:>12} {:>8}", "N", "threads", "before", "ready (tick)", "cache", "cut");
+        for &(n, threads) in &[(16, 1), (64, 1), (16, 4), (64, 4), (16, 8)] {
+            let before = per_dispatch(n, threads, 0);
+            let now = per_dispatch(n, threads, 1);
+            let cached = per_dispatch(n, threads, 2);
+            println!(
+                "{n:>4} {threads:>8} {before:>12.1} {now:>14.1} {cached:>12.1} {:>7.0}%",
+                (1.0 - cached / before) * 100.0
+            );
+        }
     }
 }
