@@ -198,6 +198,35 @@ fn main() {
             }
             eprintln!("{} rows in {:.1} s", rows.len(), t0.elapsed().as_secs_f64());
         }
+        "decisive" => {
+            let threads = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(1);
+            let want = wanted(a.get(5));
+            let rows = par(cs.len(), threads, |i| {
+                let c = cs[i];
+                let h = hash16(c);
+                if want.as_ref().is_some_and(|w| !w.contains(&h)) {
+                    return None;
+                }
+                let (_, cbvs) = counted_cbvs(c).ok()?;
+                let unsafe_ = spec::unsafe_dwords(&cbvs);
+                let decisive = spec::decisive_dwords(&cbvs);
+                let v = Values { fill: Some(0), exclude: unsafe_.clone(), ..Values::default() };
+                let _ = spec::with_values(v, || counted(c));
+                let refused = spec::refused();
+                let keep: Vec<String> = decisive
+                    .iter()
+                    .filter(|d| !unsafe_.contains(d))
+                    .map(|(s, e, b)| format!("{s},{e},{b}"))
+                    .collect();
+                Some(format!("{h}\t{}\t{}\t{}\t{}", u8::from(refused), unsafe_.len(), decisive.len(), keep.join(";")))
+            });
+            let mut f = std::fs::File::create(&a[3]).unwrap();
+            writeln!(f, "hash\trefused\tunsafe\tdecisive\tkeep").unwrap();
+            for (_, r) in &rows {
+                writeln!(f, "{r}").unwrap();
+            }
+            eprintln!("{} rows in {:.1} s", rows.len(), t0.elapsed().as_secs_f64());
+        }
         m => panic!("unknown mode {m}"),
     }
 }

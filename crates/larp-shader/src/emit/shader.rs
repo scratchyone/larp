@@ -990,7 +990,8 @@ impl Shader {
                     [self.m.spec_ceiling(1), self.m.spec_ceiling(7), self.m.spec_ceiling(15)],
                 );
                 if !super::spec::on() {
-                    super::spec::note_unsafe(self.m.spec_unsafe());
+                    super::spec::note_unsafe(self.m.spec_cone(false));
+                    super::spec::note_decisive(self.m.spec_cone(true));
                 }
             }
             let used = self.m.usage();

@@ -15,12 +15,14 @@ impl Module {
         self.insts.iter().any(|i| self.dx_name(&i.op).is_some_and(|n| n.starts_with(prefix)))
     }
 
-    /// The table constant dwords (root CBV register, byte) a value specialisation must leave
-    /// as loads: those an operand of an operation the card does not round exactly (a
-    /// transcendental, a division, min/max, a multiply-add, a dot product) is made of alone.
-    /// Specialised, such an operand is a literal the driver may fold on the CPU, to other bits
-    /// than the card gives the unspecialised program.
-    pub(crate) fn spec_unsafe(&self) -> Vec<(u32, u32)> {
+    /// Table constant dwords (root CBV register, byte) by what they alone make:
+    /// - `decisive`: a branch's or a select's condition: the dwords worth specialising (what
+    ///   prunes code), and the only ones a guard needs;
+    /// - else an operand of an operation the card does not round exactly (a transcendental, a
+    ///   division, min/max, a multiply-add, a dot product): dwords a specialisation must leave
+    ///   as loads, since as a literal the driver may fold it on the CPU to other bits than the
+    ///   card gives the unspecialised program.
+    pub(crate) fn spec_cone(&self, decisive: bool) -> Vec<(u32, u32)> {
         let reached = self.reached();
         let n = self.insts.len();
         let mut known = vec![false; n];
@@ -85,8 +87,29 @@ impl Module {
                 break;
             }
         }
-        // Operands of inexact operations that are known (and not already constants).
         let mut roots: Vec<u32> = Vec::new();
+        if decisive {
+            // Conditions the values decide: branches and selects (what prunes code).
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                if let Some(Term::CondBr(V::Inst(j), t, f)) = blk.term
+                    && t != f
+                    && known[j as usize]
+                {
+                    roots.push(j);
+                }
+                for &i in &blk.body {
+                    if let Op::Select(V::Inst(j), ..) = self.insts[i as usize].op
+                        && known[j as usize]
+                    {
+                        roots.push(j);
+                    }
+                }
+            }
+        } else {
+        // Operands of inexact operations that are known (and not already constants).
         for &i in &order {
             let inst = &self.insts[i as usize];
             let operands: Vec<V> = match &inst.op {
@@ -118,6 +141,7 @@ impl Module {
                     roots.push(j);
                 }
             }
+        }
         }
         // Back to the seeds' dwords they are made of.
         let mut seen = vec![false; n];

@@ -79,6 +79,7 @@ thread_local! {
     static REFUSED: Cell<bool> = const { Cell::new(false) };
     static COUNTING: Cell<bool> = const { Cell::new(false) };
     static UNSAFE: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+    static DECISIVE: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
     static STATS: Cell<Option<(Stats, [Ceiling; 3])>> = const { Cell::new(None) };
 }
 
@@ -148,6 +149,21 @@ pub fn counting<R>(f: impl FnOnce() -> R) -> R {
 
 pub(super) fn counting_on() -> bool {
     COUNTING.with(Cell::get)
+}
+
+pub(super) fn note_decisive(u: Vec<(u32, u32)>) {
+    DECISIVE.with(|x| *x.borrow_mut() = u);
+}
+
+/// The table constant dwords of the last plain translation (with root CBVs) that alone make a
+/// branch's or a select's condition, as (slot, entry, byte): the ones worth specialising.
+pub fn decisive_dwords(table_cbvs: &[(u8, u32)]) -> std::collections::BTreeSet<(u8, u32, u32)> {
+    DECISIVE.with(|x| {
+        x.borrow()
+            .iter()
+            .filter_map(|&(reg, byte)| table_cbvs.get(reg as usize).map(|&(slot, dword)| (slot, dword / 8, byte)))
+            .collect()
+    })
 }
 
 pub(super) fn note_unsafe(u: Vec<(u32, u32)>) {
