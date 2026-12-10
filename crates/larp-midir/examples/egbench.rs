@@ -88,6 +88,7 @@ impl Hook for H {
         // MidIR + e-graph
         b.replace_code(oi.clone(), ob.clone());
         let mut cfg = larp_egraph::Config::default();
+        cfg.validate_ms = std::env::var("EG_VALIDATE_MS").ok().and_then(|v| v.parse().ok());
         if std::env::var_os("EG_NAN_CANON").is_some() {
             cfg.tiers.nan_canonical = true;
         }
@@ -107,6 +108,9 @@ impl Hook for H {
                 st.put("region_ops_after", es.ops_after);
                 st.put("aborted", es.aborted);
                 st.put("stopped_early", es.stopped_early);
+                st.put("proven", es.proven);
+                st.put("refuted", es.refuted);
+                st.put("unknown", es.unknown);
                 for (k, v) in es.fired {
                     *st.fired.entry(k).or_default() += v;
                 }
@@ -140,7 +144,7 @@ fn main() {
     let mut tsv = std::fs::File::create(out.join(format!("eg-{tag}.tsv"))).unwrap();
     let cols = [
         "hash", "stage", "base_insts", "mid_insts", "eg_insts", "eg_agree", "eg_verify", "mid_ms", "eg_ms", "regions", "regions_changed", "region_ops_before",
-        "region_ops_after", "aborted", "stopped_early", "mid_err", "eg_err", "translate_err",
+        "region_ops_after", "aborted", "stopped_early", "proven", "refuted", "unknown", "mid_err", "eg_err", "translate_err",
     ];
     writeln!(tsv, "{}", cols.join("\t")).unwrap();
     let mut seen = std::collections::HashSet::new();

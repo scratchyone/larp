@@ -18,6 +18,7 @@
 
 pub mod cost;
 pub mod rules;
+pub mod smt;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -527,6 +528,8 @@ pub struct Config {
     pub time_limit: std::time::Duration,
     pub tiers: rules::Tiers,
     pub cost: cost::Cost,
+    /// Check each rewrite with the SMT solver (time limit per query, ms).
+    pub validate_ms: Option<u64>,
 }
 
 impl Default for Config {
@@ -537,6 +540,7 @@ impl Default for Config {
             time_limit: std::time::Duration::from_millis(200),
             tiers: rules::Tiers::default(),
             cost: cost::Cost::dxil(),
+            validate_ms: None,
         }
     }
 }

@@ -24,6 +24,10 @@ pub struct Stats {
     pub ops_after: usize,
     pub aborted: usize,
     pub stopped_early: usize,
+    /// Rewrites the SMT check refuted, or couldn't settle in time (both dropped).
+    pub refuted: usize,
+    pub unknown: usize,
+    pub proven: usize,
     pub fired: HashMap<String, usize>,
 }
 
@@ -319,6 +323,22 @@ fn region(f: &mut Func, r: &Region<'_>, cfg: &eg::Config, users: &HashMap<u32, (
         *st.fired.entry(r2.clone()).or_default() += 1;
     }
     let out = out?;
+    if let Some(ms) = cfg.validate_ms {
+        match eg::smt::proven(&dag, &out, ms) {
+            eg::smt::Verdict::Proven => st.proven += 1,
+            eg::smt::Verdict::Refuted => {
+                st.refuted += 1;
+                if std::env::var_os("EG_DUMP_REFUTED").is_some() {
+                    eprintln!("REFUTED\n{}", eg::smt::query(&dag, &out, eg::smt::Mode::Ieee));
+                }
+                return None;
+            }
+            eg::smt::Verdict::Unknown => {
+                st.unknown += 1;
+                return None;
+            }
+        }
+    }
     // emit: each root's value just before its first reader in the region,
     // or at the end of the region for readers elsewhere
     let mut emitted: HashSet<u32> = HashSet::new();

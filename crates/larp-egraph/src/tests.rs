@@ -58,3 +58,23 @@ fn compares() {
     assert_eq!(run("(icmp.ne:i1 (zext:i32 %0:i1) #0:i32)", &[]), (2, 0));
     assert_eq!(run("(and:i1 (icmp.ult:i1 %0:i32 %1:i32) (icmp.ugt:i1 %1:i32 %0:i32))", &[]), (3, 1));
 }
+
+fn z3() -> bool {
+    std::process::Command::new("z3").arg("-version").output().is_ok()
+}
+
+#[test]
+fn smt_validates() {
+    use crate::smt::{Verdict, proven};
+    if !z3() {
+        return;
+    }
+    let p = |a: &str, b: &str| proven(&dag_from_sexp(a), &dag_from_sexp(b), 20_000);
+    assert_eq!(p("(select:f32 %0:i1 (fmul:f32 %1:f32 %3:f32) (fmul:f32 %2:f32 %3:f32))", "(fmul:f32 (select:f32 %0:i1 %1:f32 %2:f32) %3:f32)"), Verdict::Proven);
+    assert_eq!(p("(lshr:i32 (shl:i32 %0:i32 #4:i32) #4:i32)", "(and:i32 %0:i32 #fffffff:i32)"), Verdict::Proven);
+    // not exact: reassociating float adds, and x - 0 -> x under flush-to-zero
+    assert_eq!(p("(fadd:f32 (fadd:f32 %0:f32 %1:f32) %2:f32)", "(fadd:f32 %0:f32 (fadd:f32 %1:f32 %2:f32))"), Verdict::Refuted);
+    assert_eq!(p("(fsub:f32 %0:f32 #0:f32)", "%0:f32"), Verdict::Refuted);
+    // the sign fix-up of a uitofp is a no-op in both environments
+    assert_eq!(p("(select:f32 (fcmp.oeq:i1 (uitofp:f32 %0:i32) #0:f32) #0:f32 (uitofp:f32 %0:i32))", "(uitofp:f32 %0:i32)"), Verdict::Proven);
+}
