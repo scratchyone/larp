@@ -14,6 +14,7 @@ const CS: &[u8] = include_bytes!("dxil/title-cs.dxil");
 pub const RHI_HEAPS: Heaps = Heaps {
     srv_image: (0, 0),
     srv_buffer: (2, 0),
+    rtas: (2, 1),
     uav_image: (1, 0),
     uav_buffer: (2, 0),
     cbv: (2, 0),

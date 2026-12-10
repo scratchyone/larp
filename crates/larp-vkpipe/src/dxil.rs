@@ -146,6 +146,8 @@ pub struct DxilSpirv {
 pub struct Heaps {
     pub srv_image: (u32, u32),
     pub srv_buffer: (u32, u32),
+    /// Acceleration structures (raytracing SRVs).
+    pub rtas: (u32, u32),
     pub uav_image: (u32, u32),
     pub uav_buffer: (u32, u32),
     pub cbv: (u32, u32),
@@ -233,7 +235,13 @@ unsafe extern "C" fn remap_srv(u: *mut c_void, b: *const D3dBinding, out: *mut S
         VkBinding { root_constant_index: i, descriptor_type: DESCRIPTOR_TYPE_BDA, ..Default::default() }
     } else {
         let h = c.plan.heaps;
-        let target = if is_buffer(b.kind) { h.srv_buffer } else { h.srv_image };
+        let target = if b.kind == KIND_RTAS {
+            h.rtas
+        } else if is_buffer(b.kind) {
+            h.srv_buffer
+        } else {
+            h.srv_image
+        };
         match c.heap(RANGE_SRV, b, target) {
             Some(mut v) => {
                 if matches!(b.kind, KIND_RAW_BUFFER | KIND_STRUCTURED_BUFFER) {
