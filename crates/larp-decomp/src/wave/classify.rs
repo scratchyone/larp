@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 use larp_shader::gfx10::{Fields, Operand};
 use larp_shader::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
-use larp_shader::structure::Structured;
+use larp_shader::structure::{Atom, LaneExit, Structured};
 
 /// Where cross-half information comes from. Bit flags so a value can carry several.
 pub mod src {
@@ -231,7 +231,7 @@ pub fn profile(p: &Program, st: &Structured, info: Info) -> Profile {
     for round in 0..64 {
         let mut changed = false;
         let first = round == 0;
-        for block in p.blocks.iter() {
+        for (bi, block) in p.blocks.iter().enumerate() {
             for phi in &block.phis {
                 let t = phi.args.iter().fold(0, |a, v| a | taint.get(v).copied().unwrap_or(0));
                 if t != 0 && taint.get(&phi.value).copied().unwrap_or(0) | t != taint.get(&phi.value).copied().unwrap_or(0) {
@@ -239,15 +239,22 @@ pub fn profile(p: &Program, st: &Structured, info: Info) -> Profile {
                     changed = true;
                 }
                 if matches!(phi.reg, Reg::V(_)) {
+                    // different values joined where lanes part (a per-lane branch, or a
+                    // predecessor some lanes skip) differ between lanes
+                    let parted = block.preds.iter().any(|&q| {
+                        st.reach.get(q) != st.reach.get(bi)
+                            || matches!(st.exits.get(q), Some(LaneExit::Branch { when, .. })
+                                if st.bools.support(*when).iter().any(|a| !matches!(a, Atom::Uniform(_))))
+                    });
                     let vary = phi.args.iter().any(|a| varying.contains(a))
-                        || phi.args.windows(2).any(|w| w[0] != w[1]);
+                        || parted && phi.args.windows(2).any(|w| w[0] != w[1]);
                     if vary && varying.insert(phi.value) {
                         changed = true;
                     }
                 }
             }
             let mut section: Option<Value> = None;
-            for inst in &block.insts {
+            for (ii, inst) in block.insts.iter().enumerate() {
                 let n = inst.name();
                 let read_t = inst.reads.iter().fold(0u16, |a, (_, v)| a | taint.get(v).copied().unwrap_or(0));
                 let read_vary = inst.reads.iter().any(|(r, v)| matches!(r, Reg::V(_)) && varying.contains(v));
@@ -340,7 +347,13 @@ pub fn profile(p: &Program, st: &Structured, info: Info) -> Profile {
                 let vary_out = read_vary
                     || matches!(&inst.fields, Fields::Valu(_)) && inst.reads.iter().any(|&(r, v)| matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1) && is_mask(v))
                     || n.starts_with("v_mbcnt")
-                    || matches!(&inst.fields, Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. } | Fields::Ds { .. } | Fields::Vintrp { .. });
+                    // a load whose address is the same in every lane reads one value for all;
+                    // interpolation and atomics' returns differ per lane
+                    || matches!(&inst.fields, Fields::Vintrp { .. })
+                    || n.contains("atomic") || n.starts_with("ds_") && !n.starts_with("ds_read") && !n.starts_with("ds_load")
+                    || n.starts_with("image_sample") || n.starts_with("image_gather")
+                    // a guarded write keeps other lanes' old values
+                    || st.guards.get(bi).and_then(|g| g.get(ii)).is_some_and(|g| g.is_some());
                 for &(r, w) in &inst.writes {
                     if new != 0 && r != Reg::S(EXEC) && r != Reg::S(EXEC + 1) {
                         let e = taint.entry(w).or_default();
