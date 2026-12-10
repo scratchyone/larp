@@ -11,8 +11,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
-/// The bytes of each table constant view one execution read, by place (user-data slot, table
-/// dword of the view's descriptor), as the lowering names places (`Lower::table_place`).
+/// The bytes of each table constant view one execution read, by (user-data slot, table entry):
+/// the entry is the view's 32-byte descriptor record in the table, the host's `table + 32 * k`
+/// (`larp-gpu` `draw.rs` `table_cbv`, `passrec::Named`), the lowering's place dword / 8.
 #[derive(Debug, Clone, Default)]
 pub struct Values {
     pub views: HashMap<(u8, u32), Vec<u8>>,
@@ -22,7 +23,7 @@ pub struct Values {
 
 impl Values {
     fn dword(&self, place: (u8, u32), byte: u32) -> Option<u32> {
-        let Some(b) = self.views.get(&place) else {
+        let Some(b) = self.views.get(&(place.0, place.1 / 8)) else {
             return self.fill.map(|f| u32::from_le_bytes([f; 4]));
         };
         let at = byte as usize;
