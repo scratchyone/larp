@@ -1260,12 +1260,15 @@ impl State {
         }
         let any_pad = pads.iter().any(Option::is_some);
         device::set_pad_present(any_pad);
-        let pressed_now = keys.iter().any(|k| !self.held_keys.contains(&k.virtual_key));
+        // Volume, media and browser keys (0xA6..=0xB7) are not playing.
+        let playing = |k: &&KeyState| !(0xA6..=0xB7).contains(&k.virtual_key);
+        let pressed_now = keys.iter().filter(playing).any(|k| !self.held_keys.contains(&k.virtual_key));
+        let held_now = keys.iter().any(|k| playing(&k));
         self.held_keys.clear();
         self.held_keys.extend(keys.iter().map(|k| k.virtual_key));
         if pressed_now {
             device::note_kbm(device::Kbm::Press, now);
-        } else if !keys.is_empty() {
+        } else if held_now {
             device::note_kbm(device::Kbm::Held, now);
         }
         crate::targeting::tick(device::kbm_shown());
