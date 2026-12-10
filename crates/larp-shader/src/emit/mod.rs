@@ -117,6 +117,7 @@ mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
+pub mod spec;
 mod threading;
 pub mod validator;
 mod wave;

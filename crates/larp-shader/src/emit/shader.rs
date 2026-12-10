@@ -979,6 +979,7 @@ impl Shader {
         self.set_opt_context();
         if passes != 0 {
             self.m.optimise(passes);
+            super::spec::note_stats(self.m.spec_stats(), self.m.spec_ceiling());
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
