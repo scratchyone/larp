@@ -191,7 +191,7 @@ fn eligible_programs_run_two_or_four_console_groups_a_host_group() {
         let native = program(threads, 0, false);
         let base = lowered(&native, 1, true);
         assert_eq!(coarse_of(&base.user), 1);
-        assert_eq!(psv_threads(&base.dxil), if threads[0] == 32 { threads } else { [32, 1, 1] });
+        assert_eq!(psv_threads(&base.dxil), threads);
         for k in [2, 4] {
             let coarse = lowered(&native, k, true);
             assert_eq!(coarse_of(&coarse.user), k, "{threads:?}");
