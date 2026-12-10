@@ -96,6 +96,17 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// of them.
 pub const SLOT_TABLES: u8 = 252;
 
+/// `b<SLOT_TABLE_CBVS + k>` in [`ROOT_CBV_SPACE`], k below
+/// [`TABLE_CBVS_MOST`]: a root constant buffer view of the constants of the
+/// table's constant view at place k of [`super::HostShader::table_cbvs`]
+/// (`super::bitcode::opt::ROOT_CBV`). The host binds the bytes the raw view
+/// of that place's list word shows ([`SLOT_TABLES`]), on 256 bytes.
+pub const SLOT_TABLE_CBVS: u8 = 224;
+
+/// The most table places a program reads through root constant buffer
+/// views ([`SLOT_TABLE_CBVS`]).
+pub const TABLE_CBVS_MOST: u8 = 8;
+
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
 pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
@@ -315,6 +326,10 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// What the lowering of a mesh shader leaves for `MESH_COUNTS`.
+    pub mesh_counts: super::bitcode::opt::MeshCounts,
+    /// Groupshared bytes `MESH_COUNTS` adds (the request it reads there).
+    pub mesh_shared_bytes: u32,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -412,6 +427,8 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            mesh_counts: Default::default(),
+            mesh_shared_bytes: 0,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -895,6 +912,16 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        if let Some(mesh) = self.mesh
+            && super::shader_opt() & super::bitcode::opt::MESH_COUNTS != 0
+        {
+            let threads = self.threads.map_or(u32::MAX, |t| t[0]);
+            let plan = std::mem::take(&mut self.mesh_counts);
+            self.mesh_shared_bytes = self
+                .m
+                .exact_mesh_counts(&plan, mesh.max_vertices.min(threads), mesh.max_primitives)
+                .unwrap_or(0);
+        }
         if self.mesh.is_some()
             && let Some(inputs) = super::pixel_inputs()
         {
@@ -1317,7 +1344,7 @@ impl Shader {
             inputs: &self.inputs,
             outputs: &self.outputs,
             prims: &self.prims,
-            mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
+            mesh: self.mesh.map(|m| (m, self.lds_dwords * 4 + self.mesh_shared_bytes)),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),

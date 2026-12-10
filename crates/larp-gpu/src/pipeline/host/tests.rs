@@ -268,3 +268,16 @@ mod under {
         assert!(many.under_variant(DXGI_FORMAT_R16_FLOAT).is_none());
     }
 }
+
+#[test]
+fn root_param_dwords_count_constants_tables_and_root_views() {
+    use super::RootParamKey;
+    let params = [
+        RootParamKey::Constants { shader_register: 0, register_space: 0, num_32bit_values: 20, visibility: 0 },
+        RootParamKey::Table { uav: false, base_register: 252, register_space: 1, visibility: 0 },
+        RootParamKey::Descriptor { kind: 2, shader_register: 224, register_space: 1, visibility: 0 },
+        RootParamKey::Descriptor { kind: 3, shader_register: 253, register_space: 1, visibility: 0 },
+    ];
+    assert_eq!(super::root_param_dwords(&params), 20 + 1 + 2 + 2);
+    assert_eq!(super::ROOT_SIGNATURE_DWORDS, 64);
+}

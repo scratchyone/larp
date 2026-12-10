@@ -51,6 +51,11 @@ fn hash_all(seed: u64, xs: &[u64]) -> u64 {
     xs.iter().fold(seed, |h, &x| mix(h, x))
 }
 
+/// The byte offset raw accesses are clamped to (`shader.rs`, `Shader::op`):
+/// it and every place above it lie past every host view, so a read there
+/// gives zeros and a store there is dropped.
+const PAST_EVERY_VIEW: u64 = 0x7fff_ffc0;
+
 /// A handle of one of the host's own tables (`t<slot>` in ROOT_CBV_SPACE).
 const HOST_TABLE: u64 = 0xb0a7_0000_0000_0000;
 
@@ -178,6 +183,22 @@ struct Machine<'a> {
     effects: Vec<Effect>,
     /// Kept bits of the values made up for calls and memory ([`run_narrow`]).
     narrow: u64,
+    /// The thread's index in its group, when it runs with others ([`run_group`]).
+    thread: Option<u64>,
+    /// Where the thread is: its block, the block it came from, and the next
+    /// instruction of the block (0: the block is yet to be entered).
+    b: usize,
+    from: usize,
+    k: usize,
+}
+
+/// Why a thread stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Ret,
+    Limit,
+    /// At a group barrier, which it runs past next time ([`run_group`]).
+    Barrier,
 }
 
 impl Machine<'_> {
@@ -638,6 +659,12 @@ impl Machine<'_> {
         if short == "annotateHandle" {
             return self.get(args[1]);
         }
+        if let Some(t) = self.thread
+            && (short.starts_with("flattenedThreadIdInGroup")
+                || (short.starts_with("threadIdInGroup") && a.get(1) == Some(&0)))
+        {
+            return Val::S(t);
+        }
         // The host's own tables in ROOT_CBV_SPACE, recognised by their reads below.
         if short == "createHandleFromBinding"
             && a.len() >= 5
@@ -675,6 +702,10 @@ impl Machine<'_> {
                     let mut out = Vec::new();
                     for k in 0..4u64 {
                         let place = (base + 4 * k) & 0xffff_ffff;
+                        if place >= PAST_EVERY_VIEW {
+                            out.push(Val::S(0));
+                            continue;
+                        }
                         let x = self
                             .mem
                             .get(&(handle, place))
@@ -699,7 +730,7 @@ impl Machine<'_> {
                     let base = a[2].wrapping_add(a[3]) & 0xffff_ffff;
                     let mask = a[8];
                     for k in 0..4u64 {
-                        if mask >> k & 1 != 0 {
+                        if mask >> k & 1 != 0 && (base + 4 * k) & 0xffff_ffff < PAST_EVERY_VIEW {
                             self.mem
                                 .insert((handle, (base + 4 * k) & 0xffff_ffff), a[4 + k as usize]);
                         }
@@ -721,33 +752,35 @@ impl Machine<'_> {
         }
     }
 
-    fn run(&mut self, limit: usize) {
+    fn run(&mut self, limit: usize) -> Stop {
         let m = self.m;
-        let mut b = 0usize;
-        let mut from = usize::MAX;
         loop {
-            self.rec.blocks += 1;
-            if self.rec.blocks > limit {
-                return;
-            }
+            let (b, from) = (self.b, self.from);
             let blk = &m.blocks[b];
-            // phis together, from the block we came from
-            let mut phi_vals = Vec::new();
-            for &p in &blk.phis {
-                let Op::Phi(inc) = &m.insts[p as usize].op else {
-                    unreachable!()
-                };
-                let v = inc
-                    .iter()
-                    .find(|(_, pb)| *pb == from)
-                    .map(|(v, _)| self.get(*v))
-                    .unwrap_or_else(|| panic!("phi %{p} has no value from block {from}"));
-                phi_vals.push((p, v));
+            if self.k == 0 {
+                self.rec.blocks += 1;
+                if self.rec.blocks > limit {
+                    return Stop::Limit;
+                }
+                // phis together, from the block we came from
+                let mut phi_vals = Vec::new();
+                for &p in &blk.phis {
+                    let Op::Phi(inc) = &m.insts[p as usize].op else {
+                        unreachable!()
+                    };
+                    let v = inc
+                        .iter()
+                        .find(|(_, pb)| *pb == from)
+                        .map(|(v, _)| self.get(*v))
+                        .unwrap_or_else(|| panic!("phi %{p} has no value from block {from}"));
+                    phi_vals.push((p, v));
+                }
+                for (p, v) in phi_vals {
+                    self.vals[p as usize] = Some(v);
+                }
             }
-            for (p, v) in phi_vals {
-                self.vals[p as usize] = Some(v);
-            }
-            for &i in &blk.body {
+            while let Some(&i) = blk.body.get(self.k) {
+                self.k += 1;
                 self.rec.steps += 1;
                 let inst = &m.insts[i as usize];
                 let ty = inst.ty;
@@ -796,12 +829,16 @@ impl Machine<'_> {
                     }
                     Op::Load(p) => {
                         let at = self.get(*p).s();
-                        let x = self
-                            .mem
-                            .get(&(0, at))
-                            .copied()
-                            .unwrap_or_else(|| hash_all(self.seed ^ 2, &[at]));
-                        Some(self.shaped(ty, x))
+                        Some(match self.mem.get(&(0, at)).copied() {
+                            // what was stored, whole (only made-up values are cut)
+                            Some(x) => {
+                                let narrow = std::mem::replace(&mut self.narrow, !0);
+                                let v = self.shaped(ty, x);
+                                self.narrow = narrow;
+                                v
+                            }
+                            None => self.shaped(ty, hash_all(self.seed ^ 2, &[at])),
+                        })
                     }
                     Op::Store(p, v) => {
                         let at = self.get(*p).s();
@@ -843,19 +880,21 @@ impl Machine<'_> {
                 if let Some(v) = v {
                     self.vals[i as usize] = Some(v);
                 }
-            }
-            match blk.term {
-                Some(Term::Br(t)) => {
-                    from = b;
-                    b = t;
+                let barrier = |f: u32| m.funcs[f as usize].name == "dx.op.barrier";
+                if self.thread.is_some() && matches!(inst.op, Op::Call(f, _) if barrier(f)) {
+                    return Stop::Barrier;
                 }
+            }
+            self.k = 0;
+            self.from = b;
+            match blk.term {
+                Some(Term::Br(t)) => self.b = t,
                 Some(Term::CondBr(c, t, f)) => {
-                    from = b;
-                    b = if self.get(c).s() & 1 != 0 { t } else { f };
+                    self.b = if self.get(c).s() & 1 != 0 { t } else { f };
                 }
                 Some(Term::Ret) | None => {
                     self.rec.finished = true;
-                    return;
+                    return Stop::Ret;
                 }
             }
         }
@@ -881,33 +920,87 @@ pub(crate) fn run(m: &Module, seed: u64, limit: usize) -> Record {
 /// `narrow`: small values take the branches that compare them with small
 /// constants (a lane index, a count, a flag) both ways.
 pub(crate) fn run_narrow(m: &Module, seed: u64, limit: usize, narrow: u64) -> Record {
-    let mut mach = Machine {
-        narrow,
-        m,
-        seed,
-        vals: vec![None; m.insts.len()],
-        mem: HashMap::new(),
-        rec: Record {
-            effects: Vec::new(),
-            blocks: 0,
-            finished: false,
-            steps: 0,
-            lanes: Vec::new(),
-            zero_divisions: Vec::new(),
-        },
-        at: 0,
-        effects: m.funcs.iter().map(effect).collect(),
-    };
+    let mut mach = Machine::new(m, seed, narrow, None);
     mach.run(limit);
-    let mut r = mach.rec;
-    // the final memory is part of what the run did
-    let mut mem: Vec<_> = mach.mem.into_iter().collect();
+    let mem = std::mem::take(&mut mach.mem);
+    finish(mach.rec, mem)
+}
+
+/// Runs `m`'s `main` as the `threads` threads of one group: the same inputs
+/// and memory (`seed`), each its own index in the group
+/// (`flattenedThreadIdInGroup`, `threadIdInGroup`'s x), one memory for all.
+/// Every thread runs up to its next group barrier before any runs past it;
+/// panics when they do not all meet as many barriers. Each thread's record,
+/// in order, with the memory the group left.
+pub(crate) fn run_group(
+    m: &Module,
+    seed: u64,
+    threads: u32,
+    limit: usize,
+    narrow: u64,
+) -> Vec<Record> {
+    let mut machines: Vec<Machine> = (0..threads)
+        .map(|t| Machine::new(m, seed, narrow, Some(u64::from(t))))
+        .collect();
+    let mut mem = HashMap::new();
+    let mut meetings = 0;
+    loop {
+        let mut stops = Vec::new();
+        for mach in &mut machines {
+            mach.mem = std::mem::take(&mut mem);
+            stops.push(mach.run(limit));
+            mem = std::mem::take(&mut mach.mem);
+        }
+        if stops.iter().all(|&s| s != Stop::Barrier) {
+            break;
+        }
+        assert!(
+            stops.iter().all(|&s| s == Stop::Barrier),
+            "seed {seed}: after {meetings} barriers, some threads meet another and some do not"
+        );
+        meetings += 1;
+    }
+    machines
+        .into_iter()
+        .map(|mach| finish(mach.rec, mem.clone()))
+        .collect()
+}
+
+/// `rec` with the final memory, which is part of what the run did.
+fn finish(mut rec: Record, mem: HashMap<(u64, u64), u64>) -> Record {
+    let mut mem: Vec<_> = mem.into_iter().collect();
     mem.sort_unstable();
-    r.effects.push((
+    rec.effects.push((
         u64::MAX,
         mem.into_iter().flat_map(|((h, p), x)| [h, p, x]).collect(),
     ));
-    r
+    rec
+}
+
+impl<'a> Machine<'a> {
+    fn new(m: &'a Module, seed: u64, narrow: u64, thread: Option<u64>) -> Self {
+        Machine {
+            narrow,
+            m,
+            seed,
+            vals: vec![None; m.insts.len()],
+            mem: HashMap::new(),
+            rec: Record {
+                effects: Vec::new(),
+                blocks: 0,
+                finished: false,
+                steps: 0,
+                lanes: Vec::new(),
+                zero_divisions: Vec::new(),
+            },
+            at: 0,
+            effects: m.funcs.iter().map(effect).collect(),
+            thread,
+            b: 0,
+            from: usize::MAX,
+            k: 0,
+        }
+    }
 }
 
 /// Whether every value `m` reads is made where every path to the read has

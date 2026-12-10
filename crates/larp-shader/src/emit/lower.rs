@@ -67,6 +67,13 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: each `cbufferLoadLegacy` of a table's constants through a root constant
+    /// buffer view (`SLOT_TABLE_CBVS`), by its slot, before clean-up.
+    #[cfg(test)]
+    pub(super) table_cbv_rows: Vec<(u8, Vec<(i64, Option<V>)>)>,
+    /// For tests: the raw buffer loads of the lowered IR, before clean-up.
+    #[cfg(test)]
+    pub(super) raw_loads: usize,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -80,6 +87,8 @@ pub(crate) struct Lowered {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::table_cbvs`].
+    pub table_cbvs: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
@@ -553,6 +562,9 @@ struct Lower<'a> {
     /// ([`super::HostShader::constant_reads`]): the end of the bytes read
     /// at fixed offsets, and the reads at computed ones.
     constant_reads: BTreeMap<(u8, u32), (u32, u32)>,
+    /// Table places read through root constant buffer views, in the order
+    /// their views were made ([`super::HostShader::table_cbvs`]).
+    table_cbvs: Vec<(u8, u32)>,
     /// Table entries (root parameter, entry) whose word the code takes as
     /// a view's slot alone, as lowered so far: a handle that does not take
     /// a list's word either way ([`Self::listed`]) was made of it; every
@@ -2669,6 +2681,53 @@ pub fn set_host_hw_f16_rtz(on: bool) {
     HOST_HW_F16_RTZ.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+thread_local! {
+    /// The most table places a translation on this thread reads through root
+    /// constant buffer views ([`super::shader::SLOT_TABLE_CBVS`]): lowered by
+    /// `super::translate` when a stage's root parameters outgrow its share.
+    static TABLE_CBV_CAP: std::cell::Cell<u8> = const { std::cell::Cell::new(super::shader::TABLE_CBVS_MOST) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: whether `bitcode::opt::ROOT_CBV` is on, whatever
+    /// `super::shader_opt` says.
+    pub(super) static TEST_ROOT_CBV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether tables' constants read at fixed offsets go through root constant buffer views
+/// (`bitcode::opt::ROOT_CBV`).
+fn root_cbv_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ROOT_CBV.get() {
+        return on;
+    }
+    super::shader_opt() & super::bitcode::opt::ROOT_CBV != 0
+}
+
+/// The most table places a program of `stage` reads through root constant
+/// buffer views: none in a stage other than compute, mesh, vertex and pixel,
+/// else this thread's cap ([`with_table_cbv_cap`]).
+fn table_cbv_cap(stage: HwStage) -> u8 {
+    match stage {
+        HwStage::Cs | HwStage::Ms | HwStage::Vs | HwStage::Ps => TABLE_CBV_CAP.get(),
+        _ => 0,
+    }
+}
+
+/// Runs `f` with at most `cap` table places read through root constant
+/// buffer views on this thread.
+pub(super) fn with_table_cbv_cap<R>(cap: u8, f: impl FnOnce() -> R) -> R {
+    struct Reset(u8);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TABLE_CBV_CAP.set(self.0);
+        }
+    }
+    let _reset = Reset(TABLE_CBV_CAP.replace(cap.min(super::shader::TABLE_CBVS_MOST)));
+    f()
+}
+
 /// Records whether the host D3D12 adapter supports SM 6.2+ native 16-bit shader
 /// ops (`D3D12_OPTIONS4::Native16BitShaderOpsSupported`).
 pub fn set_host_native16(on: bool) {
@@ -3453,6 +3512,7 @@ impl<'a> Lower<'a> {
             half_views: Default::default(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
+            table_cbvs: Vec::new(),
             slot_entries: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
@@ -4323,6 +4383,16 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let table_cbv_rows = self
+            .s
+            .root_cbvs
+            .iter()
+            .filter(|r| r.0 >= super::shader::SLOT_TABLE_CBVS)
+            .map(|r| (r.0, self.s.m.cbuffer_rows(r.1)))
+            .collect();
+        #[cfg(test)]
+        let raw_loads = self.s.m.calls_named("dx.op.rawBufferLoad.");
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4332,6 +4402,10 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            table_cbv_rows,
+            #[cfg(test)]
+            raw_loads,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -4342,6 +4416,7 @@ impl<'a> Lower<'a> {
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            table_cbvs: std::mem::take(&mut self.table_cbvs),
             dxil,
             user_data,
             samplers: self.samplers,
@@ -7253,7 +7328,8 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
+        let counts = self
+            .s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
@@ -7272,8 +7348,9 @@ impl<'a> Lower<'a> {
             };
             let guard = ((pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
+            let unguarded = guard.is_none();
             let at = self.begin_guarded(guard);
-            self.s.op(
+            let cull = self.s.op(
                 self.cur,
                 "emitIndices",
                 Attr::NoUnwind,
@@ -7282,6 +7359,9 @@ impl<'a> Lower<'a> {
                 &[index, z, z, z],
             );
             self.end_guarded(at, &[]);
+            if passes == 1 && unguarded {
+                self.s.mesh_counts.prologue = Some((counts, cull, flat));
+            }
         }
         Ok(())
     }
@@ -8359,6 +8439,16 @@ impl<'a> Lower<'a> {
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
                 Ok(())
             }
+            Fields::Sopp { imm }
+                if name == "s_sendmsg" && imm & 0xF == GS_ALLOC_REQ && self.s.mesh.is_some() =>
+            {
+                // The counts the program asks for (m0 = vertices | primitives << 12),
+                // for `MESH_COUNTS` to declare in place of the maxima.
+                let m0 = inst.read(Reg::S(crate::ir::M0)).and_then(|v| self.i32_of(v).ok());
+                let request = self.s.m.request_at(self.cur, m0);
+                self.s.mesh_counts.requests.push(request);
+                Ok(())
+            }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
             Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
@@ -9289,6 +9379,35 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        // A table's constant view read at offsets the code fixes, through a
+        // root constant buffer view of its bytes ([`Self::table_cbv`]).
+        if let Some(base) = constant
+            && let Some(k) = self.table_cbv(src, base.saturating_add(4 * count))
+        {
+            self.note_constants(src, Some(base.saturating_add(4 * count)));
+            let h = self.s.root_cbv_handle(super::shader::SLOT_TABLE_CBVS + k);
+            // Rows of floats read as integers, as the raw loads' are (the clean-up retypes
+            // what float uses read).
+            let f32 = self.s.t.f32;
+            let ret = self.s.m.named_struct("dx.types.CBufRet.f32", vec![f32; 4]);
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            for j in 0..count {
+                let byte = base + 4 * j;
+                let row = match rows.get(&(byte >> 4)) {
+                    Some(&r) => r,
+                    None => {
+                        let ri = self.s.m.i32(byte >> 4);
+                        let r = self.s.op(c, "cbufferLoadLegacy.f32", Attr::ReadOnly, ret, 59, &[h, ri]);
+                        rows.insert(byte >> 4, r);
+                        r
+                    }
+                };
+                let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                let x = self.as_int(x);
+                self.write(inst, Reg::S(code + j as u8), x, None);
+            }
+            return Ok(());
+        }
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
@@ -10525,6 +10644,36 @@ impl<'a> Lower<'a> {
             self.constants.insert((c, *load, *first), (h, at));
         }
         Ok(Some((h, at)))
+    }
+
+    /// With `bitcode::opt::ROOT_CBV`: the root constant buffer view
+    /// (`b<SLOT_TABLE_CBVS + k>`, k returned) through which the code reads
+    /// the constant view `src` names at offsets it fixes, below `end`.
+    /// Only a view loaded from one place of a table the code fixes (the
+    /// same view in every lane), whose fixed reads end within the 64 KiB a
+    /// constant buffer view shows, and while the stage has room for another
+    /// view ([`table_cbv_cap`]); else none, and the view is read as raw
+    /// bytes ([`Self::table_constants`]). The host binds the bytes the
+    /// place's list word shows, so both read the same constants.
+    fn table_cbv(&mut self, src: &Source, end: u32) -> Option<u8> {
+        if !root_cbv_on() || end > 1 << 16 {
+            return None;
+        }
+        let Source::Loaded { load, .. } = src else {
+            return None;
+        };
+        if self.x.res.waterfall.loads.contains(load) || !self.through_tables(src, true) {
+            return None;
+        }
+        let place = self.table_place(src)?;
+        if let Some(k) = self.table_cbvs.iter().position(|&p| p == place) {
+            return u8::try_from(k).ok();
+        }
+        if self.table_cbvs.len() >= usize::from(table_cbv_cap(self.x.native.stage)) {
+            return None;
+        }
+        self.table_cbvs.push(place);
+        u8::try_from(self.table_cbvs.len() - 1).ok()
     }
 
     /// The 16 bytes of row `row` of the constants at byte `at` of raw
@@ -15900,6 +16049,7 @@ impl<'a> Lower<'a> {
             if let Some(n) = written {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                self.s.mesh_counts.vertex_bounds.push(past);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
@@ -16158,6 +16308,7 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(a, Term::Ret);
         self.abort = Some(a);
+        self.s.mesh_counts.abort = Some(a);
         a
     }
 
@@ -17960,3 +18111,7 @@ mod walked_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "lower/table_cbv_tests.rs"]
+mod table_cbv_tests;

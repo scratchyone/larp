@@ -26,6 +26,8 @@ mod bfe_tests;
 mod bloat_tests;
 #[cfg(test)]
 mod native16_tests;
+#[cfg(test)]
+mod mesh_counts_tests;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -514,6 +516,15 @@ impl Module {
             let mask = if store { self.int_value(*args.last()?) } else { None };
             Some((name, props, mask))
         })
+    }
+
+    /// The calls to functions whose names start with `prefix`, before any clean-up.
+    #[cfg(test)]
+    pub(super) fn calls_named(&self, prefix: &str) -> usize {
+        self.insts
+            .iter()
+            .filter(|inst| matches!(&inst.op, Op::Call(func, _) if self.funcs[*func as usize].name.starts_with(prefix)))
+            .count()
     }
 
     /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: its constant row, and the

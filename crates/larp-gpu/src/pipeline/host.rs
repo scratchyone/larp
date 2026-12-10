@@ -913,6 +913,7 @@ fn resolve_old_gen_fallback(
                 half_views: &h.half_views,
                 half_accesses: h.half_accesses,
                 slot_views: &h.slot_views,
+                table_cbvs: &h.table_cbvs,
                 threads: t.threads,
                 stores: t.stores,
                 stores_by_address: t.stores_by_address,
@@ -948,6 +949,7 @@ fn resolve_old_gen_fallback(
                         else if o.half_views != nh.half_views { Some((i, "half_views")) }
                         else if o.half_accesses != nh.half_accesses { Some((i, "half_accesses")) }
                         else if o.slot_views != nh.slot_views { Some((i, "slot_views")) }
+                        else if o.table_cbvs != nh.table_cbvs { Some((i, "table_cbvs")) }
                         else { None }
                     });
                 tracing::info!(
@@ -1633,6 +1635,7 @@ fn compute_old_abi_hash(
             half_views: &tr.host.half_views,
             half_accesses: tr.host.half_accesses,
             slot_views: &tr.host.slot_views,
+            table_cbvs: &tr.host.table_cbvs,
             threads: tr.threads,
             stores: tr.stores,
             stores_by_address: tr.stores_by_address,
@@ -1946,6 +1949,7 @@ impl HostPipeline {
                 half_views: &tr.host.half_views,
                 half_accesses: tr.host.half_accesses,
                 slot_views: &tr.host.slot_views,
+                table_cbvs: &tr.host.table_cbvs,
                 threads: tr.threads,
                 stores: tr.stores,
                 stores_by_address: tr.stores_by_address,
@@ -3267,6 +3271,22 @@ unsafe impl Sync for CachedRootSignature {}
 
 /// Returns a cached `(ID3D12RootSignature, serialized blob)` for `key`, creating
 /// and inserting it on a miss outside the cache write lock.
+/// The dwords D3D12 allows a root signature's parameters.
+const ROOT_SIGNATURE_DWORDS: u32 = 64;
+
+/// The dwords of a root signature's parameters: a constant each of root
+/// constants, one a table, two a root view.
+fn root_param_dwords(params: &[RootParamKey]) -> u32 {
+    params
+        .iter()
+        .map(|p| match *p {
+            RootParamKey::Constants { num_32bit_values, .. } => num_32bit_values,
+            RootParamKey::Table { .. } => 1,
+            RootParamKey::Descriptor { .. } => 2,
+        })
+        .sum()
+}
+
 fn cached_root_signature(device: &ID3D12Device, key: RootSignatureKey) -> windows::core::Result<Arc<CachedRootSignature>> {
     static CACHE: OnceLock<RwLock<HashMap<RootSignatureKey, Arc<CachedRootSignature>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
@@ -3274,6 +3294,19 @@ fn cached_root_signature(device: &ID3D12Device, key: RootSignatureKey) -> window
         return Ok(Arc::clone(hit));
     }
 
+    let dwords = root_param_dwords(&key.params);
+    if dwords > ROOT_SIGNATURE_DWORDS {
+        // (Root constant buffer views of tables' constants, `LARP_OPT_ROOT_CBV`, are kept to a
+        // share of the root signature per stage; this says when a pipeline's stages together
+        // still outgrow it.)
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                dwords,
+                "root signature: the stages' parameters take more than D3D12's 64 dwords; its pipeline cannot be made"
+            );
+        });
+    }
     let table_count = key.params.iter().filter(|p| matches!(p, RootParamKey::Table { .. })).count();
     let mut ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::with_capacity(table_count);
     for p in &key.params {
