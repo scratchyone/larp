@@ -742,7 +742,68 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::super::super::{Attr, Bin, Module, Term, Ty, V, pred};
-    use crate::emit::bitcode::compiler::differential::{Options, verify_pass, verify_pass_with};
+    use crate::emit::bitcode::compiler::PassManager;
+    use crate::emit::bitcode::compiler::differential::Options;
+    use crate::emit::bitcode::interp::{Record, run_narrow};
+
+    /// `same_effects` without its block count (the lane adds blocks on purpose): the same
+    /// effects in the same order, the same cross-lane reads, no new division by zero.
+    fn same(x: &Record, y: &Record) -> Result<(), String> {
+        if x.finished {
+            if !y.finished {
+                return Err("no longer finishes".into());
+            }
+            if x.effects != y.effects {
+                let k = x.effects.iter().zip(&y.effects).position(|(p, q)| p != q).unwrap_or(0);
+                return Err(format!("effect {k} differs"));
+            }
+            if x.lanes != y.lanes {
+                return Err("a call reading other lanes is passed something else".into());
+            }
+            if y.zero_divisions.iter().any(|d| !x.zero_divisions.contains(d)) {
+                return Err("a new division by zero".into());
+            }
+        } else if !y.effects.starts_with(&x.effects[..x.effects.len().saturating_sub(1)]) {
+            return Err("effects of an unfinished run differ".into());
+        }
+        Ok(())
+    }
+
+    struct Verdict {
+        changed: bool,
+        runs: u64,
+        finished: u64,
+    }
+
+    /// The lane over a copy of `m` (structure checked after the step), then both run on
+    /// the interpreter over `opts.seeds` seeds at three input widths; the lane's run gets
+    /// four times the block limit (its regions add blocks).
+    fn verify_lane(m: &Module, opts: Options) -> Verdict {
+        let mut after = m.clone();
+        let report = PassManager::new(super::super::LEGACY_LANE).verify_each(true).run(&mut after);
+        let changed = report.ran.iter().any(|r| r.1);
+        let (mut runs, mut finished) = (0, 0);
+        for seed in 0..opts.seeds {
+            for narrow in [!0u64, 0xff, 0x3] {
+                let x = run_narrow(m, seed, opts.limit, narrow);
+                let y = run_narrow(&after, seed, opts.limit * 4, narrow);
+                if let Err(e) = same(&x, &y) {
+                    panic!("legacy-lane: seed {seed}, inputs cut to {narrow:#x}: {e}");
+                }
+                runs += 1;
+                finished += u64::from(x.finished);
+            }
+        }
+        Verdict { changed, runs, finished }
+    }
+
+    fn verify_pass(_: &str, m: &Module) -> Verdict {
+        verify_lane(m, Options::default())
+    }
+
+    fn verify_pass_with(_: &str, m: &Module, opts: Options) -> Verdict {
+        verify_lane(m, opts)
+    }
 
     fn mk() -> (Module, usize, Ty) {
         let mut m = Module::default();
@@ -783,7 +844,14 @@ mod tests {
     /// infinities, NaNs among the bit patterns) take both sides.
     fn scaled(m: &mut Module, b: usize, f32t: Ty) {
         let s = unknown(m, f32t, "s");
-        let xs: Vec<V> = (0..4).map(|k| unknown(m, f32t, &format!("x{k}"))).collect();
+        let nz = m.f32(0x8000_0000);
+        let xs: Vec<V> = (0..4)
+            .map(|k| {
+                let x = unknown(m, f32t, &format!("x{k}"));
+                // negative factors, so a zero product has a sign the guard changes
+                if k % 2 == 0 { m.bin(b, Bin::Sub, nz, x) } else { x }
+            })
+            .collect();
         let ps: Vec<V> = xs.iter().map(|&x| legacy(m, b, s, x)).collect();
         let q = legacy(m, b, ps[0], ps[1]);
         let r = m.bin(b, Bin::Add, q, ps[2]);
@@ -804,7 +872,7 @@ mod tests {
                 ..Options::default()
             },
         );
-        assert!(v.changed(), "the lane should take the region");
+        assert!(v.changed, "the lane should take the region");
         let k = super::last_counts();
         assert!(k.is_some_and(|k| k.laned == 6 && k.regions == 1), "{k:?}");
     }
@@ -818,7 +886,7 @@ mod tests {
         sink(&mut m, b, f32t, p);
         let v = verify_pass("legacy-lane", &m);
         assert!(
-            !v.changed(),
+            !v.changed,
             "one guard on two factors costs as much as its lane"
         );
     }
@@ -903,7 +971,7 @@ mod tests {
                     writeln!(
                         out,
                         "{h},ok,changed={},runs={},finished={},laned={}",
-                        v.changed(),
+                        v.changed,
                         v.runs,
                         v.finished,
                         k.laned
