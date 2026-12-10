@@ -142,8 +142,12 @@ impl Module {
                     }
                 }
             }
-            // Every branch from which a slice block is reachable.
-            let mut preds = vec![Vec::new(); self.blocks.len()];
+            // Control dependence. A store or discard in block S depends on every branch with
+            // one side that can leave the program without passing S (S does not post-dominate
+            // it); a phi in the slice depends on the branches between its block's immediate
+            // dominator and its block (below, as phis are met).
+            let nb = self.blocks.len();
+            let mut preds = vec![Vec::new(); nb];
             for (b, blk) in self.blocks.iter().enumerate() {
                 if reached[b] {
                     for &t in successors(blk.term).iter() {
@@ -151,24 +155,66 @@ impl Module {
                     }
                 }
             }
-            let mut above = slice_blocks.clone();
-            let mut work: Vec<usize> = (0..self.blocks.len()).filter(|&b| slice_blocks[b]).collect();
-            while let Some(b) = work.pop() {
-                for &p in &preds[b] {
-                    if !above[p] {
-                        above[p] = true;
-                        work.push(p);
+            let exits: Vec<usize> =
+                (0..nb).filter(|&b| reached[b] && matches!(self.blocks[b].term, Some(Term::Ret) | None)).collect();
+            let reaches = |to: usize, avoid: Option<usize>| -> Vec<bool> {
+                let mut r = vec![false; nb];
+                if Some(to) == avoid {
+                    return r;
+                }
+                r[to] = true;
+                let mut w = vec![to];
+                while let Some(x) = w.pop() {
+                    for &p in &preds[x] {
+                        if !r[p] && Some(p) != avoid {
+                            r[p] = true;
+                            w.push(p);
+                        }
+                    }
+                }
+                r
+            };
+            for sb in (0..nb).filter(|&b| slice_blocks[b]) {
+                let to_s = reaches(sb, None);
+                let mut avoid = vec![false; nb];
+                for &e in &exits {
+                    let r = reaches(e, Some(sb));
+                    for x in 0..nb {
+                        avoid[x] |= r[x];
+                    }
+                }
+                for (b, blk) in self.blocks.iter().enumerate() {
+                    if let Some(Term::CondBr(V::Inst(j), t, f)) = blk.term
+                        && t != f
+                        && reached[b]
+                        && to_s[b]
+                        && b != sb
+                        && (avoid[t] || avoid[f])
+                    {
+                        roots.push(j);
                     }
                 }
             }
-            for (b, blk) in self.blocks.iter().enumerate() {
-                if above[b]
-                    && let Some(Term::CondBr(V::Inst(j), t, f)) = blk.term
-                    && t != f
-                {
-                    roots.push(j);
+            let idom = idoms(self, &reached, &preds);
+            let block_of: std::collections::HashMap<u32, usize> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(b, blk)| blk.phis.iter().chain(&blk.body).map(move |&i| (i, b)))
+                .collect();
+            let dominated = |d: usize, x: usize| {
+                let mut y = x;
+                loop {
+                    if y == d {
+                        return true;
+                    }
+                    let i = idom[y];
+                    if i == usize::MAX || i == y {
+                        return false;
+                    }
+                    y = i;
                 }
-            }
+            };
             // Every value of the slice, back to its seeds (known or not), with the conditions
             // of the selects and phis in it: a seed it reaches is kept as a load.
             let mut seen = vec![false; n];
@@ -214,7 +260,26 @@ impl Module {
                         push(*b);
                         push(*d);
                     }
-                    Op::Phi(inc) => inc.iter().for_each(|&(v, _)| push(v)),
+                    Op::Phi(inc) => {
+                        inc.iter().for_each(|&(v, _)| push(v));
+                        if let Some(&pb) = block_of.get(&i)
+                            && idom.get(pb).is_some_and(|&d| d != usize::MAX)
+                        {
+                            let d = idom[pb];
+                            let to_p = reaches(pb, None);
+                            for (b, blk) in self.blocks.iter().enumerate() {
+                                if let Some(Term::CondBr(V::Inst(j), t, f)) = blk.term
+                                    && t != f
+                                    && reached[b]
+                                    && to_p[b]
+                                    && b != pb
+                                    && dominated(d, b)
+                                {
+                                    push(V::Inst(j));
+                                }
+                            }
+                        }
+                    }
                     Op::Call(_, args) => args.iter().skip(1).for_each(|&a| push(a)),
                     Op::Gep(_, a, idx) => {
                         push(*a);
