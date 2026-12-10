@@ -8,10 +8,8 @@
 # (8 with AVX2), so a translation that declares WaveSize(32) cannot run. With
 # LP_NATIVE_VECTOR_WIDTH=1024 it reports 32 but llvmpipe still builds compute shaders 16 lanes
 # wide (lp_state_cs.c caps cs_type.length at 16): lanes 16-31 of every wave silently do nothing.
-# The patch lifts the 16-lane caps (compute, texture functions) to 64 and LP_MAX_VECTOR_WIDTH
-# to 1024, so waves of 32 (LP_NATIVE_VECTOR_WIDTH=1024) run whole. Measured: 2048 crashes
-# lavapipe on generated programs with buffer atomics, and raising LP_MIN_VECTOR_ALIGN breaks texel
-# fetches, so neither is done. tools/check_wave32.py checks it.
+# The patch lifts the 16-lane caps (compute, texture functions) to 64, LP_MAX_VECTOR_WIDTH to 1024
+# (32 lanes), and fixes a stack overflow in lp_build_pack at 32 lanes. See ../DIFF.md.
 set -euo pipefail
 d=$(mkdir -p "$1" && cd "$1" && pwd); here=$(cd "$(dirname "$0")" && pwd)
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wine64 mingw-w64 mesa-vulkan-drivers vulkan-tools \
