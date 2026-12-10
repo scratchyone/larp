@@ -291,6 +291,13 @@ pub(crate) fn count_class(class: usize, len: u64) {
 }
 static COUNT_N: [AtomicU64; COUNTS.len()] = [const { AtomicU64::new(0) }; COUNTS.len()];
 
+/// [`count`] of `n()`, worked out only with the parts on.
+pub(crate) fn count_with(c: Count, n: impl FnOnce() -> u64) {
+    if parts_on() {
+        count(c, n());
+    }
+}
+
 pub(crate) fn count(c: Count, n: u64) {
     if !parts_on() {
         return;

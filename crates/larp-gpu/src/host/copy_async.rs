@@ -44,6 +44,9 @@ pub(super) struct Job {
 // submitting thread hands over and no longer touches.
 unsafe impl Send for Job {}
 
+/// The sender thread's name.
+const SENDER_NAME: &str = "larp copy sender";
+
 struct Line {
     jobs: VecDeque<Job>,
     /// Jobs taken and not yet sent (in `jobs` or being sent).
@@ -62,7 +65,7 @@ fn sender() -> &'static Sender {
         let sender: &'static Sender =
             Box::leak(Box::new(Sender { line: Mutex::new(Line { jobs: VecDeque::new(), pending: 0 }), changed: Condvar::new() }));
         std::thread::Builder::new()
-            .name("larp copy sender".to_owned())
+            .name(SENDER_NAME.to_owned())
             .spawn(move || run(sender))
             .expect("the copy sender thread could not start");
         sender
@@ -84,6 +87,10 @@ pub(super) fn drain() {
     if !crate::perf_flags::opt_async_copy() {
         return;
     }
+    debug_assert!(
+        std::thread::current().name() != Some(SENDER_NAME),
+        "the copy sender waited for itself"
+    );
     let s = sender();
     let mut line = s.line.lock().unwrap_or_else(|e| e.into_inner());
     if line.pending == 0 {
