@@ -71,12 +71,19 @@ pub struct Ceiling {
 thread_local! {
     static VALUES: RefCell<Option<Values>> = const { RefCell::new(None) };
     static GUARD: RefCell<BTreeMap<(u8, u32, u32), u32>> = const { RefCell::new(BTreeMap::new()) };
+    static REFUSED: Cell<bool> = const { Cell::new(false) };
     static STATS: Cell<Option<(Stats, [Ceiling; 3])>> = const { Cell::new(None) };
 }
 
 /// Runs `f` (a translation) with `values` for the table constants it reads at fixed offsets,
 /// and gives the guard it took: every dword the translation replaced with its value.
+///
+/// A program whose results other pipelines must match bit for bit (one that writes a position
+/// or depth: a depth prepass and the main pass must agree, else geometry clips and z-fights)
+/// is refused: the caller keeps the plain translation for it ([`refused`]), so a variant can
+/// never change bits another, unchanged pipeline shares.
 pub fn with_values<R>(values: Values, f: impl FnOnce() -> R) -> (R, Vec<Guard>) {
+    REFUSED.with(|r| r.set(false));
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -97,6 +104,16 @@ pub(super) fn value(place: (u8, u32), byte: u32) -> Option<u32> {
     let v = VALUES.with(|v| v.borrow().as_ref().and_then(|v| v.dword(place, byte)))?;
     GUARD.with(|g| g.borrow_mut().insert((place.0, place.1, byte), v));
     Some(v)
+}
+
+/// Whether the last [`with_values`] translation on this thread was of a program whose shared
+/// results must stay bit-identical across pipelines, and so must not be used.
+pub fn refused() -> bool {
+    REFUSED.with(Cell::get)
+}
+
+pub(super) fn note_refused() {
+    REFUSED.with(|r| r.set(true));
 }
 
 /// Whether this thread translates with values.
