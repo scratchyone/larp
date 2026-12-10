@@ -459,10 +459,12 @@ pub const SETTINGS: &[Setting] = &[
             c("50", 50.0),
             c("60", 60.0),
             c("72", 72.0),
+            c("80", 80.0),
             c("90", 90.0),
             c("100", 100.0),
             c("120", 120.0),
             c("144", 144.0),
+            c("160", 160.0),
             c("165", 165.0),
             c("180", 180.0),
             c("240", 240.0),
@@ -703,6 +705,20 @@ pub const SETTINGS: &[Setting] = &[
 #[cfg(test)]
 mod renamed_tests {
     use super::{RENAMED_KEYS, SETTINGS, renamed_key};
+
+    #[test]
+    fn every_frame_rate_cap_has_its_multi_frame_generation_targets() {
+        let values = |key: &str| -> Vec<f64> {
+            SETTINGS.iter().find(|s| s.key == key).unwrap().choices.iter().map(|c| c.value).collect()
+        };
+        let targets = values("frame_generation_target");
+        for cap in values("frame_rate") {
+            for times in 2..=4 {
+                let shown = cap * f64::from(times);
+                assert!(targets.contains(&shown), "a cap of {cap} at {times}x ({shown}) is no frame generation target");
+            }
+        }
+    }
 
     #[test]
     fn a_renamed_key_leads_to_an_option_and_its_old_key_is_no_option() {

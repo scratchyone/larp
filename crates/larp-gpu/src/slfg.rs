@@ -781,19 +781,92 @@ fn index(frame: u64) -> u32 {
 // Reflex through Streamline, for `crate::reflex` (same frame numbers, same
 // marker kinds: SL's PCL markers are NVAPI's).
 
-/// `slReflexSetOptions`: 0 off, 1 low latency, 2 with boost. The SL result.
+/// Reflex's frame limit (`sl::ReflexOptions::frameLimitUs`), in
+/// microseconds between frames shown: 0 none. Given with every
+/// `slReflexSetOptions`, which takes it anew each call.
+static REFLEX_LIMIT_US: AtomicU32 = AtomicU32::new(0);
+
+/// The Reflex mode last given to Streamline (none before the first), under
+/// the lock every `slReflexSetOptions` of ours is made with.
+static REFLEX_GIVEN: Mutex<Option<u32>> = Mutex::new(None);
+
+/// `slReflexSetOptions`: 0 off, 1 low latency, 2 with boost, with the frame
+/// limit [`hold_reflex_limit`] last kept. The SL result.
 pub(crate) fn reflex_set(mode: u32) -> i32 {
+    let mut given = REFLEX_GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    let code = reflex_options(mode, REFLEX_LIMIT_US.load(Relaxed));
+    if code == 0 {
+        *given = Some(mode);
+    }
+    code
+}
+
+fn reflex_options(mode: u32, frame_limit_us: u32) -> i32 {
     let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else { return -1 };
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode,
-        frame_limit_us: 0,
+        frame_limit_us,
         use_markers_to_optimize: false,
         virtual_key: 0,
         id_thread: 0,
     };
     // SAFETY: filled options.
     unsafe { set(&options) }
+}
+
+/// `LARP_FG_REFLEX_LIMIT=1`: Dynamic Multi Frame Generation is given
+/// Reflex's frame limit at its target ([`dynamic_frame_limit_us`]). Off by
+/// default until measured on hardware: the limit counts frames shown, so
+/// where DLSS-G steps up its multiplier on a dip the title renders fewer
+/// frames (an output cap of 60 at 3x renders 20 a second).
+fn reflex_limit_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FG_REFLEX_LIMIT");
+        if on {
+            tracing::info!("Streamline: Reflex's frame limit holds Dynamic Multi Frame Generation at its target (LARP_FG_REFLEX_LIMIT=1)");
+        }
+        on
+    })
+}
+
+/// The frame limit Reflex is given while DLSS-G generates: with Dynamic
+/// Multi Frame Generation on, one frame shown per period of the frame rate
+/// it aims at (`target`, else the display's refresh rate where known), as
+/// Streamline's guide has it ("Dynamic MFG is designed to work with the
+/// Reflex frame rate limiter"; other limiters "may not work"). Reflex's
+/// limit counts the frames shown, generated ones among them, so it is the
+/// output's period, not the title's. 0 (no limit) otherwise: the fixed
+/// count, frame generation off, or no rate known.
+fn dynamic_frame_limit_us(dynamic_on: bool, target: f32, display_hz: u32) -> u32 {
+    if !dynamic_on {
+        return 0;
+    }
+    let fps = if target > 0.0 { target } else { display_hz as f32 };
+    if !fps.is_finite() || fps < 1.0 {
+        return 0;
+    }
+    (1_000_000.0 / f64::from(fps)).round() as u32
+}
+
+/// Keeps Reflex's frame limit at `limit` microseconds: given to Streamline
+/// at once where a Reflex mode was given already, else with the first.
+fn hold_reflex_limit(limit: u32) {
+    if REFLEX_LIMIT_US.load(Relaxed) == limit {
+        return;
+    }
+    let given = REFLEX_GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    if REFLEX_LIMIT_US.swap(limit, Relaxed) == limit {
+        return;
+    }
+    let code = (*given).map(|mode| reflex_options(mode, limit));
+    tracing::info!(
+        frame_limit_us = limit,
+        shown_fps = if limit == 0 { "-".to_owned() } else { format!("{:.1}", 1e6 / f64::from(limit)) },
+        code = code.map_or_else(|| "with the first Reflex mode".to_owned(), |c| c.to_string()),
+        "Streamline: Reflex frame limit for Dynamic Multi Frame Generation (0: none)"
+    );
 }
 
 /// `slReflexSleep` for frame `frame`.
@@ -1265,6 +1338,8 @@ fn switch(
     let dynamic = on && state.dynamic_offered && crate::dlssfg::dynamic_asked();
     let target = if dynamic { dynamic_target().to_bits() } else { 0 };
     let ui_recomp = on && ui_recomp;
+    let limit = if reflex_limit_wanted() { dynamic_frame_limit_us(dynamic, f32::from_bits(target), DISPLAY_HZ.load(Relaxed)) } else { 0 };
+    hold_reflex_limit(limit);
     if on && !state.dynamic_offered && crate::dlssfg::dynamic_asked() {
         once!(
             warn,
@@ -1562,6 +1637,39 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dynamic_mode_is_limited_at_the_period_of_its_target() {
+        // A 40 fps title at 3x and 4x: 120 and 160 shown, a rendered frame
+        // every 25 ms, the title's own interval at a cap of 40.
+        assert_eq!(dynamic_frame_limit_us(true, 120.0, 0), 8_333);
+        assert_eq!(dynamic_frame_limit_us(true, 160.0, 0), 6_250);
+        assert_eq!(dynamic_frame_limit_us(true, 160.0, 0) * 4, 25_000);
+        // 60 fps at 2x.
+        assert_eq!(dynamic_frame_limit_us(true, 120.0, 144), 8_333);
+        // No target: the display's refresh rate, where it is known.
+        assert_eq!(dynamic_frame_limit_us(true, 0.0, 144), 6_944);
+        assert_eq!(dynamic_frame_limit_us(true, 0.0, 165), 6_061);
+        assert_eq!(dynamic_frame_limit_us(true, 0.0, 0), 0);
+        // The fixed count, or frame generation off: no limit of ours.
+        assert_eq!(dynamic_frame_limit_us(false, 160.0, 144), 0);
+        assert_eq!(dynamic_frame_limit_us(false, 0.0, 0), 0);
+        assert_eq!(dynamic_frame_limit_us(true, f32::NAN, 0), 0);
+        assert_eq!(dynamic_frame_limit_us(true, -60.0, 0), 0);
+    }
+
+    #[test]
+    fn the_reflex_limit_waits_for_a_mode_and_follows_every_change() {
+        hold_reflex_limit(6_250);
+        assert_eq!(REFLEX_LIMIT_US.load(Relaxed), 6_250);
+        // Without Streamline's functions the call fails, and no mode stands given.
+        assert_eq!(reflex_set(1), -1);
+        assert_eq!(*REFLEX_GIVEN.lock().unwrap(), None);
+        hold_reflex_limit(8_333);
+        assert_eq!(REFLEX_LIMIT_US.load(Relaxed), 8_333);
+        hold_reflex_limit(0);
+        assert_eq!(REFLEX_LIMIT_US.load(Relaxed), 0);
+    }
 
     #[test]
     fn recomposition_outlasts_a_few_frames_without_the_interface() {
