@@ -54,7 +54,11 @@ pub fn round_up_to_chunk(size: u64, chunk: u64) -> Option<u64> {
     }
     let size = size.max(1);
     let remainder = size % chunk;
-    if remainder == 0 { Some(size) } else { size.checked_add(chunk - remainder) }
+    if remainder == 0 {
+        Some(size)
+    } else {
+        size.checked_add(chunk - remainder)
+    }
 }
 
 /// The chunks `len` bytes at `at` touch (one byte for `len` 0), clamped to
@@ -118,7 +122,10 @@ pub type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
 
 fn now_us() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64
 }
 
 /// A reserved buffer, bound where it is used. Its memory goes when the
@@ -188,14 +195,33 @@ impl<D: Device> SparseSet<D> {
     /// A reserved buffer of `size` bytes in chunks of `chunk` (whole tiles).
     /// `None` where the device has no sparse buffers or the creation fails:
     /// the caller makes the buffer whole, as on D3D12 below tier 1.
-    pub fn buffer(self: &Arc<Self>, class: Class, size: u64, chunk: u64, usage: BufferUsage) -> Option<Arc<Sparse<D>>> {
+    pub fn buffer(
+        self: &Arc<Self>,
+        class: Class,
+        size: u64,
+        chunk: u64,
+        usage: BufferUsage,
+    ) -> Option<Arc<Sparse<D>>> {
         let dev = self.pools.device();
         let caps = dev.caps();
-        if !caps.sparse_buffers || chunk == 0 || chunk % TILE != 0 || chunk % caps.sparse_granule.max(1) != 0 {
+        if !caps.sparse_buffers
+            || chunk == 0
+            || !chunk.is_multiple_of(TILE)
+            || !chunk.is_multiple_of(caps.sparse_granule.max(1))
+        {
             return None;
         }
         let width = round_up_to_chunk(size, chunk)?;
-        let buffer = dev.create_buffer(&BufferDesc { size: width, usage, mem: MemKind::Device }, Placement::Reserved).ok()?;
+        let buffer = dev
+            .create_buffer(
+                &BufferDesc {
+                    size: width,
+                    usage,
+                    mem: MemKind::Device,
+                },
+                Placement::Reserved,
+            )
+            .ok()?;
         let buffer = Arc::new(buffer);
         let id = {
             let mut r = self.reg();
@@ -203,7 +229,14 @@ impl<D: Device> SparseSet<D> {
             r.next += 1;
             r.buffers.insert(
                 id,
-                Entry { buffer: buffer.clone(), chunk, width, class, chunks: BTreeMap::new(), dead: false },
+                Entry {
+                    buffer: buffer.clone(),
+                    chunk,
+                    width,
+                    class,
+                    chunks: BTreeMap::new(),
+                    dead: false,
+                },
             );
             id
         };
@@ -211,17 +244,33 @@ impl<D: Device> SparseSet<D> {
             c.buffers += 1;
             c.reserved += width;
         });
-        Some(Arc::new(Sparse { set: self.clone(), id, buffer, width, chunk, class }))
+        Some(Arc::new(Sparse {
+            set: self.clone(),
+            id,
+            buffer,
+            width,
+            chunk,
+            class,
+        }))
     }
 
     /// Chunks `first..=last` of `id` count a user less; one with none gives
     /// its piece back if not bound, else stands idle from `now`.
     fn release(&self, r: &mut Registry<D>, id: u64, first: u32, last: u32) {
         let now = (self.clock)();
-        let Registry { buffers, to_map, idle, .. } = r;
-        let Some(entry) = buffers.get_mut(&id) else { return };
+        let Registry {
+            buffers,
+            to_map,
+            idle,
+            ..
+        } = r;
+        let Some(entry) = buffers.get_mut(&id) else {
+            return;
+        };
         for c in first..=last {
-            let Some(k) = entry.chunks.get_mut(&c) else { continue };
+            let Some(k) = entry.chunks.get_mut(&c) else {
+                continue;
+            };
             k.users = k.users.saturating_sub(1);
             if k.users > 0 {
                 continue;
@@ -253,14 +302,26 @@ impl<D: Device> SparseSet<D> {
         waits: &[(&D::Timeline, u64)],
     ) -> Result<Sent<D>> {
         let now = (self.clock)();
-        let mut sent = Sent { value: None, ended: Vec::new(), back: Vec::new(), maps: 0, unmaps: 0 };
+        let mut sent = Sent {
+            value: None,
+            ended: Vec::new(),
+            back: Vec::new(),
+            maps: 0,
+            unmaps: 0,
+        };
         if !self.pending.swap(false, Ordering::AcqRel) {
             return Ok(sent);
         }
         // Per buffer: (buffer, binds as (chunk index, Some(heap piece) | None)).
         type Op<'a, D> = (u32, Option<(&'a <D as Device>::Heap, u64)>);
         let mut r = self.reg();
-        let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
+        let Registry {
+            buffers,
+            to_map,
+            idle,
+            dead,
+            ..
+        } = &mut *r;
         // Unbinds first: pieces leaving go back only after this send.
         let mut unbind: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
         while let Some(&(at, id, c)) = idle.front() {
@@ -268,8 +329,14 @@ impl<D: Device> SparseSet<D> {
                 break;
             }
             idle.pop_front();
-            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else {
+                continue;
+            };
+            if !e
+                .chunks
+                .get(&c)
+                .is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at))
+            {
                 continue;
             }
             if let Some(k) = e.chunks.remove(&c) {
@@ -285,7 +352,9 @@ impl<D: Device> SparseSet<D> {
         }
         let mut ended_entries = Vec::new();
         for id in std::mem::take(dead) {
-            let Some(mut e) = buffers.remove(&id) else { continue };
+            let Some(mut e) = buffers.remove(&id) else {
+                continue;
+            };
             for (c, k) in std::mem::take(&mut e.chunks) {
                 unbind.entry(id).or_default().push(c);
                 sent.back.push(k.tiles);
@@ -305,8 +374,12 @@ impl<D: Device> SparseSet<D> {
         }
         let mut bind: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
         for (id, c) in std::mem::take(to_map) {
-            let Some(e) = buffers.get_mut(&id) else { continue };
-            let Some(k) = e.chunks.get_mut(&c) else { continue };
+            let Some(e) = buffers.get_mut(&id) else {
+                continue;
+            };
+            let Some(k) = e.chunks.get_mut(&c) else {
+                continue;
+            };
             if k.mapped {
                 continue;
             }
@@ -317,14 +390,21 @@ impl<D: Device> SparseSet<D> {
                 n.maps += 1;
             });
         }
-        self.pending.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+        self.pending.store(
+            !to_map.is_empty() || !idle.is_empty() || !dead.is_empty(),
+            Ordering::Release,
+        );
 
         let dev = self.pools.device();
         let mut prev: Option<u64> = None;
         let mut issue = |buffer: &D::Buffer, chunk: u64, ops: &[Op<'_, D>]| -> Result<()> {
             let binds: Vec<SparseBind<'_, D::Heap>> = ops
                 .iter()
-                .map(|&(c, memory)| SparseBind { offset: c as u64 * chunk, size: chunk, memory })
+                .map(|&(c, memory)| SparseBind {
+                    offset: c as u64 * chunk,
+                    size: chunk,
+                    memory,
+                })
                 .collect();
             let mut w: Vec<(&D::Timeline, u64)> = waits.to_vec();
             if let Some(p) = prev {
@@ -352,7 +432,11 @@ impl<D: Device> SparseSet<D> {
             let Some(e) = buffers.get(id) else { continue };
             let ops: Vec<Op<'_, D>> = cs
                 .iter()
-                .filter_map(|c| e.chunks.get(c).map(|k| (*c, Some((k.tiles.heap(), k.tiles.at())))))
+                .filter_map(|c| {
+                    e.chunks
+                        .get(c)
+                        .map(|k| (*c, Some((k.tiles.heap(), k.tiles.at()))))
+                })
                 .collect();
             issue(&e.buffer, e.chunk, &ops)?;
             sent.maps += ops.len();
@@ -386,7 +470,9 @@ impl<D: Device> Sparse<D> {
         let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
         let set = &self.set;
         let mut r = set.reg();
-        let Registry { buffers, to_map, .. } = &mut *r;
+        let Registry {
+            buffers, to_map, ..
+        } = &mut *r;
         let entry = buffers.get_mut(&self.id)?;
         for c in first..=last {
             if let Some(k) = entry.chunks.get_mut(&c) {
@@ -396,7 +482,15 @@ impl<D: Device> Sparse<D> {
             }
             match set.pools.tiles(Kind::Card, self.chunk) {
                 Some(tiles) => {
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                    entry.chunks.insert(
+                        c,
+                        Chunk {
+                            users: 1,
+                            tiles,
+                            mapped: false,
+                            idle_at: None,
+                        },
+                    );
                     to_map.insert((self.id, c));
                     set.count(self.class, |n| n.held += self.chunk);
                 }
@@ -412,7 +506,11 @@ impl<D: Device> Sparse<D> {
         if !r.to_map.is_empty() {
             set.pending.store(true, Ordering::Release);
         }
-        Some(Span { sparse: self.clone(), first, last })
+        Some(Span {
+            sparse: self.clone(),
+            first,
+            last,
+        })
     }
 }
 
@@ -422,7 +520,9 @@ impl<D: Device> Drop for Sparse<D> {
     fn drop(&mut self) {
         let set = &self.set;
         let mut r = set.reg();
-        let Some(entry) = r.buffers.get_mut(&self.id) else { return };
+        let Some(entry) = r.buffers.get_mut(&self.id) else {
+            return;
+        };
         let before = entry.chunks.len() as u64;
         entry.chunks.retain(|_, k| k.mapped);
         let freed = before - entry.chunks.len() as u64;
@@ -461,7 +561,11 @@ impl<D: Device> Drop for Span<D> {
 pub fn check_binds<H>(binds: &[SparseBind<'_, H>], width: u64, granule: u64) -> Result<()> {
     for b in binds {
         if b.offset % granule != 0 || b.size % granule != 0 || b.offset + b.size > width {
-            bail!("bind {:#x}+{:#x} off the {granule:#x} granule or past {width:#x}", b.offset, b.size);
+            bail!(
+                "bind {:#x}+{:#x} off the {granule:#x} granule or past {width:#x}",
+                b.offset,
+                b.size
+            );
         }
     }
     Ok(())

@@ -47,25 +47,24 @@ pub enum Kind {
 pub const KINDS: usize = 5;
 
 impl Kind {
-    pub const ALL: [Kind; KINDS] = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::TexTiles];
+    pub const ALL: [Kind; KINDS] = [
+        Kind::Card,
+        Kind::Upload,
+        Kind::ReadBack,
+        Kind::Shared,
+        Kind::TexTiles,
+    ];
 
-    /// The RHI memory and heap use of this kind.
-    ///
-    /// `Shared` is D3D12's CUSTOM / WRITE_BACK / L0 heap. The RHI has no such
-    /// `MemKind` yet (asked of HOME-3068); on Vulkan, `Readback` memory is
-    /// the same thing (HOST_VISIBLE | HOST_COHERENT | HOST_CACHED, storage
-    /// usage legal), so it stands in there. On D3D12 a READBACK heap cannot
-    /// hold unordered-access buffers, so there `Shared` is refused until the
-    /// trait has it, and the caller makes the buffer as it does today.
-    pub fn memory<D: Device>(self, dev: &D) -> Option<(MemKind, HeapUse)> {
-        Some(match self {
+    /// The RHI memory and heap use of this kind (as `heaps::take` picks
+    /// the D3D12 heap properties).
+    pub fn memory(self) -> (MemKind, HeapUse) {
+        match self {
             Kind::Card => (MemKind::Device, HeapUse::Buffers),
             Kind::Upload => (MemKind::Upload, HeapUse::Buffers),
             Kind::ReadBack => (MemKind::Readback, HeapUse::Buffers),
-            Kind::Shared if dev.backend() == "vulkan" => (MemKind::Readback, HeapUse::Buffers),
-            Kind::Shared => return None,
+            Kind::Shared => (MemKind::Shared, HeapUse::Buffers),
             Kind::TexTiles => (MemKind::Device, HeapUse::Textures),
-        })
+        }
     }
 
     /// The CPU maps this kind's buffers.
@@ -97,12 +96,18 @@ impl Free {
         if size > len {
             pieces.insert(len, size - len);
         }
-        Free { pieces, bytes: size - len }
+        Free {
+            pieces,
+            bytes: size - len,
+        }
     }
 
     /// The first free piece at least `len` long: its offset and length.
     pub fn fit(&self, len: u64) -> Option<(u64, u64)> {
-        self.pieces.iter().find(|&(_, &n)| n >= len).map(|(&at, &n)| (at, n))
+        self.pieces
+            .iter()
+            .find(|&(_, &n)| n >= len)
+            .map(|(&at, &n)| (at, n))
     }
 
     /// `len` bytes taken from the front of the free piece of `n` at `at`.
@@ -154,7 +159,10 @@ struct Pool<D: Device> {
 
 impl<D: Device> Default for Pool<D> {
     fn default() -> Self {
-        Pool { heaps: Vec::new(), refused: false }
+        Pool {
+            heaps: Vec::new(),
+            refused: false,
+        }
     }
 }
 
@@ -187,7 +195,7 @@ impl<D: Device> Pools<D> {
 
     /// Heaps of `heap` bytes (a multiple of [`STEP`]), pieces up to `most`.
     pub fn with_sizes(dev: Arc<D>, heap: u64, most: u64) -> Arc<Self> {
-        assert!(heap % STEP == 0 && most <= heap && most >= STEP);
+        assert!(heap.is_multiple_of(STEP) && most <= heap && most >= STEP);
         Arc::new(Pools {
             dev,
             heap,
@@ -231,9 +239,15 @@ impl<D: Device> Pools<D> {
                 return None;
             }
         }
-        let made = kind.memory(&*self.dev).and_then(|(mem, usage)| {
-            self.dev.create_heap(&HeapDesc { size: self.heap, mem, usage }).ok()
-        });
+        let (mem, usage) = kind.memory();
+        let made = self
+            .dev
+            .create_heap(&HeapDesc {
+                size: self.heap,
+                mem,
+                usage,
+            })
+            .ok();
         let mut pools = self.lock();
         let pool = &mut pools[kind as usize];
         let Some(heap) = made else {
@@ -242,7 +256,10 @@ impl<D: Device> Pools<D> {
         };
         self.count[2].fetch_add(1, Ordering::Relaxed);
         let heap = Arc::new(heap);
-        let entry = Heap { heap: heap.clone(), free: Free::first_taken(self.heap, len) };
+        let entry = Heap {
+            heap: heap.clone(),
+            free: Free::first_taken(self.heap, len),
+        };
         let number = match pool.heaps.iter().position(Option::is_none) {
             Some(i) => {
                 pool.heaps[i] = Some(entry);
@@ -263,11 +280,20 @@ impl<D: Device> Pools<D> {
         let released = {
             let mut pools = self.lock();
             let pool = &mut pools[kind];
-            let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
+            let Some(Some(h)) = pool.heaps.get_mut(heap) else {
+                return;
+            };
             h.free.give_back(at, len);
-            let other_empty =
-                pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(|h| h.free.empty(size)));
-            if pool.heaps[heap].as_ref().is_some_and(|h| h.free.empty(size)) && other_empty {
+            let other_empty = pool
+                .heaps
+                .iter()
+                .enumerate()
+                .any(|(i, h)| i != heap && h.as_ref().is_some_and(|h| h.free.empty(size)));
+            if pool.heaps[heap]
+                .as_ref()
+                .is_some_and(|h| h.free.empty(size))
+                && other_empty
+            {
                 pool.heaps[heap].take()
             } else {
                 None
@@ -282,26 +308,46 @@ impl<D: Device> Pools<D> {
     /// A buffer of `size` bytes placed in a heap of `kind` (`heaps::buffer`).
     /// `None` where it is too large, the kind has no heaps, or the placement
     /// fails: the caller commits the buffer, as today.
-    pub fn buffer(self: &Arc<Self>, kind: Kind, size: u64, usage: BufferUsage) -> Option<Pooled<D>> {
+    pub fn buffer(
+        self: &Arc<Self>,
+        kind: Kind,
+        size: u64,
+        usage: BufferUsage,
+    ) -> Option<Pooled<D>> {
         if kind == Kind::TexTiles {
             return None;
         }
         let len = piece_len(size, self.most)?;
-        let (mem, _) = kind.memory(&*self.dev)?;
-        let desc = BufferDesc { size: size.max(1), usage, mem };
+        let (mem, _) = kind.memory();
+        let desc = BufferDesc {
+            size: size.max(1),
+            usage,
+            mem,
+        };
         let (_, align) = self.dev.buffer_footprint(&desc);
-        if STEP % align.max(1) != 0 {
+        if !STEP.is_multiple_of(align.max(1)) {
             return None;
         }
         let (heap, number, at) = self.take(kind, len)?;
         match self.dev.create_buffer(&desc, Placement::Placed(&heap, at)) {
             Ok(buffer) => {
                 self.count[0].fetch_add(1, Ordering::Relaxed);
-                let mapped = if kind.mapped() { self.dev.mapped(&buffer) } else { None };
+                let mapped = if kind.mapped() {
+                    self.dev.mapped(&buffer)
+                } else {
+                    None
+                };
                 Some(Pooled {
                     buffer: Some(buffer),
                     mapped,
-                    piece: Piece { pools: self.clone(), heap, kind, number, at, len },
+                    piece: Piece {
+                        pools: self.clone(),
+                        heap,
+                        kind,
+                        number,
+                        at,
+                        len,
+                    },
                 })
             }
             Err(_) => {
@@ -314,11 +360,20 @@ impl<D: Device> Pools<D> {
     /// A piece of `len` bytes (whole [`STEP`]s) with no buffer in it: memory
     /// that tiles of a reserved resource are bound to (`heaps::tiles`).
     pub fn tiles(self: &Arc<Self>, kind: Kind, len: u64) -> Option<Tiles<D>> {
-        if len == 0 || len % STEP != 0 || len > self.heap {
+        if len == 0 || !len.is_multiple_of(STEP) || len > self.heap {
             return None;
         }
         let (heap, number, at) = self.take(kind, len)?;
-        Some(Tiles { piece: Piece { pools: self.clone(), heap, kind, number, at, len } })
+        Some(Tiles {
+            piece: Piece {
+                pools: self.clone(),
+                heap,
+                kind,
+                number,
+                at,
+                len,
+            },
+        })
     }
 
     pub fn counts(&self) -> Counts {
@@ -328,12 +383,22 @@ impl<D: Device> Pools<D> {
             heaps[i] = p.heaps.iter().filter(|h| h.is_some()).count() as u64;
         }
         let c = |i: usize| self.count[i].load(Ordering::Relaxed);
-        Counts { placed: c(0), given_back: c(1), heaps_made: c(2), heaps_released: c(3), heaps }
+        Counts {
+            placed: c(0),
+            given_back: c(1),
+            heaps_made: c(2),
+            heaps_released: c(3),
+            heaps,
+        }
     }
 
     /// Free bytes in each live heap of `kind`, by number.
     pub fn free_bytes(&self, kind: Kind) -> Vec<Option<u64>> {
-        self.lock()[kind as usize].heaps.iter().map(|h| h.as_ref().map(|h| h.free.bytes)).collect()
+        self.lock()[kind as usize]
+            .heaps
+            .iter()
+            .map(|h| h.as_ref().map(|h| h.free.bytes))
+            .collect()
     }
 }
 
@@ -349,7 +414,8 @@ struct Piece<D: Device> {
 
 impl<D: Device> Drop for Piece<D> {
     fn drop(&mut self) {
-        self.pools.put_back(self.kind as usize, self.number, self.at, self.len);
+        self.pools
+            .put_back(self.kind as usize, self.number, self.at, self.len);
     }
 }
 

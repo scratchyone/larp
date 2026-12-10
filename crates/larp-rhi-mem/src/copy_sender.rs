@@ -97,12 +97,28 @@ impl<D: Device> CopySender<D> {
     /// A sender on the device's copy queue (graphics where it has none),
     /// signalling `timeline`, whose value now is `start`.
     pub fn new(dev: Arc<D>, timeline: Arc<D::Timeline>, start: u64) -> Arc<Self> {
-        let queue = if dev.caps().queues[QueueKind::Copy as usize] { QueueKind::Copy } else { QueueKind::Graphics };
+        let queue = if dev.caps().queues[QueueKind::Copy as usize] {
+            QueueKind::Copy
+        } else {
+            QueueKind::Graphics
+        };
         let (tx, rx) = channel::<Job<D>>();
-        let progress = Arc::new((Mutex::new(Progress { reserved: start, submitted: start, error: None }), Condvar::new()));
+        let progress = Arc::new((
+            Mutex::new(Progress {
+                reserved: start,
+                submitted: start,
+                error: None,
+            }),
+            Condvar::new(),
+        ));
         let counts = Arc::new(Mutex::new((0, 0)));
         let thread = {
-            let (dev, timeline, progress, counts) = (dev.clone(), timeline.clone(), progress.clone(), counts.clone());
+            let (dev, timeline, progress, counts) = (
+                dev.clone(),
+                timeline.clone(),
+                progress.clone(),
+                counts.clone(),
+            );
             std::thread::Builder::new()
                 .name("larp copy sender".into())
                 .spawn(move || run(dev, queue, timeline, rx, progress, counts))
@@ -139,7 +155,11 @@ impl<D: Device> CopySender<D> {
         };
         self.counts.lock().unwrap_or_else(|e| e.into_inner()).0 += copies.len() as u64;
         if let Some(tx) = tx.as_ref() {
-            let _ = tx.send(Job { copies, value, waits });
+            let _ = tx.send(Job {
+                copies,
+                value,
+                waits,
+            });
         }
         value
     }
@@ -222,7 +242,8 @@ fn run<D: Device>(
                 l.copy_buffer(&c.src, c.src_offset, &c.dst, c.dst_offset, c.size);
             }
             l.end()?;
-            let mut waits: Vec<(&D::Timeline, u64)> = job.waits.iter().map(|(t, v)| (&**t, *v)).collect();
+            let mut waits: Vec<(&D::Timeline, u64)> =
+                job.waits.iter().map(|(t, v)| (&**t, *v)).collect();
             // Some other user's reservation may sit between ours: wait on
             // the value right before this one, whoever signals it.
             let before = job.value - 1;

@@ -13,7 +13,8 @@
 //!   reserved at hand-over, copy runs joined);
 //! - [`Memory`]: the host's buffer makers (`Host::shared_buffer`,
 //!   `shared_scratch`, `card_mapped_buffer`, upload and read-back buffers),
-//!   including the zeroing D3D12 gives committed memory for free;
+//!   including the zeroing D3D12 gives committed memory for free, and the
+//!   ReBAR / GPU_UPLOAD buffer;
 //! - [`Shadow`]: a host copy of title memory (shadow.rs's buffer: shared
 //!   memory, mapped, with its device address) and [`ReadBack`]
 //!   (copyback's mapped read of what the card wrote).
@@ -32,7 +33,11 @@ pub use pool::{Kind, Pooled, Pools};
 /// A host buffer: placed in a heap of ours or committed.
 pub enum HostBuffer<D: Device> {
     Pooled(Pooled<D>),
-    Committed { buffer: D::Buffer, mapped: Option<*mut u8>, size: u64 },
+    Committed {
+        buffer: D::Buffer,
+        mapped: Option<*mut u8>,
+        size: u64,
+    },
 }
 
 // SAFETY: as `Pooled`: the mapping lives with the buffer.
@@ -77,22 +82,31 @@ impl<D: Device> Memory<D> {
     }
 
     pub fn with_pools(pools: Arc<Pools<D>>) -> Self {
-        Memory { dev: pools.device().clone(), pools }
+        Memory {
+            dev: pools.device().clone(),
+            pools,
+        }
     }
 
-    /// The MemKind of a committed buffer of `kind` (`Shared`: see
-    /// [`Kind::memory`]; `GpuUpload` is not in the RHI yet).
     fn committed(&self, kind: Kind, size: u64, usage: BufferUsage) -> Result<HostBuffer<D>> {
-        let Some((mem, _)) = kind.memory(&*self.dev) else {
-            bail!("no {kind:?} memory on the {} backend's RHI yet", self.dev.backend());
-        };
+        let (mem, _) = kind.memory();
         let size = size.max(1);
-        let buffer = self.dev.create_buffer(&BufferDesc { size, usage, mem }, Placement::Committed)?;
-        let mapped = if kind.mapped() { self.dev.mapped(&buffer) } else { None };
+        let buffer = self
+            .dev
+            .create_buffer(&BufferDesc { size, usage, mem }, Placement::Committed)?;
+        let mapped = if kind.mapped() {
+            self.dev.mapped(&buffer)
+        } else {
+            None
+        };
         if kind.mapped() && mapped.is_none() {
             bail!("{kind:?} buffer not mapped");
         }
-        Ok(HostBuffer::Committed { buffer, mapped, size })
+        Ok(HostBuffer::Committed {
+            buffer,
+            mapped,
+            size,
+        })
     }
 
     /// `Host::shared_buffer`: system memory the CPU maps and shaders read
@@ -145,12 +159,42 @@ impl<D: Device> Memory<D> {
         }
     }
 
-    /// `Host::card_mapped_buffer(_as)`: card memory the CPU maps (ReBAR /
-    /// GPU_UPLOAD). Needs `MemKind::GpuUpload` in the RHI (asked of
-    /// HOME-3068); until then `None`, which is what the layer does today on
-    /// a host without such heaps (it falls back to upload memory).
-    pub fn card_mapped_buffer(&self, _size: u64, _uav: bool) -> Option<HostBuffer<D>> {
-        None
+    /// `Host::card_mapped_buffer(_as)`: card memory the CPU maps
+    /// (write-combined: write it, never read it) and shaders read, and with
+    /// `uav` also write. `None` where the device has no such memory
+    /// ([`larp_rhi::Caps::gpu_upload`]); the layer then uses upload memory,
+    /// as on D3D12 without GPU_UPLOAD (the NVAPI CVV path is D3D12-only).
+    /// Committed, as today's.
+    pub fn card_mapped_buffer(&self, size: u64, uav: bool) -> Option<HostBuffer<D>> {
+        if !self.dev.caps().gpu_upload {
+            return None;
+        }
+        let mut usage = BufferUsage::COPY_SRC
+            | BufferUsage::COPY_DST
+            | BufferUsage::VERTEX
+            | BufferUsage::INDEX
+            | BufferUsage::UNIFORM;
+        if uav {
+            usage |= BufferUsage::STORAGE;
+        }
+        let size = size.max(1);
+        let buffer = self
+            .dev
+            .create_buffer(
+                &BufferDesc {
+                    size,
+                    usage,
+                    mem: MemKind::GpuUpload,
+                },
+                Placement::Committed,
+            )
+            .ok()?;
+        let mapped = Some(self.dev.mapped(&buffer)?);
+        Some(HostBuffer::Committed {
+            buffer,
+            mapped,
+            size,
+        })
     }
 }
 
@@ -167,13 +211,21 @@ impl<D: Device> Shadow<D> {
     pub fn new(mem: &Memory<D>, title_address: u64, size: u64) -> Result<Self> {
         let buffer = mem.shared_buffer(size)?;
         let gpu = mem.dev.device_address(buffer.buffer());
-        Ok(Shadow { buffer, title_address, size, gpu })
+        Ok(Shadow {
+            buffer,
+            title_address,
+            size,
+            gpu,
+        })
     }
 
     /// Brings `bytes` of title memory at `title_address + at` into the copy
     /// (the CPU side of a shadow refresh).
     pub fn write(&self, at: u64, bytes: &[u8]) {
-        assert!(at + bytes.len() as u64 <= self.size, "shadow write past its end");
+        assert!(
+            at + bytes.len() as u64 <= self.size,
+            "shadow write past its end"
+        );
         let p = self.buffer.mapped().expect("shadows are mapped");
         // SAFETY: inside the mapping (checked above).
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(at as usize), bytes.len()) };
@@ -181,7 +233,10 @@ impl<D: Device> Shadow<D> {
 
     /// What the card wrote into the copy (shadow write-back to title memory).
     pub fn read(&self, at: u64, out: &mut [u8]) {
-        assert!(at + out.len() as u64 <= self.size, "shadow read past its end");
+        assert!(
+            at + out.len() as u64 <= self.size,
+            "shadow read past its end"
+        );
         let p = self.buffer.mapped().expect("shadows are mapped");
         // SAFETY: inside the mapping (checked above).
         unsafe { std::ptr::copy_nonoverlapping(p.add(at as usize), out.as_mut_ptr(), out.len()) };
@@ -189,7 +244,8 @@ impl<D: Device> Shadow<D> {
 
     /// GPU address of title address `va` (inside the copy).
     pub fn address_of(&self, va: u64) -> Option<u64> {
-        (va >= self.title_address && va < self.title_address + self.size).then(|| self.gpu + (va - self.title_address))
+        (va >= self.title_address && va < self.title_address + self.size)
+            .then(|| self.gpu + (va - self.title_address))
     }
 }
 
@@ -213,16 +269,5 @@ impl<D: Device> ReadBack<D> {
         // SAFETY: a live mapping of `size` bytes the card no longer writes.
         unsafe { std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), out.len()) };
         Some(out)
-    }
-}
-
-/// `MemKind` a D3D12 heap type of today's code corresponds to, for the port
-/// table in `handoffs/vulkan/P5-memory.md`.
-pub fn mem_kind_of(kind: Kind) -> Option<MemKind> {
-    match kind {
-        Kind::Card | Kind::TexTiles => Some(MemKind::Device),
-        Kind::Upload => Some(MemKind::Upload),
-        Kind::ReadBack => Some(MemKind::Readback),
-        Kind::Shared => None,
     }
 }
