@@ -98,6 +98,25 @@ fn lane_source(i: &ir::Inst) -> bool {
         || n.contains("_rtn_")
 }
 
+/// The VGPRs a VALU instruction reads only as its destination's old value (lanes out of
+/// EXEC keep it): written, and in no source operand. Other instructions: none.
+fn old_reads(i: &ir::Inst) -> Vec<Reg> {
+    let Fields::Valu(v) = &i.fields else { return Vec::new() };
+    let n = i.name();
+    if n.contains("mac") || n.contains("dot2c") || n.contains("writelane") || n.contains("movrel") || n.contains("swaprel") || v.dpp.is_some() || v.sdwa.is_some_and(|x| x.dst_unused == 2) || (v.opsel & 8 != 0) {
+        return Vec::new();
+    }
+    let mut src = Vec::new();
+    for o in &v.src {
+        if let Operand::Vector { reg, dwords } = o {
+            for k in 0..*dwords {
+                src.push(Reg::V(reg.wrapping_add(k)));
+            }
+        }
+    }
+    i.writes.iter().map(|w| w.0).filter(|r| matches!(r, Reg::V(_)) && !src.contains(r)).collect()
+}
+
 fn mask_salu(n: &str) -> bool {
     ["s_and_", "s_or_", "s_xor_", "s_andn2_", "s_orn2_", "s_nand_", "s_nor_", "s_xnor_", "s_not_", "s_mov_", "s_cmov_", "s_cselect_", "s_wqm_", "s_andn1_", "s_orn1_"]
         .iter()
@@ -171,8 +190,8 @@ impl<'a> Ana<'a> {
     /// does not (every lane is written).
     fn data_reads<'b>(&self, i: &'b ir::Inst) -> impl Iterator<Item = &'b (Reg, Value)> + 'b {
         let full = self.ignore_old || self.full_exec(i);
-        let writes: Vec<Reg> = i.writes.iter().map(|w| w.0).collect();
-        i.reads.iter().filter(move |(r, _)| !(full && matches!(r, Reg::V(_)) && writes.contains(r)))
+        let old = if full { old_reads(i) } else { Vec::new() };
+        i.reads.iter().filter(move |r| !old.contains(&r.0))
     }
 
     fn uniformity(&mut self, nonconst_sgprs: &HashSet<Value>) -> HashMap<Value, bool> {
@@ -265,11 +284,11 @@ impl<'a> Ana<'a> {
                             Reg::V(_) => {
                                 // Uniform in the lanes that run it: EXEC and the old value
                                 // of the destination (kept in the other lanes) left out.
-                                let wr: Vec<Reg> = i.writes.iter().map(|w| w.0).collect();
+                                let old = old_reads(i);
                                 let active = i
                                     .reads
                                     .iter()
-                                    .filter(|x| !is_exec(x.0) && !(matches!(x.0, Reg::V(_)) && wr.contains(&x.0)))
+                                    .filter(|x| !is_exec(x.0) && !old.contains(&x.0))
                                     .map(|x| self.get(&x.1))
                                     .max()
                                     .unwrap_or(U::Uni);
