@@ -1545,6 +1545,7 @@ pub(crate) fn flush_soon() {
 /// entries were written since the last time, the writer appends to the
 /// list and says the counts.
 pub(crate) fn save_soon() {
+    super::library::apply_deferred_stores();
     super::library::recycle_soon(false);
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);

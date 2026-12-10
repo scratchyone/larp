@@ -1675,3 +1675,165 @@ fn native_library_holds_a_let_go_pso_until_it_is_recycled() {
     );
     assert!(again.is_some());
 }
+
+#[test]
+fn flush_quiet_window_parses_and_waits_for_no_submission() {
+    assert_eq!(parse_flush_quiet_ms(None), DEFAULT_FLUSH_QUIET_MS);
+    assert_eq!(parse_flush_quiet_ms(Some("junk")), DEFAULT_FLUSH_QUIET_MS);
+    assert_eq!(parse_flush_quiet_ms(Some("0")), 0);
+    assert_eq!(parse_flush_quiet_ms(Some(" 250 ")), 250);
+    assert_eq!(parse_flush_quiet_ms(Some("999999999")), 60_000);
+
+    // No submission yet (boot, preload): quiet.
+    assert!(quiet_at(10, 0, DEFAULT_FLUSH_QUIET_MS));
+    // Gameplay submitting every frame: never quiet.
+    assert!(!quiet_at(100_000, 100_000 - 16, DEFAULT_FLUSH_QUIET_MS));
+    assert!(!quiet_at(100_000, 100_000 - (DEFAULT_FLUSH_QUIET_MS - 1), DEFAULT_FLUSH_QUIET_MS));
+    // The title stopped submitting long enough (load, pause, alt-tab, minimize).
+    assert!(quiet_at(100_000, 100_000 - DEFAULT_FLUSH_QUIET_MS, DEFAULT_FLUSH_QUIET_MS));
+    // 0 restores flushing whenever asked.
+    assert!(quiet_at(100_000, 100_000, 0));
+    // A clock read just before the submission was noted never wraps into "quiet".
+    assert!(!quiet_at(99_999, 100_000, DEFAULT_FLUSH_QUIET_MS));
+}
+
+#[test]
+fn flush_during_gameplay_is_deferred_and_leaves_everything_asked() {
+    let scratch = Scratch::new("quiet-defer");
+    let domain = Domain::new("graphics", GRAPHICS_FILE, Some(scratch.0.clone()), true, Some(None));
+    domain.record_stored([0x11; 16]);
+    domain.recycle_asked.store(true, Ordering::Release);
+    let stores_before = domain.dirty_stores.load(Ordering::Acquire);
+
+    let asked = AtomicUsize::new(0);
+    let outcome = domain.flush_when(|| {
+        asked.fetch_add(1, Ordering::Relaxed);
+        false
+    });
+    assert_eq!(outcome, FlushOutcome::Deferred);
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+    // Nothing was taken: the flush and the recycle stay asked for the next quiet window.
+    assert!(domain.is_dirty());
+    assert!(domain.recycle_asked.load(Ordering::Acquire));
+    assert_eq!(domain.dirty_stores.load(Ordering::Acquire), stores_before);
+    assert!(!scratch.0.join(GRAPHICS_FILE).exists());
+    // The library is never taken exclusively while deferring.
+    assert!(domain.serialize_gate.try_write().is_ok());
+
+    // Nothing to do: never asks about gameplay at all.
+    let idle = Domain::new("compute", COMPUTE_FILE, Some(scratch.0.clone()), false, Some(None));
+    assert_eq!(idle.flush_when(|| panic!("an idle library never waits for quiet")), FlushOutcome::Done);
+}
+
+/// A pipeline state of no device: a [`Sentinel`] seen through
+/// `ID3D12PipelineState` (only its `IUnknown` part is ever called here).
+fn sentinel_pso() -> (ID3D12PipelineState, Arc<std::sync::atomic::AtomicBool>) {
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sentinel = Box::into_raw(Box::new(Sentinel {
+        methods: &SENTINEL_METHODS,
+        refs: AtomicUsize::new(1),
+        gone: Arc::clone(&gone),
+    }));
+    // SAFETY: a COM object of ours that owns the reference it was made with;
+    // nothing here calls past its `IUnknown` methods.
+    (unsafe { ID3D12PipelineState::from_raw(sentinel.cast()) }, gone)
+}
+
+#[test]
+fn store_never_waits_for_a_flush_holding_the_library() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let domain = Arc::new(Domain::new("graphics", GRAPHICS_FILE, None, true, Some(None)));
+    let (pso, gone) = sentinel_pso();
+    let id = [0x5A; 16];
+    let name_w = hex_utf16(&id);
+
+    // A flush holds the library exclusively (`Serialize()`, a recycle's remake).
+    let gate = domain.serialize_gate.write().unwrap();
+
+    // The title's thread just made a pipeline for its draw and stores it:
+    // it must come back at once, not after the flush.
+    let (tx, rx) = mpsc::channel();
+    let d = Arc::clone(&domain);
+    let worker_pso = pso.clone();
+    let worker = std::thread::spawn(move || {
+        let began = std::time::Instant::now();
+        store_pipeline(&id, &name_w, &worker_pso, &d, Some([0x77; 16]));
+        tx.send(began.elapsed()).unwrap();
+    });
+    let took = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("store_pipeline blocked behind a flush holding serialize_gate");
+    worker.join().unwrap();
+    assert!(took < Duration::from_millis(500), "store waited {took:?} for the flush");
+    assert_eq!(domain.deferred_len(), 1, "the store is deferred, not dropped");
+    assert!(domain.has_deferred.load(Ordering::Acquire));
+
+    // While the flush still holds the library, a drain does not wait either.
+    domain.apply_deferred_stores();
+    assert_eq!(domain.deferred_len(), 1);
+
+    // The flush lets go: the deferred store is made (here: no live library,
+    // so it is let go) and its reference released.
+    drop(gate);
+    domain.apply_deferred_stores();
+    assert_eq!(domain.deferred_len(), 0);
+    assert!(!domain.has_deferred.load(Ordering::Acquire));
+    drop(pso);
+    assert!(gone.load(Ordering::Acquire), "the deferred store held its PSO no longer than needed");
+}
+
+#[test]
+fn many_stores_and_loads_race_a_held_library_without_blocking() {
+    use std::sync::Barrier;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const THREADS: usize = 8;
+    const PER: usize = 64;
+    let domain = Arc::new(Domain::new("graphics", GRAPHICS_FILE, None, true, Some(None)));
+    let (pso, _gone) = sentinel_pso();
+    let stored_id = [0x01; 16];
+    domain.record_stored(stored_id);
+
+    let gate = domain.serialize_gate.write().unwrap();
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let (tx, rx) = mpsc::channel();
+    for t in 0..THREADS {
+        let d = Arc::clone(&domain);
+        let b = Arc::clone(&barrier);
+        let tx = tx.clone();
+        let p = pso.clone();
+        std::thread::spawn(move || {
+            b.wait();
+            for i in 0..PER {
+                let mut id = [0u8; 16];
+                id[0] = (i % 4) as u8;
+                id[1] = t as u8;
+                id[2] = i as u8;
+                store_pipeline(&id, &hex_utf16(&id), &p, &d, None);
+                let hit = try_load_existing_in_domain(
+                    &d,
+                    &stored_id,
+                    "01010101010101010101010101010101",
+                    || Some(()),
+                    || None,
+                    || Found::Absent,
+                    |_| None,
+                );
+                assert!(hit.is_some());
+            }
+            tx.send(()).unwrap();
+        });
+    }
+    drop(tx);
+    for _ in 0..THREADS {
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("a lookup or store blocked behind a flush holding the library");
+    }
+    assert_eq!(domain.deferred_len(), THREADS * PER);
+    drop(gate);
+    domain.apply_deferred_stores();
+    assert_eq!(domain.deferred_len(), 0);
+}
