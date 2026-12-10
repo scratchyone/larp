@@ -583,9 +583,42 @@ impl Sink for DumpSink<'_> {
             let base = self.folder.join(Self::name(key));
             std::fs::write(base.with_extension("bin"), bytes)?;
             std::fs::write(base.with_extension("meta"), meta)?;
+            if let Some(json) = dump_json(key, meta, bytes) {
+                std::fs::write(base.with_extension("json"), json)?;
+            }
         }
         self.inner.put(key, meta, bytes)
     }
+}
+
+/// The sidecar HOME-3061's reader takes beside a dumped texture
+/// subresource: DXGI format number, the subresource's width and height,
+/// `row_pitch` (the bytes are packed rows, so the row's bytes), and the
+/// piece's names. No colour space: the layer does not know what a title
+/// target holds (the reader assumes, or is told). `None` for pieces that
+/// are not texture bytes.
+pub fn dump_json(key: &Key, meta: &[u8], bytes: &[u8]) -> Option<String> {
+    let Ok(Meta::Texture(t)) = Meta::decode(meta) else { return None };
+    if bytes.is_empty() {
+        return None;
+    }
+    let mips = t.host[4].max(1);
+    let mip = u64::from(key.sub) % mips;
+    let width = (t.host[1] >> mip).max(1);
+    let height = (t.host[2] >> mip).max(1);
+    Some(format!(
+        "{{\"format\": {}, \"width\": {width}, \"height\": {height}, \"row_pitch\": {}, \"rows\": {}, \"depth\": {}, \"kind\": \"{}\", \"resource\": \"{:#x}\", \"variant\": \"{:016x}\", \"subresource\": {}, \"layout\": {}, \"blake3\": \"{}\"}}\n",
+        t.host[5],
+        t.row_bytes,
+        t.rows,
+        t.depth,
+        kind::name(key.kind),
+        key.address,
+        key.variant,
+        key.sub,
+        t.layout,
+        hex(blake3::hash(bytes).as_bytes())
+    ))
 }
 
 /// The capture's `card/` file: records in the order they were put, each a
@@ -866,6 +899,11 @@ mod tests {
             ]
         );
         assert_eq!(std::fs::read(dir.join("texture-10-2-0000000000000005.bin")).unwrap(), b"abc");
+        let tm = TextureMeta { host: [3, 1920, 1080, 1, 4, 10, 1, 4], row_bytes: 3840, rows: 540, depth: 1, layout: 6, ..Default::default() };
+        let json = dump_json(&key(kind::TEXTURE, 0x20, 5, 1), &Meta::Texture(tm).encode(), b"x").unwrap();
+        assert!(json.starts_with("{\"format\": 10, \"width\": 960, \"height\": 540, \"row_pitch\": 3840,"), "{json}");
+        assert!(json.contains("\"subresource\": 5"));
+        assert!(dump_json(&key(kind::BUFFER, 0, 0, 0), b"", b"x").is_none());
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(parse_wanted("nothing:1").is_err());
         assert_eq!(parse_wanted("*").unwrap(), vec![Wanted { kind: None, address: None }]);
