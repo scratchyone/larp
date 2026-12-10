@@ -15,6 +15,167 @@ impl Module {
         self.insts.iter().any(|i| self.dx_name(&i.op).is_some_and(|n| n.starts_with(prefix)))
     }
 
+    /// The table constant dwords (root CBV register, byte) a value specialisation must leave
+    /// as loads: those an operand of an operation the card does not round exactly (a
+    /// transcendental, a division, min/max, a multiply-add, a dot product) is made of alone.
+    /// Specialised, such an operand is a literal the driver may fold on the CPU, to other bits
+    /// than the card gives the unspecialised program.
+    pub(crate) fn spec_unsafe(&self) -> Vec<(u32, u32)> {
+        let reached = self.reached();
+        let n = self.insts.len();
+        let mut known = vec![false; n];
+        let is_known = |known: &[bool], v: V| match v {
+            V::Const(_) => true,
+            V::Inst(i) => known[i as usize],
+            _ => false,
+        };
+        let order: Vec<u32> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(b, _)| reached[*b])
+            .flat_map(|(_, blk)| blk.phis.iter().chain(&blk.body).copied())
+            .collect();
+        let seed = |m: &Self, i: u32| -> Option<u32> {
+            let Op::Call(_, args) = &m.insts[i as usize].op else { return None };
+            let name = m.dx_name(&m.insts[i as usize].op)?;
+            if !name.starts_with("dx.op.cbufferLoadLegacy") {
+                return None;
+            }
+            let (slot, class) = m.root_binding(*args.get(1)?)?;
+            (class == 2 && slot >= i64::from(SLOT_TABLE_CBVS)).then(|| (slot - i64::from(SLOT_TABLE_CBVS)) as u32)
+        };
+        loop {
+            let mut changed = false;
+            for &i in &order {
+                if known[i as usize] {
+                    continue;
+                }
+                let k = match &self.insts[i as usize].op {
+                    Op::Call(f, args) => {
+                        if seed(self, i).is_some() {
+                            true
+                        } else {
+                            let name = self.funcs.get(*f as usize).map_or("", |f| f.name.as_str());
+                            self.funcs.get(*f as usize).is_some_and(|f| f.attr == Some(Attr::ReadNone))
+                                && name.starts_with("dx.op.")
+                                && !name.starts_with("dx.op.createHandle")
+                                && !name.starts_with("dx.op.annotateHandle")
+                                && !name.contains("threadId")
+                                && !name.contains("groupId")
+                                && !name.contains("loadInput")
+                                && !name.contains("eriv")
+                                && !name.contains("Wave")
+                                && !name.contains("Quad")
+                                && args.iter().skip(1).all(|&a| is_known(&known, a))
+                        }
+                    }
+                    Op::Bin(_, a, b) | Op::Cmp(_, a, b) => is_known(&known, *a) && is_known(&known, *b),
+                    Op::Cast(_, a) | Op::Extract(a, _) => is_known(&known, *a),
+                    Op::Select(a, b, d) => [*a, *b, *d].iter().all(|&x| is_known(&known, x)),
+                    Op::Phi(inc) => !inc.is_empty() && inc.iter().all(|&(v, _)| is_known(&known, v)),
+                    _ => false,
+                };
+                if k {
+                    known[i as usize] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Operands of inexact operations that are known (and not already constants).
+        let mut roots: Vec<u32> = Vec::new();
+        for &i in &order {
+            let inst = &self.insts[i as usize];
+            let operands: Vec<V> = match &inst.op {
+                Op::Bin(b, a, c) if self.is_float_ty(inst.ty) && matches!(b, super::Bin::UDiv | super::Bin::SDiv | super::Bin::URem) => vec![*a, *c],
+                Op::Call(_, args) => {
+                    let Some(name) = self.dx_name(&inst.op) else { continue };
+                    let code = match args.first() {
+                        Some(V::Const(c)) => match self.consts.get(*c as usize) {
+                            Some((_, Const::Int(x))) => *x,
+                            _ => -1,
+                        },
+                        _ => -1,
+                    };
+                    let inexact = (name.starts_with("dx.op.unary.f") && matches!(code, 12..=25))
+                        || (name.starts_with("dx.op.binary.f") && matches!(code, 35 | 36))
+                        || (name.starts_with("dx.op.tertiary.f") && matches!(code, 46 | 47))
+                        || name.starts_with("dx.op.dot");
+                    if !inexact {
+                        continue;
+                    }
+                    args.iter().skip(1).copied().collect()
+                }
+                _ => continue,
+            };
+            for v in operands {
+                if let V::Inst(j) = v
+                    && known[j as usize]
+                {
+                    roots.push(j);
+                }
+            }
+        }
+        // Back to the seeds' dwords they are made of.
+        let mut seen = vec![false; n];
+        let mut out = Vec::new();
+        while let Some(i) = roots.pop() {
+            if std::mem::replace(&mut seen[i as usize], true) {
+                continue;
+            }
+            let inst = &self.insts[i as usize];
+            if let Op::Extract(V::Inst(c), col) = inst.op
+                && let Some(reg) = seed(self, c)
+                && let Op::Call(_, args) = &self.insts[c as usize].op
+                && let Some(V::Const(r)) = args.get(2)
+                && let Some((_, Const::Int(row))) = self.consts.get(*r as usize)
+            {
+                out.push((reg, (*row as u32) * 16 + col * 4));
+                continue;
+            }
+            if let Some(reg) = seed(self, i) {
+                // The whole row, read some other way.
+                if let Op::Call(_, args) = &inst.op
+                    && let Some(V::Const(r)) = args.get(2)
+                    && let Some((_, Const::Int(row))) = self.consts.get(*r as usize)
+                {
+                    for col in 0..4 {
+                        out.push((reg, (*row as u32) * 16 + col * 4));
+                    }
+                }
+                continue;
+            }
+            let mut push = |v: V| {
+                if let V::Inst(j) = v
+                    && known[j as usize]
+                {
+                    roots.push(j);
+                }
+            };
+            match &inst.op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+                    push(*a);
+                    push(*b);
+                }
+                Op::Cast(_, a) | Op::Extract(a, _) => push(*a),
+                Op::Select(a, b, d) => {
+                    push(*a);
+                    push(*b);
+                    push(*d);
+                }
+                Op::Phi(inc) => inc.iter().for_each(|&(v, _)| push(v)),
+                Op::Call(_, args) => args.iter().skip(1).for_each(|&a| push(a)),
+                _ => {}
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Counts of the reached code.
     pub(crate) fn spec_stats(&self) -> Stats {
         let reached = self.reached();

@@ -984,10 +984,15 @@ impl Shader {
             self.m.optimise(passes);
             #[cfg(test)]
             super::spec::observe(&self.m);
-            super::spec::note_stats(
-                self.m.spec_stats(),
-                [self.m.spec_ceiling(1), self.m.spec_ceiling(7), self.m.spec_ceiling(15)],
-            );
+            if super::spec::counting_on() {
+                super::spec::note_stats(
+                    self.m.spec_stats(),
+                    [self.m.spec_ceiling(1), self.m.spec_ceiling(7), self.m.spec_ceiling(15)],
+                );
+                if !super::spec::on() {
+                    super::spec::note_unsafe(self.m.spec_unsafe());
+                }
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

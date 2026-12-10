@@ -79,15 +79,21 @@ fn spec_differential() {
         let _ = spec::observed();
         let trial = |passes: u64, kind: u32, s0: u64| -> Option<(Vec<u64>, usize, usize, [u32; 4])> {
             let mut s = s0;
-            let plain = super::with_shader_opt(passes, || super::translate(raw)).ok()?;
+            let plain = spec::counting(|| super::with_shader_opt(passes, || super::translate(raw))).ok()?;
             let pm = spec::observed()?;
+            let exclude = spec::unsafe_dwords(&plain.table_cbvs);
             let ps = spec::last_stats().map(|x| x.0).unwrap_or_default();
             let mut views: HashMap<(u8, u32), Vec<u8>> = HashMap::new();
             for &(slot, dword) in &plain.table_cbvs {
                 views.entry((slot, dword / 8)).or_insert_with(|| view_bytes(kind, 4096, &mut s));
             }
-            let values = Values { views: views.clone(), fill: None };
-            let (variant, guard) = spec::with_values(values, || super::with_shader_opt(passes, || super::translate(raw)));
+            let values = Values { views: views.clone(), fill: None, exclude };
+            let (variant, guard) = spec::counting(|| {
+                spec::with_values(values, || super::with_shader_opt(passes, || super::translate(raw)))
+            });
+            if spec::refused() {
+                return Some((Vec::new(), 0, 0, [0; 4]));
+            }
             let variant = variant.ok()?;
             let vm = spec::observed()?;
             let vs = spec::last_stats().map(|x| x.0).unwrap_or_default();

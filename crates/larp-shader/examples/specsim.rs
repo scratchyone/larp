@@ -45,11 +45,18 @@ fn setup() {
 }
 
 fn counted(c: &[u8]) -> Result<(String, usize, spec::Stats, [spec::Ceiling; 3]), String> {
+    counted_cbvs(c).map(|x| x.0)
+}
+
+/// [`counted`], and the translation's table constant views (root CBVs).
+#[allow(clippy::type_complexity)]
+fn counted_cbvs(c: &[u8]) -> Result<((String, usize, spec::Stats, [spec::Ceiling; 3]), Vec<(u8, u32)>), String> {
     let _ = spec::last_stats();
-    let r = std::panic::catch_unwind(|| larp_shader::emit::translate(c)).map_err(|_| "panic".to_owned())?;
+    let r = spec::counting(|| std::panic::catch_unwind(|| larp_shader::emit::translate(c)))
+        .map_err(|_| "panic".to_owned())?;
     let h = r.map_err(|e| e.to_string().replace([',', '\n'], ";"))?;
     let (s, k) = spec::last_stats().ok_or("no stats")?;
-    Ok((format!("{:?}", h.stage), h.dxil.len(), s, k))
+    Ok(((format!("{:?}", h.stage), h.dxil.len(), s, k), h.table_cbvs.clone()))
 }
 
 fn row(s: &spec::Stats) -> String {
@@ -115,10 +122,10 @@ fn main() {
                 if want.as_ref().is_some_and(|w| !w.contains(&h)) {
                     return None;
                 }
-                let base = counted(c);
-                let line = match base {
+                let base = counted_cbvs(c);
+                let line = match base.map(|(b, cbvs)| (b, cbvs)) {
                     Err(e) => format!("{i},{h},ERR {e}"),
-                    Ok((stage, _, s, ks)) => {
+                    Ok(((stage, _, s, ks), cbvs)) => {
                         let mut l = format!("{i},{h},{stage},{}", row(&s));
                         for k in ks {
                             l += &format!(
@@ -127,7 +134,7 @@ fn main() {
                             );
                         }
                         if zeros {
-                            let v = Values { fill: Some(0), ..Values::default() };
+                            let v = Values { fill: Some(0), exclude: spec::unsafe_dwords(&cbvs), ..Values::default() };
                             let (r, g) = spec::with_values(v, || counted(c));
                             match r {
                                 Ok((_, _, z, _)) => l += &format!(",{},{}", row(&z), g.len()),
@@ -169,8 +176,11 @@ fn main() {
                 let name = p.file_stem()?.to_string_lossy().into_owned();
                 let h = name.split('.').next()?.to_owned();
                 let c = *by_hash.get(&h)?;
-                let v = read_vals(&std::fs::read(p).ok()?);
-                let base = counted(c);
+                let mut v = read_vals(&std::fs::read(p).ok()?);
+                let base = counted_cbvs(c).map(|(b, cbvs)| {
+                    v.exclude = spec::unsafe_dwords(&cbvs);
+                    b
+                });
                 let (spec, guard) = spec::with_values(v, || counted(c));
                 let spec = if spec::refused() { counted(c) } else { spec };
                 let guard = if spec::refused() { Vec::new() } else { guard };

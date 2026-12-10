@@ -19,10 +19,15 @@ pub struct Values {
     pub views: HashMap<(u8, u32), Vec<u8>>,
     /// The byte every place not in `views` holds (a mechanism check, not real values).
     pub fill: Option<u8>,
+    /// Dwords (slot, entry, byte) left as loads: those [`unsafe_dwords`] names.
+    pub exclude: std::collections::HashSet<(u8, u32, u32)>,
 }
 
 impl Values {
     fn dword(&self, place: (u8, u32), byte: u32) -> Option<u32> {
+        if self.exclude.contains(&(place.0, place.1 / 8, byte)) {
+            return None;
+        }
         let Some(b) = self.views.get(&(place.0, place.1 / 8)) else {
             return self.fill.map(|f| u32::from_le_bytes([f; 4]));
         };
@@ -72,6 +77,8 @@ thread_local! {
     static VALUES: RefCell<Option<Values>> = const { RefCell::new(None) };
     static GUARD: RefCell<BTreeMap<(u8, u32, u32), u32>> = const { RefCell::new(BTreeMap::new()) };
     static REFUSED: Cell<bool> = const { Cell::new(false) };
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static UNSAFE: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
     static STATS: Cell<Option<(Stats, [Ceiling; 3])>> = const { Cell::new(None) };
 }
 
@@ -127,6 +134,36 @@ pub fn guard(guard: &[Guard], views: &HashMap<(u8, u32), Vec<u8>>) -> bool {
     guard.iter().all(|&(s, e, b, v)| {
         views.get(&(s, e / 8)).and_then(|x| x.get(b as usize..b as usize + 4)).map(|w| u32::from_le_bytes(w.try_into().unwrap()))
             == Some(v)
+    })
+}
+
+/// Runs `f` (translations) with the counts, ceilings and unsafe dwords of each module kept
+/// ([`last_stats`], [`unsafe_dwords`]); off otherwise, so the game's translations pay nothing.
+pub fn counting<R>(f: impl FnOnce() -> R) -> R {
+    let was = COUNTING.with(|c| c.replace(true));
+    let r = f();
+    COUNTING.with(|c| c.set(was));
+    r
+}
+
+pub(super) fn counting_on() -> bool {
+    COUNTING.with(Cell::get)
+}
+
+pub(super) fn note_unsafe(u: Vec<(u32, u32)>) {
+    UNSAFE.with(|x| *x.borrow_mut() = u);
+}
+
+/// The table constant dwords of the last plain translation (with root CBVs) that a value
+/// specialisation must leave as loads, as (slot, entry, byte) from its `table_cbvs`: those an
+/// operand of an operation the card does not round exactly is made of alone, which a driver
+/// could fold on the CPU to other bits than the card computes.
+pub fn unsafe_dwords(table_cbvs: &[(u8, u32)]) -> std::collections::HashSet<(u8, u32, u32)> {
+    UNSAFE.with(|x| {
+        x.borrow()
+            .iter()
+            .filter_map(|&(reg, byte)| table_cbvs.get(reg as usize).map(|&(slot, dword)| (slot, dword / 8, byte)))
+            .collect()
     })
 }
 
