@@ -65,6 +65,8 @@ pub struct Stats {
     pub ignored_mode_writes: usize,
     /// Typed buffer accesses (format decoded at run time).
     pub typed_accesses: usize,
+    /// Of those, the ones whose format is known when translated (lowered for it alone).
+    pub typed_static: usize,
     /// Image instructions (descriptor arrays indexed by heap slot).
     pub image_ops: usize,
     /// Instructions lowered approximately (`v_div_scale`/`v_div_fixup` as one

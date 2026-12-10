@@ -38,6 +38,10 @@ pub mod op {
     pub const CONSTANT_COMPOSITE: u16 = 44;
     pub const FUNCTION: u16 = 54;
     pub const FUNCTION_END: u16 = 56;
+    pub const FUNCTION_PARAMETER: u16 = 55;
+    pub const FUNCTION_CALL: u16 = 57;
+    pub const RETURN_VALUE: u16 = 254;
+    pub const VECTOR_EXTRACT_DYNAMIC: u16 = 77;
     pub const VARIABLE: u16 = 59;
     pub const LOAD: u16 = 61;
     pub const STORE: u16 = 62;

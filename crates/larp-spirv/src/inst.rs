@@ -2251,9 +2251,17 @@ impl Emit<'_> {
         let raw = self.cmp(op::I_EQUAL, stride, z);
         if typed {
             let d3 = s(self, 3)?;
-            let fmt = match format {
-                Some(f) => self.c_u32(u32::from(*f)),
-                None => self.field(d3, 12, 7),
+            // The descriptor's dword 3 when scalar moves made it of constants.
+            let d3_known = match rsrc {
+                Operand::Scalar { code, .. } => inst
+                    .read(Reg::S(code + 3))
+                    .and_then(|v| self.constants.get(&v).copied()),
+                _ => None,
+            };
+            let fmt = match (format, d3_known) {
+                (Some(f), _) => super::typed::Fmt::Known(u32::from(*f)),
+                (None, Some(d3)) => super::typed::Fmt::Known((d3 >> 12) & 0x7F),
+                (None, None) => super::typed::Fmt::Run(self.field(d3, 12, 7)),
             };
             let dst_sel = self.field(d3, 0, 12);
             let n = match name.rsplit('_').next() {

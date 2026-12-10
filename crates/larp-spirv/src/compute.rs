@@ -292,6 +292,11 @@ pub(super) struct Emit<'a> {
     phi_values: HashSet<Value>,
     /// The buffer-format table, once a typed access needs it.
     format_table: Option<Id>,
+    /// The shared typed-buffer decoder and encoder, once needed.
+    unpack_fn: Option<Id>,
+    pack_fn: Option<Id>,
+    /// The words of helper functions, after the entry point's.
+    helpers: Vec<u32>,
     /// Module variables beyond the fixed ones, for the entry point's interface.
     interface_extra: Vec<Id>,
     /// Per value a scalar load wrote: the load's first value and the dword's place in it.
@@ -529,6 +534,9 @@ impl<'a> Emit<'a> {
                 .flat_map(|b| b.phis.iter().map(|ph| ph.value))
                 .collect(),
             format_table: None,
+            unpack_fn: None,
+            pack_fn: None,
+            helpers: Vec::new(),
             interface_extra: Vec::new(),
             origins,
             addr_needed,
@@ -596,6 +604,7 @@ impl<'a> Emit<'a> {
         words.extend_from_slice(&code.code);
         words.push((1 << 16) | u32::from(op::RETURN));
         words.push((1 << 16) | u32::from(op::FUNCTION_END));
+        words.extend_from_slice(&self.helpers);
         let mut interface = vec![self.push, self.in_wg_id, self.in_local_id, self.in_lane];
         if let Some((lds, _)) = self.lds {
             interface.push(lds);
@@ -790,6 +799,33 @@ impl<'a> Emit<'a> {
             self.ssa_log.push((v, old));
         }
         out
+    }
+
+    /// A function of its own (pure arithmetic, no control flow), made by `build` from its
+    /// parameters, for code too large to repeat at every use.
+    fn helper(&mut self, ret: Id, params: &[Id], build: impl FnOnce(&mut Self, &[Id]) -> Id) -> Id {
+        let saved = std::mem::take(&mut self.body);
+        let saved_label = self.current_label;
+        let fn_ty = self.m.type_function(ret, params);
+        let f = self.m.id();
+        self.body.put(op::FUNCTION, &[ret, f, 0, fn_ty]);
+        let ps: Vec<Id> = params
+            .iter()
+            .map(|&t| {
+                let id = self.m.id();
+                self.body.put(op::FUNCTION_PARAMETER, &[t, id]);
+                id
+            })
+            .collect();
+        let entry = self.m.id();
+        self.label(entry);
+        let r = build(self, &ps);
+        self.body.put(op::RETURN_VALUE, &[r]);
+        self.body.put(op::FUNCTION_END, &[]);
+        let words = std::mem::replace(&mut self.body, saved).code;
+        self.current_label = saved_label;
+        self.helpers.extend(words);
+        f
     }
 
     fn var_ty(&self, v: Var) -> Id {
