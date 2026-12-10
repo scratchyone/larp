@@ -94,9 +94,13 @@ impl EmitHook {
         let f = std::mem::replace(&mut self.func, Function::new(false));
         // A pixel program whose lanes the reference discards (EXEC kills it lowers as
         // `discard`) but whose DIR has no kill would keep those pixels: fall back.
-        let discards = reference_discards(br);
+        let origins = br.reference_origins();
+        let discard_at = reference_discards(br, &origins);
+        let discards = !discard_at.is_empty();
         if discards && !has_kill(&f) {
-            *self.out.borrow_mut() = Some(Err(EmitError::Unsupported("the reference discards; the DIR has no kill".into())));
+            let at: Vec<String> = discard_at.iter().take(3).map(|(b, i)| if *b == u32::MAX { "-".into() } else { format!("b{b}.{i}") }).collect();
+            *self.out.borrow_mut() =
+                Some(Err(EmitError::Unsupported(format!("the reference discards; the DIR has no kill (at {})", at.join(" ")))));
             return;
         }
         // The checker holds every branch condition instruction-identical where the program
@@ -110,7 +114,7 @@ impl EmitHook {
         let env: &mut dyn Env = match self.env.as_mut() {
             Some(e) => e.as_mut(),
             None => {
-                splice = SpliceEnv::new(br.snapshot(), br.reference_values(), br.reference_origins(), &f);
+                splice = SpliceEnv::new(br.snapshot(), br.reference_values(), origins.clone(), &f);
                 &mut splice
             }
         };
@@ -399,11 +403,20 @@ pub fn invariant_outputs(container: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn reference_discards(br: &Bridge<'_>) -> bool {
+/// The machine instructions (origins) the reference's discards were made for.
+fn reference_discards(br: &Bridge<'_>, origins: &[(u32, u32)]) -> Vec<(u32, u32)> {
     use larp_shader::emit::decomp_bridge::OpDef;
     let s = br.snapshot();
-    let discard = s.funcs.iter().position(|f| f.name == "dx.op.discard");
-    discard.is_some_and(|d| s.insts.iter().any(|i| matches!(&i.op, OpDef::Call(f, _) if *f as usize == d)))
+    let Some(d) = s.funcs.iter().position(|f| f.name == "dx.op.discard") else { return Vec::new() };
+    let mut out = Vec::new();
+    for b in &s.blocks {
+        for &i in &b.body {
+            if matches!(&s.insts[i as usize].op, OpDef::Call(f, _) if *f as usize == d) {
+                out.push(origins.get(i as usize).copied().unwrap_or((u32::MAX, u32::MAX)));
+            }
+        }
+    }
+    out
 }
 
 fn has_kill(f: &Function) -> bool {
