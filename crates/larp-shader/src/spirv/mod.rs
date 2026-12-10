@@ -1,0 +1,130 @@
+//! SPIR-V 1.6 for console compute programs, through Vulkan's buffer device
+//! addresses (opt-in prototype; nothing in [`crate::emit`] calls it, so the
+//! DXIL translation is unchanged).
+//!
+//! Stage 1 of `docs/vulkan-unified-memory-rfc.md`: the same lane form the
+//! DXIL lowering starts from ([`crate::structure`]), emitted as one
+//! `GLCompute` entry point in which title memory is addressed by pointer
+//! (`PhysicalStorageBuffer64`): an access is the title address the program
+//! computed, plus one push-constant offset, cast and loaded, in place of the
+//! DXIL path's descriptor analysis or 64 KiB page-directory walk
+//! (`emit/lower.rs` `memory`). A console wave of 32 is a host subgroup of 32,
+//! so lane operations are subgroup operations; packed and mixed f16
+//! arithmetic uses native `OpTypeFloat 16`.
+//!
+//! The pipeline that runs a module needs: Vulkan 1.3 (SPIR-V 1.6),
+//! `bufferDeviceAddress`, `shaderFloat16`, `shaderInt64`, subgroup
+//! basic/vote/ballot/shuffle in compute, and the stage created with
+//! `requiredSubgroupSize` 32 and `REQUIRE_FULL_SUBGROUPS`. Its push
+//! constants are `va_base` (u64, offset 0: device address minus title
+//! address), the title addresses of the view heap (offset 8) and the sampler
+//! heap (16), then the program's user SGPRs, one u32 each from offset 24.
+//! Image instructions read descriptor set 0 (`compute/image.rs`), runtime
+//! arrays indexed by heap slot.
+//!
+//! What it does not translate yet, each refused with its reason: wave64
+//! programs, 1D, multisampled and image atomics, descriptors the program builds
+//! in registers (static samplers), 16-bit (d16/a16) image and typed accesses,
+//! scratch, GDS, and the instructions no listed
+//! case covers.
+
+mod builder;
+mod compute;
+#[cfg(test)]
+mod tests;
+
+use crate::ShaderError;
+use crate::dxbc::{Container, FourCC};
+use crate::native::{HwStage, NativeProgram};
+
+/// Counts for one translated program.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Machine instructions lowered.
+    pub gfx10_insts: usize,
+    /// Instructions of the entry point's function, labels and variables included.
+    pub spirv_function_insts: usize,
+    /// Loads, stores and atomics through a title-memory pointer.
+    pub direct_accesses: usize,
+    /// LDS accesses.
+    pub lds_accesses: usize,
+    /// Subgroup operations (lane reads, ballots, votes).
+    pub subgroup_ops: usize,
+    /// Operations on native f16 values.
+    pub native_f16: usize,
+    pub blocks: usize,
+    pub loops: usize,
+    /// Values that cross blocks, kept in function variables.
+    pub crossing_values: usize,
+    /// Writes of the shader's float mode (rounding, denormals) not carried over.
+    pub ignored_mode_writes: usize,
+    /// Typed buffer accesses (format decoded at run time).
+    pub typed_accesses: usize,
+    /// Image instructions (descriptor arrays indexed by heap slot).
+    pub image_ops: usize,
+    /// Instructions lowered approximately (`v_div_scale`/`v_div_fixup` as one
+    /// host division, `v_cvt_pkrtz` rounding to nearest).
+    pub approximations: usize,
+}
+
+/// A translated compute program.
+#[derive(Debug, Clone)]
+pub struct Spirv {
+    /// The module's words.
+    pub words: Vec<u32>,
+    /// `numthreads`.
+    pub local_size: [u32; 3],
+    /// User SGPRs in the push constants (after `va_base`).
+    pub user_sgprs: u8,
+    /// Samplers the program builds from constants (S# words), for the host to make into
+    /// set 0 binding 11 in this order.
+    pub static_samplers: Vec<[u32; 4]>,
+    pub stats: Stats,
+}
+
+impl Spirv {
+    pub fn bytes(&self) -> Vec<u8> {
+        self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+}
+
+/// [`compute_program`] of the compute program in a console shader container.
+pub fn compute(container: &[u8]) -> Result<Spirv, ShaderError> {
+    let c = Container::parse(container)?;
+    let dxil = c
+        .part(FourCC::DXIL)
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| p.stage == HwStage::Cs)
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a compute program",
+        })?;
+    compute_program(&native)
+}
+
+/// The SPIR-V of a compute program, as the hardware runs its code (no
+/// per-program rules, no spilled user-data rewrite: a spilled table is
+/// memory like any other).
+pub fn compute_program(native: &NativeProgram) -> Result<Spirv, ShaderError> {
+    let crate::native::StageIo::Cs(cs) = &native.io else {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a program that is not compute",
+        });
+    };
+    let p = crate::ir::build_on(&native.code, native.wave64, native.vgprs, true)?;
+    let st = crate::structure::without_live_quads(|| crate::structure::structure(&p))?;
+    let unsupported =
+        |(offset, what): (usize, &'static str)| ShaderError::Unsupported { offset, what };
+    let e = compute::Emit::new(native, &p, &st).map_err(|w| unsupported((0, w)))?;
+    let (words, stats, static_samplers) = e.run().map_err(unsupported)?;
+    Ok(Spirv {
+        words,
+        local_size: cs.threads,
+        user_sgprs: cs.user_sgprs(),
+        static_samplers,
+        stats,
+    })
+}

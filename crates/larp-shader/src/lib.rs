@@ -16,6 +16,7 @@ pub mod ir;
 pub mod native;
 pub mod resource;
 pub mod spill;
+pub mod spirv;
 pub mod structure;
 
 pub use dxbc::{Container, FourCC, Part};
@@ -135,6 +136,13 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),
+        include_str!("spirv/builder.rs"),
+        include_str!("spirv/compute.rs"),
+        include_str!("spirv/image.rs"),
+        include_str!("spirv/inst.rs"),
+        include_str!("spirv/mod.rs"),
+        include_str!("spirv/tests.rs"),
+        include_str!("spirv/typed.rs"),
     ]
 }
 
