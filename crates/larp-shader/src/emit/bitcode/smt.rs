@@ -55,7 +55,7 @@ use super::opt::{Effect, effect};
 use super::{Bin, Cast, Const, Module, Op, Term, TypeDef, V};
 
 /// Instructions of both modules together above which no query is built.
-pub const MAX_TERMS: usize = 60_000;
+pub const MAX_TERMS: usize = 400_000;
 
 /// How float arithmetic reads and writes f32 denormals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

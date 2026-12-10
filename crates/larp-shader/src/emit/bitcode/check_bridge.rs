@@ -399,8 +399,15 @@ pub(crate) fn invariant_slice(m: &Module) -> String {
         {
             roots.push(V::Inst(i));
         }
+        // which pixels survive (discard, coverage) is shared with a depth
+        // prepass of the same draw as much as the depth is
+        if let Op::Call(f, _) = &inst.op
+            && m.funcs.get(*f as usize).is_some_and(|f| f.name.starts_with("dx.op.discard") || f.name.starts_with("dx.op.storeCoverage"))
+        {
+            roots.push(V::Inst(i));
+        }
     }
-    if roots.is_empty() {
+    if roots.is_empty() && ids.is_empty() {
         return String::new();
     }
     for b in &m.blocks {

@@ -60,7 +60,11 @@ fn main() {
     } else {
         Default::default()
     };
-    let idx: Vec<usize> = (0..cs.len()).filter(|i| i % every == 0 && !done.contains(i)).collect();
+    // ONLY=i,j,..: just those containers
+    let only: Option<Vec<usize>> = std::env::var("ONLY").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect());
+    let idx: Vec<usize> = (0..cs.len())
+        .filter(|i| i % every == 0 && !done.contains(i) && only.as_ref().is_none_or(|o| o.contains(i)))
+        .collect();
     let next = AtomicUsize::new(0);
     let rows = Mutex::new(Vec::new());
     let t0 = std::time::Instant::now();
