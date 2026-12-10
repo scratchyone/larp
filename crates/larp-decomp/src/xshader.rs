@@ -258,10 +258,11 @@ impl Pass<'_> {
                 let v = *self.key.0.get(&r)?;
                 Some((vec![r], vec![u64::from(v)]))
             }
-            Op::Load { space: Space::ScalarBuffer, .. } if i.ty.scalar.bits() == 32 && !i.ty.scalar.is_float() => {
+            Op::Load { space: Space::ScalarBuffer, addr, .. } if i.ty.scalar.bits() == 32 && !i.ty.scalar.is_float() => {
+                // Args: (descriptor, soffset); the byte offset is the immediate + soffset.
                 let (&desc, offs) = i.args.split_first()?;
                 let (slot, entry) = self.prov.view(self.f, desc)?;
-                let mut byte: u64 = 0;
+                let mut byte: u64 = addr.offset as i64 as u64;
                 for o in offs {
                     byte = byte.wrapping_add(*self.known.get(o)?.first()?);
                 }
@@ -612,7 +613,7 @@ mod tests {
         let mut b = B::new();
         let (desc, i0) = b.inst(Op::SysVal(SysVal::Input { reg: Reg::S(4) }), Ty::v(Scalar::I32, 4), Vec::new());
         let (off, i1) = b.konst(Ty::I32, 16);
-        let (ld, i2) = b.inst(Op::Load { space: Space::ScalarBuffer, format: None, glc: false, slc: false, dlc: false }, Ty::v(Scalar::I32, 2), vec![desc, off]);
+        let (ld, i2) = b.inst(Op::Load { space: Space::ScalarBuffer, name: "s_buffer_load_dwordx2", addr: crate::ir::Addr { offset: 8, idxen: false, offen: false }, format: None, glc: false, slc: false, dlc: false }, Ty::v(Scalar::I32, 2), vec![desc, off]);
         let (e1, i3) = b.inst(Op::Extract(1), Ty::I32, vec![ld]);
         let (zero, i4) = b.konst(Ty::I32, 0);
         let (neg, i5) = b.inst(Op::ICmp(Cc::SLt), Ty::I1, vec![e1, zero]);
@@ -622,8 +623,8 @@ mod tests {
         let mut f = b.f;
         f.body = vec![Region::Block(vec![i0, i1, i2, i3, i4, i5, i6, i7, i8, export(vec![sel])])];
         let key = Key(HashMap::from([
-            (ConstRef::View { slot: 1, entry: 5, byte: 16 }, 0),
-            (ConstRef::View { slot: 1, entry: 5, byte: 20 }, 0x8000_0000),
+            (ConstRef::View { slot: 1, entry: 5, byte: 24 }, 0),
+            (ConstRef::View { slot: 1, entry: 5, byte: 28 }, 0x8000_0000),
         ]));
         let s = specialize(&f, &key, &OneView(desc));
         assert_eq!(s.guard.len(), 2);
@@ -632,7 +633,7 @@ mod tests {
         assert_eq!(last.op, Op::Const(vec![7]), "{}", s.function);
         // The load, the descriptor input and every intermediate are dead.
         assert_eq!(s.insts_after, 2, "{}", s.function);
-        assert!(certificate(&s).contains("guard View { slot: 1, entry: 5, byte: 20 } == 0x80000000"));
+        assert!(certificate(&s).contains("guard View { slot: 1, entry: 5, byte: 28 } == 0x80000000"));
     }
 
     #[test]
@@ -640,7 +641,7 @@ mod tests {
         let mut b = B::new();
         let (desc, i0) = b.inst(Op::SysVal(SysVal::Input { reg: Reg::S(4) }), Ty::v(Scalar::I32, 4), Vec::new());
         let (off, i1) = b.konst(Ty::I32, 0);
-        let (ld, i2) = b.inst(Op::Load { space: Space::ScalarBuffer, format: None, glc: false, slc: false, dlc: false }, Ty::v(Scalar::I32, 2), vec![desc, off]);
+        let (ld, i2) = b.inst(Op::Load { space: Space::ScalarBuffer, name: "s_buffer_load_dwordx2", addr: crate::ir::Addr { offset: 8, idxen: false, offen: false }, format: None, glc: false, slc: false, dlc: false }, Ty::v(Scalar::I32, 2), vec![desc, off]);
         let mut f = b.f;
         f.body = vec![Region::Block(vec![i0, i1, i2, export(vec![ld])])];
         let key = Key(HashMap::from([(ConstRef::View { slot: 1, entry: 5, byte: 0 }, 1)]));

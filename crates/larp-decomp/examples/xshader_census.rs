@@ -1,0 +1,314 @@
+//! xshader_census <created-shaders.bin> <created-pipelines.bin> <out-dir> [threads]
+//!
+//! Runs T7's DIR passes over every program a user's larp cache holds (generic; counts
+//! only, no code, data or hashes written):
+//! - `specialize` with two illustrative keys, every user-data SGPR the program reads = 0
+//!   and = 0xffffffff (system SGPRs such as group ids left unknown; constant views left
+//!   unknown until descriptor provenance exists). Real keys come from HOME-2987's capture.
+//! - `cut_outputs` on every vertex and mesh program, with the union of the parameter
+//!   inputs read by every pixel stage paired with it in `created-pipelines.bin` (a
+//!   pipeline with no pixel stage reads none).
+//! `dir` is the program's DIR after dead-code removal alone (the empty key), the baseline
+//! every reduction is measured against. Writes `rows.csv` and prints per-stage totals.
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use larp_decomp::ir::{ExpTarget, Op, SysVal};
+use larp_decomp::lift::{LiftInput, lift};
+use larp_decomp::xshader::{ConstRef, Key, NoViews, cut_outputs, specialize};
+use larp_shader::io::{self, Interp};
+use larp_shader::ir::Reg;
+use larp_shader::native::StageIo;
+use larp_shader::{Container, FourCC, HwStage};
+
+const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
+
+fn signature(data: &[u8]) -> Vec<(String, u32, u32)> {
+    let u = |o: usize| data.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4")));
+    let (Some(n), Some(off)) = (u(0), u(4)) else { return Vec::new() };
+    let mut out = Vec::new();
+    for i in 0..n as usize {
+        let e = off as usize + 32 * i;
+        let (Some(name_at), Some(index), Some(reg)) = (u(e + 4), u(e + 8), u(e + 20)) else { break };
+        let at = (name_at as usize).min(data.len());
+        let end = data[at..].iter().position(|&b| b == 0).map_or(data.len(), |p| at + p);
+        out.push((String::from_utf8_lossy(&data[at..end]).to_ascii_uppercase(), index, reg));
+    }
+    out
+}
+
+type Sem = (String, u32);
+
+#[derive(Default, Clone)]
+struct Row {
+    stage: &'static str,
+    result: String,
+    dir: usize,
+    zero_after: usize,
+    zero_pruned: usize,
+    zero_folds: usize,
+    ones_after: usize,
+    ones_pruned: usize,
+    user_sgprs: usize,
+    cut_after: Option<usize>,
+    cut_channels: usize,
+    cut_exports: usize,
+}
+
+struct Lifted {
+    native: larp_shader::NativeProgram,
+    function: larp_decomp::Function,
+    reads: HashMap<Sem, u8>,
+    params: HashMap<u8, (Sem, bool)>,
+    system: HashSet<u8>,
+}
+
+fn build(c: &[u8]) -> Result<Lifted, String> {
+    let cont = Container::parse(c).map_err(|e| e.to_string())?;
+    let (native, p) = larp_shader::emit::decomp_input(c).map_err(|e| format!("input: {e}"))?;
+    let st = larp_shader::structure::structure(&p).map_err(|e| format!("structure: {e}"))?;
+    let io = io::raise(&p, &native).ok();
+    let l = lift(&LiftInput { program: &p, structured: &st, native: Some(&native), io: io.as_ref(), resources: None }).map_err(|e| e.to_string())?;
+    let sig = |f| cont.part(f).map(|x| signature(x.data)).unwrap_or_default();
+    let (isg, osg, psg) = (sig(FourCC::ISG1), sig(FourCC::OSG1), sig(FourCC::PSG1));
+    let mut reads: HashMap<Sem, u8> = HashMap::new();
+    let mut system = HashSet::new();
+    if let Some(io) = &io {
+        for (_, it) in &io.interps {
+            let a = match it {
+                Interp::Interpolated { attribute, .. } | Interp::Vertex { attribute, .. } | Interp::Weighted { attribute } => attribute,
+            };
+            if let Some((n, i, _)) = isg.iter().find(|s| s.2 == u32::from(a.row)) {
+                *reads.entry((n.clone(), *i)).or_default() |= if a.high { 0xf } else { 1 << (a.channel & 3) };
+            }
+        }
+        let sys: HashSet<_> = io
+            .inputs
+            .iter()
+            .filter(|(_, i)| matches!(i, io::Input::GroupId(_) | io::Input::GroupInfo | io::Input::MergedWaveInfo | io::Input::MeshGroup))
+            .map(|(v, _)| *v)
+            .collect();
+        for (r, v) in &p.inputs {
+            if let Reg::S(n) = r
+                && sys.contains(v)
+            {
+                system.insert(*n);
+            }
+        }
+    }
+    let outputs = match &native.io {
+        StageIo::Vs { outputs, .. } => outputs.clone(),
+        StageIo::Ms(m) => m.outputs.clone(),
+        _ => Vec::new(),
+    };
+    let mut params = HashMap::new();
+    for o in outputs {
+        let prim = o.param & 0x80 != 0;
+        let sg = if prim { &psg } else { &osg };
+        if let Some((n, i, _)) = sg.iter().find(|s| s.2 == u32::from(o.row)) {
+            params.insert(o.param, ((n.clone(), *i), o.fp16));
+        }
+    }
+    Ok(Lifted { native, function: l.function, reads, params, system })
+}
+
+fn analyse(c: &[u8], union: Option<&HashMap<Sem, u8>>) -> Row {
+    let mut row = Row::default();
+    let l = match build(c) {
+        Ok(l) => l,
+        Err(e) => {
+            row.result = e.replace([',', '\n'], ";");
+            return row;
+        }
+    };
+    row.stage = match l.native.stage {
+        HwStage::Vs => "vs",
+        HwStage::Ps => "ps",
+        HwStage::Cs => "cs",
+        HwStage::Ms => "ms",
+        _ => "other",
+    };
+    row.result = "ok".into();
+    let f = &l.function;
+    row.dir = specialize(f, &Key::default(), &NoViews).insts_after;
+    let sgprs: Vec<u8> = f
+        .insts()
+        .iter()
+        .filter_map(|i| match i.op {
+            Op::SysVal(SysVal::Input { reg: Reg::S(n) }) if !l.system.contains(&n) && n < 106 => Some(n),
+            _ => None,
+        })
+        .collect();
+    row.user_sgprs = sgprs.len();
+    for (val, after, pruned, folds) in [(0u32, &mut row.zero_after, &mut row.zero_pruned, Some(&mut row.zero_folds)), (u32::MAX, &mut row.ones_after, &mut row.ones_pruned, None)] {
+        let key = Key(sgprs.iter().map(|&n| (ConstRef::UserData { sgpr: n }, val)).collect());
+        let s = specialize(f, &key, &NoViews);
+        *after = s.insts_after;
+        *pruned = s.pruned.len();
+        if let Some(fo) = folds {
+            *fo = s.folds.len();
+        }
+    }
+    if let Some(union) = union {
+        let read = |t: ExpTarget, ch: u8| -> bool {
+            if !(32..64).contains(&t.0) {
+                return true;
+            }
+            let p = t.0 - 32;
+            let Some((sem, fp16)) = l.params.get(&p).or_else(|| l.params.get(&(p | 0x80))) else { return true };
+            let bits = union.get(sem).copied().unwrap_or(0);
+            if *fp16 { bits != 0 } else { bits & (1 << ch) != 0 }
+        };
+        let c = cut_outputs(f, &read);
+        row.cut_after = Some(c.insts_after);
+        row.cut_channels = c.channels_dropped;
+        row.cut_exports = c.exports_dropped;
+    }
+    row
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let bytes = std::fs::read(&a[1]).expect("read");
+    assert!(bytes.starts_with(b"VICPSHD1"));
+    let mut o = 8;
+    let mut cs: Vec<&[u8]> = Vec::new();
+    while o + 4 <= bytes.len() {
+        let n = u32::from_le_bytes(bytes[o..o + 4].try_into().expect("4")) as usize;
+        o += 4;
+        if o + n > bytes.len() {
+            break;
+        }
+        cs.push(&bytes[o..o + n]);
+        o += n;
+    }
+    let out = std::path::PathBuf::from(&a[3]);
+    std::fs::create_dir_all(&out).expect("out");
+    let threads: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(1);
+    larp_shader::emit::set_host_max_wave(32);
+    let by_hash: HashMap<u64, usize> =
+        cs.iter().enumerate().map(|(i, c)| (u64::from_str_radix(&blake3::hash(c).to_hex()[..16], 16).expect("hex"), i)).collect();
+    // Pairings: first stage -> pixel stages (None: a pipeline without one).
+    let pl = std::fs::read(&a[2]).unwrap_or_default();
+    let mut pix_of: HashMap<usize, HashSet<Option<usize>>> = HashMap::new();
+    if pl.starts_with(b"VICPSOS1") {
+        let mut o = 8;
+        while o + 4 <= pl.len() {
+            let n = u32::from_le_bytes(pl[o..o + 4].try_into().expect("4")) as usize;
+            o += 4;
+            if o + n > pl.len() {
+                break;
+            }
+            let body = &pl[o..o + n];
+            o += n;
+            let mut sh = Vec::new();
+            for k in 0..body[0] as usize {
+                let at = 1 + 9 * k;
+                let Some(st) = body.get(at).and_then(|s| STAGES.get(*s as usize)) else { break };
+                let h = u64::from_le_bytes(body[at + 1..at + 9].try_into().expect("8"));
+                sh.push((*st, by_hash.get(&h).copied()));
+            }
+            let first = sh.iter().find(|(s, _)| *s == "vertex" || *s == "mesh").and_then(|x| x.1);
+            let ps = sh.iter().find(|(s, _)| *s == "pixel");
+            if let Some(f) = first {
+                match ps {
+                    Some((_, Some(p))) => {
+                        pix_of.entry(f).or_default().insert(Some(*p));
+                    }
+                    Some((_, None)) => {}
+                    None => {
+                        pix_of.entry(f).or_default().insert(None);
+                    }
+                }
+            }
+        }
+    }
+    // Pixel reads.
+    let ps_needed: Vec<usize> = pix_of.values().flatten().flatten().copied().collect::<HashSet<_>>().into_iter().collect();
+    let ps_reads: Mutex<HashMap<usize, HashMap<Sem, u8>>> = Mutex::new(HashMap::new());
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&i) = ps_needed.get(k) else { break };
+                    if let Ok(Ok(l)) = std::panic::catch_unwind(|| build(cs[i])) {
+                        ps_reads.lock().expect("m").insert(i, l.reads);
+                    }
+                }
+            });
+        }
+    });
+    let ps_reads = ps_reads.into_inner().expect("m");
+    let unions: HashMap<usize, HashMap<Sem, u8>> = pix_of
+        .iter()
+        .filter_map(|(f, pss)| {
+            let mut u: HashMap<Sem, u8> = HashMap::new();
+            for p in pss.iter().flatten() {
+                for (k, b) in ps_reads.get(p)? {
+                    *u.entry(k.clone()).or_default() |= b;
+                }
+            }
+            Some((*f, u))
+        })
+        .collect();
+    let rows = Mutex::new(Vec::new());
+    let next = AtomicUsize::new(0);
+    let t0 = std::time::Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(c) = cs.get(i) else { break };
+                    let r = std::panic::catch_unwind(|| analyse(c, unions.get(&i))).unwrap_or_else(|_| Row { result: "panic".into(), ..Row::default() });
+                    rows.lock().expect("rows").push((i, r));
+                }
+            });
+        }
+    });
+    let mut rows = rows.into_inner().expect("rows");
+    rows.sort_by_key(|r| r.0);
+    let mut f = std::fs::File::create(out.join("rows.csv")).expect("csv");
+    writeln!(f, "i,stage,result,dir,user_sgprs,zero_after,zero_pruned,zero_folds,ones_after,ones_pruned,cut_after,cut_channels,cut_exports").expect("w");
+    let mut per: HashMap<&str, [usize; 10]> = HashMap::new();
+    for (i, r) in &rows {
+        writeln!(
+            f,
+            "{i},{},{},{},{},{},{},{},{},{},{},{},{}",
+            r.stage, r.result, r.dir, r.user_sgprs, r.zero_after, r.zero_pruned, r.zero_folds, r.ones_after, r.ones_pruned,
+            r.cut_after.map_or(String::new(), |x| x.to_string()), r.cut_channels, r.cut_exports
+        )
+        .expect("w");
+        let e = per.entry(if r.result == "ok" { r.stage } else { "failed" }).or_default();
+        e[0] += 1;
+        if r.result != "ok" {
+            continue;
+        }
+        e[1] += r.dir;
+        e[2] += r.zero_after;
+        e[3] += r.ones_after;
+        e[4] += r.zero_pruned;
+        e[5] += r.ones_pruned;
+        if let Some(c) = r.cut_after {
+            e[6] += r.dir;
+            e[7] += c;
+            e[8] += 1;
+            e[9] += r.cut_channels;
+        }
+    }
+    let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * (b as f64 - a as f64) / b as f64 };
+    let mut keys: Vec<_> = per.keys().copied().collect();
+    keys.sort();
+    for k in keys {
+        let e = per[k];
+        println!(
+            "{k}: {} programs, {} DIR insts; specialise all-user-data=0: -{:.1}% ({} ifs resolved), =0xffffffff: -{:.1}% ({} ifs); interface cut on {} first stages: -{:.1}% of their DIR insts, {} channels",
+            e[0], e[1], pct(e[2], e[1]), e[4], pct(e[3], e[1]), e[5], e[8], pct(e[7], e[6]), e[9]
+        );
+    }
+    eprintln!("{:.1} s", t0.elapsed().as_secs_f64());
+}

@@ -10,5 +10,8 @@ publish.workspace = true
 [dependencies]
 larp-shader = { workspace = true, features = ["decomp"] }
 
+[dev-dependencies]
+blake3.workspace = true
+
 [lints]
 workspace = true

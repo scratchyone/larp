@@ -8,6 +8,7 @@
 pub mod dump;
 pub mod ir;
 pub mod lift;
+pub mod structurize;
 pub mod xshader;
 
 pub use ir::{Function, Inst, Op, Origin, Region, Scalar, Ty, Uniformity, V, Var};
