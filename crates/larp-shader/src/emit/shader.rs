@@ -914,10 +914,22 @@ impl Shader {
         self.m.is_mesh_or_pixel = self.mesh.is_some() || self.pixel;
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            if super::spec::on() && (self.m.preserve_fp_contraction || self.m.has_call_named("dx.op.discard")) {
+            let refused = self.m.preserve_fp_contraction || self.m.has_call_named("dx.op.discard");
+            if super::spec::on() && refused {
                 super::spec::note_refused();
             }
+            let pre = (super::spec::guarding() && !refused).then(|| self.m.clone());
             self.m.optimise(passes);
+            if let Some(pre) = pre {
+                let reads = super::spec::take_reads();
+                if !reads.is_empty()
+                    && let Some(p) = self.m.join_guards(&pre, &reads, &super::spec::keys(), passes)
+                {
+                    super::spec::note_paths(p);
+                }
+            }
+            #[cfg(test)]
+            super::spec::observe(&self.m);
             super::spec::note_stats(
                 self.m.spec_stats(),
                 [self.m.spec_ceiling(1), self.m.spec_ceiling(7), self.m.spec_ceiling(15)],

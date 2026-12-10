@@ -139,3 +139,112 @@ pub(super) fn note_stats(s: Stats, c: [Ceiling; 3]) {
 pub fn last_stats() -> Option<(Stats, [Ceiling; 3])> {
     STATS.with(|x| x.take())
 }
+
+// ----------------------------------------------------------------------------
+// Variants guarded on the card
+
+/// What each path of a card-guarded translation ([`with_guards`]) runs, in instructions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuardPaths {
+    /// The entry tests, all of them.
+    pub test: u32,
+    /// Per key, in the order given: the copy's instructions, or none for a key whose copy was
+    /// dropped (not [`worth_guarding`], or no dword of it read).
+    pub taken: Vec<Option<u32>>,
+    /// The plain body's.
+    pub fallback: u32,
+    /// Whether the module is the guarded one (some copy kept); else it is the plain translation.
+    pub applied: bool,
+    /// The blocks the copies (in key order, kept ones) and the plain body begin at.
+    pub entries: Vec<usize>,
+    /// The test's loads: instruction, and per dword read from it (place, byte).
+    pub test_loads: Vec<(u32, Vec<((u8, u32), u32)>)>,
+}
+
+/// Whether a guarded copy pays for its entry test and the doubled code: the test and the copy
+/// together run at most nine tenths of the plain body's instructions.
+pub fn worth_guarding(test: u32, taken: u32, plain: u32) -> bool {
+    u64::from(test + taken) * 10 <= u64::from(plain) * 9
+}
+
+/// A dword the plain translation read at a fixed offset of a table's constant view: its
+/// (place, byte), the value read (an extract of a row load), and the row load.
+pub(super) type Read = ((u8, u32), u32, super::bitcode::V, super::bitcode::V);
+
+thread_local! {
+    static KEYS: RefCell<Option<Vec<Vec<Guard>>>> = const { RefCell::new(None) };
+    static READS: RefCell<Vec<Read>> = const { RefCell::new(Vec::new()) };
+    static PATHS: RefCell<Option<GuardPaths>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` (a translation) so that the program keeps its plain body, as translated, and gains
+/// a copy per key in `keys` (each a set of table constant dwords and their values, tried in
+/// order) in which those dwords are literals, cleaned up on its own, behind tests at entry of
+/// the dwords as the card reads them: a variant that needs no CPU view of the constants (they
+/// may be written by the card). Whatever the bytes, the program does what the plain one does.
+/// A copy is kept only when it is [`worth_guarding`]; [`last_paths`] says what was made.
+/// Refused programs (see [`with_values`]) stay plain.
+pub fn with_guards<R>(keys: &[Vec<Guard>], f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            KEYS.with(|k| *k.borrow_mut() = None);
+            READS.with(|r| r.borrow_mut().clear());
+        }
+    }
+    KEYS.with(|k| *k.borrow_mut() = Some(keys.to_vec()));
+    READS.with(|r| r.borrow_mut().clear());
+    PATHS.with(|p| *p.borrow_mut() = None);
+    let _reset = Reset;
+    f()
+}
+
+/// Whether this thread translates with card guards, and the dword at `byte` of the view at
+/// `place` is one of a key's.
+pub(super) fn guarded(place: (u8, u32), byte: u32) -> bool {
+    KEYS.with(|k| {
+        k.borrow().as_ref().is_some_and(|keys| keys.iter().flatten().any(|&(s, d, b, _)| (s, d, b) == (place.0, place.1, byte)))
+    })
+}
+
+pub(super) fn guarding() -> bool {
+    KEYS.with(|k| k.borrow().is_some())
+}
+
+pub(super) fn keys() -> Vec<Vec<Guard>> {
+    KEYS.with(|k| k.borrow().clone().unwrap_or_default())
+}
+
+pub(super) fn note_read(r: Read) {
+    READS.with(|x| x.borrow_mut().push(r));
+}
+
+pub(super) fn take_reads() -> Vec<Read> {
+    READS.with(|x| std::mem::take(&mut *x.borrow_mut()))
+}
+
+pub(super) fn note_paths(p: GuardPaths) {
+    PATHS.with(|x| *x.borrow_mut() = Some(p));
+}
+
+/// The paths of the last [`with_guards`] translation on this thread; none when no key's dword
+/// was read or the program was refused.
+pub fn last_paths() -> Option<GuardPaths> {
+    PATHS.with(|x| x.borrow_mut().take())
+}
+
+#[cfg(test)]
+thread_local! {
+    static OBSERVED: RefCell<Option<super::bitcode::Module>> = const { RefCell::new(None) };
+}
+
+/// The module this thread finished last (tests).
+#[cfg(test)]
+pub(super) fn observe(m: &super::bitcode::Module) {
+    OBSERVED.with(|o| *o.borrow_mut() = Some(m.clone()));
+}
+
+#[cfg(test)]
+pub(super) fn observed() -> Option<super::bitcode::Module> {
+    OBSERVED.with(|o| o.borrow_mut().take())
+}

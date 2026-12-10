@@ -9321,6 +9321,15 @@ impl<'a> Lower<'a> {
                             }
                         };
                         let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                        // A dword a card-guarded copy takes as a literal ([`super::spec::with_guards`]).
+                        if super::spec::guarding()
+                            && let Source::Loaded { load, .. } = src
+                            && !self.x.res.waterfall.loads.contains(load)
+                            && let Some(place) = self.table_place(src)
+                            && super::spec::guarded(place, byte)
+                        {
+                            super::spec::note_read((place, byte, x, row));
+                        }
                         let x = self.as_int(x);
                         self.write(inst, Reg::S(code + k as u8), x, None);
                     }

@@ -672,6 +672,13 @@ impl Machine<'_> {
                 if short.starts_with("rawBufferLoad") {
                     let base =
                         a[2].wrapping_add(if args.len() > 3 { a[3] } else { 0 }) & 0xffff_ffff;
+                    RAW_PROBE.with(|p| {
+                        if let Some(p) = p.borrow_mut().as_mut()
+                            && p.0.contains(&self.at)
+                        {
+                            p.1.insert(self.at, (handle, base));
+                        }
+                    });
                     let mut out = Vec::new();
                     for k in 0..4u64 {
                         let place = (base + 4 * k) & 0xffff_ffff;
@@ -679,6 +686,7 @@ impl Machine<'_> {
                             .mem
                             .get(&(handle, place))
                             .copied()
+                            .or_else(|| RAW_FORCE.with(|f| f.borrow().get(&(handle, place)).copied()))
                             .unwrap_or_else(|| hash_all(self.seed, &[handle, place]));
                         out.push(Val::S(host_contract(handle, x & 0xffff_ffff)));
                     }
@@ -731,6 +739,11 @@ impl Machine<'_> {
                 return;
             }
             let blk = &m.blocks[b];
+            VISITED.with(|v| {
+                if let Some(v) = v.borrow_mut().as_mut() {
+                    v.insert(b);
+                }
+            });
             // phis together, from the block we came from
             let mut phi_vals = Vec::new();
             for &p in &blk.phis {
@@ -873,6 +886,40 @@ impl Val {
 
 /// Runs `m`'s `main` as one thread, with memory and inputs made of `seed`,
 /// entering at most `limit` blocks.
+thread_local! {
+    /// Raw buffer dwords (handle, byte) runs read as these values where the run has not
+    /// written them ([`with_raw`]).
+    static RAW_FORCE: std::cell::RefCell<HashMap<(u64, u64), u64>> = std::cell::RefCell::new(HashMap::new());
+    /// Raw loads to note: by instruction, the handle and byte each read at ([`probe_raw`]).
+    #[allow(clippy::type_complexity)]
+    static RAW_PROBE: std::cell::RefCell<Option<(std::collections::HashSet<u32>, HashMap<u32, (u64, u64)>)>> =
+        const { std::cell::RefCell::new(None) };
+    static VISITED: std::cell::RefCell<Option<std::collections::HashSet<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with raw buffer dwords `force` holds read as its values.
+pub(crate) fn with_raw<R>(force: HashMap<(u64, u64), u64>, f: impl FnOnce() -> R) -> R {
+    let old = RAW_FORCE.with(|x| std::mem::replace(&mut *x.borrow_mut(), force));
+    let r = f();
+    RAW_FORCE.with(|x| *x.borrow_mut() = old);
+    r
+}
+
+/// Runs `f`, giving for each raw load of `loads` that ran the handle and byte it read at.
+pub(crate) fn probe_raw<R>(loads: &[u32], f: impl FnOnce() -> R) -> (R, HashMap<u32, (u64, u64)>) {
+    RAW_PROBE.with(|p| *p.borrow_mut() = Some((loads.iter().copied().collect(), HashMap::new())));
+    let r = f();
+    let got = RAW_PROBE.with(|p| p.borrow_mut().take().map(|x| x.1).unwrap_or_default());
+    (r, got)
+}
+
+/// Runs `f`, giving the blocks its runs entered.
+pub(crate) fn visited<R>(f: impl FnOnce() -> R) -> (R, std::collections::HashSet<usize>) {
+    VISITED.with(|v| *v.borrow_mut() = Some(Default::default()));
+    let r = f();
+    (r, VISITED.with(|v| v.borrow_mut().take().unwrap_or_default()))
+}
+
 pub(crate) fn run(m: &Module, seed: u64, limit: usize) -> Record {
     run_narrow(m, seed, limit, !0)
 }
