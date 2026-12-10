@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use larp_shader_fuzz::check::{Verdict, translate_container};
-use larp_shader_fuzz::synth::{Weights, compute, graphics, mesh};
+use larp_shader_fuzz::synth::{Weights, calibrate, compute, graphics, mesh};
 use larp_shader_fuzz::profile::{Profile, measure_program};
 use larp_shader_fuzz::shape;
 
@@ -36,6 +36,18 @@ fn main() {
         w.alu.retain(|(n, _)| !avoid.contains(n));
         w.mem.retain(|(n, _)| !avoid.contains(n));
     }
+    // FUZZ_CALIBRATE=<steps>: steps of 200 programs each (seeds of their
+    // own) that pull the opcode mix towards the profile's.
+    let steps: u64 = std::env::var("FUZZ_CALIBRATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let gen = |w: &Weights, seed: u64| match stage {
+        larp_shader::HwStage::Cs => compute(w, seed),
+        larp_shader::HwStage::Ms => mesh(w, seed),
+        _ => graphics(w, stage, seed),
+    };
+    for k in 0..steps {
+        let err = calibrate(&mut w, &target, &st, 200, (1 << 40) + k * 200, &gen);
+        println!("calibrate step {k}: opcode share error {err:.1}% (before the step)");
+    }
     let mut verdicts: BTreeMap<String, u64> = BTreeMap::new();
     let mut first_of: BTreeMap<String, u64> = BTreeMap::new();
     let mut suite = Profile::default();
@@ -43,11 +55,7 @@ fn main() {
     let mut rows: Vec<shape::Row> = Vec::new();
     let t0 = std::time::Instant::now();
     for seed in first..first + count {
-        let g = match stage {
-            larp_shader::HwStage::Cs => compute(&w, seed),
-            larp_shader::HwStage::Ms => mesh(&w, seed),
-            _ => graphics(&w, stage, seed),
-        };
+        let g = gen(&w, seed);
         if std::env::var("FUZZ_PRINT").ok().and_then(|v| v.parse::<u64>().ok()) == Some(seed) {
             for i in larp_shader::gfx10::decode(&g.program.code).expect("decode") {
                 println!("{:5x}: {}", i.offset, i.text(g.program.wave64));

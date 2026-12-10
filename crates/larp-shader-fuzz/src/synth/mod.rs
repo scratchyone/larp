@@ -1939,3 +1939,45 @@ pub fn mesh(w: &Weights, seed: u64) -> Generated {
     let program = NativeProgram { stage: HwStage::Ms, wave64: true, vgprs: 48, layout, used, io, code };
     Generated { program, meta: g.meta, emitted: g.emitted }
 }
+
+/// One calibration step: generates `n` programs with `w` (seeds from
+/// `first`), compares each opcode's share of instructions with the target
+/// profile's, and scales the filler weights (ALU, memory), the select rate
+/// and the branch rate by target share / suite share (clamped to 1/4..4).
+/// The idioms the generator adds around the filler (prologue, address math,
+/// region bookkeeping, the per-invocation stores) dilute the filler's mix,
+/// so a few steps bring the whole program's opcode mix closer to the
+/// target's. Counts only; returns the summed absolute share error (in
+/// percent of instructions) over the target's opcodes, measured before the
+/// step.
+pub fn calibrate(w: &mut Weights, target: &Profile, st: &str, n: u64, first: u64, gen: &dyn Fn(&Weights, u64) -> Generated) -> f64 {
+    if target.under(&format!("op/{st}")).next().is_none() {
+        return 0.0;
+    }
+    let mut suite = Profile::default();
+    for seed in first..first + n {
+        crate::profile::measure_program(&gen(w, seed).program, &mut suite);
+    }
+    let key = |p: &Profile| p.get(&format!("insts/{st}")).max(1) as f64;
+    let (tn, sn) = (key(target), key(&suite));
+    let prefix = format!("op/{st}");
+    let share = |p: &Profile, total: f64, name: &str| p.get(&format!("{prefix}/{name}")) as f64 / total;
+    let ratio = |name: &str| {
+        let s = share(&suite, sn, name);
+        if s == 0.0 { 1.0 } else { (share(target, tn, name) / s).clamp(0.25, 4.0) }
+    };
+    for list in [&mut w.alu, &mut w.mem] {
+        for (name, wt) in list.iter_mut() {
+            *wt = ((*wt as f64) * ratio(name)).round().max(1.0) as u64;
+        }
+    }
+    w.select_rate = (w.select_rate * ratio("v_cndmask_b32")).min(0.15);
+    let branches = |p: &Profile, total: f64| p.under("cfg/branch").map(|x| x.1).sum::<u64>() as f64 / total;
+    // The profile counts branches over every stage.
+    let all = |p: &Profile| p.counts.iter().filter(|(k, _)| k.starts_with("insts/")).map(|x| *x.1).sum::<u64>().max(1) as f64;
+    let (tb, sb) = (branches(target, all(target)), branches(&suite, sn));
+    if sb > 0.0 && tb > 0.0 {
+        w.branch_rate = (w.branch_rate * (tb / sb).clamp(0.25, 4.0)).clamp(0.005, 0.15);
+    }
+    target.under(&prefix).map(|(name, _)| (share(target, tn, name) - share(&suite, sn, name)).abs()).sum::<f64>() * 100.0
+}
