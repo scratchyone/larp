@@ -280,6 +280,14 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
         if skip.skipped(r) {
             continue;
         }
+        // References: the title also counts them in its inlined code (the
+        // object header's count), which no record carries, so the player's
+        // counts are not the run's. Objects are kept to the end instead: a
+        // release played early would free what a later call still names.
+        if r.slot == 1 || r.slot == 2 {
+            report(|rep| *rep.notes.entry("references not played (objects kept)").or_default() += 1);
+            continue;
+        }
         calls += 1;
         let blocks = pending.remove(&r.thread).unwrap_or_default();
         BLOCKS.with(|b| *b.borrow_mut() = blocks);
