@@ -25,6 +25,9 @@ struct Shape {
     /// first lane (the lanes below the vertex count come there together: the
     /// first thread of each host wave of 32 is among them).
     first_acc: bool,
+    /// The same of the loop's value (made by a loop each lane runs its own
+    /// number of times: not made again at the first thread, refused).
+    first_loop: bool,
     /// A vertex output names the next lane's vertex.
     other_vertex: bool,
     /// A per-primitive output.
@@ -231,6 +234,9 @@ fn template(s: Shape) -> (Module, MeshCounts) {
     let first_x = if s.wave {
         m.call(vend, f_prefix, vec![k118, acc])
     } else if s.first_acc {
+        let x = m.call(vend, f_wave, vec![k118, fm]);
+        m.bin(vend, Bin::Add, acc, x)
+    } else if s.first_loop {
         m.call(vend, f_wave, vec![k118, acc])
     } else {
         acc
@@ -608,6 +614,11 @@ fn programs_that_do_not_split_are_refused_with_why() {
     assert_eq!(other.0, Some("a vertex written by another thread"));
     let prim = refused(Shape { prim_out: true, ..Shape::default() });
     assert_eq!(prim, (Some("a per-primitive output"), Some("a per-primitive output")));
+    let looped = refused(Shape { first_loop: true, ..Shape::default() });
+    assert_eq!(
+        looped.0,
+        Some("the vertex part reads the first lane of a value not shown alike in the group")
+    );
     let xor = refused(Shape { prim_xor: true, ..Shape::default() });
     assert_eq!(xor.1, Some("a primitive emitted by another thread"));
     let uav = refused(Shape { uav: true, ..Shape::default() });
