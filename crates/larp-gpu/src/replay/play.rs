@@ -67,7 +67,7 @@ impl Report {
 }
 
 fn name(t: u8, slot: u16) -> String {
-    super::gen::METHODS
+    super::methods::METHODS
         .iter()
         .find(|m| m.0 == t && m.1 == slot)
         .map_or_else(|| format!("{t}/{slot}"), |m| format!("{}({t}/{slot})", m.2))
@@ -200,7 +200,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
         let blocks = pending.remove(&r.thread).unwrap_or_default();
         BLOCKS.with(|b| *b.borrow_mut() = blocks);
         let mut rd = Rd::new(r.payload);
-        if let Err(why) = super::gen::play(r.table, r.slot, &mut rd) {
+        if let Err(why) = super::methods::play(r.table, r.slot, &mut rd) {
             report(|rep| {
                 let e = rep.failed.entry((r.table, r.slot)).or_insert((0, why));
                 e.0 += 1;

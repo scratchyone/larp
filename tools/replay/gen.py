@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates crates/larp-gpu/src/replay/gen.rs: the recording methods a
+"""Generates crates/larp-gpu/src/replay/methods.rs: the recording methods a
 capture puts in the function tables, and the player's calls of the same
 methods (HOME-3048).
 

@@ -50,7 +50,7 @@
 
 pub(crate) mod card;
 mod custom;
-mod gen;
+mod methods;
 pub(crate) mod mem;
 pub mod play;
 pub(crate) mod rec;
@@ -173,7 +173,7 @@ pub(crate) fn init() {
             tracing::error!(%e, dir = %dir.display(), "replay capture: the folder could not be made; no capture");
             return None;
         }
-        gen::install();
+        methods::install();
         set_mode(Mode::Capture);
         let mut r = rec::Rec::event(rec::Ev::Meta);
         let meta = format!(
@@ -183,7 +183,7 @@ pub(crate) fn init() {
         );
         r.raw(meta.as_bytes());
         r.finish();
-        tracing::info!(dir = %dir.display(), last, methods = gen::METHODS.len(), "replay capture: recording from here");
+        tracing::info!(dir = %dir.display(), last, methods = methods::METHODS.len(), "replay capture: recording from here");
         Some(Config { dir, last })
     });
 }
