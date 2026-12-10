@@ -311,16 +311,20 @@ fn implied(
     })
 }
 
-/// The values made of scalars and the first-lane reads they serve. `all`: per block, whether
-/// every lane runs it (`lower::all_lane_blocks`).
-pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
+/// The blocks in reverse postorder and each one's immediate dominator.
+fn dominator_tree(p: &Program) -> (Vec<usize>, Vec<usize>) {
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut index = vec![usize::MAX; p.blocks.len()];
     for (n, &b) in order.iter().enumerate() {
         index[b] = n;
     }
     let idom = crate::ir::idoms(&p.blocks, &order, &index);
-    let dominates = |a: usize, mut b: usize| loop {
+    (order, idom)
+}
+
+/// Whether block `a` dominates block `b`.
+fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    loop {
         if a == b {
             return true;
         }
@@ -329,7 +333,142 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
             return false;
         }
         b = d;
+    }
+}
+
+/// Whether `t` holds in every lane that is in block `at`, from what holds there
+/// ([`Structured::reach`]) and from how the lane came into the blocks whose joined lane masks
+/// ([`Atom::Phi`]) the question is built from: EXEC put back after a branch whose arms end in
+/// per-lane loops is such a join, which the structurisation keeps as an atom of its own.
+///
+/// A join is taken apart edge by edge. Its block dominates `at`, so the lane's bit of it is
+/// the mask that came over the edge the lane last came in by, and what held as the lane left
+/// that edge's block (its `reach`, and the branch it took unless the whole wave took it)
+/// still holds where it is built from lane bits that are not written under the join's block
+/// (none since). Up to [`DEPTH`] joins, one inside the other, and [`STEPS`] questions; beyond
+/// that the answer is "not known".
+pub(super) fn holds(p: &Program, st: &Structured, at: usize, t: Bool) -> bool {
+    let (_, idom) = dominator_tree(p);
+    let mut def: HashMap<Value, usize> = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        def.extend(block.phis.iter().map(|phi| (phi.value, b)));
+        def.extend(
+            block
+                .insts
+                .iter()
+                .flat_map(|i| i.writes.iter().map(move |&(_, w)| (w, b))),
+        );
+    }
+    let ask = Ask {
+        p,
+        st,
+        def: &def,
+        idom: &idom,
+        seen: std::cell::RefCell::new(Meets::default()),
+        steps: std::cell::Cell::new(STEPS),
+        at,
+        t,
     };
+    ask.by_edges(&[(st.reach[at], true)], &[], DEPTH)
+}
+
+/// One question of [`holds`].
+struct Ask<'a> {
+    p: &'a Program,
+    st: &'a Structured,
+    def: &'a HashMap<Value, usize>,
+    idom: &'a [usize],
+    seen: std::cell::RefCell<Meets>,
+    steps: std::cell::Cell<usize>,
+    at: usize,
+    t: Bool,
+}
+
+impl Ask<'_> {
+    /// Whether `t` holds with `facts`, taking apart joins not yet in `split`.
+    fn by_edges(&self, facts: &[(Bool, bool)], split: &[Value], depth: usize) -> bool {
+        if self.steps.get() == 0 {
+            return false;
+        }
+        self.steps.set(self.steps.get() - 1);
+        let st = self.st;
+        let mut all = facts.to_vec();
+        all.push((self.t, false));
+        if !st.bools.meet_seen(&all, &mut self.seen.borrow_mut()) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let mut joins: Vec<Value> = all
+            .iter()
+            .flat_map(|f| st.bools.support(f.0))
+            .filter_map(|a| match a {
+                Atom::Phi(x) if !split.contains(&x) => Some(x),
+                _ => None,
+            })
+            .collect();
+        joins.sort_unstable();
+        joins.dedup();
+        joins.into_iter().any(|x| {
+            let (Some(&head), Some(edges), Some(&bit)) =
+                (self.def.get(&x), st.phi_masks.get(&x), st.masks.get(&x))
+            else {
+                return false;
+            };
+            let preds = &self.p.blocks[head].preds;
+            if st.bools.node(bit) != Some((Atom::Phi(x), Bool::FALSE, Bool::TRUE))
+                || edges.len() != preds.len()
+                || !dominates(self.idom, head, self.at)
+            {
+                return false;
+            }
+            // (built from a lane bit written under the join's block: maybe written again since)
+            let stale = |b: Bool| {
+                st.bools.support(b).iter().any(|a| {
+                    a.values().any(|v| {
+                        self.def
+                            .get(&v)
+                            .is_some_and(|&d| dominates(self.idom, head, d))
+                    })
+                })
+            };
+            let mut split = split.to_vec();
+            split.push(x);
+            edges.iter().zip(preds).all(|(&m, &q)| {
+                let took = match st.exits[q] {
+                    LaneExit::Branch {
+                        when,
+                        taken,
+                        not_taken,
+                    } if taken != not_taken && !st.wide.contains(&q) => Some((when, taken == head)),
+                    _ => None,
+                };
+                let mut f = facts.to_vec();
+                f.extend(
+                    [(st.reach[q], true)]
+                        .into_iter()
+                        .chain(took)
+                        .filter(|&(b, _)| !stale(b)),
+                );
+                if stale(m) {
+                    return self.by_edges(&f, &split, depth - 1);
+                }
+                [true, false].into_iter().all(|v| {
+                    let mut f = f.clone();
+                    f.extend([(bit, v), (m, v)]);
+                    self.by_edges(&f, &split, depth - 1)
+                })
+            })
+        })
+    }
+}
+
+/// The values made of scalars and the first-lane reads they serve. `all`: per block, whether
+/// every lane runs it (`lower::all_lane_blocks`).
+pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
+    let (order, idom) = dominator_tree(p);
+    let dominates = |a: usize, b: usize| dominates(&idom, a, b);
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     // where each value is written (program inputs: nowhere, before everything)
     let mut def: HashMap<Value, (usize, Option<usize>)> = HashMap::new();

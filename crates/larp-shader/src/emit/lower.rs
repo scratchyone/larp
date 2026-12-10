@@ -17673,6 +17673,20 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Whether every lane that reaches export `i` of block `b` of a vertex program is in its
+    /// EXEC, though the guard left by [`crate::structure`] does not show it: EXEC put back
+    /// after a branch whose arms ran per-lane loops is joined there from masks the pass
+    /// keeps as their own atoms ([`super::made::holds`] takes those joins apart).
+    fn exec_put_back(&mut self, b: usize, i: usize) -> Result<bool, Why> {
+        if self.s.pixel || self.gone(b)?.is_some() {
+            return Ok(false);
+        }
+        let Some(t) = self.x.st.guards[b][i] else {
+            return Ok(true);
+        };
+        Ok(super::made::holds(self.x.p, self.x.st, b, t))
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -17697,13 +17711,14 @@ impl<'a> Lower<'a> {
                         && self.x.st.guards[b][k] == self.x.st.guards[b][i]
                 })
             };
-            if !(self.s.pixel && (e.done || before_done())) {
+            if self.s.pixel && (e.done || before_done()) {
+                let t = self.s.m.bool(true);
+                let kill = self.s.m.bin(c, Bin::Xor, g, t);
+                self.s
+                    .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+            } else if !self.exec_put_back(b, i)? {
                 return Err("a conditional export");
             }
-            let t = self.s.m.bool(true);
-            let kill = self.s.m.bin(c, Bin::Xor, g, t);
-            self.s
-                .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
         }
         if mesh && e.target == Target::Primitive {
             return self.emit_indices(e, guard);
@@ -19902,5 +19917,155 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+#[cfg(test)]
+mod export_after_loops_tests {
+    use crate::native::{HwStage, NativeProgram, StageIo, Usage, VsOutput};
+    use crate::{Container, ShaderError, io, ir, resource, structure};
+
+    /// A vertex program whose exports follow an if/else with a per-lane loop in each arm (a
+    /// lane leaves when its counter reaches 0), EXEC put back after each loop and after the
+    /// branch, as LLVM lays it out (wave32; assembled by LLVM 19 for gfx1030).
+    const IF_ELSE_LOOPS: [u32; 33] = [
+        0x7D88_0088, // v_cmp_gt_u32 vcc_lo, 8, v0
+        0xBE8A_3C6A, // s_and_saveexec_b32 s10, vcc_lo
+        0x890A_0A7E, // s_xor_b32 s10, exec_lo, s10
+        0xBF88_0009, // s_cbranch_execz ELSE
+        0x3604_0087, // v_and_b32 v2, 7, v0
+        0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+        0xBE8C_0380, // s_mov_b32 s12, 0
+        0x4A04_04C1, // LA: v_add_nc_u32 v2, -1, v2
+        0x7D84_0480, // v_cmp_eq_u32 vcc_lo, 0, v2
+        0x880C_0C6A, // s_or_b32 s12, vcc_lo, s12
+        0x8A7E_0C7E, // s_andn2_b32 exec_lo, exec_lo, s12
+        0xBF89_FFFB, // s_cbranch_execnz LA
+        0x887E_0C7E, // s_or_b32 exec_lo, exec_lo, s12
+        0xBE8A_3D0A, // ELSE: s_or_saveexec_b32 s10, s10
+        0x897E_0A7E, // s_xor_b32 exec_lo, exec_lo, s10
+        0xBF88_0009, // s_cbranch_execz END
+        0x3606_0083, // v_and_b32 v3, 3, v0
+        0x4A06_0681, // v_add_nc_u32 v3, 1, v3
+        0xBE8E_0380, // s_mov_b32 s14, 0
+        0x4A06_06C1, // LB: v_add_nc_u32 v3, -1, v3
+        0x7D84_0680, // v_cmp_eq_u32 vcc_lo, 0, v3
+        0x880E_0E6A, // s_or_b32 s14, vcc_lo, s14
+        0x8A7E_0E7E, // s_andn2_b32 exec_lo, exec_lo, s14
+        0xBF89_FFFB, // s_cbranch_execnz LB
+        0x887E_0E7E, // s_or_b32 exec_lo, exec_lo, s14
+        0x887E_0A7E, // END: s_or_b32 exec_lo, exec_lo, s10
+        0x7E08_02F2, // v_mov_b32 v4, 1.0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xF800_020F, // exp param0 v0, v0, v4, v4
+        0x0404_0000,
+        0xF800_08CF, // exp pos0 v4, v4, v5, v4 done
+        0x0405_0404,
+        0xBF81_0000, // s_endpgm
+    ];
+
+    /// The same in wave64.
+    const IF_ELSE_LOOPS_64: [u32; 33] = [
+        0x7D88_0088,
+        0xBE8A_246A,
+        0x898A_0A7E,
+        0xBF88_0009,
+        0x3604_0087,
+        0x4A04_0481,
+        0xBE8C_0480,
+        0x4A04_04C1,
+        0x7D84_0480,
+        0x888C_0C6A,
+        0x8AFE_0C7E,
+        0xBF89_FFFB,
+        0x88FE_0C7E,
+        0xBE8A_250A,
+        0x89FE_0A7E,
+        0xBF88_0009,
+        0x3606_0083,
+        0x4A06_0681,
+        0xBE8E_0480,
+        0x4A06_06C1,
+        0x7D84_0680,
+        0x888E_0E6A,
+        0x8AFE_0E7E,
+        0xBF89_FFFB,
+        0x88FE_0E7E,
+        0x88FE_0A7E,
+        0x7E08_02F2,
+        0x7E0A_0280,
+        0xF800_020F,
+        0x0404_0000,
+        0xF800_08CF,
+        0x0405_0404,
+        0xBF81_0000,
+    ];
+
+    /// The word that puts EXEC back after the branch (`END:`).
+    const PUT_BACK: usize = 25;
+
+    fn translate(words: &[u32], wave64: bool) -> Result<(), ShaderError> {
+        let native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Vs {
+                inputs: Vec::new(),
+                outputs: vec![VsOutput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    param: 0,
+                    fp16: false,
+                    pack2: false,
+                }],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let stage_io = io::raise(&p, &native)?;
+        let raw = native.code.clone();
+        let c = Container {
+            digest: [0; 16],
+            version: (1, 0),
+            size: raw.len(),
+            parts: Vec::new(),
+            raw: &raw,
+        };
+        super::super::emit(&c, &native, &p, &st, &stage_io, &res).map(|_| ())
+    }
+
+    #[test]
+    fn an_export_after_per_lane_loops_in_both_arms_is_not_conditional() {
+        // Every lane that reaches the exports is in EXEC: the mask joined after the arm with
+        // the loop is taken apart by the edge each lane came in by (`made::holds`).
+        for (words, wave64) in [(&IF_ELSE_LOOPS, false), (&IF_ELSE_LOOPS_64, true)] {
+            if let Err(e) = translate(words, wave64) {
+                panic!("wave64 {wave64}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_export_without_exec_put_back_is_still_conditional() {
+        // Without the last `s_or` only the lanes of the else arm are in EXEC at the exports.
+        for (words, wave64) in [(&IF_ELSE_LOOPS, false), (&IF_ELSE_LOOPS_64, true)] {
+            let mut words = words.to_vec();
+            words.remove(PUT_BACK);
+            let r = translate(&words, wave64);
+            assert!(
+                matches!(
+                    r,
+                    Err(ShaderError::Unsupported {
+                        what: "a conditional export",
+                        ..
+                    })
+                ),
+                "wave64 {wave64}: {r:?}"
+            );
+        }
     }
 }
