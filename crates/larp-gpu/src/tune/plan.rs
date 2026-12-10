@@ -520,11 +520,33 @@ pub(crate) fn layout_now(
     last(entries).or_else(|| last(start))
 }
 
+/// How a command writes a texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    Unordered,
+    Target,
+    Depth,
+}
+
 /// Whether a subresource in `layout` (`D3D12_BARRIER_LAYOUT`) may be one a
-/// dispatch writes through an unordered access view: UNORDERED_ACCESS,
-/// COMMON, or their direct and compute queue forms.
-pub(crate) fn writable_layout(layout: u32) -> bool {
-    matches!(layout, 0 | 3 | 18 | 20 | 24 | 26)
+/// command writes as `role`: UNORDERED_ACCESS, RENDER_TARGET or
+/// DEPTH_STENCIL_WRITE, COMMON, or their direct and compute queue forms.
+pub(crate) fn writable_layout(role: Role, layout: u32) -> bool {
+    match role {
+        Role::Unordered => matches!(layout, 0 | 3 | 18 | 20 | 24 | 26),
+        Role::Target => matches!(layout, 0 | 2 | 18),
+        Role::Depth => matches!(layout, 0 | 4 | 18),
+    }
+}
+
+/// The view a texture's own description stands for (no view description):
+/// mip 0, every array slice.
+pub(crate) fn whole_view(volume: bool, array: u32) -> UavRange {
+    if !volume && array > 1 {
+        UavRange { dimension: UAV_TEXTURE2DARRAY, mip: 0, first_slice: 0, slices: u32::MAX, plane: 0 }
+    } else {
+        UavRange { dimension: if volume { UAV_TEXTURE3D } else { UAV_TEXTURE2D }, mip: 0, first_slice: 0, slices: 1, plane: 0 }
+    }
 }
 
 /// Whether `layout` holds a copy's access without a barrier: its read
@@ -673,12 +695,12 @@ pub(crate) fn run_line(
     ns: Option<u64>,
     out: Option<&str>,
     same_as_ref: bool,
-    shape: [u32; 3],
+    shape: &str,
 ) -> String {
     let mut s = String::with_capacity(200);
     let _ = write!(
         s,
-        "{{\"program\":{},\"variant\":{},\"frame\":{frame},\"cmd\":[{},{}],\"rep\":{},\"ns\":{},\"out\":{},\"same_as_ref\":{same_as_ref},\"shape\":[{},{},{}]",
+        "{{\"program\":{},\"variant\":{},\"frame\":{frame},\"cmd\":[{},{}],\"rep\":{},\"ns\":{},\"out\":{},\"same_as_ref\":{same_as_ref},\"shape\":{shape}",
         quoted(program),
         quoted(variant.unwrap_or("ref")),
         cmd.0,
@@ -686,9 +708,6 @@ pub(crate) fn run_line(
         run.rep.map_or_else(|| "null".to_owned(), |r| r.to_string()),
         ns.map_or_else(|| "null".to_owned(), |n| n.to_string()),
         out.map_or_else(|| "null".to_owned(), quoted),
-        shape[0],
-        shape[1],
-        shape[2],
     );
     if run.rep.is_none() {
         s.push_str(",\"warm\":true");

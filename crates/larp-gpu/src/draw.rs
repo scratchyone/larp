@@ -6352,13 +6352,16 @@ impl State {
         self.observe_rr_dispatch(p);
         #[cfg(feature = "diagnostics")]
         if crate::tune::on() {
-            crate::tune::dispatch(
+            crate::tune::command(
                 list,
-                crate::tune::Dispatch {
-                    groups: [x, y, z],
+                crate::tune::Command {
+                    work: crate::tune::Work::Dispatch([x, y, z]),
                     cmd: self.tape_cmd("dispatch", crate::tape::Shape::Grid([x, y, z]), true),
                     uavs: uav_views(p, &self.compute),
+                    targets: Vec::new(),
+                    depth: None,
                     split: matches!(p.group_base, Some(_) if x > crate::indirect::PART),
+                    graphics: None,
                     p,
                 },
             );
@@ -6404,6 +6407,33 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The timing lane (`crate::tune`): the title's draw `work` with the
+    /// bound pipeline `p`, about to be recorded.
+    #[cfg(feature = "diagnostics")]
+    fn tune_draw(&self, list: &HostList, p: &HostPipeline, work: crate::tune::Work, kind: &'static str, shape: crate::tape::Shape) {
+        let targets = self
+            .target_views
+            .iter()
+            .filter(|r| crate::resource::host_resource(r.resource).is_some())
+            .map(|r| (r.resource as usize, r.desc()))
+            .collect();
+        let depth = (self.depth != 0 && self.depth_state == DEPTH_WRITE)
+            .then(|| (self.depth, self.depth_view.as_ref().and_then(crate::descriptor::RtvRecord::depth_desc)));
+        crate::tune::command(
+            list,
+            crate::tune::Command {
+                work,
+                cmd: self.tape_cmd(kind, shape, false),
+                uavs: uav_views(p, &self.graphics),
+                targets,
+                depth,
+                split: false,
+                graphics: crate::pipeline::graphics_state(self.pipeline as This),
+                p,
+            },
+        );
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -9279,6 +9309,11 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            #[cfg(feature = "diagnostics")]
+            if crate::tune::on() {
+                let work = crate::tune::Work::Draw { count, instances, from, first_instance };
+                self.tune_draw(list, p, work, "draw", crate::tape::Shape::Draw { vertices: count, instances });
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -9592,6 +9627,11 @@ impl State {
             if let Some(viewport) = hud {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
+            }
+            #[cfg(feature = "diagnostics")]
+            if crate::tune::on() {
+                let work = crate::tune::Work::Indexed { indices, instances, first, base, first_instance };
+                self.tune_draw(list, p, work, "draw_indexed", crate::tape::Shape::Indexed { indices, instances });
             }
             // SAFETY: an open list with everything set.
             unsafe {

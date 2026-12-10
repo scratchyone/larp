@@ -189,7 +189,12 @@ fn layouts_come_from_the_list_then_the_submitted_ones() {
     let start = [([0, 0, 0, 0, 0, 0], 0), ([1, 0, 0, 0, 0, 0], 3)];
     assert_eq!(layout_now(1, 2, 1, &start, &[]), Some(3));
     assert_eq!(layout_now(5, 2, 1, &start, &[]), None);
-    assert!(writable_layout(3) && writable_layout(0) && writable_layout(26) && !writable_layout(6));
+    assert!(writable_layout(Role::Unordered, 3) && writable_layout(Role::Unordered, 0) && writable_layout(Role::Unordered, 26));
+    assert!(!writable_layout(Role::Unordered, 6) && !writable_layout(Role::Unordered, 2));
+    assert!(writable_layout(Role::Target, 2) && !writable_layout(Role::Target, 3));
+    assert!(writable_layout(Role::Depth, 4) && !writable_layout(Role::Depth, 5));
+    assert_eq!(whole_view(false, 6).slices, u32::MAX);
+    assert_eq!(whole_view(true, 1).dimension, UAV_TEXTURE3D);
     assert!(copy_held(0, true) && copy_held(0, false) && !copy_held(3, true) && !copy_held(3, false));
 }
 
@@ -252,13 +257,13 @@ fn row_hash_skips_row_padding() {
 fn lines_are_the_packs_format() {
     let run = Run { rep: Some(3), slot: 1 };
     assert_eq!(
-        run_line("cs:6d7f", Some("bbbb"), 900, (7, 12), run, Some(12345), Some("0011223344556677"), true, [8, 4, 1]),
+        run_line("cs:6d7f", Some("bbbb"), 900, (7, 12), run, Some(12345), Some("0011223344556677"), true, "[8,4,1]"),
         r#"{"program":"cs:6d7f","variant":"bbbb","frame":900,"cmd":[7,12],"rep":3,"ns":12345,"out":"0011223344556677","same_as_ref":true,"shape":[8,4,1]}"#
     );
     let warm = Run { rep: None, slot: 0 };
     assert_eq!(
-        run_line("cs:6d7f", None, 900, (7, 12), warm, None, None, false, [1, 1, 1]),
-        r#"{"program":"cs:6d7f","variant":"ref","frame":900,"cmd":[7,12],"rep":null,"ns":null,"out":null,"same_as_ref":false,"shape":[1,1,1],"warm":true}"#
+        run_line("ps:6d7f", None, 900, (7, 12), warm, None, None, false, r#"{"vtx":3,"inst":1}"#),
+        r#"{"program":"ps:6d7f","variant":"ref","frame":900,"cmd":[7,12],"rep":null,"ns":null,"out":null,"same_as_ref":false,"shape":{"vtx":3,"inst":1},"warm":true}"#
     );
     for line in [
         pso_line("cs:6d7f", "bbbb", 12.5, true, r#"{"opt":"0x3"}"#),

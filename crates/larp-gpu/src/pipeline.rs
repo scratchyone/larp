@@ -980,6 +980,16 @@ pub(crate) fn peek_host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> 
     make::peek(&pipeline(this).host)
 }
 
+/// Diagnostics (the timing lane, `crate::tune`): the graphics state a
+/// title pipeline was made with.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn graphics_state(this: This) -> Option<Arc<host::GraphicsState>> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).host.graphics.clone()
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask

@@ -2840,6 +2840,47 @@ impl HostPipeline {
     }
 }
 
+/// Diagnostics (the timing lane, `crate::tune`): a graphics pipeline of the
+/// title's state `g` and root signature `root` with vertex program `vs` and
+/// pixel program `ps`, made as [`HostPipeline::new`] makes a plain one (no
+/// rectangle geometry stage, no depth bounds, no quad mask), and kept out
+/// of every cache.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn tune_graphics(
+    device: &ID3D12Device,
+    g: &GraphicsState,
+    root: &ID3D12RootSignature,
+    vs: &[u8],
+    ps: &[u8],
+) -> windows::core::Result<ID3D12PipelineState> {
+    if g.depth_bounds || g.topology.0 == RECTANGLES {
+        return Err(windows::core::Error::empty());
+    }
+    let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
+        PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr().cast(), BytecodeLength: ps.len() },
+        BlendState: host_blend(&g.blend, &g.targets),
+        SampleMask: g.sample_mask,
+        RasterizerState: g.rasterizer,
+        DepthStencilState: g.depth,
+        InputLayout: D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: g.inputs.as_ptr(), NumElements: g.inputs.len() as u32 },
+        IBStripCutValue: g.strip_cut,
+        PrimitiveTopologyType: match g.topology.0 {
+            RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            _ => g.topology,
+        },
+        NumRenderTargets: g.targets.NumRenderTargets,
+        RTVFormats: g.targets.RTFormats,
+        DSVFormat: g.depth_format,
+        SampleDesc: g.samples,
+        ..Default::default()
+    };
+    // SAFETY: the description's pointers outlive the call.
+    unsafe { device.CreateGraphicsPipelineState(&desc) }
+}
+
 /// The host's cached pipeline in `cached` (none: an empty one), as a
 /// description or a stream gives it at creation (`pipeline::blobs`).
 fn cached_pso(cached: Option<&[u8]>) -> D3D12_CACHED_PIPELINE_STATE {

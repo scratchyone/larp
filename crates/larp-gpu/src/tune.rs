@@ -79,7 +79,7 @@ struct Lane {
     index: HashMap<String, usize>,
     /// Per program: the made pipelines (reference DXIL check done), by
     /// root signature.
-    made: HashMap<String, Made>,
+    made: HashMap<(String, usize), Made>,
     frames: Frames,
     /// The window's first frame, once known.
     first: Option<u64>,
@@ -94,11 +94,11 @@ struct Lane {
     finished: bool,
 }
 
-/// A program's pipelines for one live translation and root signature: the
-/// variants' (`None`: its creation failed), or why none are.
+/// A program's pipelines for one live translation, by root signature (a
+/// dispatch's) or live pipeline (a draw's): the variants' (`None`: its
+/// creation failed), or why none are.
 struct Made {
     live: usize,
-    root: usize,
     pipelines: Result<Vec<Option<ID3D12PipelineState>>, String>,
 }
 
@@ -243,18 +243,61 @@ pub(crate) fn interface_digest(host: &larp_shader::emit::HostShader) -> String {
 }
 
 // ----------------------------------------------------------------------------
-// One dispatch.
+// One command.
 
-/// A dispatch as the bind left it, for [`dispatch`].
-pub(crate) struct Dispatch<'a> {
-    pub(crate) groups: [u32; 3],
+/// The title's work a command does, as it is recorded.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Work {
+    Dispatch([u32; 3]),
+    Draw { count: u32, instances: u32, from: u32, first_instance: u32 },
+    Indexed { indices: u32, instances: u32, first: u32, base: i32, first_instance: u32 },
+}
+
+impl Work {
+    /// Its `shape` in the results, as the frame tape writes shapes.
+    fn shape(&self) -> String {
+        match *self {
+            Work::Dispatch([x, y, z]) => format!("[{x},{y},{z}]"),
+            Work::Draw { count, instances, .. } => format!("{{\"vtx\":{count},\"inst\":{instances}}}"),
+            Work::Indexed { indices, instances, .. } => format!("{{\"idx\":{indices},\"inst\":{instances}}}"),
+        }
+    }
+
+    /// Records it on `l`.
+    ///
+    /// # Safety
+    /// An open list with everything the work needs set.
+    unsafe fn record(&self, l: &ID3D12GraphicsCommandList) {
+        // SAFETY: the caller's.
+        unsafe {
+            match *self {
+                Work::Dispatch([x, y, z]) => l.Dispatch(x, y, z),
+                Work::Draw { count, instances, from, first_instance } => l.DrawInstanced(count, instances, from, first_instance),
+                Work::Indexed { indices, instances, first, base, first_instance } => {
+                    l.DrawIndexedInstanced(indices, instances, first, base, first_instance);
+                }
+            }
+        }
+    }
+}
+
+/// A command as the bind left it, about to be recorded, for [`command`].
+pub(crate) struct Command<'a> {
+    pub(crate) work: Work,
     /// The tape's description of the command (its write set).
     pub(crate) cmd: crate::tape::Cmd,
     /// The unordered access views of textures its tables name: the title
     /// texture and the view's description (`None`: the texture's own).
     pub(crate) uavs: Vec<(usize, Option<[u32; 10]>)>,
+    /// A draw's render targets: the title texture and the view's
+    /// description.
+    pub(crate) targets: Vec<(usize, Option<D3D12_RENDER_TARGET_VIEW_DESC>)>,
+    /// A draw's depth texture, where its view writes it.
+    pub(crate) depth: Option<(usize, Option<D3D12_DEPTH_STENCIL_VIEW_DESC>)>,
     /// The title's dispatch is run in parts (group base): not timed.
     pub(crate) split: bool,
+    /// A draw's pipeline state as the title made it.
+    pub(crate) graphics: Option<Arc<crate::pipeline::host::GraphicsState>>,
     pub(crate) p: &'a HostPipeline,
 }
 
@@ -280,7 +323,7 @@ struct Job {
     variants: Vec<String>,
     frame: u64,
     cmd: (u64, u32),
-    shape: [u32; 3],
+    shape: String,
     runs: Vec<Run>,
     saves: Vec<SavedShape>,
     slot: u64,
@@ -297,18 +340,21 @@ struct SavedShape {
     rows: Option<(u64, u64, u32, u32)>,
 }
 
-/// With [`on`]: the title's dispatch on `list`, bound and about to be
-/// recorded. Records the lane's runs ahead of it where its program is in
-/// the pack and the frame is in the window; leaves the list as the bind
-/// left it (same pipeline, root arguments untouched).
-pub(crate) fn dispatch(list: &HostList, d: Dispatch<'_>) {
+/// With [`on`]: the title's dispatch or draw on `list`, bound and about to
+/// be recorded. Records the lane's runs ahead of it where its program (a
+/// dispatch's, a draw's pixel program) is in the pack and the frame is in
+/// the window; leaves the list as the bind left it (same pipeline, root
+/// arguments and targets untouched).
+pub(crate) fn command(list: &HostList, c: Command<'_>) {
     let frame = crate::queue::presented();
     let mut g = lock();
     let Some(lane) = g.as_mut() else { return };
     if !lane.in_window(frame) {
         return;
     }
-    let Some(stage) = d.p.stages.first() else { return };
+    let compute = matches!(c.work, Work::Dispatch(_));
+    let stage = if compute { c.p.stages.first() } else { c.p.stages.iter().find(|s| s.shader.stage == "pixel") };
+    let Some(stage) = stage else { return };
     let program = format!("{}:{}", crate::gpuprof::tag(stage.shader.stage), stage.shader.hash).to_ascii_lowercase();
     let Some(&at) = lane.index.get(&program) else { return };
     let cmd = crate::tape::place(list).unwrap_or_else(|| {
@@ -316,26 +362,43 @@ pub(crate) fn dispatch(list: &HostList, d: Dispatch<'_>) {
         *n += 1;
         (list.id(), *n - 1)
     });
-    if d.split {
-        return lane.skip(&program, frame, cmd, "dispatch run in parts (group base)");
-    }
-    if d.cmd.access.unknown {
-        return lane.skip(&program, frame, cmd, "write set unknown");
+    let refused = if c.split {
+        Some("dispatch run in parts (group base)")
+    } else if c.cmd.access.unknown {
+        Some("write set unknown")
+    } else if list.queries().open() {
+        Some("a query is open around it")
+    } else if !compute && (c.p.mesh || c.p.stages.len() != 2) {
+        Some("not a vertex and pixel pipeline (mesh pipelines are not timed yet)")
+    } else if !compute && (c.p.rects || c.p.quad_stage || stage.quad) {
+        Some("a rectangle or quad mask pipeline")
+    } else if !compute && c.graphics.is_none() {
+        Some("no pipeline state of the title's")
+    } else {
+        None
+    };
+    if let Some(why) = refused {
+        return lane.skip(&program, frame, cmd, why);
     }
     // The live translation must be the pack's reference.
     let t = stage.translated();
     let entry = lane.manifest.programs[at].clone();
-    let root = d.p.root.as_raw() as usize;
+    let key = if compute { c.p.root.as_raw() as usize } else { c.p.pso.as_raw() as usize };
     let live = std::ptr::from_ref(t) as usize;
-    if lane.made.get(&program).is_none_or(|m| m.root != root || m.live != live) {
+    let made_key = (program.clone(), key);
+    if lane.made.get(&made_key).is_none_or(|m| m.live != live) {
         let made = if interface_digest(&t.host) == entry.interface {
-            make(lane, &entry, &t.host.dxil, &d.p.root)
+            let how = match &c.graphics {
+                Some(g) if !compute => Make::Graphics { g: g.clone(), vs: c.p.stages[0].translated().host.dxil.clone() },
+                _ => Make::Compute,
+            };
+            make(lane, &entry, &t.host.dxil, &c.p.root, &how)
         } else {
             Err("interface differs from the pack's (another translator or a fallback pipeline)".to_owned())
         };
-        lane.made.insert(program.clone(), Made { live, root, pipelines: made });
+        lane.made.insert(made_key.clone(), Made { live, pipelines: made });
     }
-    let pipelines = match &lane.made[&program].pipelines {
+    let pipelines = match &lane.made[&made_key].pipelines {
         Ok(p) => p.clone(),
         Err(why) => {
             let why = why.clone();
@@ -348,7 +411,7 @@ pub(crate) fn dispatch(list: &HostList, d: Dispatch<'_>) {
         .zip(pipelines)
         .filter_map(|(v, p)| Some((v.id.clone(), p?)))
         .collect();
-    let saves = match saves_of(list, &d) {
+    let saves = match saves_of(list, &c) {
         Ok(s) => s,
         Err(why) => return lane.skip(&program, frame, cmd, &why),
     };
@@ -363,9 +426,9 @@ pub(crate) fn dispatch(list: &HostList, d: Dispatch<'_>) {
         Take::Done | Take::Later => return,
         Take::TooBig => return lane.skip(&program, frame, cmd, "its read-backs are more than LARP_TUNE_MB"),
     }
-    let mut pipes = vec![d.p.pso.clone()];
+    let mut pipes = vec![c.p.pso.clone()];
     pipes.extend(variants.iter().map(|(_, p)| p.clone()));
-    match record(list, &d, &saves, slot, &runs, &pipes) {
+    match record(list, &c, &saves, slot, &runs, &pipes) {
         Ok((readback, stamps)) => {
             let frequency = crate::host::host()
                 .and_then(|h| h.queue_clock(if list.is_compute() { crate::queues::COMPUTE } else { crate::queues::GRAPHICS }))
@@ -377,7 +440,7 @@ pub(crate) fn dispatch(list: &HostList, d: Dispatch<'_>) {
                 variants: variants.into_iter().map(|(id, _)| id).collect(),
                 frame,
                 cmd,
-                shape: d.groups,
+                shape: c.work.shape(),
                 runs,
                 saved_bytes: saves.iter().map(|s| s.bytes).sum(),
                 saves: saves
@@ -409,6 +472,14 @@ pub(crate) fn dispatch(list: &HostList, d: Dispatch<'_>) {
     }
 }
 
+/// How a variant's pipeline is made: a compute pipeline of the root
+/// signature, or the title's graphics state with the live vertex program
+/// and the variant's pixel program.
+enum Make {
+    Compute,
+    Graphics { g: Arc<crate::pipeline::host::GraphicsState>, vs: Vec<u8> },
+}
+
 /// The variants' pipelines for root signature `root`, after the check
 /// that `live` is the pack's reference DXIL; a `pso` line each.
 fn make(
@@ -416,6 +487,7 @@ fn make(
     entry: &plan::Program,
     live: &[u8],
     root: &ID3D12RootSignature,
+    how: &Make,
 ) -> Result<Vec<Option<ID3D12PipelineState>>, String> {
     let pack = lane.config.pack.clone();
     let dxil = |id: &str| std::fs::read(pack.join("dxil").join(format!("{id}.dxil")));
@@ -428,15 +500,18 @@ fn make(
     let mut out = Vec::with_capacity(entry.variants.len());
     for v in &entry.variants {
         let started = std::time::Instant::now();
-        let made = dxil(&v.id).ok().and_then(|code| {
-            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                // SAFETY: a borrowed pointer the description never releases.
-                pRootSignature: unsafe { std::mem::transmute_copy(root) },
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                ..Default::default()
-            };
-            // SAFETY: the description's pointers outlive the call.
-            unsafe { host.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) }.ok()
+        let made = dxil(&v.id).ok().and_then(|code| match how {
+            Make::Compute => {
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: a borrowed pointer the description never releases.
+                    pRootSignature: unsafe { std::mem::transmute_copy(root) },
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                };
+                // SAFETY: the description's pointers outlive the call.
+                unsafe { host.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) }.ok()
+            }
+            Make::Graphics { g, vs } => crate::pipeline::host::tune_graphics(&host.device, g, root, vs, &code).ok(),
         });
         let ms = started.elapsed().as_secs_f64() * 1e3;
         let line = plan::pso_line(&entry.program, &v.id, ms, made.is_some(), &v.knobs);
@@ -446,85 +521,109 @@ fn make(
     Ok(out)
 }
 
-/// Every byte the dispatch may write, as host buffer regions and texture
-/// subresources, each with its place in a saved copy.
-fn saves_of(list: &HostList, d: &Dispatch<'_>) -> Result<Vec<Saved>, String> {
+/// The subresources `range` names of `texture` and the layout each is in
+/// now on `list`, which must be one `role` writes in; each saved at `at`
+/// on.
+fn texture_saves(
+    list: &HostList,
+    texture: &Arc<crate::resource::HostTexture>,
+    range: plan::UavRange,
+    role: plan::Role,
+    at: &mut u64,
+    out: &mut Vec<Saved>,
+) -> Result<(), String> {
     let host = crate::host::host().ok_or("no host device")?;
+    // SAFETY: a live texture.
+    let td = unsafe { texture.texture.GetDesc() };
+    if td.SampleDesc.Count > 1 {
+        return Err("writes a multisampled texture".into());
+    }
+    let [mips, array, planes] = texture.shape();
+    let array = if td.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { array };
+    let subs = plan::uav_subresources(range, mips, array, planes).ok_or("a view outside its texture")?;
+    let start = texture.layouts();
+    let entries = list.layout_entries(texture);
+    for sub in subs {
+        let layout = plan::layout_now(sub, mips, array, &start, &entries).ok_or("a written subresource's layout is unknown")?;
+        if !plan::writable_layout(role, layout) {
+            return Err(format!("a written subresource ({role:?}) is in layout {layout}"));
+        }
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let (mut rows, mut row_bytes, mut total) = (0u32, 0u64, 0u64);
+        // SAFETY: a live texture's description; outputs for one subresource.
+        unsafe {
+            host.device.GetCopyableFootprints(&td, sub, 1, *at, Some(&mut footprint), Some(&mut rows), Some(&mut row_bytes), Some(&mut total));
+        }
+        if total == 0 || total == u64::MAX {
+            return Err("a written subresource has no copyable footprint".into());
+        }
+        out.push(Saved { what: Source::Texture { texture: texture.clone(), sub, layout, footprint, rows, row_bytes }, at: *at, bytes: total });
+        *at = (*at + total).next_multiple_of(512);
+    }
+    Ok(())
+}
+
+/// Every byte the command may write, as host buffer regions and texture
+/// subresources, each with its place in a saved copy.
+fn saves_of(list: &HostList, c: &Command<'_>) -> Result<Vec<Saved>, String> {
     let mut out = Vec::new();
     let mut at = 0u64;
-    let mut texture_spans = Vec::new();
-    for &(resource, desc) in &d.uavs {
-        let r = resource as crate::object::This;
-        let span = crate::resource::texture_span(r).ok_or("a written texture has no memory span")?;
-        texture_spans.push((span.0, span.0 + span.1));
-        let texture = crate::resource::host_copy(r).ok_or("a written texture has no host copy")?;
+    let mut texture_spans: Vec<(u64, u64)> = c.cmd.textures.iter().map(|&(_, span, _)| span).collect();
+    let host_copy = |r: usize| -> Result<Arc<crate::resource::HostTexture>, String> {
+        crate::resource::host_copy(r as crate::object::This).ok_or_else(|| "a written texture has no host copy".to_owned())
+    };
+    for &(resource, desc) in &c.uavs {
+        if let Some((s, n)) = crate::resource::texture_span(resource as crate::object::This) {
+            texture_spans.push((s, s + n));
+        }
+        let texture = host_copy(resource)?;
         // SAFETY: a live texture.
         let td = unsafe { texture.texture.GetDesc() };
         if td.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0 {
-            return Err("writes a depth texture (through its twin)".into());
+            return Err("writes a depth texture through unordered access (its twin)".into());
         }
-        if td.SampleDesc.Count > 1 {
-            return Err("writes a multisampled texture".into());
-        }
-        let [mips, array, planes] = texture.shape();
+        let [_, array, _] = texture.shape();
         let three = td.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         let range = match desc {
-            Some(words) => {
-                let v = crate::descriptor::host::uav_desc(&words);
-                // SAFETY: the union member of the view's dimension.
-                unsafe {
-                    match v.ViewDimension.0 {
-                        plan::UAV_TEXTURE1D => plan::UavRange { dimension: plan::UAV_TEXTURE1D, mip: v.Anonymous.Texture1D.MipSlice, first_slice: 0, slices: 1, plane: 0 },
-                        plan::UAV_TEXTURE1DARRAY => {
-                            let a = v.Anonymous.Texture1DArray;
-                            plan::UavRange { dimension: plan::UAV_TEXTURE1DARRAY, mip: a.MipSlice, first_slice: a.FirstArraySlice, slices: a.ArraySize, plane: 0 }
-                        }
-                        plan::UAV_TEXTURE2D => {
-                            let a = v.Anonymous.Texture2D;
-                            plan::UavRange { dimension: plan::UAV_TEXTURE2D, mip: a.MipSlice, first_slice: 0, slices: 1, plane: a.PlaneSlice }
-                        }
-                        plan::UAV_TEXTURE2DARRAY => {
-                            let a = v.Anonymous.Texture2DArray;
-                            plan::UavRange { dimension: plan::UAV_TEXTURE2DARRAY, mip: a.MipSlice, first_slice: a.FirstArraySlice, slices: a.ArraySize, plane: a.PlaneSlice }
-                        }
-                        plan::UAV_TEXTURE3D => {
-                            plan::UavRange { dimension: plan::UAV_TEXTURE3D, mip: v.Anonymous.Texture3D.MipSlice, first_slice: 0, slices: 1, plane: 0 }
-                        }
-                        other => return Err(format!("a texture view of dimension {other}")),
-                    }
-                }
-            }
-            None if !three && array > 1 => plan::UavRange { dimension: plan::UAV_TEXTURE2DARRAY, mip: 0, first_slice: 0, slices: u32::MAX, plane: 0 },
-            None => plan::UavRange { dimension: if three { plan::UAV_TEXTURE3D } else { plan::UAV_TEXTURE2D }, mip: 0, first_slice: 0, slices: 1, plane: 0 },
+            Some(words) => uav_range(&crate::descriptor::host::uav_desc(&words))?,
+            None => plan::whole_view(three, array),
         };
-        let array = if three { 1 } else { array };
-        let subs = plan::uav_subresources(range, mips, array, planes).ok_or("a texture view outside its texture")?;
-        let start = texture.layouts();
-        let entries = list.layout_entries(&texture);
-        for sub in subs {
-            let layout = plan::layout_now(sub, mips, array, &start, &entries).ok_or("a written subresource's layout is unknown")?;
-            if !plan::writable_layout(layout) {
-                return Err(format!("a written subresource is in layout {layout}"));
+        texture_saves(list, &texture, range, plan::Role::Unordered, &mut at, &mut out)?;
+    }
+    for &(resource, desc) in &c.targets {
+        if let Some((s, n)) = crate::resource::texture_span(resource as crate::object::This) {
+            texture_spans.push((s, s + n));
+        }
+        let texture = host_copy(resource)?;
+        // SAFETY: a live texture.
+        let td = unsafe { texture.texture.GetDesc() };
+        let [_, array, _] = texture.shape();
+        let range = match desc {
+            Some(d) => rtv_range(&d)?,
+            None => plan::whole_view(td.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D, array),
+        };
+        texture_saves(list, &texture, range, plan::Role::Target, &mut at, &mut out)?;
+    }
+    if let Some((resource, desc)) = c.depth {
+        if let Some((s, n)) = crate::resource::texture_span(resource as crate::object::This) {
+            texture_spans.push((s, s + n));
+        }
+        let texture = host_copy(resource)?;
+        let [_, array, planes] = texture.shape();
+        let (range, flags) = match desc {
+            Some(d) => dsv_range(&d)?,
+            None => (plan::whole_view(false, array), 0),
+        };
+        // Each plane the view writes (read-only flags: 1 depth, 2 stencil).
+        for plane in 0..planes.max(1) {
+            if flags & (1 << plane.min(1)) != 0 {
+                continue;
             }
-            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-            let (mut rows, mut row_bytes, mut total) = (0u32, 0u64, 0u64);
-            // SAFETY: a live texture's description; outputs for one subresource.
-            unsafe {
-                host.device.GetCopyableFootprints(&td, sub, 1, at, Some(&mut footprint), Some(&mut rows), Some(&mut row_bytes), Some(&mut total));
-            }
-            if total == 0 || total == u64::MAX {
-                return Err("a written subresource has no copyable footprint".into());
-            }
-            out.push(Saved {
-                what: Source::Texture { texture: texture.clone(), sub, layout, footprint, rows, row_bytes },
-                at,
-                bytes: total,
-            });
-            at = (at + total).next_multiple_of(512);
+            texture_saves(list, &texture, plan::UavRange { plane, ..range }, plan::Role::Depth, &mut at, &mut out)?;
         }
     }
     let mut buffers: Vec<ID3D12Resource> = Vec::new();
-    let writes: Vec<(u64, u64)> = d.cmd.access.writes.clone();
+    let writes: Vec<(u64, u64)> = c.cmd.access.writes.clone();
     let regions = plan::buffer_regions(&writes, &texture_spans, |start, len| {
         let shadow = crate::shadow::find(start, if len >= u64::MAX / 2 { 1 } else { len })?;
         let offset = shadow.buffer_offset(start);
@@ -543,6 +642,79 @@ fn saves_of(list: &HostList, d: &Dispatch<'_>) -> Result<Vec<Saved>, String> {
         at = (at + r.len).next_multiple_of(512);
     }
     Ok(out)
+}
+
+/// What an unordered access view of a texture names.
+fn uav_range(v: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Result<plan::UavRange, String> {
+    let r = |dimension, mip, first_slice, slices, plane| plan::UavRange { dimension, mip, first_slice, slices, plane };
+    // SAFETY: the union member of the view's dimension.
+    unsafe {
+        Ok(match v.ViewDimension.0 {
+            plan::UAV_TEXTURE1D => r(plan::UAV_TEXTURE1D, v.Anonymous.Texture1D.MipSlice, 0, 1, 0),
+            plan::UAV_TEXTURE1DARRAY => {
+                let a = v.Anonymous.Texture1DArray;
+                r(plan::UAV_TEXTURE1DARRAY, a.MipSlice, a.FirstArraySlice, a.ArraySize, 0)
+            }
+            plan::UAV_TEXTURE2D => {
+                let a = v.Anonymous.Texture2D;
+                r(plan::UAV_TEXTURE2D, a.MipSlice, 0, 1, a.PlaneSlice)
+            }
+            plan::UAV_TEXTURE2DARRAY => {
+                let a = v.Anonymous.Texture2DArray;
+                r(plan::UAV_TEXTURE2DARRAY, a.MipSlice, a.FirstArraySlice, a.ArraySize, a.PlaneSlice)
+            }
+            plan::UAV_TEXTURE3D => r(plan::UAV_TEXTURE3D, v.Anonymous.Texture3D.MipSlice, 0, 1, 0),
+            other => return Err(format!("a texture view of dimension {other}")),
+        })
+    }
+}
+
+/// What a render target view names (its dimensions are numbered as
+/// unordered access views' are).
+fn rtv_range(v: &D3D12_RENDER_TARGET_VIEW_DESC) -> Result<plan::UavRange, String> {
+    let r = |dimension, mip, first_slice, slices, plane| plan::UavRange { dimension, mip, first_slice, slices, plane };
+    // SAFETY: the union member of the view's dimension.
+    unsafe {
+        Ok(match v.ViewDimension.0 {
+            plan::UAV_TEXTURE1D => r(plan::UAV_TEXTURE1D, v.Anonymous.Texture1D.MipSlice, 0, 1, 0),
+            plan::UAV_TEXTURE1DARRAY => {
+                let a = v.Anonymous.Texture1DArray;
+                r(plan::UAV_TEXTURE1DARRAY, a.MipSlice, a.FirstArraySlice, a.ArraySize, 0)
+            }
+            plan::UAV_TEXTURE2D => {
+                let a = v.Anonymous.Texture2D;
+                r(plan::UAV_TEXTURE2D, a.MipSlice, 0, 1, a.PlaneSlice)
+            }
+            plan::UAV_TEXTURE2DARRAY => {
+                let a = v.Anonymous.Texture2DArray;
+                r(plan::UAV_TEXTURE2DARRAY, a.MipSlice, a.FirstArraySlice, a.ArraySize, a.PlaneSlice)
+            }
+            plan::UAV_TEXTURE3D => r(plan::UAV_TEXTURE3D, v.Anonymous.Texture3D.MipSlice, 0, 1, 0),
+            other => return Err(format!("a render target view of dimension {other}")),
+        })
+    }
+}
+
+/// What a depth view names, and its read-only flags.
+fn dsv_range(v: &D3D12_DEPTH_STENCIL_VIEW_DESC) -> Result<(plan::UavRange, u32), String> {
+    let r = |dimension, mip, first_slice, slices| plan::UavRange { dimension, mip, first_slice, slices, plane: 0 };
+    // SAFETY: the union member of the view's dimension.
+    let range = unsafe {
+        match v.ViewDimension.0 {
+            1 => r(plan::UAV_TEXTURE1D, v.Anonymous.Texture1D.MipSlice, 0, 1),
+            2 => {
+                let a = v.Anonymous.Texture1DArray;
+                r(plan::UAV_TEXTURE1DARRAY, a.MipSlice, a.FirstArraySlice, a.ArraySize)
+            }
+            3 => r(plan::UAV_TEXTURE2D, v.Anonymous.Texture2D.MipSlice, 0, 1),
+            4 => {
+                let a = v.Anonymous.Texture2DArray;
+                r(plan::UAV_TEXTURE2DARRAY, a.MipSlice, a.FirstArraySlice, a.ArraySize)
+            }
+            other => return Err(format!("a depth view of dimension {other}")),
+        }
+    };
+    Ok((range, v.Flags.0 as u32))
 }
 
 fn buffer(kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> Result<ID3D12Resource, String> {
@@ -625,13 +797,13 @@ fn copies(list: &HostList, saves: &[Saved], other: &ID3D12Resource, base: u64, w
 }
 
 /// Records the runs: the save, then per run the restore, the timestamps
-/// around the dispatch with that run's pipeline and the copy of what it
+/// around the command with that run's pipeline and the copy of what it
 /// wrote to its read-back slot; then the restore, the live pipeline set
 /// again, and the timestamps resolved. Answers the read-back buffer, the
 /// timestamps' buffer (the list keeps everything it uses).
 fn record(
     list: &HostList,
-    d: &Dispatch<'_>,
+    c: &Command<'_>,
     saves: &[Saved],
     slot: u64,
     runs: &[Run],
@@ -651,7 +823,6 @@ fn record(
     }
     let heap = heap.ok_or("no timestamp heap")?;
     let l = &list.list;
-    let [x, y, z] = d.groups;
     for step in plan::script(runs.len()) {
         match step {
             plan::Step::Save => copies(list, saves, &saved, 0, Way::Out),
@@ -663,14 +834,14 @@ fn record(
                 unsafe {
                     l.SetPipelineState(&pipes[runs[i].slot]);
                     l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, q);
-                    l.Dispatch(x, y, z);
+                    c.work.record(l);
                     l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, q + 1);
                 }
             }
             plan::Step::ReadOut(i) => copies(list, saves, &readback, slot * i as u64, Way::Out),
             // SAFETY: an open list; the live pipeline, as the bind set it.
             plan::Step::Live => unsafe {
-                l.SetPipelineState(&d.p.pso);
+                l.SetPipelineState(&c.p.pso);
                 l.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count, &stamps, 0);
             },
         }
@@ -776,7 +947,7 @@ fn read_back(lane: &mut Lane, job: &Job) {
             .get(2 * i..2 * i + 2)
             .and_then(|t| plan::ticks_ns(t[0], t[1], job.frequency));
         let variant = (run.slot > 0).then(|| job.variants[run.slot - 1].as_str());
-        let line = plan::run_line(&job.program, variant, job.frame, job.cmd, *run, ns, outs[i].as_deref(), same[i], job.shape);
+        let line = plan::run_line(&job.program, variant, job.frame, job.cmd, *run, ns, outs[i].as_deref(), same[i], &job.shape);
         lane.line(&line);
         if run.rep.is_some() {
             lane.runs += 1;
