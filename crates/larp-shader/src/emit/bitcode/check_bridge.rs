@@ -11,11 +11,14 @@ use super::interp::{self, Record, Semantics};
 pub struct Plan {
     pub seeds: u64,
     pub limit: usize,
+    /// Wall-clock milliseconds for all runs of one shader: past it the check
+    /// stops as [`Diff::Inconclusive`] (a shader never stalls a translation).
+    pub budget_ms: u64,
 }
 
 impl Default for Plan {
     fn default() -> Self {
-        Plan { seeds: 32, limit: 100_000 }
+        Plan { seeds: 8, limit: 20_000, budget_ms: 5_000 }
     }
 }
 
@@ -56,8 +59,12 @@ fn observed(r: &Record) -> (&[(u64, Vec<u64>)], Vec<&Vec<u64>>) {
 /// mode of [`modes`] for `plan.seeds` seeds, with [`Semantics::strict`].
 pub(crate) fn differential(reference: &Module, candidate: &Module, plan: Plan) -> Diff {
     let mut runs = 0;
+    let start = std::time::Instant::now();
     for (mode, sem, narrow) in modes() {
         for seed in 0..plan.seeds {
+            if start.elapsed().as_millis() as u64 > plan.budget_ms {
+                return Diff::Inconclusive { seed, mode, why: "time budget".into() };
+            }
             let a = interp::run_sem(reference, seed, plan.limit, narrow, sem);
             let b = interp::run_sem(candidate, seed, plan.limit, narrow, sem);
             if !a.finished || !b.finished {

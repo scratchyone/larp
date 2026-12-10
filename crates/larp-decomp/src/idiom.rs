@@ -682,12 +682,15 @@ pub fn rewrite_function(f: &mut crate::ir::Function) -> DirRewrites {
     }
     // DESIGN.md 4.1: the position/depth/clip slice is emitted as the reference emits it.
     f.mark_invariant();
+    // LARP_T2_OFF: rule names (comma-separated) not to apply, or `all` (triage)
+    let off = std::env::var("LARP_T2_OFF").unwrap_or_default();
+    let disabled = |r: RuleId| off == "all" || off.split(',').any(|n| !n.is_empty() && n == rule(r).name);
     let mut want: std::collections::HashMap<V, RuleId> = Default::default();
     for (&v, &n) in &dd.map {
         if f.invariant.contains(&v) {
             continue;
         }
-        if let Some(&r) = by_node.get(&n) {
+        if let Some(&r) = by_node.get(&n).filter(|&&r| !disabled(r)) {
             want.insert(v, r);
         }
     }
