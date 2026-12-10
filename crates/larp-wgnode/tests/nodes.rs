@@ -87,3 +87,16 @@ fn what_is_not_a_compute_container_gets_no_node() {
     broken.truncate(n - 8);
     assert!(larp_wgnode::node_of(&broken).is_err());
 }
+
+#[test]
+#[ignore]
+fn disassemble() {
+    for kind in [Kind::Plain, Kind::Lds, Kind::Float] {
+        let p = programs::program(kind, [64, 1, 1], false);
+        let sh = programs::translate(&p);
+        println!("== {kind:?} root_srvs {:?} root_cbvs {:?} root_uavs {:?} user_data {:?} slot_views {:?} SLOT_TABLES {} SLOT_STRIDES {} SLOT_MEMORY {}", sh.root_srvs, sh.root_cbvs, sh.root_uavs, sh.user_data, sh.slot_views, ls::emit::SLOT_TABLES, ls::emit::SLOT_STRIDES, ls::emit::SLOT_MEMORY);
+        for i in ls::gfx10::decode(&p.code).unwrap() {
+            println!("{}", i.text(false));
+        }
+    }
+}

@@ -18,7 +18,14 @@
 //!
 //! Options: `--warp`, `--adapter N`, `--debug` (debug layer),
 //! `--dispatches N` (400), `--iters N` (20), `--max-groups X` (8),
-//! `--seed N`. Exit 0: every word equal; 1: a mismatch; 2: no work graphs.
+//! `--seed N`.
+//!
+//! `--tail P` times the shape of a frame's compute tail instead (no
+//! correctness check: see [`tail`]): `P` distinct programs, each run 1 to 7
+//! times in a row, mostly 1 to 8 groups (up to 64), and for levels of 8, 32,
+//! 128 and 512 of those dispatches: the plain dispatches against one graph
+//! with ONE node per program (its dispatches its records), the state
+//! object's creation and backing memory. Exit 0: every word equal; 1: a mismatch; 2: no work graphs.
 //! Opens no window. Needs the Agility SDK (1.613+; 620 exported) in
 //! `.\D3D12\` next to the program.
 
@@ -66,10 +73,12 @@ struct Args {
     iters: u32,
     max_groups: u32,
     seed: u64,
+    /// The tail timing instead: this many programs.
+    tail: u32,
 }
 
 fn args() -> Args {
-    let mut a = Args { warp: false, adapter: 0, debug: false, dispatches: 400, iters: 20, max_groups: 8, seed: 1 };
+    let mut a = Args { warp: false, adapter: 0, debug: false, dispatches: 400, iters: 20, max_groups: 8, seed: 1, tail: 0 };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut num = || it.next().and_then(|v| v.parse::<u64>().ok()).expect("a number");
@@ -81,6 +90,7 @@ fn args() -> Args {
             "--iters" => a.iters = num() as u32,
             "--max-groups" => a.max_groups = num() as u32,
             "--seed" => a.seed = num(),
+            "--tail" => a.tail = num() as u32,
             other => panic!("unknown option {other}"),
         }
     }
@@ -376,6 +386,11 @@ fn max_wave(device: &ID3D12Device) -> u32 {
 
 struct Shared {
     heap: ID3D12DescriptorHeap,
+    /// An empty sampler heap: translated programs' root signatures index
+    /// the sampler heap directly, so one must be bound.
+    samplers: ID3D12DescriptorHeap,
+    /// The table lists (`SLOT_TABLES`): dword `i` is heap slot `i`.
+    lists: ID3D12Resource,
     out: ID3D12Resource,
     back: ID3D12Resource,
     zeros: ID3D12Resource,
@@ -389,6 +404,7 @@ impl Shared {
         unsafe {
             match kind {
                 2 => self.scratch.GetGPUVirtualAddress(),
+                1 if slot == ls::emit::SLOT_TABLES => self.lists.GetGPUVirtualAddress(),
                 1 if slot == ls::emit::SLOT_STRIDES => self.zeros.GetGPUVirtualAddress(),
                 _ => self.zeros.GetGPUVirtualAddress(),
             }
@@ -447,14 +463,17 @@ fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURC
     }
 }
 
-/// The user data dwords of dispatch `d` of program `p`.
+/// The user data dwords of dispatch `d` of program `p`, its view at heap
+/// slot `slot`. A view table's dword is the byte offset of the table's list
+/// in `t<SLOT_TABLES>` times 8 (`larp_shader::emit::SLOT_TABLES`); dispatch
+/// `slot`'s list is dword `slot` of [`Shared::lists`].
 fn user_data(p: &Program, d: &Dispatch, slot: u32) -> Vec<u32> {
     let mut ud = vec![0u32; p.shader.user_data_dwords().max(1) as usize];
     let values = programs::user_data(d.groups, d.key, slot);
     for u in &p.shader.user_data {
         ud[u.index as usize] = match (u.root, u.slot) {
             (RootType::Constants, 0) => values[u.dword as usize],
-            (RootType::Table, 1) => slot,
+            (RootType::Table, 1) => slot * 4 * 8,
             _ => 0,
         };
     }
@@ -487,6 +506,9 @@ fn run() -> Result<i32> {
     let wave = max_wave(&device);
     ls::emit::set_host_max_wave(wave);
     println!("host wave: {wave}");
+    if a.tail > 0 {
+        return tail(&a, &device);
+    }
 
     // The programs, translated with their nodes.
     let started = Instant::now();
@@ -552,7 +574,25 @@ fn run() -> Result<i32> {
                 device.CreateUnorderedAccessView(&out, None, Some(&uav), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + i * step });
             }
         }
-        Shared { heap, out, back, zeros, scratch, total }
+        // SAFETY: plain creation.
+        let samplers: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                NumDescriptors: 16,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?
+        };
+        let slots: Vec<u32> = (0..dispatches.len() as u32).collect();
+        let lists = buffer(&device, 4 * slots.len() as u64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false)?;
+        // SAFETY: an upload buffer of a dword per slot.
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            lists.Map(0, None, Some(&mut p))?;
+            std::ptr::copy_nonoverlapping(slots.as_ptr(), p.cast::<u32>(), slots.len());
+            lists.Unmap(0, None);
+        }
+        Shared { heap, samplers, lists, out, back, zeros, scratch, total }
     };
 
     // Plain dispatches: the program's root signature (heaps directly
@@ -659,7 +699,7 @@ fn run() -> Result<i32> {
         .collect();
 
     let mut gpu = gpu_probe;
-    let heaps = [Some(shared.heap.clone())];
+    let heaps = [Some(shared.heap.clone()), Some(shared.samplers.clone())];
     let mut plain_ms = Vec::new();
     let mut graph_ms = Vec::new();
     let mut plain_words = Vec::new();
@@ -699,7 +739,12 @@ fn run() -> Result<i32> {
         if iter > 0 {
             plain_ms.push(gpu.stamps_ms()?);
         }
-        plain_words = shared.words()?;
+        let words = shared.words()?;
+        if iter == 0 {
+            plain_words = words;
+        } else if words != plain_words {
+            println!("plain run {iter}: different words from the first run");
+        }
 
         // One work graph launch.
         gpu.begin()?;
@@ -741,9 +786,13 @@ fn run() -> Result<i32> {
         if iter > 0 {
             graph_ms.push(gpu.stamps_ms()?);
         }
-        graph_words = shared.words()?;
-        if plain_words != graph_words {
-            break;
+        let words = shared.words()?;
+        // The first run's words are compared (and every later run's must be
+        // the same).
+        if iter == 0 {
+            graph_words = words;
+        } else if words != graph_words {
+            println!("graph run {iter}: different words from the first run");
         }
     }
     for m in gpu.messages() {
@@ -755,8 +804,12 @@ fn run() -> Result<i32> {
     // value takes the host's wave packing, nor the float one).
     let mut bad = 0u64;
     let mut model_bad = 0u64;
+    // Per program: dispatches, words, graph != dispatch, dispatch != model.
+    let mut per: Vec<[u64; 4]> = vec![[0; 4]; progs.len()];
     for d in &dispatches {
         let p = &progs[d.program];
+        per[d.program][0] += 1;
+        per[d.program][1] += d.words;
         let range = d.offset as usize..(d.offset + d.words) as usize;
         let (pw, gw) = (&plain_words[range.clone()], &graph_words[range]);
         let diff = pw.iter().zip(gw).filter(|(x, y)| x != y).count() as u64;
@@ -765,6 +818,7 @@ fn run() -> Result<i32> {
             eprintln!("MISMATCH {} groups {:?}: word {first}: dispatch {:#010x}, graph {:#010x}", p.name, d.groups, pw[first], gw[first]);
         }
         bad += diff;
+        per[d.program][2] += diff;
         if !matches!(p.kind, Kind::Wave | Kind::Float) {
             let want = programs::expected(p.kind, p.threads, d.groups, d.key, wave);
             let m = want.iter().zip(pw).filter(|(x, y)| x != y).count() as u64;
@@ -773,7 +827,12 @@ fn run() -> Result<i32> {
                 eprintln!("MODEL {} groups {:?}: word {first}: want {:#010x}, dispatch {:#010x}", p.name, d.groups, want[first], pw[first]);
             }
             model_bad += m;
+            per[d.program][3] += m;
         }
+    }
+    for (p, [n, words, g, m]) in progs.iter().zip(&per) {
+        let model = if matches!(p.kind, Kind::Wave | Kind::Float) { "-".to_owned() } else { m.to_string() };
+        println!("program {:<20} dispatches {n:>4} words {words:>8} graph!=dispatch {g:>7} dispatch!=model {model:>7}", p.name);
     }
     let median = |v: &mut Vec<f64>| {
         v.sort_by(f64::total_cmp);
@@ -790,4 +849,282 @@ fn run() -> Result<i32> {
     );
     println!("verify: {} words, graph != dispatch: {bad}, dispatch != model: {model_bad}", shared.total);
     Ok(if bad == 0 && model_bad == 0 { 0 } else { 1 })
+}
+
+/// `--tail`: the design with one node per program in a level, timed on the
+/// shape of the title's compute tail. Each node's local root arguments are
+/// those of its program's first dispatch in the level (the per-dispatch
+/// arguments in the record need the record-argument rewrite), so the
+/// graph's dispatches share their program's output and key: a timing, not
+/// a check of the words.
+fn tail(a: &Args, device: &ID3D12Device) -> Result<i32> {
+    let mut rng = Rng(a.seed);
+    let kinds = [Kind::Plain, Kind::Lds, Kind::Float, Kind::Wave];
+    let groups_of = [[64, 1, 1], [32, 1, 1], [8, 8, 1], [128, 1, 1], [256, 1, 1], [4, 4, 4]];
+    let started = Instant::now();
+    let mut progs = Vec::new();
+    for v in 0..a.tail {
+        let kind = kinds[(v % 4) as usize];
+        let threads = groups_of[((v / 4) % 6) as usize];
+        let shader = programs::translate(&programs::variant(kind, threads, false, v + 1));
+        let Ok(node) = larp_wgnode::node_of(&shader.dxil) else { continue };
+        progs.push(Program { name: format!("t{v}"), kind, threads, shader, node });
+    }
+    println!("tail: {} programs translated with their nodes in {:.0} ms", progs.len(), started.elapsed().as_secs_f64() * 1e3);
+    // The dispatches: programs in turn, each 1 to 7 times; groups mostly 1
+    // to 8, a fifth up to 64.
+    let mut dispatches: Vec<(usize, [u32; 3])> = Vec::new();
+    for (k, _) in progs.iter().enumerate() {
+        for _ in 0..1 + rng.below(7) {
+            let x = if rng.below(5) == 0 { 1 + rng.below(64) } else { 1 + rng.below(8) };
+            dispatches.push((k, [x, 1 + rng.below(2), 1]));
+        }
+    }
+    println!("tail: {} dispatches", dispatches.len());
+    let heap_n = 1024u32;
+    // SAFETY: plain creation.
+    let (heap, samplers): (ID3D12DescriptorHeap, ID3D12DescriptorHeap) = unsafe {
+        (
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: heap_n,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?,
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                NumDescriptors: 16,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?,
+        )
+    };
+    // Each heap slot a raw view of its own 1 MiB of one buffer.
+    let region = 1u64 << 18;
+    let out = buffer(device, region * 4 * u64::from(heap_n), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true)?;
+    // SAFETY: views of a live buffer in our heap.
+    unsafe {
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+        for i in 0..heap_n as usize {
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { FirstElement: i as u64 * region, NumElements: region as u32, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                },
+            };
+            device.CreateUnorderedAccessView(&out, None, Some(&uav), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + i * step });
+        }
+    }
+    let slots: Vec<u32> = (0..heap_n).collect();
+    let lists = buffer(device, 4 * u64::from(heap_n), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false)?;
+    let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, false)?;
+    let scratch = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true)?;
+    // SAFETY: an upload buffer of a dword per slot.
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        lists.Map(0, None, Some(&mut p))?;
+        std::ptr::copy_nonoverlapping(slots.as_ptr(), p.cast::<u32>(), slots.len());
+        lists.Unmap(0, None);
+    }
+    let view = |kind: u8, slot: u8| -> u64 {
+        // SAFETY: plain queries of live buffers.
+        unsafe {
+            match kind {
+                2 => scratch.GetGPUVirtualAddress(),
+                1 if slot == ls::emit::SLOT_TABLES => lists.GetGPUVirtualAddress(),
+                _ => zeros.GetGPUVirtualAddress(),
+            }
+        }
+    };
+    let args = |p: &Program, groups: [u32; 3], i: usize| -> Vec<u32> {
+        let d = Dispatch { program: 0, groups, key: i as u32 * 2_654_435_761, offset: 0, words: 0 };
+        user_data(p, &d, i as u32 % heap_n)
+    };
+    let mut pipes = Vec::new();
+    for p in &progs {
+        let root = root_signature(device, &params(&p.shader), HEAPS)?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: a borrowed pointer the description never releases.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: p.shader.dxil.as_ptr().cast(), BytecodeLength: p.shader.dxil.len() },
+            ..Default::default()
+        };
+        // SAFETY: the description points at live data.
+        let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&desc) }?;
+        let local = root_signature(device, &params(&p.shader), D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE)?;
+        pipes.push((root, pso, local, layout(&p.shader)));
+    }
+    let global = root_signature(device, &[], HEAPS)?;
+    let d5: ID3D12Device5 = device.cast()?;
+    let mut gpu = Gpu::new(device.clone())?;
+    let heaps = [Some(heap.clone()), Some(samplers.clone())];
+    for width in [8usize, 32, 128, 512] {
+        let level = &dispatches[..width.min(dispatches.len())];
+        // The level's programs in order of first use, each with its dispatches.
+        let mut order: Vec<usize> = Vec::new();
+        for (k, _) in level {
+            if !order.contains(k) {
+                order.push(*k);
+            }
+        }
+        let started = Instant::now();
+        let libraries: Vec<Library> = order
+            .iter()
+            .map(|&k| Library { dxil: &progs[k].node, exports: vec![(format!("p{k}"), "main".to_owned())] })
+            .collect();
+        let locals: Vec<LocalRoot> =
+            order.iter().map(|&k| LocalRoot { root: pipes[k].2.clone(), exports: vec![format!("p{k}")] }).collect();
+        let max_grid = [64, 2, 1];
+        let graph = GraphDesc {
+            program: "tail".into(),
+            entrypoints: order.iter().map(|k| NodeId::new(&format!("q{k}"), 0)).collect(),
+            nodes: order
+                .iter()
+                .enumerate()
+                .map(|(n, &k)| ShaderNode {
+                    shader: format!("p{k}"),
+                    rename: Some(NodeId::new(&format!("q{k}"), 0)),
+                    outputs: Vec::new(),
+                    local_root_index: Some(n as u32),
+                    max_grid: Some(max_grid),
+                    program_entry: true,
+                })
+                .collect(),
+        };
+        let object = match exec::create_with(&d5, &libraries, &global, &locals, std::slice::from_ref(&graph)) {
+            Ok(o) => o,
+            Err(e) => {
+                println!("tail width {width}: state object: {e}");
+                for m in gpu.messages() {
+                    println!("  debug: {m}");
+                }
+                continue;
+            }
+        };
+        let create_ms = started.elapsed().as_secs_f64() * 1e3;
+        let g = &object.graphs[0];
+        let backing = buffer(device, g.memory.MinSizeInBytes.max(256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true)?;
+        let stride = order.iter().map(|&k| pipes[k].3.1).max().unwrap_or(8).next_multiple_of(32);
+        let table = buffer(device, u64::from(stride) * order.len() as u64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false)?;
+        // SAFETY: an upload buffer of `stride` bytes per node, written once here.
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            table.Map(0, None, Some(&mut p))?;
+            let base = p.cast::<u8>();
+            std::ptr::write_bytes(base, 0, stride as usize * order.len());
+            for (n, &k) in order.iter().enumerate() {
+                let rec = base.add(n * stride as usize);
+                let first = level.iter().position(|(j, _)| *j == k).unwrap_or(0);
+                for l in &pipes[k].3.0 {
+                    match *l {
+                        Local::Constants { at, dwords } => {
+                            let ud = args(&progs[k], level[first].1, first);
+                            std::ptr::copy_nonoverlapping(ud.as_ptr().cast::<u8>(), rec.add(at as usize), 4 * dwords as usize);
+                        }
+                        Local::View { at, kind, slot } => rec.add(at as usize).cast::<u64>().write_unaligned(view(kind, slot)),
+                    }
+                }
+            }
+            table.Unmap(0, None);
+        }
+        // Records by node, contiguous.
+        let mut records: Vec<Vec<[u32; 3]>> = vec![Vec::new(); order.len()];
+        for (k, groups) in level {
+            let n = order.iter().position(|o| o == k).unwrap_or(0);
+            records[n].push(*groups);
+        }
+        let entries: Vec<u32> = order.iter().map(|k| g.entry(&NodeId::new(&format!("q{k}"), 0)).map(|(e, _)| e).expect("an entry")).collect();
+        let (mut plain_ms, mut graph_ms) = (Vec::new(), Vec::new());
+        for iter in 0..a.iters.max(1) + 1 {
+            gpu.begin()?;
+            // SAFETY: an open list; everything bound lives until the run ends.
+            unsafe {
+                gpu.list.SetDescriptorHeaps(&heaps);
+                gpu.stamp(0);
+                let mut last = usize::MAX;
+                for (i, (k, groups)) in level.iter().enumerate() {
+                    let p = &progs[*k];
+                    if *k != last {
+                        gpu.list.SetComputeRootSignature(&pipes[*k].0);
+                        gpu.list.SetPipelineState(&pipes[*k].1);
+                        for (v, (slot, kind)) in views(&p.shader).into_iter().enumerate() {
+                            let param = 1 + v as u32;
+                            match kind {
+                                0 => gpu.list.SetComputeRootConstantBufferView(param, view(kind, slot)),
+                                1 => gpu.list.SetComputeRootShaderResourceView(param, view(kind, slot)),
+                                _ => gpu.list.SetComputeRootUnorderedAccessView(param, view(kind, slot)),
+                            }
+                        }
+                        last = *k;
+                    }
+                    let ud = args(p, *groups, i);
+                    gpu.list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                    let [x, y, z] = *groups;
+                    gpu.list.Dispatch(x, y, z);
+                }
+                gpu.stamp(1);
+            }
+            gpu.resolve();
+            gpu.run()?;
+            if iter > 0 {
+                plain_ms.push(gpu.stamps_ms()?);
+            }
+            gpu.begin()?;
+            let list10: ID3D12GraphicsCommandList10 = gpu.list.cast()?;
+            // SAFETY: an open list; the state object, backing memory and table
+            // live until the run ends; the records are read by the call.
+            unsafe {
+                gpu.list.SetDescriptorHeaps(&heaps);
+                gpu.list.SetComputeRootSignature(&global);
+                gpu.stamp(0);
+                exec::set_program(
+                    &list10,
+                    g,
+                    D3D12_GPU_VIRTUAL_ADDRESS_RANGE { StartAddress: backing.GetGPUVirtualAddress(), SizeInBytes: g.memory.MinSizeInBytes },
+                    D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE {
+                        StartAddress: table.GetGPUVirtualAddress(),
+                        SizeInBytes: u64::from(stride) * order.len() as u64,
+                        StrideInBytes: u64::from(stride),
+                    },
+                    true,
+                );
+                let inputs: Vec<CpuInput> = records
+                    .iter()
+                    .zip(&entries)
+                    .map(|(r, &entry)| CpuInput { entry, records: r.as_ptr().cast(), count: r.len() as u32, stride: 12 })
+                    .collect();
+                exec::dispatch_cpu(&list10, &inputs);
+                gpu.stamp(1);
+            }
+            gpu.resolve();
+            if let Err(e) = gpu.run() {
+                for m in gpu.messages() {
+                    println!("  debug: {m}");
+                }
+                return Err(e);
+            }
+            if iter > 0 {
+                graph_ms.push(gpu.stamps_ms()?);
+            }
+        }
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+        };
+        let (pm, gm) = (median(&mut plain_ms), median(&mut graph_ms));
+        println!(
+            "tail width {:>3}: {:>3} programs; plain median {pm:.4} ms, graph median {gm:.4} ms, ratio {:.2}x; state object {create_ms:.0} ms; backing {}..{} bytes",
+            level.len(),
+            order.len(),
+            pm / gm,
+            g.memory.MinSizeInBytes,
+            g.memory.MaxSizeInBytes,
+        );
+    }
+    for m in gpu.messages() {
+        println!("debug: {m}");
+    }
+    Ok(0)
 }

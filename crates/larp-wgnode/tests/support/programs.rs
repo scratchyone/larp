@@ -111,6 +111,12 @@ fn log2(n: u32) -> u32 {
 /// The console program of `kind` for a group of `threads` (each a power
 /// of two), in console waves of 64 lanes with `wave64`, else 32.
 pub fn program(kind: Kind, threads: [u32; 3], wave64: bool) -> NativeProgram {
+    variant(kind, threads, wave64, 0)
+}
+
+/// [`program`], a distinct program for each `salt` (its value also xored
+/// with `salt`; 0: none), for sets of many programs.
+pub fn variant(kind: Kind, threads: [u32; 3], wave64: bool, salt: u32) -> NativeProgram {
     let [lx, ly, _] = threads.map(log2);
     let lt = log2(threads.iter().product());
     let mut w = vec![
@@ -179,6 +185,9 @@ pub fn program(kind: Kind, threads: [u32; 3], wave64: bool) -> NativeProgram {
         // s12 = the first active lane's flat id
         w.push(vop1(V_READFIRSTLANE, 12, v(6)));
         w.push(vop2(V_XOR, 10, 12, 10));
+    }
+    if salt != 0 {
+        w.extend([vop2(V_XOR, 10, LITERAL, 10), salt]);
     }
     w.push(S_WAITCNT_LGKM0);
     w.extend(buffer_store_offen(10, 9, 8));
