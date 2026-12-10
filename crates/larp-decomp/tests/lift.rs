@@ -172,13 +172,24 @@ fn guarded_effects_run_under_an_if() {
 }
 
 /// A scalar the console's wave computes inside a divergent `if` is the whole wave's after
-/// the join; DIR's per-lane phi would give the lanes outside the old value (the diff test
-/// against rdna2-sem showed it), so the lift refuses the shader until it models that.
+/// the join (the diff test against rdna2-sem showed a per-lane phi gets it wrong): the
+/// join picks the value of the way taken latest in the code by any lane.
 #[test]
-fn scalar_through_a_divergent_join_is_refused() {
-    let code: Vec<u8> = programs::SCALAR_IN_DIVERGENT.iter().flat_map(|w| w.to_le_bytes()).collect();
+fn scalar_through_a_divergent_join_is_the_waves() {
+    let l = lifted(programs::SCALAR_IN_DIVERGENT, false);
+    let f = &l.function;
+    assert_eq!(f.machine_ops(), 0, "{:?}", l.stats.machine_by_name);
+    assert_eq!(count(f, |o| matches!(o, Op::ReadFirstWhere)), 1);
+    assert_eq!(count(f, |o| matches!(o, Op::WaveMax)), 1);
+}
+
+/// A scalar counted in a loop lanes leave at different iterations, read after the loop:
+/// the console's value is the wave's last iteration's, not each lane's own.
+#[test]
+fn scalar_out_of_a_divergent_loop_is_refused() {
+    let code: Vec<u8> = programs::SCALAR_OUT_OF_LOOP.iter().flat_map(|w| w.to_le_bytes()).collect();
     let p = larp_shader::ir::build(&code, false, 32).expect("ir::build");
     let st = larp_shader::structure::structure(&p).expect("structure");
     let r = lift(&LiftInput { program: &p, structured: &st, native: None, io: None, resources: None });
-    assert!(matches!(r, Err(larp_decomp::lift::LiftError::Lanes(ref e)) if e.contains("divergent join")), "{:?}", r.err());
+    assert!(matches!(r, Err(larp_decomp::lift::LiftError::Lanes(ref e)) if e.contains("divergent loop")), "{:?}", r.err());
 }

@@ -170,6 +170,19 @@ impl<'a> Eval<'a> {
                     out[l] = vec![r];
                 }
             }
+            Op::WaveMax => {
+                let m = (0..n).filter(|&l| act[l]).map(|l| args[0][l][0]).max().ok_or("no active lane")?;
+                for l in 0..n {
+                    out[l] = vec![m];
+                }
+            }
+            Op::ReadFirstWhere => {
+                let first = (0..n).find(|&l| act[l] && args[0][l][0] & 1 != 0).ok_or("no lane with the condition")?;
+                let r = args[1][first].clone();
+                for l in 0..n {
+                    out[l] = r.clone();
+                }
+            }
             Op::ReadFirstLane => {
                 let first = (0..n).find(|&l| act[l]).ok_or("no active lane")?;
                 let r = args[0][first].clone();
