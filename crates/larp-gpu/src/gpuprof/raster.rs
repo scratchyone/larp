@@ -383,7 +383,7 @@ mod tests {
         // 25k invocations on a 10k-pixel target.
         assert!(o.contains("     2.50 "), "{o}");
         // Both draws test with func 4 (less-equal).
-        assert!(o.contains(" 4          draws 100x100"), "{o}");
+        assert!(o.contains(&format!(" {:<10}  draws 100x100", "4")), "{o}");
         // 1 ms over 20k invocations.
         assert!(o.contains("   50.00 "), "{o}");
     }
