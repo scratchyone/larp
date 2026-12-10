@@ -737,7 +737,10 @@ pub(crate) fn read(text: &str) -> Result<Module, String> {
     for l in &lines {
         if let Some(rest) = l.strip_prefix("attributes #") {
             let (id, body) = rest.split_once(" = ").ok_or("attributes")?;
-            let a = if body.contains("noduplicate") {
+            // `convergent noduplicate` is what DXC's optimizer was given
+            // for a lane-dependent operation (`Module::write_for_dxc`),
+            // not a barrier.
+            let a = if body.contains("noduplicate") && !body.contains("convergent") {
                 Some(Attr::NoDuplicate)
             } else if body.contains("readnone") {
                 Some(Attr::ReadNone)
