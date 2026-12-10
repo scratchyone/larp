@@ -102,6 +102,23 @@ impl Event {
     }
 }
 
+impl Event {
+    /// The event of its place in the list (a replay capture carries it so).
+    pub(crate) fn from_index(i: u8) -> Event {
+        match i {
+            0 => Event::WriteBack,
+            1 => Event::Flip,
+            2 => Event::TransientRelease,
+            3 => Event::TransientKick,
+            4 => Event::TransientRetired,
+            5 => Event::Material,
+            6 => Event::RecordPool,
+            7 => Event::InstanceLists,
+            _ => Event::Layer,
+        }
+    }
+}
+
 /// How many [`Event`]s there are.
 const EVENTS: usize = 9;
 
@@ -115,6 +132,7 @@ static NOT_FED: AtomicBool = AtomicBool::new(false);
 /// The title-side hooks are all in: announcements will come. Without this
 /// the heap is not fed.
 pub fn hooked() {
+    crate::replay::side::words(crate::replay::side::Side::HeapHooked, &[]);
     HOOKED.store(true, Ordering::Relaxed);
 }
 
@@ -254,6 +272,7 @@ static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The title's transient pool is `[range.0, range.1)` of title memory: the
 /// check leaves it out ([`flipped`]).
 pub fn transient_pool(range: (usize, usize)) {
+    crate::replay::side::words(crate::replay::side::Side::HeapTransientPool, &[range.0 as u64, range.1 as u64]);
     TRANSIENT[0].store(range.0 as u64, Ordering::Relaxed);
     TRANSIENT[1].store(range.1 as u64, Ordering::Relaxed);
 }
@@ -632,6 +651,9 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
 pub fn written(address: usize, len: usize, event: Event) {
+    if crate::replay::capturing() && len != 0 && on() {
+        crate::replay::side::words_bytes(crate::replay::side::Side::HeapWritten, &[address as u64, len as u64, event as u8 as u64], address, len, 0);
+    }
     if len == 0 || !on() {
         return;
     }
@@ -724,6 +746,7 @@ pub(crate) fn layer_wrote(at: usize, len: usize) {
 /// title's frame heaps 4 and 5) is now `ranges`: what an announcement holds
 /// there is refused ([`written`]). The hooks tell it at each frame flip.
 pub fn cards_own(ranges: &[(usize, usize)]) {
+    crate::replay::side::pairs(crate::replay::side::Side::HeapCardsOwn, ranges);
     let mut own: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, b)| a < b).collect();
     own.sort_unstable();
     let mut joined: Vec<(usize, usize)> = Vec::with_capacity(own.len());
@@ -740,6 +763,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
 /// and pools, as the hooks know them): the check reports the bytes that
 /// differ by them. The hooks tell it at each frame flip.
 pub fn regions(named: &[Region]) {
+    crate::replay::side::regions(named);
     #[cfg(feature = "diagnostics")]
     if check_on() {
         let mut feed = feed();
@@ -756,6 +780,7 @@ pub fn regions(named: &[Region]) {
 /// flip is counted ([`FLIPS`]), and the differing ranges of lists' reads
 /// that are followed far enough are settled ([`Follow::flipped`]).
 pub fn flipped() {
+    crate::replay::side::words(crate::replay::side::Side::HeapFlipped, &[]);
     #[cfg(feature = "diagnostics")]
     crate::passrec::flip();
     #[cfg(feature = "diagnostics")]

@@ -24,6 +24,15 @@ pub(crate) enum Side {
     PiecesEnded = 14,
     PiecesFilled = 15,
     PiecesReleased = 16,
+    // The title's graphics heap fed to the card (`crate::heapfeed`, the
+    // front end's heap events) and the runtime's views of title memory.
+    HeapHooked = 40,
+    HeapTransientPool = 41,
+    HeapWritten = 42,
+    HeapCardsOwn = 43,
+    HeapRegions = 44,
+    HeapFlipped = 45,
+    TitleView = 46,
     // Ray-tracing structures (`crate::bvh`'s hooks, HOME-3145): 20 on, so
     // HOME-3048's kinds below 20 never meet them.
     RtHooked = 20,
@@ -492,8 +501,77 @@ pub(crate) fn play(rd: &mut Rd<'_>, buffers: &mut Buffers) -> Result<(), String>
             let (system, len): (u64, u64) = (rd.v(), rd.v());
             crate::pieces::released(system as usize, len as usize);
         }
-        s if s >= Side::RtHooked as u16 => play_rt(s, rd)?,
+        s if (Side::RtHooked as u16..40).contains(&s) => play_rt(s, rd)?,
+        s if s >= Side::HeapHooked as u16 => play_heap(s, rd)?,
         _ => return Err(format!("unknown side call {side}")),
+    }
+    Ok(())
+}
+
+/// The heap feed's calls: a list of `(from, to)` pairs.
+pub(crate) fn pairs(side: Side, pairs: &[(usize, usize)]) {
+    if let Some(mut r) = rec(side) {
+        r.v(pairs.len() as u32);
+        for &(a, b) in pairs {
+            r.v(a as u64).v(b as u64);
+        }
+        r.finish();
+    }
+}
+
+/// The heap feed's named regions.
+pub(crate) fn regions(named: &[crate::heapfeed::Region]) {
+    if let Some(mut r) = rec(Side::HeapRegions) {
+        r.v(named.len() as u32);
+        for n in named {
+            r.v(n.from as u64).v(n.to as u64);
+            r.bytes(n.name.as_ptr(), n.name.len());
+        }
+        r.finish();
+    }
+}
+
+fn play_heap(s: u16, rd: &mut Rd<'_>) -> Result<(), String> {
+    let read_pairs = |rd: &mut Rd<'_>| {
+        let n: u32 = rd.v();
+        (0..n).map(|_| (rd.v::<u64>() as usize, rd.v::<u64>() as usize)).collect::<Vec<_>>()
+    };
+    match s {
+        s if s == Side::HeapHooked as u16 => crate::heapfeed::hooked(),
+        s if s == Side::HeapTransientPool as u16 => {
+            let (a, b): (u64, u64) = (rd.v(), rd.v());
+            crate::heapfeed::transient_pool((a as usize, b as usize));
+        }
+        s if s == Side::HeapWritten as u16 => {
+            let (address, len, event): (u64, u64, u64) = (rd.v(), rd.v(), rd.v());
+            put_bytes(address, rd);
+            let _: u64 = rd.v();
+            crate::heapfeed::written(address as usize, len as usize, crate::heapfeed::Event::from_index(event as u8));
+        }
+        s if s == Side::HeapCardsOwn as u16 => crate::heapfeed::cards_own(&read_pairs(rd)),
+        s if s == Side::HeapRegions as u16 => {
+            let n: u32 = rd.v();
+            let mut named = Vec::new();
+            for _ in 0..n {
+                let (from, to): (u64, u64) = (rd.v(), rd.v());
+                let (p, len) = rd.bytes();
+                let name = if p.is_null() {
+                    ""
+                } else {
+                    // SAFETY: the copy holds `len` bytes of the run's name.
+                    let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p, len) }).into_owned();
+                    Box::leak(s.into_boxed_str())
+                };
+                named.push(crate::heapfeed::Region { name, from: from as usize, to: to as usize });
+            }
+            crate::heapfeed::regions(&named);
+        }
+        s if s == Side::HeapFlipped as u16 => crate::heapfeed::flipped(),
+        s if s == Side::TitleView as u16 => {
+            let (at, len, section, offset): (u64, u64, u64, u64) = (rd.v(), rd.v(), rd.v(), rd.v());
+            crate::titleviews::title_memory_view(at as usize, len as usize, section as usize, offset);
+        }
+        _ => return Err(format!("unknown heap side call {s}")),
     }
     Ok(())
 }
