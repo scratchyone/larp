@@ -58,6 +58,13 @@ pub struct ShaderNode {
     /// `pMaxDispatchGrid`: the largest grid its records may carry, for a
     /// shader whose records carry the grid (`SV_DispatchGrid`).
     pub max_grid: Option<[u32; 3]>,
+    /// `pIsProgramEntry`: the node takes records from the command list. A
+    /// node no other node outputs to "must either specify this attribute,
+    /// or it must be separately indicated when constructing the work graph"
+    /// (WorkGraphs.md, `[NodeIsProgramEntry]`); listing a renamed copy in
+    /// `pEntrypoints` alone is refused by the runtime ("not declared program
+    /// entries", windy, 2026-12-10).
+    pub program_entry: bool,
 }
 
 /// A DXIL library: every export (`exports` empty), or the listed ones,
@@ -123,6 +130,7 @@ struct Arena {
     nodes: Vec<Box<[D3D12_NODE]>>,
     graphs: Vec<Box<D3D12_WORK_GRAPH_DESC>>,
     indices: Vec<Box<u32>>,
+    entries: Vec<Box<windows::core::BOOL>>,
     grids: Vec<Box<[u32; 3]>>,
     exports: Vec<Box<[D3D12_EXPORT_DESC]>>,
     names: Vec<Box<[PCWSTR]>>,
@@ -221,7 +229,14 @@ pub fn create_with(
             });
             let launch = Box::new(D3D12_BROADCASTING_LAUNCH_OVERRIDES {
                 pLocalRootArgumentsTableIndex: local.unwrap_or(std::ptr::null()),
-                pProgramEntry: std::ptr::null(),
+                pProgramEntry: if n.program_entry {
+                    let b = Box::new(windows::core::BOOL::from(true));
+                    let p: *const windows::core::BOOL = &*b;
+                    arena.entries.push(b);
+                    p
+                } else {
+                    std::ptr::null()
+                },
                 pNewName: n.rename.as_ref().map_or(std::ptr::null(), |r| arena.id_ptr(r)),
                 pShareInputOf: std::ptr::null(),
                 pDispatchGrid: std::ptr::null(),

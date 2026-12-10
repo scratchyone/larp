@@ -381,6 +381,7 @@ fn make_graph(programs: &[Arc<Program>], max_grid: [u32; 3]) -> Option<Graph> {
                 outputs: Vec::new(),
                 local_root_index: Some(i as u32),
                 max_grid: Some(max_grid),
+                program_entry: true,
             })
             .collect(),
     };

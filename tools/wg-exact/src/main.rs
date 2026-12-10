@@ -600,6 +600,7 @@ fn run() -> Result<i32> {
                 outputs: Vec::new(),
                 local_root_index: Some(i as u32),
                 max_grid: Some(max_grid),
+                program_entry: true,
             })
             .collect(),
     };
