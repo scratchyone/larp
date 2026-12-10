@@ -5521,7 +5521,9 @@ impl State {
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         let split_large = matches!(p.group_base, Some(_) if x > crate::indirect::PART);
-        let can_batch = !cfg!(feature = "diagnostics")
+        let rays = crate::ser::rays(p, [x, y, z], split_large);
+        let can_batch = rays.is_none()
+            && !cfg!(feature = "diagnostics")
             && crate::perf_flags::opt_draw_batch()
             && !split_large
             && !list.queries().open();
@@ -5580,8 +5582,12 @@ impl State {
                 }
                 self.sent.forget(true, param);
             }
-            // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => match &rays {
+                // SM 6.9 Shader Execution Reordering: the program's ray generation build.
+                Some(rays) => rays.dispatch(list, p, [x, y, z]),
+                // SAFETY: an open list with everything set.
+                None => unsafe { list.list.Dispatch(x, y, z) },
+            },
         }
         list.note_gpu_work();
         self.invalidate_vrs_image();

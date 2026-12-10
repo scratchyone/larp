@@ -122,6 +122,7 @@ mod sampler;
 pub mod shader_cache;
 pub mod shader_reload;
 pub mod shader_replace;
+mod ser;
 pub mod sharpen;
 mod memory;
 mod shadow;

@@ -229,6 +229,18 @@ impl Snapshot {
     }
 }
 
+/// Where the DXR ray generation build of program `hash`'s compute
+/// replacement is looked for (`crate::ser`): `ser\<hash>.raygen.dxil` in the
+/// folder of the replacement in use, `ser\heap-2097152\` with the wide view
+/// heap. `None` without a compute replacement of `hash`. Outside the
+/// replacements' own files, so the folder's scan does not read it.
+pub(crate) fn raygen_path(hash: &str) -> Option<PathBuf> {
+    let file = current().entry(hash, "compute")?;
+    let dir = file.path.parent()?.join("ser");
+    let dir = if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 { dir.join("heap-2097152") } else { dir };
+    Some(dir.join(format!("{hash}.raygen.dxil")))
+}
+
 /// The files in use now.
 pub(crate) fn current() -> Arc<Snapshot> {
     static EMPTY: OnceLock<Arc<Snapshot>> = OnceLock::new();
