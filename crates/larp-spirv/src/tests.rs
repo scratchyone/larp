@@ -213,6 +213,7 @@ fn not_part_of_the_dxil_translator() {
         include_str!("builder.rs"),
         include_str!("typed.rs"),
         include_str!("image.rs"),
+        include_str!("opt.rs"),
     ] {
         assert!(lists.iter().all(|l| !l.contains(&s)));
     }

@@ -21,6 +21,7 @@ fn main() {
     std::fs::create_dir_all(&out).unwrap();
     // A Vulkan host runs console waves of 32 in subgroups of 32.
     larp_shader::emit::set_host_max_wave(32);
+    larp_spirv::set_scaffold_model(std::env::var("SPIRV_MODEL").is_ok_and(|v| v == "1"));
     let mut containers = Vec::new();
     let mut o = 8;
     while o + 4 <= bytes.len() {

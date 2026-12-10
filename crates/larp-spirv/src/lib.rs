@@ -37,6 +37,7 @@
 
 mod builder;
 mod compute;
+mod opt;
 #[cfg(test)]
 mod tests;
 
@@ -119,6 +120,30 @@ impl Default for Options {
             shader_rounding_mode_rte_float16: true,
         }
     }
+}
+
+static SCAFFOLD_MODEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Byte offset in the push constants of the scaffolding model's six table addresses
+/// ([`set_scaffold_model`]): view lists, view records, view shifts, page directory, page
+/// copies, faults.
+pub const MODEL_PUSH_OFFSET: u32 = 128;
+
+/// A measurement model, off by default (process-wide, read when a program is translated):
+/// put back in front of every descriptor and raw title-memory access the lookups the DXIL
+/// path makes (a table's list entry, its in-heap decode, the view record and its shift; the
+/// 64 KiB page directory entry, the missing-page fault note, the page's copy), as dependent
+/// loads through six tables whose addresses follow the user SGPRs at
+/// [`MODEL_PUSH_OFFSET`]. The program reads the same bytes when the tables map every slot and
+/// page to itself (identity lists, records holding the title's own descriptors, zero shifts,
+/// a directory of every page to copy 0 at its own offset and copy 0 at title address 0).
+/// For measuring on one compiler what the direct path removes; never for running the title.
+pub fn set_scaffold_model(on: bool) {
+    SCAFFOLD_MODEL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn scaffold_model() -> bool {
+    SCAFFOLD_MODEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// [`compute_program`] of the compute program in a console shader container.

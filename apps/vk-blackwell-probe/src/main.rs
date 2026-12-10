@@ -46,6 +46,11 @@ struct Args {
     /// dxil-spirv's command-line converter: the DXIL translation is converted with it (as
     /// vkd3d-proton converts DXIL, `--bindless`) and compiled on the same device.
     dxil_spirv: Option<PathBuf>,
+    /// Compile every `.spv` module of this directory instead of the corpus (statistics only).
+    spv_dir: Option<PathBuf>,
+    /// larp-spirv's scaffolding model (`larp_spirv::set_scaffold_model`): the DXIL path's
+    /// lookups put back, to measure on this compiler what the direct path removes.
+    model: bool,
 }
 
 fn args() -> Result<Args, String> {
@@ -58,6 +63,8 @@ fn args() -> Result<Args, String> {
         caps_only: false,
         ir: false,
         dxil_spirv: None,
+        spv_dir: None,
+        model: false,
     };
     // Beside the probe, as the handoff ships it.
     if let Some(dir) = std::env::current_exe()
@@ -92,9 +99,11 @@ fn args() -> Result<Args, String> {
             "--ir" => a.ir = true,
             "--dxil-spirv" => a.dxil_spirv = Some(PathBuf::from(val()?)),
             "--no-dxil" => a.dxil_spirv = None,
+            "--spv-dir" => a.spv_dir = Some(PathBuf::from(val()?)),
+            "--model" => a.model = true,
             "-h" | "--help" => {
                 println!(
-                    "vk-blackwell-probe [--corpus <created-shaders.bin>] [--out <dir>] [--device <n>] [--limit <n>] [--only <i,j,..>] [--caps-only] [--ir] [--dxil-spirv <dxil-spirv.exe> | --no-dxil]"
+                    "vk-blackwell-probe [--corpus <created-shaders.bin>] [--out <dir>] [--device <n>] [--limit <n>] [--only <i,j,..>] [--caps-only] [--ir] [--dxil-spirv <dxil-spirv.exe> | --no-dxil] [--spv-dir <dir>] [--model]"
                 );
                 std::process::exit(0);
             }
@@ -148,6 +157,9 @@ fn run(a: &Args) -> Result<(), String> {
         caps::all_extensions(&probe, &mut r);
         return save(&r);
     }
+    if let Some(dir) = &a.spv_dir {
+        return spv_dir(&probe, dir, &a.out);
+    }
 
     let bytes = std::fs::read(&a.corpus).map_err(|e| format!("{}: {e}", a.corpus.display()))?;
     if !bytes.starts_with(b"VICPSHD1") {
@@ -156,6 +168,7 @@ fn run(a: &Args) -> Result<(), String> {
     // A Vulkan host runs console waves of 32 in subgroups of 32. The DXIL translation beside
     // it uses windy's D3D12 host settings (NVIDIA, wave32, native 16-bit, f16 RTZ in hardware).
     larp_shader::emit::set_host_max_wave(32);
+    larp_spirv::set_scaffold_model(a.model);
     larp_shader::emit::set_host_nvidia(probe.nvidia);
     larp_shader::emit::set_host_hw_f16_rtz(true);
     larp_shader::emit::set_host_native16(true);
@@ -237,7 +250,11 @@ fn run(a: &Args) -> Result<(), String> {
             (Some(_), None) => Some(Err("no DXIL translation".into())),
             _ => None,
         };
-        let push = 32 + 4 * u32::from(s.user_sgprs.max(1));
+        let push = if a.model {
+            larp_spirv::MODEL_PUSH_OFFSET + 48
+        } else {
+            32 + 4 * u32::from(s.user_sgprs.max(1))
+        };
         let result = if push > probe.max_push_constants {
             Err(format!("{push} bytes of push constants"))
         } else {
@@ -338,9 +355,10 @@ fn run(a: &Args) -> Result<(), String> {
         .ok();
         match &row.result {
             Ok(c) => {
-                let regs = compile::find(&c.stats, &["register"], &["spill"]);
+                let regs = compile::find(&c.stats, &["register"], &["spill"])
+                    .or_else(|| compile::find(&c.stats, &["vgpr"], &["spill", "pre-sched"]));
                 let spill = compile::find(&c.stats, &["spill"], &[])
-                    .or_else(|| compile::find(&c.stats, &["local", "memory"], &[]));
+                    .or_else(|| compile::find(&c.stats, &["local", "memory"], &[]).map(local_bytes));
                 let shared =
                     compile::find(&c.stats, &["shared"], &[]).map_or(row.lds, |x| x as u32);
                 let occ = regs.map(|r| compile::occupancy(sm, row.threads, r as u32, shared));
@@ -363,9 +381,10 @@ fn run(a: &Args) -> Result<(), String> {
                 .ok();
                 match &row.dxil {
                     Some(Ok(x)) => {
-                        let r = compile::find(&x.stats, &["register"], &["spill"]);
+                        let r = compile::find(&x.stats, &["register"], &["spill"])
+                            .or_else(|| compile::find(&x.stats, &["vgpr"], &["spill", "pre-sched"]));
                         let sp = compile::find(&x.stats, &["spill"], &[])
-                            .or_else(|| compile::find(&x.stats, &["local", "memory"], &[]));
+                            .or_else(|| compile::find(&x.stats, &["local", "memory"], &[]).map(local_bytes));
                         let sh =
                             compile::find(&x.stats, &["shared"], &[]).map_or(row.lds, |v| v as u32);
                         let o = r.map(|r| compile::occupancy(sm, row.threads, r as u32, sh));
@@ -555,6 +574,71 @@ fn run(a: &Args) -> Result<(), String> {
 
 /// `dxil` (a DXIL container) as SPIR-V by dxil-spirv's converter, through files in
 /// `<out>/tmp` that are deleted at once.
+/// `--spv-dir`: every `.spv` module of `dir` (a GLCompute entry `main`, as larp-spirv makes
+/// them) made into a pipeline on the device, one TSV row each to `<out>/spv.tsv`: file,
+/// registers, spill bytes, compile milliseconds, or the error. For comparing builds of the
+/// same programs (or optimizer pipelines run over them) on the device that decides.
+fn spv_dir(p: &caps::Probe, dir: &std::path::Path, out: &std::path::Path) -> Result<(), String> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|f| f.extension().is_some_and(|x| x == "spv"))
+        .collect();
+    files.sort();
+    let mut tsv = String::from("file\tregisters\tspill_bytes\tcompile_ms\tresult\n");
+    for f in &files {
+        let bytes = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match compile::compile(p, &words, spv_local_size(&words), None, false) {
+            Ok(c) => {
+                let regs = compile::find(&c.stats, &["register"], &["spill"])
+                    .or_else(|| compile::find(&c.stats, &["vgpr"], &["spill", "pre-sched"]));
+                let spill = compile::find(&c.stats, &["spill"], &[])
+                    .or_else(|| compile::find(&c.stats, &["local", "memory"], &[]).map(local_bytes));
+                let show = |x: Option<f64>| x.map_or("-".to_string(), |x| x.to_string());
+                writeln!(tsv, "{name}\t{}\t{}\t{:.2}\tok", show(regs), show(spill), c.ms).ok();
+            }
+            Err(e) => {
+                writeln!(tsv, "{name}\t-\t-\t-\t{e}").ok();
+            }
+        }
+    }
+    let path = out.join("spv.tsv");
+    std::fs::write(&path, tsv).map_err(|e| format!("{}: {e}", path.display()))?;
+    println!("wrote {} ({} modules)", path.display(), files.len());
+    Ok(())
+}
+
+/// The module's `LocalSize` execution mode.
+fn spv_local_size(words: &[u32]) -> [u32; 3] {
+    let mut i = 5;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        if words[i] & 0xFFFF == 16 && n >= 6 && words[i + 2] == 17 {
+            return [words[i + 3], words[i + 4], words[i + 5]];
+        }
+        if n == 0 {
+            break;
+        }
+        i += n;
+    }
+    [1, 1, 1]
+}
+
+/// NVIDIA's "Local Memory Size" statistic (driver 621.24) comes as 2^36 plus a small byte
+/// count (68719476736, 68719476752, ...): the bytes are taken from its low 32 bits.
+fn local_bytes(x: f64) -> f64 {
+    if x >= 4_294_967_296.0 {
+        ((x as u64) & 0xFFFF_FFFF) as f64
+    } else {
+        x
+    }
+}
+
 fn convert(
     tool: &std::path::Path,
     out: &std::path::Path,

@@ -2371,6 +2371,9 @@ impl Emit<'_> {
                 self.define(Key::AddrLo(first), lo);
                 self.define(Key::AddrHi(first), hi);
             }
+            if self.model && *dwords >= 4 {
+                addr = self.model_descriptor(addr);
+            }
         } else {
             let o = self.zext64(off);
             addr = self.add64(addr, o);
@@ -2718,6 +2721,7 @@ impl Emit<'_> {
         };
         let off = self.c_u64(i64::from(*offset) as u64);
         let at = self.add64(at, off);
+        let at = if self.model { self.model_page(at) } else { at };
         let n = Self::dwords_of(name).ok_or("a sub-dword global access")?;
         let cond = g;
         let rest = name

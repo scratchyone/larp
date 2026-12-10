@@ -5,10 +5,12 @@
 //! (address - heap address) / slot size: 32 bytes for views, 16 for samplers, the sizes the
 //! layer gives its heaps (`larp-gpu` `descriptor`). That slot is the index into the host's
 //! descriptor arrays (set 0), which a descriptor buffer (`VK_EXT_descriptor_buffer`) fills
-//! slot for slot as the title writes its heap: one array per image shape the host needs
-//! (bindings 0-9, see [`Class`]) and one of samplers (binding 10). The heap addresses arrive
-//! as push constants beside `va_base`. Samplers the program builds from constants (static
-//! samplers) are binding 11, in the order `Spirv::static_samplers` lists them.
+//! slot for slot as the title writes its heap (V1-abi §3c): binding 0 every sampled image,
+//! binding 1 every storage image (each image shape and numeric type is its own variable,
+//! aliased on the binding; the host writes each slot's view as its T#'s type), binding 2 the
+//! samplers. The heap addresses arrive as push constants beside `va_base`. Samplers the
+//! program builds from constants (static samplers) are set 1 binding 0 (the pipeline's
+//! embedded samplers), in the order `Spirv::static_samplers` lists them.
 //!
 //! Covered: `image_load`/`_mip` (a fetch), `image_store`/`_mip`, `image_sample_lz`/`_l`,
 //! `image_sample_c_lz`/`_c_l`, `image_sample`/`_b`/`_c`/`_c_b` (implicit level: compute
@@ -47,10 +49,16 @@ pub(super) enum Num {
     Sint = 2,
 }
 
-const SAMPLER_BINDING: u32 = 10;
+const SAMPLER_BINDING: u32 = 2;
+/// Every sampled image of every shape and numeric type (aliased variables, V1-abi §3c).
+const SAMPLED_BINDING: u32 = 0;
+/// Every storage image (aliased variables).
+const STORAGE_BINDING: u32 = 1;
 /// Samplers the program builds from constants (a root signature's static samplers): the host
 /// makes them from [`crate::Spirv::static_samplers`], in that order.
-const STATIC_SAMPLER_BINDING: u32 = 11;
+const STATIC_SAMPLER_BINDING: u32 = 0;
+/// The set of the static samplers (embedded immutable samplers, one set per pipeline).
+const STATIC_SAMPLER_SET: u32 = 1;
 
 enum Kind {
     Load {
@@ -119,8 +127,8 @@ impl Emit<'_> {
         let ptr = self.m.type_pointer(storage::UNIFORM_CONSTANT, arr);
         let var = self.m.global_variable(ptr, storage::UNIFORM_CONSTANT);
         self.m.decorate(var, decoration::DESCRIPTOR_SET, &[0]);
-        self.m
-            .decorate(var, decoration::BINDING, &[class as u32 + 16 * num as u32]);
+        let binding = if sampled == 2 { STORAGE_BINDING } else { SAMPLED_BINDING };
+        self.m.decorate(var, decoration::BINDING, &[binding]);
         let suffix = match num {
             Num::Float => "",
             Num::Uint => "_uint",
@@ -144,7 +152,8 @@ impl Emit<'_> {
         let arr = self.m.type_runtime_array(ty);
         let ptr = self.m.type_pointer(storage::UNIFORM_CONSTANT, arr);
         let var = self.m.global_variable(ptr, storage::UNIFORM_CONSTANT);
-        self.m.decorate(var, decoration::DESCRIPTOR_SET, &[0]);
+        let set = if binding == SAMPLER_BINDING { 0 } else { STATIC_SAMPLER_SET };
+        self.m.decorate(var, decoration::DESCRIPTOR_SET, &[set]);
         self.m.decorate(var, decoration::BINDING, &[binding]);
         self.m.name(
             var,
@@ -210,7 +219,8 @@ impl Emit<'_> {
         let d = self.i(op::I_SUB, self.t.u64_, &[a, heap]);
         let sh = self.c_u64(u64::from(shift));
         let d = self.i(op::SHIFT_RIGHT_LOGICAL, self.t.u64_, &[d, sh]);
-        Ok(self.i(op::U_CONVERT, self.t.u32_, &[d]))
+        let slot = self.i(op::U_CONVERT, self.t.u32_, &[d]);
+        Ok(if self.model && member == 1 { self.model_slot(slot) } else { slot })
     }
 
     fn image_of(&mut self, class: Class, slot: Id) -> Id {
@@ -290,6 +300,9 @@ impl Emit<'_> {
             unreachable!()
         };
         let name = inst.name();
+        if name.starts_with("image_bvh") {
+            return self.bvh(inst, g);
+        }
         if *tfe || *lwe {
             return Err("an image access with TFE or LWE");
         }

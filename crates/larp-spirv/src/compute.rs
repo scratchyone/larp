@@ -26,6 +26,16 @@
 //! console run it together here. Values that cross blocks, and the reached
 //! flags, are SSA values joined by `OpPhi` at each structured merge and loop
 //! header that changes them: no function variables.
+//!
+//! **Register pressure.** A block's `if` stays open over the blocks it
+//! dominates, so what it defines reaches them with no join in between (a scalar
+//! value stays one value, not a phi at a divergent merge). Where a join is still
+//! made, the lanes that skipped the block carry an undefined value unless
+//! something outside the defining block's loop reads it, and a phi's value
+//! starts each trip round a loop undefined when only that loop reads it: no
+//! loop-carried copies of values every lane makes again before it reads them.
+//! Phis nothing but dead phis read are not set at all. [`super::opt`] then
+//! folds single-valued phis and removes what nothing reads.
 
 use std::collections::{HashMap, HashSet};
 
@@ -129,6 +139,25 @@ struct Loops {
     inner: Vec<Option<usize>>,
     /// Per loop header: the header of the loop around it.
     parent: HashMap<usize, Option<usize>>,
+    /// Per block: the blocks it immediately dominates, in reverse post-order.
+    kids: Vec<Vec<usize>>,
+    /// Per block: its immediate dominator (`usize::MAX` for the entry and unreached blocks).
+    idom: Vec<usize>,
+}
+
+impl Loops {
+    /// Whether block `b` is in the loop headed by `h` (`None`: the whole function).
+    fn within(&self, b: usize, h: Option<usize>) -> bool {
+        let Some(h) = h else { return true };
+        let mut x = self.inner[b];
+        while let Some(l) = x {
+            if l == h {
+                return true;
+            }
+            x = self.parent.get(&l).copied().flatten();
+        }
+        false
+    }
 }
 
 fn successors(st: &Structured, b: usize) -> Vec<usize> {
@@ -251,14 +280,26 @@ fn loops(st: &Structured, n: usize) -> Result<Loops, Why> {
             .min_by_key(|o| bodies[o].len());
         parent.insert(h, p);
     }
+    let mut kids = vec![Vec::new(); n];
+    for &b in order.iter().skip(1) {
+        if idom[b] != usize::MAX {
+            kids[idom[b]].push(b);
+        }
+    }
+    let mut idom = idom;
+    idom[0] = usize::MAX;
     Ok(Loops {
         rpo: order,
         inner,
         parent,
+        kids,
+        idom,
     })
 }
 
 pub(super) struct Emit<'a> {
+    /// [`crate::set_scaffold_model`]: the DXIL path's lookups put back (a measurement model).
+    model: bool,
     m: Builder,
     t: Types,
     p: &'a Program,
@@ -284,6 +325,41 @@ pub(super) struct Emit<'a> {
     loop_vars: HashMap<usize, Vec<Var>>,
     /// A loop changed a var its header has no phi for: another attempt is needed.
     loop_missing: bool,
+    /// Keys an edge sets (phis and what is joined with them): their value from before an
+    /// edge that is not taken is the one a lane still reads.
+    edge_keys: HashSet<KeyOrd>,
+    /// Per var key defined by an instruction: the block that defines it, this attempt.
+    def_block: HashMap<KeyOrd, usize>,
+    /// Per var key: the blocks it is read in this attempt (`GLOBAL`: outside any block).
+    readers: HashMap<KeyOrd, HashSet<usize>>,
+    /// Var keys every read of which is in the innermost loop of the defining block (from
+    /// the attempt before): a lane that does not run the defining block reads nothing of it
+    /// before it runs that block again, so the value a block's merge carries for the lanes
+    /// that skip the block is undefined, not the one from before ([`Self::end_if`]).
+    local_keys: HashSet<KeyOrd>,
+    /// The block whose reached-`if` is being closed.
+    closing: Option<usize>,
+    /// Blocks emitted this attempt.
+    emitted: HashSet<usize>,
+    /// Per key an edge sets: the block of its phi.
+    phi_block: HashMap<KeyOrd, usize>,
+    /// Per key an edge sets: its phi's value.
+    phi_of: HashMap<KeyOrd, Value>,
+    /// The phi whose argument on an edge is being read, if one is.
+    edge_ctx: Option<Value>,
+    /// Reading the phis' values at their block's entry (not a use).
+    entry_copy: bool,
+    /// This attempt: phis read by something other than a phi's argument, and per phi the
+    /// phis it is an argument of.
+    real_reads: HashSet<Value>,
+    feeds: HashMap<Value, HashSet<Value>>,
+    /// Phis (from the attempt before) nothing but dead phis read: not set on any edge.
+    dead_phis: HashSet<Value>,
+    /// (key, loop header) where the key is a phi's of a block of the loop other than its
+    /// header, read only inside the loop (from the attempt before): every lane that reads it
+    /// came to its block by an edge of the same trip round the loop, so the trip starts with
+    /// it undefined rather than carried round ([`Self::emit_loop`]).
+    trip_keys: HashSet<(KeyOrd, usize)>,
     ids: HashMap<Key, (Id, usize)>,
     loaded: HashMap<Key, Id>,
     memo: HashMap<Bool, Id>,
@@ -329,6 +405,8 @@ pub(super) struct Emit<'a> {
     /// Values scalar moves set to constants.
     constants: HashMap<Value, u32>,
     pub static_samplers: Vec<[u32; 4]>,
+    /// Float operations the driver may not contract (decorated NoContraction if they survive).
+    no_contract: HashSet<Id>,
     /// Whether a sample takes its level from derivatives.
     derivatives: bool,
     cur: usize,
@@ -403,10 +481,21 @@ impl<'a> Emit<'a> {
         m.decorate(user, decoration::ARRAY_STRIDE, &[4]);
         // va_base, the view heap's and the sampler heap's title addresses, the program's code
         // address (`s_getpc_b64`), the user SGPRs.
-        let block = m.type_struct(&[u64_, u64_, u64_, u64_, user]);
+        let model = crate::scaffold_model();
+        let block = if model {
+            let six = m.constant(u32_, 6);
+            let bases = m.type_array(u64_, six);
+            m.decorate(bases, decoration::ARRAY_STRIDE, &[8]);
+            m.type_struct(&[u64_, u64_, u64_, u64_, user, bases])
+        } else {
+            m.type_struct(&[u64_, u64_, u64_, u64_, user])
+        };
         m.decorate(block, decoration::BLOCK, &[]);
         for (k, off) in [0, 8, 16, 24, 32].into_iter().enumerate() {
             m.member_decorate(block, k as u32, decoration::OFFSET, &[off]);
+        }
+        if model {
+            m.member_decorate(block, 5, decoration::OFFSET, &[crate::MODEL_PUSH_OFFSET]);
         }
         m.name(block, "Title");
         let pb = m.type_pointer(storage::PUSH_CONSTANT, block);
@@ -576,6 +665,7 @@ impl<'a> Emit<'a> {
             }
         }
         Ok(Emit {
+            model,
             m,
             t,
             p,
@@ -596,6 +686,20 @@ impl<'a> Emit<'a> {
             ssa_log: Vec::new(),
             loop_vars: HashMap::new(),
             loop_missing: false,
+            edge_keys: HashSet::new(),
+            def_block: HashMap::new(),
+            readers: HashMap::new(),
+            local_keys: HashSet::new(),
+            closing: None,
+            emitted: HashSet::new(),
+            phi_block: HashMap::new(),
+            phi_of: HashMap::new(),
+            edge_ctx: None,
+            entry_copy: false,
+            real_reads: HashSet::new(),
+            feeds: HashMap::new(),
+            dead_phis: HashSet::new(),
+            trip_keys: HashSet::new(),
             ids: HashMap::new(),
             loaded: HashMap::new(),
             memo: HashMap::new(),
@@ -627,6 +731,7 @@ impl<'a> Emit<'a> {
             sampler_arrays: HashMap::new(),
             constants,
             static_samplers: Vec::new(),
+            no_contract: HashSet::new(),
             derivatives: false,
             cur: GLOBAL,
             entry_label: 0,
@@ -655,10 +760,20 @@ impl<'a> Emit<'a> {
             }
         }
         // Every phi lives in a variable.
-        for b in &self.p.blocks {
-            for phi in &b.phis {
+        for (b, block) in self.p.blocks.iter().enumerate() {
+            for phi in &block.phis {
                 let k = self.phi_key(phi.reg, phi.value);
                 self.spill.insert(k);
+                for key in [
+                    k,
+                    Key::Data(phi.value),
+                    Key::AddrLo(phi.value),
+                    Key::AddrHi(phi.value),
+                ] {
+                    self.edge_keys.insert(key.into());
+                    self.phi_block.insert(key.into(), b);
+                    self.phi_of.insert(key.into(), phi.value);
+                }
                 // A joined lane mask may also be read as data.
                 if let Key::MaskPhi(v) = k {
                     self.spill.insert(Key::Data(v));
@@ -674,7 +789,16 @@ impl<'a> Emit<'a> {
             self.phi_data_read.clear();
             self.attempt(&loops)?;
             let new: Vec<Key> = self.wanted.difference(&self.spill).copied().collect();
-            let settled = self.phi_no_data.len() == no_data_before && !self.loop_missing;
+            let local = self.local_keys(&loops);
+            let trip = self.trip_keys(&loops);
+            let dead = self.dead_phis();
+            let local_same =
+                local == self.local_keys && trip == self.trip_keys && dead == self.dead_phis;
+            self.dead_phis = dead;
+            self.local_keys = local;
+            self.trip_keys = trip;
+            let settled =
+                self.phi_no_data.len() == no_data_before && !self.loop_missing && local_same;
             if new.is_empty() && settled {
                 if let Some(v) = self.phi_data_read.intersection(&self.phi_no_data).next() {
                     let _ = v;
@@ -687,6 +811,27 @@ impl<'a> Emit<'a> {
             }
             self.spill.extend(new);
         };
+        let mut code = code;
+        super::opt::phis(&mut code.code);
+        super::opt::dead(&mut code.code);
+        if !self.no_contract.is_empty() {
+            let mut at = 0;
+            while at < code.code.len() {
+                let w = code.code[at];
+                let n = (w >> 16) as usize;
+                if n == 0 {
+                    break;
+                }
+                let opcode = (w & 0xFFFF) as u16;
+                if matches!(opcode, op::F_ADD | op::F_SUB | op::F_MUL)
+                    && self.no_contract.contains(&code.code[at + 2])
+                {
+                    // NoContraction.
+                    self.m.decorate(code.code[at + 2], 42, &[]);
+                }
+                at += n;
+            }
+        }
         let mut words = Vec::new();
         let mut put = |opcode: u16, ops: &[u32]| {
             words.push(((ops.len() as u32 + 1) << 16) | u32::from(opcode));
@@ -743,6 +888,89 @@ impl<'a> Emit<'a> {
         Ok((self.m.finish(&words), self.stats, self.static_samplers))
     }
 
+    /// The var keys of this attempt read only inside the innermost loop of the block that
+    /// defines them (anywhere, for a block outside loops).
+    fn local_keys(&self, loops: &Loops) -> HashSet<KeyOrd> {
+        let within = |mut x: Option<usize>, h: Option<usize>| {
+            let Some(h) = h else { return true };
+            while let Some(l) = x {
+                if l == h {
+                    return true;
+                }
+                x = loops.parent.get(&l).copied().flatten();
+            }
+            false
+        };
+        self.def_block
+            .iter()
+            .filter(|(k, _)| !self.edge_keys.contains(k))
+            .filter(|&(k, &d)| {
+                let h = loops.inner[d];
+                self.readers.get(k).is_none_or(|rs| {
+                    rs.iter()
+                        .all(|&r| r != GLOBAL && within(loops.inner[r], h))
+                })
+            })
+            .map(|(&k, _)| k)
+            .collect()
+    }
+
+    /// The phis of this attempt that nothing reads but as an argument of such phis.
+    fn dead_phis(&self) -> HashSet<Value> {
+        let mut live: HashSet<Value> = self.real_reads.clone();
+        let mut work: Vec<Value> = live.iter().copied().collect();
+        // `feeds`: argument -> phis it feeds; walk back from the live phis.
+        let mut fed_by: HashMap<Value, Vec<Value>> = HashMap::new();
+        for (&a, qs) in &self.feeds {
+            for &q in qs {
+                fed_by.entry(q).or_default().push(a);
+            }
+        }
+        while let Some(q) = work.pop() {
+            for &a in fed_by.get(&q).into_iter().flatten() {
+                if live.insert(a) {
+                    work.push(a);
+                }
+            }
+        }
+        self.phi_of
+            .values()
+            .copied()
+            .filter(|v| !live.contains(v))
+            .collect()
+    }
+
+    /// The phi keys of this attempt that each loop holding their block (but as its header)
+    /// may start a trip with undefined: read only inside that loop.
+    fn trip_keys(&self, loops: &Loops) -> HashSet<(KeyOrd, usize)> {
+        let within = |mut x: Option<usize>, h: usize| {
+            while let Some(l) = x {
+                if l == h {
+                    return true;
+                }
+                x = loops.parent.get(&l).copied().flatten();
+            }
+            false
+        };
+        let mut out = HashSet::new();
+        for (&k, &s) in &self.phi_block {
+            let mut h = loops.inner[s];
+            while let Some(l) = h {
+                if l != s {
+                    let inside = self
+                        .readers
+                        .get(&k)
+                        .is_none_or(|rs| rs.iter().all(|&r| r != GLOBAL && within(loops.inner[r], l)));
+                    if inside {
+                        out.insert((k, l));
+                    }
+                }
+                h = loops.parent.get(&l).copied().flatten();
+            }
+        }
+        out
+    }
+
     fn phi_key(&self, reg: Reg, value: Value) -> Key {
         if reg == Reg::Scc {
             Key::Scc(value)
@@ -773,6 +1001,14 @@ impl<'a> Emit<'a> {
         self.cur_def.clear();
         self.ssa_log.clear();
         self.loop_missing = false;
+        self.def_block.clear();
+        self.readers.clear();
+        self.real_reads.clear();
+        self.feeds.clear();
+        self.edge_ctx = None;
+        self.entry_copy = false;
+        self.closing = None;
+        self.emitted.clear();
         let spilled: Vec<Key> = self.spill.iter().copied().collect();
         for k in spilled {
             let zero = if k.is_bool() {
@@ -789,7 +1025,10 @@ impl<'a> Emit<'a> {
                 .insert(Var::Reach(b), if b == 0 { t } else { f });
         }
         self.entry().map_err(|w| (0, w))?;
-        self.region(loops, None)?;
+        self.region(loops, None, 0)?;
+        if self.emitted.len() != loops.rpo.len() {
+            return Err((0, "a block the emission did not reach"));
+        }
         Ok(())
     }
 
@@ -1098,6 +1337,14 @@ impl<'a> Emit<'a> {
                 continue;
             }
             let ty = self.var_ty(v);
+            let old = match (v, self.closing) {
+                (Var::Key(k), Some(b))
+                    if self.def_block.get(&k) == Some(&b) && self.local_keys.contains(&k) =>
+                {
+                    self.m.undef(ty)
+                }
+                _ => old,
+            };
             let phi = self.i(op::PHI, ty, &[now, inside, old, before]);
             self.cur_def.insert(v, phi);
             self.ssa_log.push((v, old));
@@ -1160,12 +1407,27 @@ impl<'a> Emit<'a> {
 
     fn define(&mut self, k: Key, id: Id) {
         self.ids.insert(k, (id, self.cur));
+        if self.cur != GLOBAL {
+            self.def_block.entry(k.into()).or_insert(self.cur);
+        }
         if self.vars.contains(&k) {
             self.set_var(Var::Key(k.into()), id);
         }
     }
 
     fn get(&mut self, k: Key) -> Result<Id, Why> {
+        if !self.entry_copy
+            && let Some(&p) = self.phi_of.get(&k.into())
+        {
+            match self.edge_ctx {
+                Some(q) => {
+                    self.feeds.entry(p).or_default().insert(q);
+                }
+                None => {
+                    self.real_reads.insert(p);
+                }
+            }
+        }
         if let Some(&id) = self.loaded.get(&k) {
             return Ok(id);
         }
@@ -1174,6 +1436,7 @@ impl<'a> Emit<'a> {
             _ => {}
         }
         if self.vars.contains(&k) {
+            self.readers.entry(k.into()).or_default().insert(self.cur);
             return Ok(self.cur_def[&Var::Key(k.into())]);
         }
         if self.ids.contains_key(&k) {
@@ -1343,15 +1606,43 @@ impl<'a> Emit<'a> {
         Ok(())
     }
 
-    fn region(&mut self, loops: &Loops, region: Option<usize>) -> Result<(), (usize, Why)> {
-        for &b in &loops.rpo {
-            match loops.parent.get(&b) {
-                Some(&parent) if parent == region => self.emit_loop(loops, b)?,
-                Some(_) => {}
-                None if loops.inner[b] == region => self.block(b)?,
-                None => {}
+    /// The blocks of `region` (a loop by its header, or the function) from `b` down, each
+    /// inside the `if` of the block that dominates it: what a block defines is defined for
+    /// every block it dominates, with no join in between. A loop of the region is emitted
+    /// where its header is, then the blocks after it that something in it dominates.
+    fn region(&mut self, loops: &Loops, region: Option<usize>, b: usize) -> Result<(), (usize, Why)> {
+        if loops.parent.contains_key(&b) && Some(b) != region {
+            self.emit_loop(loops, b)?;
+            let after: Vec<usize> = loops
+                .rpo
+                .iter()
+                .copied()
+                .filter(|&e| {
+                    loops.inner[e] == region
+                        || loops.parent.get(&e).is_some_and(|&p| p == region)
+                })
+                .filter(|&e| {
+                    let d = loops.idom[e];
+                    d != usize::MAX && loops.within(d, Some(b)) && !loops.within(e, Some(b))
+                })
+                .collect();
+            for e in after {
+                self.region(loops, region, e)?;
+            }
+            return Ok(());
+        }
+        let scope = self.open_block(b)?;
+        for c in loops.kids[b].clone() {
+            let here = if loops.parent.contains_key(&c) {
+                loops.parent[&c] == region
+            } else {
+                loops.inner[c] == region
+            };
+            if here {
+                self.region(loops, region, c)?;
             }
         }
+        self.close_block(b, scope);
         Ok(())
     }
 
@@ -1365,6 +1656,13 @@ impl<'a> Emit<'a> {
         let mut back = Vec::new();
         for &v in &vars {
             let ty = self.var_ty(v);
+            if let Var::Key(k) = v
+                && self.trip_keys.contains(&(k, h))
+            {
+                let u = self.m.undef(ty);
+                self.set_var(v, u);
+                continue;
+            }
             let phi = self.m.id();
             let at = self.body.code.len() + 5;
             // The value round the loop is filled in at its continue block.
@@ -1376,8 +1674,7 @@ impl<'a> Emit<'a> {
         self.body.put(op::LOOP_MERGE, &[merge, cont, 0]);
         self.branch(body);
         self.label(body);
-        self.block(h)?;
-        self.region(loops, Some(h))?;
+        self.region(loops, Some(h), h)?;
         self.branch(cont);
         self.label(cont);
         self.cur = GLOBAL;
@@ -1403,8 +1700,11 @@ impl<'a> Emit<'a> {
         Ok(())
     }
 
-    fn block(&mut self, b: usize) -> Result<(), (usize, Why)> {
+    /// Block `b`'s instructions and edges, inside the `if` of its reached flag (left open for
+    /// the blocks it dominates: [`Self::close_block`]).
+    fn open_block(&mut self, b: usize) -> Result<Option<Scope>, (usize, Why)> {
         let at = |w: Why| (self_offset(self.p, b), w);
+        self.emitted.insert(b);
         self.cur = b;
         self.loaded.clear();
         self.memo.clear();
@@ -1413,23 +1713,31 @@ impl<'a> Emit<'a> {
         self.set_var(Var::Reach(b), f);
         let scope = (reached != t).then(|| self.begin_if(reached));
         let phis = self.p.blocks[b].phis.clone();
+        self.entry_copy = true;
         for phi in &phis {
             let k = self.phi_key(phi.reg, phi.value);
-            let id = self.get(k).map_err(at)?;
-            self.ids.insert(k, (id, b));
+            let id = self.get(k);
+            self.entry_copy = id.is_ok();
+            self.ids.insert(k, (id.map_err(at)?, b));
         }
+        self.entry_copy = false;
         for i in 0..self.p.blocks[b].insts.len() {
             self.inst(b, i)
                 .map_err(|w| (self.p.blocks[b].insts[i].machine.offset, w))?;
         }
         self.leave(b).map_err(at)?;
-        if let Some(scope) = scope {
-            self.end_if(scope, &[]);
-        }
         self.cur = GLOBAL;
         self.loaded.clear();
         self.memo.clear();
-        Ok(())
+        Ok(scope)
+    }
+
+    fn close_block(&mut self, b: usize, scope: Option<Scope>) {
+        if let Some(scope) = scope {
+            self.closing = Some(b);
+            self.end_if(scope, &[]);
+            self.closing = None;
+        }
     }
 
     /// The block's edges: phi arguments, then the successors' reached flags.
@@ -1461,16 +1769,29 @@ impl<'a> Emit<'a> {
                 .ok_or("an edge its target does not list")?;
             let phis = self.p.blocks[s].phis.clone();
             let mut stores = Vec::new();
+            // A phi's argument is read under its phi (`edge_ctx`); `memo` is cleared round
+            // it so that no read made under one phi is reused under another or outside.
+            self.memo.clear();
             for phi in &phis {
+                if self.dead_phis.contains(&phi.value) {
+                    continue;
+                }
                 if let Some(args) = self.desc_phis.get(&phi.value)
                     && self.addr_needed.contains(&phi.value)
                 {
                     let f = args[k];
+                    self.edge_ctx = Some(phi.value);
                     stores.push((Key::AddrLo(phi.value), self.get(Key::AddrLo(f))?));
                     stores.push((Key::AddrHi(phi.value), self.get(Key::AddrHi(f))?));
+                    self.edge_ctx = None;
                 }
             }
             for phi in &phis {
+                if self.dead_phis.contains(&phi.value) {
+                    continue;
+                }
+                self.memo.clear();
+                self.edge_ctx = Some(phi.value);
                 let key = self.phi_key(phi.reg, phi.value);
                 let new = match key {
                     Key::MaskPhi(v) => {
@@ -1502,6 +1823,8 @@ impl<'a> Emit<'a> {
                 };
                 stores.push((key, new));
             }
+            self.edge_ctx = None;
+            self.memo.clear();
             let always = self.c_bool(true);
             for (key, new) in stores {
                 let var = Var::Key(key.into());
@@ -1728,6 +2051,10 @@ fn self_offset(p: &Program, b: usize) -> usize {
 }
 
 // The instruction lowering is in a file of its own.
+#[path = "bvh.rs"]
+mod bvh;
+#[path = "model.rs"]
+mod model;
 #[path = "image.rs"]
 mod image;
 #[path = "inst.rs"]
