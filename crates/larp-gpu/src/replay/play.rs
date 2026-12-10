@@ -128,6 +128,10 @@ pub(crate) fn returned(table: u8, slot: u16, was: u64, got: u64) {
 
 pub(crate) fn frame_presented() {
     FRAMES.fetch_add(1, Ordering::Relaxed);
+    if crate::host::replay_hide_window() {
+        note("the window was shown by something; hidden again");
+        tracing::warn!("replay: something showed the window; hidden again");
+    }
     super::bench::presented();
 }
 

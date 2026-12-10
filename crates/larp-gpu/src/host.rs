@@ -20918,6 +20918,25 @@ const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
 /// Makes the shown window borderless over its monitor (`on`) or puts it
 /// back as it was, as Alt+Enter does, on the window's own thread. False if
 /// no window is shown yet.
+/// While a capture plays: hides the swap chain's window if anything showed
+/// it (called at every present the player plays). True if it had to.
+pub(crate) fn replay_hide_window() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_HIDE, ShowWindow};
+    let hwnd = SHOWN_IN.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd as *mut std::ffi::c_void);
+    // SAFETY: the window the swap chain was made for.
+    unsafe {
+        if IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            return true;
+        }
+    }
+    false
+}
+
 pub fn set_borderless(on: bool) -> bool {
     let hwnd = SHOWN_IN.load(Ordering::Acquire);
     if hwnd == 0 {
@@ -20937,6 +20956,11 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    // While a capture plays the window stays hidden: no display mode change
+    // (a setting's borderless would move it onto a screen).
+    if crate::replay::replaying() && (message == WM_APP_BORDERLESS || message == WM_APP_WINDOWED) {
+        return true;
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
