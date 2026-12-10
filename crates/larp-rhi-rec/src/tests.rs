@@ -283,3 +283,15 @@ fn draw_state_passes_through_in_order() {
         ]
     );
 }
+
+#[test]
+fn records_with_an_argument_outside_the_layout_record_nothing() {
+    let (mut r, mut l) = rec();
+    r.set_layout(Point::Compute, &layout(&[ParamKind::Constants(1)]));
+    let args = [RecordArg::Constant { param: 0, dest_offset: 0, count: 1 }, RecordArg::View { param: 0 }];
+    let bytes = words(&[1, 0, 0, 1, 1, 1]);
+    assert_eq!(r.execute_records(&mut l, Action::Dispatch, &args, 24, &bytes, &Identity), Err(Unsupported::Param(0)));
+    let args = [RecordArg::Constant { param: 0, dest_offset: 1, count: 1 }];
+    assert_eq!(r.execute_records(&mut l, Action::Dispatch, &args, 16, &bytes[..16], &Identity), Err(Unsupported::Param(0)));
+    assert!(l.ops.is_empty());
+}

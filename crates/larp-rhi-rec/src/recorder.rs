@@ -271,7 +271,7 @@ impl<D: Device> Recorder<D> {
     }
 
     /// `Set*RootConstantBufferView` / `ShaderResourceView` / `UnorderedAccessView`.
-    pub fn root_view(&mut self, point: Point, param: u32, address: u64, r: &impl Resolve) -> Result<(), Unsupported> {
+    pub fn root_view(&mut self, point: Point, param: u32, address: u64, r: &(impl Resolve + ?Sized)) -> Result<(), Unsupported> {
         match self.param(point, param)? {
             (ParamKind::View, at) => {
                 let a = r.view(address);
@@ -283,7 +283,7 @@ impl<D: Device> Recorder<D> {
     }
 
     /// `Set*RootDescriptorTable`.
-    pub fn root_table(&mut self, point: Point, param: u32, handle: u64, r: &impl Resolve) -> Result<(), Unsupported> {
+    pub fn root_table(&mut self, point: Point, param: u32, handle: u64, r: &(impl Resolve + ?Sized)) -> Result<(), Unsupported> {
         match self.param(point, param)? {
             (ParamKind::Table, at) => {
                 self.blocks[point as usize].write(at, &[r.table(handle)]);
@@ -483,7 +483,7 @@ impl<D: Device> Recorder<D> {
         args: &[RecordArg],
         stride: u32,
         records: &[u8],
-        r: &impl Resolve,
+        r: &(impl Resolve + ?Sized),
     ) -> Result<usize, Unsupported> {
         let stride = stride as usize;
         let used = args.iter().map(|a| a.bytes()).sum::<usize>() + 4 * kind.words();
@@ -491,6 +491,15 @@ impl<D: Device> Recorder<D> {
             return Err(Unsupported::RecordSize);
         }
         let point = kind.point();
+        // Every argument must have its place before any record is recorded:
+        // a refusal leaves nothing half recorded.
+        for arg in args {
+            match (*arg, self.param(point, match *arg { RecordArg::Constant { param, .. } | RecordArg::View { param } => param })?) {
+                (RecordArg::Constant { dest_offset, count, .. }, (ParamKind::Constants(n), _)) if dest_offset + count <= n => {}
+                (RecordArg::View { .. }, (ParamKind::View, _)) => {}
+                (RecordArg::Constant { param, .. } | RecordArg::View { param }, _) => return Err(Unsupported::Param(param)),
+            }
+        }
         let word = |b: &[u8], at: usize| u32::from_ne_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
         for rec in records.chunks_exact(stride) {
             let mut at = 0;

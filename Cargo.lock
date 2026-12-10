@@ -276,6 +276,8 @@ dependencies = [
  "larp-formats",
  "larp-gpu",
  "larp-pipeline",
+ "larp-rhi",
+ "larp-rhi-rec",
  "larp-shader",
  "larp-tracy",
  "tracing",
