@@ -303,9 +303,17 @@ macro_rules! zone_fine {
     };
 }
 
+/// Presents so far, counted whether or not this is a Tracy client, for
+/// samplers that line their samples up with frames (`larp-loader`'s
+/// `LARP_CPU_SAMPLE`).
+pub static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The title's frames begun so far (its origin event's tokens), for the same.
+pub static TITLE_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The end of a frame: the main frame mark (the present).
 #[inline(always)]
 pub fn frame_mark() {
+    PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "tracy")]
     if connected() {
         tracy_client::frame_mark();

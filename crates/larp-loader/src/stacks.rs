@@ -74,9 +74,9 @@ fn parse_times(list: &str) -> Vec<std::time::Duration> {
 
 /// `THREAD_BASIC_INFORMATION` (ntddk).
 #[repr(C)]
-struct BasicInfo {
-    exit_status: i32,
-    teb: *const usize,
+pub(crate) struct BasicInfo {
+    pub(crate) exit_status: i32,
+    pub(crate) teb: *const usize,
     client_id: [usize; 2],
     affinity: usize,
     priority: i32,
@@ -85,7 +85,7 @@ struct BasicInfo {
 
 /// `GetThreadContext` wants a 16-byte aligned context.
 #[repr(C, align(16))]
-struct Aligned(CONTEXT);
+pub(crate) struct Aligned(pub(crate) CONTEXT);
 
 /// Prints every other thread's stack to stderr. Each thread is suspended
 /// only while its context is read and unwound into a buffer allocated
@@ -147,7 +147,7 @@ pub fn dump_stacks() {
 /// Reads `(StackBase, StackLimit)` from a thread's `NT_TIB` (`teb + 8`,
 /// `teb + 0x10`) through `ReadProcessMemory`, so an unmapped TEB of an
 /// exiting thread fails cleanly instead of faulting inside the stack dumper.
-fn read_stack_bounds(teb: *const usize) -> Option<(usize, usize)> {
+pub(crate) fn read_stack_bounds(teb: *const usize) -> Option<(usize, usize)> {
     if teb.is_null() {
         return None;
     }
@@ -240,7 +240,7 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     (frames, (info.priority, info.base_priority))
 }
 
-fn start_of(thread: HANDLE) -> usize {
+pub(crate) fn start_of(thread: HANDLE) -> usize {
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.
     unsafe {
@@ -255,7 +255,7 @@ fn start_of(thread: HANDLE) -> usize {
     start
 }
 
-fn name_of(thread: HANDLE) -> String {
+pub(crate) fn name_of(thread: HANDLE) -> String {
     let mut name = std::ptr::null_mut();
     // SAFETY: the system allocates the string; we free it with LocalFree.
     unsafe {

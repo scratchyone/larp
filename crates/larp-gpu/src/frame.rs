@@ -229,6 +229,7 @@ pub(crate) extern "system" fn wait(
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
+        larp_tracy::TITLE_FRAMES.store(frame, Ordering::Relaxed);
         crate::host::tick();
         crate::stall::start();
         crate::reflex::submit_begin();

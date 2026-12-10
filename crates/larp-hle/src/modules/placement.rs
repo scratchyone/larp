@@ -345,6 +345,7 @@ fn current_thread() -> *mut c_void {
 /// threads run (the module's text), and gives it the console's floating
 /// point mode ([`console_float_mode`]). Called first by such a thread.
 pub fn title_thread() {
+    larp_loader::mark_title_thread();
     console_float_mode();
     bind(current_thread(), Side::Title);
 }
@@ -401,6 +402,7 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
     // SAFETY: made by `CreateThread` below with `Box::into_raw`, for this
     // thread alone.
     let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
+    larp_loader::mark_title_thread();
     console_float_mode();
     start(parameter)
 }
