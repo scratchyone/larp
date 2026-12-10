@@ -459,7 +459,7 @@ fn exp2_axiom<B: Bv>(f: Fmt, x: &B, r: &B) -> B {
 fn log2_axiom<B: Bv>(f: Fmt, x: &B, r: &B) -> B {
     let c = Ctl::<B>::ieee();
     let u = fp::unpack(f, x);
-    let k = u.exp.sext(32);
+    let k = u.exp.clone();
     let lo = fp::from_int(f, &k, true, &c);
     let hi = fp::from_int(f, &k.addi(1), true, &c);
     let (lt_lo, _, un) = fp::compare(f, r, &lo, &c);
