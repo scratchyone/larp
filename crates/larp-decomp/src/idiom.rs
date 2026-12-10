@@ -166,7 +166,10 @@ fn sign_propagating_use(dag: &ExprDag, facts: &FactTable, user: NodeId, v: NodeI
 /// The F32 values whose sign of zero no observation can tell (greatest fixpoint over
 /// users): every use is sign-insensitive, or sign-propagating into such a value.
 pub fn sign_dead(dag: &ExprDag, facts: &FactTable) -> Vec<bool> {
-    let users = dag.users();
+    sign_dead_with(dag, facts, &dag.users())
+}
+
+fn sign_dead_with(dag: &ExprDag, facts: &FactTable, users: &[Vec<NodeId>]) -> Vec<bool> {
     let roots = dag.is_root();
     let mut dead: Vec<bool> = (0..dag.nodes.len())
         .map(|i| dag.nodes[i].ty == Scalar::F32 && !roots[i] && !users[i].is_empty())
@@ -214,20 +217,22 @@ fn is_sink(r: RuleId) -> bool {
     matches!(r, LM_SIGN_SINK | MM_SIGN_SINK)
 }
 
-/// The graph with the sign-sink rewrites in `sinks` applied (their values may now be −0
-/// where the reference's were +0, so facts and other rewrites are re-judged on it).
-fn with_sinks(dag: &ExprDag, sinks: &[NodeId]) -> ExprDag {
-    let mut d = dag.clone();
+/// Sets the ops of `w` (a copy of `dag`) to `dag`'s with the sign-sink rewrites in `sinks`
+/// applied (their values may now be −0 where the reference's were +0, so facts and other
+/// rewrites are re-judged on it). `prev`: the sinks applied before (restored first).
+fn set_sinks(w: &mut ExprDag, dag: &ExprDag, prev: &[NodeId], sinks: &[NodeId]) {
+    for &n in prev {
+        w.nodes[n.ix()].op = dag.nodes[n.ix()].op.clone();
+    }
     for &n in sinks {
-        let op = match &d.nodes[n.ix()].op {
+        let op = match &dag.nodes[n.ix()].op {
             NodeOp::Ir(Op::MulLegacy) => Op::FMul,
             NodeOp::Ir(Op::FMax { .. }) => Op::FMax { ieee: true },
             NodeOp::Ir(Op::FMin { .. }) => Op::FMin { ieee: true },
             _ => continue,
         };
-        d.nodes[n.ix()].op = NodeOp::Ir(op);
+        w.nodes[n.ix()].op = NodeOp::Ir(op);
     }
-    d
 }
 
 /// Every rewrite the facts allow, one per node, composed soundly: value-preserving rewrites
@@ -235,23 +240,43 @@ fn with_sinks(dag: &ExprDag, sinks: &[NodeId]) -> ExprDag {
 /// sink stays only while its value is still sign-dead (and, for a product, NaN-free in its
 /// zero case) in that graph. `facts` must be [`crate::facts::solve`] of `dag`.
 pub fn find(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
+    find_composed(dag, facts).0
+}
+
+/// [`find`], with the certificate the rewrites rest on: the graph with the sign sinks applied
+/// and its fact table (a post-fixpoint of that graph; [`crate::facts::check`] re-validates it).
+pub fn find_composed(dag: &ExprDag, facts: &FactTable) -> (Vec<Rewrite>, ExprDag, FactTable) {
     let users = dag.users();
-    // facts of the graph with `s` applied: re-solved from `facts` through `s`'s cone only
-    let solve = |d: &ExprDag, s: &[NodeId]| crate::facts::solve_from(d, facts, s, &users);
+    let mut w = dag.clone();
+    let mut applied: Vec<NodeId> = Vec::new();
     let mut sinks: Vec<NodeId> = Vec::new();
-    let mut cur = find_once(dag, facts);
+    let mut cur = find_once_with(dag, facts, &users);
+    let mut table = facts.clone();
+    let finish = |cur: Vec<Rewrite>, sinks: &[NodeId]| {
+        let mut out: Vec<Rewrite> = cur.into_iter().filter(|r| !is_sink(r.rule)).collect();
+        for &n in sinks {
+            let rule = if matches!(dag.node(n).op, NodeOp::Ir(Op::MulLegacy)) { LM_SIGN_SINK } else { MM_SIGN_SINK };
+            out.push(Rewrite { node: n, rule });
+        }
+        out.sort_by_key(|r| r.node);
+        out
+    };
     for _ in 0..8 {
         let new: Vec<NodeId> = cur.iter().filter(|r| is_sink(r.rule)).map(|r| r.node).collect();
+        if new.is_empty() && sinks.is_empty() {
+            return (cur, w, table);
+        }
         let all: Vec<NodeId> = sinks.iter().chain(&new).copied().collect();
-        let d = with_sinks(dag, &all);
-        let t = solve(&d, &all);
-        let dead = sign_dead(&d, &t);
-        let mut keep: Vec<NodeId> = sinks
+        set_sinks(&mut w, dag, &applied, &all);
+        applied = all.clone();
+        // facts of the graph with the sinks: re-solved from `facts` through their cone only
+        let t = crate::facts::solve_from(&w, facts, &all, &users);
+        let dead = sign_dead_with(&w, &t, &users);
+        let mut keep: Vec<NodeId> = all
             .iter()
-            .chain(&new)
             .copied()
             .filter(|&n| {
-                let node = d.node(n);
+                let node = w.node(n);
                 dead[n.ix()]
                     && match dag.node(n).op {
                         NodeOp::Ir(Op::MulLegacy) => no_zero_nan(&t.get(node.args[0]).f(), &t.get(node.args[1]).f()),
@@ -261,38 +286,36 @@ pub fn find(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
             .collect();
         keep.sort();
         keep.dedup();
-        let d = with_sinks(dag, &keep);
-        let t = solve(&d, &keep);
-        let rest = find_once(&d, &t);
+        let t = if keep.len() == all.len() {
+            t
+        } else {
+            set_sinks(&mut w, dag, &applied, &keep);
+            applied = keep.clone();
+            crate::facts::solve_from(&w, facts, &keep, &users)
+        };
+        let rest = find_once_with(&w, &t, &users);
         let stable = keep == sinks && rest.iter().all(|r| !is_sink(r.rule));
         sinks = keep;
         cur = rest;
+        table = t;
         if stable {
-            let mut out: Vec<Rewrite> = cur.into_iter().filter(|r| !is_sink(r.rule)).collect();
-            for &n in &sinks {
-                let rule = if matches!(dag.node(n).op, NodeOp::Ir(Op::MulLegacy)) { LM_SIGN_SINK } else { MM_SIGN_SINK };
-                out.push(Rewrite { node: n, rule });
-            }
-            out.sort_by_key(|r| r.node);
-            return out;
+            return (finish(cur, &sinks), w, table);
         }
     }
     // Out of rounds: the last state is still consistent (`sinks` verified sign-dead with
     // exactly that set applied, `cur` judged on that graph's facts); later sink candidates
     // are left out.
-    let mut out: Vec<Rewrite> = cur.into_iter().filter(|r| !is_sink(r.rule)).collect();
-    for &n in &sinks {
-        let rule = if matches!(dag.node(n).op, NodeOp::Ir(Op::MulLegacy)) { LM_SIGN_SINK } else { MM_SIGN_SINK };
-        out.push(Rewrite { node: n, rule });
-    }
-    out.sort_by_key(|r| r.node);
-    out
+    (finish(cur, &sinks), w, table)
 }
 
 /// One pass: every rewrite `facts` justify on `dag` as it stands (sign-sink rewrites judged
 /// alone; [`find`] composes them).
 pub fn find_once(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
-    let dead = sign_dead(dag, facts);
+    find_once_with(dag, facts, &dag.users())
+}
+
+fn find_once_with(dag: &ExprDag, facts: &FactTable, users: &[Vec<NodeId>]) -> Vec<Rewrite> {
+    let dead = sign_dead_with(dag, facts, users);
     let insensitive = |n: NodeId| -> bool { dead[n.ix()] };
     let mut out = Vec::new();
     for (i, node) in dag.nodes.iter().enumerate() {
@@ -711,7 +734,8 @@ mod tests {
 }
 
 /// What [`rewrite_function`] did: the rewrite log (rule, DIR value rewritten) and the fact
-/// certificate it relied on (over [`crate::dir_dag::build`] of the input function).
+/// certificate it relied on: [`crate::dir_dag::build`] of the input function with the
+/// sign-sink rewrites applied (`dag`; same node ids) and its fact table.
 pub struct DirRewrites {
     pub log: Vec<(RuleId, crate::ir::V)>,
     pub dag: ExprDag,
@@ -728,7 +752,7 @@ pub fn rewrite_function(f: &mut crate::ir::Function) -> DirRewrites {
     use crate::ir::{Inst, Region, Ty, V};
     let dd = crate::dir_dag::build(f);
     let facts = crate::facts::solve(&dd.dag);
-    let rws = find(&dd.dag, &facts);
+    let (rws, cert_dag, cert) = find_composed(&dd.dag, &facts);
     let mut by_node: std::collections::HashMap<NodeId, RuleId> = Default::default();
     for r in &rws {
         by_node.insert(r.node, r.rule);
@@ -832,5 +856,5 @@ pub fn rewrite_function(f: &mut crate::ir::Function) -> DirRewrites {
     let mut body = std::mem::take(&mut f.body);
     walk(&mut body, f, &want, &mut log);
     f.body = body;
-    DirRewrites { log, dag: dd.dag, facts }
+    DirRewrites { log, dag: cert_dag, facts: cert }
 }
