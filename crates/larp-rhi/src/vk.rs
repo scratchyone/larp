@@ -55,6 +55,8 @@ pub(crate) struct Inner {
     desc_align: u64,
     /// Slots per binding of the set layouts (resource, sampler).
     slots: [u32; 2],
+    /// Where each set's binding 0 starts in the set (sampled, storage image, storage buffer, sampler).
+    binding_offsets: [u64; 4],
     buffer_type_bits: u32,
     texture_type_bits: u32,
     samplers: Mutex<HashMap<SamplerDesc, vk::Sampler>>,
@@ -723,6 +725,11 @@ impl VkDevice {
                 .bindings(&binding);
             set_layouts[k] = unsafe { device.create_descriptor_set_layout(&info, None) }.context("set layout")?;
         }
+        let db_tmp = ash::ext::descriptor_buffer::Device::new(&instance, &device);
+        let mut binding_offsets = [0u64; 4];
+        for k in 0..4 {
+            binding_offsets[k] = unsafe { db_tmp.get_descriptor_set_layout_binding_offset(set_layouts[k], 0) };
+        }
         let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).offset(0).size(PUSH_BYTES)];
         let linfo = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&push);
         let layout = unsafe { device.create_pipeline_layout(&linfo, None) }.context("pipeline layout")?;
@@ -730,7 +737,7 @@ impl VkDevice {
         let desc_sizes = [
             db_props.sampled_image_descriptor_size,
             db_props.storage_image_descriptor_size,
-            db_props.robust_storage_buffer_descriptor_size.max(db_props.storage_buffer_descriptor_size),
+            db_props.storage_buffer_descriptor_size,
             db_props.sampler_descriptor_size,
         ];
 
@@ -821,6 +828,7 @@ impl VkDevice {
             desc_sizes,
             desc_align: db_props.descriptor_buffer_offset_alignment,
             slots: [rs, ss],
+            binding_offsets,
             buffer_type_bits,
             texture_type_bits,
             samplers: Mutex::new(HashMap::new()),
@@ -963,14 +971,16 @@ impl Device for VkDevice {
         let align = |x: u64| x.div_ceil(i.desc_align) * i.desc_align;
         let (regions, size, usage) = match kind {
             DescriptorHeapKind::Resource => {
+                let size = |k: usize| unsafe { i.db.get_descriptor_set_layout_size(i.set_layouts[k]) };
                 let r0 = 0;
-                let r1 = align(r0 + slots as u64 * i.desc_sizes[0] as u64);
-                let r2 = align(r1 + slots as u64 * i.desc_sizes[1] as u64);
-                let end = align(r2 + slots as u64 * i.desc_sizes[2] as u64);
+                let r1 = align(r0 + size(0));
+                let r2 = align(r1 + size(1));
+                let end = align(r2 + size(2));
                 ([r0, r1, r2], end, vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT)
             }
             DescriptorHeapKind::Sampler => {
-                ([0; 3], align(slots as u64 * i.desc_sizes[3] as u64), vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT)
+                let size = unsafe { i.db.get_descriptor_set_layout_size(i.set_layouts[3]) };
+                ([0; 3], align(size), vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT)
             }
         };
         let info = vk::BufferCreateInfo::default()
@@ -997,8 +1007,11 @@ impl Device for VkDevice {
     fn write_descriptor(&self, heap: &DescriptorHeap, slot: u32, view: View<'_, Self>) {
         assert!(slot < heap.slots, "slot {slot} of {}", heap.slots);
         let i = &self.inner;
-        let at = |region: usize, size: usize| unsafe {
-            std::slice::from_raw_parts_mut(heap.buffer.mapped.add((heap.regions[region] + slot as u64 * size as u64) as usize), size)
+        // Region `r` of the heap holds set `set`'s binding 0, an array of `size`-byte descriptors.
+        let at = |region: usize, set: usize| unsafe {
+            let size = i.desc_sizes[set];
+            let off = heap.regions[region] + i.binding_offsets[set] + slot as u64 * size as u64;
+            std::slice::from_raw_parts_mut(heap.buffer.mapped.add(off as usize), size)
         };
         match view {
             View::SampledTexture { texture, mip, mips } => {
@@ -1009,7 +1022,7 @@ impl Device for VkDevice {
                 let get = vk::DescriptorGetInfoEXT::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
                     .data(vk::DescriptorDataEXT { p_sampled_image: &info });
-                unsafe { i.db.get_descriptor(&get, at(0, i.desc_sizes[0])) };
+                unsafe { i.db.get_descriptor(&get, at(0, 0)) };
             }
             View::StorageTexture { texture, mip } => {
                 assert_eq!(heap.kind, DescriptorHeapKind::Resource);
@@ -1019,7 +1032,7 @@ impl Device for VkDevice {
                 let get = vk::DescriptorGetInfoEXT::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
                     .data(vk::DescriptorDataEXT { p_storage_image: &info });
-                unsafe { i.db.get_descriptor(&get, at(1, i.desc_sizes[1])) };
+                unsafe { i.db.get_descriptor(&get, at(1, 1)) };
             }
             View::StorageBuffer { buffer, offset, size } => {
                 assert_eq!(heap.kind, DescriptorHeapKind::Resource);
@@ -1027,7 +1040,7 @@ impl Device for VkDevice {
                 let get = vk::DescriptorGetInfoEXT::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
                     .data(vk::DescriptorDataEXT { p_storage_buffer: &info });
-                unsafe { i.db.get_descriptor(&get, at(2, i.desc_sizes[2])) };
+                unsafe { i.db.get_descriptor(&get, at(2, 2)) };
             }
             View::Sampler(d) => {
                 assert_eq!(heap.kind, DescriptorHeapKind::Sampler);
@@ -1035,15 +1048,15 @@ impl Device for VkDevice {
                 let get = vk::DescriptorGetInfoEXT::default()
                     .ty(vk::DescriptorType::SAMPLER)
                     .data(vk::DescriptorDataEXT { p_sampler: &s });
-                unsafe { i.db.get_descriptor(&get, at(0, i.desc_sizes[3])) };
+                unsafe { i.db.get_descriptor(&get, at(0, 3)) };
             }
             View::Null => match heap.kind {
                 DescriptorHeapKind::Resource => {
                     for r in 0..3 {
-                        at(r, i.desc_sizes[r]).fill(0);
+                        at(r, r).fill(0);
                     }
                 }
-                DescriptorHeapKind::Sampler => at(0, i.desc_sizes[3]).fill(0),
+                DescriptorHeapKind::Sampler => at(0, 3).fill(0),
             },
         }
     }
