@@ -689,6 +689,8 @@ fn global_sequences() {
     let ops = [
         "global_load_dword",
         "global_load_dwordx2",
+        "global_load_dwordx3",
+        "global_load_dwordx4",
         "global_load_ushort",
         "global_load_sbyte",
         "global_load_short_d16_hi",
@@ -762,9 +764,10 @@ fn global_sequences() {
                     let op = name.strip_prefix("global_").unwrap();
                     match op {
                         "load_dword" => want[0] = rd(&m, a, 4) as u32,
-                        "load_dwordx2" => {
-                            want[0] = rd(&m, a, 4) as u32;
-                            want[1] = rd(&m, a + 4, 4) as u32;
+                        "load_dwordx2" | "load_dwordx3" | "load_dwordx4" => {
+                            for j in 0..want.len() {
+                                want[j] = rd(&m, a + 4 * j as u64, 4) as u32;
+                            }
                         }
                         "load_ushort" => want[0] = rd(&m, a, 2) as u32,
                         "load_sbyte" => want[0] = rd(&m, a, 1) as u8 as i8 as i32 as u32,
@@ -1141,16 +1144,28 @@ fn smem_loads() {
         let imm = (r.below(1 << 21) as i32) - (1 << 20);
         let soff = r.below(1 << 10) as u32;
         let a = ((base as i64 + imm as i64 + soff as i64) as u64) & !3;
+        let (n, sfx) = [
+            (1u64, "dword"),
+            (2, "dwordx2"),
+            (4, "dwordx4"),
+            (8, "dwordx8"),
+            (16, "dwordx16"),
+        ][r.below(5) as usize];
         let got = mem::smem::smem(
             &st,
-            "s_load_dwordx2",
+            &format!("s_load_{sfx}"),
             &[C::u32(base as u32), C::u32((base >> 32) as u32)],
             imm,
             &C::u32(soff),
         )
         .unwrap();
-        assert_eq!(got[0].v as u64, rd(&HashMap::new(), a, 4));
-        assert_eq!(got[1].v as u64, rd(&HashMap::new(), a.wrapping_add(4), 4));
+        assert_eq!(got.len() as u64, n);
+        for i in 0..n {
+            assert_eq!(
+                got[i as usize].v as u64,
+                rd(&HashMap::new(), a.wrapping_add(4 * i), 4)
+            );
+        }
         let stride = r.below(3) as u32 * 8;
         let nr = r.below(1 << 12) as u32;
         let imm = r.below(1 << 12) as i32;
@@ -1160,14 +1175,15 @@ fn smem_loads() {
             C::u32(nr),
             C::u32(0),
         ];
-        let got = mem::smem::smem(&st, "s_buffer_load_dwordx4", &v, imm, &C::u32(soff)).unwrap();
+        let got =
+            mem::smem::smem(&st, &format!("s_buffer_load_{sfx}"), &v, imm, &C::u32(soff)).unwrap();
         let b48 = base & 0xffff_ffff_ffff;
         let limit = if stride == 0 {
             nr as u64
         } else {
             nr as u64 * stride as u64
         };
-        for i in 0..4u64 {
+        for i in 0..n {
             let o = ((imm as u64 + soff as u64) & !3) + 4 * i;
             let want = if o >= limit {
                 0
@@ -1423,4 +1439,447 @@ fn exports_record() {
             && e[1].data[3].is_none()
     );
     assert_eq!(e[1].exec.v, 0xf0f0_00ff);
+}
+
+// ---------------------------------------------------------------------------
+// Format loads and stores through buffers, field by field against the reference
+// conversions above. u32::MAX marks "a NaN" (payload rules are fp's, tested there).
+
+const NAN_MARK: u32 = u32::MAX;
+
+fn ref_fields(fmt: u32) -> Vec<u32> {
+    match fmt {
+        1..=6 => vec![8],
+        7..=13 => vec![16],
+        14..=19 => vec![8, 8],
+        20..=22 => vec![32],
+        23..=29 => vec![16, 16],
+        36 => vec![11, 11, 10],
+        43 => vec![10, 11, 11],
+        44 | 45 | 48 | 49 => vec![2, 10, 10, 10],
+        50..=55 => vec![10, 10, 10, 2],
+        56..=61 => vec![8, 8, 8, 8],
+        62..=64 => vec![32, 32],
+        65..=71 => vec![16, 16, 16, 16],
+        72..=74 => vec![32, 32, 32],
+        _ => vec![32, 32, 32, 32],
+    }
+}
+
+fn f64_to_out(v: f64, d16: bool) -> u32 {
+    if v.is_nan() {
+        return NAN_MARK;
+    }
+    let b = (v as f32).to_bits();
+    if d16 { ref_f32_to_f16(b) as u32 } else { b }
+}
+
+fn ref_decode_field(num: format::Num, w: u32, c: u128, d16: bool) -> u32 {
+    use format::Num::*;
+    let fm = if d16 { F16 } else { F32 };
+    let sx = ((c << (128 - w)) as i128) >> (128 - w);
+    match num {
+        Unorm => ref_unorm(c, w, fm) as u32,
+        Snorm => ref_snorm(c, w, fm) as u32,
+        Uint => {
+            if d16 {
+                c.min(0xffff) as u32
+            } else {
+                c as u32
+            }
+        }
+        Sint => {
+            (if d16 { sx.clamp(-32768, 32767) } else { sx } as u32)
+                & if d16 { 0xffff } else { u32::MAX }
+        }
+        Uscaled => f64_to_out(c as f64, d16),
+        Sscaled => f64_to_out(sx as f64, d16),
+        Float => match w {
+            32 => {
+                if f32::from_bits(c as u32).is_nan() {
+                    NAN_MARK
+                } else if d16 {
+                    ref_f32_to_f16(c as u32) as u32
+                } else {
+                    c as u32
+                }
+            }
+            16 => {
+                if f16_to_f64(c as u16).is_nan() {
+                    NAN_MARK
+                } else if d16 {
+                    c as u32
+                } else {
+                    ref_f16_to_f32(c as u16)
+                }
+            }
+            _ => f64_to_out(small_float_val(c as u32, w), d16),
+        },
+    }
+}
+
+fn ref_encode_field(num: format::Num, w: u32, x: u32, d16: bool) -> u128 {
+    use format::Num::*;
+    let v = in_val(x, d16);
+    let m = (1u128 << w) - 1;
+    let ix = if d16 {
+        x as u16 as i16 as i64
+    } else {
+        x as i32 as i64
+    };
+    let ux = if d16 { x as u16 as u64 } else { x as u64 };
+    match num {
+        Unorm => ref_to_unorm(v, w),
+        Snorm => ref_to_snorm(v, w),
+        Uint => (ux as u128).min(m),
+        Sint => (ix.clamp(-(1 << (w - 1)), (1 << (w - 1)) - 1) as u128) & m,
+        Uscaled => {
+            if v.is_nan() || v <= 0.0 {
+                0
+            } else {
+                (v.trunc().min(m as f64)) as u128
+            }
+        }
+        Sscaled => {
+            if v.is_nan() {
+                0
+            } else {
+                (v.trunc()
+                    .clamp(-((1i64 << (w - 1)) as f64), ((1i64 << (w - 1)) - 1) as f64)
+                    as i64 as u128)
+                    & m
+            }
+        }
+        Float => match w {
+            32 => {
+                if d16 {
+                    ref_f16_to_f32(x as u16) as u128
+                } else {
+                    x as u128
+                }
+            }
+            16 => {
+                if d16 {
+                    x as u128 & 0xffff
+                } else {
+                    ref_f32_to_f16(x) as u128
+                }
+            }
+            _ => ref_to_small_float(v, w) as u128,
+        },
+    }
+}
+
+#[test]
+fn buffer_format_loads_stores() {
+    let mut r = Rng(0xf0f0);
+    let known = format::known();
+    for _ in 0..n_or(20_000) {
+        let lanes = 4u32;
+        let mut st: MemState<C> = MemState::new(0, Policy::RDNA2);
+        let typed = r.below(3) == 0;
+        let fmt = known[r.below(known.len() as u64) as usize];
+        let info = format::info(fmt).unwrap();
+        let store = r.below(2) == 0;
+        let d16 = r.below(3) == 0;
+        let hi = d16 && !typed && r.below(4) == 0;
+        let comps = if hi { 1 } else { 1 + r.below(4) as usize };
+        let xyzw = ["x", "xy", "xyz", "xyzw"][comps - 1];
+        let name: &'static str = Box::leak(
+            format!(
+                "{}buffer_{}_format_{}{}",
+                if typed { "t" } else { "" },
+                if store { "store" } else { "load" },
+                if hi {
+                    "d16_hi_"
+                } else if d16 {
+                    "d16_"
+                } else {
+                    ""
+                },
+                xyzw
+            )
+            .into_boxed_str(),
+        );
+        let sels = [0u32, 1, 4, 5, 6, 7];
+        let dst_sel: [u32; 4] = std::array::from_fn(|_| sels[r.below(6) as usize]);
+        let vfmt = if typed { 4 + r.below(70) as u32 } else { fmt };
+        let nr = r.below(80);
+        let base = 0x4000u64;
+        let rs = [
+            C::u32(base as u32),
+            C::u32(0),
+            C::u32(nr as u32),
+            C::u32(
+                dst_sel[0]
+                    | dst_sel[1] << 3
+                    | dst_sel[2] << 6
+                    | dst_sel[3] << 9
+                    | vfmt << 12
+                    | 3 << 28,
+            ),
+        ];
+        let f = buffer::BufFields {
+            offen: true,
+            format: typed.then_some(fmt as u8),
+            ..Default::default()
+        };
+        let nd = buffer::vdata_dwords(name, &f).unwrap();
+        let lanes_in: Vec<buffer::BufLane<C>> = (0..lanes)
+            .map(|_| buffer::BufLane {
+                vaddr: vec![C::u32(info.bytes * r.below(6) as u32)],
+                vdata: (0..nd)
+                    .map(|_| {
+                        let x = r.next() as u32;
+                        // mostly in-range floats for the norm formats
+                        C::u32(if r.below(2) == 0 {
+                            if d16 {
+                                (x & 0xbfff) | (x & 0x3c00) >> 1
+                            } else {
+                                x & 0xbf7f_ffff
+                            }
+                        } else {
+                            x
+                        })
+                    })
+                    .collect(),
+            })
+            .collect();
+        let w = WaveIn {
+            lanes,
+            exec: C::new(lanes, 0xf),
+            m0: C::u32(0),
+        };
+        let got = buffer::buffer(&mut st, &w, name, &f, &rs, &C::u32(0), &lanes_in).unwrap();
+        let cw = if d16 { 16 } else { 32 };
+        for lane in 0..lanes as usize {
+            let l = &lanes_in[lane];
+            let off = l.vaddr[0].v as u64;
+            let oob = off + info.bytes as u64 > nr;
+            let a = base + off;
+            let widths = ref_fields(fmt);
+            if store {
+                let overwritten = lanes_in[lane + 1..]
+                    .iter()
+                    .any(|o| o.vaddr[0].v == l.vaddr[0].v);
+                if oob || overwritten {
+                    continue;
+                }
+                let comp = |i: usize| -> u32 {
+                    if i >= comps {
+                        0
+                    } else if !d16 {
+                        l.vdata[i].v as u32
+                    } else if hi {
+                        l.vdata[0].v as u32 >> 16
+                    } else {
+                        (l.vdata[i / 2].v as u32 >> (16 * (i % 2))) & 0xffff
+                    }
+                };
+                let mut lo = 0;
+                for (i, &wb) in widths.iter().enumerate() {
+                    let want = ref_encode_field(info.num, wb, comp(i), d16);
+                    let raw = (0..info.bytes as u64).fold(0u128, |acc, b| {
+                        acc | (st.global.read_byte(&C::new(64, (a + b) as u128)).v << (8 * b))
+                    });
+                    let g = raw >> lo & ((1u128 << wb) - 1);
+                    lo += wb;
+                    if info.num == format::Num::Float && wb < 16 && want == u32::MAX as u128 {
+                        assert!(g >> (wb - 5) == 31 && g & ((1 << (wb - 5)) - 1) != 0);
+                        continue;
+                    }
+                    if info.num == format::Num::Float
+                        && wb == 16
+                        && !d16
+                        && f32::from_bits(comp(i)).is_nan()
+                    {
+                        continue;
+                    }
+                    if info.num == format::Num::Float
+                        && wb == 32
+                        && d16
+                        && f16_to_f64(comp(i) as u16).is_nan()
+                    {
+                        continue;
+                    }
+                    assert_eq!(g, want, "{name} fmt {fmt} comp {i} in {:#x}", comp(i));
+                }
+            } else {
+                let raw = rd(&HashMap::new(), a, (info.bytes as u64).min(8)) as u128
+                    | if info.bytes > 8 {
+                        (rd(&HashMap::new(), a + 8, info.bytes as u64 - 8) as u128) << 64
+                    } else {
+                        0
+                    };
+                let mut dec = [0u32; 4];
+                let mut lo = 0;
+                for (i, &wb) in widths.iter().enumerate() {
+                    dec[i] = ref_decode_field(info.num, wb, raw >> lo & ((1u128 << wb) - 1), d16);
+                    lo += wb;
+                }
+                let one = if info.num.is_int() {
+                    1
+                } else if d16 {
+                    0x3c00
+                } else {
+                    0x3f80_0000
+                };
+                if widths.len() < 4 {
+                    dec[3] = one;
+                }
+                let val: Vec<u32> = (0..4)
+                    .map(|i| {
+                        if typed {
+                            return if oob {
+                                0
+                            } else if i < widths.len() {
+                                dec[i]
+                            } else {
+                                0
+                            };
+                        }
+                        match dst_sel[i] {
+                            1 => one,
+                            0 => 0,
+                            s if oob => {
+                                let _ = s;
+                                0
+                            }
+                            s => dec[(s - 4) as usize],
+                        }
+                    })
+                    .collect();
+                if val[..comps].contains(&NAN_MARK) {
+                    continue;
+                }
+                let mut want: Vec<u32> = l.vdata.iter().map(|c| c.v as u32).collect();
+                if !d16 {
+                    want[..comps].copy_from_slice(&val[..comps]);
+                } else if hi {
+                    want[0] = want[0] & 0xffff | val[0] << 16;
+                } else {
+                    for j in 0..comps.div_ceil(2) {
+                        let h = if 2 * j + 1 < comps {
+                            val[2 * j + 1]
+                        } else {
+                            want[j] >> 16
+                        };
+                        want[j] = val[2 * j] | h << 16;
+                    }
+                }
+                let _ = cw;
+                let g: Vec<u32> = got[lane].iter().map(|c| c.v as u32).collect();
+                assert_eq!(
+                    g, want,
+                    "{name} fmt {fmt} sel {dst_sel:?} off {off} nr {nr} raw {raw:#x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn image_atomics() {
+    let mut r = Rng(606);
+    let ops = [
+        "image_atomic_add",
+        "image_atomic_cmpswap",
+        "image_atomic_or",
+        "image_atomic_umax",
+        "image_atomic_umin",
+        "image_atomic_swap",
+        "image_atomic_smin",
+    ];
+    for _ in 0..n_or(2000) {
+        let lanes = 32u32;
+        let mut st: MemState<C> = MemState::new(0, Policy::RDNA2);
+        let t = tsharp_words(0x9900, 20, 3, 3, 0, 0, 0, 0, [4, 5, 6, 7]);
+        let mut tex: HashMap<(u32, u32), u32> = HashMap::new();
+        // initialise every texel with a store so the values are known
+        let f = mem::image::ImgFields {
+            dmask: 1,
+            dim: 1,
+            unorm: true,
+            ..Default::default()
+        };
+        let init: Vec<mem::image::ImgLane<C>> = (0..16u32)
+            .map(|i| mem::image::ImgLane {
+                addr: vec![C::u32(i % 4), C::u32(i / 4)],
+                vdata: vec![C::u32(r.below(50) as u32)],
+            })
+            .chain((16..32).map(|_| mem::image::ImgLane {
+                addr: vec![C::u32(9), C::u32(9)],
+                vdata: vec![C::u32(0)],
+            }))
+            .collect();
+        let w = WaveIn {
+            lanes,
+            exec: C::new(32, 0xffff),
+            m0: C::u32(0),
+        };
+        mem::image::image(&mut st, &w, "image_store", &f, &t, None, &init).unwrap();
+        for (i, l) in init.iter().enumerate().take(16) {
+            tex.insert((i as u32 % 4, i as u32 / 4), l.vdata[0].v as u32);
+        }
+        for _ in 0..4 {
+            let name = ops[r.below(ops.len() as u64) as usize];
+            let cmp = name.contains("cmpswap");
+            let glc = r.below(2) == 0;
+            let f = mem::image::ImgFields {
+                dmask: if cmp { 3 } else { 1 },
+                dim: 1,
+                glc,
+                unorm: true,
+                ..Default::default()
+            };
+            let exec = r.next() as u32;
+            let lanes_in: Vec<mem::image::ImgLane<C>> = (0..lanes)
+                .map(|_| mem::image::ImgLane {
+                    addr: vec![C::u32(r.below(5) as u32), C::u32(r.below(4) as u32)],
+                    vdata: (0..1 + cmp as usize)
+                        .map(|_| C::u32(r.below(50) as u32))
+                        .collect(),
+                })
+                .collect();
+            let w = WaveIn {
+                lanes,
+                exec: C::new(32, exec as u128),
+                m0: C::u32(0),
+            };
+            let got = mem::image::image(&mut st, &w, name, &f, &t, None, &lanes_in).unwrap();
+            for lane in 0..lanes as usize {
+                let l = &lanes_in[lane];
+                let (x, y) = (l.addr[0].v as u32, l.addr[1].v as u32);
+                let d: Vec<u32> = l.vdata.iter().map(|c| c.v as u32).collect();
+                let mut want = d.clone();
+                if exec >> lane & 1 == 1 {
+                    let ok = x < 4 && y < 4;
+                    let old = if ok { tex[&(x, y)] } else { 0 };
+                    let new = match name {
+                        "image_atomic_add" => old.wrapping_add(d[0]),
+                        "image_atomic_cmpswap" => {
+                            if old == d[1] {
+                                d[0]
+                            } else {
+                                old
+                            }
+                        }
+                        "image_atomic_or" => old | d[0],
+                        "image_atomic_umax" => old.max(d[0]),
+                        "image_atomic_umin" => old.min(d[0]),
+                        "image_atomic_swap" => d[0],
+                        _ => (old as i32).min(d[0] as i32) as u32,
+                    };
+                    if ok {
+                        tex.insert((x, y), new);
+                    }
+                    if glc {
+                        want[0] = old;
+                    }
+                }
+                let g: Vec<u32> = got[lane].iter().map(|c| c.v as u32).collect();
+                assert_eq!(g, want, "{name} lane {lane} ({x},{y})");
+            }
+        }
+    }
 }
