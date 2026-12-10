@@ -3,7 +3,7 @@
 //! Generates the program of `seed` (FUZZ_STAGE, FUZZ_MAX_SIZE as in
 //! fuzz-gen) and shrinks it while larp's verdict keeps the same key (or
 //! `want`, a substring of the key): each instruction other than control flow
-//! is replaced by `s_nop`s of the same length, so offsets and branches stay
+//! or EXEC write is replaced by `s_nop`s of the same length, so offsets and branches stay
 //! put, and the replacement is kept when the verdict is unchanged. Prints
 //! the instructions that remain, i.e. a small repro. Synthetic code only.
 use larp_shader::gfx10;
@@ -39,14 +39,23 @@ fn main() {
         return;
     }
     let same = |p: &larp_shader::NativeProgram| translate_container(p).1.key().contains(&want);
-    let fixed = |n: &str| n.starts_with("s_cbranch") || n.starts_with("s_branch") || n == "s_endpgm" || n.starts_with("s_nop");
+    // Control flow and EXEC writes stay, so the reduced program keeps the
+    // original's regions (dropping an EXEC restore would make a different
+    // program: e.g. an export after a join would become conditional).
+    let fixed = |i: &gfx10::Instruction| {
+        let n = i.name().unwrap_or("?");
+        n.starts_with("s_cbranch") || n.starts_with("s_branch") || n == "s_endpgm" || n.starts_with("s_nop") || n.starts_with("v_cmpx") || n.contains("exec") || {
+            let t = i.text(false);
+            t.split_whitespace().nth(1).is_some_and(|d| d.starts_with("exec"))
+        }
+    };
     let before = gfx10::decode(&p.code).unwrap().len();
     let mut tries = 0u64;
     loop {
         let mut changed = false;
         let insts = gfx10::decode(&p.code).unwrap();
         for i in insts.iter().rev() {
-            if fixed(i.name().unwrap_or("?")) {
+            if fixed(i) {
                 continue;
             }
             let mut q = p.clone();
