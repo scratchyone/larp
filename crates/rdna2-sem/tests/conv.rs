@@ -1858,3 +1858,32 @@ mod proofs {
         proven(&back, &h, &[keep16, not_nan], "cvt_f16_f32(cvt_f32_f16(h)) == h");
     }
 }
+
+/// The symbolic reading of every conv op, evaluated, equals the concrete one under
+/// every MODE field conv reads (readings.rs samples MODE[9:0] only; FP16_OVFL is
+/// bit 23).
+#[test]
+fn conv_readings_all_modes() {
+    use rdna2_sem::bv::S;
+    use std::collections::HashMap;
+    let modes = all_modes();
+    let mut g = Rng(0x5eed_cafe);
+    for n in NAMES {
+        let o = op(n);
+        rdna2_sem::bv::reset_terms();
+        let mode = S::var("mode", 32);
+        let src: Vec<S> = o.src.iter().enumerate().map(|(i, t)| S::var(&format!("s{i}"), t.width())).collect();
+        let sym = (o.s)(&LaneIn { mode, src }).d.unwrap();
+        for _ in 0..400 {
+            let raw = modes[g.next() as usize % modes.len()];
+            let vals: Vec<C> = o.src.iter().map(|t| C::new(t.width(), pick(&mut g, *t) as u128 & rdna2_sem::bv::mask(t.width()))).collect();
+            let conc = (o.c)(&LaneIn { mode: C::u32(raw), src: vals.clone() }).d.unwrap();
+            let mut env = HashMap::new();
+            env.insert("mode".to_string(), C::u32(raw));
+            for (i, v) in vals.iter().enumerate() {
+                env.insert(format!("s{i}"), *v);
+            }
+            assert_eq!(rdna2_sem::smt::eval(&sym, &env), conc, "{n} {vals:?} mode {raw:#x}");
+        }
+    }
+}
