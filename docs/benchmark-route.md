@@ -262,26 +262,35 @@ bench route: reflections: frame mark game_frame=48511 presented_frame=48530
 
 ## The same live world on every boot: `LARP_BENCH_SEED`
 
-`LARP_BENCH_SEED=<u64>` (decimal or `0x` hex) makes what the title asks the
-system for to choose things the same on every boot: its calls of
-`BCryptGenRandom`, `RtlGenRandom` (`SystemFunction036`), `ProcessPrng` and
-`rand_s` get a stream made from the seed, the place in the title that asks
-and how many times it has asked (so the order the title's threads ask in
-does not matter), and its wall clock (`GetSystemTime[Precise]AsFileTime`,
-`GetSystemTime`, `GetLocalTime`, `_time64`, `_time32`) starts at 2026-06-01
-12:00:00 UTC (local time is UTC too) and `GetTickCount[64]` at 1 h, both
-running on from the start. Without the variable nothing is bound. Traffic,
-boats and pedestrians stay on (no `LARP_BENCH_EMPTY`); give A and B the same
-seed. The log names every place that draws on a seeded source
-(`bench seed: BCryptGenRandom from title+0x…`) and every seeded clock the
-title reads.
+`LARP_BENCH_SEED=<u64>` (decimal or `0x` hex) makes everything the title
+takes from outside itself to choose things the same on every boot. Read from
+the 1.0.2.1 executable, that is:
 
-What it cannot pin: `QueryPerformanceCounter` is left alone (the title's
-frame timer and larp's pacing read it), as are `rdtsc` and `rdrand` in the
-title's own code. A seed the title takes from elapsed time, and the world
-itself, which steps with the measured frame time and streams in as fast as
-the disk allows, can still make two boots' traffic drift apart. Compare the
-first minute of two boots with the same seed before relying on it.
+- `srand(_time64(NULL))`, once at start-up: the C runtime's `rand` (28
+  calls in 26 functions). `srand` is given a value made from the seed.
+- `std::random_device`, once: the seed of a global Mersenne twister. It
+  comes from the seed.
+- `BCryptGenRandom` (one place) and `CoCreateGuid` (two): from the seed.
+- The wall clock (`_time64`, `GetSystemTime[Precise]AsFileTime`,
+  `GetSystemTime`, `GetLocalTime`, `_ftime64`, `_Xtime_get_ticks`) starts
+  at 2026-06-01 12:00:00 UTC (local time is UTC too) and `GetTickCount64`
+  at 1 h, both running on from the start.
+
+The title's code has no `rdrand`, `rdseed`, `rdtsc` or `rdtscp`. Each
+stream is made from the seed, the place in the title that asks and how many
+times it has asked, so the order the title's threads ask in does not
+matter. Without the variable nothing is bound. Traffic, boats and
+pedestrians stay on (no `LARP_BENCH_EMPTY`); give A and B the same seed. The
+log names every place that draws on a seeded source (`bench seed: srand
+from title+0x…`) and every seeded clock the title reads.
+
+What it cannot pin: `QueryPerformanceCounter` is left alone. The title reads
+it in 186 functions for its frame timer, and none of its random generators
+is seeded from it, but it sets how far the world steps each frame, as does
+how fast the disk streams the world in. The world's own generators keep
+their state in its objects, so two boots' traffic can still drift apart as
+their frame times differ. Compare the first minute of two boots with the
+same seed before relying on it.
 
 Do not save or go online with a seed set.
 
