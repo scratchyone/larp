@@ -1,0 +1,16 @@
+[package]
+name = "rdna2-sem"
+description = "Bit-precise RDNA2 (GFX10) instruction semantics: a concrete reference interpreter and SMT-LIB2 terms from one definition."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+rustc_apfloat = "0.2"
+
+[lints]
+workspace = true
