@@ -866,6 +866,7 @@ fn main() {
     // Pipelines.
     let pl = std::fs::read(&a[2]).unwrap_or_default();
     let mut pipelines: Vec<Vec<(&'static str, Option<usize>)>> = Vec::new();
+    let mut state_keys: Vec<u64> = Vec::new();
     if pl.starts_with(b"VICPSOS1") {
         let mut o = 8;
         while o + 4 <= pl.len() {
@@ -884,10 +885,23 @@ fn main() {
                 let h = u64::from_le_bytes(body[at + 1..at + 9].try_into().unwrap());
                 sh.push((*st, by_hash.get(&h).copied()));
             }
+            let state = body.get(1 + 9 * count..).unwrap_or_default();
+            state_keys.push(u64::from_le_bytes(blake3::hash(state).as_bytes()[..8].try_into().unwrap()));
             pipelines.push(sh);
         }
     }
     eprintln!("{} containers, {} pipelines", cs.len(), pipelines.len());
+    {
+        // Pipelines by their shaders (container index per stage) and a digest of their
+        // state, for collapsing pipelines whose translations are identical (no hashes of
+        // containers are written).
+        let mut f = std::fs::File::create(out.join("pipelines.csv")).unwrap();
+        writeln!(f, "p,shaders,state").unwrap();
+        for (k, sh) in pipelines.iter().enumerate() {
+            let s: Vec<String> = sh.iter().map(|(st, i)| format!("{st}:{}", i.map_or("?".to_string(), |i| i.to_string()))).collect();
+            writeln!(f, "{k},{},{:x}", s.join(" "), state_keys[k]).unwrap();
+        }
+    }
 
     // Phase 1: per program.
     let next = AtomicUsize::new(0);
