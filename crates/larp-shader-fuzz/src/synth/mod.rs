@@ -563,7 +563,12 @@ impl<'w> Gen<'w> {
             return;
         }
         if name == "v_swap_b32" {
-            let (a, b) = (self.v(), self.v());
+            let (a, mut b) = (self.v(), self.v());
+            // `v_swap_b32 vN, vN` (a no-op) is valid code; FUZZ_SELF_SWAP=0
+            // leaves it out, for runs that look past a known finding on it.
+            while a == b && std::env::var("FUZZ_SELF_SWAP").is_ok_and(|v| v == "0") {
+                b = self.v();
+            }
             self.a.w(&[vop1(name, a, vgpr(b))]);
             self.note(name);
             return;
