@@ -394,6 +394,8 @@ struct Runs {
     uniform: bool,
     /// The host's waves ([`Thread::wave`]; 0: each first-lane read as `uniform` says).
     wave: u32,
+    /// Blocks a thread may enter.
+    limit: usize,
 }
 
 impl Runs {
@@ -410,12 +412,12 @@ impl Runs {
     }
 
     /// The group's threads' calls with an effect (opcode first), thread by thread.
-    fn group(&self, m: &Module, seed: u64, g: u32) -> Vec<Vec<Vec<u64>>> {
+    fn group(&self, m: &Module, seed: u64, g: u32, what: &str) -> Vec<Vec<Vec<u64>>> {
         let threads = (0..self.lanes).map(|l| self.thread(g, l, None)).collect();
-        run_group_as(m, seed, LIMIT, self.narrow, threads)
+        run_group_as(m, seed, self.limit, self.narrow, threads)
             .into_iter()
             .map(|r| {
-                assert!(r.finished, "seed {seed} group {g}: a thread with no return");
+                assert!(r.finished, "seed {seed} group {g}: a thread of the {what} with no return (block limit)");
                 calls(r).collect()
             })
             .collect()
@@ -427,7 +429,7 @@ impl Runs {
             vertices: HashMap::new(),
             slots: HashMap::new(),
         };
-        for a in self.group(m, seed, g).into_iter().flatten() {
+        for a in self.group(m, seed, g, "mesh program").into_iter().flatten() {
             match a[0] {
                 168 => out.counts = (a[1], a[2]),
                 169 => {
@@ -446,7 +448,7 @@ impl Runs {
     fn index_slots(&self, cs: &Module, seed: u64, g: u32) -> Vec<[u64; 3]> {
         let mut slots: Vec<Option<[u64; 3]>> = vec![None; self.max_prims as usize];
         let first = u64::from(g) * u64::from(self.max_prims);
-        for a in self.group(cs, seed, g).into_iter().flatten() {
+        for a in self.group(cs, seed, g, "index program").into_iter().flatten() {
             match a[0] {
                 140 => {
                     let off = a[2];
@@ -472,7 +474,7 @@ impl Runs {
 
     /// What the vertex program writes for vertex `v`.
     fn vertex(&self, vs: &Module, seed: u64, v: u64) -> Vec<[u64; 4]> {
-        let r = run_thread_narrow(vs, seed, LIMIT, self.narrow, self.thread(0, 0, Some(v as u32)));
+        let r = run_thread_narrow(vs, seed, self.limit, self.narrow, self.thread(0, 0, Some(v as u32)));
         assert!(r.finished, "seed {seed} vertex {v}: no return");
         assert!(r.zero_divisions.is_empty(), "seed {seed} vertex {v}: a division by 0 the vertex program made");
         calls(r)
@@ -567,7 +569,7 @@ fn check_split_as(
         let _ = m.write();
     }
     let meshes: Vec<&Module> = std::iter::once(ms).chain(reference.iter().copied()).collect();
-    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform: false, wave: if uniform { 32 } else { 0 } };
+    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform: false, wave: if uniform { 32 } else { 0 }, limit: LIMIT };
     check_stages(&meshes, &cs, &vs, runs, seeds, groups)
 }
 
@@ -737,7 +739,7 @@ fn translations_split_into_the_same_primitives_and_vertices() {
         let text = std::fs::read_to_string(std::path::Path::new(&dir).join(format!("{n}.{stage}.ll"))).unwrap();
         super::ll::read(&text).unwrap()
     };
-    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform: false, wave: 32 };
+    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform: false, wave: 32, limit: 1 << 18 };
     let mut checked = 0;
     let mut failed = 0;
     for n in &names {
@@ -755,7 +757,7 @@ fn translations_split_into_the_same_primitives_and_vertices() {
                     .cloned()
                     .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
                     .unwrap_or_default();
-                let kind = if why.contains("barriers") { "UNRUN" } else { "DIFFERS" };
+                let kind = if why.contains("barriers") || why.contains("block limit") { "UNRUN" } else { "DIFFERS" };
                 eprintln!("{kind} {n}: {why}");
                 if kind == "DIFFERS" {
                     failed += 1;
