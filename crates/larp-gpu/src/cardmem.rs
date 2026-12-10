@@ -404,26 +404,37 @@ static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure and the refusal count at its last step.
 static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
 
-/// Whether the streaming pressure steps at all: on a card whose budget is
-/// under [`PRESSURE_UNDER`] (the small cards it was made for), off on one
-/// with room, so there the streamed textures keep the title's own choice
-/// (or the player's texture detail). `LARP_STREAM_PRESSURE=1` or `0` (also
-/// `true`/`on`/`yes` or `false`/`off`/`no`) says it for the run, whatever
-/// the card. Decided by the first figures there are, then kept for the run.
+/// Whether the streaming pressure steps at all: on a card whose dedicated
+/// memory (its physical size, `Host::adapter_memory`) is under
+/// [`PRESSURE_UNDER`], the small cards it was made for; off on one with
+/// room, so there the streamed textures keep the title's own choice (or the
+/// player's texture detail). The size never moves with other processes'
+/// use or `--card-budget`, so a 16 GB card never turns it on by them; only
+/// where the adapter cannot be asked does the first budget figure decide.
+/// `LARP_STREAM_PRESSURE=1` or `0` (also `true`/`on`/`yes` or
+/// `false`/`off`/`no`) says it for the run, whatever the card.
 fn pressure_on() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
         parse_stream_pressure_override(std::env::var_os("LARP_STREAM_PRESSURE").as_deref())
     });
-    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
-        Some(&on) => on,
-        None => figures().is_some_and(|f| {
-            *BY_BUDGET.get_or_init(|| {
-                let on = f.budget < PRESSURE_UNDER;
-                tracing::info!(on, budget_mb = f.budget >> 20, "streaming pressure by the card's budget (LARP_STREAM_PRESSURE unset)");
-                on
-            })
-        }),
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(on) = *ASKED {
+        return on;
+    }
+    if let Some(&on) = BY_CARD.get() {
+        return on;
+    }
+    let Some(host) = crate::host::host_if_initialized() else { return false };
+    let size = host.adapter_memory();
+    let decided = if size > 0 {
+        Some((size < PRESSURE_UNDER, size))
+    } else {
+        figures().map(|f| (f.budget < PRESSURE_UNDER, f.budget))
+    };
+    let Some((on, by)) = decided else { return false };
+    *BY_CARD.get_or_init(|| {
+        tracing::info!(on, card_mb = by >> 20, "streaming pressure by the card's size (LARP_STREAM_PRESSURE unset)");
+        on
     })
 }
 
@@ -437,8 +448,9 @@ fn parse_stream_pressure_override(value: Option<&std::ffi::OsStr>) -> Option<boo
     }
 }
 
-/// The budget under which the streaming pressure steps ([`pressure_on`]),
-/// as for the alias pool's sharing and the thinner margin.
+/// The card size under which the streaming pressure steps
+/// ([`pressure_on`]): the 10 GiB line of the alias pool's sharing and the
+/// thinner margin.
 const PRESSURE_UNDER: u64 = 10 << 30;
 
 /// Steps the pressure once for the title's frame `frame`; called as the

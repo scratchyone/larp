@@ -305,11 +305,17 @@ pub(crate) fn count(c: Count, n: u64) {
     COUNT_N[c as usize].fetch_add(n, Ordering::Relaxed);
 }
 
-/// Whether the sends' parts are timed and said (`LARP_SUBMIT_PARTS` set and
-/// not 0; off by default).
+/// Whether the sends' parts are timed and said (`LARP_SUBMIT_PARTS` an on
+/// word; off by default).
 fn parts_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_SUBMIT_PARTS").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"))
+    *ON.get_or_init(|| parts_said(std::env::var_os("LARP_SUBMIT_PARTS").as_deref()))
+}
+
+/// `LARP_SUBMIT_PARTS`'s value read with the shared switch words
+/// (`larp_core::switch`).
+fn parts_said(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::value_on("LARP_SUBMIT_PARTS", value)
 }
 
 /// Times a part until it goes (nothing with the parts off).
@@ -506,6 +512,20 @@ pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LARP_SUBMIT_PARTS` reads the shared switch words: `off`/`false`/`no` are off,
+    /// `true`/`yes`/`on`/`1` on, unset off (HOME-3118).
+    #[test]
+    fn submit_parts_reads_the_shared_switch_words() {
+        use std::ffi::OsStr;
+        for off in ["0", "off", "OFF", "false", "no", " 0 ", ""] {
+            assert!(!parts_said(Some(OsStr::new(off))), "{off:?} should read off");
+        }
+        for on in ["1", "on", "true", "TRUE", "yes", " 1 "] {
+            assert!(parts_said(Some(OsStr::new(on))), "{on:?} should read on");
+        }
+        assert!(!parts_said(None), "unset is off");
+    }
 
     #[test]
     fn stages_text_lists_the_largest_first_and_leaves_out_the_small() {
