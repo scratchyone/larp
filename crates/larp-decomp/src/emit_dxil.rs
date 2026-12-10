@@ -224,6 +224,8 @@ pub struct Emitter<'b, 'm> {
     poisoned: BTreeMap<u32, EmitError>,
     /// The block a lane stopped by a loop's iteration limit leaves through.
     abort: Option<usize>,
+    /// The program has a kill (its branch conditions are in the invariant slice).
+    has_kill: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1848,6 +1850,7 @@ pub fn emit(f: &Function, br: &mut Bridge<'_>, env: &mut dyn Env) -> Result<Emit
         tys: BTreeMap::new(),
         poisoned: BTreeMap::new(),
         abort: None,
+        has_kill: has_kill(&f.body),
     };
     env.prologue(&mut e)?;
     e.regions(&f.body, env)?;
