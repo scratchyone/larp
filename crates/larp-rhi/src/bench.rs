@@ -165,7 +165,7 @@ pub fn main(backend: BackendKind, args: &[String]) {
         BackendKind::Vulkan => crate::vk::VkDevice::new(&crate::vk::Options { resource_slots: 4096, sampler_slots: 64, ..Default::default() })
             .and_then(|d| run(d, ops, reps)),
         #[cfg(windows)]
-        BackendKind::D3d12 => crate::d3d12::D3d12Device::new(&Default::default()).and_then(|d| run(d, ops, reps)),
+        BackendKind::D3d12 => crate::d3d12::D3d12Device::new(&crate::d3d12::Options { debug: std::env::var_os("LARP_RHI_DEBUG").is_some(), ..Default::default() }).and_then(|d| run(d, ops, reps)),
         #[cfg(not(windows))]
         BackendKind::D3d12 => Err(anyhow::anyhow!("D3D12 needs Windows")),
     };

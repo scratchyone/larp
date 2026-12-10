@@ -69,7 +69,7 @@ fn main() {
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
         #[cfg(windows)]
-        ("conform", BackendKind::D3d12) => match larp_rhi::d3d12::D3d12Device::new(&Default::default()) {
+        ("conform", BackendKind::D3d12) => match larp_rhi::d3d12::D3d12Device::new(&larp_rhi::d3d12::Options { debug: std::env::var_os("LARP_RHI_DEBUG").is_some(), ..Default::default() }) {
             Ok(d) => conform(d, filter),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
