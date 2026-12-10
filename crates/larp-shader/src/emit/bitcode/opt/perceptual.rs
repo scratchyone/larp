@@ -507,8 +507,11 @@ impl Module {
 
     /// The guard a legacy multiply leaves, `select(c, +0.0, fmul)`.
     fn is_legacy_guard(&self, i: u32) -> bool {
-        let Op::Select(_, t, f) = self.insts[i as usize].op else { return false };
-        self.float_bits_k(t) == Some(0)
+        let Op::Select(c, t, f) = self.insts[i as usize].op else { return false };
+        // Not [`SCRUB`]'s NaN select.
+        let scrub = matches!(c, V::Inst(ci) if matches!(self.insts[ci as usize].op, Op::Cmp(pred::UNO, ..)));
+        !scrub
+            && self.float_bits_k(t) == Some(0)
             && matches!(f, V::Inst(m) if matches!(self.insts[m as usize].op, Op::Bin(Bin::Mul, ..)))
     }
 
