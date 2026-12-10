@@ -35,6 +35,24 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
+/// The copy queue's batch of a submission (fed heap, taken buffers and
+/// buffer objects, pieces) planned, recorded and sent by the copy sender
+/// thread (`crate::host`'s `copy_async`), not the submitting thread.
+/// Opt-in (`LARP_OPT_ASYNC_COPY=1`) until it has passed an in-world session.
+#[inline]
+pub(crate) fn opt_async_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    opt_copy_batch()
+        && *ON.get_or_init(|| {
+            let on = std::env::var("LARP_OPT_ASYNC_COPY").is_ok_and(|v| {
+                let v = v.trim();
+                v == "1" || v.eq_ignore_ascii_case("on")
+            });
+            tracing::info!(on, "perf: copy-queue batch sent from its own thread (LARP_OPT_ASYNC_COPY)");
+            on
+        })
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
