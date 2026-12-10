@@ -85,7 +85,9 @@ mod mesh_counts;
 mod mesh_pso;
 mod msps;
 
-pub(crate) use mesh_counts::{MeshCounts, Request};
+pub(crate) use mesh_counts::MeshCounts;
+#[cfg(test)]
+pub(crate) use mesh_counts::Request;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
