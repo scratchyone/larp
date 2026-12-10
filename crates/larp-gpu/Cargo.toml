@@ -33,6 +33,10 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# The Vulkan host backend (feature `vulkan`, off by default).
+larp-rhi = { path = "../larp-rhi", optional = true }
+larp-rhi-prof = { path = "../larp-rhi-prof", optional = true }
+
 # D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
 [build-dependencies]
 cc = "1"
@@ -50,6 +54,10 @@ aftermath = []
 # Test support only: compiles `d3d12ma/test_shim.cpp` (heaps on virtual blocks for
 # `texheap`'s tests). Turned on by the dev-dependency above; not for a build.
 test-shim = []
+# The Vulkan host backend (HOME-3062's native-Vulkan effort): profiling and VRS
+# on the larp-rhi boundary (`gpuprof`, `vrs`) and larp's own passes as SPIR-V
+# (`spirv/`). Off: the D3D12 build is unchanged.
+vulkan = ["dep:larp-rhi", "dep:larp-rhi-prof"]
 
 [lints]
 workspace = true

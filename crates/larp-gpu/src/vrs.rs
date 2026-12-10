@@ -1731,3 +1731,40 @@ mod tests {
         assert_eq!(before2[0].SyncBefore, D3D12_BARRIER_SYNC_PIXEL_SHADING);
     }
 }
+
+/// The Vulkan host's VRS decisions (`larp_rhi_prof::vrs`) are this file's.
+#[cfg(all(test, feature = "vulkan"))]
+mod vk_twin {
+    use super::*;
+
+    #[test]
+    fn rates_combiners_and_blocks_match_d3d12() {
+        for raw in 0..32u32 {
+            for more in [false, true] {
+                assert_eq!(decode_shading_rate(raw, more).0 as u8, larp_rhi_prof::vrs::rate(raw, more).0, "rate {raw} {more}");
+            }
+        }
+        for raw in 0..8u32 {
+            for sum in [false, true] {
+                let d3d12 = decode_combiner(raw, sum).0;
+                let vk = larp_rhi_prof::vrs::combiner(raw, sum) as i32;
+                assert_eq!(d3d12, vk, "combiner {raw} {sum}");
+            }
+        }
+        for host in [0, 4, 8, 12, 16, 32] {
+            assert_eq!(tile_downsample_factor(CONSOLE_TILE_SIZE, host), larp_rhi_prof::vrs::tile_scale(host), "tile {host}");
+        }
+        let mut seed = 1u32;
+        for n in 1..64usize {
+            let block: Vec<u8> = (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 24) as u8 & 15
+                })
+                .collect();
+            for more in [false, true] {
+                assert_eq!(conservative_combine_rates(&block, more), larp_rhi_prof::vrs::combine_block(&block, more), "{block:?}");
+            }
+        }
+    }
+}
