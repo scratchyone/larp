@@ -893,7 +893,7 @@ mod tests {
             text.lines()
                 .skip_while(|l| !l.starts_with(head))
                 .skip(2)
-                .take_while(|l| !l.is_empty() && !l.starts_with("--"))
+                .take_while(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()))
                 .count()
         };
         assert_eq!(rows_under("-- Top 80 shaders"), 80);
