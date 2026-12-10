@@ -7944,14 +7944,23 @@ impl Module {
         if !has_wrlf {
             return false;
         }
-        let textures_fixed = graphics
-            && !self.funcs.iter().any(|f| {
-                let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
-                name.starts_with("textureStore")
-                    || name.starts_with("bufferStore")
-                    || name.starts_with("rawBufferStore")
-                    || name.starts_with("atomic")
-            });
+        let textures_fixed = graphics && {
+            let writes: Vec<bool> = self
+                .funcs
+                .iter()
+                .map(|f| {
+                    let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                    name.starts_with("textureStore")
+                        || name.starts_with("bufferStore")
+                        || name.starts_with("rawBufferStore")
+                        || name.starts_with("atomic")
+                })
+                .collect();
+            !self.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
+                matches!(self.insts[i as usize].op, Op::Call(f, _) if writes[f as usize])
+                    || matches!(self.insts[i as usize].op, Op::AtomicRmw(..) | Op::CmpXchg(..))
+            })
+        };
 
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Uniform {

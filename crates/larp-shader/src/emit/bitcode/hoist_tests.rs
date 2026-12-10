@@ -598,24 +598,46 @@ fn rematerialized_programs_compute_the_same_and_hold_no_more_values() {
     let mut changed = 0;
     for seed in 0..400u64 {
         let original = Gen::program(seed);
-        let mut without = Gen::program(seed);
-        without.is_mesh_or_pixel = true;
-        without.optimise(MODULE & !MS_PS_REMAT & !MS_PS_UNIFORM);
+        // The same module with and without the pass (the passes before it
+        // keep hash maps, so two runs of them need not agree).
         let mut with = Gen::program(seed);
         with.is_mesh_or_pixel = true;
-        with.optimise(MODULE & !MS_PS_UNIFORM);
+        with.optimise(MODULE & !MS_PS_REMAT & !MS_PS_UNIFORM);
+        let before: Vec<_> = (0..24).map(|s| run(&with, s, 4000)).collect();
+        let a = with.max_live_for_tests();
+        let n = count(&with).0;
+        let dump_before = dump(&with);
+        with.optimise(MS_PS_REMAT);
         check_dominance(&with).unwrap_or_else(|e| panic!("program {seed}: {e}"));
-        for s in 0..24 {
-            super::cfg_tests::same_effects(&run(&original, s, 4000), &run(&with, s, 4000))
+        for (s, x) in before.iter().enumerate() {
+            let y = run(&with, s as u64, 4000);
+            if x.blocks != y.blocks || x.finished != y.finished || x.effects != y.effects {
+                panic!("program {seed}: seed {s}: runs differ");
+            }
+            super::cfg_tests::same_effects(&run(&original, s as u64, 4000), &y)
                 .unwrap_or_else(|e| panic!("program {seed}: seed {s}: {e}"));
         }
-        same_runs(&without, &with, 24, 4000).unwrap_or_else(|e| panic!("program {seed}: {e}"));
-        let (a, b) = (without.max_live_for_tests(), with.max_live_for_tests());
+        let b = with.max_live_for_tests();
+        if b > a {
+            eprintln!("BEFORE\n{dump_before}\nAFTER\n{}", dump(&with));
+        }
         assert!(b <= a, "program {seed}: {a} values live at once became {b}");
         fewer += usize::from(b < a);
-        changed += usize::from(count(&with).0 != count(&without).0);
+        changed += usize::from(count(&with).0 != n);
         let _ = with.write();
     }
     eprintln!("rematerialized in {changed} of 400 programs; fewer values live at once in {fewer}");
     assert!(changed > 20);
+}
+
+fn dump(m: &Module) -> String {
+    let mut out = String::new();
+    for (b, blk) in m.blocks.iter().enumerate() {
+        out += &format!("block {b}:\n");
+        for &i in blk.phis.iter().chain(&blk.body) {
+            out += &format!("  %{i} = {:?}\n", m.insts[i as usize].op);
+        }
+        out += &format!("  {:?}\n", blk.term);
+    }
+    out
 }
