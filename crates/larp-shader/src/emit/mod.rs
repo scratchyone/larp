@@ -230,6 +230,9 @@ pub fn loop_report() -> bool {
 ///   non-speculative anticipable read-only SRV load hoisting, `select` branch
 ///   fact learning, `legacy_mul` constant-factor guard narrowing, and
 ///   dominator-tree late sinking).
+///   33554432 title memory read field by field: page lookups of the fields
+///   of an aligned node as one lookup, the paths of reads that cannot cross
+///   a page left out, and a page fault noted again noted once.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

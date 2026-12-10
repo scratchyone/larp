@@ -75,6 +75,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/bitcode/opt/mesh_pso.rs"),
         include_str!("emit/bitcode/opt/msps.rs"),
+        include_str!("emit/bitcode/opt/pages.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
