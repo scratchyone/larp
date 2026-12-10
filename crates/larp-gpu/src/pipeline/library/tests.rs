@@ -1545,6 +1545,39 @@ fn recycles_follow_let_go_pipelines_and_come_sooner_under_pressure() {
     const { assert!(RECYCLE_MIN_LET_GO >= 512 && RECYCLE_PRESSURE_INTERVAL_MS >= 10_000) };
 }
 
+#[test]
+fn a_long_rolling_upgrade_keeps_the_psos_the_library_holds_bounded() {
+    // The host's once-a-second sweep (`recycle_soon(false)`) over a session
+    // as long as 2026-12-10's (9,548 s, 20,800 drawn pipelines upgraded,
+    // each upgrade letting go of one PSO), plus evictions: 4 let go a second.
+    for pressure in [false, true] {
+        let mut let_go = 0u64;
+        let mut last_ms = 0u64;
+        let mut most = 0u64;
+        let mut recycles = 0u64;
+        let mut total = 0u64;
+        for second in 1..=9_600u64 {
+            let now_ms = second * 1_000;
+            let_go += 4;
+            total += 4;
+            most = most.max(let_go);
+            let since = if last_ms == 0 { u64::MAX } else { now_ms - last_ms };
+            if recycle_due(let_go, since, pressure, false) {
+                let_go = 0;
+                last_ms = now_ms;
+                recycles += 1;
+            }
+        }
+        let interval_s = if pressure { RECYCLE_PRESSURE_INTERVAL_MS } else { RECYCLE_MIN_INTERVAL_MS } / 1_000;
+        let floor = if pressure { RECYCLE_PRESSURE_MIN_LET_GO } else { RECYCLE_MIN_LET_GO };
+        let bound = floor.max(4 * interval_s) + 4;
+        assert!(most <= bound, "pressure={pressure}: {most} PSOs held past the bound {bound}");
+        assert!(let_go <= bound);
+        assert!(recycles >= total / bound, "pressure={pressure}: {recycles} recycles for {total} let go");
+        assert!(recycles <= 9_600 / interval_s, "pressure={pressure}: {recycles} recycles");
+    }
+}
+
 /// A COM object whose last release is seen: given to a PSO as private
 /// data, it goes when the runtime destroys the PSO.
 #[repr(C)]
