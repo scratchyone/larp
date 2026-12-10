@@ -93,6 +93,14 @@ pub(crate) fn copy_queue_mips() -> bool {
     )
 }
 
+/// The mip handles' copies sent by a thread of their own as their bytes
+/// land (`crate::host` `mipstream`), not by the submitting thread's drain.
+#[inline]
+pub(crate) fn opt_mip_stream() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "LARP_OPT_MIP_STREAM", "streamed mip copies sent by a thread of their own")
+}
+
 #[inline]
 pub(crate) fn vrs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

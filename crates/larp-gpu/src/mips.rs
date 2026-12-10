@@ -586,11 +586,26 @@ static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    crate::host::mip_ops_queued();
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Whether ops wait.
+pub(crate) fn has_ops() -> bool {
+    !OPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// The first ops waiting, in order, up to `most` and up to the first that
+/// `takes` refuses (left first in the queue); whether one was refused.
+pub(crate) fn take_while(most: usize, mut takes: impl FnMut(&Op) -> bool) -> (Vec<Op>, bool) {
+    let mut ops = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let n = ops.iter().take(most).position(|op| !takes(op));
+    let end = n.unwrap_or(ops.len().min(most));
+    (ops.drain(..end).collect(), n.is_some())
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
