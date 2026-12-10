@@ -20,13 +20,14 @@ stages = sorted({r['stage'] for r in ok})
 out = []
 out.append(f"# DXIL-origin attribution ({len(rows)} containers, {len(ok)} translated, {len(rows)-len(ok)} errors)\n")
 out.append("## Per stage totals\n")
-out.append("| stage | shaders | machine ins (decoded) | ir ins | DXIL ins | DXIL/machine | DXIL/ir | Σ ins^1.12 | translate CPU s |")
-out.append("|---|---|---|---|---|---|---|---|---|")
+out.append("| stage | shaders | machine ins (decoded) | ir ins | DXIL ins | DXIL/machine | DXIL/ir | Σ ins^1.12 | translate CPU s | invariant slice (pos/clip/cull/depth) |")
+out.append("|---|---|---|---|---|---|---|---|---|---|")
 for s in stages + ['all']:
     rs = [r for r in ok if s == 'all' or r['stage'] == s]
     m = sum(int(r['machine_ins']) for r in rs); c = sum(int(r['ir_ins']) for r in rs); d = sum(int(r['dxil_ins']) for r in rs)
     cp = sum(float(r['cost_proxy']) for r in rs); ms = sum(float(r['translate_ms']) for r in rs)
-    out.append(f"| {s} | {len(rs)} | {m} | {c} | {d} | {d/max(m,1):.2f} | {d/max(c,1):.2f} | {cp:.3g} | {ms/1e3:.1f} |")
+    sl = sum(int(r.get('invariant_slice_ins') or 0) for r in rs)
+    out.append(f"| {s} | {len(rs)} | {m} | {c} | {d} | {d/max(m,1):.2f} | {d/max(c,1):.2f} | {cp:.3g} | {ms/1e3:.1f} | {sl} ({100*sl/max(d,1):.1f}%) |")
 
 role_tot = collections.defaultdict(lambda: collections.Counter())
 op_role = collections.defaultdict(lambda: collections.Counter())
