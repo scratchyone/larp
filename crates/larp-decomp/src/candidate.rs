@@ -47,6 +47,8 @@ pub struct Candidate {
     pub final_insts: usize,
     /// Why the optimiser was skipped (it refused or panicked; the emitted body stays).
     pub opt_refused: Option<String>,
+    /// The finished module (after the clean-up), for the checker (T4).
+    pub module: Option<larp_shader::emit::bitcode::check_bridge::Kept>,
 }
 
 #[derive(Debug)]
@@ -70,6 +72,7 @@ struct EmitHook {
     env: Option<Box<dyn Env>>,
     out: Rc<RefCell<Option<HookOut>>>,
     final_insts: Rc<RefCell<usize>>,
+    kept: Rc<RefCell<Option<larp_shader::emit::bitcode::check_bridge::Kept>>>,
 }
 
 impl EmitHook {
@@ -122,6 +125,7 @@ impl Hook for EmitHook {
             self.run(br);
         }
         *self.final_insts.borrow_mut() = br.reached_insts();
+        *self.kept.borrow_mut() = Some(larp_shader::emit::bitcode::check_bridge::Kept::of(br));
     }
 }
 
@@ -129,7 +133,7 @@ impl Hook for EmitHook {
 /// return the candidate. `env` resolves memory, descriptors, inputs and exports.
 pub fn candidate(container: &[u8], func: Function, at: At, opt: Opt, env: Box<dyn Env>) -> Result<Candidate, CandidateError> {
     let out = Rc::new(RefCell::new(None));
-    let hook = EmitHook { func, at, opt, env: Some(env), out: out.clone(), final_insts: Rc::default() };
+    let hook = EmitHook { func, at, opt, env: Some(env), out: out.clone(), final_insts: Rc::default(), kept: Rc::default() };
     finish(container, hook, out)
 }
 
@@ -137,12 +141,13 @@ pub fn candidate(container: &[u8], func: Function, at: At, opt: Opt, env: Box<dy
 /// ([`SpliceEnv`]); emits before the clean-up, where the lowering's value map holds.
 pub fn candidate_spliced(container: &[u8], func: Function, opt: Opt) -> Result<Candidate, CandidateError> {
     let out = Rc::new(RefCell::new(None));
-    let hook = EmitHook { func, at: At::BeforeCleanUp, opt, env: None, out: out.clone(), final_insts: Rc::default() };
+    let hook = EmitHook { func, at: At::BeforeCleanUp, opt, env: None, out: out.clone(), final_insts: Rc::default(), kept: Rc::default() };
     finish(container, hook, out)
 }
 
 fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>) -> Result<Candidate, CandidateError> {
     let fin = hook.final_insts.clone();
+    let kept = hook.kept.clone();
     let (r, _) = with_hook(Box::new(hook), || larp_shader::emit::translate(container));
     let shader = r.map_err(CandidateError::Translate)?;
     let got = out.borrow_mut().take();
@@ -150,7 +155,8 @@ fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>) -
         None => Err(CandidateError::NoBridge),
         Some(Err(e)) => Err(CandidateError::Emit(e)),
         Some(Ok((emit, reference_insts, emitted_insts, candidate_insts, verified, opt_refused))) => {
-            Ok(Candidate { shader, emit, reference_insts, emitted_insts, candidate_insts, verified, final_insts: *fin.borrow(), opt_refused })
+            let module = kept.borrow_mut().take();
+            Ok(Candidate { shader, emit, reference_insts, emitted_insts, candidate_insts, verified, final_insts: *fin.borrow(), opt_refused, module })
         }
     }
 }

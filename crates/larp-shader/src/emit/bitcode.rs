@@ -12,11 +12,18 @@ pub(crate) mod compiler;
 pub mod opt;
 mod pairs;
 #[cfg(any(test, feature = "decomp"))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod interp;
 #[cfg(feature = "decomp")]
 pub mod bridge;
+#[cfg(any(test, feature = "decomp"))]
+pub mod smt;
+#[cfg(any(test, feature = "decomp"))]
+pub mod check_bridge;
 #[cfg(test)]
 pub(crate) mod ll;
+#[cfg(test)]
+mod check_tests;
 #[cfg(test)]
 mod cfg_tests;
 #[cfg(test)]
