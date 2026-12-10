@@ -17,7 +17,7 @@ const COLS: &[&str] = &[
     "nodes", "cert_ok", "lm_occ", "lm_native", "lm_sink", "lmad_native", "lm_drop", "lm_none", "lm_s2_native",
     "lm_s2_drop", "mm_occ", "mm_nofix", "mm_sink", "f16_occ", "f16_saves", "f16_nonan", "f16_nonneg", "f16_normal",
     "f16_noovf", "mul24_occ", "mul24_ok", "and_nop", "bfe_shift", "rfl_uniform", "fcmp_fold", "solve_us",
-    "lm_nzn", "lm_s1_native", "lm_s1_drop", "lane_blocks", "lane_n", "lane_k", "lane_net_x100",
+    "lm_nzn", "lm_s1_native", "lm_s1_drop", "lm_s3_native", "lm_s3_drop", "lane_blocks", "lane_n", "lane_k", "lane_net_x100",
 ];
 
 /// T6's measured legacy-mul guard DXIL per occurrence on the slice (781,643 / 267,862 Cs;
@@ -91,6 +91,19 @@ fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>, Vec<String>), String> {
             .then(|| Fact::F(FFact { nan: false, lo: -f64::from(f32::MAX), hi: f64::from(f32::MAX), nzero: true, pzero: true }))
     };
     let table1 = facts::solve_with(&dag, &s1);
+    // S3: bind-time specialisation proxy: every uniform opaque float is a known nonzero
+    // finite value (modelled as positive normal; the sign does not matter for which zero
+    // tests drop, only for full native forms, so S3 full counts are an upper bound).
+    let s3 = |n: NodeId| -> Option<Fact> {
+        let node = dag.node(n);
+        (matches!(node.op, NodeOp::Ir(Op::Bitcast))
+            && node.ty == Scalar::F32
+            && matches!(dag.node(node.args[0]).op, NodeOp::Input(_))
+            && dag.node(node.args[0]).uniform)
+            .then(|| Fact::F(FFact { nan: false, lo: f64::from(f32::MIN_POSITIVE), hi: f64::from(f32::MAX), nzero: false, pzero: false }))
+    };
+    let table3 = facts::solve_with(&dag, &s3);
+    let rws3 = idiom::find(&dag, &table3);
     let rws1 = idiom::find(&dag, &table1);
     let count = |rs: &[idiom::Rewrite], r: idiom::RuleId| rs.iter().filter(|x| x.rule == r).count() as u64;
     let is_op = |f: &dyn Fn(&Op) -> bool| dag.nodes.iter().filter(|n| matches!(&n.op, NodeOp::Ir(op) if f(op))).count() as u64;
@@ -187,6 +200,8 @@ fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>, Vec<String>), String> {
         nzn,
         count(&rws1, idiom::LM_NATIVE) + count(&rws1, idiom::LM_SIGN_SINK) + count(&rws1, idiom::LMAD_NATIVE),
         count(&rws1, idiom::LM_DROP_A) + count(&rws1, idiom::LM_DROP_B),
+        count(&rws3, idiom::LM_NATIVE) + count(&rws3, idiom::LM_SIGN_SINK) + count(&rws3, idiom::LMAD_NATIVE),
+        count(&rws3, idiom::LM_DROP_A) + count(&rws3, idiom::LM_DROP_B),
         lb,
         ln,
         lk,
