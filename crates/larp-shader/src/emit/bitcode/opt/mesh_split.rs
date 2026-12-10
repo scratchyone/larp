@@ -1045,12 +1045,15 @@ impl Module {
                             }
                         }
                     }
-                    Op::Call(f, _) if m.funcs[f as usize].name.starts_with("dx.op.waveReadLaneFirst.") => {
-                        // alike in the run: as the vertex program makes it (where it is made)
-                        if !here {
-                            self.failed = Some("a first-lane read of a first-lane read made elsewhere");
+                    Op::Call(f, args) if m.funcs[f as usize].name.starts_with("dx.op.waveReadLaneFirst.") => {
+                        // Where the read is always passed, as the vertex program
+                        // makes it. Elsewhere it counts on the way the first thread
+                        // takes there, where the first thread is the run's first to
+                        // come: its own value.
+                        if here {
+                            return v;
                         }
-                        return v;
+                        self.value(m, args[1])
                     }
                     Op::Call(f, _) if !matches!(effect(&m.funcs[f as usize]), Effect::Pure | Effect::Reads) => {
                         self.failed = Some("a first-lane read of an effect's or another lane's value");
