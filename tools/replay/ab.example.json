@@ -1,0 +1,19 @@
+{
+  "name": "async-compute",
+  "capture": "C:\\larp\\scratch\\scr1658\\cap1",
+  "stub": "C:\\larp\\scratch\\scr1658\\bin\\larp.exe",
+  "repeats": 5,
+  "frames": "900:1100",
+  "order": "ABAB",
+  "timeout_seconds": 300,
+  "warmup": 1,
+  "out": "C:\\larp\\scratch\\scr1658\\ab",
+  "env": {
+    "LARP_GAME_DIR": "C:\\path\\as\\in\\the\\normal\\run",
+    "LARP_REPLAY_TRIM": "1"
+  },
+  "arms": {
+    "A": { "dll": "C:\\larp\\scratch\\scr1658\\dll\\larp_engine.base.dll", "env": {} },
+    "B": { "dll": "C:\\larp\\scratch\\scr1658\\dll\\larp_engine.base.dll", "env": { "LARP_OPT_ASYNC_COMPUTE": "1" } }
+  }
+}
