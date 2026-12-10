@@ -253,7 +253,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .into_iter()
             .find_map(|name| std::env::var(name).ok())?
     } else if s.target == Target::RayReconstruction {
-        ["LARP_DLSS_RR", "LARP_RR", "DARNER_RR"]
+        [var, "LARP_DLSS_RR", "LARP_RR", "DARNER_RR"]
             .into_iter()
             .find_map(|name| std::env::var(name).ok())?
     } else {
@@ -388,9 +388,9 @@ fn env_values(s: &Setting) -> String {
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::HudPlacement | Target::HudScale | Target::Reflex => names(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
-        Target::FrameGenerationMode => "fixed, dynamic, off, on, 0, 1".to_owned(),
-        Target::FrameGenerationTarget => "display, 0, or a frame rate from 30 to 240".to_owned(),
-        Target::RayReconstruction => "on, off, 1, 0, true, false".to_owned(),
+        Target::FrameGenerationMode => format!("{}, or 0 or 1", names()),
+        Target::FrameGenerationTarget => format!("{}, or a frame rate from 30 to 240", names()),
+        Target::RayReconstruction => format!("{}, or 1, 0, true or false", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
         }

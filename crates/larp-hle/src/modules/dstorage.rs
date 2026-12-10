@@ -1977,10 +1977,10 @@ mod queue_tests {
         lanes.lanes.insert(1, Lane::new(0, 64));
         let array = status_array_for_test(2);
         let lane = lanes.lanes.get_mut(&1).unwrap();
-        lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
         lane.unsubmitted.push(test_status(array, 0));
-        lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
-        lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
         assert_eq!(lanes.submit(1), 3);
         assert_eq!(lanes.submit(1), 0, "nothing left to move");
         assert_eq!(lanes.submit(7), 0, "no such queue");
