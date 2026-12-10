@@ -275,21 +275,28 @@ fn midir_passes_run_on_the_emitted_body() {
 }
 
 /// T2's `facts_native`: a min/max whose fixup its facts discharged is emitted bare (no
-/// reference lowering needed); without the mark it needs the reference's (NoEnv here:
-/// falls back).
+/// reference lowering needed); without the mark it is the reference's own lowering of
+/// `v_max_f32`, with the signed-zero order (more instructions).
 #[test]
 fn discharged_min_max_emit_bare() {
     let mut b = B::new();
-    let x = b.kf(1.5);
-    let y = b.kf(2.5);
+    let lane = b.op(Op::LaneId, Ty::I32, &[]);
+    let x = b.op(Op::IToF { signed: false }, Ty::F32, &[lane]);
+    let k = b.kf(-2.5);
+    let y = b.op(Op::FAdd, Ty::F32, &[x, k]);
     let m = b.op(Op::FMax { ieee: true }, Ty::F32, &[x, y]);
     let mut f = b.finish();
     let c = reference_container();
-    assert!(candidate_alu(&c, f.clone(), At::AfterCleanUp, None).is_err());
+    // Unmarked: the reference's own form (lower.rs `max_min`, DXIL max plus the ±0 order).
+    let full = candidate_alu(&c, f.clone(), At::AfterCleanUp, None).expect("candidate");
+    assert_eq!(full.verified, Ok(()));
+    assert_eq!(full.emit.discharged, 0);
+    assert!(full.emit.rules.contains(&larp_decomp::emit_dxil::Rule::FMinMaxReference));
     f.facts_native.insert(m);
     let cand = candidate_alu(&c, f, At::AfterCleanUp, None).expect("candidate");
     assert_eq!(cand.verified, Ok(()));
     assert_eq!(cand.emit.discharged, 1);
+    assert!(cand.emit.insts < full.emit.insts, "{} vs {}", cand.emit.insts, full.emit.insts);
 }
 
 /// `v_cvt_[iu]32_f32` emits as the reference lowers it: one `fpto[su]i` (D3D's conversion
