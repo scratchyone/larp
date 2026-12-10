@@ -209,6 +209,20 @@ struct Thread {
     vals: Vec<Option<Val>>,
     id: [u32; 3],
     flat: u32,
+    /// Where it is: block, the block it came from, the next instruction of the
+    /// block's body (`None`: the block is yet to be entered).
+    b: usize,
+    from: usize,
+    k: Option<usize>,
+    steps: u64,
+    done: bool,
+}
+
+/// Why a thread stopped.
+enum Stop {
+    Ret,
+    /// At a lane-dependent call (instruction), not yet run.
+    Wave(u32),
 }
 
 struct Machine<'a> {
@@ -922,33 +936,41 @@ fn lane_dependent(name: &str) -> bool {
         || (class.starts_with("wave") || class.starts_with("quad")) && !matches!(class, "waveGetLaneIndex" | "waveGetLaneCount")
 }
 
-/// Why a thread stopped early.
-fn step_thread(mach: &mut Machine, t: &mut Thread, limit: u64) -> Result<(), String> {
+/// Runs `t` to its end or to the next lane-dependent call.
+fn step_thread(mach: &mut Machine, t: &mut Thread, limit: u64) -> Result<Stop, String> {
     let m = mach.m;
-    let (mut b, mut from) = (0usize, usize::MAX);
-    let mut steps = 0u64;
     loop {
+        let b = t.b;
         let blk = &m.blocks[b];
-        let mut phi_vals = Vec::new();
-        for &p in &blk.phis {
-            let Op::Phi(inc) = &m.insts[p as usize].op else { unreachable!() };
-            let v = inc
-                .iter()
-                .find(|(_, pb)| *pb == from)
-                .map(|(v, _)| mach.get(t, *v))
-                .ok_or_else(|| format!("phi %{p} has no value from block {from}"))?;
-            phi_vals.push((p, v));
+        if t.k.is_none() {
+            let mut phi_vals = Vec::new();
+            for &p in &blk.phis {
+                let Op::Phi(inc) = &m.insts[p as usize].op else { unreachable!() };
+                let v = inc
+                    .iter()
+                    .find(|(_, pb)| *pb == t.from)
+                    .map(|(v, _)| mach.get(t, *v))
+                    .ok_or_else(|| format!("phi %{p} has no value from block {}", t.from))?;
+                phi_vals.push((p, v));
+            }
+            for (p, v) in phi_vals {
+                t.vals[p as usize] = Some(v);
+            }
+            t.k = Some(0);
         }
-        for (p, v) in phi_vals {
-            t.vals[p as usize] = Some(v);
-        }
-        for &i in &blk.body {
-            steps += 1;
-            if steps > limit {
+        while let Some(&i) = blk.body.get(t.k.unwrap_or(0)) {
+            t.steps += 1;
+            if t.steps > limit {
                 return Err(format!("thread {} ran past {limit} instructions", t.flat));
             }
             let inst = &m.insts[i as usize];
             let ty = inst.ty;
+            if let Op::Call(f, _) = &inst.op
+                && lane_dependent(&m.funcs[*f as usize].name)
+            {
+                return Ok(Stop::Wave(i));
+            }
+            t.k = Some(t.k.unwrap_or(0) + 1);
             let v = match &inst.op {
                 Op::Bin(op, a, c) => {
                     let (x, y) = (mach.get(t, *a).s(), mach.get(t, *c).s());
@@ -974,11 +996,7 @@ fn step_thread(mach: &mut Machine, t: &mut Thread, limit: u64) -> Result<(), Str
                     Val::S(_) => return Err("extract of a scalar".into()),
                 },
                 Op::Call(f, args) => {
-                    let func = &m.funcs[*f as usize];
-                    let name = func.name.clone();
-                    if lane_dependent(&name) {
-                        return Err(format!("{name} reads other lanes (lanes are run one at a time here)"));
-                    }
+                    let name = m.funcs[*f as usize].name.clone();
                     if !name.starts_with("dx.op.") {
                         return Err(format!("call of {name}"));
                     }
@@ -1008,15 +1026,123 @@ fn step_thread(mach: &mut Machine, t: &mut Thread, limit: u64) -> Result<(), Str
                 t.vals[i as usize] = Some(v);
             }
         }
-        from = b;
+        t.from = b;
+        t.k = None;
         match blk.term {
-            Some(Term::Br(x)) => b = x,
-            Some(Term::CondBr(c, x, y)) => b = if mach.get(t, c).s() & 1 != 0 { x } else { y },
+            Some(Term::Br(x)) => t.b = x,
+            Some(Term::CondBr(c, x, y)) => t.b = if mach.get(t, c).s() & 1 != 0 { x } else { y },
             Some(Term::Ret) | None => {
-                mach.out.steps += steps;
-                return Ok(());
+                mach.out.steps += t.steps;
+                t.done = true;
+                return Ok(Stop::Ret);
             }
         }
+    }
+}
+
+impl Machine<'_> {
+    /// Runs lane-dependent call `i` for the threads of `group` (indices into `ts`,
+    /// the wave's threads, by lane), every one of them stopped there: those are the
+    /// operation's active lanes.
+    fn wave_op(&mut self, ts: &mut [Thread], group: &[usize], i: u32) -> Result<(), String> {
+        let m = self.m;
+        let Op::Call(f, args) = &m.insts[i as usize].op else { unreachable!() };
+        let name = m.funcs[*f as usize].name.clone();
+        let ty = m.insts[i as usize].ty;
+        let arg = |me: &Self, t: &Thread, k: usize| me.get(t, args[k]).s();
+        let op = arg(self, &ts[group[0]], 0) as u32;
+        if !self.out.dx_ops.contains(&op) {
+            self.out.dx_ops.push(op);
+        }
+        let wave = self.lanes.wave as usize;
+        let lane = |t: &Thread| t.flat as usize % wave;
+        let bits = self.bits(ty).unwrap_or(32);
+        let first = group.iter().copied().min_by_key(|&g| lane(&ts[g])).expect("a lane");
+        let vals: Vec<u64> = if args.len() > 1 { group.iter().map(|&g| arg(self, &ts[g], 1)).collect() } else { Vec::new() };
+        let by_lane = |l: usize| group.iter().position(|&g| lane(&ts[g]) == l);
+        let mut results: Vec<Val> = Vec::with_capacity(group.len());
+        for (gi, &g) in group.iter().enumerate() {
+            let me = lane(&ts[g]);
+            let r = match op {
+                110 => Val::S(u64::from(g == first)),
+                113 => Val::S(u64::from(vals.iter().any(|&v| v & 1 != 0))),
+                114 => Val::S(u64::from(vals.iter().all(|&v| v & 1 != 0))),
+                115 => Val::S(u64::from(vals.iter().all(|&v| v == vals[0]))),
+                116 => {
+                    let mut w = [0u64; 4];
+                    for (k, &gg) in group.iter().enumerate() {
+                        if vals[k] & 1 != 0 {
+                            let l = lane(&ts[gg]);
+                            w[l / 32] |= 1 << (l % 32);
+                        }
+                    }
+                    Val::A(w.iter().map(|&x| Val::S(x)).collect())
+                }
+                117 | 122 => {
+                    let at = arg(self, &ts[g], 2) as usize;
+                    let src = if op == 122 { (me & !3) + (at & 3) } else { at % wave };
+                    match by_lane(src) {
+                        Some(k) => Val::S(vals[k]),
+                        None => {
+                            self.out.undefined.push(format!("{name}: lane {src} is not active (undefined); taken as 0"));
+                            Val::S(0)
+                        }
+                    }
+                }
+                118 => Val::S(vals[group.iter().position(|&x| x == first).expect("first")]),
+                123 => {
+                    let dir = arg(self, &ts[g], 2);
+                    let src = match dir {
+                        0 => me ^ 1,
+                        1 => me ^ 2,
+                        _ => me ^ 3,
+                    };
+                    match by_lane(src) {
+                        Some(k) => Val::S(vals[k]),
+                        None => {
+                            self.out.undefined.push(format!("{name}: lane {src} is not active (undefined); taken as 0"));
+                            Val::S(0)
+                        }
+                    }
+                }
+                119 | 121 | 120 => {
+                    if self.fk(ty).is_some() {
+                        return Err(format!("{name}: float wave reductions are not modelled (their order is the host's)"));
+                    }
+                    let kind = arg(self, &ts[g], 2);
+                    let signed = op != 120 && arg(self, &ts[g], 3) == 0;
+                    let lanes_in: Vec<u64> = if op == 121 {
+                        group.iter().enumerate().filter(|&(_, &gg)| lane(&ts[gg]) < me).map(|(k, _)| vals[k]).collect()
+                    } else {
+                        vals.clone()
+                    };
+                    let mk = mask(bits);
+                    let fold = |init: u64, f: &dyn Fn(u64, u64) -> u64| lanes_in.iter().fold(init, |a, &x| f(a, x & mk)) & mk;
+                    let s = |x: u64| sext(bits, x);
+                    Val::S(match (op, kind) {
+                        (120, 0) => fold(mk, &|a, x| a & x),
+                        (120, 1) => fold(0, &|a, x| a | x),
+                        (120, _) => fold(0, &|a, x| a ^ x),
+                        (_, 0) => fold(0, &|a, x| a.wrapping_add(x)),
+                        (_, 1) => fold(1, &|a, x| a.wrapping_mul(x)),
+                        (_, 2) if signed => fold(mk >> 1, &|a, x| if s(x) < s(a) { x } else { a }),
+                        (_, 2) => fold(mk, &|a, x| a.min(x)),
+                        (_, _) if signed => fold(mk ^ (mk >> 1), &|a, x| if s(x) > s(a) { x } else { a }),
+                        _ => fold(0, &|a, x| a.max(x)),
+                    })
+                }
+                135 => Val::S(vals.iter().filter(|&&v| v & 1 != 0).count() as u64),
+                136 => Val::S(group.iter().enumerate().filter(|&(k, &gg)| lane(&ts[gg]) < me && vals[k] & 1 != 0).count() as u64),
+                _ => return Err(format!("wave op {op} ({name}) is not modelled")),
+            };
+            let _ = gi;
+            results.push(r);
+        }
+        for (&g, r) in group.iter().zip(results) {
+            ts[g].vals[i as usize] = Some(r);
+            ts[g].k = Some(ts[g].k.unwrap_or(0) + 1);
+        }
+        Ok(())
     }
 }
 
@@ -1027,9 +1153,45 @@ pub(crate) fn run(m: &Module, lanes: &Lanes, buffers: &mut [Buffer], host: &Host
     }
     let mut mach = Machine { m, host: *host, lanes, buffers, handles: Vec::new(), mem: HashMap::new(), out: Outcome::default() };
     let [x, y, z] = lanes.threads;
-    for flat in 0..x * y * z {
-        let mut t = Thread { vals: vec![None; m.insts.len()], id: [flat % x, flat / x % y, flat / (x * y)], flat };
-        step_thread(&mut mach, &mut t, 1 << 24)?;
+    let n = x * y * z;
+    let wave = lanes.wave.max(1);
+    for base in (0..n).step_by(wave as usize) {
+        let mut ts: Vec<Thread> = (base..n.min(base + wave))
+            .map(|flat| Thread {
+                vals: vec![None; m.insts.len()],
+                id: [flat % x, flat / x % y, flat / (x * y)],
+                flat,
+                b: 0,
+                from: usize::MAX,
+                k: None,
+                steps: 0,
+                done: false,
+            })
+            .collect();
+        let mut at: Vec<Option<u32>> = vec![None; ts.len()];
+        loop {
+            for (k, t) in ts.iter_mut().enumerate() {
+                if !t.done && at[k].is_none() {
+                    at[k] = match step_thread(&mut mach, t, 1 << 24)? {
+                        Stop::Ret => None,
+                        Stop::Wave(i) => Some(i),
+                    };
+                }
+            }
+            // The lanes stopped at the earliest such call (by block, then place) run it
+            // together; the rest wait (structured code: a lane further on has left the
+            // region the others are in).
+            let order = |i: u32| {
+                let b = m.blocks.iter().position(|blk| blk.body.contains(&i)).unwrap_or(usize::MAX);
+                (b, i)
+            };
+            let Some(next) = at.iter().flatten().copied().min_by_key(|&i| order(i)) else { break };
+            let group: Vec<usize> = (0..ts.len()).filter(|&k| at[k] == Some(next)).collect();
+            mach.wave_op(&mut ts, &group, next)?;
+            for &g in &group {
+                at[g] = None;
+            }
+        }
     }
     mach.out.dx_ops.sort_unstable();
     Ok(mach.out)
