@@ -230,6 +230,9 @@ pub fn loop_report() -> bool {
 ///   non-speculative anticipable read-only SRV load hoisting, `select` branch
 ///   fact learning, `legacy_mul` constant-factor guard narrowing, and
 ///   dominator-tree late sinking).
+///   2147483648 affine induction variables of loops: one join for two that
+///   make the same recurrence, and compares of one with a constant that the
+///   loop's own count settles (the iteration limit of a loop its count ends).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

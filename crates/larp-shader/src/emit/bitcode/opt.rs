@@ -74,6 +74,10 @@
 //!   was made (else that path would not pass the new place at all). Wave,
 //!   quad and derivative operations stay where they are.
 //!
+//! - [`SCEV`]: two induction variables of one loop that make the same
+//!   recurrence are one, and compares of an induction variable with a
+//!   constant that the loop's own count settles are constants.
+//!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
@@ -83,6 +87,7 @@ use std::hash::{Hash, Hasher};
 mod guarded_facts;
 mod mesh_pso;
 mod msps;
+mod scev;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -194,6 +199,12 @@ pub const MS_PS_REMAT: u32 = 8_388_608;
 /// are that value ([`Module::eliminate_uniform_wave_reads`] in its graphics
 /// form).
 pub const MS_PS_UNIFORM: u32 = 16_777_216;
+/// Affine induction variables of natural loops (`opt/scev.rs`): two joins of
+/// one header that make the same recurrence are one, and a compare of an
+/// induction variable with a constant that has one outcome on every pass the
+/// loop's own count lets it make is that outcome (the lowering's iteration
+/// limit of a loop that ends first by its count).
+pub const SCEV: u32 = 1 << 31;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD
@@ -215,7 +226,8 @@ pub const MODULE: u32 = DEAD
     | CS_HOT
     | MESH_PSO_OPT
     | MS_PS_REMAT
-    | MS_PS_UNIFORM;
+    | MS_PS_UNIFORM
+    | SCEV;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
 
@@ -711,6 +723,9 @@ impl Module {
             let cfg = passes & CFG != 0 && passes & FOLD != 0;
             for _ in 0..if cfg { 6 } else { 4 } {
                 let mut changed = self.merge(passes & !WRAP);
+                if passes & SCEV != 0 {
+                    changed |= self.scev_loops();
+                }
                 if mesh_pso_opt {
                     changed |= self.narrow_packed_i64_eq();
                     changed |= self.eliminate_zombie_waterfall_loops();
