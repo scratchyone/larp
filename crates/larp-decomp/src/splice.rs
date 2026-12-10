@@ -335,9 +335,14 @@ impl SpliceEnv {
             }
             // A message or fence the reference lowered to nothing (`s_sendmsg` of a done or
             // dealloc message, a cache invalidate): nothing here either.
-            // Likewise a barrier the reference dropped (a group of one wave) and an export
-            // of an output the reference cut: the reference has no code there.
-            if calls.is_empty() && matches!(inst.op, Op::Message { .. } | Op::Fence(_) | Op::Barrier | Op::Export { .. }) {
+            // Likewise a barrier the reference dropped (a group of one wave: no barrier
+            // anywhere in its code) and an export of an output the reference cut.
+            let no_barrier = || {
+                !self.snap.insts.iter().any(|d| matches!(d.op, OpDef::Call(f, _) if self.snap.funcs[f as usize].name.starts_with("dx.op.barrier")))
+            };
+            if calls.is_empty()
+                && (matches!(inst.op, Op::Message { .. } | Op::Fence(_) | Op::Export { .. }) || matches!(inst.op, Op::Barrier) && no_barrier())
+            {
                 return Ok(Vec::new());
             }
             if calls.is_empty() {
