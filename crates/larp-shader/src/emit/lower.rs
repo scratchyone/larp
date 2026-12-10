@@ -16764,6 +16764,11 @@ impl<'a> Lower<'a> {
                     if name == "image_gather4" {
                         return Err("a gather with implicit level");
                     }
+                    // DXIL's gather takes 2D, 2D array, cube and cube array
+                    // views only (the validator refuses the rest).
+                    if matches!(kind, 1 | 4 | 6) {
+                        return Err("a gather of a 1D or 3D image");
+                    }
                     if dmask.count_ones() != 1 {
                         return Err("a gather of several channels");
                     }
@@ -19007,6 +19012,18 @@ mod int_image_load_tests {
         ]
     }
 
+    /// `image_gather4_lz vdata, vaddr, s[srsrc:srsrc+7], s[ssamp:ssamp+3] dmask:0x1` of
+    /// dimension `dim` (0 1D, 1 2D, 2 3D, 3 cube, 4 1D array, 5 2D array).
+    const fn image_gather4_lz(vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8, dim: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | 0x47 << 18 | 1 << 8 | (dim as u32 & 7) << 3,
+            ((ssamp as u32 >> 2) & 0x1F) << 21
+                | ((srsrc as u32 >> 2) & 0x1F) << 16
+                | (vdata as u32) << 8
+                | vaddr as u32,
+        ]
+    }
+
     const fn image_load_mip_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
         [
             0x3C << 26 | 1 << 18 | (dmask as u32 & 0xF) << 8 | 1 << 3,
@@ -19030,6 +19047,14 @@ mod int_image_load_tests {
     }
 
     fn lower_image_cs_with(prelude: &[u32], image: [u32; 2], body: &[u32]) -> super::Lowered {
+        try_lower_image_cs_with(prelude, image, body).expect("lower")
+    }
+
+    fn try_lower_image_cs_with(
+        prelude: &[u32],
+        image: [u32; 2],
+        body: &[u32],
+    ) -> Result<super::Lowered, crate::ShaderError> {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -19119,7 +19144,6 @@ mod int_image_load_tests {
             prims: Vec::new(),
             mesh_stride: 0,
         })
-        .expect("lower")
     }
 
     /// An `image_sample_lz` (2D) through an immediate sampler is lowered with one division per
@@ -19697,6 +19721,36 @@ mod int_image_load_tests {
         let both = emit_interp_f16_ps(8, true, 0);
         assert_eq!(dxil_calls(&both), dxil_calls(&plain) + 1);
         assert!(!dxil_int_constants(&both).contains(&0xFFFF_0000));
+    }
+
+    #[test]
+    fn gathers_of_1d_and_3d_images_are_refused() {
+        // DXIL's textureGather takes 2D, 2D array, cube and cube array views; the
+        // validator refuses one on a 1D, 1D array or 3D view, so such a gather is refused
+        // and the program falls back rather than translating to invalid DXIL.
+        // s[24:27] an immediate sampler (all zero words);
+        // image_gather4_lz v[4:7], v1.., s[16:23], s[24:27] dmask:0x1; v_mov_b32 v0, v4
+        let sampler: Vec<u32> = (24..28).flat_map(|reg| [s_mov_b32(reg, 0xFF), 0]).collect();
+        let gather = |dim| {
+            try_lower_image_cs_with(
+                &sampler,
+                image_gather4_lz(4, 1, 16, 24, dim),
+                &[vop1(0x001, 0, 256 + 4)],
+            )
+        };
+        for dim in [1, 5] {
+            let names = dxil_names(&gather(dim).expect("lower").dxil);
+            assert!(
+                names.iter().any(|n| n == "dx.op.textureGather.f32"),
+                "dim {dim}: {names:?}"
+            );
+        }
+        for dim in [0, 2, 4] {
+            let Err(crate::ShaderError::Unsupported { what, .. }) = gather(dim) else {
+                panic!("dim {dim}: a gather of a 1D or 3D image translated");
+            };
+            assert_eq!(what, "a gather of a 1D or 3D image", "dim {dim}");
+        }
     }
 
     #[test]
