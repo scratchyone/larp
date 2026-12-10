@@ -3680,7 +3680,11 @@ pub fn handle_window_message(
                 }
                 // Gyro/trackpad aim through a virtual mouse is the pad's input, not the mouse's.
                 if !is_virtual && (dx != 0 || dy != 0) && deliberate_packet(dx, dy, super::now()) {
-                    super::device::note_kbm(super::device::Kbm::Motion, super::now());
+                    // Under mixed input (a pad used lately, or Steam Input's
+                    // gyro/trackpad keeping it alive) motion alone is the pad's.
+                    if !mixed {
+                        super::device::note_kbm(super::device::Kbm::Motion, super::now());
+                    }
                 }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
                 if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
