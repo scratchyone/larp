@@ -226,15 +226,19 @@ pub fn supersample_mode(value: Option<&str>) -> Option<(i32, &'static str)> {
         .find(|(_, ratio)| *ratio == v || (*ratio == "2" && (v == "2/1" || v == "2.0")) || (*ratio == "3/2" && v == "1.5"))
 }
 
-fn supersample() -> Option<(i32, &'static str)> {
-    static MODE: std::sync::OnceLock<Option<(i32, &'static str)>> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = supersample_mode(std::env::var("LARP_PHOTO_SUPERSAMPLE").ok().as_deref());
-        if let Some((mode, ratio)) = mode {
-            tracing::info!(mode, ratio, "photo: shots are supersampled (LARP_PHOTO_SUPERSAMPLE)");
-        }
-        mode
-    })
+/// The ratio for the next shot: `supersample.txt` in the screenshots folder
+/// when it is there (its text as `LARP_PHOTO_SUPERSAMPLE`'s; `off` for none,
+/// so a session can switch without a restart), else `LARP_PHOTO_SUPERSAMPLE`.
+fn supersample(folder: &Path) -> Option<(i32, &'static str)> {
+    let text = std::fs::read_to_string(folder.join("supersample.txt")).ok();
+    let mode = match text {
+        Some(text) => supersample_mode(Some(&text)),
+        None => supersample_mode(std::env::var("LARP_PHOTO_SUPERSAMPLE").ok().as_deref()),
+    };
+    if let Some((mode, ratio)) = mode {
+        tracing::info!(mode, ratio, "photo: this shot is supersampled");
+    }
+    mode
 }
 
 /// Frames the title draws at a photo's render size before its shot: its
@@ -304,7 +308,7 @@ extern "system" fn take_screenshot(_: *const Object, _user: *const c_void, resul
         return E_FAIL;
     }
     let presenting = larp_gpu::screenshot::on_presenting_thread();
-    let supersampled = if presenting { None } else { supersample() };
+    let supersampled = if presenting { None } else { supersample(&folder) };
     if let Some((mode, ratio)) = supersampled {
         supersample_begin(mode, ratio);
     }
