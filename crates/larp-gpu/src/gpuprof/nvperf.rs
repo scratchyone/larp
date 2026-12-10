@@ -590,13 +590,11 @@ fn begun(started: Result<Session, String>) -> bool {
 fn start(queue: ID3D12CommandQueue) -> Result<Session, String> {
     let p = prepared().ok_or("not prepared")?;
     let api = &p.api;
-    let options = CounterDataImageOptions {
-        counter_data_prefix: p.prefix.as_ptr(),
-        counter_data_prefix_size: p.prefix.len(),
-        max_num_ranges: MAX_RANGES as u32,
-        max_num_range_tree_nodes: 2 * MAX_RANGES as u32,
-        max_range_name_length: NAME_MAX as u32,
-    };
+    let mut options = CounterDataImageOptions::new();
+    (options.counter_data_prefix, options.counter_data_prefix_size) = (p.prefix.as_ptr(), p.prefix.len());
+    options.max_num_ranges = MAX_RANGES as u32;
+    options.max_num_range_tree_nodes = 2 * MAX_RANGES as u32;
+    options.max_range_name_length = NAME_MAX as u32;
     let mut z = CounterDataImageCalculateSize::new();
     (z.counter_data_image_options_size, z.options) = (CounterDataImageOptions::SIZE, &options);
     nv!(api, counter_data_image_calculate_size, &mut z)?;
@@ -941,7 +939,7 @@ mod tests {
         assert!(e.contains("could not be loaded"), "{e}");
 
         // The capture goes on with timestamps only, and says why.
-        let started = locate(None, &empty).and_then(|p| open(&p)).and_then(|_| Err("unreachable".to_owned()));
+        let started = locate(None, &empty).and_then(|p| open(&p)).and_then(|_| Err::<Session, String>("unreachable".to_owned()));
         assert!(!begun(started));
         assert!(!counting());
         assert!(!push_would_run());
