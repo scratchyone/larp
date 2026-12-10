@@ -1238,7 +1238,7 @@ fn buffer_location(b: &Buffer, t: &Texture, layout: BufferLayout, region: TexReg
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                     Format: dxgi(t.desc.format),
                     Width: region.width,
-                    Height: layout.rows.max(region.height),
+                    Height: region.height,
                     Depth: region.depth,
                     RowPitch: layout.row_pitch,
                 },
@@ -1363,16 +1363,14 @@ impl CommandList<D3d12Device> for List {
 
     fn copy_buffer_to_texture(&mut self, src: &Buffer, layout: BufferLayout, dst: &Texture, region: TexRegion) {
         let to = texture_location(dst, region.mip, region.layer);
-        let mut from = buffer_location(src, dst, layout, region);
-        unsafe { from.Anonymous.PlacedFootprint.Footprint.Height = region.height };
+        let from = buffer_location(src, dst, layout, region);
         let bx = D3D12_BOX { left: 0, top: 0, front: 0, right: region.width, bottom: region.height, back: region.depth };
         unsafe { self.list.CopyTextureRegion(&to, region.x, region.y, region.z, &from, Some(&bx)) };
     }
 
     fn copy_texture_to_buffer(&mut self, src: &Texture, region: TexRegion, dst: &Buffer, layout: BufferLayout) {
         let from = texture_location(src, region.mip, region.layer);
-        let mut to = buffer_location(dst, src, layout, region);
-        unsafe { to.Anonymous.PlacedFootprint.Footprint.Height = region.height };
+        let to = buffer_location(dst, src, layout, region);
         let bx = region_box(region);
         unsafe { self.list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&bx)) };
     }
@@ -1455,7 +1453,7 @@ impl CommandList<D3d12Device> for List {
                 if d.texture.desc.format.has_stencil() {
                     flags |= D3D12_CLEAR_FLAG_STENCIL;
                 }
-                self.list.ClearDepthStencilView(h, flags, z, s, &[]);
+                self.list.ClearDepthStencilView(h, flags, z, s, None);
             }
         }
     }
