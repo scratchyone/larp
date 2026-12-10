@@ -1014,6 +1014,7 @@ impl<'a> L<'a> {
             let guard = self.st.guards.get(b).and_then(|g| g.get(k)).copied().flatten();
             let mark = self.code.len();
             let outs = self.out.len();
+            let made = self.f.values.len();
             let r = match guard {
                 Some(g) => self.boolean(g).and_then(|g| {
                     self.cur_guard = Some(g);
@@ -1031,7 +1032,15 @@ impl<'a> L<'a> {
                     }
                     self.code.truncate(mark);
                     self.out.truncate(outs);
-                    self.casts.retain(|_, v| (v.0 as usize) < self.f.values.len());
+                    // forget what the failed attempt made: its code is gone
+                    let live = |v: &V| (v.0 as usize) < made;
+                    self.casts.retain(|_, v| live(v));
+                    self.vectors.retain(|_, v| live(v));
+                    self.halves.retain(|_, v| live(v));
+                    self.bools.retain(|_, v| live(v));
+                    self.lanebit.retain(|_, v| live(v));
+                    self.data.retain(|_, v| live(v));
+                    self.wide.retain(|_, (v, _)| live(v));
                     self.machine(inst, why);
                 }
             }
