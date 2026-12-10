@@ -8,6 +8,9 @@ publish = false
 [features]
 # Count where each DXIL instruction came from (larp-shader `attrib`).
 attrib = ["larp-shader/attrib"]
+# Measure the lifted path too (larp-decomp `check::translate_measured`).
+decomp = ["dep:larp-decomp"]
 
 [dependencies]
 larp-shader = { workspace = true }
+larp-decomp = { path = "../larp-decomp", optional = true }

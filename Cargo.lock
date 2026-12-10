@@ -167,6 +167,7 @@ dependencies = [
 name = "decomp-census"
 version = "0.1.0"
 dependencies = [
+ "larp-decomp",
  "larp-shader",
 ]
 

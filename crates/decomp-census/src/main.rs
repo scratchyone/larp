@@ -38,6 +38,7 @@ struct Row {
     ms: f64,
     error: String,
     attr: Vec<(String, &'static str, String, u32)>,
+    lifted: String,
     ops: HashMap<&'static str, u32>,
 }
 
@@ -121,7 +122,31 @@ fn main() {
                     #[cfg(feature = "attrib")]
                     let _ = larp_shader::emit::attrib::take();
                     let t = std::time::Instant::now();
-                    let r = std::panic::catch_unwind(|| larp_shader::emit::translate(c));
+                    #[cfg(not(feature = "decomp"))]
+                    let (r, lifted) = (std::panic::catch_unwind(|| larp_shader::emit::translate(c)), String::new());
+                    #[cfg(feature = "decomp")]
+                    let (r, lifted) = match std::panic::catch_unwind(|| larp_decomp::check::translate_measured(c)) {
+                        Ok(m) => {
+                            let bytes = m.lifted_dxil.as_ref().map_or(0, |d| d.len());
+                            if let (Some(d), Some(x), Ok(h)) = (&dxil_dir, &m.lifted_dxil, &m.reference) {
+                                std::fs::write(format!("{d}/{i:05}.{:?}.lifted.dxil", h.stage), x).unwrap();
+                            }
+                            let row = format!(
+                                ",{},{},{bytes},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{}",
+                                m.verdict.label(),
+                                m.verdict.reason().replace([',', '\n'], ";"),
+                                m.ms_reference,
+                                m.ms_lift,
+                                m.ms_opt_emit,
+                                m.ms_validate,
+                                m.ms_smt,
+                                m.ms_diff,
+                                m.rules.len()
+                            );
+                            (Ok(m.reference), row)
+                        }
+                        Err(_) => (Err(Box::new("panic") as Box<dyn std::any::Any + Send>), ",panic,decomp panicked,0,0,0,0,0,0,0,0".to_string()),
+                    };
                     let ms = t.elapsed().as_secs_f64() * 1e3;
                     #[cfg(feature = "attrib")]
                     let attr: Vec<(String, &'static str, String, u32)> = larp_shader::emit::attrib::take()
@@ -164,6 +189,7 @@ fn main() {
                         ms,
                         error,
                         attr,
+                        lifted,
                         ops,
                     });
                 }
@@ -181,6 +207,9 @@ fn main() {
     write!(f, "i,stage,container_bytes,code_bytes,machine_ins,ir_ins,dxil_ins,dxil_bytes,translate_ms,cost_proxy,error").unwrap();
     for r in roles {
         write!(f, ",role_{r}").unwrap();
+    }
+    if cfg!(feature = "decomp") {
+        write!(f, ",verdict,reason,lifted_bytes,ms_reference,ms_lift,ms_opt_emit,ms_validate,ms_smt,ms_diff,rules").unwrap();
     }
     writeln!(f).unwrap();
     for r in &rows {
@@ -204,6 +233,7 @@ fn main() {
             let n: u64 = r.attr.iter().filter(|a| a.1 == *role).map(|a| u64::from(a.3)).sum();
             write!(f, ",{n}").unwrap();
         }
+        write!(f, "{}", r.lifted).unwrap();
         writeln!(f).unwrap();
     }
     if cfg!(feature = "attrib") {
