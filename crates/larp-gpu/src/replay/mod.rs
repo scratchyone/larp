@@ -51,6 +51,7 @@
 pub mod bench;
 pub(crate) mod card;
 mod custom;
+mod gate;
 mod methods;
 pub(crate) mod mem;
 pub mod play;
@@ -62,6 +63,7 @@ pub mod oracle;
 pub mod png;
 pub mod ranges;
 pub mod timing;
+pub mod verify;
 
 pub use bench::Bench;
 
@@ -239,11 +241,10 @@ pub(crate) fn init() {
         r.raw(meta.as_bytes());
         r.finish();
         // `LARP_REPLAY_ORACLE=<first>:<end>`: the golden oracle of those
-        // frames (as `larp replay` writes it), into `<dir>/golden`.
-        if let Some((a, b)) = std::env::var("LARP_REPLAY_ORACLE").ok().and_then(|v| {
-            let (a, b) = v.split_once(':')?;
-            Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))
-        }) && let Err(e) = bench::start(&dir.join("golden"), Some((a, b)), 0)
+        // frames (as `larp replay` writes it), into `<dir>/golden`;
+        // `LARP_REPLAY_ORACLE=window`: of the window's frames, once it opens.
+        if let Some(frames) = std::env::var("LARP_REPLAY_ORACLE").ok().and_then(|v| oracle_frames(&v))
+            && let Err(e) = bench::start_live(&dir.join("golden"), frames)
         {
             tracing::error!(%e, "replay capture: no golden oracle");
         }
@@ -299,18 +300,36 @@ pub(crate) fn remapped(at: usize, len: usize) {
 /// ends.
 pub(crate) fn frame_presented() {
     let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
-    bench::presented();
-    let mut r = rec::Rec::event(rec::Ev::Frame);
-    r.v(frame);
-    r.finish();
-    let Some(Some(config)) = CONFIG.get() else { return };
-    let opened = config.opened.load(Ordering::Relaxed);
-    if opened == 0
-        && (config.window == Some(frame) || (config.window == Some(u64::MAX) && config.dir.join("arm").exists()))
-    {
-        config.opened.store(frame, Ordering::Relaxed);
-        open_window(config, frame);
+    let config = match CONFIG.get() {
+        Some(Some(config)) => Some(config),
+        _ => None,
+    };
+    let opens = config.is_some_and(|config| {
+        config.opened.load(Ordering::Relaxed) == 0
+            && (config.window == Some(frame) || (config.window == Some(u64::MAX) && config.dir.join("arm").exists()))
+    });
+    // The card's state is read here (the oracle's frame, the window's
+    // pack) with the title's other submissions held ([`gate`]).
+    let reads = opens || bench::reads_at_present();
+    let step = || {
+        bench::presented();
+        let mut r = rec::Rec::event(rec::Ev::Frame);
+        r.v(frame);
+        r.finish();
+        if let Some(config) = config
+            && opens
+        {
+            config.opened.store(frame, Ordering::Relaxed);
+            open_window(config, frame);
+            bench::window_opens(frame, config.after.unwrap_or(config.last.saturating_sub(frame)));
+        }
+    };
+    if reads && capturing() {
+        gate::closed(step);
+    } else {
+        step();
     }
+    let Some(config) = config else { return };
     let opened = config.opened.load(Ordering::Relaxed);
     let ends = match config.after {
         Some(after) if opened != 0 => frame >= opened + after,
@@ -336,6 +355,16 @@ fn finish(config: &Config) {
     }
     let (pages, saved) = mem::unchanged();
     tracing::info!(bytes, frames = FRAME.load(Ordering::Relaxed), unchanged_pages = pages, unchanged_mb = saved >> 20, "replay capture: done");
+}
+
+/// `LARP_REPLAY_ORACLE`'s frames: `<first>:<end>`, or `window` (the
+/// window's frames, set when it opens: [`bench::window_opens`]).
+fn oracle_frames(text: &str) -> Option<Option<(u64, u64)>> {
+    if text.trim() == "window" {
+        return Some(None);
+    }
+    let (a, b) = text.split_once(':')?;
+    Some(Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
 }
 
 /// Ends recording at once (the stream failed).

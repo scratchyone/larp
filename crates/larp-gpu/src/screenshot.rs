@@ -200,7 +200,7 @@ impl Claim {
             rows
         };
         let format = f.Format.0 as u32;
-        if crate::replay::replaying() {
+        if crate::replay::replaying() || crate::replay::bench::live() {
             let raw = Raw { format, width, height, row_pitch: pitch as u32, color_space, bytes: rows.clone() };
             *RAW.lock().unwrap_or_else(|e| e.into_inner()) = Some((ticket, raw));
         }

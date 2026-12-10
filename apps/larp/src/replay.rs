@@ -65,6 +65,11 @@ pub(crate) fn run(
     }
     prepare()?;
     larp_gpu::replay::bench::start(&out, frames, repeat_index)?;
+    // `LARP_REPLAY_VERIFY=1`: the seed against the capture's card.pack, and
+    // each frame against its golden oracle (`verify.tsv`).
+    if repeat_index == 0 && std::env::var_os("LARP_REPLAY_VERIFY").is_some_and(|v| v == "1") {
+        larp_gpu::replay::verify::start(&out, dir)?;
+    }
     let options = larp_gpu::replay::play::Options {
         last_frame: frames.map_or(0, |(_, end)| end),
         trim: std::env::var_os("LARP_REPLAY_TRIM").is_some_and(|v| v == "1"),

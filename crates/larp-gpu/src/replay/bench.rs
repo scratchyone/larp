@@ -38,6 +38,9 @@ pub struct Bench {
     oracle: std::fs::File,
     shot: Option<u64>,
     timed: bool,
+    /// The frames' lists are timed (not in a live capture: the title's own
+    /// profiler keys and settling own `crate::gpuprof` there).
+    timing_on: bool,
 }
 
 impl Bench {
@@ -52,14 +55,14 @@ impl Bench {
         writeln!(present, "frame\trepeat\twidth\theight\tpixels_blake3")?;
         let mut oracle = std::fs::File::create(out.join("oracle.tsv")).context("oracle.tsv")?;
         writeln!(oracle, "{}", super::oracle::HEADER)?;
-        Ok(Bench { out: out.to_path_buf(), timing, present, oracle, shot: None, timed: false })
+        Ok(Bench { out: out.to_path_buf(), timing, present, oracle, shot: None, timed: false, timing_on: true })
     }
 
     /// Before frame `frame`'s calls play, time `repeat`.
     pub fn frame_begin(&mut self, frame: u64, repeat: u32) {
         let _ = frame;
-        self.timed = crate::gpuprof::replay_frame_begin();
-        if !self.timed {
+        self.timed = self.timing_on && crate::gpuprof::replay_frame_begin();
+        if self.timing_on && !self.timed {
             tracing::warn!(frame, repeat, "replay: the frame's lists are not timed (no device yet, a capture under way, or no timestamp heap)");
         }
         self.shot = Some(crate::screenshot::request());
@@ -84,6 +87,7 @@ impl Bench {
             self.timing.write_all(super::timing::csv(&rows).as_bytes())?;
         }
         self.timed = false;
+        let mut checked: Vec<super::oracle::Entry> = Vec::new();
         if repeat == 0 {
             let mut sink = super::card::HashSink::default();
             match super::card::snapshot(&mut sink) {
@@ -104,6 +108,7 @@ impl Bench {
                         })
                         .collect();
                     self.oracle.write_all(super::oracle::lines(&entries).as_bytes())?;
+                    checked = entries;
                 }
                 Err(e) => {
                     static SAID: std::sync::Once = std::sync::Once::new();
@@ -130,7 +135,8 @@ impl Bench {
                             meta_hash: "-".into(),
                             checkpoint: String::new(),
                         };
-                        self.oracle.write_all(super::oracle::lines(&[e]).as_bytes())?;
+                        self.oracle.write_all(super::oracle::lines(std::slice::from_ref(&e)).as_bytes())?;
+                        checked.push(e);
                         std::fs::write(self.out.join("present").join(format!("{frame:06}.png")), &shot.png)?;
                     }
                 }
@@ -139,6 +145,9 @@ impl Bench {
                     tracing::warn!(frame, repeat, error = %e, "replay: no picture of the frame");
                 }
             }
+        }
+        if repeat == 0 {
+            super::verify::frame(frame, &checked);
         }
         Ok(())
     }
@@ -192,6 +201,9 @@ struct Active {
     frame: u64,
     open: bool,
     failed: Option<String>,
+    /// The frames are the window's, set when it opens (a live capture's
+    /// `LARP_REPLAY_ORACLE=window`).
+    follows_window: bool,
 }
 
 static ACTIVE: std::sync::Mutex<Option<Active>> = std::sync::Mutex::new(None);
@@ -216,10 +228,62 @@ impl Active {
 /// Opens the output in `out` for a play that times `frames` (all when
 /// `None`) as repeat `repeat`, and begins frame 0. Before the player runs.
 pub fn start(out: &Path, frames: Option<(u64, u64)>, repeat: u32) -> anyhow::Result<()> {
-    let mut a = Active { bench: Bench::open(out)?, frames, repeat, frame: 0, open: false, failed: None };
+    let mut a = Active { bench: Bench::open(out)?, frames, repeat, frame: 0, open: false, failed: None, follows_window: false };
     a.begin();
     *active() = Some(a);
     Ok(())
+}
+
+/// A live capture's golden oracle (`LARP_REPLAY_ORACLE`): the frames
+/// `frames` of the run, or (`None`) the window's, from when it opens
+/// ([`window_opens`]). Not timed. Frames count presents from the first
+/// call into the layer, as a play counts them.
+pub(crate) fn start_live(out: &Path, frames: Option<(u64, u64)>) -> anyhow::Result<()> {
+    let mut bench = Bench::open(out)?;
+    bench.timing_on = false;
+    let mut a = Active {
+        bench,
+        frames: Some(frames.unwrap_or((u64::MAX, u64::MAX))),
+        repeat: 0,
+        frame: 0,
+        open: false,
+        failed: None,
+        follows_window: frames.is_none(),
+    };
+    a.begin();
+    *active() = Some(a);
+    LIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+static LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a live capture's golden oracle runs (the present keeps the raw
+/// frame for it, `crate::screenshot`).
+pub(crate) fn live() -> bool {
+    LIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// In a live capture: the window opened after the present that ended frame
+/// `frame - 1`; with `LARP_REPLAY_ORACLE=window` the oracle takes frames
+/// `frame .. frame + count`, from this one.
+pub(crate) fn window_opens(frame: u64, count: u64) {
+    let mut guard = active();
+    let Some(a) = guard.as_mut() else { return };
+    if !a.follows_window {
+        return;
+    }
+    a.frames = Some((frame, frame.saturating_add(count)));
+    tracing::info!(first = frame, end = frame.saturating_add(count), "replay capture: the golden oracle takes the window's frames");
+    if !a.open && a.frame == frame {
+        a.begin();
+    }
+}
+
+/// Whether the present now ending a frame reads the card's state (the
+/// frame is one the oracle takes).
+pub(crate) fn reads_at_present() -> bool {
+    active().as_ref().is_some_and(|a| a.open)
 }
 
 /// A trimmed play starts at `frame` (the window's): no frame before it is
@@ -254,6 +318,7 @@ pub(crate) fn presented() {
 /// After the player: ends a frame left open (no present came), writes
 /// what is buffered; an error if any frame's output could not be written.
 pub fn finish() -> anyhow::Result<()> {
+    LIVE.store(false, std::sync::atomic::Ordering::Relaxed);
     let Some(mut a) = active().take() else { return Ok(()) };
     if a.open {
         crate::screenshot::cancel(a.bench.shot.take().unwrap_or(0));
