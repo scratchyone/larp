@@ -25,7 +25,7 @@ for src in $(grep -l '^#ifndef LARP_RQ_OMM' "$root"/shaders/replace/*.compute.hl
         "$dxc" -nologo -T cs_6_9 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -I "$root/shaders/replace" \
             "-DLARP_VIEW_HEAP_SIZE=${heap}u" "-DLARP_RQ_OMM=,RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS" \
             ${extra[@]+"${extra[@]}"} "$src" -Fo "$dir/$name.dxil"
-        "$dxv" "$dir/$name.dxil" | tail -1
+        "$dxv" "$dir/$name.dxil" | tail -1; echo
         echo "$dir/$name.dxil"
     done
 done
