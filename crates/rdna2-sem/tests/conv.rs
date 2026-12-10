@@ -1320,6 +1320,64 @@ fn hw_interp16() {
     }
 }
 
+/// v_cvt_pkrtz_f16_f32 and v_pack_b32_f16 over 16 × 16 pairs in every f16
+/// denormal mode at IEEE 0/1, f32 denormals kept (AnyPS5 F16PackDenormalModes,
+/// RDNA2 gfx1031 via HIP; GPL-2.0, values used as test vectors).
+#[test]
+fn hw_pkrtz_pack_denormal_modes() {
+    const SINGLES: [u32; 16] = [
+        0x00000000, 0x80000000, 0x33800000, 0xb3800000, 0x33c00000, 0x33000000, 0x387fc000, 0xb87fc000, 0x387fffff,
+        0x38800000, 0xb8800000, 0x37730edf, 0x3f800000, 0x477ff000, 0x7f800000, 0xff800000,
+    ];
+    const RTZ: [u32; 16] =
+        [0x0000, 0x8000, 0x0001, 0x8001, 0x0001, 0x0000, 0x03ff, 0x83ff, 0x03ff, 0x0400, 0x8400, 0x00f3, 0x3c00, 0x7bff, 0x7c00, 0xfc00];
+    const HALVES: [u32; 16] =
+        [0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x83ff, 0x0200, 0x0400, 0x8400, 0x3c00, 0xbc00, 0x7bff, 0x7c00, 0xfc00, 0x7e00, 0x7d00];
+    let (pkrtz, pack) = (op("v_cvt_pkrtz_f16_f32"), op("v_pack_b32_f16"));
+    let flush = |h: u32, f: bool| if f && h & 0x7fff < 0x400 { h & 0x8000 } else { h };
+    for den16 in 0..4u32 {
+        for ieee in [0u32, 1] {
+            let raw = 0x30 | den16 << 6 | ieee << 9 | 1 << 8;
+            for l in 0..16 {
+                for r in 0..16 {
+                    let want = flush(RTZ[l], den16 & 2 == 0) | flush(RTZ[r], den16 & 2 == 0) << 16;
+                    assert_eq!(ours(&pkrtz, &[SINGLES[l] as u64, SINGLES[r] as u64], raw) as u32, want, "pkrtz {l} {r} mode {raw:#x}");
+                    let h = |v: u32| {
+                        let b = flush(v, den16 & 1 == 0);
+                        if ieee == 1 && nan16(b) { b | 0x200 } else { b }
+                    };
+                    let want = h(HALVES[l]) | h(HALVES[r]) << 16;
+                    assert_eq!(ours(&pack, &[HALVES[l] as u64, HALVES[r] as u64], raw) as u32, want, "pack {l} {r} mode {raw:#x}");
+                }
+            }
+        }
+    }
+}
+
+/// cvt_i32/u32_f32, cvt_pk_u8_f32, cvt_pkrtz_f16_f32 and cvt_f16_f32 in f32
+/// denormal modes 0..3 at IEEE 0/1 (tests/data/anyps5_cvt_denormal_modes.txt,
+/// gfx1036).
+#[test]
+fn hw_cvt_denormal_modes() {
+    let ops = [op("v_cvt_i32_f32"), op("v_cvt_u32_f32"), op("v_cvt_pk_u8_f32"), op("v_cvt_pkrtz_f16_f32"), op("v_cvt_f16_f32")];
+    let rows = hex_rows(include_str!("data/anyps5_cvt_denormal_modes.txt"));
+    assert_eq!(rows.len(), 32);
+    for r in &rows {
+        let (a, b) = (r[0] as u64, r[1] as u64);
+        for den in 0..4u32 {
+            for ieee in [0u32, 1] {
+                let raw = 0xc0 | den << 4 | ieee << 9 | 1 << 8;
+                let e = if den & 1 == 1 { &r[7..12] } else { &r[2..7] };
+                let srcs: [Vec<u64>; 5] = [vec![a], vec![a], vec![a, 0, 0], vec![a, b], vec![a]];
+                for (k, o) in ops.iter().enumerate() {
+                    let got = ours(o, &srcs[k], raw) as u32;
+                    assert_eq!(got, e[k], "{} {a:#x} {b:#x} mode {raw:#x}", o.name);
+                }
+            }
+        }
+    }
+}
+
 /// Measured single rows quoted in AnyPS5's notes (gfx1036/gfx1030).
 #[test]
 fn hw_rows() {
