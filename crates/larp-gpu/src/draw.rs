@@ -1792,7 +1792,7 @@ fn table_constants(
             );
         }
         drop(named);
-        sent.flush_batch(list);
+        sent.flush_batch(list, Why::CardConstants);
         list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
     };
     if crate::host::late()
@@ -2280,7 +2280,7 @@ fn root_view(list: &HostList, memo: &mut Memo, sent: &mut Sent, address: u64, si
     // stands.
     if shadow.owned() {
         shadow.refresh(list, address, len, ask);
-        sent.flush_batch(list);
+        sent.flush_batch(list, Why::CardConstants);
         if let Some(gpu) = list.card_constants(&shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
             return Some(gpu);
@@ -2375,22 +2375,373 @@ struct Had {
     words: Vec<u32>,
 }
 
-/// The root arguments the host list has, by bind point (graphics, compute)
-/// and root parameter, as the binds sent them under the root signature set
-/// there ([`State::host_roots`]): a bind sends an argument only if it is
-/// another than the list has. A list keeps its root arguments from draw to
-/// draw while the root signature stays, and vkd3d-proton does not compare
-/// them: every set marks its parameter dirty, and the next draw sends the
-/// driver what is dirty (the constants, the tables' offsets, the root
-/// descriptors), equal or not.
-///
-/// Known from the root signature's set on ([`Sent::begin`]). Whatever else
-/// sets root arguments on the list, a pass of the layer's, sets its own
-/// root signature for them, after which the next bind sets the pipeline's
-/// again (`State::host_compute_lost`, `State::set_again`). A dword written
-/// alone into a block of constants leaves the block not known
-/// ([`Sent::forget`]).
+/// Most draws one held batch takes before it is sent ([`DrawBatch`]).
 const BATCH_CAP: usize = 256;
+
+/// What [`State::hold_graphics`] did with a draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// Held in the list's draw batch.
+    Held,
+    /// Its quad sample mask enables no pixel: nothing to draw.
+    MaskedOut,
+    /// Not drawn (no host pipeline, another kind of pipeline, a bind that failed).
+    Dropped,
+    /// One that does not join batches: nothing done, for the direct way.
+    Direct,
+}
+
+/// Why a held draw batch was sent before the next draw could join it
+/// (`LARP_OPT_DRAW_BATCH` telemetry, [`batch_line`]): what ends batches is
+/// what keeps the title's draws apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// Another pipeline.
+    Pipeline,
+    /// Another root signature at the bind point.
+    RootSignature,
+    /// Other descriptor heaps.
+    Heaps,
+    /// Another descriptor table at a root parameter (no indirect argument
+    /// sets a table).
+    Table,
+    /// Another acceleration structure at a root SRV (`Arg::RtasSrv`).
+    Structure,
+    /// Another kind of draw, or the other bind point.
+    Kind,
+    /// [`BATCH_CAP`] draws held.
+    Cap,
+    /// Other vertex or index buffers.
+    Input,
+    /// Other render targets or depth.
+    Targets,
+    /// Viewports, scissors, topology, blend factor, stencil reference or
+    /// depth bounds.
+    FixedState,
+    /// A shading rate or shading rate image.
+    ShadingRate,
+    /// A draw that does not join batches (an open query, a split dispatch,
+    /// rectangles, the interface passes, ...).
+    Unbatched,
+    /// A title barrier or cache wait.
+    Barrier,
+    /// A title copy, clear or resolve.
+    Copy,
+    /// A title query begun or ended.
+    Query,
+    /// The list closed, or cut at a wait or a bottom-of-pipe write.
+    Close,
+    /// An upscaler's or sharpener's work on the list (NGX, FidelityFX).
+    Foreign,
+    /// The layer's own work in the middle of the list (ray tracing builds
+    /// and copies, the depth twin pass).
+    Layer,
+    /// Constants copied on the card for a root or table view.
+    CardConstants,
+    /// A title `ExecuteIndirect`.
+    Indirect,
+    /// A PIX marker forwarded to the host list.
+    Marker,
+    /// The order guard tripped ([`Sent::commit_staged`]).
+    Guard,
+}
+
+impl Why {
+    const COUNT: usize = Why::Guard as usize + 1;
+    const NAMES: [&'static str; Why::COUNT] = [
+        "pipeline",
+        "root signature",
+        "heaps",
+        "table",
+        "structure",
+        "kind",
+        "cap",
+        "vertex/index buffers",
+        "targets",
+        "fixed state",
+        "shading rate",
+        "unbatched draw",
+        "barrier",
+        "copy/clear",
+        "query",
+        "close/cut",
+        "upscaler",
+        "layer work",
+        "card constants",
+        "title ExecuteIndirect",
+        "marker",
+        "order guard",
+    ];
+}
+
+/// `LARP_OPT_DRAW_BATCH` counts since the last [`batch_line`]: the draws
+/// held by kind ([`kind_index`]), then the rest by these indexes.
+static BATCH: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+const B_CALLS: usize = 4;
+const B_IN_CALLS: usize = 5;
+const B_ALONE: usize = 6;
+const B_UNEVEN: usize = 7;
+const B_NO_SIGNATURE: usize = 8;
+const B_SIGNATURES: usize = 9;
+const B_SIGNATURES_FAILED: usize = 10;
+const B_BYTES: usize = 11;
+const B_GUARD: usize = 12;
+/// Batches sent, by [`Why`].
+static BATCH_WHY: [AtomicU64; Why::COUNT] = [const { AtomicU64::new(0) }; Why::COUNT];
+/// Set once the order guard trips: batching stays off for the run.
+static BATCH_TRIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn batch_add(at: usize, n: u64) {
+    BATCH[at].fetch_add(n, Ordering::Relaxed);
+}
+
+#[inline]
+const fn kind_index(kind: crate::host::BatchKind) -> usize {
+    match kind {
+        crate::host::BatchKind::DispatchMesh => 0,
+        crate::host::BatchKind::Dispatch => 1,
+        crate::host::BatchKind::Draw => 2,
+        crate::host::BatchKind::DrawIndexed => 3,
+    }
+}
+
+const fn kind_name(kind: crate::host::BatchKind) -> &'static str {
+    match kind {
+        crate::host::BatchKind::DispatchMesh => "mesh",
+        crate::host::BatchKind::Dispatch => "dispatch",
+        crate::host::BatchKind::Draw => "draw",
+        crate::host::BatchKind::DrawIndexed => "indexed",
+    }
+}
+
+/// A command signature for a batch was made (`ok`) or refused
+/// (`crate::host::Host::batch_signature`).
+pub(crate) fn batch_signature_made(ok: bool) {
+    batch_add(if ok { B_SIGNATURES } else { B_SIGNATURES_FAILED }, 1);
+}
+
+/// Whether draws may be held for batches at all: the switch is on, the
+/// order guard has not tripped, and diagnostics builds (which note every
+/// draw where it is recorded) never hold them.
+#[inline]
+fn batching() -> bool {
+    !cfg!(feature = "diagnostics")
+        && crate::perf_flags::opt_draw_batch()
+        && !BATCH_TRIPPED.load(Ordering::Relaxed)
+}
+
+/// The order guard: something of work or a barrier was recorded on the
+/// list while draws were held ahead of it, so the card runs it before
+/// them. Said once; batching is off from here on.
+#[cold]
+fn batch_guard_tripped(list_moved: bool) {
+    batch_add(B_GUARD, 1);
+    if !BATCH_TRIPPED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            list_moved,
+            "draw batching: work or a barrier was recorded on a list while draws were held ahead of it (or the held \
+             draws' list changed); batching is off for the rest of the run (LARP_OPT_DRAW_BATCH)"
+        );
+    }
+}
+
+/// Every five seconds with `LARP_OPT_DRAW_BATCH` on: the draws held a
+/// frame by kind, the `ExecuteIndirect` calls they went out in, those sent
+/// one by one and why, and what ended the batches.
+pub(crate) fn batch_line(frames: f64) {
+    let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
+    let b: [u64; 13] = std::array::from_fn(|i| take(&BATCH[i]));
+    let why: [u64; Why::COUNT] = std::array::from_fn(|i| take(&BATCH_WHY[i]));
+    if !crate::perf_flags::opt_draw_batch() {
+        return;
+    }
+    let frames = frames.max(1.0);
+    let held: u64 = b[..4].iter().sum();
+    let per = |n: u64| n as f64 / frames;
+    let mut ends: Vec<(u64, &str)> = why.iter().zip(Why::NAMES).filter(|(n, _)| **n > 0).map(|(n, s)| (*n, s)).collect();
+    ends.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let ends = ends
+        .iter()
+        .take(6)
+        .map(|(n, s)| format!("{s} {:.0}", per(*n)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let calls = b[B_CALLS];
+    let direct = b[B_ALONE] + b[B_UNEVEN] + b[B_NO_SIGNATURE];
+    tracing::info!(
+        "draw batching: raw_draws {:.0} -> indirect_calls {:.0} + direct {:.0} a frame ({:.1} draws a call, {:.0}% of \
+         held draws batched; held: mesh {:.0}, dispatch {:.0}, draw {:.0}, indexed {:.0}; direct: alone {:.0}, not \
+         uniform {:.0}, no signature or memory {:.0}); records {:.1} KB a frame; signatures made {} (refused {}); \
+         batches ended by: {}; order guard {}{}",
+        per(held),
+        per(calls),
+        per(direct),
+        if calls == 0 { 0.0 } else { b[B_IN_CALLS] as f64 / calls as f64 },
+        if held == 0 { 0.0 } else { 100.0 * b[B_IN_CALLS] as f64 / held as f64 },
+        per(b[0]),
+        per(b[1]),
+        per(b[2]),
+        per(b[3]),
+        per(b[B_ALONE]),
+        per(b[B_UNEVEN]),
+        per(b[B_NO_SIGNATURE]),
+        per(b[B_BYTES]) / 1024.0,
+        b[B_SIGNATURES],
+        b[B_SIGNATURES_FAILED],
+        if ends.is_empty() { "nothing" } else { ends.as_str() },
+        b[B_GUARD],
+        if BATCH_TRIPPED.load(Ordering::Relaxed) { " (tripped: batching off)" } else { "" },
+    );
+}
+
+/// What a [`Sent`] records into: a host list, or in tests the symbolic
+/// D3D12 list of the batch validator (`batch_model_tests`). Each method is
+/// one D3D12 command list call (or, for [`RootSink::execute_batch`], the
+/// signature, argument memory and `ExecuteIndirect` of one batch).
+trait RootSink {
+    /// The list's number ([`HostList::id`]).
+    fn sink_id(&self) -> u64;
+    /// [`HostList::inline_seq`].
+    fn inline_seq(&self) -> u64;
+    /// `Set{Graphics,Compute}Root32BitConstants(param, words.len(), words, offset)`.
+    ///
+    /// # Safety
+    /// An open list with the root signature of `param` set.
+    unsafe fn root_constants(&self, compute: bool, param: u32, words: &[u32], offset: u32);
+    /// A root view at address `value` (`kind` [`Arg::Srv`], [`Arg::RtasSrv`],
+    /// [`Arg::Cbv`] or [`Arg::Uav`]) or the descriptor table at handle
+    /// `value` ([`Arg::Table`]).
+    ///
+    /// # Safety
+    /// As [`Sent::set`].
+    unsafe fn root_argument(&self, compute: bool, param: u32, kind: Arg, value: u64);
+    /// The draw or dispatch `kind` with the first `kind.action_words()` of `args`.
+    ///
+    /// # Safety
+    /// An open list with everything the draw reads set.
+    unsafe fn action(&self, kind: crate::host::BatchKind, args: &[u32; 5]);
+    /// One `ExecuteIndirect` of `count` records of `stride` bytes under the
+    /// command signature of `args` and the action `kind`; `fill` writes the
+    /// records into the argument memory (exactly `stride * count` bytes).
+    /// False, with nothing recorded, when no signature or no argument
+    /// memory could be had.
+    ///
+    /// # Safety
+    /// An open list with the batch's pipeline, root signature and invariant
+    /// root arguments set.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn execute_batch(
+        &self,
+        root: Option<&ID3D12RootSignature>,
+        kind: crate::host::BatchKind,
+        args: &[crate::host::BatchArg],
+        stride: u32,
+        count: u32,
+        fill: &mut dyn FnMut(&mut [u8]),
+    ) -> bool;
+    /// [`HostList::note_gpu_work`].
+    fn gpu_work(&self);
+    /// A device-removed breadcrumb for what is about to be recorded
+    /// (`HostList::note_program`).
+    fn breadcrumb(&self, what: &dyn Fn() -> String);
+}
+
+impl RootSink for HostList {
+    #[inline]
+    fn sink_id(&self) -> u64 {
+        self.id()
+    }
+
+    #[inline]
+    fn inline_seq(&self) -> u64 {
+        HostList::inline_seq(self)
+    }
+
+    #[inline]
+    unsafe fn root_constants(&self, compute: bool, param: u32, words: &[u32], offset: u32) {
+        let (l, count) = (&self.list, words.len() as u32);
+        // SAFETY: the caller's.
+        unsafe {
+            if compute {
+                l.SetComputeRoot32BitConstants(param, count, words.as_ptr().cast(), offset);
+            } else {
+                l.SetGraphicsRoot32BitConstants(param, count, words.as_ptr().cast(), offset);
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn root_argument(&self, compute: bool, param: u32, kind: Arg, value: u64) {
+        let l = &self.list;
+        // SAFETY: the caller's.
+        unsafe {
+            match (kind, compute) {
+                (Arg::Srv | Arg::RtasSrv, false) => l.SetGraphicsRootShaderResourceView(param, value),
+                (Arg::Srv | Arg::RtasSrv, true) => l.SetComputeRootShaderResourceView(param, value),
+                (Arg::Cbv, false) => l.SetGraphicsRootConstantBufferView(param, value),
+                (Arg::Cbv, true) => l.SetComputeRootConstantBufferView(param, value),
+                (Arg::Uav, false) => l.SetGraphicsRootUnorderedAccessView(param, value),
+                (Arg::Uav, true) => l.SetComputeRootUnorderedAccessView(param, value),
+                (Arg::Table, false) => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
+                (Arg::Table, true) => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
+                (Arg::Constants, _) => unreachable!("constants use RootSink::root_constants"),
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn action(&self, kind: crate::host::BatchKind, a: &[u32; 5]) {
+        use crate::host::BatchKind;
+        // SAFETY: the caller's.
+        unsafe {
+            match kind {
+                BatchKind::DispatchMesh => self.list7.DispatchMesh(a[0], 1, 1),
+                BatchKind::Dispatch => self.list.Dispatch(a[0], a[1], a[2]),
+                BatchKind::Draw => self.list.DrawInstanced(a[0], a[1], a[2], a[3]),
+                BatchKind::DrawIndexed => self.list.DrawIndexedInstanced(a[0], a[1], a[2], a[3] as i32, a[4]),
+            }
+        }
+    }
+
+    unsafe fn execute_batch(
+        &self,
+        root: Option<&ID3D12RootSignature>,
+        kind: crate::host::BatchKind,
+        args: &[crate::host::BatchArg],
+        stride: u32,
+        count: u32,
+        fill: &mut dyn FnMut(&mut [u8]),
+    ) -> bool {
+        let Some(host) = crate::host::host() else { return false };
+        let Some(signature) = host.batch_signature(root, kind, args, stride) else { return false };
+        let bytes = u64::from(stride) * u64::from(count);
+        let Some((buffer, offset, _, data)) = self.scratch_view(bytes) else { return false };
+        // SAFETY: `data` is `bytes` of upload memory (256-byte aligned, so the
+        // offset is on 4 bytes) that the list holds until it is reset.
+        fill(unsafe { std::slice::from_raw_parts_mut(data, bytes as usize) });
+        self.keep(&signature);
+        // SAFETY: the caller's; the signature lives while the list holds it,
+        // the argument memory (in GENERIC_READ upload memory, which holds
+        // INDIRECT_ARGUMENT) until the list is reset, and the records end
+        // inside it.
+        unsafe { self.list.ExecuteIndirect(&signature, count, &*buffer, offset, None, 0) };
+        true
+    }
+
+    #[inline]
+    fn gpu_work(&self) {
+        self.note_gpu_work();
+    }
+
+    #[inline]
+    fn breadcrumb(&self, what: &dyn Fn() -> String) {
+        #[cfg(not(feature = "diagnostics"))]
+        self.note_program(what);
+        #[cfg(feature = "diagnostics")]
+        let _ = what;
+    }
+}
 
 /// Inline root arguments captured for one draw/dispatch before committing to a
 /// [`DrawBatch`].
@@ -2416,12 +2767,16 @@ struct BatchEntry {
     const_span_len: usize,
     desc_start: usize,
     desc_len: usize,
-    groups: [u32; 3],
+    /// The action's arguments, the first [`crate::host::BatchKind::action_words`]
+    /// of them: the group counts, or a draw's counts and starts (an indexed
+    /// draw's base vertex as its bits).
+    args: [u32; 5],
 }
 
-/// Consecutive same-PSO `DispatchMesh` or `Dispatch` calls buffered on one
-/// `HostList` so runs of >= 2 calls can be emitted as a single
-/// `ExecuteIndirect` with an adaptive minimal-delta command signature
+/// Consecutive same-pipeline draws of one kind (`DispatchMesh`, `Dispatch`,
+/// `DrawInstanced` or `DrawIndexedInstanced`) held on one `HostList`, so
+/// runs of two or more go out as one `ExecuteIndirect` whose command
+/// signature sets the root arguments that differ between them
 /// (`LARP_OPT_DRAW_BATCH`).
 #[derive(Default)]
 struct DrawBatch {
@@ -2430,6 +2785,10 @@ struct DrawBatch {
     compute: bool,
     pso: usize,
     root: Option<ID3D12RootSignature>,
+    /// The pipeline's name, with device-removed data on (breadcrumbs).
+    name: Option<std::sync::Arc<str>>,
+    /// [`HostList::inline_seq`] when the last draw joined: the order guard.
+    seq: u64,
     draws: Vec<BatchEntry>,
     const_spans: Vec<(u32, usize, usize)>,
     const_words: Vec<u32>,
@@ -2442,6 +2801,8 @@ impl DrawBatch {
         self.kind = None;
         self.pso = 0;
         self.root = None;
+        self.name = None;
+        self.seq = 0;
         self.draws.clear();
         self.const_spans.clear();
         self.const_words.clear();
@@ -2468,6 +2829,26 @@ fn minimal_const_diff(old: &[u32], new: &[u32]) -> Option<(usize, usize)> {
     Some((first, last))
 }
 
+/// The root arguments the host list has, by bind point (graphics, compute)
+/// and root parameter, as the binds sent them under the root signature set
+/// there ([`State::host_roots`]): a bind sends an argument only if it is
+/// another than the list has. A list keeps its root arguments from draw to
+/// draw while the root signature stays, and vkd3d-proton does not compare
+/// them: every set marks its parameter dirty, and the next draw sends the
+/// driver what is dirty (the constants, the tables' offsets, the root
+/// descriptors), equal or not.
+///
+/// Known from the root signature's set on ([`Sent::begin`]). Whatever else
+/// sets root arguments on the list, a pass of the layer's, sets its own
+/// root signature for them, after which the next bind sets the pipeline's
+/// again (`State::host_compute_lost`, `State::set_again`). A dword written
+/// alone into a block of constants leaves the block not known
+/// ([`Sent::forget`]), as does an `ExecuteIndirect` that set it
+/// ([`Sent::invalidate_after_indirect`]).
+///
+/// With `LARP_OPT_DRAW_BATCH`, a bind's root views and constants are
+/// staged ([`Sent::capturing`]) and the draw held in [`Sent::batch`]
+/// until something the held draws do not share comes ([`Why`]).
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
@@ -2505,6 +2886,12 @@ impl Sent {
         self.batch.list_id == list_id && self.batch.compute == compute && self.batch.pso == pso
     }
 
+    /// The kind of the draws held, if any are.
+    #[inline]
+    fn held_kind(&self) -> Option<crate::host::BatchKind> {
+        if self.batch.is_empty() { None } else { self.batch.kind }
+    }
+
     fn begin_capture(&mut self) {
         self.staged.clear();
         self.capturing = true;
@@ -2516,32 +2903,48 @@ impl Sent {
     }
 
     /// Commits the staged draw into the open batch (starting one if empty),
-    /// flushing first if the batch key differs or reaches [`BATCH_CAP`].
-    fn commit_staged(
+    /// sending the batch first if the draw cannot join it, and after if it
+    /// reaches [`BATCH_CAP`].
+    ///
+    /// The order guard: nothing of work or a barrier may have been recorded
+    /// on the list since the last held draw joined ([`DrawBatch::seq`]),
+    /// or it runs before the held draws. A trip sends the batch and turns
+    /// batching off ([`batch_guard_tripped`]).
+    #[allow(clippy::too_many_arguments)]
+    fn commit_staged<L: RootSink + ?Sized>(
         &mut self,
-        list: &HostList,
+        list: &L,
         kind: crate::host::BatchKind,
-        compute: bool,
         pso: usize,
-        root: &ID3D12RootSignature,
-        groups: [u32; 3],
+        root: Option<&ID3D12RootSignature>,
+        name: &std::sync::Arc<str>,
+        args: [u32; 5],
     ) {
         self.capturing = false;
-        let compatible = !self.batch.is_empty()
-            && self.batch.list_id == list.id()
-            && self.batch.kind == Some(kind)
-            && self.batch.compute == compute
-            && self.batch.pso == pso
-            && self.batch.draws.len() < BATCH_CAP;
-        if !compatible && !self.batch.is_empty() {
-            self.flush_batch(list);
+        let compute = kind.compute();
+        if !self.batch.is_empty() {
+            let list_moved = self.batch.list_id != list.sink_id();
+            let why = if list_moved || self.batch.seq != list.inline_seq() {
+                batch_guard_tripped(list_moved);
+                Some(Why::Guard)
+            } else if self.batch.kind != Some(kind) || self.batch.compute != compute {
+                Some(Why::Kind)
+            } else if self.batch.pso != pso {
+                Some(Why::Pipeline)
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                self.flush_batch(list, why);
+            }
         }
         if self.batch.is_empty() {
-            self.batch.list_id = list.id();
+            self.batch.list_id = list.sink_id();
             self.batch.kind = Some(kind);
             self.batch.compute = compute;
             self.batch.pso = pso;
-            self.batch.root = Some(root.clone());
+            self.batch.root = root.cloned();
+            self.batch.name = crate::host::dred_on().then(|| name.clone());
         }
         let const_span_start = self.batch.const_spans.len();
         let word_base = self.batch.const_words.len();
@@ -2556,11 +2959,13 @@ impl Sent {
             const_span_len: self.staged.const_spans.len(),
             desc_start,
             desc_len: self.staged.descs.len(),
-            groups,
+            args,
         });
+        self.batch.seq = list.inline_seq();
         self.staged.clear();
+        batch_add(kind_index(kind), 1);
         if self.batch.draws.len() >= BATCH_CAP {
-            self.flush_batch(list);
+            self.flush_batch(list, Why::Cap);
         }
     }
 
@@ -2585,13 +2990,15 @@ impl Sent {
     }
 
     /// Sets the view at address `value`, or the table at handle `value`, at
-    /// root parameter `param`, unless the list has it there.
+    /// root parameter `param`, unless the list has it there. While a draw
+    /// batch captures, views are staged; a table or a structure, which no
+    /// indirect argument sets, sends the held draws first when it changes.
     ///
     /// # Safety
     /// An open list with the root signature of `param` set; the address is
     /// in memory that lives until the list has run, the handle in the bound
     /// heap.
-    unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
+    unsafe fn set<L: RootSink + ?Sized>(&mut self, list: &L, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
         let table = kind == Arg::Table;
         let flush_only = matches!(kind, Arg::Table | Arg::RtasSrv);
@@ -2605,26 +3012,13 @@ impl Sent {
             return;
         }
         if flush_only && !self.batch.is_empty() {
-            self.flush_batch(list);
+            self.flush_batch(list, if table { Why::Table } else { Why::Structure });
         }
         let had = self.at(compute, param);
         (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
-        let l = &list.list;
         // SAFETY: the caller's.
-        unsafe {
-            match (kind, compute) {
-                (Arg::Srv | Arg::RtasSrv, false) => l.SetGraphicsRootShaderResourceView(param, value),
-                (Arg::Srv | Arg::RtasSrv, true) => l.SetComputeRootShaderResourceView(param, value),
-                (Arg::Cbv, false) => l.SetGraphicsRootConstantBufferView(param, value),
-                (Arg::Cbv, true) => l.SetComputeRootConstantBufferView(param, value),
-                (Arg::Uav, false) => l.SetGraphicsRootUnorderedAccessView(param, value),
-                (Arg::Uav, true) => l.SetComputeRootUnorderedAccessView(param, value),
-                (Arg::Table, false) => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
-                (Arg::Table, true) => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
-                (Arg::Constants, _) => unreachable!("constants use Sent::constants"),
-            }
-        }
+        unsafe { list.root_argument(compute, param, kind, value) };
     }
 
     /// Update the same per-list state used by begin and forget, returning
@@ -2654,7 +3048,7 @@ impl Sent {
     /// # Safety
     /// An open list with the root signature of `param` set; `values` covers
     /// the parameter.
-    unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
+    unsafe fn constants<L: RootSink + ?Sized>(&mut self, list: &L, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
         if self.capturing {
             let start = self.staged.const_words.len();
@@ -2669,111 +3063,92 @@ impl Sent {
         }
         let changed = &values[range.clone()];
         add(N::RootConstants, 1);
-        let (l, count, offset) = (&list.list, changed.len() as u32, range.start as u32);
         // SAFETY: the caller covers the parameter. Words outside the span are
         // already set on this list for this signature and bind point.
-        unsafe {
-            if compute {
-                l.SetComputeRoot32BitConstants(param, count, changed.as_ptr().cast(), offset);
-            } else {
-                l.SetGraphicsRoot32BitConstants(param, count, changed.as_ptr().cast(), offset);
-            }
-        }
+        unsafe { list.root_constants(compute, param, changed, range.start as u32) };
     }
 
-    /// Flushes any buffered consecutive same-PSO `DispatchMesh` / `Dispatch`
-    /// calls onto `list`: direct emission for singletons (`len == 1`), or an
-    /// adaptive minimal-delta `ExecuteIndirect` for runs of `len >= 2`.
-    fn flush_batch(&mut self, list: &HostList) {
+    /// Sends the held draws onto `list` (`why`: what the next one could not
+    /// share with them): one `ExecuteIndirect` for a run of two or more
+    /// whose staged arguments line up ([`plan_batch`]), else one by one as
+    /// they would have been recorded.
+    fn flush_batch<L: RootSink + ?Sized>(&mut self, list: &L, why: Why) {
         if self.batch.draws.is_empty() {
             return;
         }
-        let was_capturing = self.capturing;
-        self.capturing = false;
+        BATCH_WHY[why as usize].fetch_add(1, Ordering::Relaxed);
+        let was_capturing = std::mem::replace(&mut self.capturing, false);
         let batch = std::mem::take(&mut self.batch);
-        let Some(kind) = batch.kind else {
-            self.capturing = was_capturing;
-            return;
-        };
-        let compute = batch.compute;
-        let n = batch.draws.len();
-
-        let emit_direct = |sent: &mut Sent, batch: &DrawBatch| {
-            for draw in &batch.draws {
-                for &(param, start, len) in &batch.const_spans[draw.const_span_start..draw.const_span_start + draw.const_span_len] {
-                    // SAFETY: list/root signature active for this batch.
-                    unsafe { sent.constants(list, compute, param, &batch.const_words[start..start + len]) };
-                }
-                for &(param, arg_kind, gpu) in &batch.descs[draw.desc_start..draw.desc_start + draw.desc_len] {
-                    // SAFETY: list/root signature active for this batch.
-                    unsafe { sent.set(list, compute, param, arg_kind, gpu) };
-                }
-                // SAFETY: an open list with pipeline, root signature, and root args set.
-                unsafe {
-                    match kind {
-                        crate::host::BatchKind::DispatchMesh => list.list7.DispatchMesh(draw.groups[0], 1, 1),
-                        crate::host::BatchKind::Dispatch => list.list.Dispatch(draw.groups[0], draw.groups[1], draw.groups[2]),
-                    }
-                }
-            }
-            list.note_gpu_work();
-        };
-
-        if n == 1 {
-            emit_direct(self, &batch);
-            self.batch = batch;
-            self.batch.clear();
-            self.capturing = was_capturing;
-            return;
+        if let Some(kind) = batch.kind {
+            self.send_batch(list, &batch, kind);
         }
-
-        let mut indirect_ok = false;
-        if let Some(plan) = plan_batch(&batch)
-            && let (Some(root), Some(host)) = (batch.root.as_ref(), crate::host::host())
-        {
-            let total_bytes = u64::from(plan.stride) * (n as u64);
-            if let Some(sig) = host.batch_signature(root, kind, &plan.args, plan.stride)
-                && let Some((buf, offset, _, dst_ptr)) = list.scratch_view(total_bytes)
-            {
-                // Emit invariant root views & constants (plus initializers for partial
-                // constant subranges) only after signature and scratch allocation succeed.
-                for &(param, arg_kind, gpu0) in &plan.inv_descs {
-                    // SAFETY: list/root signature active for this batch.
-                    unsafe { self.set(list, compute, param, arg_kind, gpu0) };
-                }
-                for &(param, start0, len0) in &plan.inv_consts {
-                    // SAFETY: list/root signature active for this batch.
-                    unsafe { self.constants(list, compute, param, &batch.const_words[start0..start0 + len0]) };
-                }
-                for &(param, start0, len0) in &plan.prefix_consts {
-                    // SAFETY: list/root signature active for this batch.
-                    unsafe { self.constants(list, compute, param, &batch.const_words[start0..start0 + len0]) };
-                }
-                // SAFETY: `dst_ptr` points to `total_bytes` of mapped write-combined scratch memory.
-                let out = unsafe { std::slice::from_raw_parts_mut(dst_ptr, total_bytes as usize) };
-                pack_batch_records(&batch, &plan, kind, out);
-                list.keep(&sig);
-                // SAFETY: open list, live signature & scratch upload buffer in GENERIC_READ state.
-                unsafe {
-                    list.list.ExecuteIndirect(&sig, n as u32, &*buf, offset, None, 0);
-                }
-                list.note_gpu_work();
-                // Per D3D12 spec (IndirectDrawing "State leakage"), ExecuteIndirect resets
-                // every root constant it modifies to 0 and every root CBV/SRV/UAV it modifies
-                // to NULL. Forget every varying parameter so subsequent draws never elide a
-                // root bind against stale state; untouched invariant parameters stay valid.
-                self.invalidate_after_indirect(compute, &plan);
-                indirect_ok = true;
-            }
-        }
-
-        if !indirect_ok {
-            emit_direct(self, &batch);
-        }
-
         self.batch = batch;
         self.batch.clear();
         self.capturing = was_capturing;
+    }
+
+    fn send_batch<L: RootSink + ?Sized>(&mut self, list: &L, batch: &DrawBatch, kind: crate::host::BatchKind) {
+        let compute = batch.compute;
+        let n = batch.draws.len();
+        if n < 2 {
+            batch_add(B_ALONE, n as u64);
+            self.send_direct(list, batch, kind);
+            return;
+        }
+        let Some(plan) = plan_batch(batch, kind) else {
+            batch_add(B_UNEVEN, n as u64);
+            self.send_direct(list, batch, kind);
+            return;
+        };
+        // What the draws share, set as a direct draw would, before the
+        // `ExecuteIndirect` that reads it.
+        for &(param, arg, value) in &plan.inv_descs {
+            // SAFETY: the batch's root signature is set at its bind point.
+            unsafe { self.set(list, compute, param, arg, value) };
+        }
+        for &(param, start, len) in &plan.inv_consts {
+            // SAFETY: as above; the words cover the parameter.
+            unsafe { self.constants(list, compute, param, &batch.const_words[start..start + len]) };
+        }
+        list.breadcrumb(&|| format!("{n} x {} {} (ExecuteIndirect)", kind_name(kind), batch.name.as_deref().unwrap_or("")));
+        let mut fill = |out: &mut [u8]| pack_batch_records(batch, &plan, kind, out);
+        // SAFETY: the batch's pipeline and root signature are set (the
+        // binds that held its draws found them set, and anything that
+        // changes them sends the batch first), and its invariant arguments
+        // just above.
+        let sent = unsafe { list.execute_batch(batch.root.as_ref(), kind, &plan.args, plan.stride, n as u32, &mut fill) };
+        if !sent {
+            batch_add(B_NO_SIGNATURE, n as u64);
+            self.send_direct(list, batch, kind);
+            return;
+        }
+        list.gpu_work();
+        // D3D12 "State leakage": after the call every root constant the
+        // signature set is 0 and every root view it set is null.
+        self.invalidate_after_indirect(compute, &plan);
+        batch_add(B_CALLS, 1);
+        batch_add(B_IN_CALLS, n as u64);
+        batch_add(B_BYTES, u64::from(plan.stride) * n as u64);
+    }
+
+    /// The held draws one by one, each with its staged arguments, as an
+    /// unbatched bind and draw would have recorded them.
+    fn send_direct<L: RootSink + ?Sized>(&mut self, list: &L, batch: &DrawBatch, kind: crate::host::BatchKind) {
+        let compute = batch.compute;
+        for draw in &batch.draws {
+            list.breadcrumb(&|| format!("{} {}", kind_name(kind), batch.name.as_deref().unwrap_or("")));
+            for &(param, start, len) in &batch.const_spans[draw.const_span_start..draw.const_span_start + draw.const_span_len] {
+                // SAFETY: the batch's root signature is set at its bind point.
+                unsafe { self.constants(list, compute, param, &batch.const_words[start..start + len]) };
+            }
+            for &(param, arg, value) in &batch.descs[draw.desc_start..draw.desc_start + draw.desc_len] {
+                // SAFETY: as above.
+                unsafe { self.set(list, compute, param, arg, value) };
+            }
+            // SAFETY: everything the draw reads is set.
+            unsafe { list.action(kind, &draw.args) };
+        }
+        list.gpu_work();
     }
 
     /// Invalidates cached root-argument tracking for every root parameter
@@ -2786,19 +3161,22 @@ impl Sent {
     }
 }
 
-/// One root argument that varies across draws in a [`DrawBatch`].
+/// One root argument that varies across draws in a [`DrawBatch`]: set by
+/// every record of the batch's `ExecuteIndirect`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VaryingArg {
+    /// A root view: its [`DrawBatch::descs`] index in each draw's run.
     Desc {
         param: u32,
         di: usize,
         arg: crate::host::BatchArg,
     },
+    /// A block of root constants, all of it: its [`DrawBatch::const_spans`]
+    /// index in each draw's run, and its length.
     Const {
         param: u32,
         ci: usize,
-        lo: usize,
-        count: usize,
+        len: usize,
         arg: crate::host::BatchArg,
     },
 }
@@ -2822,24 +3200,36 @@ impl VaryingArg {
     fn byte_len(&self) -> u32 {
         match *self {
             VaryingArg::Desc { .. } => 8,
-            VaryingArg::Const { count, .. } => (count as u32) * 4,
+            VaryingArg::Const { len, .. } => (len as u32) * 4,
         }
     }
 }
 
-/// D3D12-spec-compliant `ExecuteIndirect` plan for a [`DrawBatch`]: varying root
-/// arguments are strictly sorted by ascending `RootParameterIndex` and tightly
-/// packed in the indirect argument buffer.
+/// D3D12-spec-compliant `ExecuteIndirect` plan for a [`DrawBatch`].
+///
+/// The varying root arguments go into the command signature in strictly
+/// ascending `RootParameterIndex` (each parameter once), tightly packed in
+/// that order in each record, the action's arguments last. A varying block
+/// of constants is set whole (`DestOffsetIn32BitValues` 0, every dword):
+/// the signature then depends only on which parameters vary, not on which
+/// words did in this batch, so a pipeline's batches share one signature.
 struct BatchPlan {
+    /// Root views every draw has the same, set directly before the call.
     inv_descs: Vec<(u32, Arg, u64)>,
+    /// Blocks of constants every draw has the same: `(param, start, len)`
+    /// in [`DrawBatch::const_words`].
     inv_consts: Vec<(u32, usize, usize)>,
-    prefix_consts: Vec<(u32, usize, usize)>,
     varying: Vec<VaryingArg>,
     args: Vec<crate::host::BatchArg>,
     stride: u32,
 }
 
-fn plan_batch(batch: &DrawBatch) -> Option<BatchPlan> {
+/// The [`BatchPlan`] of `batch`, or `None` to send its draws one by one:
+/// fewer than two draws, draws that staged different parameters, a
+/// parameter staged twice or at 64 or above, or a varying root view at an
+/// address the indirect argument rules refuse (a CBV off 256 bytes, an SRV
+/// or UAV off 4).
+fn plan_batch(batch: &DrawBatch, kind: crate::host::BatchKind) -> Option<BatchPlan> {
     if batch.draws.len() < 2 {
         return None;
     }
@@ -2847,13 +3237,7 @@ fn plan_batch(batch: &DrawBatch) -> Option<BatchPlan> {
     let cs0 = &batch.const_spans[d0.const_span_start..d0.const_span_start + d0.const_span_len];
     let ds0 = &batch.descs[d0.desc_start..d0.desc_start + d0.desc_len];
     let mut seen = 0u64;
-    for &(p, _, _) in cs0 {
-        if p >= 64 || (seen & (1u64 << p)) != 0 {
-            return None;
-        }
-        seen |= 1u64 << p;
-    }
-    for &(p, _, _) in ds0 {
+    for p in cs0.iter().map(|c| c.0).chain(ds0.iter().map(|d| d.0)) {
         if p >= 64 || (seen & (1u64 << p)) != 0 {
             return None;
         }
@@ -2874,114 +3258,86 @@ fn plan_batch(batch: &DrawBatch) -> Option<BatchPlan> {
 
     let mut inv_descs = Vec::new();
     let mut inv_consts = Vec::new();
-    let mut prefix_consts = Vec::new();
     let mut varying = Vec::new();
 
     for (di, &(param, arg_kind, gpu0)) in ds0.iter().enumerate() {
-        let varies = batch.draws[1..]
-            .iter()
-            .any(|d| batch.descs[d.desc_start + di].2 != gpu0);
-        if varies {
-            let arg = match arg_kind {
-                Arg::Cbv => crate::host::BatchArg::Cbv { param },
-                Arg::Srv => crate::host::BatchArg::Srv { param },
-                Arg::Uav => crate::host::BatchArg::Uav { param },
-                _ => return None,
-            };
-            varying.push(VaryingArg::Desc { param, di, arg });
-        } else {
+        let varies = batch.draws[1..].iter().any(|d| batch.descs[d.desc_start + di].2 != gpu0);
+        if !varies {
             inv_descs.push((param, arg_kind, gpu0));
+            continue;
         }
+        let (arg, align) = match arg_kind {
+            Arg::Cbv => (crate::host::BatchArg::Cbv { param }, 256),
+            Arg::Srv => (crate::host::BatchArg::Srv { param }, 4),
+            Arg::Uav => (crate::host::BatchArg::Uav { param }, 4),
+            _ => return None,
+        };
+        if batch.draws.iter().any(|d| batch.descs[d.desc_start + di].2 % align != 0) {
+            return None;
+        }
+        varying.push(VaryingArg::Desc { param, di, arg });
     }
 
     for (ci, &(param, start0, len0)) in cs0.iter().enumerate() {
         let w0 = &batch.const_words[start0..start0 + len0];
-        let mut lo = len0;
-        let mut hi = 0usize;
-        for d in &batch.draws[1..] {
+        let varies = batch.draws[1..].iter().any(|d| {
             let (_, s, l) = batch.const_spans[d.const_span_start + ci];
-            let w = &batch.const_words[s..s + l];
-            if let Some((f, r)) = minimal_const_diff(w0, w) {
-                lo = lo.min(f);
-                hi = hi.max(r);
-            }
-        }
-        if lo > hi {
+            minimal_const_diff(w0, &batch.const_words[s..s + l]).is_some()
+        });
+        if !varies {
             inv_consts.push((param, start0, len0));
-        } else {
-            if lo > 0 || hi + 1 < len0 {
-                prefix_consts.push((param, start0, len0));
-            }
-            let count = hi - lo + 1;
-            let arg = crate::host::BatchArg::Constant {
-                param,
-                dest_offset: lo as u32,
-                count: count as u32,
-            };
-            varying.push(VaryingArg::Const { param, ci, lo, count, arg });
+            continue;
         }
+        let arg = crate::host::BatchArg::Constant {
+            param,
+            dest_offset: 0,
+            count: len0 as u32,
+        };
+        varying.push(VaryingArg::Const { param, ci, len: len0, arg });
     }
 
     // D3D12 CreateCommandSignature validation requires root-parameter entries to
     // appear in strictly ascending RootParameterIndex order.
     varying.sort_unstable_by_key(VaryingArg::param);
 
-    let mut args = Vec::with_capacity(varying.len());
-    let mut byte_len: u32 = 0;
-    for v in &varying {
-        args.push(v.batch_arg());
-        byte_len += v.byte_len();
-    }
-    // Trailing action argument: D3D12_DISPATCH_MESH_ARGUMENTS or D3D12_DISPATCH_ARGUMENTS (12 B).
-    byte_len += 12;
-
+    let args = varying.iter().map(VaryingArg::batch_arg).collect();
+    let stride = varying.iter().map(VaryingArg::byte_len).sum::<u32>() + 4 * kind.action_words() as u32;
     Some(BatchPlan {
         inv_descs,
         inv_consts,
-        prefix_consts,
         varying,
         args,
-        stride: byte_len,
+        stride,
     })
 }
 
 /// Packs all draws of `batch` into tightly-packed D3D12 indirect argument records
-/// matching the exact sorted order of `plan.varying` followed by `[gx, gy, gz]`.
-fn pack_batch_records(
-    batch: &DrawBatch,
-    plan: &BatchPlan,
-    kind: crate::host::BatchKind,
-    out: &mut [u8],
-) {
+/// matching the exact sorted order of `plan.varying` followed by the action's
+/// arguments. `out` is exactly `plan.stride` bytes per draw.
+fn pack_batch_records(batch: &DrawBatch, plan: &BatchPlan, kind: crate::host::BatchKind, out: &mut [u8]) {
     let stride = plan.stride as usize;
-    debug_assert_eq!(out.len(), batch.draws.len() * stride);
-    for (draw_idx, draw) in batch.draws.iter().enumerate() {
-        let mut at = draw_idx * stride;
+    assert_eq!(out.len(), batch.draws.len() * stride, "indirect records: argument memory of another size");
+    for (record, draw) in out.chunks_exact_mut(stride).zip(&batch.draws) {
+        let mut at = 0;
+        let mut put = |bytes: &[u8]| {
+            record[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        };
         for &v in &plan.varying {
             match v {
-                VaryingArg::Desc { di, .. } => {
-                    let gpu = batch.descs[draw.desc_start + di].2;
-                    out[at..at + 8].copy_from_slice(&gpu.to_ne_bytes());
-                    at += 8;
-                }
-                VaryingArg::Const { ci, lo, count, .. } => {
+                VaryingArg::Desc { di, .. } => put(&batch.descs[draw.desc_start + di].2.to_ne_bytes()),
+                VaryingArg::Const { ci, len, .. } => {
                     let (_, s, _) = batch.const_spans[draw.const_span_start + ci];
-                    for &w in &batch.const_words[s + lo..s + lo + count] {
-                        out[at..at + 4].copy_from_slice(&w.to_ne_bytes());
-                        at += 4;
+                    for &w in &batch.const_words[s..s + len] {
+                        put(&w.to_ne_bytes());
                     }
                 }
             }
         }
-        let g = match kind {
-            crate::host::BatchKind::DispatchMesh => [draw.groups[0], 1, 1],
-            crate::host::BatchKind::Dispatch => draw.groups,
-        };
-        for w in g {
-            out[at..at + 4].copy_from_slice(&w.to_ne_bytes());
-            at += 4;
+        for &w in &draw.args[..kind.action_words()] {
+            put(&w.to_ne_bytes());
         }
-        debug_assert_eq!(at, (draw_idx + 1) * stride);
+        debug_assert_eq!(at, stride);
     }
 }
 
@@ -3197,12 +3553,22 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
-    /// Flushes any buffered consecutive `DispatchMesh`/`Dispatch` batch onto `list`.
+    /// Sends the held draw batch, if any, onto `list` (`why`: what comes
+    /// that the held draws must run before).
     #[inline]
-    pub(crate) fn flush_batch(&mut self, list: &HostList) {
+    pub(crate) fn flush_batch(&mut self, list: &HostList, why: Why) {
         if self.sent.has_batch() {
-            self.sent.flush_batch(list);
+            self.sent.flush_batch(list, why);
         }
+    }
+
+    /// Before work that is not the title's is recorded on `list` in the
+    /// middle of its recording (an upscaler's or sharpener's evaluation, the
+    /// layer's ray-tracing builds and copies): the held draws go first, while
+    /// the list still has their pipeline, root signature and heaps set.
+    #[inline]
+    pub(crate) fn before_foreign(&mut self, list: &HostList, why: Why) {
+        self.flush_batch(list, why);
     }
 
     /// Invalidates cached VRS rate-image binding when a barrier, compute
@@ -3215,7 +3581,7 @@ impl State {
     /// Flushes buffered draws and COM holds into `list` before `list` is
     /// checked for `untouched()` or closed.
     pub(crate) fn flush_kept(&mut self, list: &HostList) {
-        self.flush_batch(list);
+        self.flush_batch(list, Why::Close);
         if self.kept_list == list.id() && !self.kept_unk.is_empty() {
             list.keep_batch(&mut self.kept_unk);
         }
@@ -3443,7 +3809,7 @@ impl State {
 
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         if self.cache_topology(topology) {
-            self.flush_batch(list);
+            self.flush_batch(list, Why::FixedState);
             emit_topology(list, topology);
         }
     }
@@ -3741,7 +4107,7 @@ impl State {
                 return;
             }
         }
-        self.flush_batch(list);
+        self.flush_batch(list, Why::Targets);
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -3866,7 +4232,7 @@ impl State {
 
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         if self.cache_viewports(viewports) {
-            self.flush_batch(list);
+            self.flush_batch(list, Why::FixedState);
             crate::draw::viewports(list, viewports);
         }
     }
@@ -3882,7 +4248,7 @@ impl State {
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
         if self.cache_scissors(rects) {
-            self.flush_batch(list);
+            self.flush_batch(list, Why::FixedState);
             crate::draw::scissors(list, rects);
         }
     }
@@ -3899,7 +4265,7 @@ impl State {
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         if self.cache_blend_factor(factor) {
-            self.flush_batch(list);
+            self.flush_batch(list, Why::FixedState);
             crate::draw::blend_factor(list, factor);
         }
     }
@@ -3914,7 +4280,7 @@ impl State {
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
         if self.cache_stencil_ref(reference) {
-            self.flush_batch(list);
+            self.flush_batch(list, Why::FixedState);
             crate::draw::stencil_ref(list, reference);
         }
     }
@@ -3931,7 +4297,7 @@ impl State {
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         if self.cache_depth_bounds(min, max) {
-            self.flush_batch(list);
+            self.flush_batch(list, Why::FixedState);
             crate::draw::depth_bounds(list, min, max);
         }
     }
@@ -3948,7 +4314,7 @@ impl State {
         {
             return;
         }
-        self.flush_batch(list);
+        self.flush_batch(list, Why::ShadingRate);
         self.vrs_rate = next;
         self.vrs_rate_bound_list = list.id();
         crate::vrs::set_shading_rate(list, base_rate, combiners);
@@ -3966,7 +4332,7 @@ impl State {
         {
             return;
         }
-        self.flush_batch(list);
+        self.flush_batch(list, Why::ShadingRate);
         self.vrs_image = Some(addr);
         self.apply_shading_rate_image(list, addr);
         self.vrs_image_bound_list = list.id();
@@ -4028,7 +4394,13 @@ impl State {
         // barrier before it holds nothing for a title barrier after it
         // (`HostList::filter_redundant_globals`).
         list.note_gpu_work();
-        self.flush_batch(list);
+        if self.sent.has_batch() {
+            // Held draws behind foreign work: its caller did not send them
+            // first ([`State::before_foreign`]); they run after it, with what
+            // it left set.
+            batch_guard_tripped(false);
+            self.flush_batch(list, Why::Guard);
+        }
         self.set_again(list);
     }
 
@@ -4370,7 +4742,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         INPUT_SETS[usize::from(vertex_stands && index_stands)].fetch_add(1, Ordering::Relaxed);
         if ((!vertex_stands && slots != 0) || !index_stands) && self.sent.has_batch() {
-            self.flush_batch(list);
+            self.flush_batch(list, Why::Input);
         }
         if !vertex_stands {
             self.input_vertex = None;
@@ -4511,16 +4883,27 @@ impl State {
         // (`HostList::twin_out`) left the list with state of its own.
         let root = p.root.as_raw() as usize;
         let pso = p.pso.as_raw() as usize;
-        if self.sent.has_batch()
-            && (list.pass_state_left()
-                || !self.sent.batch_matches(list.id(), compute, pso)
-                || self.host_heaps != self.heaps
-                || self.host_roots[usize::from(compute)] != root
-                || self.host_pipeline != pso)
-        {
-            self.flush_batch(list);
+        // (Taken once: asking again answers false.)
+        let pass_left = list.pass_state_left();
+        if self.sent.has_batch() {
+            let why = if pass_left {
+                Some(Why::Layer)
+            } else if !self.sent.batch_matches(list.id(), compute, pso) {
+                Some(if self.sent.batch.compute != compute { Why::Kind } else { Why::Pipeline })
+            } else if self.host_heaps != self.heaps {
+                Some(Why::Heaps)
+            } else if self.host_roots[usize::from(compute)] != root {
+                Some(Why::RootSignature)
+            } else if self.host_pipeline != pso {
+                Some(Why::Pipeline)
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                self.flush_batch(list, why);
+            }
         }
-        if list.pass_state_left() {
+        if pass_left {
             self.set_again(list);
         }
         crate::cardzones::draw(list, p, compute, self.targets_key, || self.targets_name());
@@ -5521,11 +5904,11 @@ impl State {
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         let split_large = matches!(p.group_base, Some(_) if x > crate::indirect::PART);
-        let can_batch = !cfg!(feature = "diagnostics")
-            && crate::perf_flags::opt_draw_batch()
-            && !split_large
-            && !list.queries().open();
+        let can_batch = batching() && !split_large && !list.queries().open();
         if can_batch {
+            if self.sent.held_kind().is_some_and(|k| k != crate::host::BatchKind::Dispatch) {
+                self.flush_batch(list, Why::Kind);
+            }
             self.sent.begin_capture();
             if !self.bind(list, p, true) {
                 self.sent.abort_capture();
@@ -5533,21 +5916,19 @@ impl State {
                 return;
             }
             self.observe_rr_dispatch(p);
-            #[cfg(not(feature = "diagnostics"))]
-            list.note_program(|| format!("dispatch {}", p.name));
             self.sent.commit_staged(
                 list,
                 crate::host::BatchKind::Dispatch,
-                true,
                 p.pso.as_raw() as usize,
-                &p.root,
-                [x, y, z],
+                Some(&p.root),
+                &p.name,
+                [x, y, z, 0, 0],
             );
             self.invalidate_vrs_image();
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.flush_batch(list);
+        self.flush_batch(list, Why::Unbatched);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -6372,6 +6753,58 @@ impl State {
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
+    /// With draw batching (`LARP_OPT_DRAW_BATCH`): checks and binds a mesh
+    /// dispatch or a draw as [`State::prepare_for`] does, its root views and
+    /// constants staged, and holds it in the list's draw batch
+    /// ([`Sent::commit_staged`]). [`Held::Direct`], with nothing done, for
+    /// a draw that does not join batches: rectangles (expanded here or drawn
+    /// by their geometry stage), the interface passes (`crate::hudless`,
+    /// `crate::hud_layout`), and one triangle while the native output's
+    /// frontend viewport may stand in for the title's
+    /// ([`State::native_frontend_viewport`]).
+    fn hold_graphics(&mut self, list: &HostList, kind: crate::host::BatchKind, args: [u32; 5]) -> Held {
+        use crate::host::BatchKind;
+        let mesh = kind == BatchKind::DispatchMesh;
+        if !mesh
+            && (self.topology == RECTANGLES
+                || crate::hudless::wanted()
+                || crate::hud_layout::active()
+                || (kind == BatchKind::Draw && args[0] == 3 && args[1] == 1 && larp_core::NATIVE_OUTPUT.get().is_some()))
+        {
+            return Held::Direct;
+        }
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            return Held::Dropped;
+        }
+        self.quad_variant_ahead();
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return Held::Dropped;
+        };
+        if self.is_masked_out(&p) {
+            return Held::MaskedOut;
+        }
+        if p.compute || p.mesh != mesh {
+            once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
+            return Held::Dropped;
+        }
+        if p.rects {
+            return Held::Direct;
+        }
+        let p = self.quad_pipeline(p);
+        if self.sent.held_kind().is_some_and(|k| k != kind) {
+            self.flush_batch(list, Why::Kind);
+        }
+        self.sent.begin_capture();
+        if !self.bind(list, &p, false) || !self.input_buffers(list, p.slots, kind == BatchKind::DrawIndexed) {
+            self.sent.abort_capture();
+            return Held::Dropped;
+        }
+        self.targets_used(list);
+        self.sent.commit_staged(list, kind, p.pso.as_raw() as usize, Some(&p.root), &p.name, args);
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        Held::Held
+    }
+
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         if self.masked_out() {
             return;
@@ -6387,49 +6820,17 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let can_batch = !cfg!(feature = "diagnostics")
-            && crate::perf_flags::opt_draw_batch()
-            && !list.queries().open();
-        if can_batch {
-            if crate::pipeline::is_skipped(self.pipeline as This) {
-                DROPPED.fetch_add(1, Ordering::Relaxed);
-                return;
+        if batching() && !list.queries().open() {
+            match self.hold_graphics(list, crate::host::BatchKind::DispatchMesh, [x, 1, 1, 0, 0]) {
+                Held::Held | Held::MaskedOut => return,
+                Held::Dropped => {
+                    DROPPED.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Held::Direct => {}
             }
-            self.quad_variant_ahead();
-            let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-                DROPPED.fetch_add(1, Ordering::Relaxed);
-                return;
-            };
-            if self.is_masked_out(&p) {
-                return;
-            }
-            if p.compute || !p.mesh {
-                once!(true, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
-                DROPPED.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            let p = self.quad_pipeline(p);
-            self.sent.begin_capture();
-            if !self.bind(list, &p, false) || !self.input_buffers(list, p.slots, false) {
-                self.sent.abort_capture();
-                DROPPED.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            self.targets_used(list);
-            #[cfg(not(feature = "diagnostics"))]
-            list.note_program(|| self.program_text("mesh"));
-            self.sent.commit_staged(
-                list,
-                crate::host::BatchKind::DispatchMesh,
-                false,
-                p.pso.as_raw() as usize,
-                &p.root,
-                [x, 1, 1],
-            );
-            DRAWN.fetch_add(1, Ordering::Relaxed);
-            return;
         }
-        self.flush_batch(list);
+        self.flush_batch(list, Why::Unbatched);
         let prepared = self.prepare_for(list, false, true);
         if prepared == Prepare::MaskedOut {
             return;
@@ -8393,7 +8794,17 @@ impl State {
         if self.masked_out() {
             return;
         }
-        self.flush_batch(list);
+        if batching() && crate::perf_flags::opt_draw_batch_draws() && !list.queries().open() {
+            match self.hold_graphics(list, crate::host::BatchKind::Draw, [vertices, instances, first, first_instance, 0]) {
+                Held::Held | Held::MaskedOut => return,
+                Held::Dropped => {
+                    DROPPED.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Held::Direct => {}
+            }
+        }
+        self.flush_batch(list, Why::Unbatched);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let prepared = self.prepare(list, false);
@@ -8716,7 +9127,18 @@ impl State {
         if self.masked_out() {
             return;
         }
-        self.flush_batch(list);
+        if batching() && crate::perf_flags::opt_draw_batch_draws() && !list.queries().open() {
+            let args = [indices, instances, first, base as u32, first_instance];
+            match self.hold_graphics(list, crate::host::BatchKind::DrawIndexed, args) {
+                Held::Held | Held::MaskedOut => return,
+                Held::Dropped => {
+                    DROPPED.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Held::Direct => {}
+            }
+        }
+        self.flush_batch(list, Why::Unbatched);
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         let prepared = self.prepare(list, true);
@@ -8803,7 +9225,7 @@ impl State {
         if kind != DISPATCH && self.masked_out() {
             return Prepare::MaskedOut;
         }
-        self.flush_batch(list);
+        self.flush_batch(list, Why::Indirect);
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
@@ -10292,6 +10714,9 @@ mod table_slab_tests {
 }
 
 #[cfg(test)]
+mod batch_model_tests;
+
+#[cfg(test)]
 mod fork_state_tests {
     #[test]
     fn keep_batch_state_tracking_dedups_and_resets_cleanly() {
@@ -10376,7 +10801,7 @@ mod fork_state_tests {
             const_span_len: 3,
             desc_start: 0,
             desc_len: 3,
-            groups: [12, 1, 1],
+            args: [12, 1, 1, 0, 0],
         });
 
         // Draw 1: param 0 varies at dword 1 only; param 4 varies at dwords 0..2; params 1 & 5 vary.
@@ -10393,14 +10818,14 @@ mod fork_state_tests {
             const_span_len: 3,
             desc_start: 3,
             desc_len: 3,
-            groups: [34, 1, 1],
+            args: [34, 1, 1, 0, 0],
         });
 
-        let plan = plan_batch(&batch).expect("valid uniform batch");
+        let plan = plan_batch(&batch, BatchKind::DispatchMesh).expect("valid uniform batch");
         assert_eq!(
             plan.args,
             vec![
-                BatchArg::Constant { param: 0, dest_offset: 1, count: 1 },
+                BatchArg::Constant { param: 0, dest_offset: 0, count: 4 },
                 BatchArg::Srv { param: 1 },
                 BatchArg::Constant { param: 4, dest_offset: 0, count: 2 },
                 BatchArg::Cbv { param: 5 },
@@ -10409,8 +10834,9 @@ mod fork_state_tests {
         );
         assert_eq!(plan.inv_descs, vec![(2, Arg::Cbv, 0x5555_0000_6666_0000)]);
         assert_eq!(plan.inv_consts, vec![(3, 4, 2)]);
-        assert_eq!(plan.prefix_consts, vec![(0, 0, 4)]);
-        assert_eq!(plan.stride, 4 + 8 + 8 + 8 + 12);
+        // A varying block of constants is set whole: one signature for the
+        // pipeline's batches whichever words changed.
+        assert_eq!(plan.stride, 16 + 8 + 8 + 8 + 12);
 
         let mut buf = vec![0u8; plan.stride as usize * 2];
         pack_batch_records(&batch, &plan, BatchKind::DispatchMesh, &mut buf);
@@ -10418,20 +10844,20 @@ mod fork_state_tests {
         let read_u32 = |off: usize| u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
         let read_u64 = |off: usize| u64::from_ne_bytes(buf[off..off + 8].try_into().unwrap());
         // Record 0
-        assert_eq!(read_u32(0), 20);
-        assert_eq!(read_u64(4), 0x1111_0000_2222_0000);
-        assert_eq!(read_u32(12), 1);
-        assert_eq!(read_u32(16), 2);
-        assert_eq!(read_u64(20), 0x7777_0000_8888_0000);
-        assert_eq!([read_u32(28), read_u32(32), read_u32(36)], [12, 1, 1]);
+        assert_eq!([read_u32(0), read_u32(4), read_u32(8), read_u32(12)], [10, 20, 30, 40]);
+        assert_eq!(read_u64(16), 0x1111_0000_2222_0000);
+        assert_eq!(read_u32(24), 1);
+        assert_eq!(read_u32(28), 2);
+        assert_eq!(read_u64(32), 0x7777_0000_8888_0000);
+        assert_eq!([read_u32(40), read_u32(44), read_u32(48)], [12, 1, 1]);
         // Record 1
         let r1 = plan.stride as usize;
-        assert_eq!(read_u32(r1), 99);
-        assert_eq!(read_u64(r1 + 4), 0x3333_0000_4444_0000);
-        assert_eq!(read_u32(r1 + 12), 3);
-        assert_eq!(read_u32(r1 + 16), 4);
-        assert_eq!(read_u64(r1 + 20), 0x9999_0000_AAAA_0000);
-        assert_eq!([read_u32(r1 + 28), read_u32(r1 + 32), read_u32(r1 + 36)], [34, 1, 1]);
+        assert_eq!([read_u32(r1), read_u32(r1 + 4), read_u32(r1 + 8), read_u32(r1 + 12)], [10, 99, 30, 40]);
+        assert_eq!(read_u64(r1 + 16), 0x3333_0000_4444_0000);
+        assert_eq!(read_u32(r1 + 24), 3);
+        assert_eq!(read_u32(r1 + 28), 4);
+        assert_eq!(read_u64(r1 + 32), 0x9999_0000_AAAA_0000);
+        assert_eq!([read_u32(r1 + 40), read_u32(r1 + 44), read_u32(r1 + 48)], [34, 1, 1]);
 
         // D3D12 State leakage: ExecuteIndirect resets modified root constants to 0
         // and modified root views to NULL; Sent must forget every varying param and
@@ -10463,10 +10889,10 @@ mod fork_state_tests {
             (1, Arg::Srv, 0xAAAA_0000),
             (1, Arg::Srv, 0xAAAA_0000),
         ]);
-        batch.draws.push(BatchEntry { const_span_start: 0, const_span_len: 1, desc_start: 0, desc_len: 1, groups: [8, 4, 1] });
-        batch.draws.push(BatchEntry { const_span_start: 1, const_span_len: 1, desc_start: 1, desc_len: 1, groups: [16, 2, 3] });
+        batch.draws.push(BatchEntry { const_span_start: 0, const_span_len: 1, desc_start: 0, desc_len: 1, args: [8, 4, 1, 0, 0] });
+        batch.draws.push(BatchEntry { const_span_start: 1, const_span_len: 1, desc_start: 1, desc_len: 1, args: [16, 2, 3, 0, 0] });
 
-        let plan = plan_batch(&batch).expect("valid rootless batch");
+        let plan = plan_batch(&batch, BatchKind::Dispatch).expect("valid rootless batch");
         assert!(plan.args.is_empty());
         assert_eq!(plan.stride, 12);
         let mut buf = vec![0u8; 24];

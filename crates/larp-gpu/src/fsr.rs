@@ -408,6 +408,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // The title's draws held for a batch run before the runtime's work.
+        state.before_foreign(list, crate::draw::Why::Foreign);
         // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
         crate::cardzones::own(list, "layer: upscaler (FSR)");
         let named = title.resources.map(|r| r.resource as This);
