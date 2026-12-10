@@ -116,6 +116,9 @@ impl EmitHook {
             None => {
                 splice = SpliceEnv::new(br.snapshot(), br.reference_values(), origins.clone(), &f);
                 splice.loops = br.reference_loops();
+                if std::env::var_os("EMIT_SLICE_DUMP").is_some() {
+                    eprintln!("LOOPS {:?} discards-before-clean-up {}", splice.loops.0, discard_at.len());
+                }
                 &mut splice
             }
         };
