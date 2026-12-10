@@ -341,8 +341,8 @@ fn sparse_buffer<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
     let g = g as usize;
     ensure!(out[..g] == pattern[g..], "second bound range differs");
     ensure!(out[g..] == pattern[..g], "first bound range differs");
-    // Return the pattern of a 64 KiB granule so backends with other granules still compare.
-    Ok(out[..65536.min(g)].to_vec())
+    // The first 4 KiB: the same bytes whatever the granule, so backends compare.
+    Ok(out[..4096].to_vec())
 }
 
 fn texels(w: u32, h: u32) -> Vec<u8> {
