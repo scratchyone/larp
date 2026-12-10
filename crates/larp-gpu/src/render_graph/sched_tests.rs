@@ -43,6 +43,12 @@ fn group_of(access: &Access) -> u64 {
 /// The commands recorded for `program`, with the window taken at the end
 /// and before every other command; the counts of all windows.
 fn schedule(program: &[Op]) -> (Vec<Out>, sched::Counts) {
+    schedule_seen(program, |_, a| a.clone())
+}
+
+/// [`schedule`], with the window shown `seen(i, access)` for dispatch `i`
+/// instead of its access: what the layer resolved when it held it.
+fn schedule_seen(program: &[Op], seen: impl Fn(usize, &Access) -> Access) -> (Vec<Out>, sched::Counts) {
     let mut w: Window<usize, u32> = Window::default();
     let mut out = Vec::new();
     let mut counts = sched::Counts::default();
@@ -53,7 +59,7 @@ fn schedule(program: &[Op]) -> (Vec<Out>, sched::Counts) {
     };
     for (i, op) in program.iter().enumerate() {
         match op {
-            Op::Dispatch(access, _) => w.dispatch(access, group_of(access), i),
+            Op::Dispatch(access, _) => w.dispatch(&seen(i, access), group_of(access), i),
             Op::Barrier(id, _) => {
                 if let Some(b) = w.barrier(&[*id]) {
                     out.push(Out::Barrier(b));
@@ -71,6 +77,13 @@ fn schedule(program: &[Op]) -> (Vec<Out>, sched::Counts) {
 
 fn check_schedule(program: &[Op]) -> (Vec<Out>, sched::Counts) {
     let (out, counts) = schedule(program);
+    check_out(program, &out);
+    (out, counts)
+}
+
+/// Checks 1 to 4 of the recorded commands `out` against `program`.
+fn check_out(program: &[Op], out: &[Out]) {
+    let out = out.to_vec();
     let at = |i: usize| {
         let found: Vec<usize> = out
             .iter()
@@ -137,7 +150,52 @@ fn check_schedule(program: &[Op]) -> (Vec<Out>, sched::Counts) {
     if !racy(program) {
         assert!(calls <= want.len(), "{calls} barrier calls for {}: {program:?} -> {out:?}", want.len());
     }
-    (out, counts)
+}
+
+/// A descriptor record rewritten between the spans and the bind
+/// (`crate::framec`'s `stale`): the layer resolved the dispatch's spans from
+/// the old record, while the card reads the view the bind took. Such a
+/// dispatch is shown to the window as unknown, and every program keeps its
+/// hazards and results with its real accesses. Shown its stale spans
+/// instead, the window does reorder some program wrongly: the case is real.
+#[test]
+fn a_descriptor_rewritten_after_the_spans_makes_a_fence() {
+    let mut rng = Rng(0x5747_e5ca_1ab1_e000);
+    let (mut checked, mut wrong_if_trusted) = (0, 0);
+    for _ in 0..4000 {
+        let len = 4 + rng.below(12) as usize;
+        let mut program = Vec::with_capacity(len);
+        let mut stale_spans = Vec::new();
+        for i in 0..len {
+            program.push(match rng.below(8) {
+                0..=2 => Op::Barrier(0, Kind::Compute),
+                3 => Op::Other(Stage::Compute),
+                _ => dispatch(rng.below(8) as u32, rng.below(8) as u32),
+            });
+            // A third of the dispatches were held with a record since
+            // rewritten: the spans the layer found are other cells.
+            if matches!(program[i], Op::Dispatch(..)) && rng.below(3) == 0 {
+                let other = dispatch(rng.below(8) as u32, rng.below(8) as u32);
+                if let Op::Dispatch(a, _) = other {
+                    stale_spans.push((i, a));
+                }
+            }
+        }
+        let program = numbered(program);
+        let stale = |i: usize| stale_spans.iter().find(|s| s.0 == i).map(|s| s.1.clone());
+        let (out, _) = schedule_seen(&program, |i, a| if stale(i).is_some() { Access::unknown() } else { a.clone() });
+        check_out(&program, &out);
+        if !racy(&program) {
+            equivalent(&program, &out, 3, &mut rng);
+            checked += 1;
+        }
+        let (trusted, _) = schedule_seen(&program, |i, a| stale(i).unwrap_or_else(|| a.clone()));
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check_out(&program, &trusted))).is_err() {
+            wrong_if_trusted += 1;
+        }
+    }
+    assert!(checked > 500, "{checked}");
+    assert!(wrong_if_trusted > 0);
 }
 
 #[test]
