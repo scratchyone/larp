@@ -21,6 +21,7 @@ larp-formats = { path = "crates/larp-formats" }
 larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
 larp-tracy = { path = "crates/larp-tracy" }
+larp-xopt = { path = "crates/larp-xopt" }
 
 # External crates
 anyhow = "1.0.104"

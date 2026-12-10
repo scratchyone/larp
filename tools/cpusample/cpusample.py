@@ -166,11 +166,35 @@ def locate(t, addr):
     for base, size, name in t.modules:
         if base <= addr < base + size:
             return name, addr - base
+    xm = getattr(t, 'xmap', None)
+    if xm:
+        base, starts, rows, mod = xm
+        r = addr - base
+        k = bisect.bisect_right(starts, r) - 1
+        if k >= 0 and rows[k][1] <= r < rows[k][1] + rows[k][2]:
+            return mod, rows[k][0] + (r - rows[k][1])
     return '?', addr
+
+
+def load_xmap(t, path, img_size):
+    """xopt-map-<pid>.txt from a LARP_XOPT run: new code addresses back to the original RVAs."""
+    rows = []
+    base = None
+    for line in open(path):
+        if line.startswith('#'):
+            base = int(line.split('base ')[1], 16)
+            continue
+        o, n, l = (int(x, 16) for x in line.split())
+        rows.append((o, n, l))
+    rows.sort(key=lambda r: r[1])
+    mod = next((nm for b, s, nm in t.modules if b == base), None)
+    t.xmap = (base, [r[1] for r in rows], rows, mod)
 
 
 def report(args):
     t = read(args.file)
+    if args.xmap:
+        load_xmap(t, args.xmap, None)
     allth = read_all_threads(args.file)
     q0 = t.ticks[0][0]
     sec = lambda q: (q - q0) / t.qpc_freq
@@ -377,7 +401,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest='cmd', required=True)
     r = sp.add_parser('report'); r.add_argument('file'); r.add_argument('--image'); r.add_argument('--from', type=float, dest='from')
-    r.add_argument('--to', type=float); r.add_argument('--out')
+    r.add_argument('--to', type=float); r.add_argument('--out'); r.add_argument('--xmap')
     p = sp.add_parser('profile'); p.add_argument('file'); p.add_argument('--image', required=True); p.add_argument('--out', required=True)
     a = ap.parse_args()
     {'report': report, 'profile': profile}[a.cmd](a)

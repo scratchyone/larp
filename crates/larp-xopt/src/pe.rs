@@ -104,6 +104,31 @@ impl Pe {
         Ok(Pe { data, pe_off, opt_off, image_base, section_align, file_align, size_of_image, size_of_headers, sections })
     }
 
+    /// A view of a mapped image (`image` holds its bytes from the base, the
+    /// image mapped at `base`): sections read at their RVAs.
+    pub fn from_memory(image: Vec<u8>, base: u64) -> Result<Pe> {
+        let mut pe = Pe::parse(image)?;
+        pe.image_base = base;
+        for s in &mut pe.sections {
+            s.raw = s.va;
+            s.rsize = s.vsize.min(pe.data.len() as u32 - s.va);
+        }
+        Ok(pe)
+    }
+
+    /// The same view with `code` mapped at `rva` as one more section (only
+    /// in this view: no header is written), as code placed beside the image.
+    pub fn with_code_at(&self, rva: u32, code: &[u8]) -> Pe {
+        let mut pe = self.clone();
+        if pe.data.len() < rva as usize {
+            pe.data.resize(rva as usize, 0);
+        }
+        pe.data.truncate(rva as usize);
+        pe.data.extend_from_slice(code);
+        pe.sections.push(Section { name: ".xtext".into(), va: rva, vsize: code.len() as u32, raw: rva, rsize: code.len() as u32, chars: SCN_CODE | SCN_EXEC | SCN_READ });
+        pe
+    }
+
     pub fn dir(&self, i: usize) -> (u32, u32) {
         let o = self.opt_off + 112 + i * 8;
         (u32_at(&self.data, o), u32_at(&self.data, o + 4))

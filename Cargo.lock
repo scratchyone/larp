@@ -304,6 +304,7 @@ dependencies = [
  "larp-core",
  "larp-pe",
  "larp-tracy",
+ "larp-xopt",
  "thiserror",
  "tracing",
  "windows-sys",

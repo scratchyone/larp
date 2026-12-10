@@ -41,6 +41,7 @@ mod tls;
 mod tls_watch;
 pub mod vehicle_notch;
 mod windows;
+mod xopt;
 
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
@@ -52,6 +53,7 @@ pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use resolve::{ImportResolver, Provenance, Resolution};
+pub use xopt::{Laid, optimise_layout};
 pub use sampler::{mark_title_thread, sample_cpu_if_asked};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;

@@ -99,6 +99,34 @@ fn main() -> Result<()> {
                 bail!("validation failed; output removed");
             }
         }
+        "memtest" => {
+            // The load-time path on a file mapped by hand: plan in memory layout, prove, report.
+            let file = pe::Pe::parse(std::fs::read(&args[1])?)?;
+            let mut mem = vec![0u8; file.size_of_image as usize];
+            mem[..file.size_of_headers as usize].copy_from_slice(&file.data[..file.size_of_headers as usize]);
+            for s in &file.sections {
+                let n = s.rsize.min(s.vsize) as usize;
+                mem[s.va as usize..s.va as usize + n].copy_from_slice(&file.data[s.raw as usize..s.raw as usize + n]);
+            }
+            let old = pe::Pe::from_memory(mem, file.image_base)?;
+            let an = analyze::analyze(&old, &pins(&args)?)?;
+            let order = match arg(&args, "--profile") {
+                Some(p) => layout::order(&an, &layout::Profile::read(&p)?),
+                None => an.funcs.iter().filter(|f| f.pin.is_none()).map(|f| f.rf.begin).rev().collect(),
+            };
+            let rva = (file.size_of_image.div_ceil(1 << 16) << 16) + (1 << 20);
+            let l = rewrite::plan_layout(&old, &an, &rewrite::Plan { order }, rva)?;
+            let mut new = old.with_code_at(rva, &l.text);
+            for (r, b) in &l.patches {
+                new.bytes_mut(*r, b.len() as u32).context("patch")?.copy_from_slice(b);
+            }
+            let rep = validate::validate_with(&old, &new, Some(&l.new_entries))?;
+            println!("memory mode: {} moved, {} bytes of new code at rva {rva:#x}", l.moved.len(), l.text.len());
+            print_report(&rep);
+            if !rep.failures.is_empty() {
+                std::process::exit(1);
+            }
+        }
         "validate" => {
             let a = pe::Pe::parse(std::fs::read(&args[1])?)?;
             let b = pe::Pe::parse(std::fs::read(&args[2])?)?;

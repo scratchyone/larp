@@ -337,6 +337,22 @@ pub fn run(
     let _display_awake =
         keep_display_on(std::env::var_os("LARP_KEEP_DISPLAY").as_deref())
             .then(larp_gpu::power::acquire);
+    // LARP_XOPT=<profile>: the title's hot functions laid out together, proven equivalent first.
+    if let Ok(profile) = std::env::var("LARP_XOPT") {
+        // SAFETY: every hook is in; no title code has run.
+        match unsafe { larp_loader::optimise_layout(&image, &profile) } {
+            Ok(l) => tracing::info!(
+                moved = l.moved,
+                moved_bytes = l.moved_bytes,
+                sampled_share = format!("{:.1}%", 100.0 * l.sampled_share),
+                pinned_by_layer = l.pinned_by_layer,
+                proven_pairs = l.proven_pairs,
+                region = format!("{:#x}", l.region),
+                "xopt: hot functions laid out by the profile (each proven equivalent)"
+            ),
+            Err(e) => tracing::warn!("xopt: layout not changed: {e:#}"),
+        }
+    }
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };

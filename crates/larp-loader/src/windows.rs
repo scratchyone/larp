@@ -197,6 +197,11 @@ impl LoadedImage {
         self.module as usize
     }
 
+    /// The file the image was mapped from.
+    pub fn file(&self) -> &Path {
+        &self.path
+    }
+
     /// Parsed from the original image (imports, entry point, TLS callbacks).
     pub fn info(&self) -> &ImageInfo {
         &self.info

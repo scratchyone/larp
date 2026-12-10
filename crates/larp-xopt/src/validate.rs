@@ -69,6 +69,13 @@ fn branchy(i: &Instruction) -> bool {
 }
 
 pub fn validate(old: &Pe, new: &Pe) -> Result<Report> {
+    validate_with(old, new, None)
+}
+
+/// [`validate`] for a move done in memory: the image's own exception
+/// directory is unchanged and `extra` is the table registered for the new
+/// code (each moved function's new range with its original unwind data).
+pub fn validate_with(old: &Pe, new: &Pe, extra: Option<&[RuntimeFunction]>) -> Result<Report> {
     let base = old.image_base;
     if new.image_base != base {
         bail!("image bases differ");
@@ -189,17 +196,34 @@ pub fn validate(old: &Pe, new: &Pe) -> Result<Report> {
     }
     // 3a. Exception directory.
     let mut want: Vec<RuntimeFunction> = old_pdata.iter().filter(|rf| !moved.contains_key(&rf.begin)).copied().collect();
-    for (_, &(rf, nb)) in &moved {
+    for &(rf, nb) in moved.values() {
         want.push(RuntimeFunction { begin: nb, end: nb + rf.end - rf.begin, unwind: rf.unwind });
     }
     want.sort_unstable();
-    let have = new.pdata();
-    if have != want {
-        failures.push(format!("exception directory: {} entries, expected {}", have.len(), want.len()));
+    match extra {
+        None => {
+            let have = new.pdata();
+            if have != want {
+                failures.push(format!("exception directory: {} entries, expected {}", have.len(), want.len()));
+            }
+        }
+        Some(extra) => {
+            if new.pdata() != old_pdata {
+                failures.push("the image's exception directory changed".into());
+            }
+            let mut want_extra: Vec<RuntimeFunction> =
+                moved.values().map(|&(rf, nb)| RuntimeFunction { begin: nb, end: nb + rf.end - rf.begin, unwind: rf.unwind }).collect();
+            want_extra.sort_unstable();
+            let mut have = extra.to_vec();
+            have.sort_unstable();
+            if have != want_extra {
+                failures.push(format!("new function table: {} entries, expected {}", have.len(), want_extra.len()));
+            }
+        }
     }
     // 3b. Every other byte.
     let mut allowed: HashSet<u32> = HashSet::new();
-    for (_, &(rf, _)) in &moved {
+    for &(rf, _) in moved.values() {
         allowed.extend(rf.begin..rf.end);
     }
     let mut retargeted = 0;
