@@ -194,6 +194,14 @@ pub const MS_PS_REMAT: u32 = 8_388_608;
 /// are that value ([`Module::eliminate_uniform_wave_reads`] in its graphics
 /// form).
 pub const MS_PS_UNIFORM: u32 = 16_777_216;
+/// Not a pass over the module, and in neither [`MODULE`] nor [`ALL`]: the
+/// lowering reads a table's constant view at offsets its code fixes through
+/// a root constant buffer view (`b<SLOT_TABLE_CBVS + k>`, the view of
+/// [`crate::emit::HostShader::table_cbvs`] entry k) in place of raw loads of
+/// its bytes, so the host's driver can give them as constant operands. Opt-in
+/// (`LARP_OPT_ROOT_CBV=1`, [`crate::emit::shader_opt`]): the host binds the
+/// same bytes the raw loads read.
+pub const ROOT_CBV: u32 = 67_108_864;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD

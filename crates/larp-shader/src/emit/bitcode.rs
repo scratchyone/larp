@@ -516,6 +516,15 @@ impl Module {
         })
     }
 
+    /// The calls to functions whose names start with `prefix`, before any clean-up.
+    #[cfg(test)]
+    pub(super) fn calls_named(&self, prefix: &str) -> usize {
+        self.insts
+            .iter()
+            .filter(|inst| matches!(&inst.op, Op::Call(func, _) if self.funcs[*func as usize].name.starts_with(prefix)))
+            .count()
+    }
+
     /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: its constant row, and the
     /// value added to that row if the row is `row + value` (`None` for a constant row).
     #[cfg(test)]

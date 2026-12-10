@@ -8053,6 +8053,15 @@ fn late_line(frames: f64) {
              legacy barrier calls and ends an open render pass)",
             c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11],
         );
+        let v: Vec<f64> = crate::draw::TABLE_CBVS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        if v.iter().any(|&n| n > 0.0) {
+            tracing::debug!(
+                "  tables' constants read through root constant buffer views (LARP_OPT_ROOT_CBV), a frame: {:.1} in \
+                 the heap view on 256 bytes, {:.1} placed on 256 bytes, {:.1} copied for not lying on 256 bytes, {:.1} \
+                 zeros",
+                v[0], v[1], v[2], v[3],
+            );
+        }
         let w: Vec<f64> = WIDE_REFRESH.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64).collect();
         let lw: Vec<f64> = crate::watch::LOCK_WAITS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64).collect();
         tracing::debug!(

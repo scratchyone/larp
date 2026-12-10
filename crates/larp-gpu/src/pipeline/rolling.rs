@@ -169,6 +169,9 @@ pub(crate) struct StageAbi<'a> {
     pub(crate) half_views: &'a [(u8, u32)],
     pub(crate) half_accesses: u32,
     pub(crate) slot_views: &'a [(u8, u32)],
+    /// `HostShader::table_cbvs`: hashed only when not empty, so every other
+    /// pipeline's hash stays what it was.
+    pub(crate) table_cbvs: &'a [(u8, u32)],
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) stores: bool,
     pub(crate) stores_by_address: bool,
@@ -278,6 +281,14 @@ pub(crate) fn compute_pipeline_abi_hash(
         for &(slot, entry) in s.slot_views {
             h.update(&[slot]);
             h.update(&entry.to_le_bytes());
+        }
+        if !s.table_cbvs.is_empty() {
+            h.update(b"table cbvs");
+            h.update(&(s.table_cbvs.len() as u32).to_le_bytes());
+            for &(slot, dword) in s.table_cbvs {
+                h.update(&[slot]);
+                h.update(&dword.to_le_bytes());
+            }
         }
     }
     let mut out = [0u8; 16];
