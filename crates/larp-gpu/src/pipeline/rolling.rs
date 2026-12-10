@@ -702,6 +702,8 @@ pub(crate) fn flush_soon() {
             .name("larp-rolling-flush".into())
             .spawn(move || {
                 while rx.recv().is_ok() {
+                    // As the `.plib` flushes: never while the title submits.
+                    super::library::wait_for_quiet();
                     flush();
                 }
             })

@@ -774,6 +774,134 @@ pub(super) fn effective_periodic_flush_thresholds(stored_count: usize) -> (u64, 
     }
 }
 
+/// Milliseconds with no title submission before a background `.plib` flush
+/// or recycle may take a library exclusively (`LARP_PLIB_FLUSH_QUIET_MS`).
+///
+/// `ID3D12PipelineLibrary` synchronizes internally: while `Serialize` (or a
+/// recycle's `CreatePipelineLibrary` over the same bytes) runs, every
+/// `Load*Pipeline`/`StorePipeline` on that library waits for it, the title's
+/// thread making a pipeline in a draw included. Over a multi-hundred-MB
+/// library that is a 100-200 ms frame. So gameplay never sees one: the flush
+/// thread waits for the title to stop submitting (a load, a pause that stops
+/// presenting, alt-tab, minimize) and the end of the title flushes what is
+/// left synchronously ([`flush`]).
+pub(super) const DEFAULT_FLUSH_QUIET_MS: u64 = 1_500;
+/// How often a deferred flush looks again for a quiet window.
+const QUIET_POLL_MS: u64 = 100;
+
+/// `LARP_PLIB_FLUSH_QUIET_MS`: unset or unparsable is the default; `0`
+/// flushes as soon as asked, during gameplay too (the old behavior).
+pub(super) fn parse_flush_quiet_ms(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_FLUSH_QUIET_MS, |ms| ms.min(60_000))
+}
+
+fn flush_quiet_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = parse_flush_quiet_ms(std::env::var("LARP_PLIB_FLUSH_QUIET_MS").ok().as_deref());
+        tracing::info!(
+            quiet_ms = ms,
+            "pipeline library: background .plib flushes and recycles wait for no title submission this long \
+             (LARP_PLIB_FLUSH_QUIET_MS); the title's end flushes the rest"
+        );
+        ms
+    })
+}
+
+/// `crate::host::now_ms` at the title's last submission (0: none yet).
+static LAST_SUBMISSION_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The title submits: a background flush keeps off the libraries for
+/// [`DEFAULT_FLUSH_QUIET_MS`] from now.
+#[inline]
+pub(crate) fn note_submission() {
+    LAST_SUBMISSION_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+}
+
+/// Whether gameplay is quiet at `now_ms`: no submission yet, none for
+/// `quiet_ms`, or `quiet_ms` 0 (never wait).
+pub(super) fn quiet_at(now_ms: u64, last_submission_ms: u64, quiet_ms: u64) -> bool {
+    quiet_ms == 0 || last_submission_ms == 0 || now_ms.saturating_sub(last_submission_ms) >= quiet_ms
+}
+
+fn gameplay_quiet() -> bool {
+    quiet_at(
+        crate::host::now_ms(),
+        LAST_SUBMISSION_MS.load(Ordering::Relaxed),
+        flush_quiet_ms(),
+    )
+}
+
+/// Sleeps on the calling (background) thread until [`gameplay_quiet`].
+pub(super) fn wait_for_quiet() {
+    while !gameplay_quiet() {
+        std::thread::sleep(Duration::from_millis(QUIET_POLL_MS));
+    }
+}
+
+/// A `StorePipeline` a thread could not make at once because a flush held
+/// the library exclusively: made after it lets go ([`Domain::apply_deferred_stores`]).
+struct DeferredStore {
+    name_id: [u8; 16],
+    pso: ID3D12PipelineState,
+    pending_key: Option<[u8; 16]>,
+}
+
+// SAFETY: D3D12 pipeline states are free-threaded COM objects.
+unsafe impl Send for DeferredStore {}
+
+/// Raises a background-mode thread to normal for as long as it holds a
+/// library exclusively, so the flush thread's I/O and memory priority never
+/// stretch the window every loading thread waits through. A no-op on a
+/// thread not in background mode.
+struct ForegroundWhileExclusive(bool);
+
+impl ForegroundWhileExclusive {
+    fn begin() -> Self {
+        // SAFETY: plain priority adjustment of the calling thread.
+        let ended = unsafe {
+            use windows::Win32::System::Threading::*;
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END).is_ok()
+        };
+        Self(ended)
+    }
+}
+
+impl Drop for ForegroundWhileExclusive {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: as above; restores the mode `begin` ended.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+            }
+        }
+    }
+}
+
+/// Commits every page of a freshly allocated (lazily zeroed) buffer, so
+/// `Serialize` takes no demand-zero page faults while it holds the library.
+fn prefault(buf: &mut [u8]) {
+    const PAGE: usize = 4096;
+    let mut at = 0;
+    while at < buf.len() {
+        // SAFETY: `at` is in bounds.
+        unsafe { std::ptr::write_volatile(buf.as_mut_ptr().add(at), 0) };
+        at += PAGE;
+    }
+}
+
+/// What [`Domain::flush_when`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FlushOutcome {
+    /// Flushed, recycled, or there was nothing to do.
+    Done,
+    /// Gameplay was not quiet: nothing taken, everything left to do stays asked.
+    Deferred,
+}
+
 pub(super) struct Domain {
     kind_name: &'static str,
     file_name: &'static str,
@@ -808,6 +936,9 @@ pub(super) struct Domain {
     /// so `flush()` never overwrites a larger existing file on disk with an empty/smaller one.
     min_preserve_bytes: AtomicU64,
     pending_deletes: Mutex<Vec<PathBuf>>,
+    /// Stores that found the library held by a flush ([`store_pipeline`]).
+    deferred_stores: Mutex<Vec<DeferredStore>>,
+    has_deferred: AtomicBool,
 }
 
 impl Drop for Domain {
@@ -870,6 +1001,8 @@ impl Domain {
             write_seq: AtomicU64::new(0),
             min_preserve_bytes: AtomicU64::new(0),
             pending_deletes: Mutex::new(Vec::new()),
+            deferred_stores: Mutex::new(Vec::new()),
+            has_deferred: AtomicBool::new(false),
         }
     }
 
@@ -1342,6 +1475,51 @@ impl Domain {
         }
     }
 
+    /// A store that found the library held by a flush: made once it lets go.
+    fn defer_store(&self, name_id: [u8; 16], pso: ID3D12PipelineState, pending_key: Option<[u8; 16]>) {
+        self.deferred_stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(DeferredStore { name_id, pso, pending_key });
+        self.has_deferred.store(true, Ordering::Release);
+    }
+
+    /// Makes the deferred stores, unless a flush holds the library now
+    /// (then they wait for its end, which makes them).
+    fn apply_deferred_stores(&self) {
+        if !self.has_deferred.load(Ordering::Acquire) {
+            return;
+        }
+        let gate = match self.serialize_gate.try_read() {
+            Ok(gate) => gate,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let batch = {
+            let mut queue = self.deferred_stores.lock().unwrap_or_else(|e| e.into_inner());
+            self.has_deferred.store(false, Ordering::Release);
+            std::mem::take(&mut *queue)
+        };
+        let mut warm = Vec::new();
+        for d in &batch {
+            let name_w = hex_utf16(&d.name_id);
+            if store_now(&d.name_id, &name_w, &d.pso, self)
+                && let Some(pk) = d.pending_key
+            {
+                warm.push(pk);
+            }
+        }
+        drop(gate);
+        for pk in warm {
+            self.record_warm_key(pk);
+        }
+    }
+
+    #[cfg(test)]
+    fn deferred_len(&self) -> usize {
+        self.deferred_stores.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     fn record_warm_key(&self, key: [u8; 16]) {
         if !self.is_graphics {
             return;
@@ -1391,26 +1569,44 @@ impl Domain {
         now_ms.saturating_sub(last) >= max_interval_ms
     }
 
+    /// Flushes (and recycles, if asked) now, whatever gameplay is doing:
+    /// the title's end, preload tools and tests.
     fn flush(&self) {
-        let Some(dir) = &self.dir else { return };
-        if !self.is_dirty() && !self.recycle_asked.load(Ordering::Acquire) {
-            return;
+        let _ = self.flush_when(|| true);
+    }
+
+    /// Flushes (and recycles, if asked) only while `quiet()` holds when the
+    /// library would be taken exclusively; otherwise leaves everything
+    /// asked and says [`FlushOutcome::Deferred`]. Stores that found the
+    /// library held are made before the bytes are taken and after the
+    /// library is let go.
+    fn flush_when(&self, quiet: impl Fn() -> bool) -> FlushOutcome {
+        let outcome = self.flush_inner(&quiet);
+        self.apply_deferred_stores();
+        outcome
+    }
+
+    fn flush_inner(&self, quiet: &dyn Fn() -> bool) -> FlushOutcome {
+        let Some(dir) = &self.dir else { return FlushOutcome::Done };
+        let asked = || self.is_dirty() || self.recycle_asked.load(Ordering::Acquire);
+        if !asked() {
+            return FlushOutcome::Done;
+        }
+        if !quiet() {
+            return FlushOutcome::Deferred;
         }
         let Some(live) = self.live.current() else {
-            return;
+            return FlushOutcome::Done;
         };
-
-        let _flushing = crate::gpuprof::retro::Flushing::begin();
         let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let recycle = self.recycle_asked.swap(false, Ordering::AcqRel);
-        let dirty = self.is_dirty();
-        if !dirty && !recycle {
-            return;
+        self.apply_deferred_stores();
+        if !asked() {
+            return FlushOutcome::Done;
         }
 
         // Query the serialized size briefly under exclusive `serialize_gate`, then
-        // allocate the multi-GB buffer OUTSIDE the lock so concurrent `StorePipeline`
-        // callers never block on VirtualAlloc/page-zeroing.
+        // allocate and commit the multi-GB buffer OUTSIDE the lock, so neither
+        // VirtualAlloc nor demand-zero page faults happen while the library is held.
         let est_size = {
             let _gate = self
                 .serialize_gate
@@ -1420,16 +1616,30 @@ impl Domain {
             unsafe { live.lib.GetSerializedSize() }
         };
         let mut buf = vec![0u8; est_size];
+        prefault(&mut buf);
+        // The allocation took a while: gameplay may have come back meanwhile.
+        if !quiet() {
+            return FlushOutcome::Deferred;
+        }
+
+        let _flushing = crate::gpuprof::retro::Flushing::begin();
+        let recycle = self.recycle_asked.swap(false, Ordering::AcqRel);
+        let dirty = self.is_dirty();
+        if !dirty && !recycle {
+            return FlushOutcome::Done;
+        }
 
         // Snapshot serialized library + indexes under exclusive serialize_gate,
         // then drop the gate BEFORE hashing or touching disk. A recycle puts the library
         // made again from these bytes in place under the same gate, so no
-        // `StorePipeline` lands in the old library after its bytes were taken.
+        // `StorePipeline` lands in the old library after its bytes were taken
+        // (stores arriving meanwhile are deferred, never waited for: `store_pipeline`).
         let (d3d_blob, stored_vec, warm_vec, warm_stamp, retired) = {
             let _gate = self
                 .serialize_gate
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
+            let _foreground = ForegroundWhileExclusive::begin();
             // SAFETY: exclusive `serialize_gate` prevents concurrent `StorePipeline`.
             let size = unsafe { live.lib.GetSerializedSize() };
             if buf.len() != size {
@@ -1443,7 +1653,7 @@ impl Domain {
                         error = %e,
                         "pipeline library: Serialize failed"
                     );
-                    return;
+                    return FlushOutcome::Done;
                 }
             }
             let backing = Arc::new(LibraryBacking::Owned(buf));
@@ -1498,7 +1708,7 @@ impl Domain {
             }
         }
         if !dirty {
-            return;
+            return FlushOutcome::Done;
         }
 
         let prepared = prepare_library(d3d_blob.d3d_blob(), &stored_vec, &warm_vec, warm_stamp);
@@ -1515,7 +1725,7 @@ impl Domain {
                     new_bytes = total_len,
                     "pipeline library: skipping flush to avoid overwriting larger refused .plib on disk"
                 );
-                return;
+                return FlushOutcome::Done;
             }
         }
         if let Err(e) = self.write_atomic_prepared(dir, prepared, d3d_blob) {
@@ -1534,6 +1744,7 @@ impl Domain {
                 "pipeline library: flushed"
             );
         }
+        FlushOutcome::Done
     }
 
     /// Under `serialize_gate.write()`: puts a library made from `backing`
@@ -1731,13 +1942,33 @@ impl LibraryBackend {
         self.graphics.flush();
     }
 
-    pub(super) fn flush_periodic(&self, now_ms: u64) {
-        if self.compute.periodic_flush_due(now_ms) {
-            self.compute.flush();
+    /// [`LibraryBackend::flush`] with each library taken only while `quiet()`.
+    pub(super) fn flush_quiet(&self, quiet: &dyn Fn() -> bool) -> FlushOutcome {
+        let compute = self.compute.flush_when(quiet);
+        let graphics = self.graphics.flush_when(quiet);
+        if compute == FlushOutcome::Deferred || graphics == FlushOutcome::Deferred {
+            FlushOutcome::Deferred
+        } else {
+            FlushOutcome::Done
         }
-        if self.graphics.periodic_flush_due(now_ms) {
-            self.graphics.flush();
+    }
+
+    /// The libraries whose periodic flush is due at `now_ms`, each taken
+    /// only while `quiet()`.
+    pub(super) fn flush_periodic(&self, now_ms: u64, quiet: &dyn Fn() -> bool) -> FlushOutcome {
+        let mut outcome = FlushOutcome::Done;
+        for domain in [&self.compute, &self.graphics] {
+            if domain.periodic_flush_due(now_ms) && domain.flush_when(quiet) == FlushOutcome::Deferred {
+                outcome = FlushOutcome::Deferred;
+            }
         }
+        outcome
+    }
+
+    /// Makes the stores deferred by a flush, where no flush holds a library now.
+    pub(super) fn apply_deferred_stores(&self) {
+        self.compute.apply_deferred_stores();
+        self.graphics.apply_deferred_stores();
     }
 
     pub(super) fn evaluate_compaction(&self) {
@@ -1815,10 +2046,28 @@ pub(crate) fn flush() {
     }
 }
 
-fn flush_periodic() {
+/// The flush thread's flush of everything asked, in a quiet window only.
+fn flush_in_quiet() -> FlushOutcome {
+    match BACKEND.get() {
+        Some(Some(b)) => b.flush_quiet(&gameplay_quiet),
+        _ => FlushOutcome::Done,
+    }
+}
+
+/// The flush thread's periodic flush, in a quiet window only.
+fn flush_periodic_in_quiet() -> FlushOutcome {
     let now_ms = crate::host::now_ms();
+    match BACKEND.get() {
+        Some(Some(b)) => b.flush_periodic(now_ms, &gameplay_quiet),
+        _ => FlushOutcome::Done,
+    }
+}
+
+/// Makes the stores a flush deferred (the host's once-a-second sweep):
+/// never waits for a flush that holds a library now.
+pub(crate) fn apply_deferred_stores() {
     if let Some(Some(b)) = BACKEND.get() {
-        b.flush_periodic(now_ms);
+        b.apply_deferred_stores();
     }
 }
 
@@ -1907,18 +2156,25 @@ fn enqueue_background_flush(all_domains: bool) {
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
                 }
                 while rx.recv().is_ok() {
-                    let do_all = FLUSH_ALL_REQUESTED.swap(false, Ordering::AcqRel);
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let bg = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).is_ok();
-                        if do_all {
-                            flush();
-                        } else {
-                            flush_periodic();
+                    let mut do_all = FLUSH_ALL_REQUESTED.swap(false, Ordering::AcqRel);
+                    loop {
+                        // Gameplay never sees a flush: wait (here, on this
+                        // thread only) for the title to stop submitting.
+                        wait_for_quiet();
+                        let outcome = unsafe {
+                            use windows::Win32::System::Threading::*;
+                            let bg = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).is_ok();
+                            let outcome = if do_all { flush_in_quiet() } else { flush_periodic_in_quiet() };
+                            if bg {
+                                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+                            }
+                            outcome
+                        };
+                        if outcome == FlushOutcome::Done {
+                            break;
                         }
-                        if bg {
-                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
-                        }
+                        tracing::trace!("pipeline library: flush deferred, gameplay resumed");
+                        do_all |= FLUSH_ALL_REQUESTED.swap(false, Ordering::AcqRel);
                     }
                 }
             });
@@ -2175,10 +2431,7 @@ pub(super) fn execute_with_library(
         match loaded {
             Ok(pso) => {
                 // Lazily migrate live entry from `.prev.plib` into compact primary `.plib`.
-                let stored = store_pipeline(&name_id, &name_w, &pso, domain);
-                if stored && let Some(pk) = pending_key {
-                    domain.record_warm_key(pk);
-                }
+                store_pipeline(&name_id, &name_w, &pso, domain, pending_key);
                 return Ok(LibraryOutcome::LoadedFromLibrary {
                     pso,
                     elapsed: began.elapsed(),
@@ -2206,10 +2459,7 @@ pub(super) fn execute_with_library(
             };
             match made {
                 Ok(pso) => {
-                    let stored = store_pipeline(&name_id, &name_w, &pso, domain);
-                    if stored && let Some(pk) = pending_key {
-                        domain.record_warm_key(pk);
-                    }
+                    store_pipeline(&name_id, &name_w, &pso, domain, pending_key);
                     return Ok(LibraryOutcome::MigratedFromBlob {
                         pso,
                         blob_len: blob.len(),
@@ -2234,10 +2484,7 @@ pub(super) fn execute_with_library(
         create(None)?
     };
     let elapsed = began.elapsed();
-    let stored = store_pipeline(&name_id, &name_w, &pso, domain);
-    if stored && let Some(pk) = pending_key {
-        domain.record_warm_key(pk);
-    }
+    store_pipeline(&name_id, &name_w, &pso, domain, pending_key);
     Ok(LibraryOutcome::Compiled {
         pso,
         note,
@@ -2253,14 +2500,34 @@ fn store_pipeline(
     name_w: &[u16; 33],
     pso: &ID3D12PipelineState,
     domain: &Domain,
-) -> bool {
+    pending_key: Option<[u8; 16]>,
+) {
     // Hold `serialize_gate.read()` (excluding `Serialize()`) and the per-stripe lock
     // (deduplicating concurrent stores of the same key) ONLY for this ~5 us `StorePipeline`
-    // call — never across `Load*Pipeline` or driver compilation.
-    let _gate = domain
-        .serialize_gate
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
+    // call — never across `Load*Pipeline` or driver compilation. Never WAIT for the gate:
+    // a flush holds it for the whole `Serialize()` (and a recycle's remake), and the
+    // thread storing may be the title's, making a pipeline its draw waits for. The PSO
+    // is already made; its store is deferred until the flush lets go.
+    let gate = match domain.serialize_gate.try_read() {
+        Ok(gate) => gate,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            domain.defer_store(*name_id, pso.clone(), pending_key);
+            return;
+        }
+    };
+    let stored = store_now(name_id, name_w, pso, domain);
+    drop(gate);
+    if stored && let Some(pk) = pending_key {
+        domain.record_warm_key(pk);
+    }
+    if domain.has_deferred.load(Ordering::Acquire) {
+        domain.apply_deferred_stores();
+    }
+}
+
+/// `StorePipeline` into the library live now; the caller holds `serialize_gate.read()`.
+fn store_now(name_id: &[u8; 16], name_w: &[u16; 33], pso: &ID3D12PipelineState, domain: &Domain) -> bool {
     let _stripe = domain.stripes[usize::from(name_id[0])]
         .lock()
         .unwrap_or_else(|e| e.into_inner());
