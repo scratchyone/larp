@@ -642,7 +642,7 @@ fn quad<D: Device>(h: &Harness<D>, mode: u32) -> Result<Vec<u8>> {
         match mode {
             0 => {
                 l.push(4, &[4]);
-                l.draw(6, 1, 0, 0);
+                l.draw(if v.contains('3') { 3 } else { 6 }, 1, 0, 0);
             }
             1 => l.draw_indexed(6, 1, 0, 0, 0),
             _ => l.draw_indexed_indirect(&ab, 0, 1),
@@ -650,6 +650,12 @@ fn quad<D: Device>(h: &Harness<D>, mode: u32) -> Result<Vec<u8>> {
         l.end_render();
     })?;
     let px = read_texture(h, &rt, &desc, Layout::RenderTarget)?;
+    if std::env::var_os("QDUMP").is_some() {
+        for y in 0..W {
+            let row: String = (0..W).map(|x| { let o = ((y * W + x) * 4) as usize; match (px[o], px[o + 3]) { (255, 255) => 'M', (0, 255) => '.', (0, 0) => '0', _ => '?' } }).collect();
+            eprintln!("{row}");
+        }
+    }
     let mut bad = Vec::new();
     for y in 0..W {
         for x in 0..W {
