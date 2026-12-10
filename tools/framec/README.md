@@ -1,0 +1,60 @@
+# framec
+
+Offline whole-frame compiler analyses over larp frame tapes: one command
+turns a capture into a dataflow IR of every command of every captured frame
+and prints what each whole-frame transform would remove, with per-node
+evidence in CSVs.
+
+```
+cargo run --release -- <tape-dir>                 # report + <tape-dir>/framec-out/*.csv
+cargo run --release -- gen /tmp/t --frames 30     # synthetic heavy frames (~11.7k commands each)
+cargo test --release
+```
+
+Standalone crate (own `[workspace]`), no Windows or GPU dependencies.
+
+## Input
+
+Tape v0 (SCR-1641 DESIGN.md section 4): `tape-<frame>.jsonl[.gz]` per frame
+plus optional `meta.json`. Lenient: unknown line types and fields are kept
+(`Node::extra`) or counted. Read in addition to v0:
+
+- `{"t":"oh","l":..,"i":..,"oh":..}` lines are joined onto their command;
+  `oh` is `[[w_idx,"hex"]]`, `[[w_idx,"hex",[mip,slice]]]` or one hash.
+- `wf` (alias `mw`): spans the command certainly overwrites. Without it,
+  clears, copies and resolves overwrite their `w`; draws and dispatches
+  only may write.
+- `{"t":"present","span":[s,e]}` and meta `present`: the presented image.
+- meta / line `cpu_readable`: memory the CPU may read (always live for T2).
+- `det: false`: program known not to be deterministic.
+
+## IR (`ir.rs`)
+
+Nodes in one linear order: per frame a host node (the CPU's dirty spans),
+then submissions by `seq`, their lists, each list's commands by index,
+unsubmitted lists after (warned), a present node. Edges: RAW to the last
+writer of each read byte, WAW to the last writer of each written byte, WAR
+from each reader since then; exact per byte through an interval map
+(`spanmap.rs`). An unknown-access command (`u`) is ordered against
+everything and never counts as a writer. Fences give each node a vector
+clock over the queues, so `happens_before` is exact and unfenced
+cross-queue dependences are reported. Per node: `rd` / `wprior` (last
+writer of each read / written byte, possibly in an earlier frame),
+`unk_before`.
+
+## Analyses
+
+- T1 temporal memoization: hook in `t1.rs` (semantics and implementation
+  owned by the incremental-rendering work, on this IR).
+- T2 dead work (`dead.rs`): backward liveness over the whole capture.
+- T3 scheduling (`sched.rs`): levels, width histogram, critical path,
+  and title / levels / async / work-graph models over drain, width and
+  per-dispatch overhead ranges. Models, not measurements.
+- T4 locality (`locality.rs`): producer->consumer pairs by kind and grid,
+  L2 reuse today vs after hoisting consumers next to producers.
+- Structure (`structure.rs`): frame hashes exact / modulo arguments /
+  program multiset, guard misses, per-list recurrence.
+
+Timing (`timing.rs`): timestamps when present, else a cost model (medians
+per kind|programs from a timed tape or a CSV, class defaults, launch cost).
+`share_ms` splits busy time among concurrent commands.
