@@ -277,26 +277,56 @@ fn make_program(id: u32, p: &HostPipeline) -> Option<Program> {
             return None;
         }
         let params = std::slice::from_raw_parts(d.pParameters, d.NumParameters as usize);
-        let mut at = 0u32;
-        let mut layout = Vec::with_capacity(params.len());
-        for param in params {
-            let kind = match param.ParameterType {
-                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => Param::Constants(param.Anonymous.Constants.Num32BitValues),
-                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => Param::Table,
-                _ => Param::View,
-            };
-            if let Param::Constants(n) = kind {
-                layout.push((at, kind));
-                at += 4 * n;
-            } else {
-                at = at.next_multiple_of(8);
-                layout.push((at, kind));
-                at += 8;
-            }
-        }
+        let (layout, at) = layout(params.iter().map(|p| match p.ParameterType {
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => Param::Constants(p.Anonymous.Constants.Num32BitValues),
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => Param::Table,
+            _ => Param::View,
+        }));
         let local = serialize(device, params, &[], D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE)?;
         Some(Program { id, library, local, params: layout, size: at })
     }
+}
+
+/// Each root parameter's place in a local root argument record, and the
+/// record's size: constants packed by the dword, root views and descriptor
+/// tables (8 bytes each) at the next multiple of 8 (Raytracing.md, "Shader
+/// table memory initialization").
+fn layout(params: impl Iterator<Item = Param>) -> (Vec<(u32, Param)>, u32) {
+    let mut at = 0u32;
+    let mut out = Vec::new();
+    for kind in params {
+        if let Param::Constants(n) = kind {
+            out.push((at, kind));
+            at += 4 * n;
+        } else {
+            at = at.next_multiple_of(8);
+            out.push((at, kind));
+            at += 8;
+        }
+    }
+    (out, at)
+}
+
+/// Writes a dispatch's root arguments `args` into its record `rec`
+/// (zeroed, of the layout's size); false if they are not what the layout
+/// takes.
+fn write_record(layout: &[(u32, Param)], args: &[RootArg], rec: &mut [u8]) -> bool {
+    for (param, &(at, kind)) in layout.iter().enumerate() {
+        let at = at as usize;
+        match (args.get(param).unwrap_or(&RootArg::None), kind) {
+            (RootArg::None, _) => {}
+            (RootArg::Constants(w), Param::Constants(n)) if w.len() as u32 == n => {
+                for (k, v) in w.iter().enumerate() {
+                    rec[at + 4 * k..at + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            (RootArg::Srv(v) | RootArg::Cbv(v) | RootArg::Uav(v), Param::View) | (RootArg::Table(v), Param::Table) => {
+                rec[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// The largest grid a graph's node takes: x up to 65535 with y up to 255,
@@ -562,28 +592,18 @@ fn record(list: &ID3D12GraphicsCommandList, arena: &ListArena, graph: &Graph, no
     let stride = u64::from(graph.stride);
     let Some((table, cpu)) = arena.take(stride * n as u64) else { return false };
     let mut records: Vec<[u32; 3]> = Vec::with_capacity(n);
-    // SAFETY: `cpu` is `stride * n` bytes of mapped upload memory of ours.
-    unsafe {
-        std::ptr::write_bytes(cpu, 0, (stride * n as u64) as usize);
-        for (k, (program, i)) in order.iter().enumerate() {
-            let node = &nodes[*i];
-            let rec = cpu.add(k * stride as usize);
-            for (param, &(at, kind)) in program.params.iter().enumerate() {
-                let at = rec.add(at as usize);
-                match (node.args.get(param).unwrap_or(&RootArg::None), kind) {
-                    (RootArg::None, _) => {}
-                    (RootArg::Constants(w), Param::Constants(n)) if w.len() as u32 == n => {
-                        std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), at, 4 * w.len());
-                    }
-                    (RootArg::Srv(v) | RootArg::Cbv(v) | RootArg::Uav(v), Param::View) | (RootArg::Table(v), Param::Table) => {
-                        at.cast::<u64>().write_unaligned(*v);
-                    }
-                    // Not what the root signature says: leave the level plain.
-                    _ => return false,
-                }
-            }
-            records.push(node.groups);
+    // SAFETY: `cpu` is `stride * n` bytes of mapped upload memory of ours,
+    // written only here.
+    let table_bytes = unsafe { std::slice::from_raw_parts_mut(cpu, (stride * n as u64) as usize) };
+    table_bytes.fill(0);
+    for (k, (program, i)) in order.iter().enumerate() {
+        let node = &nodes[*i];
+        let rec = &mut table_bytes[k * stride as usize..(k + 1) * stride as usize];
+        if !write_record(&program.params, &node.args, rec) {
+            // Not what the root signature says: the level stays plain.
+            return false;
         }
+        records.push(node.groups);
     }
     let g = &graph.object.graphs[0];
     let backing = &graph.backing[graph.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % graph.backing.len()];
@@ -650,4 +670,53 @@ fn report(stats: &mut Stats) {
         t.failed,
         t.compile_ms,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_pack_constants_and_align_views_and_tables_to_eight_bytes() {
+        let (l, size) = layout([Param::Constants(3), Param::View, Param::Constants(1), Param::Table, Param::Constants(2)].into_iter());
+        let at: Vec<u32> = l.iter().map(|(a, _)| *a).collect();
+        assert_eq!(at, [0, 16, 24, 32, 40]);
+        assert_eq!(size, 48);
+        let mut rec = vec![0u8; size as usize];
+        let args = [
+            RootArg::Constants(vec![1, 2, 3]),
+            RootArg::Srv(0x1122_3344_5566_7788),
+            RootArg::None,
+            RootArg::Table(0xAB),
+            RootArg::Constants(vec![7, 8]),
+        ];
+        assert!(write_record(&l, &args, &mut rec));
+        let word = |at: usize| u32::from_le_bytes(rec[at..at + 4].try_into().unwrap());
+        assert_eq!([word(0), word(4), word(8), word(12)], [1, 2, 3, 0]);
+        assert_eq!(u64::from_le_bytes(rec[16..24].try_into().unwrap()), 0x1122_3344_5566_7788);
+        assert_eq!(word(24), 0, "an argument the bind left unset stays zero");
+        assert_eq!(u64::from_le_bytes(rec[32..40].try_into().unwrap()), 0xAB);
+        assert_eq!([word(40), word(44)], [7, 8]);
+    }
+
+    #[test]
+    fn arguments_that_do_not_fit_the_root_signature_keep_the_level_plain() {
+        let (l, size) = layout([Param::Constants(4), Param::View].into_iter());
+        let mut rec = vec![0u8; size as usize];
+        assert!(!write_record(&l, &[RootArg::Constants(vec![1, 2])], &mut rec), "short constants");
+        assert!(!write_record(&l, &[RootArg::None, RootArg::Table(1)], &mut rec), "a table for a view");
+        assert!(!write_record(&l, &[RootArg::Srv(1)], &mut rec), "a view for constants");
+    }
+
+    #[test]
+    fn grids_fall_in_a_class_below_the_node_maximum() {
+        assert_eq!(grid_class([65535, 1, 1]), Some(0));
+        assert_eq!(grid_class([1, 255, 1]), Some(0));
+        assert_eq!(grid_class([1, 1, 2]), Some(1));
+        assert_eq!(grid_class([4096, 1, 2]), None);
+        for c in GRID_CLASSES {
+            assert!(c.iter().all(|&n| n <= 65535));
+            assert!(c.iter().map(|&n| u64::from(n)).product::<u64>() < 1 << 24);
+        }
+    }
 }
