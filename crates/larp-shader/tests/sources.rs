@@ -68,6 +68,7 @@ const AUX: &[&str] = &[
     "emit/bitcode/hoist_tests.rs",
     "emit/bitcode/interp.rs",
     "emit/bitcode/ll.rs",
+    "emit/bitcode/mesh_split_tests.rs",
     "emit/bitcode/mesh_counts_tests.rs",
     "emit/bitcode/native16_tests.rs",
     "emit/bitcode/scev_tests.rs",

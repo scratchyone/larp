@@ -719,11 +719,13 @@ impl Module {
             }
         }
         let (idom, _, _, _, preds) = self.natural_loops();
-        let mut stack = vec![x];
-        let mut done: HashSet<u32> = HashSet::new();
-        while let Some(v) = stack.pop() {
+        // (strict: under a join, where a value must be alike in the run as
+        // it is, not taken at the run's first thread: a join is not made again)
+        let mut stack = vec![(x, false)];
+        let mut done: HashSet<(u32, bool)> = HashSet::new();
+        while let Some((v, strict)) = stack.pop() {
             let V::Inst(i) = v else { continue };
-            if !done.insert(i) || of_group.contains(&i) {
+            if !done.insert((i, strict)) || of_group.contains(&i) {
                 continue;
             }
             if of_index(self, roles, v, &mut memo, 0) {
@@ -736,6 +738,10 @@ impl Module {
                     }
                 });
                 if !same {
+                    if strict {
+                        debug_split(|| format!("not alike in waves under a join: {i}"));
+                        return None;
+                    }
                     // the value of the run's first thread, where every thread of the run comes
                     leaves.push(i);
                 }
@@ -761,11 +767,11 @@ impl Module {
                 region.insert(top);
                 for r in region {
                     if let Some(Term::CondBr(c, ..)) = self.blocks[r].term {
-                        stack.push(c);
+                        stack.push((c, true));
                     }
                 }
                 for &(v, _) in inc {
-                    stack.push(v);
+                    stack.push((v, true));
                 }
                 continue;
             }
@@ -781,12 +787,13 @@ impl Module {
                     || s == "annotateHandle";
                 // (nothing in the program writes memory: a read is a function of its place)
                 let read = effect(&self.funcs[*f as usize]) == Effect::Reads && !self.has_aliasing_memory_write();
+                // (a first-lane read is alike in the run; the vertex program
+                // makes it as its own first-lane read is made, or refuses it)
                 if first {
-                    stack.push(args[1]);
                     continue;
                 }
                 if fixed || read {
-                    stack.extend(args[1..].iter().copied().filter(|a| !matches!(a, V::Const(_))));
+                    stack.extend(args[1..].iter().copied().filter(|a| !matches!(a, V::Const(_))).map(|a| (a, strict)));
                     continue;
                 }
             }
@@ -800,7 +807,7 @@ impl Module {
                 });
                 return None;
             }
-            for_each_operand(&self.insts[i as usize].op, |o| stack.push(o));
+            for_each_operand(&self.insts[i as usize].op, |o| stack.push((o, strict)));
         }
         Some(leaves)
     }
@@ -825,7 +832,8 @@ impl Module {
             }
             memo.insert(i, false);
             let mut r = false;
-            if !matches!(m.insts[i as usize].op, Op::Phi(_)) {
+            let first = matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst."));
+            if !first && !matches!(m.insts[i as usize].op, Op::Phi(_)) {
                 for_each_operand(&m.insts[i as usize].op, |o| r |= on_leaf(m, o, leaf, memo));
             }
             memo.insert(i, r);
@@ -885,14 +893,11 @@ impl Module {
                     return w;
                 }
                 let mut op = m.insts[i as usize].op.clone();
-                if let Op::Call(f, args) = &op
+                if let Op::Call(f, _) = &op
                     && m.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst.")
                 {
-                    // the first thread's own value
-                    let y = args[1];
-                    let w = again(m, b, y, flat, first, roles, in_leaf, leaf, memo, made, failed);
-                    made.insert(i, w);
-                    return w;
+                    // alike in the run: as the vertex program makes it
+                    return v;
                 }
                 if matches!(op, Op::Phi(_)) {
                     *failed = true;
