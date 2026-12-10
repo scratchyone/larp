@@ -162,6 +162,29 @@ class EndToEnd(unittest.TestCase):
             self.assertAlmostEqual(b["ms"], 1.2, places=6)  # isolated range duration
             self.assertAlmostEqual(b["hw_sol_ms"], 1.02, places=6)
 
+    def test_cause_attribution(self):
+        res, _ = self.run_case(70_000_000.0, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            gp, db = make(tmp, 70_000_000.0, 0)
+            st = os.path.join(tmp, "static.tsv")
+            with open(st, "w") as f:
+                f.write("hash\tconsole_insts\ttranslated_insts\naaaaaaaaaaaaaaaa\t100\t300\n")
+            at = os.path.join(tmp, "attrib.csv")
+            with open(at, "w") as f:
+                f.write("hash,role_core,role_legacy_mul_guard,role_descriptor_handle,from_salu,from_smem,from_valu,from_vmem,from_ds,from_other\n")
+                f.write("aaaaaaaaaaaaaaaa,100,50,50,20,5,70,5,0,0\n")
+            out = os.path.join(tmp, "r")
+            res = sa.run(["--gpuprof", gp, "--nsys", db, "--static", st, "--attrib", at, "--out", out])
+            a = {r["key"]: r for r in res["rows"]}["cs aaaaaaaaaaaaaaaa"]
+            c = a["causes"]
+            tr = a["gap_translation_ms"]
+            # counts: legacy 50, descriptor 50, scalar = 100 * 25/100 = 25 -> 125
+            self.assertAlmostEqual(c["legacy-mul guards"], tr * 50 / 125, places=6)
+            self.assertAlmostEqual(c["scalar made per-lane"], tr * 25 / 125, places=6)
+            self.assertAlmostEqual(sum(c.values()), a["gap_ms"], places=6)
+            with open(out + ".md") as f:
+                self.assertIn("Gap by cause", f.read())
+
     def test_timing_only_without_counters(self):
         with tempfile.TemporaryDirectory() as tmp:
             gp, _ = make(tmp, 70_000_000.0, 0)

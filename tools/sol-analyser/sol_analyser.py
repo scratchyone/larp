@@ -653,6 +653,7 @@ class Row:
     gap_efficiency_ms: float = float("nan")
     gap_translation_ms: float = float("nan")
     confidence: str = ""
+    causes: Dict[str, float] = field(default_factory=dict)  # estimate: ms of gap per cause
     notes: List[str] = field(default_factory=list)
 
 
@@ -840,6 +841,86 @@ def fmt(v: float, nd: int = 3) -> str:
     return "–" if v is None or (isinstance(v, float) and math.isnan(v)) else f"{v:.{nd}f}"
 
 
+CODE_CAUSES = {
+    # translation gap -> code causes, by the translator's own instruction roles
+    "legacy-mul guards": ("role_legacy_mul_guard",),
+    "descriptor chains": ("role_descriptor_handle", "role_table_page_read", "role_address_check"),
+    "wave/lane emulation": ("role_exec_guard", "role_lane_pairing_wave64", "role_cross_lane_emulation", "role_old_value_merge"),
+    "other scaffolding": ("role_join_phi", "role_format_decode", "role_f16_rounding", "role_exact_semantics_emulation",
+                          "role_bitcast", "role_io", "role_spill", "role_control", "role_loop_limit", "role_other", "role_opt_created"),
+}
+
+
+def load_attrib(path: Optional[str]) -> Dict[str, Dict[str, float]]:
+    """Per-program translator role counts (decomp-census CSV with a hash column)."""
+    if not path:
+        return {}
+    out: Dict[str, Dict[str, float]] = {}
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            h = (row.get("hash") or "").strip().lower()
+            if not h:
+                continue
+            vals = {}
+            for k, v in row.items():
+                try:
+                    vals[k] = float(v)
+                except (TypeError, ValueError):
+                    pass
+            out[h] = vals
+    return out
+
+
+def attribute_causes(rows: List[Row], attrib: Dict[str, Dict[str, float]]) -> None:
+    """Split each row's gap into causes (ESTIMATE).
+
+    Efficiency part (ms - hw SOL) goes by limiter class. Translation part
+    (hw SOL - native SOL) goes by the program's translated-instruction roles:
+    the scaffolding roles name their cause, and the core instructions that
+    came from scalar (SALU/SMEM) console ops are 'scalar made per-lane'; the
+    core instructions from vector/memory ops count as native work and carry
+    none of the gap.
+    """
+    for r in rows:
+        if math.isnan(r.gap_ms):
+            continue
+        eff = max(0.0, r.gap_efficiency_ms)
+        lim = r.limiter
+        if lim.startswith("occupancy: registers"):
+            r.causes["register pressure (occupancy)"] = eff
+        elif lim.startswith("occupancy"):
+            r.causes["few warps / small launches"] = eff
+        elif lim.startswith("underfill"):
+            r.causes["tail / barriers / launch overhead"] = eff
+        elif lim.startswith("latency"):
+            r.causes["latency (memory or dependency stalls)"] = eff
+        else:
+            r.causes["headroom under the bound unit"] = eff
+        tr = max(0.0, r.gap_translation_ms)
+        if tr <= 0:
+            continue
+        counts: Dict[str, float] = {}
+        found = False
+        for _, h in r.programs:
+            a = attrib.get(h.lower())
+            if not a:
+                continue
+            found = True
+            for cause, cols in CODE_CAUSES.items():
+                counts[cause] = counts.get(cause, 0.0) + sum(a.get(c, 0.0) for c in cols)
+            core = a.get("role_core", 0.0)
+            tot_from = sum(a.get(k, 0.0) for k in ("from_salu", "from_smem", "from_valu", "from_vmem", "from_ds", "from_other"))
+            scalar = (a.get("from_salu", 0.0) + a.get("from_smem", 0.0)) / tot_from if tot_from else 0.0
+            counts["scalar made per-lane"] = counts.get("scalar made per-lane", 0.0) + core * scalar
+        tot = sum(counts.values())
+        if not found or tot <= 0:
+            r.causes["translation (unattributed: no role data)"] = tr
+            continue
+        for cause, n in counts.items():
+            if n > 0:
+                r.causes[cause] = r.causes.get(cause, 0.0) + tr * n / tot
+
+
 def render_md(cap: Capture, rows: List[Row], al: Optional[Dict[str, float]], ctr: Optional[Counters], args, top: int) -> str:
     total = sum(r.ms for r in rows)
     o = []
@@ -883,6 +964,16 @@ def render_md(cap: Capture, rows: List[Row], al: Optional[Dict[str, float]], ctr
     o.append("|---|---|---|---|---|")
     for k, v in sorted(kinds.items(), key=lambda kv: -kv[1][0]):
         o.append(f"| {k} | {v[3]} | {v[0]:.3f} | {v[1]:.3f} | {v[2]:.3f} |")
+    causes: Dict[str, float] = {}
+    for r in rows:
+        for k, v in r.causes.items():
+            causes[k] = causes.get(k, 0.0) + v
+    if causes:
+        o.append("\n## Gap by cause (ESTIMATE: efficiency part by limiter class, translation part by translator roles)\n")
+        o.append("| cause | ms |")
+        o.append("|---|---|")
+        for k, v in sorted(causes.items(), key=lambda kv: -kv[1]):
+            o.append(f"| {k} | {v:.3f} |")
     lim: Dict[str, float] = {}
     for r in rows:
         if r.limiter:
@@ -922,6 +1013,7 @@ def row_dict(r: Row) -> dict:
         "counters": r.pct,
         "counts": r.sums,
         "work": r.work,
+        "causes": r.causes,
         "notes": r.notes,
     }
 
@@ -932,6 +1024,7 @@ def run(argv: Optional[Sequence[str]] = None) -> dict:
     p.add_argument("--nsys", help="nsys export -t sqlite of the GPU-metrics report taken during the capture")
     p.add_argument("--static", help="TSV: hash, console_insts, translated_insts[, regs]")
     p.add_argument("--probe", help="blackwell-probe measure --json output")
+    p.add_argument("--attrib", help="decomp-census per-shader CSV with hash + role_* (+ from_*) columns")
     p.add_argument("--out", default="sol-report", help="output prefix (.md, .json, .csv)")
     p.add_argument("--top", type=int, default=40)
     p.add_argument("--offset-ns", type=float, help="skip alignment and use this offset")
@@ -968,6 +1061,7 @@ def run(argv: Optional[Sequence[str]] = None) -> dict:
             al = None
     rows = aggregate(cap, att)
     model(rows, load_static(args.static), load_probe(args.probe), args)
+    attribute_causes(rows, load_attrib(args.attrib))
     rows.sort(key=lambda r: -(r.gap_ms if not math.isnan(r.gap_ms) else r.ms))
 
     md = render_md(cap, rows, al, ctr, args, args.top)
