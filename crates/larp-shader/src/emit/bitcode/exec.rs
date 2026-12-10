@@ -122,6 +122,8 @@ pub struct HostModel {
     /// below the least normal (tininess before rounding), else when the rounded
     /// result is a denormal.
     pub f32_tiny_before_rounding: bool,
+    /// Out-of-range float-to-integer conversions saturate (D3D), else give 0.
+    pub fp_to_int_saturates: bool,
 }
 
 impl HostModel {
@@ -136,6 +138,7 @@ impl HostModel {
         zero_order: ZeroOrder::Signed,
         f32_to_f16: Rounding::NearestEven,
         f32_tiny_before_rounding: false,
+        fp_to_int_saturates: true,
     };
 }
 
@@ -545,8 +548,14 @@ impl Machine<'_> {
                     (0.0, 2f64.powi(tb as i32))
                 };
                 if x.is_nan() || x < lo || x >= hi {
-                    self.out.undefined.push(format!("{op:?} of {a:#x} out of range (poison); taken as 0"));
-                    return 0;
+                    // LLVM: poison. D3D's float-to-integer rule (D3D11.3 functional
+                    // spec): NaN gives 0, the rest saturates; the host's choice.
+                    self.out.undefined.push(format!("{op:?} of {a:#x} out of range (LLVM poison; D3D saturates)"));
+                    if !self.host.fp_to_int_saturates || x.is_nan() {
+                        return 0;
+                    }
+                    let v = if x < lo { lo } else { hi - 1.0 };
+                    return (if signed { v as i64 as u64 } else { v as u64 }) & mask(tb);
                 }
                 (if signed { x as i64 as u64 } else { x as u64 }) & mask(tb)
             }

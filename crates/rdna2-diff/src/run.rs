@@ -52,6 +52,7 @@ pub const NV_GUESS: HostModel = HostModel {
     zero_order: ZeroOrder::Signed,
     f32_to_f16: Rounding::TowardZero,
     f32_tiny_before_rounding: false,
+    fp_to_int_saturates: true,
 };
 
 /// Every model the host-defined search tries.
@@ -65,7 +66,7 @@ pub fn models() -> Vec<HostModel> {
                     for zero_order in [ZeroOrder::Signed, ZeroOrder::First, ZeroOrder::Second] {
                         for f32_to_f16 in [Rounding::TowardZero, Rounding::NearestEven] {
                             for f32_tiny_before_rounding in [false, true] {
-                                v.push(HostModel { f32_denorm, f16_denorm, f64_denorm: f16_denorm, nan, fmad_fused, zero_order, f32_to_f16, f32_tiny_before_rounding });
+                                v.push(HostModel { f32_denorm, f16_denorm, f64_denorm: f16_denorm, nan, fmad_fused, zero_order, f32_to_f16, f32_tiny_before_rounding, fp_to_int_saturates: true });
                             }
                         }
                     }
@@ -233,6 +234,46 @@ pub fn forms(op: &Op) -> Vec<Form> {
             }
         }
     }
+    v
+}
+
+/// The modifier forms of `op` (e64, wave32), for the whole-program reference only:
+/// abs/neg on every and on single sources, omod 1-3, clamp, clamp with omod; for VOP3P,
+/// neg/neg_hi and op_sel/op_sel_hi variants.
+pub fn mod_forms(op: &Op) -> Vec<Form> {
+    let Some(place) = enc::places().get(op.name) else { return Vec::new() };
+    let n = op.src.iter().filter(|t| **t != Ty::Bit).count() as u8;
+    let all = (1u8 << n) - 1;
+    let base = Form { salu: false, e64: true, wave64: false, mods: Mods::default() };
+    let mut v = Vec::new();
+    if place.enc == Encoding::Vop3p {
+        let d = Mods { opsel_hi: 7, ..Mods::default() };
+        for m in [
+            Mods { neg: all, ..d },
+            Mods { neg_hi: all, ..d },
+            Mods { neg: 1, neg_hi: 2 & all, ..d },
+            Mods { opsel: all, ..d },
+            Mods { opsel_hi: 0, ..d },
+            Mods { opsel: 1, opsel_hi: 6 & 7, ..d },
+            Mods { clamp: true, ..d },
+        ] {
+            v.push(Form { mods: m, ..base });
+        }
+    } else if op.float_mods && op.src.iter().any(|t| t.is_float()) {
+        let mut ms = vec![
+            Mods { abs: all, ..Mods::default() },
+            Mods { neg: all, ..Mods::default() },
+            Mods { neg: 1, ..Mods::default() },
+            Mods { abs: 1, neg: 2 & all, ..Mods::default() },
+        ];
+        if op.dst.is_some_and(|t| t.is_float()) {
+            ms.extend([1, 2, 3].map(|o| Mods { omod: o, ..Mods::default() }));
+            ms.push(Mods { clamp: true, ..Mods::default() });
+            ms.push(Mods { clamp: true, omod: 1, ..Mods::default() });
+        }
+        v.extend(ms.into_iter().map(|m| Form { mods: m, ..base }));
+    }
+    v.retain(|f| body(op, *f).is_ok());
     v
 }
 
