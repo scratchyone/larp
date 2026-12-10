@@ -54,6 +54,7 @@
 //! compare-and-exchange loop on the pool's globals and may run on any
 //! thread.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
@@ -65,6 +66,75 @@ const FRAMES: u64 = 3;
 /// Slots waiting at most. The pool holds 327,680; a driven run frees up to
 /// some 2,800 a frame.
 const LIMIT: usize = 65_536;
+/// Retain at most 32 KiB of ready-slot scratch per thread. Larger bursts are
+/// released rather than becoming permanent per-thread memory.
+const READY_SCRATCH_CAP: usize = 4_096;
+
+thread_local! {
+    static READY_SCRATCH: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A batch returned by Queue::take_ready. Its bounded thread-local Vec is
+/// returned to the scratch slot when the batch has been sent or discarded.
+#[derive(Debug)]
+struct ReadyBatch(Vec<u64>);
+
+impl ReadyBatch {
+    fn take() -> Self {
+        Self(READY_SCRATCH.with(|scratch| std::mem::take(&mut *scratch.borrow_mut())))
+    }
+
+    fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    fn push(&mut self, slot: u64) {
+        self.0.push(slot);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, u64> {
+        self.0.iter()
+    }
+
+    #[cfg(test)]
+    fn as_slice(&self) -> &[u64] {
+        &self.0
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    #[cfg(test)]
+    fn discard(mut self) {
+        drop(std::mem::take(&mut self.0));
+    }
+}
+
+impl Drop for ReadyBatch {
+    fn drop(&mut self) {
+        self.0.clear();
+        let capacity = self.0.capacity();
+        if capacity == 0 || capacity > READY_SCRATCH_CAP {
+            return;
+        }
+        READY_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            if scratch.capacity() < capacity {
+                *scratch = std::mem::take(&mut self.0);
+            }
+        });
+    }
+}
 
 struct Waiting {
     slot: u64,
@@ -75,6 +145,7 @@ struct Waiting {
     stamp: u64,
 }
 
+<<<<<<< HEAD
 struct Queue {
     entries: VecDeque<Waiting>,
     /// Length of the stamped prefix `entries[0..stamped]` whose entries all
@@ -136,6 +207,71 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 /// Lock-free mirror of `!QUEUE.entries.is_empty()` so [`send`] skips locking
 /// `QUEUE` when idle.
 static HAS_WAITING: AtomicBool = AtomicBool::new(false);
+||||||| eae4837
+static QUEUE: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+=======
+struct Queue {
+    entries: VecDeque<Waiting>,
+    /// Length of the stamped prefix `entries[0..stamped]` whose entries all
+    /// have `stamp != 0`; every entry at `stamped..` still has `stamp == 0`.
+    /// Advancing this cursor avoids rescanning thousands of already-stamped
+    /// entries on every `defer` / `send`.
+    stamped: usize,
+}
+
+impl Queue {
+    const fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            stamped: 0,
+        }
+    }
+
+    fn push(&mut self, slot: u64, frame: u64) {
+        self.entries.push_back(Waiting { slot, frame, stamp: 0 });
+    }
+
+    /// Stamps newly eligible entries starting at `self.stamped` and drains all
+    /// entries whose wait is over (or that exceed `LIMIT`).
+    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (ReadyBatch, u64, u64) {
+        if self.entries.is_empty() {
+            return (ReadyBatch::empty(), 0, 0);
+        }
+        // Oldest first, so the frames and the stamps rise along the queue.
+        let stamp_value = started.max(1);
+        while let Some(w) = self.entries.get_mut(self.stamped) {
+            if frame < w.frame.saturating_add(FRAMES) {
+                break;
+            }
+            w.stamp = stamp_value;
+            self.stamped += 1;
+        }
+        let mut ready = ReadyBatch::take();
+        let mut early = 0u64;
+        let mut waited_frames = 0u64;
+        while let Some(w) = self.entries.front() {
+            let over = self.entries.len() > LIMIT;
+            if !over && (w.stamp == 0 || finished < w.stamp) {
+                break;
+            }
+            let was_stamped = w.stamp != 0;
+            early += u64::from(over && (!was_stamped || finished < w.stamp));
+            waited_frames += frame.saturating_sub(w.frame);
+            ready.push(w.slot);
+            self.entries.pop_front();
+            if was_stamped {
+                self.stamped -= 1;
+            }
+        }
+        (ready, early, waited_frames)
+    }
+}
+
+static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+/// Lock-free mirror of `!QUEUE.entries.is_empty()` so [`send`] skips locking
+/// `QUEUE` when idle.
+static HAS_WAITING: AtomicBool = AtomicBool::new(false);
+>>>>>>> origin/stage2-v20
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -192,6 +328,7 @@ pub fn defer(slot: u64) {
     let push = PUSH.load(Relaxed);
     let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+<<<<<<< HEAD
         let frame = crate::frame::current();
         q.push(slot, frame);
         MOST.fetch_max(q.entries.len() as u64, Relaxed);
@@ -206,6 +343,25 @@ pub fn defer(slot: u64) {
     };
     if push != 0 {
         finish_send(push, ready, early, waited_frames);
+||||||| eae4837
+        q.push_back(Waiting { slot, frame, stamp: 0 });
+        MOST.fetch_max(q.len() as u64, Relaxed);
+=======
+        let frame = crate::frame::current();
+        q.push(slot, frame);
+        MOST.fetch_max(q.entries.len() as u64, Relaxed);
+        let out = if push != 0 {
+            let (started, finished) = (crate::host::started(), crate::host::finished());
+            q.take_ready(frame, started, finished)
+        } else {
+            (ReadyBatch::empty(), 0, 0)
+        };
+        HAS_WAITING.store(!q.entries.is_empty(), Release);
+        out
+    };
+    if push != 0 {
+        finish_send(push, ready, early, waited_frames);
+>>>>>>> origin/stage2-v20
     }
 }
 
@@ -230,6 +386,7 @@ pub(crate) fn send() {
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
         }
+<<<<<<< HEAD
         out
     };
     finish_send(push, ready, early, waited_frames);
@@ -238,6 +395,27 @@ pub(crate) fn send() {
 fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
     if waited_frames > 0 {
         FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
+||||||| eae4837
+        while let Some(w) = q.front() {
+            let over = q.len() > LIMIT;
+            if !over && (w.stamp == 0 || finished < w.stamp) {
+                break;
+            }
+            early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
+            FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
+            ready.push(w.slot);
+            q.pop_front();
+        }
+=======
+        out
+    };
+    finish_send(push, ready, early, waited_frames);
+}
+
+fn finish_send(push: usize, ready: ReadyBatch, early: u64, waited_frames: u64) {
+    if waited_frames > 0 {
+        FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
+>>>>>>> origin/stage2-v20
     }
     if early > 0 {
         FRAME[EARLY].fetch_add(early, Relaxed);
@@ -252,17 +430,37 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
+<<<<<<< HEAD
     #[cfg(feature = "diagnostics")]
     if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         for &slot in &ready {
             w.remove(&slot);
         }
     }
+||||||| eae4837
+=======
+    #[cfg(feature = "diagnostics")]
+    if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        for &slot in ready.iter() {
+            w.remove(&slot);
+        }
+    }
+>>>>>>> origin/stage2-v20
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
+<<<<<<< HEAD
     for slot in ready {
+||||||| eae4837
+    for slot in ready {
+        #[cfg(feature = "diagnostics")]
+        if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            w.remove(&slot);
+        }
+=======
+    for &slot in ready.iter() {
+>>>>>>> origin/stage2-v20
         // Before the push: once the pool has the slot, a view written there
         // on another thread is made at once and must find no hold.
         crate::texevents::slot_returning(slot);
@@ -362,6 +560,7 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
+<<<<<<< HEAD
 }
 
 #[cfg(test)]
@@ -534,4 +733,279 @@ mod tests {
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
     }
+||||||| eae4837
+=======
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clear_ready_scratch() {
+        READY_SCRATCH.with(|scratch| drop(std::mem::take(&mut *scratch.borrow_mut())));
+    }
+
+    fn ready_scratch_capacity() -> usize {
+        READY_SCRATCH.with(|scratch| scratch.borrow().capacity())
+    }
+
+    fn ref_take_ready(
+        q: &mut VecDeque<Waiting>,
+        frame: u64,
+        started: u64,
+        finished: u64,
+    ) -> (Vec<u64>, u64, u64) {
+        if q.is_empty() {
+            return (Vec::new(), 0, 0);
+        }
+        for w in q.iter_mut() {
+            if w.stamp != 0 {
+                continue;
+            }
+            if frame < w.frame.saturating_add(FRAMES) {
+                break;
+            }
+            w.stamp = started.max(1);
+        }
+        let mut ready = Vec::new();
+        let mut early = 0u64;
+        let mut waited_frames = 0u64;
+        while let Some(w) = q.front() {
+            let over = q.len() > LIMIT;
+            if !over && (w.stamp == 0 || finished < w.stamp) {
+                break;
+            }
+            early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
+            waited_frames += frame.saturating_sub(w.frame);
+            ready.push(w.slot);
+            q.pop_front();
+        }
+        (ready, early, waited_frames)
+    }
+
+    #[test]
+    fn queue_stamp_cursor_matches_full_scan_and_limit_eviction() {
+        let mut fast = Queue::new();
+        let mut reference: VecDeque<Waiting> = VecDeque::new();
+        let mut slot = 0x1000u64;
+        let mut frame = 1u64;
+        let mut started = 1u64;
+        let mut finished = 0u64;
+
+        let check_invariant = |q: &Queue, r: &VecDeque<Waiting>| {
+            assert_eq!(q.entries.len(), r.len());
+            assert!(q.stamped <= q.entries.len());
+            for (i, (a, b)) in q.entries.iter().zip(r.iter()).enumerate() {
+                assert_eq!((a.slot, a.frame, a.stamp), (b.slot, b.frame, b.stamp));
+                if i < q.stamped {
+                    assert_ne!(a.stamp, 0, "prefix index {i} must be stamped");
+                } else {
+                    assert_eq!(a.stamp, 0, "suffix index {i} must be unstamped");
+                }
+            }
+        };
+
+        // Steady-state frames with staggered submissions & finishes.
+        for step in 0..400u64 {
+            if step % 20 == 0 {
+                frame += 1;
+            }
+            if step % 7 == 0 {
+                started += 1;
+            }
+            if step % 11 == 0 && finished < started {
+                finished += 1;
+            }
+            for _ in 0..5 {
+                slot += 0x20;
+                fast.push(slot, frame);
+                reference.push_back(Waiting { slot, frame, stamp: 0 });
+                let got = fast.take_ready(frame, started, finished);
+                let exp = ref_take_ready(&mut reference, frame, started, finished);
+                assert_eq!(got.0.as_slice(), exp.0.as_slice());
+                assert_eq!(got.1, exp.1);
+                assert_eq!(got.2, exp.2);
+                check_invariant(&fast, &reference);
+            }
+        }
+
+        // Drain everything.
+        frame += FRAMES + 1;
+        started += 1;
+        finished = started;
+        let got = fast.take_ready(frame, started, finished);
+        let exp = ref_take_ready(&mut reference, frame, started, finished);
+        assert_eq!(got.0.as_slice(), exp.0.as_slice());
+        assert_eq!(got.1, exp.1);
+        assert_eq!(got.2, exp.2);
+        assert!(fast.entries.is_empty());
+        assert_eq!(fast.stamped, 0);
+
+        // Exceed LIMIT while stamped == 0 (all unstamped -> early eviction must not underflow stamped).
+        for _ in 0..=LIMIT + 10 {
+            slot += 0x20;
+            fast.push(slot, frame);
+            reference.push_back(Waiting { slot, frame, stamp: 0 });
+        }
+        let got = fast.take_ready(frame, started, finished);
+        let exp = ref_take_ready(&mut reference, frame, started, finished);
+        assert_eq!(got.0.as_slice(), exp.0.as_slice());
+        assert_eq!(got.1, exp.1);
+        assert_eq!(got.2, exp.2);
+        assert_eq!(got.1, 11);
+        assert_eq!(fast.stamped, 0);
+        check_invariant(&fast, &reference);
+
+        // Exceed LIMIT with a mix of stamped (unfinished) and unstamped entries.
+        frame += FRAMES;
+        started += 10;
+        let got = fast.take_ready(frame, started, finished);
+        let exp = ref_take_ready(&mut reference, frame, started, finished);
+        assert_eq!(got.0.as_slice(), exp.0.as_slice());
+        assert_eq!(got.1, exp.1);
+        assert_eq!(got.2, exp.2);
+        assert_eq!(fast.stamped, LIMIT);
+        for _ in 0..5 {
+            slot += 0x20;
+            fast.push(slot, frame);
+            reference.push_back(Waiting { slot, frame, stamp: 0 });
+        }
+        let got = fast.take_ready(frame, started, finished);
+        let exp = ref_take_ready(&mut reference, frame, started, finished);
+        assert_eq!(got.0.as_slice(), exp.0.as_slice());
+        assert_eq!(got.1, exp.1);
+        assert_eq!(got.2, exp.2);
+        assert_eq!(got.1, 5);
+        assert_eq!(fast.stamped, LIMIT - 5);
+        check_invariant(&fast, &reference);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_slotfree_cursor_vs_full_scan() {
+        use std::time::Instant;
+
+        // Driven run: ~2,800 frees/frame x 3+ frames queued (~8,400 entries, first 2,800 stamped waiting on GPU finish).
+        let mut fast = Queue::new();
+        let mut old: VecDeque<Waiting> = VecDeque::new();
+        for f in 1..=4u64 {
+            for i in 0..2_800u64 {
+                let s = (f << 20) + i * 32;
+                fast.push(s, f);
+                old.push_back(Waiting { slot: s, frame: f, stamp: 0 });
+            }
+        }
+        // Frame 4: frame-1 entries get stamped with stamp=10 (still in flight, finished=9).
+        let _ = fast.take_ready(4, 10, 9);
+        let _ = ref_take_ready(&mut old, 4, 10, 9);
+
+        let defers = 2_800u64;
+        let t0 = Instant::now();
+        for i in 0..defers {
+            let s = (5u64 << 20) + i * 32;
+            old.push_back(Waiting { slot: s, frame: 4, stamp: 0 });
+            let (ready, _, _) = ref_take_ready(&mut old, 4, 10, 9);
+            std::hint::black_box(ready);
+        }
+        let old_dt = t0.elapsed();
+
+        let t1 = Instant::now();
+        for i in 0..defers {
+            let s = (5u64 << 20) + i * 32;
+            fast.push(s, 4);
+            let (ready, _, _) = fast.take_ready(4, 10, 9);
+            std::hint::black_box(ready);
+        }
+        let new_dt = t1.elapsed();
+
+        eprintln!(
+            "{defers} defers in one frame (2,800 stamped + 8,400 queued): old(O(N^2) rescan)={:.3} ms -> new(O(1) cursor)={:.3} ms, speedup={:.1}x",
+            old_dt.as_secs_f64() * 1e3,
+            new_dt.as_secs_f64() * 1e3,
+            old_dt.as_secs_f64() / new_dt.as_secs_f64(),
+        );
+    }
+
+    #[test]
+    fn ready_batch_reuses_bounded_thread_local_scratch() {
+        clear_ready_scratch();
+        let mut q = Queue::new();
+        let mut retained_capacity = 0;
+        for batch in 0..4u64 {
+            let frame = batch * FRAMES;
+            for i in 0..2_800u64 {
+                q.push((batch << 20) + i * 32, frame);
+            }
+            let before = ready_scratch_capacity();
+            let (ready, _, _) = q.take_ready(frame + FRAMES, 10, 10);
+            assert_eq!(ready.len(), 2_800);
+            assert!(ready.capacity() >= 2_800);
+            if batch == 0 {
+                assert_eq!(before, 0);
+                retained_capacity = ready.capacity();
+            } else {
+                assert_eq!(before, retained_capacity);
+                assert_eq!(ready.capacity(), retained_capacity);
+            }
+            drop(ready);
+        }
+        assert_eq!(ready_scratch_capacity(), retained_capacity);
+
+        clear_ready_scratch();
+        drop(ReadyBatch(Vec::with_capacity(READY_SCRATCH_CAP + 1)));
+        assert_eq!(
+            ready_scratch_capacity(),
+            0,
+            "oversized bursts must not be retained"
+        );
+        clear_ready_scratch();
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_ready_batch_scratch_reuse() {
+        use std::time::Instant;
+
+        const BATCHES: u64 = 512;
+        const SLOTS: u64 = 2_800;
+
+        fn run(reuse: bool) -> (std::time::Duration, usize, usize) {
+            clear_ready_scratch();
+            let mut q = Queue::new();
+            let mut growths = 0usize;
+            let start = Instant::now();
+            for batch in 0..BATCHES {
+                let frame = batch * FRAMES;
+                for i in 0..SLOTS {
+                    q.push((batch << 20) + i * 32, frame);
+                }
+                let before = ready_scratch_capacity();
+                let (ready, _, _) = q.take_ready(frame + FRAMES, 10, 10);
+                if ready.capacity() > before {
+                    growths += 1;
+                }
+                std::hint::black_box(ready.len());
+                if reuse {
+                    drop(ready);
+                } else {
+                    ready.discard();
+                }
+            }
+            let result = (start.elapsed(), growths, ready_scratch_capacity());
+            clear_ready_scratch();
+            result
+        }
+
+        let (fresh, fresh_growths, fresh_retained) = run(false);
+        let (reused, reused_growths, reused_retained) = run(true);
+        eprintln!(
+            "{BATCHES} batches x {SLOTS} slots: fresh capacity-growth batches={fresh_growths}, retained={} B; reused capacity-growth batches={reused_growths}, retained={} B; fresh={:.3} ms, reused={:.3} ms, speedup={:.2}x",
+            fresh_retained * std::mem::size_of::<u64>(),
+            reused_retained * std::mem::size_of::<u64>(),
+            fresh.as_secs_f64() * 1e3,
+            reused.as_secs_f64() * 1e3,
+            fresh.as_secs_f64() / reused.as_secs_f64(),
+        );
+    }
+>>>>>>> origin/stage2-v20
 }

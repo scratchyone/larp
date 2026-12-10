@@ -231,7 +231,30 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
             ((raw << (at & 7)) >> (32 - LENGTH_BITS)) as usize
         } else {
             let mut cursor = Cursor { data, pos: at };
+<<<<<<< HEAD
             cursor.bits(LENGTH_BITS)? as usize
+||||||| eae4837
+            let bits = cursor.bits(LENGTH_BITS)? as usize;
+            // The same rule as `read_frame`: a length that does not cover its own
+            // field is not a frame. A zero length would never move `at`, so a
+            // damaged packet would loop here for good.
+            if bits <= LENGTH_BITS as usize {
+                return None;
+            }
+            at += bits;
+            number += 1;
+=======
+            let bits = cursor.bits(LENGTH_BITS)? as usize;
+            // The same rule as `read_frame`: a length that does not cover its own
+            // field is not a frame, and `0x7fff` is the end-of-packet sentinel.
+            // A zero length would never move `at`, so a damaged packet would loop
+            // here for good.
+            if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+                return None;
+            }
+            at += bits;
+            number += 1;
+>>>>>>> origin/stage2-v20
         };
         // The same rule as `read_frame_into`: a length that does not cover its
         // own field is not a frame, and `0x7fff` is the end-of-packet sentinel.
@@ -2655,6 +2678,7 @@ mod tests {
         assert!(out.iter().all(|&s| s == 0));
     }
 
+<<<<<<< HEAD
     #[test]
     fn resume_rejects_invalid_block_len_without_clobbering_state() {
         let mut dec = Decoder::new(2, 48_000);
@@ -2674,6 +2698,26 @@ mod tests {
         assert!(!dec.resume(&bad));
         assert_eq!(dec.carry(), before);
     }
+||||||| eae4837
+=======
+    #[test]
+    fn resume_rejects_invalid_block_len_without_clobbering_state() {
+        let mut dec = Decoder::new(2, 48_000);
+        let initial = Carry {
+            block_len: [128, 256],
+            samples: (0..FRAME_SAMPLES).map(|i| ((i % 100) as i16) * 100).collect(),
+        };
+        assert!(dec.resume(&initial));
+        let before = dec.carry();
+
+        let bad = Carry {
+            block_len: [256, 100],
+            samples: vec![4096; FRAME_SAMPLES],
+        };
+        assert!(!dec.resume(&bad));
+        assert_eq!(dec.carry(), before);
+    }
+>>>>>>> origin/stage2-v20
 
     #[test]
     fn next_frame_stops_on_end_sentinel_before_start() {

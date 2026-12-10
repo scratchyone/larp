@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -25,7 +25,13 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+<<<<<<< HEAD
 mod haptics;
+||||||| eae4837
+=======
+pub mod steam_haptics;
+mod haptics;
+>>>>>>> origin/stage2-v20
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -81,6 +87,7 @@ pub fn xinput_pad_present() -> bool {
 /// dynamic lightbar, and USB PadHaptics audio hooks, and registers a console
 /// control handler so Ctrl+C / console close releases active triggers cleanly.
 pub fn install_dualsense_triggers() {
+<<<<<<< HEAD
     #[cfg(windows)]
     {
         playstation::install_hook();
@@ -167,6 +174,55 @@ fn install_console_ctrl_handler() {
             SetConsoleCtrlHandler(Some(on_ctrl), 1);
         }
     });
+||||||| eae4837
+    playstation::install_hook();
+=======
+    #[cfg(windows)]
+    {
+        playstation::install_hook();
+        haptics::install();
+        steam_haptics::install();
+        install_console_ctrl_handler();
+    }
+}
+
+/// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
+/// connected PlayStation and XInput pads, and stops USB/Steam PadHaptics streaming.
+/// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
+pub fn shutdown() {
+    #[cfg(windows)]
+    {
+        steam_haptics::stop();
+        haptics::stop();
+        playstation::stop_rumble();
+        host::stop_xinput_rumble();
+    }
+}
+
+#[cfg(windows)]
+fn install_console_ctrl_handler() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
+        if ctrl_type <= 2 {
+            shutdown();
+        }
+        0 // FALSE: continue to default handler after pads are released.
+    }
+    INSTALLED.call_once(|| {
+        // SAFETY: valid process-lifetime console control handler.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
+    });
+>>>>>>> origin/stage2-v20
 }
 
 /// The documented errors.
@@ -358,6 +414,68 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     assert!(activity.maps_keys(Auto, true, 610_001));
     assert!(!activity.maps_keys(Pad, true, 610_001));
 }
+
+#[cfg(test)]
+#[test]
+fn shader_reload_chord_defaults_to_ctrl_f9_and_follows_the_variable() {
+    let ctrl_f9 = Chord { modifiers: [Some([0xA2, 0xA3]), None, None], key: 0x78 };
+    assert_eq!(reload_chord_from(None), Some(ctrl_f9));
+    assert_eq!(reload_chord_from(Some(" ")), Some(ctrl_f9));
+    assert_eq!(reload_chord_from(Some("none")), None);
+    assert_eq!(reload_chord_from(Some("OFF")), None);
+    assert_eq!(
+        reload_chord_from(Some("Shift+F11")),
+        Some(Chord { modifiers: [None, Some([0xA0, 0xA1]), None], key: 0x7A })
+    );
+    assert_eq!(reload_chord_from(Some("F6")), Some(Chord { modifiers: [None; 3], key: 0x75 }));
+    assert_eq!(reload_chord_from(Some("Hyper+F9")), Some(ctrl_f9));
+    assert_eq!(reload_chord_from(Some("Ctrl+nokey")), Some(ctrl_f9));
+}
+
+#[cfg(test)]
+#[test]
+fn shader_reload_chord_needs_its_modifier_either_side_and_leaves_f9_alone() {
+    let key = |vk: u8| KeyState { virtual_key: vk, ..Default::default() };
+    let chord = reload_chord_from(None).unwrap();
+    assert_eq!(chord.held(&[key(0x78)]), (false, true), "F9 alone is the overlay's");
+    assert_eq!(chord.held(&[key(0xA2)]), (false, false));
+    assert_eq!(chord.held(&[key(0xA2), key(0x78)]), (true, true));
+    assert_eq!(chord.held(&[key(0xA3), key(0x78)]), (true, true));
+    assert_eq!(chord.held(&[key(0xA0), key(0x78)]), (false, true), "Shift is not Ctrl");
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_profile_key_defaults_to_f11_and_follows_the_variable() {
+    assert_eq!(profile_key_from(None), Some(0x7A));
+    assert_eq!(profile_key_from(Some("  ")), Some(0x7A));
+    assert_eq!(profile_key_from(Some("F12")), Some(0x7B));
+    assert_eq!(profile_key_from(Some("f8")), Some(0x77));
+    assert_eq!(profile_key_from(Some("none")), None);
+    assert_eq!(profile_key_from(Some("OFF")), None);
+    assert_eq!(profile_key_from(Some("no such key")), Some(0x7A));
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_input_adds_gyro_stick_delta_without_overwriting_right_stick() {
+    let coarse = PadState {
+        right_x: 0.4,
+        right_y: -0.25,
+        left_x: -0.8,
+        left_trigger: 0.9,
+        ..Default::default()
+    };
+    let fused = add_mixed_right_stick(coarse, (0.35, 0.5));
+    assert!((fused.right_x - 0.75).abs() < 1e-6);
+    assert!((fused.right_y - 0.25).abs() < 1e-6);
+    assert!((fused.left_x - (-0.8)).abs() < 1e-6);
+    assert!((fused.left_trigger - 0.9).abs() < 1e-6);
+    // Clamps cleanly at [-1.0, 1.0]
+    let clamped = add_mixed_right_stick(coarse, (0.9, -0.9));
+    assert_eq!(clamped.right_x, 1.0);
+    assert_eq!(clamped.right_y, -1.0);
+}
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
@@ -484,15 +602,164 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
+<<<<<<< HEAD
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
 /// press shows the next size or hides the panel.
 /// The title is not given the key.
+||||||| eae4837
+/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
+/// press shows or hides the panel. The title is not given the key.
+=======
+/// Adds mixed-input gyro/trackpad stick fallback `(mx, my)` onto `pad`'s right
+/// stick without overwriting coarse stick input.
+fn add_mixed_right_stick(mut pad: PadState, (mx, my): (f32, f32)) -> PadState {
+    if mx != 0.0 || my != 0.0 {
+        pad.right_x = (pad.right_x + mx).clamp(-1.0, 1.0);
+        pad.right_y = (pad.right_y + my).clamp(-1.0, 1.0);
+    }
+    pad
+}
+
+/// The shader replacements' reload key (`larp_gpu::shader_reload`): Ctrl+F9,
+/// or the chord `LARP_SHADER_RELOAD_KEY` names (`none`: no key). A press
+/// reloads the folder's files into the running game. Its key (F9) is the
+/// chord's while the chord is held, and until it is let go after: the
+/// performance overlay's F9 (alone) does not move, and the title is not
+/// given it. The modifier is left to the title as it was held.
+fn reload_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    static CHORD: std::sync::OnceLock<Option<Chord>> = std::sync::OnceLock::new();
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(chord) = *CHORD.get_or_init(|| reload_chord_from(std::env::var("LARP_SHADER_RELOAD_KEY").ok().as_deref()))
+    else {
+        return keys;
+    };
+    let (held, key_down) = chord.held(&keys);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        larp_gpu::shader_reload::request();
+    }
+    let taken = (held || TAKEN.load(Ordering::Relaxed)) && key_down;
+    TAKEN.store(taken, Ordering::Relaxed);
+    if taken {
+        keys.retain(|k| k.virtual_key != chord.key);
+    }
+    keys
+}
+
+/// A key with modifiers held with it: each modifier a pair of left and right
+/// virtual keys (the host reports those, not the generic ones).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Chord {
+    modifiers: [Option<[u8; 2]>; 3],
+    key: u8,
+}
+
+impl Chord {
+    /// Whether the chord is held, and whether its key is down.
+    fn held(&self, keys: &[KeyState]) -> (bool, bool) {
+        let down = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+        let key = down(self.key);
+        let mods = self.modifiers.iter().flatten().all(|[l, r]| down(*l) || down(*r));
+        (key && mods, key)
+    }
+}
+
+/// The reload chord from `LARP_SHADER_RELOAD_KEY`: unset or empty Ctrl+F9,
+/// `none`/`off`/`0` none, else `[Ctrl+][Shift+][Alt+]<key>` (Ctrl+F9 if it
+/// names no key).
+fn reload_chord_from(value: Option<&str>) -> Option<Chord> {
+    const DEFAULT: Chord = Chord { modifiers: [Some([0xA2, 0xA3]), None, None], key: 0x78 };
+    let value = value.map(str::trim).unwrap_or("");
+    if value.is_empty() {
+        return Some(DEFAULT);
+    }
+    if ["none", "off", "0", "unbound"].iter().any(|v| value.eq_ignore_ascii_case(v)) {
+        return None;
+    }
+    let mut parts: Vec<&str> = value.split('+').map(str::trim).collect();
+    let key = parts.pop().and_then(mouse::parse_vk);
+    let mut modifiers = [None; 3];
+    let mut known = true;
+    for part in parts {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => modifiers[0] = Some([0xA2, 0xA3]),
+            "shift" => modifiers[1] = Some([0xA0, 0xA1]),
+            "alt" => modifiers[2] = Some([0xA4, 0xA5]),
+            _ => known = false,
+        }
+    }
+    match key {
+        Some(key) if known => Some(Chord { modifiers, key }),
+        _ => {
+            tracing::warn!(value, "shader reload: LARP_SHADER_RELOAD_KEY names no key; Ctrl+F9 it is");
+            Some(DEFAULT)
+        }
+    }
+}
+
+/// The performance overlay's key, F9 (`larp_gpu::overlay::perf`): each
+/// press moves it on from off to compact to detailed and off again. The
+/// title is not given the key.
+>>>>>>> origin/stage2-v20
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
+<<<<<<< HEAD
     // (The panel also reads the key itself now and then, for when the title does not poll.)
     larp_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F9));
+||||||| eae4837
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = keys.iter().any(|k| k.virtual_key == F9);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        larp_gpu::overlay::perf::toggle();
+    }
+=======
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = keys.iter().any(|k| k.virtual_key == F9);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        larp_gpu::overlay::perf::cycle();
+    }
+>>>>>>> origin/stage2-v20
     keys.retain(|k| k.virtual_key != F9);
     keys
+}
+
+/// The one-frame GPU profile's key (`larp_gpu::gpuprof`): F11, or the key
+/// `LARP_GPU_PROFILE_KEY` names (`none`: no key). F8 is not free: it
+/// cycles the vehicle camera's auto-centre, and the pass recorder in a
+/// diagnostics build. A press arms a capture of the next frame. The title
+/// is not given the key.
+fn profile_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    static KEY: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(key) = *KEY.get_or_init(|| profile_key_from(std::env::var("LARP_GPU_PROFILE_KEY").ok().as_deref())) else {
+        return keys;
+    };
+    let held = keys.iter().any(|k| k.virtual_key == key);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        larp_gpu::gpuprof::arm();
+    }
+    keys.retain(|k| k.virtual_key != key);
+    keys
+}
+
+/// The profile's key from `LARP_GPU_PROFILE_KEY`: unset or empty F11,
+/// `none`/`off`/`0` none, else the key it names (F11 if it names none).
+fn profile_key_from(value: Option<&str>) -> Option<u8> {
+    const F11: u8 = 0x7A;
+    let value = value.map(str::trim).unwrap_or("");
+    if value.is_empty() {
+        return Some(F11);
+    }
+    if ["none", "off", "0", "unbound"].iter().any(|v| value.eq_ignore_ascii_case(v)) {
+        return None;
+    }
+    match mouse::parse_vk(value) {
+        Some(key) => Some(key),
+        None => {
+            tracing::warn!(value, "gpu_profile: LARP_GPU_PROFILE_KEY names no key; F11 it is");
+            Some(F11)
+        }
+    }
 }
 
 /// Diagnostics: F7 captures the next frame with its targets
@@ -595,6 +862,7 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
+<<<<<<< HEAD
     menu::input_with_state(held, pad_buttons, &raw_vks)
 }
 
@@ -676,6 +944,15 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert!(sw_chord.active(mh, mb, &mv, at_1s));
     assert!(!sw_chord.active(held_drift, btns_drift, &vks_drift, at_1s + Duration::from_millis(50)));
     assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
+||||||| eae4837
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let anything = !keys.is_empty() || pad_pressed;
+    menu::input_with_keys(held, anything, &raw_vks)
+=======
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let pad_buttons = pads.iter().flatten().fold(0u32, |all, p| all | p.buttons);
+    menu::input_with_state(held, pad_buttons, &raw_vks)
+>>>>>>> origin/stage2-v20
 }
 
 #[repr(C)]
@@ -746,7 +1023,13 @@ impl Device {
             // adaptive triggers are not explicitly disabled (allows late-connected
             // PlayStation pads to receive trigger rumble fallback too).
             rumble_motors: if index < PADS {
+<<<<<<< HEAD
                 if playstation::hooks_enabled() { 0xF } else { 0x3 }
+||||||| eae4837
+                if playstation::enabled() { 0xF } else { 0x3 }
+=======
+                if playstation::hooks_enabled() || steam_haptics::enabled() { 0xF } else { 0x3 }
+>>>>>>> origin/stage2-v20
             } else {
                 0
             },
@@ -888,6 +1171,9 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    /// True once host XInput/SDL rumble has been zeroed while Steam Controller
+    /// native HID haptics owns the controller's LRAs.
+    steam_rumble_muted: AtomicBool,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -920,6 +1206,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            steam_rumble_muted: AtomicBool::new(false),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
@@ -968,6 +1255,21 @@ impl Hub {
     /// Sets on the host the motor levels the title asked for since the last
     /// time, the newest per pad.
     fn rumble(&self) {
+        if steam_haptics::is_streaming() {
+            // Drain queued rumble updates and clear XInput/SDL once so Steam Input
+            // never emits competing 0x80 rumble reports against our native HID stream.
+            for wanted in &self.rumble {
+                wanted.swap(0, Ordering::Relaxed);
+            }
+            if !self.steam_rumble_muted.swap(true, Ordering::AcqRel) {
+                let mut rumbler = lock(&self.rumbler);
+                for slot in 0..PADS {
+                    rumbler(slot, 0, 0);
+                }
+            }
+            return;
+        }
+        self.steam_rumble_muted.store(false, Ordering::Release);
         for (slot, wanted) in self.rumble.iter().enumerate() {
             let wanted = wanted.swap(0, Ordering::Relaxed);
             if wanted & RUMBLE_SET != 0 {
@@ -1003,10 +1305,15 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
+        let keys = reload_key(keys);
         let keys = perf_key(keys);
+        let keys = profile_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        if !blocked && pads.iter().flatten().any(PadState::pressed) {
+            mouse::on_pad_activity();
+        }
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
@@ -1066,12 +1373,20 @@ impl State {
         }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
-        if std::mem::replace(&mut self.mapped, mapped) != mapped {
+        let mixed = !blocked && any_pad && mouse::mixed_input_active_now();
+        if std::mem::replace(&mut self.mapped, mapped) != mapped && !mixed {
             // Relative mouse packets received during the other device's turn
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        // When mixed input is active while `mapped` is false (pad active), fold any
+        // non-direct-camera gyro/trackpad delta additively onto the right stick.
+        let mixed_rs = if !mapped && mixed {
+            mouse::mixed_right_stick_delta()
+        } else {
+            (0.0, 0.0)
+        };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
@@ -1081,7 +1396,7 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
+            let pad = pad.map(|p| add_mixed_right_stick(with_keys(p, &keys), mixed_rs));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -1579,6 +1894,8 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if playstation::enabled() {
         playstation::set_levels(left_trigger, right_trigger);
     }
+    haptics::set_rumble(low, high);
+    steam_haptics::set_rumble(low, high, left_trigger, right_trigger);
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
@@ -1908,6 +2225,21 @@ mod host {
                 unsafe { XInputSetState(slot as u32, &speeds) };
                 stats::set_state(asked.elapsed());
             })
+        }
+    }
+
+    /// Stops motors on any connected XInput pad on exit (idempotent; no-op when
+    /// no XInput slot was marked connected).
+    pub(super) fn stop_xinput_rumble() {
+        let zero = XINPUT_VIBRATION {
+            wLeftMotorSpeed: 0,
+            wRightMotorSpeed: 0,
+        };
+        for (slot, connected) in CONNECTED.iter().enumerate() {
+            if connected.swap(false, Ordering::AcqRel) {
+                // SAFETY: plain struct; an empty slot just fails.
+                unsafe { XInputSetState(slot as u32, &zero) };
+            }
         }
     }
 

@@ -442,8 +442,11 @@ pub(crate) fn forget(resource: usize) {
 
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
-/// submission with a host copy already made.
-pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
+/// submission with a host copy already made. On a `COMPUTE` submission,
+/// pending `first` entries whose current layouts are Direct-only stay queued
+/// for the next `GRAPHICS` submission so no graphics-only layout barrier is
+/// ever recorded on a compute command list.
+pub(super) fn written(runs: &[&HostList], is_compute: bool) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
     let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
     let any_first = {
         let kepts = kept();
@@ -462,10 +465,23 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
         !kepts.first.is_empty()
     };
     if any_first {
-        let mut first = std::mem::take(&mut kept_mut().first);
-        first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
-        add(FIRST_COPIES, first.len() as u64);
-        work.extend(first);
+        let mut kepts = kept_mut();
+        let all_first = std::mem::take(&mut kepts.first);
+        let mut deferred = Vec::new();
+        let mut taken = Vec::new();
+        for (f, copy) in all_first {
+            if work.iter().any(|(w, _)| Arc::ptr_eq(w, &f)) {
+                continue;
+            }
+            if is_compute && !crate::barriers::is_compute_legal_texture(&copy) {
+                deferred.push((f, copy));
+            } else {
+                taken.push((f, copy));
+            }
+        }
+        kepts.first = deferred;
+        add(FIRST_COPIES, taken.len() as u64);
+        work.extend(taken);
     }
     work
 }

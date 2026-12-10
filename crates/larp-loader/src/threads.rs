@@ -332,7 +332,7 @@ fn started_by_rust() -> bool {
 }
 
 /// Whether `thread`'s start routine lies in the module named `module`
-/// (empty: our exe).
+/// (empty: the module holding this code — `larp_engine.dll` or `larp.exe`).
 fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::CStr) -> bool {
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
@@ -354,20 +354,51 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
         )
     };
     let mut found = std::ptr::null_mut();
-    let name = if module.is_empty() {
-        std::ptr::null()
-    } else {
-        module.as_ptr().cast()
-    };
     // SAFETY: looks up the module containing an address, taking no reference.
-    status == 0
-        && unsafe {
+    if status != 0
+        || unsafe {
             GetModuleHandleExW(
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                 start as *const u16,
                 &mut found,
             )
-        } != 0
-        // SAFETY: a module handle by name (or our exe's); no reference taken.
-        && found == unsafe { GetModuleHandleA(name) }
+        } == 0
+    {
+        return false;
+    }
+    let expected = if module.is_empty() {
+        let mut own = std::ptr::null_mut();
+        // SAFETY: looks up the module containing this function, taking no reference.
+        if unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                starts_in as *const () as *const u16,
+                &mut own,
+            )
+        } == 0
+        {
+            return false;
+        }
+        own
+    } else {
+        // SAFETY: a module handle by name; no reference taken.
+        unsafe { GetModuleHandleA(module.as_ptr().cast()) }
+    };
+    !expected.is_null() && found == expected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{started_by_rust, starts_in};
+
+    #[test]
+    fn spawned_rust_thread_matches_own_module() {
+        let ok = std::thread::spawn(|| {
+            let current = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
+            started_by_rust() && !starts_in(current, c"ntdll.dll")
+        })
+        .join()
+        .expect("worker thread panicked");
+        assert!(ok, "started_by_rust() must match the module holding larp-loader");
+    }
 }

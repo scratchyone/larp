@@ -41,8 +41,13 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+<<<<<<< HEAD
 # The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
 # from C++ source with the host compiler, no malloc override).
+||||||| eae4837
+=======
+# Microsoft's allocator, opt-in (larp's feature `mimalloc`).
+>>>>>>> origin/stage2-v20
 mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
@@ -83,3 +88,13 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# Permanent thin larp.exe host stub: minimal no_std PE32+ (~15 KiB code +
+# embedded HiDPI icon) so it never needs to be rebuilt across engine updates.
+[profile.stub]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

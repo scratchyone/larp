@@ -101,13 +101,21 @@
         "look.section.other": "Inne",
         "look.section.output": "Wyjście",
         "look.section.pad": "Kontroler",
+<<<<<<< HEAD
         "look.section.panel_small": "Mały panel",
         "look.section.panels": "Panele wydajności",
         "look.section.untested": "Nietestowane: gra je odczytuje, ale ich działanie tutaj jest nieznane",
+||||||| eae4837
+        "look.section.untested": "Nietestowane: czytane przez tytuł, efekt tutaj nieznany",
+=======
+        "look.section.shaders": "Zastępcze shadery",
+        "look.section.untested": "Nietestowane: czytane przez tytuł, efekt tutaj nieznany",
+>>>>>>> origin/stage2-v20
         "look.section.upscaler": "Skaler",
         "look.section.vehicle": "Pojazd",
         "look.see.about": "Jak bardzo gra prześwituje przez tło menu. Tekst i kontrolki pozostają nieprzezroczyste.",
         "look.see.label": "Przezroczystość tła menu",
+<<<<<<< HEAD
         "look.share.effect": "Większość ustawień działa od razu; te, które czekają na następne uruchomienie, zostaną wymienione po imporcie.",
         "look.share.export.about": "Zapisuje wszystkie ustawienia F10 do pliku {0} obok settings.ini i pokazuje go w Eksploratorze, aby można go było udostępnić. Foldery, ścieżki i wszystko, co dotyczy tylko tego komputera, są pomijane.",
         "look.share.export.label": "Eksportuj ustawienia",
@@ -116,6 +124,17 @@
         "look.share.import.label": "Importuj ustawienia",
         "look.share.import.value": "Wybierz plik...",
         "look.start.advisor.about": "Wyniki sprawdzeń doradcy przy starcie (sterta shaderów, szybkość pamięci) zapisywane w dzienniku.",
+||||||| eae4837
+        "look.start.advisor.about": "Sprawdzenia doradcy przy starcie (sterta shaderów, szybkość pamięci) w dzienniku.",
+=======
+        "look.shader_reload.about": "Ponownie odczytuje folder shader-replace i od razu stosuje dodane, zmienione i usunięte pliki <hash>.<stage>.dxil, bez restartu. Plik, który się nie wczyta, zostawia swój shader bez zmian. W grze: Ctrl+F9.",
+        "look.shader_reload.asked": "Przeładowywanie: wynik pojawi się u góry obrazu.",
+        "look.shader_reload.label": "Przeładuj zastępcze shadery",
+        "look.shader_reload.value": "Przeładuj teraz",
+        "look.shader_watch.about": "Sprawdza folder shader-replace raz na sekundę i przeładowuje, gdy jego pliki się zmienią (LARP_SHADER_REPLACE_WATCH=1 włącza to przy starcie). Wyłączone: nic nie działa.",
+        "look.shader_watch.label": "Obserwuj folder",
+        "look.start.advisor.about": "Sprawdzenia doradcy przy starcie (sterta shaderów, szybkość pamięci) w dzienniku.",
+>>>>>>> origin/stage2-v20
         "look.start.advisor.label": "Porady przy starcie",
         "look.start.card_budget.about": "Ilość pamięci karty, którą bierze pod uwagę warstwa, jeśli jest mniejsza niż podawana przez system.",
         "look.start.card_budget.label": "Limit VRAM",
@@ -137,12 +156,21 @@
         "look.start.fixed_by": "Ustawione przez {0}: wybór z menu nie jest używany.",
         "look.start.graphics_preset.about": "Włącza odwracalny profil grafiki: skalowanie w trybie ultra wydajności i tekstury o dwa poziomy niżej. Nie zmienia rozdzielczości, generowania klatek, budżetów pamięci ani innych ustawień. Naciśnij A, aby zastosować profil lub przywrócić poprzednie wartości.",
         "look.start.graphics_preset.label": "Profil wydajności",
+<<<<<<< HEAD
         "look.start.haptics_gain.about": "Wzmocnienie na żywo (w dB) dla haptyki USB PadHaptics w DualSense. Domyślnie +8 dB.",
         "look.start.haptics_gain.label": "Wzmocnienie haptyki DualSense",
         "look.start.invert_y.about": "Ruch myszy do przodu kieruje widok w dół.",
+||||||| eae4837
+        "look.start.invert_y.about": "Ruch myszy do przodu patrzy w dół.",
+=======
+        "look.start.hdr.about": "Włącza natywne wyjście HDR10. Wymaga ekranu HDR i włączonego HDR w Windows; zmiana zacznie działać po ponownym uruchomieniu gry.",
+        "look.start.hdr.label": "Wyjście HDR",
+        "look.start.invert_y.about": "Ruch myszy do przodu patrzy w dół.",
+>>>>>>> origin/stage2-v20
         "look.start.invert_y.label": "Odwróć oś Y myszy",
         "look.start.mfg_unlocker.about": "Włącza wbudowane odblokowanie generowania wielu klatek (2x do 6x na RTX 40/50) i wczytuje zewnętrzną bibliotekę DLL z folderu mfg\\, jeśli istnieje (RTX 30/20, wymaga plików NVIDIA Streamline w folderze streamline).",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
+<<<<<<< HEAD
         "look.start.panel_color.about": "Kolor tła za panelami. Stosowane od razu.",
         "look.start.panel_color.label": "Kolor panelu",
         "look.start.panel_corner.about": "Róg, w którym wyświetlane są mały i średni panel. Stosowane od razu.",
@@ -158,6 +186,15 @@
         "look.start.perf_overlay.about": "Rozmiar panelu wydajności po uruchomieniu gry. W trakcie gry F9 przełącza: mały, średni, duży i wyłączony.",
         "look.start.perf_overlay.label": "Panel wydajności przy starcie (F9)",
         "look.start.prompts.about": "Jakie przyciski pokazuje gra: zależnie od podłączonego kontrolera (auto), Xbox, PlayStation lub klawisze klawiatury.",
+||||||| eae4837
+        "look.start.perf_overlay.about": "Pokazuje panel wydajności od startu; F9 nadal go pokazuje lub ukrywa.",
+        "look.start.perf_overlay.label": "Panel wydajności przy starcie (F9)",
+        "look.start.prompts.about": "Jakie przyciski pokazuje gra: według podłączonego kontrolera (auto), Xbox, PlayStation lub klawisze.",
+=======
+        "look.start.perf_overlay.about": "Pokazuje nakładkę wydajności od startu: wyłączona, kompaktowy pasek w dwóch wierszach lub szczegółowy panel. F9 przełącza w grze: wył. / kompaktowy / szczegółowy.",
+        "look.start.perf_overlay.label": "Nakładka wydajności przy starcie (F9)",
+        "look.start.prompts.about": "Jakie przyciski pokazuje gra: według podłączonego kontrolera (auto), Xbox, PlayStation lub klawisze.",
+>>>>>>> origin/stage2-v20
         "look.start.prompts.label": "Ikony przycisków",
         "look.start.sensitivity.about": "Jak bardzo obraca się kamera przy ruchu myszy (1 to wartość domyślna warstwy).",
         "look.start.sensitivity.label": "Czułość myszy",
@@ -191,6 +228,8 @@
         "menu.choice.auto": "auto",
         "menu.choice.balanced": "zrównoważony",
         "menu.choice.boost": "boost",
+        "menu.choice.compact": "kompaktowy",
+        "menu.choice.detailed": "szczegółowy",
         "menu.choice.full": "pełne",
         "menu.choice.high": "wysoka",
         "menu.choice.low": "niska",
@@ -329,6 +368,8 @@
         "setting.people_texture_limit.label": "Limit tekstur postaci",
         "setting.pom_quality.about": "Jakość mapowania paralaksy z okluzją (POM).",
         "setting.pom_quality.label": "Jakość POM",
+        "setting.ray_reconstruction.about": "DLSS Ray Reconstruction denoises ray-traced reflections and shadows in place of the title's own spatial filters using G-buffer guides. NVIDIA cards (requires nvngx_dlssd.dll).",
+        "setting.ray_reconstruction.label": "Ray Reconstruction",
         "setting.reflection_quality.about": "Jakość odbić.",
         "setting.reflection_quality.label": "Jakość odbić",
         "setting.reflex.about": "Sterownik rozpoczyna obliczenia gry dla każdej klatki tak późno, jak karta zdąży ją przyjąć, więc efekt sterowania widać szybciej. Boost dodatkowo utrzymuje kartę na najwyższym taktowaniu. Karty NVIDIA.",

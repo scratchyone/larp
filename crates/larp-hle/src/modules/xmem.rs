@@ -716,6 +716,14 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+fn physical_mapping_size(n: usize) -> Option<usize> {
+    n.checked_mul(PAGE)
+}
+
+fn physical_mapping_end(base: usize, n: usize) -> Option<usize> {
+    physical_mapping_size(n).and_then(|size| base.checked_add(size))
+}
+
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
 /// committed through any view, a page is committed for all.
@@ -900,6 +908,16 @@ impl Placeholders {
     /// Whether `[base, base + len)` is known to be exactly one placeholder.
     fn exact(&self, base: usize, len: usize) -> bool {
         self.0.get(&base) == Some(&len)
+    }
+
+    /// Whether a placeholder is known to start at `at`.
+    fn starts(&self, at: usize) -> bool {
+        self.0.contains_key(&at)
+    }
+
+    /// Whether a placeholder is known to end at `at`.
+    fn ends(&self, at: usize) -> bool {
+        self.0.range(..at).next_back().is_some_and(|(&start, &len)| start + len == at)
     }
 
     /// Whether a placeholder is known to start at `at`.
@@ -1104,6 +1122,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    let Some(end) = physical_mapping_end(base, n) else {
+        return std::ptr::null_mut();
+    };
+    let size = end - base;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
@@ -1139,10 +1161,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the range again; go on if it lies inside the range waited for, else
     // wait again over the union of the two. The lock order is then the
     // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
+    let (from, to) = reach(&physical, base, end - base);
     let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
     let _changing = larp_gpu::title_memory_remapping(from, to - from);
-    unmap(&mut physical, base, n * PAGE);
+    unmap(&mut physical, base, size);
     if pages.is_null() {
         return address;
     }
@@ -1293,7 +1315,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         };
         let clear = |i: usize| pages.is_none_or(|p| p[i] == 0);
         let runs = (0..n)
-            .filter(|&i| i == 0 || addresses[i] as usize != addresses[i - 1] as usize + PAGE || clear(i) != clear(i - 1))
+            .filter(|&i| {
+                i == 0
+                    || physical_mapping_end(addresses[i - 1] as usize, 1) != Some(addresses[i] as usize)
+                    || clear(i) != clear(i - 1)
+            })
             .count();
         larp_gpu::mapping_note(0, 1);
         larp_gpu::mapping_note(1, n as u64);
@@ -1337,7 +1363,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         let mut run = 1;
         while i + run < n
             && !shown[i + run]
-            && address(i + run) as usize == address(i) as usize + run * PAGE
+            && physical_mapping_end(address(i) as usize, run) == Some(address(i + run) as usize)
             && clear(i + run) == clear(i)
         {
             run += 1;
@@ -1854,6 +1880,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+<<<<<<< HEAD
     }
 }
 
@@ -2251,5 +2278,157 @@ mod tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+||||||| eae4837
+=======
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reservation of `PAGES` placeholder pages cut at `cuts` (pages from
+    /// its start), with the placeholders `known` (start and length in
+    /// pages) believed, and a view mapped in place of the placeholder that
+    /// starts at page `view`: its base and the beliefs.
+    fn placeholders_cut(cuts: &[usize], known: &[(usize, usize)], view: Option<usize>) -> (usize, Physical) {
+        // SAFETY: reserves a placeholder of our own.
+        let base = unsafe {
+            VirtualAlloc2(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                PAGES * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        let mut from = 0;
+        for &cut in cuts {
+    #[test]
+    fn physical_mapping_size_rejects_overflow() {
+        assert_eq!(physical_mapping_size(usize::MAX), None);
+        assert_eq!(physical_mapping_end(usize::MAX - PAGE + 1, 2), None);
+    }
+
+            // SAFETY: splits `[from, cut)` out of the placeholder that is the reservation's rest.
+            let split = unsafe {
+                VirtualFree((base + from * PAGE) as *mut c_void, (cut - from) * PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+            };
+            assert_ne!(split, 0);
+            if view == Some(from) {
+                let len = (cut - from) * PAGE;
+                // SAFETY: a section of our own, mapped in place of the
+                // placeholder just split out; the view keeps the section.
+                let mapped = unsafe {
+                    let section =
+                        CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_RESERVE, 0, len as u32, std::ptr::null());
+                    assert!(!section.is_null());
+                    let mapped = MapViewOfFile3(
+                        section,
+                        GetCurrentProcess(),
+                        (base + from * PAGE) as *const c_void,
+                        0,
+                        len,
+                        MEM_REPLACE_PLACEHOLDER,
+                        PAGE_READWRITE,
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                    CloseHandle(section);
+                    mapped
+                };
+                assert_eq!(mapped.Value as usize, base + from * PAGE);
+            }
+            from = cut;
+        }
+        let mut physical = Physical::default();
+        for &(at, len) in known {
+            physical.placeholders.0.insert(base + at * PAGE, len * PAGE);
+        }
+        (base, physical)
+    }
+    const PAGES: usize = 16;
+
+    /// The placeholders (and a view in place of one) the system has over the
+    /// reservation at `base` (start and length in pages), which are then
+    /// released.
+    fn placeholders_there(base: usize) -> Vec<(usize, usize)> {
+        let (mut there, mut at) = (Vec::new(), base);
+        while at < base + PAGES * PAGE {
+            // SAFETY: a plain query of our own reservation.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe { VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            assert_ne!(got, 0);
+            assert_eq!(info.AllocationBase as usize, at, "a placeholder starts where the one before ends");
+            there.push(((at - base) / PAGE, info.RegionSize / PAGE));
+            // SAFETY: releases a placeholder of our own, or takes our view away.
+            let released = unsafe {
+                if info.Type == windows_sys::Win32::System::Memory::MEM_MAPPED {
+                    UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, 0)
+                } else {
+                    VirtualFree(at as *mut c_void, 0, MEM_RELEASE)
+                }
+            };
+            assert_ne!(released, 0);
+            at += info.RegionSize;
+        }
+        there
+    }
+
+    /// `join` leaves what it left when it split both ends out every time
+    /// (`join_split` with nothing spared, which is the body it had): the same
+    /// answer, the same placeholders in the system and the same beliefs,
+    /// whether the ends are known, unknown or wrongly believed, and where
+    /// the range cannot be joined (it lies over a mapped view).
+    #[test]
+    fn a_join_that_spares_known_ends_leaves_what_both_splits_left() {
+        type Case = (&'static str, &'static [usize], &'static [(usize, usize)], (usize, usize), Option<usize>);
+        let cases: [Case; 10] = [
+            ("a page joins the view lifted before it", &[2, 6], &[(2, 4)], (2, 5), None),
+            ("a page joins the view lifted after it", &[7, 11], &[(7, 4)], (6, 5), None),
+            ("a page between two views lifted", &[2, 6, 7, 10], &[(2, 4), (7, 3)], (2, 8), None),
+            ("nothing known", &[], &[], (3, 5), None),
+            ("pages taken away one by one", &[4, 5, 6, 7, 8], &[(4, 1), (5, 1), (6, 1), (7, 1)], (4, 4), None),
+            ("a start wrongly believed", &[], &[(3, 2)], (3, 5), None),
+            ("an end wrongly believed", &[2], &[(2, 6)], (2, 5), None),
+            ("both ends wrongly believed", &[], &[(3, 2), (6, 2)], (3, 5), None),
+            ("a view after the view lifted", &[2, 6, 8], &[(2, 4)], (2, 5), Some(6)),
+            ("a view in a range with nothing known", &[4, 6], &[], (3, 5), Some(4)),
+        ];
+        for (what, cuts, known, (at, len), view) in cases {
+            let after = |spare: bool| {
+                let (base, mut physical) = placeholders_cut(cuts, known, view);
+                let joined = if spare {
+                    join(&mut physical, base + at * PAGE, len * PAGE)
+                } else {
+                    join_split(&mut physical, base + at * PAGE, len * PAGE, [false; 2])
+                };
+                let believed: Vec<(usize, usize)> =
+                    physical.placeholders.0.iter().map(|(&start, &len)| ((start - base) / PAGE, len / PAGE)).collect();
+                (joined, placeholders_there(base), believed)
+            };
+            let (spared, both) = (after(true), after(false));
+            assert_eq!(spared, both, "{what}");
+            assert_eq!(spared.0, view.is_none(), "{what}");
+            // Joined: one placeholder of exactly the range, and known to be.
+            assert_eq!(spared.1.contains(&(at, len)), spared.0, "{what}: the system's, {:?}", spared.1);
+            assert_eq!(spared.2.contains(&(at, len)), spared.0, "{what}: believed, {:?}", spared.2);
+        }
+    }
+
+    /// What `Placeholders::starts` and `ends` say of the placeholders known.
+    #[test]
+    fn placeholders_known_to_start_and_end() {
+        let mut known = Placeholders::default();
+        known.one(4 * PAGE, 2 * PAGE);
+        assert!(known.starts(4 * PAGE) && known.ends(6 * PAGE));
+        assert!(!known.starts(5 * PAGE) && !known.starts(6 * PAGE));
+        assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
+        known.one(6 * PAGE, PAGE);
+        assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+>>>>>>> origin/stage2-v20
     }
 }

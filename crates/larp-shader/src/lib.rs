@@ -72,10 +72,24 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
+<<<<<<< HEAD
+||||||| eae4837
+        include_str!("emit/bitcode/pairs.rs"),
+        include_str!("emit/buffer_tests.rs"),
+=======
+        include_str!("emit/bitcode/opt/guarded_facts.rs"),
+        include_str!("emit/bitcode/opt/mesh_pso.rs"),
+>>>>>>> origin/stage2-v20
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/lower.rs"),
+<<<<<<< HEAD
+||||||| eae4837
+        include_str!("emit/lower/perm.rs"),
+=======
+        include_str!("emit/lower/fp16.rs"),
+>>>>>>> origin/stage2-v20
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/sampler.rs"),
@@ -126,11 +140,91 @@ pub fn aux_sources() -> &'static [&'static str] {
     ]
 }
 
+/// Optional translation subsystems hashed per-program in [`emit::rules_for`]
+/// rather than globally in [`sources`].
+pub fn scoped_sources() -> &'static [&'static str] {
+    &[
+        SCOPED_ALIKE,
+        SCOPED_OWN_BITS,
+        SCOPED_RAYQUERY,
+        SCOPED_SITES_PLAN,
+        SCOPED_PAIRS,
+        SCOPED_INTERSECT,
+        SCOPED_PERM,
+        SCOPED_COUNTED,
+    ]
+}
+
+/// Crate source files outside shader translation (`emit::translate` /
+/// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
+/// DXIL validator wrapper, and the synthetic geometry shader `rect_list_gs`.
+pub fn aux_sources() -> &'static [&'static str] {
+    &[
+        include_str!("emit/bitcode/bfe_tests.rs"),
+        include_str!("emit/bitcode/bloat_tests.rs"),
+        include_str!("emit/bitcode/cfg_tests.rs"),
+        include_str!("emit/bitcode/cut_tests.rs"),
+        include_str!("emit/bitcode/hoist_tests.rs"),
+        include_str!("emit/bitcode/interp.rs"),
+        include_str!("emit/bitcode/ll.rs"),
+        include_str!("emit/bitcode/native16_tests.rs"),
+        include_str!("emit/buffer_tests.rs"),
+        include_str!("emit/host.rs"),
+        include_str!("emit/rect.rs"),
+        include_str!("emit/validator.rs"),
+        include_str!("ir/tests.rs"),
+    ]
+}
+
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_CLASSIFIER_UINT",
+    "LARP_HW_F16_RTZ",
+    "LARP_IEEE_MUL",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];
+
+/// Content-addressed BLAKE3 digest of emitted host DXIL stage bytecode.
+///
+/// Keyed strictly by the emitted stage bytes (length-delimited in stage order),
+/// never by [`sources`] or translator version.
+pub fn dxil_content_digest(stages: &[&[u8]]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&(stages.len() as u64).to_le_bytes());
+    for stage in stages {
+        h.update(&(stage.len() as u64).to_le_bytes());
+        h.update(stage);
+    }
+    *h.finalize().as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sources_excludes_test_only_buffer_tests() {
+        let buffer_tests = include_str!("emit/buffer_tests.rs");
+        assert!(
+            !sources().contains(&buffer_tests),
+            "test-only emit/buffer_tests.rs must not be hashed into translator sources()"
+        );
+    }
+
+    #[test]
+    fn dxil_content_digest_is_length_delimited_and_stage_order_sensitive() {
+        let a = dxil_content_digest(&[b"DXBC_VS", b"DXBC_PS"]);
+        let b = dxil_content_digest(&[b"DXBC_VS", b"DXBC_PS"]);
+        assert_eq!(a, b);
+        assert_ne!(a, dxil_content_digest(&[b"DXBC_PS", b"DXBC_VS"]));
+        assert_ne!(
+            dxil_content_digest(&[b"AB", b"C"]),
+            dxil_content_digest(&[b"A", b"BC"])
+        );
+    }
+}
+

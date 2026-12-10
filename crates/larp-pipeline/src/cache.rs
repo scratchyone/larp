@@ -21,6 +21,14 @@ impl CacheKey {
         CacheKey(h.finalize())
     }
 
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        CacheKey(blake3::Hash::from_bytes(bytes))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
     }
@@ -46,8 +54,21 @@ impl Cache {
         self.root.join(&hex[..2]).join(&hex[2..])
     }
 
+    pub fn path_for_bytes(&self, bytes: [u8; 32]) -> PathBuf {
+        self.path_for(&CacheKey::from_bytes(bytes))
+    }
+
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
+        self.get_or_convert_with_key(converter, input).map(|(path, _)| path)
+    }
+
+    /// Like [`Cache::get_or_convert`], also returning the entry's content-addressed key.
+    pub fn get_or_convert_with_key(
+        &self,
+        converter: &dyn Converter,
+        input: &[u8],
+    ) -> Result<(PathBuf, CacheKey)> {
         let looking = larp_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
@@ -55,7 +76,13 @@ impl Cache {
         drop(looking);
         if found {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
-            return Ok(path);
+            return Ok((path, key));
+        }
+        // Skip the registry on hits; coalesce only concurrent misses for this path.
+        let flight = Flight::new(&path);
+        let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
+        if path.is_file() {
+            return Ok((path.clone(), key));
         }
         // Skip the registry on hits; coalesce only concurrent misses for this path.
         let flight = Flight::new(&path);
@@ -93,14 +120,29 @@ impl Cache {
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
             let _ = std::fs::remove_file(&tmp);
+<<<<<<< HEAD
             // A concurrent process may have published the same key while we
             // converted. If the destination now exists, treat it as a hit.
             if path.is_file() {
                 return Ok(path.clone());
             }
+||||||| eae4837
+=======
+            // A concurrent process may have published the same key while we
+            // converted. If the destination now exists, treat it as a hit.
+            if path.is_file() {
+                return Ok((path.clone(), key));
+            }
+>>>>>>> origin/stage2-v20
         }
         published?;
+<<<<<<< HEAD
         Ok(path.clone())
+||||||| eae4837
+        Ok(path)
+=======
+        Ok((path.clone(), key))
+>>>>>>> origin/stage2-v20
     }
 }
 

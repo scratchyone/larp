@@ -234,9 +234,9 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _47[512];
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _1116;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1416;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1606;
+static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1116;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1416;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1606;
 
 void comp_main()
 {
@@ -813,7 +813,7 @@ void comp_main()
                                 {
                                     RayDesc _6ident = {float3(_1108, _1109, _1101), 0.0f, float3(_457, _468, _473), _1113};
                                     // Site 1 (console entry 0x8d0): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xda; its candidate body runs in the Proceed() loop.
-                                    _1116.TraceRayInline(_36, 16u, 218u, _6ident);
+                                    _1116.TraceRayInline(_36, (16u) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _6ident);
                                 }
                                 uint _1153;
                                 uint _1155;
@@ -1384,7 +1384,7 @@ void comp_main()
                             {
                                 RayDesc _7ident = {float3(_651, _654, _657), 0.0f, float3(_457, _468, _473), 10000.0f};
                                 // Site 2 (console entry 0x1818): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                _1416.TraceRayInline(_37, 2u, 255u, _7ident);
+                                _1416.TraceRayInline(_37, (2u) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _7ident);
                             }
                             uint _1451;
                             _1451 = 1176256512u;
@@ -1561,7 +1561,7 @@ void comp_main()
                                 {
                                     RayDesc _8ident = {float3(_651, _654, _657), 0.0f, float3(_457, _468, _473), 10000.0f};
                                     // Site 3 (console entry 0x2200): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                    _1606.TraceRayInline(_37, 2u, 255u, _8ident);
+                                    _1606.TraceRayInline(_37, (2u) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _8ident);
                                 }
                                 uint _1640;
                                 _1640 = 1176256512u;

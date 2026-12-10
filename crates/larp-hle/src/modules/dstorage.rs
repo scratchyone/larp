@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -35,9 +34,11 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod staging;
 mod stats;
 mod store;
 
+use staging::{SourceBuf, StagingBuf};
 use stats::{Phase, Served, Stamp};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
@@ -1236,7 +1237,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
+            let mut data = StagingBuf::acquire(size);
             read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
         } else { None };
@@ -1258,7 +1259,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
-            let mut decoded = vec![0; size];
+            let mut decoded = StagingBuf::acquire(size);
             let n = unpacked_source(request, bc)
                 .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
                 .ok();
@@ -1311,13 +1312,14 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBuf, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = StagingBuf::acquire(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        drop(source);
+        return Ok(SourceBuf::Pooled(packed));
     }
     Ok(source)
 }
@@ -1409,18 +1411,18 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into a pooled staging buffer.
+fn read_source(request: &Request) -> Result<SourceBuf, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBuf::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = StagingBuf::acquire(size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(SourceBuf::Pooled(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1571,6 +1573,120 @@ mod queue_tests {
         assert_eq!(size(ZLIB), 8 << 20);
         assert_eq!(size(ZLIB | 2), STAGING);
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+    }
+
+    /// Workers reading one file at once each read through a handle of
+    /// their own, which is kept for the next read.
+    #[test]
+    fn concurrent_reads_of_a_file_take_handles_of_their_own() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-readers-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let state = File {
+            file: std::fs::File::open(&path).unwrap(),
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(false),
+            id: None,
+        };
+        let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
+        let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
+        assert!(handles[0] != handles[1] && handles[0] != handles[2] && handles[1] != handles[2]);
+        // Each its own file object (a duplicated handle would share one, and
+        // its reads would still wait for each other): positions are apart.
+        use std::io::Seek;
+        a.seek(std::io::SeekFrom::Start(9)).unwrap();
+        assert_eq!(b.stream_position().unwrap(), 0);
+        state.readers.lock().unwrap().extend([a, b]);
+
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = Request {
+            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+            source: file.cast_const(), offset: 40, source_size: 16, intermediate_size: 0, tag: 0,
+            name: std::ptr::null(),
+        };
+        let mut out = [0u8; 16];
+        assert_eq!(read_from(&request, &mut out), Ok(()));
+        assert_eq!(out[..], bytes[40..56]);
+        let mut past = [0u8; 32];
+        assert_eq!(read_from(&request, &mut past), Err(END_OF_FILE));
+        // SAFETY: created above and not shared.
+        assert_eq!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len(), 2);
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Only a drive known not to seek reads side by side: one that seeks,
+    /// or one the host can't tell, keeps reading through its one handle.
+    #[test]
+    fn only_a_drive_known_not_to_seek_reads_side_by_side() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-seeks-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        for (seeks, side_by_side) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let state = File::new(std::fs::File::open(&path).unwrap(), seeks, None);
+            assert_eq!(state.reader().is_some(), side_by_side, "{seeks:?}");
+            let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+            let request = Request {
+                options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+                source: file.cast_const(), offset: 8, source_size: 16, intermediate_size: 0, tag: 0,
+                name: std::ptr::null(),
+            };
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&request, &mut out), Ok(()));
+            assert_eq!(out[..], bytes[8..24]);
+            // A reopened handle is kept for the next read; none is opened otherwise.
+            // SAFETY: created above and not shared.
+            let kept = unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len();
+            assert_eq!(kept, usize::from(side_by_side), "{seeks:?}");
+            release::<File>(file.cast());
+        }
+
+        // The real query, through `open_file`: the file starts the way
+        // `File::new` says for whatever this drive answers.
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), 0);
+        // SAFETY: just created and not shared.
+        let state = &unsafe { &*raw.cast::<Instance<File>>() }.state;
+        assert_eq!(state.no_readers.load(Ordering::Relaxed), seek_penalty(&state.file) != Some(false));
+        release::<File>(raw.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A file the host refuses to reopen (here: held without sharing)
+    /// stops trying and reads through its own handle, to the end and past.
+    #[test]
+    fn a_file_that_cannot_be_reopened_reads_through_its_own_handle() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("larp-dstorage-unshared-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let state = File {
+            file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(false),
+            id: None,
+        };
+        assert!(state.reader().is_none());
+        assert!(state.no_readers.load(Ordering::Relaxed));
+
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = |offset| Request {
+            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+            source: file.cast_const(), offset, source_size: 16, intermediate_size: 0, tag: 0,
+            name: std::ptr::null(),
+        };
+        for _ in 0..2 {
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&request(48), &mut out), Ok(()));
+            assert_eq!(out[..], bytes[48..64]);
+            assert_eq!(read_from(&request(56), &mut out), Err(END_OF_FILE));
+        }
+        // SAFETY: created above and not shared.
+        assert!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().is_empty());
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// Workers reading one file at once each read through a handle of

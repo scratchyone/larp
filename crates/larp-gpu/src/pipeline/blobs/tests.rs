@@ -519,3 +519,67 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn raw_blob_bytes_handles_null_empty_oversize_and_valid_slices() {
+    let payload = b"vkd3d-cached-pso";
+    // SAFETY: null/zero/oversize inputs return `&[]` without dereferencing `ptr`.
+    unsafe {
+        assert!(raw_blob_bytes(std::ptr::null(), 0).is_empty());
+        assert!(raw_blob_bytes(std::ptr::null(), 64).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), 0).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), usize::MAX).is_empty());
+        assert_eq!(raw_blob_bytes(payload.as_ptr(), payload.len()), payload);
+    }
+}
+
+#[test]
+fn mesh_pipelines_use_explicit_blob_cache_by_default() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let calls = RefCell::new(Vec::<Call<Vec<u8>>>::new());
+    let run = |warmup: bool| {
+        let (result, skipped) = unless_on_disk(warmup, || {
+            pipeline_in(
+                Some(&store),
+                PSO,
+                "mesh",
+                |cached| {
+                    let mut c = calls.borrow_mut();
+                    match cached {
+                        Some(b) => c.push(Call::Accepted(b.to_vec())),
+                        None => c.push(Call::Compiled),
+                    }
+                    Ok(Arc::<[u8]>::from(BLOB_A))
+                },
+                |pso| Ok(pso.clone()),
+            )
+        });
+        if skipped {
+            assert_eq!(result.unwrap_err().code(), E_ABORT);
+        } else {
+            assert_eq!(&*result.unwrap(), BLOB_A);
+        }
+        skipped
+    };
+    assert!(!run(false));
+    assert_eq!(calls.take(), vec![Call::Compiled]);
+    await_persistence(&store, BLOB_A);
+
+    let reopened = disk(&scratch.0, A);
+    let (res, skipped) = unless_on_disk(false, || {
+        pipeline_in(
+            Some(&reopened),
+            PSO,
+            "mesh",
+            |cached| {
+                assert_eq!(cached, Some(BLOB_A), "mesh must receive its explicit cached blob");
+                Ok(Arc::<[u8]>::from(BLOB_A))
+            },
+            |pso| Ok(pso.clone()),
+        )
+    });
+    assert!(!skipped);
+    assert_eq!(&*res.unwrap(), BLOB_A);
+    assert_eq!(how_made(), "blob");
+}

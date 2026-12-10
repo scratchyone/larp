@@ -59,6 +59,7 @@
 
 use crate::gfx10::{Encoding, Instruction};
 use crate::ir::{EXEC, Inst, Program, Reg};
+use crate::gfx10::{Encoding, Instruction, Words};
 
 mod plan;
 pub(crate) use plan::note;
@@ -618,7 +619,7 @@ impl Synthetic {
             offset,
             encoding: Encoding::Vop1,
             opcode: 0,
-            words: vec![VNOP, MARK, kind, self.site, u32::from(self.spare), u32::from(self.fields)],
+            words: Words::new(&[VNOP, MARK, kind, self.site, u32::from(self.spare), u32::from(self.fields)]),
         }
     }
 

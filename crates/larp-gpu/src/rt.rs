@@ -534,7 +534,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
-    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+    let l4 = &list.list7;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -2281,10 +2281,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
-        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            gone(m, dest);
-            return;
-        };
+        let l4 = &l.list7;
         let (resource, gpu) = (block, dest);
         // The copy's positions: the destination's own range again where it holds them, else a
         // new one.
@@ -3016,7 +3013,7 @@ mod indexed_table_tests {
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    let l4 = &l.list7;
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -3178,6 +3175,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    let mut built_dests: Vec<ID3D12Resource> = Vec::new();
     {
         let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
@@ -3193,24 +3191,33 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
-            // buffer and address, its range of a slab): the map is not locked over the host's
-            // calls below.
+            // buffer and address, its range of a slab, whether it takes a compaction copy): the
+            // map is not locked over the host's calls below.
             let mapped = map_read()
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.compactable));
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
             if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
+            let updating = flags & 0x20 != 0;
+            if updating {
+                // In-place AS updates must not re-flag ALLOW_COMPACTION or emit post-build
+                // compacted-size queries on NVIDIA Vulkan (VUID-vkCmdBuildAccelerationStructuresKHR-srcAccelerationStructure-04629),
+                // which triggers deterministic Xid 109 CTX SWITCH TIMEOUT hangs on updated/compacted BLASes.
+                flags &= !ALLOW_COMPACTION;
+            }
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
-            let updating = flags & 0x20 != 0;
-            let compactable = flags & ALLOW_COMPACTION != 0;
+            // A qword of the post-build buffer only for a full build with ALLOW_COMPACTION (an
+            // update emits none, above); the record's flag is the full build's it stands on.
+            let emits_size = flags & ALLOW_COMPACTION != 0;
+            let compactable = keeps_compaction(updating, flags, mapped.as_ref().is_some_and(|s| s.6));
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
@@ -3269,6 +3276,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 None => info.ResultDataMaxSizeInBytes,
             };
             l.keep(&resource);
+            if !built_dests.iter().any(|r| r.as_raw() == resource.as_raw()) {
+                built_dests.push(resource.clone());
+            }
             let span = job.span.as_ref().map(|s| s.0.clone());
             keep_span(l, &span);
             // (a prebuilt structure's range: not handed out again before this list has run,
@@ -3312,7 +3322,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 range
             };
             // Its compacted size's qword.
-            let slot = post.as_ref().filter(|_| compactable).map(|p| {
+            let slot = post.as_ref().filter(|_| emits_size).map(|p| {
                 slots += 1;
                 (p.clone(), slots - 1)
             });
@@ -3455,8 +3465,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        if crate::perf_flags::opt_barriers() && !built_dests.is_empty() {
+            let mut after: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(built_dests.len() + usize::from(post.is_some()));
+            for r in &built_dests {
+                after.push(uav_barrier_for(r));
+            }
+            if let Some(p) = &post {
+                after.push(uav_barrier_for(&p.resource));
+            }
+            l4.ResourceBarrier(&after);
+        } else {
+            l4.ResourceBarrier(&[uav_barrier()]);
+        }
     }
+    l.note_gpu_work();
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
@@ -3466,6 +3488,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     drop(jobs);
     passes
+}
+
+/// Whether the structure a build leaves takes a compaction copy: a full build's
+/// `ALLOW_COMPACTION`; an update's, the structure's it updates (`standing`). The host update is
+/// recorded without the flag ([`record_jobs`]), but a structure's compaction is that of the full
+/// build it stands on (D3D12: an update keeps its source's flags), and the title compacts its
+/// skinned bottom levels after updating them: a record that lost the flag made each such
+/// compaction a clone at the full size, larger than the range the title allocated at the
+/// compacted size, refused, and every instance of it traced as nothing.
+fn keeps_compaction(updating: bool, flags: u32, standing: bool) -> bool {
+    if updating { standing } else { flags & ALLOW_COMPACTION != 0 }
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
@@ -5111,6 +5144,28 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::{ALLOW_COMPACTION, keeps_compaction};
+
+    const ALLOW_UPDATE: u32 = 0x1;
+
+    #[test]
+    fn a_full_build_takes_compaction_from_its_own_flags() {
+        assert!(keeps_compaction(false, ALLOW_UPDATE | ALLOW_COMPACTION, false));
+        assert!(!keeps_compaction(false, ALLOW_UPDATE, true));
+    }
+
+    #[test]
+    fn an_update_recorded_without_allow_compaction_keeps_the_full_builds_compaction() {
+        // The host update strips ALLOW_COMPACTION (no post-build size on an update); the skinned
+        // bottom level the title compacts after its updates must still take the compaction copy.
+        let host_update_flags = (ALLOW_UPDATE | ALLOW_COMPACTION | 0x20) & !ALLOW_COMPACTION;
+        assert!(keeps_compaction(true, host_update_flags, true));
+        assert!(!keeps_compaction(true, host_update_flags | ALLOW_COMPACTION, false));
     }
 }
 

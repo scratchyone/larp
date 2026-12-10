@@ -10,6 +10,22 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
 mod pairs;
+#[cfg(test)]
+pub(crate) mod interp;
+#[cfg(test)]
+pub(crate) mod ll;
+#[cfg(test)]
+mod cfg_tests;
+#[cfg(test)]
+mod hoist_tests;
+#[cfg(test)]
+mod cut_tests;
+#[cfg(test)]
+mod bfe_tests;
+#[cfg(test)]
+mod bloat_tests;
+#[cfg(test)]
+mod native16_tests;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -90,6 +106,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -123,6 +140,7 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
@@ -169,6 +187,9 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    #[allow(dead_code)]
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -296,6 +317,12 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// Preserves unfused `fmul + fadd` / `fmul ± const` rounding in `fuse_dxil_ops`
+    /// (skips `FMad` contraction) so `SV_Position` and depth outputs stay invariant
+    /// across depth-prepass and G-buffer shaders regardless of CSE reuse count.
+    pub(crate) preserve_fp_contraction: bool,
+    /// True when lowering a compute shader (`Shader::threads.is_some()`).
+    pub(crate) is_compute: bool,
 }
 
 impl Module {
@@ -344,6 +371,9 @@ impl Module {
         }
         self.ty(TypeDef::Int(bits))
     }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
     pub fn float(&mut self) -> Ty {
         if let Some(t) = self.ty_f32 {
             return t;
@@ -391,6 +421,10 @@ impl Module {
         let t = self.int(32);
         self.int_const(t, i64::from(v as i32))
     }
+    pub fn i16(&mut self, v: u16) -> V {
+        let t = self.int(16);
+        self.int_const(t, i64::from(v as i16))
+    }
     pub fn i8(&mut self, v: u8) -> V {
         let t = self.int(8);
         self.int_const(t, i64::from(v as i8))
@@ -398,6 +432,10 @@ impl Module {
     pub fn bool(&mut self, v: bool) -> V {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
+    }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
     }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
@@ -495,6 +533,52 @@ impl Module {
         }).collect()
     }
 
+    /// Moves the signature accesses of every call to a `dx.op` function
+    /// whose name starts with one of `prefixes` (operands: opcode, element,
+    /// row, column, ...): `to(element, column)` gives the new element and
+    /// column, or `None` to remove the call (for calls whose result is
+    /// unused, like output stores).
+    pub fn move_signature_accesses(
+        &mut self,
+        prefixes: &[&str],
+        to: impl Fn(u32, u8) -> Option<(u32, u8)>,
+    ) {
+        let funcs: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| prefixes.iter().any(|p| f.name.starts_with(p)))
+            .collect();
+        for b in 0..self.blocks.len() {
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            body.retain(|&k| {
+                let Op::Call(f, args) = &self.insts[k as usize].op else { return true };
+                if !funcs[*f as usize] {
+                    return true;
+                }
+                let element = self.int_value(args[1]).expect("a constant element") as u32;
+                let col = self.int_value(args[3]).expect("a constant column") as u8;
+                let Some((element, col)) = to(element, col) else { return false };
+                let (element, col) = (self.i32(element), self.i8(col));
+                let Op::Call(_, args) = &mut self.insts[k as usize].op else { unreachable!() };
+                args[1] = element;
+                args[3] = col;
+                true
+            });
+            self.blocks[b].body = body;
+        }
+    }
+
+    /// True if `v` is a constant `half` other than `+0.0` or `-0.0`.
+    pub fn half_nonzero_k(&self, v: V) -> bool {
+        match v {
+            V::Const(idx) => matches!(
+                self.consts.get(idx as usize),
+                Some((_, Const::Half(bits))) if bits & 0x7FFF != 0
+            ),
+            _ => false,
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
@@ -568,6 +652,33 @@ impl Module {
         V::Global(self.globals.len() as u32 - 1)
     }
 
+    /// Grows an array global's element count to `new_len` and updates every
+    /// `Op::Gep` addressing that global.
+    pub fn grow_global_array(&mut self, g: V, new_len: u32) {
+        let V::Global(gi) = g else {
+            panic!("grow_global_array on non-global");
+        };
+        let old_ty = self.globals[gi as usize].ty;
+        let space = self.globals[gi as usize].space;
+        let TypeDef::Array(old_len, elem) = self.types[old_ty.0 as usize] else {
+            panic!("grow_global_array on non-array global");
+        };
+        if new_len <= old_len {
+            return;
+        }
+        let new_arr = self.array(new_len, elem);
+        let new_ptr = self.ptr_in(new_arr, space);
+        self.globals[gi as usize].ty = new_arr;
+        self.globals[gi as usize].ptr = new_ptr;
+        for inst in &mut self.insts {
+            if let Op::Gep(arr_ty, base, _) = &mut inst.op
+                && *base == g
+            {
+                *arr_ty = new_arr;
+            }
+        }
+    }
+
     /// An internal constant global initialised with the constant `init`.
     pub fn constant_global(&mut self, name: &str, init: V) -> V {
         let V::Const(i) = init else {
@@ -584,6 +695,10 @@ impl Module {
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1
+    }
+
+    pub fn last_inst(&self, block: usize) -> Option<u32> {
+        self.blocks.get(block).and_then(|b| b.body.last().copied())
     }
 
     pub fn type_of(&self, v: V) -> Ty {
@@ -975,6 +1090,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -1068,6 +1184,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     r.clear();

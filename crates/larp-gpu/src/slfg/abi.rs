@@ -76,6 +76,7 @@ pub const BUFFER_SCALING_OUTPUT_COLOR: u32 = 4;
 pub const BUFFER_EXPOSURE: u32 = 13;
 pub const BUFFER_UI_COLOR_AND_ALPHA: u32 = 23;
 pub const BUFFER_BIAS_CURRENT_COLOR_HINT: u32 = 29;
+pub const BUFFER_BACKBUFFER: u32 = 53;
 
 // `sl::ResourceType` (a char).
 pub const RESOURCE_TEX2D: u8 = 0;
@@ -127,6 +128,8 @@ pub const DLSS_DLAA: u32 = 6;
 // `sl::DLSSGMode`, `sl::DLSSGFlags`.
 pub const DLSSG_OFF: u32 = 0;
 pub const DLSSG_ON: u32 = 1;
+pub const DLSSG_AUTO: u32 = 2;
+pub const DLSSG_DYNAMIC: u32 = 3;
 pub const DLSSG_RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
 
 // `sl::ReflexMode`.

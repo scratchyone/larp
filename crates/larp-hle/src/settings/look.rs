@@ -59,6 +59,10 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
+    /// Reloads the shader replacements now (`larp_gpu::shader_reload`).
+    ShaderReload,
+    /// Watches the shader replacements' folder (`larp_gpu::shader_reload`).
+    ShaderWatch,
 }
 
 struct Section {
@@ -77,11 +81,15 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
+            (
+                "look.section.output",
+                &["*console", "+display_mode", "+hdr", "resolution", "frame_rate", "sync_interval"],
+            ),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
+            ("look.section.shaders", &["*shader_reload", "*shader_watch"]),
         ],
     ),
     (
@@ -111,14 +119,14 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
+            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "ray_reconstruction"]),
             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
         ],
     ),
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
+            ("look.section.generation", &["frame_generation", "frame_generation_mode", "frame_generation_target", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
             ("look.section.latency", &["reflex"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
@@ -187,6 +195,12 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
                             }
+                            if k == "*shader_reload" {
+                                return Some(Item::ShaderReload);
+                            }
+                            if k == "*shader_watch" {
+                                return Some(Item::ShaderWatch);
+                            }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
                             }
@@ -248,6 +262,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
+        Item::ShaderWatch => Some((2, usize::from(larp_gpu::shader_reload::watching()))),
         _ => None,
     }
 }
@@ -285,7 +300,14 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
+        Item::ShaderWatch => larp_gpu::shader_reload::set_watching(to != 0),
+<<<<<<< HEAD
         Item::Restart | Item::Export | Item::Import => {}
+||||||| eae4837
+        Item::Restart => {}
+=======
+        Item::Restart | Item::ShaderReload => {}
+>>>>>>> origin/stage2-v20
     }
 }
 
@@ -370,6 +392,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         s.menu.note = Some(t("look.restart.failed").to_owned());
                     }
                 }
+            }
+            Some(Item::ShaderReload) => {
+                if act & CONFIRM != 0 {
+                    larp_gpu::shader_reload::request();
+                    s.menu.note = Some(t("look.shader_reload.asked").to_owned());
+                }
+            }
+            Some(Item::ShaderWatch) => {
+                let on = larp_gpu::shader_reload::watching();
+                larp_gpu::shader_reload::set_watching(act & RESET == 0 && !on);
             }
             Some(Item::Style) => {
                 if act & RESET == 0 || menu::classic(s) {
@@ -594,6 +626,25 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::ShaderReload => Line::Row {
+                    label: t("look.shader_reload.label").to_owned(),
+                    value: t("look.shader_reload.value").to_owned(),
+                    values: vec![t("look.shader_reload.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::ShaderWatch => {
+                    let on = larp_gpu::shader_reload::watching();
+                    Line::Row {
+                        label: t("look.shader_watch.label").to_owned(),
+                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                        control: Control::Switch(on),
+                        dim: false,
+                        pending: false,
+                    }
+                }
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     let pending = on != crate::vehicle::keyboard_driving();
@@ -721,6 +772,21 @@ fn view(s: &State) -> View {
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
             Vec::new(),
+            Vec::new(),
+        ),
+        Some(Item::ShaderReload) => (
+            t("look.shader_reload.label").to_owned(),
+            t("look.shader_reload.about").to_owned(),
+            Vec::new(),
+            larp_gpu::shader_reload::last().into_iter().collect(),
+        ),
+        Some(Item::ShaderWatch) => (
+            t("look.shader_watch.label").to_owned(),
+            t("look.shader_watch.about").to_owned(),
+            vec![
+                (t("menu.choice.off").to_owned(), !larp_gpu::shader_reload::watching()),
+                (t("menu.choice.on").to_owned(), larp_gpu::shader_reload::watching()),
+            ],
             Vec::new(),
         ),
         Some(Item::KeyboardDriving) => (
@@ -966,13 +1032,50 @@ pub(super) fn show(s: &State) -> bool {
     if s.opts.is_empty() {
         return false;
     }
-    let v = view(s);
-    // A first painting here, small, tells whether GDI paints at all.
-    if paint(&v, 320, 180).is_none() {
+    if !gdi_paints() {
         return false;
     }
+    let v = view(s);
     larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
     true
+}
+
+/// Whether GDI paints at all, told by a first painting, small, once: not
+/// at each press, on the thread that polls the input.
+fn gdi_paints() -> bool {
+    static PAINTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PAINTS.get_or_init(|| paint(&probe_view(), 320, 180).is_some())
+}
+
+/// A view with nothing of the state in it, for [`gdi_paints`].
+fn probe_view() -> View {
+    let word = String::new;
+    View {
+        chinese: false,
+        title: word(),
+        tabs: vec![word()],
+        tab: 0,
+        lines: Vec::new(),
+        picked: 0,
+        help_title: word(),
+        help_text: word(),
+        options: Vec::new(),
+        choosing: None,
+        notes: Vec::new(),
+        foot_note: None,
+        pad: false,
+        ask_reset: false,
+        see: menu::SEE_DEFAULT,
+        text: 1.0,
+        words: Words {
+            options: word(),
+            buttons: ['Y', 'X', 'T', 'A', 'B'].map(|k| (word(), k)),
+            reset_title: word(),
+            reset_text: word(),
+            yes: word(),
+            no: word(),
+        },
+    }
 }
 
 // ---------------------------------------------------------------- painting
@@ -1524,7 +1627,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let active = i == v.tab;
         let (hh, s) = (ty1 - ty0, slant);
         // Both sides lean as "/": the bottom further left than the top.
-        c.shape((x0 - s, ty0, x1 + s, ty1), WHITE, if active { 1.0 } else { 0.16 }, !active, |px, py| {
+        c.shape((x0 - s, ty0, x1 + s, ty1), WHITE, if active { 1.0 } else { 0.16 }, true, |px, py| {
             let off = s * ((py - ty0) / hh - 0.5);
             (x0 - off - px).max(px - (x1 - off)).max(ty0 - py).max(py - ty1)
         });
@@ -1811,6 +1914,23 @@ mod tests {
         // The background is see-through.
         let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
         assert!(px.iter().any(|p| p[3] == 204));
+    }
+
+    /// Whether GDI paints is found out once, from a view with nothing in it.
+    #[test]
+    fn gdi_is_probed_once_with_an_empty_view() {
+        assert!(paint(&probe_view(), 320, 180).is_some());
+        assert!(gdi_paints());
+        assert!(gdi_paints());
+    }
+
+    #[test]
+    fn the_tab_shown_is_solid_on_a_see_through_background() {
+        let mut v = sample(false);
+        (v.tab, v.see) = (0, 80);
+        let (w, _, px) = paint(&v, 1920, 1080).expect("painted");
+        // Inside the first tab, left of its name.
+        assert_eq!(px[(80 * w + 84) as usize], [255; 4]);
     }
 
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.

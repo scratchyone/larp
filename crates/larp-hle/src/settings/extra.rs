@@ -121,12 +121,23 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("ngx", "look.fg_backend.larp"), ("streamline", "Streamline")],
         first: Some("LARP_FG_BACKEND"),
     },
+<<<<<<< HEAD
     Start {
         key: "perf_overlay",
         store: Store::Menu,
         values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
         first: Some("LARP_PERF_OVERLAY"),
     },
+||||||| eae4837
+    Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
+=======
+    Start {
+        key: "perf_overlay",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("1", "menu.choice.compact"), ("2", "menu.choice.detailed")],
+        first: Some("LARP_PERF_OVERLAY"),
+    },
+>>>>>>> origin/stage2-v20
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "panel_shown",
@@ -170,6 +181,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
         first: Some("LARP_DISPLAY_MODE"),
     },
+    Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LARP_HDR") },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
     Start {
         key: "stream_budget",
@@ -225,7 +237,14 @@ fn controls_path() -> PathBuf {
     places.into_iter().find(|p| p.is_file()).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
 }
 
+/// `controls.ini`'s values as the menu last read them (where from, and
+/// each key's), so that a press in the menu reads no file: read when the
+/// menu opens ([`forget_controls`]) and kept as the menu writes it.
+type Controls = (PathBuf, std::collections::HashMap<String, String>);
+static CONTROLS: Mutex<Option<Controls>> = Mutex::new(None);
+
 fn controls_value(key: &str) -> Option<String> {
+<<<<<<< HEAD
     controls_value_at(&controls_path(), key)
 }
 
@@ -240,11 +259,67 @@ fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
 /// byte order mark skipped.
 fn controls_value_in(text: &str, key: &str) -> Option<String> {
     crate::modules::gameinput::mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
+||||||| eae4837
+    let text = std::fs::read_to_string(controls_path()).ok()?;
+    text.lines().find_map(|l| {
+        let t = l.split([';', '#']).next()?.trim();
+        let (k, v) = t.split_once('=')?;
+        k.trim().eq_ignore_ascii_case(key).then(|| v.trim().to_owned())
+    })
+=======
+    let mut kept = CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+    controls_kept(&mut kept, controls_path).1.get(&key.to_ascii_lowercase()).cloned()
+}
+
+/// `kept`, read from the `controls.ini` at `path()` first if it is not.
+fn controls_kept(kept: &mut Option<Controls>, path: impl FnOnce() -> PathBuf) -> &Controls {
+    kept.get_or_insert_with(|| {
+        let path = path();
+        let text = std::fs::read(&path).map(|b| crate::modules::gameinput::mouse::decode_controls(&b)).unwrap_or_default();
+        let values = crate::modules::gameinput::mouse::parse_ini_text(&text);
+        (path, values)
+    })
+}
+
+/// Forgets what [`controls_value`] read: `controls.ini` is read again at
+/// the next look (the menu opened, or the mouse's own lines written).
+pub(super) fn forget_controls() {
+    *CONTROLS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// `key`'s value in the `controls.ini` at `path`, decoded as the game reads
+/// it (UTF-16 or a code page too).
+#[cfg(test)]
+fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
+    controls_value_in(&crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path).ok()?), key)
+}
+
+/// `key`'s value in a `controls.ini` text as the game reads it
+/// (`crate::modules::gameinput::mouse`): its last line, empty values and a
+/// byte order mark skipped.
+#[cfg(test)]
+fn controls_value_in(text: &str, key: &str) -> Option<String> {
+    crate::modules::gameinput::mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
+>>>>>>> origin/stage2-v20
 }
 
 /// `key = to` in `controls.ini`, its other lines kept.
 fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
-    set_controls_value_at(&controls_path(), key, to)
+    let mut kept = CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+    let path = controls_kept(&mut kept, controls_path).0.clone();
+    let written = set_controls_value_at(&path, key, to);
+    match &written {
+        Ok(()) => {
+            if let Some((_, values)) = kept.as_mut() {
+                match to.trim() {
+                    "" => values.remove(&key.to_ascii_lowercase()),
+                    to => values.insert(key.to_ascii_lowercase(), to.to_owned()),
+                };
+            }
+        }
+        Err(_) => *kept = None,
+    }
+    written
 }
 
 /// `key = to` in the `controls.ini` at `path`, decoded as the game reads it
@@ -504,6 +579,8 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 /// run reads that file again. False if the new run could not be started.
 pub(super) fn restart() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
+    // The next start reads what the menu changed.
+    super::flush_saves();
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -539,6 +616,7 @@ pub fn shader_heap_is(read: Option<Option<u32>>) {
     *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
 }
 
+<<<<<<< HEAD
 /// The log's line for the heap read at the start (`None`: no NVIDIA driver,
 /// nothing to say).
 fn heap_line(read: Option<Option<u32>>) -> Option<String> {
@@ -548,6 +626,18 @@ fn heap_line(read: Option<Option<u32>>) -> Option<String> {
     })
 }
 
+||||||| eae4837
+=======
+/// The log's line for the heap read at the start (`None`: no NVIDIA driver,
+/// nothing to say).
+fn heap_line(read: Option<Option<u32>>) -> Option<String> {
+    Some(match read? {
+        None => "shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)".to_owned(),
+        Some(mb) => format!("shader heap: {mb} MiB, from the driver profile"),
+    })
+}
+
+>>>>>>> origin/stage2-v20
 pub(super) fn heap() -> Option<Option<u32>> {
     *HEAP.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -601,6 +691,7 @@ pub(super) fn set_heap(mb: u32) -> bool {
 mod tests {
     use super::*;
 
+<<<<<<< HEAD
     /// An empty or blank variable chooses nothing, as its readers take it:
     /// the menu's choice is used at the start and the row is not shown as
     /// fixed by the environment.
@@ -627,6 +718,21 @@ mod tests {
         assert_eq!(heap_line(Some(Some(2048))).as_deref(), Some("shader heap: 2048 MiB, from the driver profile"));
     }
 
+||||||| eae4837
+=======
+    /// The heap's size reaches the log at the start (#2925), and nothing is
+    /// said without an NVIDIA driver.
+    #[test]
+    fn heap_line_says_the_size_and_nothing_without_an_nvidia_driver() {
+        assert_eq!(heap_line(None), None);
+        assert_eq!(
+            heap_line(Some(None)).as_deref(),
+            Some("shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)")
+        );
+        assert_eq!(heap_line(Some(Some(2048))).as_deref(), Some("shader heap: 2048 MiB, from the driver profile"));
+    }
+
+>>>>>>> origin/stage2-v20
     /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
     /// changes its line and keeps the others, instead of writing a file of
     /// that one line.
@@ -646,6 +752,7 @@ mod tests {
             after,
             "jump = E\r\nkeyboard_driving = 1\r\nsensitivity = 2\r\n"
         );
+<<<<<<< HEAD
     }
 
     /// A start option's row reads a UTF-16 controls.ini, and a first key
@@ -679,6 +786,69 @@ mod tests {
         let after = std::fs::read_to_string(&path).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(after, "\u{FEFF}sensitivity = 3\r\njump = E\r\n");
+||||||| eae4837
+=======
+    }
+
+    /// A start option's row reads a UTF-16 controls.ini, and a first key
+    /// after a UTF-8 byte order mark, as the game does: the value in the
+    /// file, not the default.
+    #[test]
+    fn a_row_reads_its_value_from_a_utf16_or_bom_controls_ini() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-read16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let wide = dir.join("wide.ini");
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend("jump = E\r\nsensitivity = 2\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&wide, bytes).expect("the file written");
+        let bom = dir.join("bom.ini");
+        std::fs::write(&bom, "\u{FEFF}sensitivity = 1.5\r\njump = E\r\n").expect("the file written");
+        let (from_wide, from_bom) = (controls_value_at(&wide, "sensitivity"), controls_value_at(&bom, "sensitivity"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(from_wide.as_deref(), Some("2"));
+        assert_eq!(from_bom.as_deref(), Some("1.5"));
+    }
+
+    /// The menu reads controls.ini once, not at each press: what it kept
+    /// stands until it is told to forget it (the menu opened again).
+    #[test]
+    fn controls_ini_is_read_once_until_forgotten() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, "Sensitivity = 2\r\n").expect("the file written");
+        let mut kept = None;
+        let first = controls_kept(&mut kept, || path.clone()).1.get("sensitivity").cloned();
+        std::fs::write(&path, "sensitivity = 3\r\n").expect("the file written");
+        let mut reads = 0;
+        let again = controls_kept(&mut kept, || {
+            reads += 1;
+            path.clone()
+        })
+        .1
+        .get("sensitivity")
+        .cloned();
+        kept = None;
+        let after_forgetting = controls_kept(&mut kept, || path.clone()).1.get("sensitivity").cloned();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(first.as_deref(), Some("2"));
+        assert_eq!((again.as_deref(), reads), (Some("2"), 0));
+        assert_eq!(after_forgetting.as_deref(), Some("3"));
+    }
+
+    /// A key on the first line of a controls.ini saved as UTF-8 with a byte
+    /// order mark is changed in place, not written a second time at the end.
+    #[test]
+    fn a_toggle_of_the_first_key_after_a_bom_changes_that_line() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-bom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, "\u{FEFF}sensitivity = 2\r\njump = E\r\n").expect("the file written");
+        set_controls_value_at(&path, "sensitivity", "3").expect("written");
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, "\u{FEFF}sensitivity = 3\r\njump = E\r\n");
+>>>>>>> origin/stage2-v20
     }
 
     /// A missing controls.ini is made with the one line; one that is there
@@ -712,6 +882,7 @@ mod tests {
             );
             assert!(super::super::parse(setting, value).is_some(), "{key} must offer {value}");
         }
+<<<<<<< HEAD
     }
 
     /// Alt+Enter keeps the mode it switched to in the menu's file, the way
@@ -759,6 +930,31 @@ mod tests {
         assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
         assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
         assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
+||||||| eae4837
+=======
+    }
+
+    #[test]
+    fn hdr_is_a_persistent_start_option() {
+        let hdr = STARTS
+            .iter()
+            .find(|o| o.key == "hdr")
+            .expect("HDR start option");
+        assert_eq!(hdr.store, Store::Menu);
+        assert_eq!(hdr.values, OFF_ON);
+        assert_eq!(hdr.first, Some("LARP_HDR"));
+    }
+
+    #[test]
+    fn a_controls_row_shows_the_value_the_game_reads() {
+        // `crate::modules::gameinput::mouse` takes a key's last line, skips
+        // empty values and a byte order mark; the row must show the same.
+        let text = "\u{FEFF}sensitivity = 2\ninvert_y = 1\nINVERT_Y = 0\nwheel_invert = 1\nwheel_invert =\n";
+        assert_eq!(controls_value_in(text, "sensitivity").as_deref(), Some("2"));
+        assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
+        assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
+        assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
+>>>>>>> origin/stage2-v20
     }
 
     #[test]

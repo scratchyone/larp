@@ -240,7 +240,13 @@ extern "system" fn modes(
         return MORE_DATA;
     }
     *count = 1;
-    let (width, height) = larp_core::NATIVE_OUTPUT.get().copied().unwrap_or((3840, 2160));
+    // Match the runner's native-output mode list. The five console sizes
+    // are already listed by the title; their legacy display mode stays 4K.
+    let (width, height) = larp_core::NATIVE_OUTPUT
+        .get()
+        .copied()
+        .filter(|size| !matches!(size, (1280, 720) | (1664, 936) | (1920, 1080) | (2560, 1440) | (3840, 2160)))
+        .unwrap_or((3840, 2160));
     let mode = Mode {
         width,
         height,

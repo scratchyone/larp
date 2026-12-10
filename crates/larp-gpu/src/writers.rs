@@ -35,7 +35,6 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
-    GetModuleHandleW,
 };
 
 /// Frames kept per chain.
@@ -285,8 +284,7 @@ pub(crate) fn module_of(address: usize) -> usize {
 
 fn ours() -> usize {
     static OURS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    // SAFETY: our own executable's handle.
-    *OURS.get_or_init(|| unsafe { GetModuleHandleW(std::ptr::null()) } as usize)
+    *OURS.get_or_init(|| module_of(ours as *const () as usize))
 }
 
 /// Logs the chains seen since the last report, most frequent first, then

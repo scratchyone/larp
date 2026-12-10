@@ -32,8 +32,16 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
+<<<<<<< HEAD
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
     input_with_state, is_open,
+||||||| eae4837
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad, input,
+    input_with_keys, is_open,
+=======
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad, input,
+    input_with_keys, input_with_state, is_open,
+>>>>>>> origin/stage2-v20
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
@@ -159,6 +167,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+<<<<<<< HEAD
 /// The title's settings manager update's condition was hooked: a change
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
@@ -173,6 +182,27 @@ static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Corrections said so far, to the log's sixteen lines a run.
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
+||||||| eae4837
+=======
+/// The title's settings manager update's condition was hooked: a change
+/// made while the title runs takes effect at once, and [`asking`] runs
+/// every frame (the LOD scale's hold rides on it).
+static LIVE: AtomicBool = AtomicBool::new(false);
+/// The key of the option the LOD scale's hold follows: `lod_scale` until
+/// #2309 renamed it (`larp_game::settings` `RENAMED_KEYS`); the old name
+/// matched no option after that, so the hold never ran.
+const LOD_KEY: &str = "object_detail_distance";
+/// The world LOD scale the `object_detail_distance` option asked for, as f32 bits (`0` =
+/// nothing asked): the title's LOD start-up stores 1.0 over it and a
+/// subsystem init 0.0, and its per-frame consumer divides by it, so
+/// [`lod_scale_once`] puts the asked value back.
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Where the title keeps that scale in the image (the table's global; `0`
+/// until `apps/larp` `hooks.rs` `lod_scale` installed it).
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Corrections said so far, to the log's sixteen lines a run.
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
+>>>>>>> origin/stage2-v20
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -242,6 +272,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
             .into_iter()
             .find_map(|name| std::env::var(name).ok())?
+    } else if s.target == Target::RayReconstruction {
+        ["LARP_DLSS_RR", "LARP_RR", "DARNER_RR"]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok())?
     } else {
         std::env::var(var).ok()?
     };
@@ -282,6 +316,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
+        Target::RayReconstruction => match text.trim() {
+            t if t.eq_ignore_ascii_case("1") || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true") => Some(1.0),
+            t if t.eq_ignore_ascii_case("0") || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") => Some(0.0),
+            _ => None,
+        },
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -294,6 +333,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "5" => Some(4.0),
             "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::FrameGenerationMode => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "fixed" | "off" => Some(0.0),
+            "1" | "dynamic" | "on" => Some(1.0),
+            _ => None,
+        },
+        // Any frame rate from 30 to 240, or the display's (0, "display").
+        Target::FrameGenerationTarget => match text.trim() {
+            t if t.eq_ignore_ascii_case("display") || t == "0" => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (30.0..=240.0).contains(v)),
         },
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
         Target::OutputSize { .. } => {
@@ -346,9 +395,12 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
+        Target::FrameGenerationMode => larp_gpu::dlssfg::ask_dynamic(value.is_none_or(|v| v >= 0.5)),
+        Target::FrameGenerationTarget => larp_gpu::dlssfg::ask_target_fps(value.unwrap_or(0.0)),
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
@@ -402,8 +454,10 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
+        Target::FrameGenerationMode | Target::FrameGenerationTarget => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::RayReconstruction => larp_gpu::rr::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
@@ -482,6 +536,19 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
         }
     }
     value
+}
+
+#[cfg(test)]
+mod lod_key_tests {
+    use super::{LOD_KEY, SETTINGS};
+
+    #[test]
+    fn the_lod_hold_follows_an_option_that_exists() {
+        // The hold reads the option of this key at every apply; a key no
+        // option has (as `lod_scale` after its rename) leaves it idle.
+        let def = SETTINGS.iter().find(|d| d.key == LOD_KEY);
+        assert!(def.is_some(), "no option has the LOD hold's key {LOD_KEY:?}");
+    }
 }
 
 #[cfg(test)]
@@ -572,6 +639,89 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
     std::fs::write(&new, text)?;
     std::fs::rename(&new, path)
+}
+
+/// The menu's writes of its files, made on a thread of their own: a value
+/// changed in the menu waits for no disk (nor for a scanner looking at the
+/// new file) on the thread that polls the input, which holds the
+/// settings' lock the title's frame takes. Each file's latest text is
+/// written, in turn, at once; one changed again before it was written is
+/// written once. [`flush_saves`] waits for them before the process ends.
+mod saves {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex, MutexGuard};
+    use std::time::Duration;
+
+    struct Queue {
+        /// Each file's text to write, by path.
+        waiting: BTreeMap<PathBuf, String>,
+        /// A text is being written.
+        writing: bool,
+        /// The writing thread: not started yet, started, or not startable.
+        thread: Option<bool>,
+    }
+
+    static QUEUE: Mutex<Queue> = Mutex::new(Queue { waiting: BTreeMap::new(), writing: false, thread: None });
+    static CHANGED: Condvar = Condvar::new();
+
+    fn queue() -> MutexGuard<'static, Queue> {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `text` to be written to `path` (through [`super::save`]), soon.
+    pub(super) fn later(path: &Path, text: String) {
+        let mut q = queue();
+        if q.thread.is_none() {
+            let started = std::thread::Builder::new().name("larp-settings-save".into()).spawn(run);
+            if let Err(e) = &started {
+                tracing::warn!(error = %e, "settings: no thread for writing, files are written at once");
+            }
+            q.thread = Some(started.is_ok());
+        }
+        if q.thread == Some(false) {
+            drop(q);
+            write(path, &text);
+            return;
+        }
+        q.waiting.insert(path.to_owned(), text);
+        CHANGED.notify_all();
+    }
+
+    fn write(path: &Path, text: &str) {
+        if let Err(e) = super::save(path, text) {
+            println!("settings       menu: {} not written ({e})", path.display());
+        }
+    }
+
+    fn run() {
+        loop {
+            let (path, text) = {
+                let mut q = CHANGED.wait_while(queue(), |q| q.waiting.is_empty()).unwrap_or_else(|e| e.into_inner());
+                q.writing = true;
+                q.waiting.pop_first().expect("a file waits")
+            };
+            write(&path, &text);
+            queue().writing = false;
+            CHANGED.notify_all();
+        }
+    }
+
+    /// Waits (at most `most`) until every text given is written; whether it is.
+    pub(super) fn flush(most: Duration) -> bool {
+        let (q, _) = CHANGED
+            .wait_timeout_while(queue(), most, |q| !q.waiting.is_empty() || q.writing)
+            .unwrap_or_else(|e| e.into_inner());
+        q.waiting.is_empty() && !q.writing
+    }
+}
+
+/// Waits for the menu's changes to be in their files: before the process
+/// ends (the title quits or is restarted).
+pub fn flush_saves() {
+    if !saves::flush(std::time::Duration::from_secs(2)) {
+        println!("settings       menu: a change not written in time, the process ends without it");
+    }
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -716,6 +866,10 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+        // What a message may tell a player to pick (`larp_gpu`'s frame
+        // generation size warning).
+        let offered: Vec<(u32, u32)> = o.def.choices.iter().map(|c| size_of(c.value)).collect();
+        larp_gpu::set_output_sizes(&offered);
         if let Some(value) = o.written() {
             let (width, height) = size_of(value);
             larp_gpu::set_present_size(width, height);
@@ -767,6 +921,7 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     }
 }
 
+<<<<<<< HEAD
 /// Whether the title's update's condition is hooked: a change made while
 /// the title runs takes effect at once, and [`asking`] (with the LOD
 /// scale's hold in it) runs every frame.
@@ -839,6 +994,81 @@ pub fn lod_scale_once() {
     }
 }
 
+||||||| eae4837
+=======
+/// Whether the title's update's condition is hooked: a change made while
+/// the title runs takes effect at once, and [`asking`] (with the LOD
+/// scale's hold in it) runs every frame.
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Where the title keeps its world LOD scale, in the image
+/// (`larp_game::hooks::LodScale`).
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// The value the `object_detail_distance` option asks this run for, `None` for the
+/// title's own: as much of it as the hold needs (`0` = nothing asked).
+fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+/// One look at the title's world LOD scale and its correction: the value
+/// found before the write, when it wrote. Nothing is touched while nothing
+/// is asked for, and an equal value is not written again.
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the global the table names, in the image at `at` (the caller
+    // stored the table's RVA plus the base, before the title ran): a f32,
+    // read and written here as the u32 the title's own store makes it.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above; the same width and alignment the title stores it
+    // with.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// Whether a correction may be said: sixteen lines a run, then silence.
+fn lod_say(said: &AtomicU8) -> bool {
+    let n = said.load(Ordering::Relaxed);
+    if n >= 16 {
+        return false;
+    }
+    said.store(n + 1, Ordering::Relaxed);
+    true
+}
+
+/// One hold of the title's world LOD scale: what the `object_detail_distance` option
+/// asked for is put back whenever the title has replaced it (its LOD
+/// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
+/// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
+///
+/// Called at the entry of the settings manager update's condition, which
+/// the title asks every frame in the world, so the correction lands before
+/// the next frame; from a thread's loop when that condition is not watched
+/// (no hook of it in this build).
+pub fn lod_scale_once() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if lod_say(&LOD_SAID) {
+        tracing::info!(
+            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+            f32::from_bits(want),
+            f32::from_bits(was)
+        );
+    }
+}
+
+>>>>>>> origin/stage2-v20
 /// Diagnostics: what the hooks of the manager's update and of its condition
 /// saw since the last report, so a run's log says whether a change made in
 /// the menu was given, held by a flag of the manager ([`asking`] gives
@@ -974,10 +1204,13 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
             | Target::FrameGeneration
+            | Target::FrameGenerationMode
+            | Target::FrameGenerationTarget
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
@@ -1020,10 +1253,13 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
             | Target::FrameGeneration
+            | Target::FrameGenerationMode
+            | Target::FrameGenerationTarget
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
@@ -1047,9 +1283,16 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let mut ours = Vec::new();
     for o in &mut s.opts {
+<<<<<<< HEAD
         if o.def.key == "lod_scale" {
             lod_want(o.written());
         }
+||||||| eae4837
+=======
+        if o.def.key == LOD_KEY {
+            lod_want(o.written());
+        }
+>>>>>>> origin/stage2-v20
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
@@ -1076,6 +1319,13 @@ pub unsafe fn applying(block: *mut u8) {
                     );
                 }
             }
+        }
+    }
+    // The cap now in the block, ours or the title's: the frame clock's.
+    for o in s.opts.iter().filter(|o| o.def.key == "frame_rate") {
+        // SAFETY: the caller's block.
+        if let Some(cap) = unsafe { get(block, o.def.target) } {
+            larp_gpu::frame::set_cap(cap as u32);
         }
     }
     if first {
@@ -1218,12 +1468,23 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
+<<<<<<< HEAD
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
         Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
         parse, put, state,
     };
+||||||| eae4837
+    use super::{effective_block_value, legacy_ui_size, parse};
+=======
+    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Target, size_of};
+
+    use super::{
+        Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
+        parse, put, state,
+    };
+>>>>>>> origin/stage2-v20
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1257,6 +1518,7 @@ mod tests {
     /// asked for: a correction says its line once, an equal value and a run
     /// with nothing asked for are silent, and the log stops at sixteen.
     #[test]
+<<<<<<< HEAD
     fn the_lod_hold_corrects_only_a_differing_value_and_says_it_sixteen_times() {
         let mut cell = 1.0f32.to_bits();
         let at = std::ptr::addr_of_mut!(cell) as usize;
@@ -1366,5 +1628,158 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+||||||| eae4837
+    fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
+        // Default TAA is bypassed to 0 when an external upscaler (DLSS/FSR/DittoSR) is active.
+        assert_eq!(effective_block_value("taa", None, true, false), Some(0.0));
+        // Title's own upscaler leaves TAA untouched so the title's default (1) applies.
+        assert_eq!(effective_block_value("taa", None, false, false), None);
+        // Explicit user choice (menu or options.ini) always wins over automatic bypass.
+        assert_eq!(effective_block_value("taa", Some(1.0), true, false), Some(1.0));
+        assert_eq!(effective_block_value("taa", Some(2.0), true, false), Some(2.0));
+        // LARP_KEEP_GAME_TAA=1 opt-out preserves the title's TAA pass even with external upscaling.
+        assert_eq!(effective_block_value("taa", None, true, true), None);
+        // Other settings are unaffected.
+        assert_eq!(effective_block_value("sharpen", None, true, false), None);
+=======
+    fn the_lod_hold_corrects_only_a_differing_value_and_says_it_sixteen_times() {
+        let mut cell = 1.0f32.to_bits();
+        let at = std::ptr::addr_of_mut!(cell) as usize;
+        let read = || unsafe { (at as *const u32).read_volatile() };
+        // The title's LOD start-up stored 1.0: the asked 2.0 goes back, once.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), Some(1.0f32.to_bits()));
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // Already the asked value: nothing written, nothing said.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), None);
+        // Nothing asked for: the title's own value stays as it is.
+        assert_eq!(lod_hold(0, at), None);
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // No global installed yet: nothing.
+        assert_eq!(lod_hold(2.0f32.to_bits(), 0), None);
+        let said = std::sync::atomic::AtomicU8::new(0);
+        for i in 0..16 {
+            assert!(lod_say(&said), "line {i}");
+        }
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+        assert!(!lod_say(&said), "sixteen lines a run");
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+    }
+
+    /// The title's first [`applying`] of a block holding its own `taa`:
+    /// with `taa` at default the block keeps the title's value (nothing of
+    /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
+    /// the title's value is read first. The only test of this module that
+    /// sets [`super::STATE`].
+    #[test]
+    fn taa_at_default_leaves_the_titles_value_untouched() {
+        let taa = SETTINGS
+            .iter()
+            .find(|s| s.key == "taa")
+            .expect("setting exists");
+        let values: Vec<f64> = taa.choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, [0.0, 1.0, 2.0]);
+        // Non-zero title value (`1` or `2` depending on profile).
+        const TITLE: f64 = 2.0;
+        // With `taa` at `pick`: the block's `taa` after the apply, and the
+        // title's value as read.
+        let apply = |pick: Pick| {
+            *state() = Some(State {
+                path: PathBuf::new(),
+                file: file::File::parse(""),
+                opts: vec![Opt {
+                    def: taa,
+                    wanted: pick,
+                    running: pick,
+                    queued: None,
+                    title: None,
+                    env: None,
+                }],
+                menu: menu::Menu::default(),
+                manager: None,
+                live: false,
+                applied: false,
+            });
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let block = copy.as_mut_ptr().cast::<u8>();
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            let after = unsafe {
+                put(block, taa.target, TITLE);
+                applying(block);
+                get(block, taa.target)
+            };
+            let title = state().take().and_then(|s| s.opts[0].title);
+            (after, title)
+        };
+        assert_eq!(apply(None), (Some(TITLE), Some(TITLE)));
+        for (i, c) in taa.choices.iter().enumerate() {
+            assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
+        }
+    }
+}
+
+#[cfg(test)]
+mod rr_start_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static RR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn make_rr_state(initial_pick: Pick, name: &str) -> (State, usize) {
+        let path = std::env::temp_dir().join(format!("larp_rr_test_{name}_{}.ini", std::process::id()));
+        let file = file::File::parse(&file::default_text());
+        let opts: Vec<Opt> = SETTINGS
+            .iter()
+            .map(|def| Opt {
+                def,
+                wanted: if def.target == Target::RayReconstruction { initial_pick } else { None },
+                running: if def.target == Target::RayReconstruction { initial_pick } else { None },
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let idx = opts.iter().position(|o| o.def.target == Target::RayReconstruction).unwrap();
+        larp_gpu::rr::ask(initial_pick.map(|i| opts[idx].def.choices[i].value != 0.0));
+        (
+            State {
+                path,
+                file,
+                opts,
+                menu: menu::Menu::default(),
+                manager: None,
+                live: true,
+                applied: true,
+            },
+            idx,
+        )
+    }
+
+    #[test]
+    fn off_at_start_to_on_keeps_running_state_locked() {
+        let _guard = RR_TEST_LOCK.lock().unwrap();
+        let (mut s, idx) = make_rr_state(Some(0), "off_to_on");
+        assert!(!larp_gpu::rr::asked());
+        menu::change(&mut s, idx, Some(1));
+        assert_eq!(s.opts[idx].wanted, Some(1));
+        assert_eq!(s.opts[idx].running, Some(0));
+        assert!(!larp_gpu::rr::asked(), "enabling RR at runtime must not flip active session state");
+        assert!(s.file.text().contains("ray_reconstruction = on"));
+        let _ = std::fs::remove_file(&s.path);
+        larp_gpu::rr::ask(None);
+    }
+
+    #[test]
+    fn on_at_start_to_off_keeps_running_state_locked() {
+        let _guard = RR_TEST_LOCK.lock().unwrap();
+        let (mut s, idx) = make_rr_state(Some(1), "on_to_off");
+        assert!(larp_gpu::rr::asked());
+        menu::change(&mut s, idx, Some(0));
+        assert_eq!(s.opts[idx].wanted, Some(0));
+        assert_eq!(s.opts[idx].running, Some(1));
+        assert!(larp_gpu::rr::asked(), "disabling RR at runtime must not flip active session state");
+        assert!(s.file.text().contains("ray_reconstruction = off"));
+        let _ = std::fs::remove_file(&s.path);
+        larp_gpu::rr::ask(None);
+>>>>>>> origin/stage2-v20
     }
 }

@@ -402,18 +402,50 @@ fn big_blocks() -> String {
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
+<<<<<<< HEAD
 /// An allocator with every block counted in [`OWN`] (two atomic additions
 /// per allocation and per release: diagnostics builds only). The `larp`
 /// binary makes it its global allocator around mimalloc; a library never
 /// does, so the binary alone picks what stands behind it.
 pub struct Counting<A>(pub A);
+||||||| eae4837
+/// The system's allocator with every block counted in [`OWN`] (two atomic
+/// additions per allocation and per release: diagnostics builds only).
+struct Counting;
+=======
+#[cfg(feature = "mimalloc")]
+static BACKING: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(not(feature = "mimalloc"))]
+static BACKING: std::alloc::System = std::alloc::System;
 
+/// Backing allocator (`mimalloc::MiMalloc` when `--features mimalloc` is on,
+/// else `std::alloc::System`) with every block counted in [`OWN`] (two atomic
+/// additions per allocation and per release: diagnostics builds only).
+struct Counting;
+>>>>>>> origin/stage2-v20
+
+<<<<<<< HEAD
 // SAFETY: every call goes to the inner allocator unchanged; only counters
 // are kept beside it.
 unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Counting<A> {
+||||||| eae4837
+// SAFETY: every call goes to the system's allocator unchanged; only
+// counters are kept beside it.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+=======
+// SAFETY: every call goes to the backing allocator unchanged; only
+// counters are kept beside it.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+>>>>>>> origin/stage2-v20
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
+<<<<<<< HEAD
         let at = unsafe { self.0.alloc(layout) };
+||||||| eae4837
+        let at = unsafe { std::alloc::System.alloc(layout) };
+=======
+        let at = unsafe { BACKING.alloc(layout) };
+>>>>>>> origin/stage2-v20
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -423,7 +455,13 @@ unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Counting<A> 
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
+<<<<<<< HEAD
         let at = unsafe { self.0.alloc_zeroed(layout) };
+||||||| eae4837
+        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+=======
+        let at = unsafe { BACKING.alloc_zeroed(layout) };
+>>>>>>> origin/stage2-v20
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -435,7 +473,13 @@ unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Counting<A> 
         own(layout.size(), false);
         big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
+<<<<<<< HEAD
         unsafe { self.0.dealloc(at, layout) };
+||||||| eae4837
+        unsafe { std::alloc::System.dealloc(at, layout) };
+=======
+        unsafe { BACKING.dealloc(at, layout) };
+>>>>>>> origin/stage2-v20
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
@@ -444,10 +488,18 @@ unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Counting<A> 
         // and record its own block there.
         big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
+<<<<<<< HEAD
         let moved = unsafe { self.0.realloc(at, layout, size) };
         if moved.is_null() {
             big(at, layout.size(), true);
         } else {
+||||||| eae4837
+        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        if !moved.is_null() {
+=======
+        let moved = unsafe { BACKING.realloc(at, layout, size) };
+        if !moved.is_null() {
+>>>>>>> origin/stage2-v20
             own(layout.size(), false);
             own(size, true);
             big(moved, size, true);

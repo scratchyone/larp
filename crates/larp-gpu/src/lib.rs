@@ -26,8 +26,10 @@ mod barriers;
 mod byteviews;
 mod pix;
 mod made;
+mod gpu_detile;
 mod heaps;
 mod sparse;
+mod tiled_mips;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
@@ -55,6 +57,7 @@ pub mod dlssfg;
 pub mod dof;
 pub mod mfg;
 pub mod slfg;
+pub mod rr;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
@@ -82,12 +85,16 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+pub mod gpuprof;
 mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
+/// The session's `PowerRequestDisplayRequired` request, kept on for a
+/// running title ([`power::acquire`]).
+pub mod power;
 pub mod nvapi;
 mod indirect;
 pub mod list;
@@ -111,6 +118,7 @@ pub mod rootsize;
 mod rt;
 mod sampler;
 pub mod shader_cache;
+pub mod shader_reload;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
@@ -123,6 +131,7 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
+mod vrs;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
@@ -145,7 +154,8 @@ pub use host::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
     on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
 };
-pub use output_mode::{set_default_present_cap, set_present_size};
+pub use host::{alt_enter, erase_background, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
+pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

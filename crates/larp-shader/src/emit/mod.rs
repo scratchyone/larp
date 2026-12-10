@@ -124,6 +124,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use lower::{
+    host_float_bits, host_native16, host_nvidia, host_uses_hw_f16_rtz, host_uses_wave32, ieee_mul,
+    set_host_hw_f16_rtz, set_host_max_wave, set_host_native16, set_host_nvidia,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -188,6 +192,45 @@ pub fn loop_report() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   128 merges contiguous intra-block scalar `rawBufferLoad.f32` calls into
+///   wide loads.
+///   256 carries of adds that cannot wrap, and clamped shifted buffer
+///   offsets as one clamp and an add.
+///   512 eliminates or narrows provably redundant `v_mul_legacy_f32`
+///   zero-guards.
+///   1024 one instruction for a value several blocks compute, in the
+///   block above them all.
+///   2048 control-flow simplification and guarded facts.
+///   4096 split-wave barrier reduction.
+///   8192 hardware-assisted RNE f32-to-f16 conversion.
+///   16384 bitwise/fcmp algebraic identities and transitive -0.0-sink folding.
+///   32768 native DXIL `dx.op.ubfe`/`dx.op.ibfe` (opcodes 52/51) lowering.
+///   65536 native SM 6.2+ 16-bit types (`half` / `i16`, `Native16BitOps`) when supported by host.
+///   131072 unified bitcast-carrier (`Phi`+`Select`) retyping, `rawBufferLoad.f32`->`.i32`
+///   retyping, `Select` boolean canonicalization, and single-use `lshr+and`->`Ubfe` fusion.
+///   262144 exact min-cut bitcast-carrier (`Phi`+`Select`+`WaveReadLane*`) retyping,
+///   cost-based `rawBufferLoad.f32`->`.i32` retyping, and float bit-pattern folding
+///   (`isnan`/`ord`/`FAbs`/`|x|==0`).
+///   524288 deep guarded-demand (`i1` select/or/xor + `Phi` branch edges),
+///   native DXIL fusion (`FMad`/`IMad`/`IMin`/`IMax`/`UMin`/`UMax`/`Ubfe`/`Ibfe`/`Bfi`),
+///   shared-condition nested-select merging, exact `fneg`/`icmp(select)` folds,
+///   pure `waveGetLaneIndex`, and `-0.0` sink refinements.
+///   1048576 hot Mesh + Pixel shader optimizations (`quadReadLaneAt`/`quadOp`
+///   min-cut carrier retyping, const-index `createHandleFromHeap` & pure float
+///   DXIL op hoisting, pure `isHelperLane`, `FAbs`-aware & loop-`Phi` fixpoint
+///   `FMax`/`FMin` zero-fixup elimination, `fcmp(select)` & `add(add(x,c1),c2)`
+///   folding, and `rawBufferLoad.i32` coalescing).
+///   2097152 hot Compute shader optimizations (`SLOT_MEMORY` page-table GVN &
+///   `SLOT_SHIFTS`/`SLOT_MEMORY` hoisting, exact `lshr(or/xor/and/add)` &
+///   64-bit zext shift narrowing, power-of-two `urem`/`udiv` & `UMin` range
+///   folds, `Saturate(FMax/FMin(x,x))` & non-NaN `FMax/FMin(x,x)` folds, and
+///   cold-branch sinking of single-target-only pure instructions).
+///   4194304 structural Mega-Mesh + Pixel PSO optimizations (64-bit packed
+///   equality narrowing, zombie waterfall-loop elimination, loop-invariant code
+///   motion, phi-aware CFG simplification & tiny pure-ALU if-conversion,
+///   non-speculative anticipable read-only SRV load hoisting, `select` branch
+///   fact learning, `legacy_mul` constant-factor guard narrowing, and
+///   dominator-tree late sinking).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -348,6 +391,69 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
+}
+
+thread_local! {
+    /// The pixel inputs a mesh program's vertex outputs are cut to
+    /// ([`translate_mesh_for`]).
+    static PIXEL_INPUTS: std::cell::RefCell<Option<Vec<container::SigElement>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the mesh shader `dxil` (a translation's container) declares more
+/// output than D3D12 allows a mesh shader (32 KiB of vertex and primitive
+/// attributes at its maxima). False for other stages.
+pub fn mesh_outputs_over_limit(dxil: &[u8]) -> bool {
+    let Ok(c) = Container::parse(dxil) else {
+        return false;
+    };
+    let sig = |fourcc| c.part(fourcc).map_or(Ok(Vec::new()), |p| signature(p.data));
+    let (Some(psv), Ok(vertex), Ok(primitive)) =
+        (c.part(FourCC::PSV0), sig(FourCC::OSG1), sig(FourCC::PSG1))
+    else {
+        return false;
+    };
+    let info = psv.data.get(4..);
+    let half = |at: usize| info.and_then(|i| i.get(at..at + 2)).map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])));
+    // PSV0's stage, then the mesh state's maxima.
+    let mesh = psv.data.get(4 + 24) == Some(&13);
+    match (mesh, half(12), half(14)) {
+        (true, Some(v), Some(p)) => {
+            container::mesh_output_bytes(&vertex, &primitive, v, p) > container::MESH_OUTPUT_LIMIT
+        }
+        _ => false,
+    }
+}
+
+/// [`translate`] of a mesh program's container for a pipeline with the pixel
+/// stage `pixel` (that stage's translation's container; `None` for a pipeline
+/// without one): the vertex outputs that stage does not read are left out,
+/// and each read one is cut to the channels the pixel stage declares (D3D12
+/// links the stages by the pixel inputs' masks). For a mesh program whose
+/// full outputs pass D3D12's 32 KiB ([`mesh_outputs_over_limit`]); what the
+/// pixel stage reads is stored as by [`translate`].
+pub fn translate_mesh_for(container: &[u8], pixel: Option<&[u8]>) -> Result<HostShader, ShaderError> {
+    let inputs = match pixel {
+        Some(pixel) => match Container::parse(pixel)?.part(FourCC::ISG1) {
+            Some(part) => signature(part.data)?,
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PIXEL_INPUTS.with(|c| c.borrow_mut().take());
+        }
+    }
+    PIXEL_INPUTS.with(|c| *c.borrow_mut() = Some(inputs));
+    let _reset = Reset;
+    translate(container)
+}
+
+/// The pixel inputs [`translate_mesh_for`] set on this thread, if any.
+pub(super) fn pixel_inputs() -> Option<Vec<container::SigElement>> {
+    PIXEL_INPUTS.with(|c| c.borrow().clone())
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
@@ -541,11 +647,51 @@ fn emit_forms(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     lower::take_live_quads();
+    lower::take_loop_barriers();
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    let mark = LOOP_BARRIER_FORMS.with_borrow(Vec::len);
+    let chosen = forms(c, native, p, st, io, res);
+    // A group of one console wave runs as the console runs it, with two console lanes to a host
+    // thread ([`lane_pairs`]), when the form chosen kept group barriers in a loop each lane
+    // leaves on its own ([`LOOP_BARRIER_FORMS`]). The group is then one host wave, and no
+    // barrier waits for another wave. A form that was tried and dropped does not count.
+    // CS_Tiling_Generate_Opaque (2cc4c197ee29e291) has such a form, and the form it keeps has
+    // no such loop.
+    let kept = matches!(&chosen, Ok(shader)
+        if LOOP_BARRIER_FORMS.with_borrow(|forms| forms[mark..].contains(&shader.dxil)));
+    let one_wave = matches!(native.io,
+        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
+    let paired = (kept && one_wave).then(|| lane_pairs(c, native, p));
+    LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.truncate(mark));
+    if let Some(Ok((shader, wave))) = paired
+        && wave != Some(64)
+    {
+        return Ok(shader);
+    }
+    chosen
+}
+
+thread_local! {
+    /// The DXIL of each form that [`emit_program`] lowered on this thread with group barriers
+    /// kept in a loop each lane leaves on its own ([`lower::take_loop_barriers`]). [`emit_forms`]
+    /// looks for the form it chose here.
+    static LOOP_BARRIER_FORMS: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`emit_forms`] under the program's rules: each form in its turn.
+fn forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -946,7 +1092,9 @@ fn corner_index_mask() -> u32 {
 ///
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// threads), or a group of one console wave that does: it is the one host wave, so each
+/// lane of a pair reads and writes its own addresses of the group memory in the console's
+/// order, and a group barrier is left as the fence of memory it was.
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
@@ -1050,7 +1198,13 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let lowered = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts));
+    // Taken before the `?`, so a lowering that fails does not leave it set for the next one.
+    let loop_barriers = lower::take_loop_barriers();
+    let l = lowered?;
+    if loop_barriers {
+        LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.push(l.dxil.clone()));
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -1223,4 +1377,90 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod ptfx_interp_tests {
+    use super::container::SigElement;
+
+    #[test]
+    fn interpolated_f16_writes_the_op_sel_half_with_modifiers() {
+        let p2 = |dst_high: bool, omod: u32, clamp: bool| {
+            let vgpr = |n: u32| 256 + n;
+            let mut w0 = 0x35u32 << 26 | 0x35au32 << 16 | 3;
+            if dst_high {
+                w0 |= 1 << 14; // op_sel[3]: the high destination half.
+            }
+            if clamp {
+                w0 |= 1 << 15;
+            }
+            let w1 = vgpr(1) << 9 | vgpr(2) << 18;
+            [w0, w1 | omod << 27]
+        };
+        let build_dxil = |dst_high: bool, omod: u32, clamp: bool| {
+            let [w0, w1] = p2(dst_high, omod, clamp);
+            let words = [
+                0x7E06_0301u32, // v_mov_b32 v3, v1
+                0xC808_0000,    // v_interp_p1_f32 v2, v0, attr0.x
+                w0,
+                w1, // v_interp_p2_f16 v3, attr0, v1, v2
+                0xF800_180F,
+                0x0303_0303, // exp mrt0, v3, v3, v3, v3 done vm
+                0xBF81_0000,
+            ];
+            let native = super::NativeProgram {
+                stage: super::HwStage::Ps,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![],
+                used: vec![],
+                io: crate::native::StageIo::Ps {
+                    inputs: vec![crate::native::PsInput {
+                        usage: crate::native::Usage::Generic,
+                        row: 0,
+                        mask: 0b1111,
+                        attr: 0,
+                        flat: false,
+                        fp16: true,
+                        pack2: false,
+                        row2: 0,
+                    }],
+                    input_addr: 2,
+                    db_shader_control: 0,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let el = |name: &str, kind, usage, half| SigElement {
+                name: name.into(),
+                index: 0,
+                kind,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage,
+                half,
+            };
+            let isg1 = super::container::signature(&[el("TEXCOORD", 0, 0, true)], true);
+            let osg1 = super::container::signature(&[el("SV_Target", 16, 15, false)], false);
+            let bytes = super::container::build(&[
+                (b"ISG1", isg1.as_slice()),
+                (b"OSG1", osg1.as_slice()),
+            ]);
+            let c = super::Container::parse(&bytes).unwrap();
+            let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            super::emit(&c, &native, &p, &st, &io, &res).unwrap().dxil
+        };
+        let low = build_dxil(false, 0, false);
+        let high = build_dxil(true, 1, true);
+        assert_ne!(
+            low, high,
+            "op_sel[3] + omod + clamp must emit distinct high-half DXIL"
+        );
+    }
 }

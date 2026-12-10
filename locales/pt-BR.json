@@ -101,13 +101,19 @@
         "look.section.other": "Outros",
         "look.section.output": "Saída",
         "look.section.pad": "Controle",
+<<<<<<< HEAD
         "look.section.panel_small": "Painel pequeno",
         "look.section.panels": "Painéis de desempenho",
+||||||| eae4837
+=======
+        "look.section.shaders": "Shaders de substituição",
+>>>>>>> origin/stage2-v20
         "look.section.untested": "Não testadas: lidas pelo jogo, o efeito aqui é desconhecido",
         "look.section.upscaler": "Upscaler",
         "look.section.vehicle": "Veículo",
         "look.see.about": "Quanto do jogo aparece através do fundo do menu. O texto e os controles continuam sólidos.",
         "look.see.label": "Transparência do fundo do menu",
+<<<<<<< HEAD
         "look.share.effect": "A maioria dos ajustes vale na hora; os que esperam a próxima inicialização são avisados após a importação.",
         "look.share.export.about": "Grava todos os ajustes do F10 em {0}, ao lado de settings.ini, e o mostra no Explorer para compartilhar. Pastas, caminhos e tudo que é específico deste PC ficam de fora.",
         "look.share.export.label": "Exportar ajustes",
@@ -115,6 +121,15 @@
         "look.share.import.about": "Lê um .ini exportado, escolhido na janela do Windows, e o aplica. Chaves desconhecidas são ignoradas; valores inválidos, pastas e caminhos são pulados.",
         "look.share.import.label": "Importar ajustes",
         "look.share.import.value": "Escolher arquivo...",
+||||||| eae4837
+=======
+        "look.shader_reload.about": "Lê de novo a pasta shader-replace e aplica na hora os arquivos <hash>.<stage>.dxil adicionados, alterados e removidos, sem reiniciar. Um arquivo que não carrega deixa seu shader como estava. No jogo: Ctrl+F9.",
+        "look.shader_reload.asked": "Recarregando: o resultado aparece no topo da imagem.",
+        "look.shader_reload.label": "Recarregar shaders de substituição",
+        "look.shader_reload.value": "Recarregar agora",
+        "look.shader_watch.about": "Verifica a pasta shader-replace uma vez por segundo e recarrega quando seus arquivos mudam (LARP_SHADER_REPLACE_WATCH=1 ativa no início). Desligado, nada roda.",
+        "look.shader_watch.label": "Observar a pasta",
+>>>>>>> origin/stage2-v20
         "look.start.advisor.about": "As verificações do advisor na inicialização (shader heap, velocidade da memória) no log.",
         "look.start.advisor.label": "Avisos na inicialização",
         "look.start.card_budget.about": "A memória da placa que a camada considera, quando é menor que a do sistema.",
@@ -137,12 +152,19 @@
         "look.start.fixed_by": "Definido por {0}: a escolha do menu não é usada.",
         "look.start.graphics_preset.about": "Aplica um perfil gráfico reversível: upscaling Ultra Performance e texturas dois níveis abaixo. Resolução, geração de quadros, limites de memória e outras configurações permanecem inalterados. Pressione A para aplicar ou restaurar os valores anteriores.",
         "look.start.graphics_preset.label": "Perfil de desempenho",
+<<<<<<< HEAD
         "look.start.haptics_gain.about": "Ganho ao vivo (em dB) para a háptica USB PadHaptics do DualSense. Padrão +8 dB.",
         "look.start.haptics_gain.label": "Ganho háptico DualSense",
+||||||| eae4837
+=======
+        "look.start.hdr.about": "Ativa a saída HDR10 nativa. Requer uma tela compatível com HDR e o HDR ativado no Windows; entra em vigor ao reiniciar o jogo.",
+        "look.start.hdr.label": "Saída HDR",
+>>>>>>> origin/stage2-v20
         "look.start.invert_y.about": "Mover o mouse para frente olha para baixo.",
         "look.start.invert_y.label": "Inverter eixo Y do mouse",
         "look.start.mfg_unlocker.about": "Carrega o desbloqueador de geração de múltiplos quadros (winmm.dll na pasta mfg), para placas sem a geração de múltiplos quadros do DLSS. Requer os arquivos do NVIDIA Streamline (sl.interposer.dll e seus plugins) na pasta streamline.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
+<<<<<<< HEAD
         "look.start.panel_color.about": "A cor do fundo atrás dos painéis. Aplicado na hora.",
         "look.start.panel_color.label": "Cor do painel",
         "look.start.panel_corner.about": "O canto onde ficam os painéis pequeno e médio. Aplicado na hora.",
@@ -157,6 +179,13 @@
         "look.start.panel_small_detail.label": "Tempo de quadro e 1% mínimo",
         "look.start.perf_overlay.about": "O tamanho do painel de desempenho desde o início. F9 alterna entre pequeno, médio, grande e desligado durante o jogo.",
         "look.start.perf_overlay.label": "Painel de desempenho ao iniciar (F9)",
+||||||| eae4837
+        "look.start.perf_overlay.about": "Mostra o painel de desempenho desde o início; F9 continua mostrando ou ocultando.",
+        "look.start.perf_overlay.label": "Painel de desempenho ao iniciar (F9)",
+=======
+        "look.start.perf_overlay.about": "Mostra a sobreposição de desempenho desde o início: desligada, uma faixa compacta de duas linhas ou o painel detalhado. F9 alterna desligado / compacto / detalhado no jogo.",
+        "look.start.perf_overlay.label": "Sobreposição de desempenho ao iniciar (F9)",
+>>>>>>> origin/stage2-v20
         "look.start.prompts.about": "Quais botões o jogo mostra: conforme o controle conectado (automático), Xbox, PlayStation ou teclas do teclado.",
         "look.start.prompts.label": "Ícones de botões",
         "look.start.sensitivity.about": "Quanto a câmera gira com o movimento do mouse (1 é o padrão da camada).",
@@ -191,6 +220,8 @@
         "menu.choice.auto": "automático",
         "menu.choice.balanced": "balanceado",
         "menu.choice.boost": "boost",
+        "menu.choice.compact": "compacto",
+        "menu.choice.detailed": "detalhado",
         "menu.choice.full": "completo",
         "menu.choice.high": "alto",
         "menu.choice.low": "baixo",
@@ -329,6 +360,8 @@
         "setting.people_texture_limit.label": "Limite de textura de pedestres",
         "setting.pom_quality.about": "Qualidade do mapeamento de oclusão por paralaxe.",
         "setting.pom_quality.label": "Qualidade oclusão paralaxe",
+        "setting.ray_reconstruction.about": "DLSS Ray Reconstruction denoises ray-traced reflections and shadows in place of the title's own spatial filters using G-buffer guides. NVIDIA cards (requires nvngx_dlssd.dll).",
+        "setting.ray_reconstruction.label": "Ray Reconstruction",
         "setting.reflection_quality.about": "Qualidade dos reflexos.",
         "setting.reflection_quality.label": "Qualidade de reflexos",
         "setting.reflex.about": "Inicia a lógica de cada quadro o mais tarde possível para reduzir a latência de entrada. O Boost mantém o clock máximo (NVIDIA).",

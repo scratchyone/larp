@@ -91,7 +91,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
@@ -100,9 +102,13 @@ use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
+/// `NVSDK_NGX_Result_FAIL_InvalidParameter`.
+const NGX_INVALID_PARAMETER: u32 = 0xBAD0_0005;
+
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 
-/// The most frames generated to one of the title's (a 6x rate).
+/// The most frames generated to one of the title's (a 6x rate: DLSS 310.6
+/// and later on a card whose driver offers it, `DLSSG.MultiFrameCountMax`).
 const MOST_GENERATED: u32 = 5;
 
 /// The state our input copies are in between the lists that use them.
@@ -178,6 +184,17 @@ impl Generator {
 
 /// The count last given to [`ask`].
 static ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// Dynamic Multi Frame Generation asked for ([`ask_dynamic`]): DLSS-G picks
+/// the frames generated to each of the title's, frame by frame, to reach
+/// [`target_fps`]. On by default; taken only where DLSS-G offers it
+/// (Streamline 2.11 and later, driver 595.41 and later, a card with multi
+/// frame generation); elsewhere the fixed count of [`ask`] generates.
+static ASKED_DYNAMIC: AtomicBool = AtomicBool::new(true);
+
+/// The frame rate Dynamic Multi Frame Generation aims for, as an `f32`'s
+/// bits; 0: the display's refresh rate.
+static TARGET_FPS: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
 /// 4 DittoSR, 0 the default.
@@ -258,7 +275,7 @@ fn chosen() -> Generator {
 }
 
 /// The generator that generates when frames are asked for, and the most
-/// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
+/// frames it can generate to one of the title's (DLSS 1 to 5, FSR 1); or
 /// why there is no frame generation in this run (no upscaler of the
 /// layer's, no camera hook, an old driver, no AMD runtime, given up after
 /// failures, ...).
@@ -280,6 +297,33 @@ pub fn offered() -> Result<(Generator, u32), String> {
 pub fn ask(count: u32) -> u32 {
     ASKED.store(count.min(MOST_GENERATED), Relaxed);
     wanted().1
+}
+
+/// Asks for Dynamic Multi Frame Generation (`true`) or the fixed count of
+/// [`ask`] (`false`), from any thread at any time; taken at the next
+/// present. With dynamic generation the count of [`ask`] still says whether
+/// frames are generated at all, and is what generates where DLSS-G does not
+/// offer the dynamic mode.
+pub fn ask_dynamic(dynamic: bool) {
+    ASKED_DYNAMIC.store(dynamic, Relaxed);
+}
+
+/// Dynamic Multi Frame Generation is asked for.
+pub fn dynamic_asked() -> bool {
+    ASKED_DYNAMIC.load(Relaxed)
+}
+
+/// Asks for the frame rate Dynamic Multi Frame Generation aims for (0 or
+/// less: the display's refresh rate).
+pub fn ask_target_fps(fps: f64) {
+    let fps = if fps.is_finite() && fps > 0.0 { fps as f32 } else { 0.0 };
+    TARGET_FPS.store(fps.to_bits(), Relaxed);
+}
+
+/// The frame rate Dynamic Multi Frame Generation aims for (0: the display's
+/// refresh rate).
+pub fn target_fps() -> f32 {
+    f32::from_bits(TARGET_FPS.load(Relaxed))
 }
 
 /// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
@@ -334,6 +378,9 @@ pub fn status() -> String {
     {
         said.push(' ');
         said.push_str(&note);
+    }
+    if generator == Generator::Dlss && dynamic_asked() {
+        said.push_str(" Dynamic frame generation is Streamline's (LARP_FG_BACKEND=streamline): the fixed count generates here.");
     }
     said
 }
@@ -401,6 +448,12 @@ static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
+}
+
+/// Reads the title's live viewport camera on the thread recording the upscaler
+/// dispatch, if a camera source is registered.
+pub(crate) fn read_camera() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
 }
 
 /// Asks each generator whether it is there, and keeps the answers for
@@ -538,18 +591,141 @@ fn file_version(file: &[u8]) -> Option<[u16; 4]> {
     ])
 }
 
+/// Formats a 4-part DLL file version (`VS_FIXEDFILEINFO`) as
+/// `major.minor.build.revision`.
+fn format_version(version: [u16; 4]) -> String {
+    format!("{}.{}.{}.{}", version[0], version[1], version[2], version[3])
+}
+
+/// A DLL loaded in this process: its full path and its `VS_FIXEDFILEINFO` file
+/// version.
+struct LoadedDll {
+    path: String,
+    version: [u16; 4],
+}
+
+/// Queries the loaded module `name` for its on-disk path and `VS_FIXEDFILEINFO`
+/// version, pinning the module handle with `GetModuleHandleExW` while reading
+/// its path. Returns `None` if the module is not loaded, its path is truncated,
+/// or its version resource cannot be read.
+fn loaded_dll_path_and_version(name: &str) -> Option<(std::ffi::OsString, [u16; 4])> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW};
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let mut module = std::ptr::null_mut();
+    // SAFETY: null-terminated module name and valid out-pointer; increments refcount on success.
+    if unsafe { GetModuleHandleExW(0, wide.as_ptr(), &mut module) } == 0 || module.is_null() {
+        return None;
+    }
+    let mut path = [0u16; 1024];
+    // SAFETY: pinned module handle and buffer of the length given.
+    let length =
+        unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+    // SAFETY: releases the reference acquired by GetModuleHandleExW above.
+    unsafe { FreeLibrary(module) };
+    // The whole buffer: a path cut short.
+    let path = path
+        .get(..length)
+        .filter(|p| !p.is_empty() && p.len() < 1024)?;
+    let os_path = std::ffi::OsString::from_wide(path);
+    let version = file_version(&std::fs::read(&os_path).ok()?)?;
+    Some((os_path, version))
+}
+
+/// Queries the loaded module `name` for its display path and version (used only
+/// on `0xbad00005` failure diagnostics).
+fn loaded_dll_info(name: &str) -> Option<LoadedDll> {
+    let (os_path, version) = loaded_dll_path_and_version(name)?;
+    Some(LoadedDll {
+        path: os_path.to_string_lossy().into_owned(),
+        version,
+    })
+}
+
+/// Whether the loaded `nvngx_dlss.dll` and `nvngx_dlssg.dll` 4-part file
+/// versions differ.
+fn version_mismatch(sr_ver: [u16; 4], fg_ver: [u16; 4]) -> bool {
+    sr_ver != fg_ver
+}
+
+/// Warning text when loaded `nvngx_dlss.dll` and `nvngx_dlssg.dll` versions
+/// disagree after `0xbad00005` (`InvalidParameter`); `None` when all four
+/// version components match.
+fn version_mismatch_warning(
+    sr: &LoadedDll,
+    fg: &LoadedDll,
+    model_folder: Option<&str>,
+    on_wine: bool,
+) -> Option<String> {
+    if !version_mismatch(sr.version, fg.version) {
+        return None;
+    }
+    let place = match model_folder {
+        Some(folder) => format!("the DLSS model folder ({folder}) or larp.exe's folder"),
+        None => "larp.exe's folder (or a folder named by LARP_DLSS_PATH)".to_owned(),
+    };
+    let wine_note = if on_wine {
+        "; under Wine/Proton, the host NVIDIA driver's Wine copy of nvngx_dlssg.dll can shadow or mismatch a bundled nvngx_dlss.dll"
+    } else {
+        ""
+    };
+    Some(format!(
+        "DLSS frame generation: nvngx_dlss.dll ({sr_ver} at {sr_path}) and nvngx_dlssg.dll \
+         ({fg_ver} at {fg_path}) have mismatched versions; mismatched DLSS / DLSS-G DLLs can \
+         fail evaluation with 0xbad00005 (InvalidParameter); place a matching pair in {place} \
+         (NGX searches larp.exe's folder before the model folder; if 0xbad00005 recurs after \
+         restarting, re-check the loaded paths reported here{wine_note})",
+        sr_ver = format_version(sr.version),
+        sr_path = sr.path,
+        fg_ver = format_version(fg.version),
+        fg_path = fg.path,
+    ))
+}
+
+/// Checks once (only after an `InvalidParameter` / `0xbad00005` evaluation
+/// failure) whether loaded `nvngx_dlss.dll` and `nvngx_dlssg.dll` have
+/// mismatched versions, emitting at most one warning per run. Leaves the check
+/// open if either DLL is not yet loaded, and does zero work on healthy runs.
+fn warn_if_dlss_version_mismatch() {
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    if CHECKED.load(Relaxed) {
+        return;
+    }
+    let Some(sr) = loaded_dll_info("nvngx_dlss.dll") else {
+        return;
+    };
+    let Some(fg) = loaded_dll_info("nvngx_dlssg.dll") else {
+        return;
+    };
+    if CHECKED.swap(true, Relaxed) {
+        return;
+    }
+    let folder = crate::dlss::model_folder();
+    if let Some(message) =
+        version_mismatch_warning(&sr, &fg, folder.as_deref(), crate::host::on_wine())
+    {
+        tracing::warn!(
+            sr_version = %format_version(sr.version),
+            fg_version = %format_version(fg.version),
+            "{message}"
+        );
+    }
+}
+
 /// What a message says of the version of DLSS frame generation's model,
 /// `nvngx_dlssg.dll`: `loaded` is the version of the file the process has
 /// loaded by that name, `in_folder` that of the file in the model folder.
 /// NGX may load a model from elsewhere (one it downloaded, under a name of
 /// its own), so only a loaded file's version is said to be the one in use.
 fn dlssg_version_said(loaded: Option<[u16; 4]>, in_folder: Option<[u16; 4]>) -> String {
-    let dotted = |v: [u16; 4]| format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3]);
     match (loaded, in_folder) {
-        (Some(version), _) => format!("the nvngx_dlssg.dll loaded is version {}", dotted(version)),
+        (Some(version), _) => {
+            format!("the nvngx_dlssg.dll loaded is version {}", format_version(version))
+        }
         (None, Some(version)) => format!(
             "the nvngx_dlssg.dll in the model folder is version {}; NGX may have loaded another",
-            dotted(version)
+            format_version(version)
         ),
         (None, None) => {
             "no nvngx_dlssg.dll is loaded by that name or in the model folder: its version is not known".to_owned()
@@ -560,38 +736,28 @@ fn dlssg_version_said(loaded: Option<[u16; 4]>, in_folder: Option<[u16; 4]>) -> 
 /// [`dlssg_version_said`] of this process and its model folder; the
 /// folder's file is read only where none is loaded.
 fn dlssg_version() -> String {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
     const FILE: &str = "nvngx_dlssg.dll";
-    let loaded = || {
-        let name: Vec<u16> = FILE.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: a terminated name.
-        let module = unsafe { GetModuleHandleW(name.as_ptr()) };
-        if module.is_null() {
-            return None;
-        }
-        let mut path = [0u16; 1024];
-        // SAFETY: a module's handle and a buffer of the length given.
-        let length =
-            unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
-        // The whole buffer: a path cut short.
-        let path = path
-            .get(..length)
-            .filter(|p| !p.is_empty() && p.len() < 1024)?;
-        file_version(&std::fs::read(std::ffi::OsString::from_wide(path)).ok()?)
-    };
     let in_folder = || {
         let folder = crate::dlss::model_folder()?;
         file_version(&std::fs::read(std::path::Path::new(&folder).join(FILE)).ok()?)
     };
-    let loaded = loaded();
+    let loaded = loaded_dll_path_and_version(FILE).map(|(_, version)| version);
     let in_folder = if loaded.is_none() { in_folder() } else { None };
     dlssg_version_said(loaded, in_folder)
 }
 
 #[cfg(test)]
 mod dlssg_version_tests {
+<<<<<<< HEAD
     use super::{NO_UPSCALER, count_note, dlssg_version, dlssg_version_said, file_version, models_place, no_upscaler};
+||||||| eae4837
+    use super::{count_note, dlssg_version, dlssg_version_said, file_version, models_place};
+=======
+    use super::{
+        LoadedDll, NO_UPSCALER, count_note, dlssg_version, dlssg_version_said, file_version, format_version,
+        models_place, no_upscaler, version_mismatch, version_mismatch_warning,
+    };
+>>>>>>> origin/stage2-v20
 
     /// A `VS_FIXEDFILEINFO` up to its file version.
     fn fixed(structure: u32, version: [u16; 4]) -> Vec<u8> {
@@ -736,6 +902,64 @@ mod dlssg_version_tests {
             );
         }
     }
+
+    #[test]
+    fn format_version_joins_all_four_parts() {
+        assert_eq!(format_version([310, 9, 16, 0]), "310.9.16.0");
+        assert_eq!(format_version([310, 2, 1, 0]), "310.2.1.0");
+        assert_eq!(format_version([3, 7, 20, 4]), "3.7.20.4");
+    }
+
+    #[test]
+    fn matching_dlss_versions_are_not_mismatched() {
+        assert!(!version_mismatch([310, 9, 16, 0], [310, 9, 16, 0]));
+        assert!(!version_mismatch([3, 7, 20, 4], [3, 7, 20, 4]));
+    }
+
+    #[test]
+    fn differing_dlss_and_dlssg_versions_are_mismatched() {
+        assert!(version_mismatch([310, 9, 16, 0], [310, 2, 1, 0]));
+        assert!(version_mismatch([310, 9, 16, 0], [310, 9, 15, 0]));
+        assert!(version_mismatch([310, 9, 16, 0], [310, 9, 16, 1]));
+        assert!(version_mismatch([3, 7, 20, 0], [310, 2, 1, 0]));
+    }
+
+    #[test]
+    fn version_mismatch_warning_names_both_paths_versions_and_remediation() {
+        let sr = LoadedDll {
+            path: r"Z:\larp\dlss\nvngx_dlss.dll".to_owned(),
+            version: [310, 9, 16, 0],
+        };
+        let fg_old = LoadedDll {
+            path: r"C:\windows\system32\nvngx_dlssg.dll".to_owned(),
+            version: [310, 2, 1, 0],
+        };
+        let fg_same = LoadedDll {
+            path: r"Z:\larp\dlss\nvngx_dlssg.dll".to_owned(),
+            version: [310, 9, 16, 0],
+        };
+
+        assert_eq!(
+            version_mismatch_warning(&sr, &fg_same, Some(r"Z:\larp\dlss"), true),
+            None
+        );
+
+        let warned_wine = version_mismatch_warning(&sr, &fg_old, Some(r"Z:\larp\dlss"), true)
+            .expect("mismatch warning on Wine");
+        assert!(warned_wine.contains("310.9.16.0"), "{warned_wine}");
+        assert!(warned_wine.contains("310.2.1.0"), "{warned_wine}");
+        assert!(warned_wine.contains(&sr.path), "{warned_wine}");
+        assert!(warned_wine.contains(&fg_old.path), "{warned_wine}");
+        assert!(warned_wine.contains("0xbad00005"), "{warned_wine}");
+        assert!(warned_wine.contains(r"Z:\larp\dlss"), "{warned_wine}");
+        assert!(warned_wine.contains("Wine/Proton"), "{warned_wine}");
+
+        let warned_win = version_mismatch_warning(&sr, &fg_old, None, false)
+            .expect("mismatch warning on native Windows");
+        assert!(warned_win.contains("larp.exe's folder"), "{warned_win}");
+        assert!(warned_win.contains("LARP_DLSS_PATH"), "{warned_win}");
+        assert!(!warned_win.contains("Wine/Proton"), "{warned_win}");
+    }
 }
 
 /// The most frames FSR generates to one of the title's, or why it is not
@@ -821,7 +1045,42 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// Multi-frame ring of depth/MV copies (8 slots > 5 Streamline-kept presents +
+/// pending/submitted frames), so frame N+1's `CopyResource` never overwrites
+/// frame N's tagged buffers while Streamline DLSS-G or NGX FG is reading them.
+const INPUT_RING_SLOTS: usize = 8;
+
+struct InputRing {
+    made_for: [(u64, u32, i32); 2],
+    slots: Vec<Arc<InputCopies>>,
+    next: usize,
+}
+
+static COPIES: Mutex<Option<InputRing>> = Mutex::new(None);
+
+fn pick_ring_slot(strong_counts: &[usize], next: &mut usize) -> usize {
+    let len = strong_counts.len();
+    debug_assert!(len > 0);
+    let start = *next % len;
+    for offset in 0..len {
+        let idx = (start + offset) % len;
+        if strong_counts[idx] <= 1 {
+            *next = (idx + 1) % len;
+            return idx;
+        }
+    }
+    *next = (start + 1) % len;
+    start
+}
+
+/// FidelityFX scales vectors to pixels. NGX DLSS-G and Streamline both
+/// expect normalized screen-space motion over the active vector extent.
+fn normalized_motion_scale(scale: [f32; 2], extent: [u32; 2]) -> [f32; 2] {
+    [0, 1].map(|i| {
+        let pixels = if scale[i] == 0.0 { 1.0 } else { scale[i] };
+        pixels / extent[i].max(1) as f32
+    })
+}
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -883,14 +1142,17 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
     }
 }
 
-/// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
+/// Our copies for a depth and a motion vector texture of the title: picks a
+/// free slot from the multi-frame ring if it fits, else allocates a new ring.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    let key = [depth_key, vectors_key];
+    let mut guard = held(&COPIES);
+    if let Some(ring) = guard.as_mut().filter(|r| r.made_for == key && !r.slots.is_empty()) {
+        let counts: Vec<usize> = ring.slots.iter().map(Arc::strong_count).collect();
+        let pick = pick_ring_slot(&counts, &mut ring.next);
+        return Some(ring.slots[pick].clone());
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -899,19 +1161,26 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         desc
     };
-    let made = Arc::new(InputCopies {
-        depth: texture(&like(depth_desc), INPUT_REST)?,
-        vectors: texture(&like(vectors_desc), INPUT_REST)?,
-        made_for: [depth_key, vectors_key],
-    });
-    COPIES_MADE.fetch_add(1, Relaxed);
+    let depth_like = like(depth_desc);
+    let vectors_like = like(vectors_desc);
+    let mut slots = Vec::with_capacity(INPUT_RING_SLOTS);
+    for _ in 0..INPUT_RING_SLOTS {
+        slots.push(Arc::new(InputCopies {
+            depth: texture(&depth_like, INPUT_REST)?,
+            vectors: texture(&vectors_like, INPUT_REST)?,
+            made_for: key,
+        }));
+    }
+    COPIES_MADE.fetch_add(INPUT_RING_SLOTS as u64, Relaxed);
     tracing::debug!(
         depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
-        "frame generation: copies of the frame's depth and motion vectors made"
+        slots = INPUT_RING_SLOTS,
+        "frame generation: ring of depth and motion vector copies made"
     );
-    *slot = Some(made.clone());
-    Some(made)
+    let first = slots[0].clone();
+    *guard = Some(InputRing { made_for: key, slots, next: 1 % INPUT_RING_SLOTS });
+    Some(first)
 }
 
 /// What the card's time in [`dispatched`]'s copies goes under
@@ -946,6 +1215,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         ]);
         list.list.CopyResource(&copies.depth, depth);
         list.list.CopyResource(&copies.vectors, vectors);
+        list.note_gpu_work();
         list.list.ResourceBarrier(&[
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
@@ -1139,6 +1409,7 @@ struct OwnList {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     sent: u64,
+<<<<<<< HEAD
     zones: crate::cardzones::OwnerLanded,
 }
 
@@ -1158,6 +1429,10 @@ fn ran_in_order(sent: impl Iterator<Item = u64>, finished: u64) -> Vec<usize> {
         .collect();
     ran.sort_unstable();
     ran.into_iter().map(|(_, place)| place).collect()
+||||||| eae4837
+=======
+    composer: Option<crate::planes::Composer>,
+>>>>>>> origin/stage2-v20
 }
 
 /// The pictures of ours a frame goes through: the title's own, kept until
@@ -1266,6 +1541,12 @@ struct Presenting {
     swap_chain: IDXGISwapChain3,
     /// The size and format of the swap chain's buffers.
     window: ([u32; 2], DXGI_FORMAT),
+    /// PresentX metadata of the title frame whose pictures are waiting.
+    /// Replaced only after the previous frame has been caught up.
+    placement: crate::planes::Placement,
+    scene_color_space: Option<u32>,
+    color_space: DXGI_COLOR_SPACE_TYPE,
+    overlay_metadata: Vec<(crate::planes::Placement, Option<u32>)>,
     fence: ID3D12Fence,
     /// The value last signalled behind a list of ours.
     sent: u64,
@@ -1319,6 +1600,10 @@ impl Presenting {
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
+            placement: crate::planes::Placement::WHOLE,
+            scene_color_space: None,
+            color_space: DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            overlay_metadata: Vec::new(),
             fence,
             sent: 0,
             lists: Vec::new(),
@@ -1354,6 +1639,7 @@ impl Presenting {
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
+<<<<<<< HEAD
     /// not run. The card's time in the list goes under `name` up to where
     /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
     fn run(
@@ -1362,6 +1648,17 @@ impl Presenting {
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
+||||||| eae4837
+    /// not run.
+    fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+=======
+    /// not run.
+    fn run(
+        &mut self,
+        host: &Host,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &mut Option<crate::planes::Composer>) -> bool,
+    ) -> bool {
+>>>>>>> origin/stage2-v20
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
@@ -1377,12 +1674,18 @@ impl Presenting {
                         let list: ID3D12GraphicsCommandList =
                             host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                         list.Close()?;
+<<<<<<< HEAD
                         Ok(OwnList {
                             allocator,
                             list,
                             sent: 0,
                             zones: Default::default(),
                         })
+||||||| eae4837
+                        Ok(OwnList { allocator, list, sent: 0 })
+=======
+                        Ok(OwnList { allocator, list, sent: 0, composer: None })
+>>>>>>> origin/stage2-v20
                     })()
                 };
                 match made {
@@ -1404,10 +1707,19 @@ impl Presenting {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
+<<<<<<< HEAD
                 own.zones.begin(&own.list, name);
                 record(&own.list, &own.zones);
                 own.zones.close(host, &own.list);
+||||||| eae4837
+                record(&own.list);
+=======
+                let recorded = record(&own.list, &mut own.composer);
+>>>>>>> origin/stage2-v20
                 own.list.Close()?;
+                if !recorded {
+                    return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+                }
                 host.run_own(&own.list, &self.fence, self.sent + 1)
             })()
         };
@@ -1446,12 +1758,45 @@ impl Presenting {
         let Ok(back) = back else { return };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size
+        let whole = pictures.over.is_empty()
+            && self.placement.is_whole(u64::from(pictures.made_for.0), pictures.made_for.1)
+            && self.scene_color_space.filter(|space| matches!(space, 0 | 1 | 12))
+                .is_none_or(|space| space == self.color_space.0 as u32)
+            && [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport(size).is_none();
+        let base = crate::planes::Plane {
+            texture: source,
+            format: DXGI_FORMAT(pictures.made_for.2),
+            placement: self.placement,
+            color_space: self.scene_color_space,
+        };
+        let overlays: Vec<_> = pictures.over.iter().zip(&self.overlay_metadata)
+            .map(|((texture, format), &(placement, color_space))| crate::planes::Plane {
+                texture,
+                format: *format,
+                placement,
+                color_space,
+            }).collect();
+        let color_space = self.color_space;
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
+<<<<<<< HEAD
         let ran = self.run(host, CARD_SHOWN, |list, _| {
+||||||| eae4837
+        let ran = self.run(host, |list| {
+=======
+        let ran = self.run(host, |list, composer| {
+            if !whole && composer.is_none() {
+                match crate::planes::Composer::new(&host.device) {
+                    Ok(made) => *composer = Some(made),
+                    Err(error) => {
+                        tracing::warn!(%error, "frame generation: could not create the display composer");
+                        return false;
+                    }
+                }
+            }
+>>>>>>> origin/stage2-v20
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1468,13 +1813,10 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if !whole || !pictures.over.is_empty() {
+                if !whole {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
-                    }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                    if !composer.as_mut().is_some_and(|c| c.record(host, list, &back, size, format, color_space, base, &overlays)) {
+                        return false;
                     }
                 }
                 if crate::overlay::shown() {
@@ -1483,6 +1825,7 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
+            true
         });
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
@@ -1721,6 +2064,8 @@ struct Evaluation<'a> {
     earlier_to_clip: [[f32; 4]; 4],
     reset: bool,
     count: u32,
+    /// Whether the scene input is PQ or scRGB.
+    hdr: bool,
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
     hudless: Option<&'a ID3D12Resource>,
@@ -1737,7 +2082,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let identity = single(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
     let [right, up, forward, at] = view.axes();
     let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
-    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let [scale_x, scale_y] = normalized_motion_scale(inputs.vectors_scale, inputs.vectors_size);
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
     map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
@@ -1763,8 +2108,8 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     // gives it to its shaders: twice it, with y down, over the size.
     map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
     map.set_f32(c"DLSSG.JitterOffsetY", -2.0 * inputs.jitter[1] / height);
-    map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
-    map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
+    map.set_f32(c"DLSSG.MvecScaleX", scale_x);
+    map.set_f32(c"DLSSG.MvecScaleY", scale_y);
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
     map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
     for (names, v) in [
@@ -1781,7 +2126,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
+    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.hdr));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
@@ -1822,7 +2167,12 @@ fn a_failed_evaluation_names_its_result() {
 
 /// A plane the title lays over its picture (a title texture's host copy)
 /// and the format it is read in.
-pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
+pub(crate) type Over<'a> = (
+    &'a crate::resource::HostTexture,
+    DXGI_FORMAT,
+    crate::planes::Placement,
+    Option<u32>,
+);
 
 /// `generator` goes off at the title's next present ([`switch`]) and stays
 /// off: what failed would fail again.
@@ -2069,7 +2419,10 @@ fn switch(
             *presenting = Some(made);
             static PACER: Once = Once::new();
             PACER.call_once(|| {
-                let _ = std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(pacer);
+                let _ = std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(|| {
+                    crate::host::set_thread_priority(2);
+                    pacer();
+                });
             });
         }
     }
@@ -2098,14 +2451,19 @@ pub(crate) fn present(
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
+    placement: crate::planes::Placement,
+    scene_color_space: Option<u32>,
+    color_space: DXGI_COLOR_SPACE_TYPE,
     plain: bool,
+    hudless: Option<ID3D12Resource>,
 ) -> bool {
-    // The frame's colour without the interface: this present's texture joins the
-    // ring of textures the title presents, and the first copy submitted for it
-    // since its last present, if any, is it (`crate::hudless`). Consumed
-    // here whether or not this frame is generated: a copy of an earlier
-    // frame's composite is never taken for a later one's.
-    let hudless = crate::hudless::presented(&shown.texture);
+    let input_color_space = DXGI_COLOR_SPACE_TYPE(
+        scene_color_space.filter(|space| matches!(space, 0 | 1 | 12))
+            .map_or(color_space.0, |space| space as i32),
+    );
+    // The rectangles the hero composite's scissor left unwritten (a
+    // cinematic's bars), for the frames generated from it.
+    let bars = crate::hudless::take_bars(shown.texture.as_raw() as usize, size);
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
@@ -2127,6 +2485,10 @@ pub(crate) fn present(
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
     p.window = (window, format);
+    p.placement = placement;
+    p.scene_color_space = scene_color_space;
+    p.color_space = color_space;
+    p.overlay_metadata = over.iter().map(|plane| (plane.2, plane.3)).collect();
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
@@ -2187,7 +2549,7 @@ pub(crate) fn present(
         flags: match generator {
             Generator::Dlss | Generator::Mvfg => 0,
             Generator::Fsr | Generator::Ditto => {
-                crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
+                crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, input_color_space)
             }
         },
     };
@@ -2208,12 +2570,19 @@ pub(crate) fn present(
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
+    let mut eval_invalid_param = false;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+<<<<<<< HEAD
     let ran = p.run(host, CARD_KEPT, |list, zones| {
+||||||| eae4837
+    let ran = p.run(host, |list| {
+=======
+    let ran = p.run(host, |list, _| {
+>>>>>>> origin/stage2-v20
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -2271,11 +2640,13 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
+                            hdr: matches!(input_color_space.0, 1 | 12),
                             hudless: hudless.as_ref(),
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
+                                eval_invalid_param = result == NGX_INVALID_PARAMETER;
                                 failure = Some(evaluation_failure(result));
                                 break;
                             }
@@ -2300,7 +2671,7 @@ pub(crate) fn present(
                             picture: bare.unwrap_or(&pictures.kept),
                             output: &pictures.generated[0],
                             size,
-                            format,
+                            color_space: input_color_space,
                             render: inputs.render,
                             jitter: inputs.jitter,
                             vectors_scale: inputs.vectors_scale,
@@ -2317,7 +2688,7 @@ pub(crate) fn present(
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
                             let generated = &pictures.generated[..1];
-                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
+                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format, input_color_space) {
                                 static SAID: AtomicBool = AtomicBool::new(false);
                                 if !SAID.swap(true, Relaxed) {
                                     tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
@@ -2326,13 +2697,23 @@ pub(crate) fn present(
                         }
                     }
                     Of::Mvfg(context) => {
+                        // Its generation is given the picture without the
+                        // interface too, and what differs is put back over
+                        // its frames, unmoved ([`crate::mvfg::interface`]).
+                        let bare = hudless.as_ref().filter(|h| {
+                            crate::mvfg::interface_ready() && {
+                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
+                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                            }
+                        });
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: bare.unwrap_or(&pictures.kept),
                             outputs: &pictures.generated,
                             size,
                             format,
+                            color_space: input_color_space,
                             render: inputs.vectors_size,
                             vectors_scale: inputs.vectors_scale,
                             planes: inputs.planes,
@@ -2340,12 +2721,42 @@ pub(crate) fn present(
                             reset,
                         };
                         failure = context.generate(list, &frame).err();
+                        if let (None, Some(bare)) = (&failure, bare) {
+                            if let Err(why) =
+                                crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format, input_color_space)
+                            {
+                                static SAID: AtomicBool = AtomicBool::new(false);
+                                if !SAID.swap(true, Relaxed) {
+                                    tracing::warn!("MVFG frame generation: the interface not put back ({why})");
+                                }
+                            }
+                        }
                     }
                 }
+                if !bars.is_empty() {
+                    // The hero composite's scissor left these rectangles
+                    // unwritten on the title's picture (a cinematic's bars,
+                    // the clear colour): repaint them on the generated
+                    // frames, which have scene there.
+                    for (i, g) in pictures.generated.iter().enumerate() {
+                        list.ResourceBarrier(&[transition(
+                            g,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        )]);
+                        let rtv = host.rtv(i as u32, Some(g), None);
+                        list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], Some(bars.as_slice()));
+                    }
+                }
+                let generated_from = if bars.is_empty() {
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                } else {
+                    D3D12_RESOURCE_STATE_RENDER_TARGET
+                };
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
+                    .map(|g| transition(g, generated_from, PICTURE_REST))
                     .collect();
                 list.ResourceBarrier(&to_show);
                 if let Some(hudless) = &hudless {
@@ -2358,6 +2769,7 @@ pub(crate) fn present(
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
+        true
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
@@ -2382,6 +2794,9 @@ pub(crate) fn present(
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
+            if eval_invalid_param {
+                warn_if_dlss_version_mismatch();
+            }
             static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
@@ -2618,6 +3033,7 @@ struct StreamlineCamera {
     earlier: Option<View>,
 }
 
+<<<<<<< HEAD
 /// The camera of the last frame given to Streamline: `None` when the present
 /// before had no usable frame, `Some(None)` when its frame had no camera.
 static SL_EARLIER: Mutex<Option<Option<View>>> = Mutex::new(None);
@@ -2631,6 +3047,34 @@ fn streamline_without_camera() -> bool {
         let on = larp_core::switch::on("LARP_SLFG_NO_CAMERA");
         if on {
             tracing::info!("Streamline: the title's camera is not given to frame generation (LARP_SLFG_NO_CAMERA)");
+||||||| eae4837
+impl View {
+    /// No camera record: the camera at the origin looking down its negative
+    /// third axis, with the dispatch's planes, field of view and the render
+    /// size's aspect.
+    fn projection_only(inputs: &Inputs) -> Option<View> {
+        let (near, far) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let fov = f64::from(inputs.fov);
+        let aspect = f64::from(inputs.render[0].max(1)) / f64::from(inputs.render[1].max(1));
+        if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1) {
+            return None;
+=======
+/// The camera of the last frame given to Streamline: `None` when the present
+/// before had no usable frame, `Some(None)` when its frame had no camera.
+static SL_EARLIER: Mutex<Option<Option<View>>> = Mutex::new(None);
+
+/// `LARP_SLFG_NO_CAMERA=1`: Streamline's frame generation is given identity
+/// clip-to-clip transforms and a camera at the origin, as from #590 to
+/// v1.3.0-rc.1, whatever the title's camera is.
+fn streamline_without_camera() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SLFG_NO_CAMERA").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        });
+        if on {
+            tracing::info!("Streamline: the title's camera is not given to frame generation (LARP_SLFG_NO_CAMERA)");
+>>>>>>> origin/stage2-v20
         }
         on
     })
@@ -2708,6 +3152,7 @@ impl StreamlineCameraConstants {
     }
 }
 
+<<<<<<< HEAD
 struct StreamlineProjection {
     to_clip: [[f32; 4]; 4],
     from_clip: [[f32; 4]; 4],
@@ -2788,6 +3233,119 @@ fn streamline_projection_rejects_invalid_inputs() {
     assert!(StreamlineProjection::new([1.0, 20.0], 1.0, [0, 720], true).is_none());
 }
 
+||||||| eae4837
+=======
+struct StreamlineProjection {
+    to_clip: [[f32; 4]; 4],
+    from_clip: [[f32; 4]; 4],
+    near: f32,
+    far: f32,
+    fov: f32,
+    aspect: f32,
+}
+
+impl StreamlineProjection {
+    fn new(planes: [f32; 2], fov: f32, render: [u32; 2], depth_inverted: bool) -> Option<Self> {
+        const FAR_LIMIT: f32 = 1e30;
+        // The title can list the two planes in reverse order. Keep the
+        // far-plane constant finite when the projection extends to infinity.
+        let near = planes[0].min(planes[1]);
+        let far = planes[0].max(planes[1]);
+        if planes.iter().any(|plane| plane.is_nan())
+            || !(0.0 < near && near < far.min(FAR_LIMIT) && 0.01 < fov && fov < 3.1)
+            || render.contains(&0)
+        {
+            return None;
+        }
+        // Left-handed perspective in Streamline's row-vector layout.
+        // Keep intermediate calculations in f64 for close or large planes.
+        let aspect = f64::from(render[0]) / f64::from(render[1]);
+        let y = 1.0 / (f64::from(fov) * 0.5).tan();
+        let x = y / aspect;
+        let (n, f) = (f64::from(near), f64::from(far));
+        let (a, b) = match (far >= FAR_LIMIT, depth_inverted) {
+            (false, false) => (f / (f - n), -n * f / (f - n)),
+            (false, true) => (-n / (f - n), n * f / (f - n)),
+            (true, false) => (1.0, -n),
+            (true, true) => (0.0, n),
+        };
+        let to_clip = single(&[[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]]);
+        let from_clip = single(&[[1.0 / x, 0.0, 0.0, 0.0], [0.0, 1.0 / y, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, 1.0, -a / b]]);
+        if !to_clip.iter().chain(&from_clip).flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(Self { to_clip, from_clip, near, far: far.min(FAR_LIMIT), fov, aspect: aspect as f32 })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_projection_maps_depth_and_inverts_clip_space() {
+    let near = 0.2;
+    for far in [900.0, f32::INFINITY, f32::MAX] {
+        for inverted in [false, true] {
+            let planes = if inverted { [far, near] } else { [near, far] };
+            let projection = StreamlineProjection::new(planes, 1.0, [2560, 1080], inverted).unwrap();
+            let m = projection.to_clip;
+            let depth = |z: f32| m[2][2] + m[3][2] / z;
+            let near_depth = if inverted { 1.0 } else { 0.0 };
+            assert!((depth(near) - near_depth).abs() < 1e-6);
+            assert!((depth(far) - (1.0 - near_depth)).abs() < 1e-6);
+            assert!((m[1][1] / m[0][0] - 2560.0 / 1080.0).abs() < 1e-6);
+            assert!(projection.far.is_finite());
+
+            let to_double = |m: [[f32; 4]; 4]| m.map(|row| row.map(f64::from));
+            let round_trip = mul(&to_double(m), &to_double(projection.from_clip));
+            for (i, row) in round_trip.iter().enumerate() {
+                for (j, value) in row.iter().enumerate() {
+                    assert!((value - f64::from(i == j)).abs() < 1e-6);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_projection_rejects_invalid_inputs() {
+    for planes in [[f32::NAN, 20.0], [1.0, f32::NAN], [1.0, 1.0], [0.0, 20.0], [f32::INFINITY; 2]] {
+        assert!(StreamlineProjection::new(planes, 1.0, [1280, 720], true).is_none());
+    }
+    assert!(StreamlineProjection::new([1.0, 20.0], f32::INFINITY, [1280, 720], true).is_none());
+    assert!(StreamlineProjection::new([1.0, 20.0], 1.0, [0, 720], true).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_projection_uses_display_aspect_ratio() {
+    let projection = StreamlineProjection::new([10000.0, 0.15], 0.5, [3840, 2160], true).unwrap();
+    let expected = 3840.0 / 2160.0;
+    assert!((f64::from(projection.aspect) - expected).abs() < 1e-6);
+    assert!((f64::from(projection.to_clip[1][1] / projection.to_clip[0][0]) - expected).abs() < 1e-5);
+}
+
+#[cfg(test)]
+#[test]
+fn input_ring_skips_held_slots_before_wrapping() {
+    let mut next = 0;
+    let counts = [2, 2, 1, 2, 1, 1];
+    assert_eq!(pick_ring_slot(&counts, &mut next), 2);
+    assert_eq!(next, 3);
+    assert_eq!(pick_ring_slot(&counts, &mut next), 4);
+    assert_eq!(next, 5);
+    // When every slot is held, falls back to round-robin at `next`.
+    let all_held = [2, 2, 2, 2, 2, 2];
+    assert_eq!(pick_ring_slot(&all_held, &mut next), 5);
+    assert_eq!(next, 0);
+}
+
+/// Discards any submitted upscaler inputs across a Streamline swapchain resize
+/// so pre-resize depth/motion-vector frames are not tagged after resize.
+pub(crate) fn clear_streamline_history() {
+    let _ = held(&SUBMITTED).take();
+}
+
+>>>>>>> origin/stage2-v20
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
@@ -2795,6 +3353,7 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     if frame.is_none() {
         // No frame given: the next one has no earlier camera.
         *held(&SL_EARLIER) = None;
+<<<<<<< HEAD
     }
     frame
 }
@@ -2814,6 +3373,31 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     }
     let Some(projection) = StreamlineProjection::new(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted) else {
         NO_CAMERA.fetch_add(1, Relaxed);
+||||||| eae4837
+=======
+    }
+    frame
+}
+
+fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
+    let inputs = held(&SUBMITTED).take()?;
+    if !enabled {
+        return None;
+    }
+    for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
+        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
+            return None;
+        }
+    }
+    if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
+        return None;
+    }
+    // Match StreamlineSample.cpp (`m_RenderingRectSize.x / m_RenderingRectSize.y`)
+    // so `cameraAspectRatio` and `cameraViewToClip` stay consistent with the
+    // tagged depth/MV buffer geometry.
+    let Some(projection) = StreamlineProjection::new(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted) else {
+        NO_CAMERA.fetch_add(1, Relaxed);
+>>>>>>> origin/stage2-v20
         return None;
     };
     let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
@@ -2847,9 +3431,18 @@ impl ForStreamline {
     /// itself is the title's when there is one ([`StreamlineCameraConstants::of`]).
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
+<<<<<<< HEAD
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
         let camera = StreamlineCameraConstants::of(self.camera.as_ref(), &self.projection);
         let [right, up, forward, at] = camera.axes;
+||||||| eae4837
+        let [right, up, forward, at] = self.view.axes();
+        let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+=======
+        let camera = StreamlineCameraConstants::of(self.camera.as_ref(), &self.projection);
+        let [right, up, forward, at] = camera.axes;
+>>>>>>> origin/stage2-v20
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
             camera_view_to_clip: camera.to_clip,
@@ -2858,7 +3451,13 @@ impl ForStreamline {
             clip_to_prev_clip: camera.clip_to_prev_clip,
             prev_clip_to_clip: camera.prev_clip_to_clip,
             jitter_offset: self.jitter,
+<<<<<<< HEAD
             mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
+||||||| eae4837
+            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i].max(1) as f32),
+=======
+            mvec_scale: normalized_motion_scale(self.vectors_scale, self.vectors_size),
+>>>>>>> origin/stage2-v20
             camera_pinhole_offset: [0.0, 0.0],
             camera_pos: at,
             camera_up: up,
@@ -2878,6 +3477,7 @@ impl ForStreamline {
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
         }
+<<<<<<< HEAD
     }
 }
 
@@ -2990,6 +3590,138 @@ mod streamline_camera_tests {
         assert_eq!(constants.to_clip, projection.to_clip);
         assert_eq!(constants.from_clip, projection.from_clip);
         assert_eq!(constants.axes, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]);
+||||||| eae4837
+=======
+    }
+}
+
+#[cfg(test)]
+mod motion_scale_tests {
+    use super::normalized_motion_scale;
+
+    #[test]
+    fn dlssg_normalizes_render_and_output_resolution_vectors() {
+        assert_eq!(normalized_motion_scale([960.0, -544.0], [960, 544]), [1.0, -1.0]);
+        assert_eq!(normalized_motion_scale([960.0, -540.0], [1920, 1080]), [0.5, -0.5]);
+        assert_eq!(normalized_motion_scale([1.0, 1.0], [960, 544]), [1.0 / 960.0, 1.0 / 544.0]);
+    }
+
+    #[test]
+    fn a_zero_scale_keeps_the_ngx_identity_pixel_scale() {
+        assert_eq!(normalized_motion_scale([0.0, -544.0], [960, 544]), [1.0 / 960.0, -1.0]);
+    }
+}
+
+#[cfg(test)]
+mod streamline_camera_tests {
+    use super::{Camera, IDENTITY, StreamlineCameraConstants, StreamlineProjection, View, streamline_camera};
+
+    const NEAR: f32 = 0.2;
+    const FAR: f32 = 900.0;
+    const FOV_DEGREES: f32 = 60.0;
+
+    /// A camera at `at`, turned by `yaw` radians about its up axis; the
+    /// dispatch's depth inverted (its two planes swapped), as the title's.
+    fn view(at: [f32; 3], yaw: f32) -> View {
+        let (s, c) = yaw.sin_cos();
+        let camera = Camera {
+            matrix: [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [at[0], at[1], at[2], 1.0]],
+            near: NEAR,
+            far: FAR,
+            fov_degrees: FOV_DEGREES,
+            aspect: 16.0 / 9.0,
+        };
+        View::of_dispatch(&camera, [FAR, NEAR], FOV_DEGREES.to_radians(), true).expect("a camera")
+    }
+
+    fn projection() -> StreamlineProjection {
+        StreamlineProjection::new([FAR, NEAR], FOV_DEGREES.to_radians(), [1280, 720], true).unwrap()
+    }
+
+    /// A point of the world in a view's clip space, divided.
+    fn seen(view: &View, point: [f64; 3]) -> [f64; 3] {
+        let p = [point[0], point[1], point[2], 1.0];
+        let through = |m: &[[f64; 4]; 4], v: [f64; 4]| [0, 1, 2, 3].map(|j| (0..4).map(|k| v[k] * m[k][j]).sum::<f64>());
+        let clip = through(&view.to_clip, through(&view.from_world, p));
+        [clip[0] / clip[3], clip[1] / clip[3], clip[2] / clip[3]]
+    }
+
+    fn through(m: &[[f32; 4]; 4], v: [f64; 3]) -> [f64; 3] {
+        let p = [v[0], v[1], v[2], 1.0];
+        let out = [0, 1, 2, 3].map(|j| (0..4).map(|k| p[k] * f64::from(m[k][j])).sum::<f64>());
+        [out[0] / out[3], out[1] / out[3], out[2] / out[3]]
+    }
+
+    #[test]
+    fn a_moving_camera_gives_streamline_the_transform_between_its_two_frames() {
+        // #3838: a point at rest in the world, seen by a camera that moved
+        // and turned between two frames.
+        let (earlier, now) = (view([10.0, 2.0, 5.0], 0.10), view([10.6, 2.0, 4.1], 0.14));
+        let (camera, anew) = streamline_camera(Some(Some(earlier)), Some(now));
+        assert!(!anew);
+        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
+        assert_ne!(constants.clip_to_prev_clip, IDENTITY);
+        let point = [12.0, 3.0, -20.0];
+        let (was, is) = (seen(&earlier, point), seen(&now, point));
+        assert!(is[0].abs() < 1.0 && is[1].abs() < 1.0 && (0.0..1.0).contains(&is[2]), "the point is in view: {is:?}");
+        assert!((was[0] - is[0]).abs() > 0.01, "the point moved on screen");
+        for (got, want) in through(&constants.clip_to_prev_clip, is).into_iter().zip(was) {
+            assert!((got - want).abs() < 1e-3, "clip to earlier clip: {got} for {want}");
+        }
+        for (got, want) in through(&constants.prev_clip_to_clip, was).into_iter().zip(is) {
+            assert!((got - want).abs() < 1e-3, "earlier clip to clip: {got} for {want}");
+        }
+        // The camera in the world, looking down its negative third axis.
+        let [right, up, forward, at] = constants.axes;
+        assert_eq!(at, [10.6, 2.0, 4.1]);
+        assert_eq!(up, [0.0, 1.0, 0.0]);
+        assert!((right[0] - 0.14f32.cos()).abs() < 1e-6 && (forward[2] + 0.14f32.cos()).abs() < 1e-6);
+        assert_eq!(constants.to_clip[2][3], -1.0);
+        assert_eq!((constants.near, constants.far), (NEAR, FAR));
+    }
+
+    #[test]
+    fn a_camera_at_rest_gives_streamline_identities() {
+        let now = view([1.0, 2.0, 3.0], 0.5);
+        let (camera, anew) = streamline_camera(Some(Some(now)), Some(now));
+        assert!(!anew);
+        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
+        for (row, identity) in constants.clip_to_prev_clip.iter().zip(IDENTITY) {
+            for (got, want) in row.iter().zip(identity) {
+                assert!((got - want).abs() < 1e-4, "{:?}", constants.clip_to_prev_clip);
+            }
+        }
+    }
+
+    #[test]
+    fn streamline_history_starts_anew_when_the_camera_comes_or_goes() {
+        let now = view([0.0, 0.0, 0.0], 0.0);
+        // The first frame after none: no earlier camera, identities, anew.
+        let (camera, anew) = streamline_camera(None, Some(now));
+        assert!(anew && camera.is_some_and(|c| c.earlier.is_none()));
+        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
+        assert_eq!(constants.clip_to_prev_clip, IDENTITY);
+        assert_eq!(constants.prev_clip_to_clip, IDENTITY);
+        // The camera comes, and goes.
+        let (camera, anew) = streamline_camera(Some(None), Some(now));
+        assert!(anew && camera.is_some_and(|c| c.earlier.is_none()));
+        let (camera, anew) = streamline_camera(Some(Some(now)), None);
+        assert!(anew && camera.is_none());
+        // No camera on either frame: as before, nothing anew.
+        let (camera, anew) = streamline_camera(Some(None), None);
+        assert!(!anew && camera.is_none());
+    }
+
+    #[test]
+    fn streamline_without_a_camera_gets_the_dispatch_projection_and_identities() {
+        let projection = projection();
+        let constants = StreamlineCameraConstants::of(None, &projection);
+        assert_eq!(constants.clip_to_prev_clip, IDENTITY);
+        assert_eq!(constants.prev_clip_to_clip, IDENTITY);
+        assert_eq!(constants.to_clip, projection.to_clip);
+        assert_eq!(constants.from_clip, projection.from_clip);
+        assert_eq!(constants.axes, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]);
+>>>>>>> origin/stage2-v20
     }
 }
 

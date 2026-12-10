@@ -1,16 +1,21 @@
 [package]
 name = "larp"
-description = "Command-line front end: inspect, census, convert, run."
+description = "Hot-swappable engine library (larp_engine.dll): inspect, census, convert, run."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+name = "larp_engine"
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 larp-core.workspace = true
 larp-pe.workspace = true
 larp-loader.workspace = true
+larp-gpu.workspace = true
 larp-hle.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
@@ -26,6 +31,7 @@ walkdir.workspace = true
 larp-tracy.workspace = true
 tracing.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+mimalloc = { workspace = true, optional = true }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
@@ -44,6 +50,10 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# Microsoft's mimalloc for every allocation of the process (`--features
+# mimalloc`); with `--features diagnostics,mimalloc`, the diagnostics counting
+# allocator wraps `mimalloc::MiMalloc` instead of `std::alloc::System`.
+mimalloc = ["dep:mimalloc", "larp-hle/mimalloc"]
 
 [lints]
 workspace = true

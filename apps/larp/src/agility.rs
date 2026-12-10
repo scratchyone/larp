@@ -15,13 +15,31 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// The version of the runtime in `D3D12\` (`D3D12_SDK_VERSION` of package
-/// 1.620.2), or what [`choose`] puts in its place before Direct3D 12 is
-/// loaded. (An atomic: the same bytes as a `u32`, in memory that can be
-/// written.)
-#[unsafe(no_mangle)]
-#[used]
-pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
+/// Fallback storage when running outside `larp.exe` (e.g. unit tests).
+/// Under the `larp.exe` host stub, `D3D12SDKVersion` lives in `larp.exe`'s
+/// writable `.data` export and [`store_host_version`] updates it directly.
+static FALLBACK_SDK_VERSION: AtomicU32 = AtomicU32::new(620);
+
+/// Updates `D3D12SDKVersion` exported by the host executable (`larp.exe`),
+/// which Windows' `d3d12.dll` reads when it is delay-loaded.
+fn store_host_version(version: u32) {
+    FALLBACK_SDK_VERSION.store(version, Ordering::Relaxed);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        // SAFETY: queries the host executable's exported `D3D12SDKVersion`
+        // (`AtomicU32` in writable `.data` in `apps/larp-stub`).
+        unsafe {
+            let host = GetModuleHandleW(std::ptr::null());
+            if !host.is_null()
+                && let Some(sym) = GetProcAddress(host, c"D3D12SDKVersion".as_ptr().cast())
+            {
+                let ptr = sym as *const () as *mut u32;
+                AtomicU32::from_ptr(ptr).store(version, Ordering::Relaxed);
+            }
+        }
+    }
+}
 
 /// Windows reads [`D3D12SDKVersion`] when `d3d12.dll` is loaded; `build.rs`
 /// has that load wait for its first use, so this, first thing in `main`,
@@ -47,7 +65,7 @@ pub fn choose() {
         (false, Some(Some(620))) => return,
         (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
     };
-    D3D12SDKVersion.store(version, Ordering::Relaxed);
+    store_host_version(version);
     eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
 }
 
@@ -115,16 +133,9 @@ fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
     })
 }
 
-/// A pointer to a constant string, as the export is declared in C
-/// (`const char*`).
-#[repr(transparent)]
-pub struct Path(*const u8);
-// SAFETY: it points to a constant.
-unsafe impl Sync for Path {}
-
-#[unsafe(no_mangle)]
-#[used]
-pub static D3D12SDKPath: Path = Path(c".\\D3D12\\".as_ptr().cast());
+// `D3D12SDKVersion` and `D3D12SDKPath` are permanently exported by `larp.exe`
+// (`apps/larp-stub`) so `d3d12.dll` loads `D3D12\\D3D12Core.dll` relative to
+// the host executable while keeping `larp.exe` immutable.
 
 #[cfg(test)]
 mod tests {
@@ -214,5 +225,13 @@ mod tests {
         // `va + size` overflows u32: checked arithmetic treats it as no
         // match rather than panicking (debug) or wrapping (release).
         assert_eq!(exported_sdk_version(&synthetic_pe(u32::MAX - 8, 16)), None);
+    }
+
+    #[test]
+    fn store_host_version_updates_fallback_cleanly() {
+        store_host_version(618);
+        assert_eq!(FALLBACK_SDK_VERSION.load(Ordering::Relaxed), 618);
+        store_host_version(620);
+        assert_eq!(FALLBACK_SDK_VERSION.load(Ordering::Relaxed), 620);
     }
 }

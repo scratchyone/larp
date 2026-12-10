@@ -74,16 +74,14 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
-        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
-        // not while Windows starts the process: mods that read the host's
+        // not while `larp.exe` loads `larp_engine.dll`: mods that read the host's
         // name then see `LARP_HOST_NAME` (`src/host_name.rs`).
-        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
-        // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
-        // its first use, after `agility::choose` set it in `main`.
-        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
-        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        println!("cargo:rustc-link-arg-cdylib=/DELAYLOAD:winmm.dll");
+        // Windows reads `D3D12SDKVersion` from `larp.exe` when `d3d12.dll` is
+        // loaded: on its first use, after `agility::choose` updated it.
+        println!("cargo:rustc-link-arg-cdylib=/DELAYLOAD:d3d12.dll");
+        println!("cargo:rustc-link-arg-cdylib=delayimp.lib");
     }
     replacements();
 }
@@ -181,6 +179,9 @@ fn compile(
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    }
+    if std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some() {
+        command.arg("-DLARP_RT_COUNTS");
     }
     let run = command
         .arg(from)

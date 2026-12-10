@@ -347,6 +347,15 @@ pub(super) struct Lowering {
     pub uint_buffer: Option<(u8, u32)>,
 }
 
+fn parse_classifier_uint(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn classifier_uint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_classifier_uint(std::env::var("LARP_CLASSIFIER_UINT").ok().as_deref()))
+}
+
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
@@ -363,7 +372,10 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+        // Disabled by default (#1860): breaks tiled shadows on NVIDIA RTX 50-series (Blackwell);
+        // opt-in via LARP_CLASSIFIER_UINT=1/true/yes/on (0/off/false/unset stays disabled).
+        uint_buffer: (classifier_uint()
+            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
     }
 }
@@ -738,6 +750,7 @@ impl Feed {
         self.usize(items.len());
         for item in items {
             each(self, item);
+<<<<<<< HEAD
         }
     }
 
@@ -1127,6 +1140,348 @@ mod tiled_shadow_tests {
     fn every_shadow_program_is_stripped_gone() {
         for h in SHADOWS {
             assert!(stripped_gone_of(h), "{h:#018x}");
+||||||| eae4837
+=======
+        }
+    }
+
+    pub(super) fn bytes(&mut self, v: &[u8]) {
+        self.usize(v.len());
+        self.0.update(v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
+    /// twice only the first entry would be read, and a list that names one twice holds a copy
+    /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
+    /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
+    /// depend on the order.
+    #[test]
+    fn tables_name_each_program_once() {
+        let tables: [(&str, Vec<u64>); 12] = [
+            ("TABLE", TABLE.iter().map(|e| e.0).collect()),
+            ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
+            ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
+            ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
+            ("ALIKE", ALIKE.to_vec()),
+            ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
+            ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
+            ("COUNTED_VIEWS", COUNTED_VIEWS.to_vec()),
+            ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
+            ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
+            ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+        ];
+        for (name, table) in tables {
+            let mut seen = std::collections::HashSet::new();
+            let twice: Vec<String> = table
+                .iter()
+                .filter(|&&h| !seen.insert(h))
+                .map(|h| format!("{h:016x}"))
+                .collect();
+            assert!(twice.is_empty(), "{name} names {twice:?} more than once");
+        }
+    }
+    #[test]
+    fn classifier_uint_defaults_off_and_respects_zero() {
+        assert!(!parse_classifier_uint(None));
+        assert!(!parse_classifier_uint(Some("")));
+        assert!(!parse_classifier_uint(Some("0")));
+        assert!(!parse_classifier_uint(Some("false")));
+        assert!(!parse_classifier_uint(Some("off")));
+        assert!(parse_classifier_uint(Some("1")));
+        assert!(parse_classifier_uint(Some("true")));
+        assert!(parse_classifier_uint(Some("on")));
+        assert!(parse_classifier_uint(Some("YES")));
+        assert!(crate::SWITCHES.contains(&"LARP_CLASSIFIER_UINT"));
+    }
+
+    #[test]
+    fn scoped_and_core_sources_are_disjoint_and_unparsed_rules_stay_empty() {
+        let core = crate::sources();
+        let scoped = crate::scoped_sources();
+        let aux = crate::aux_sources();
+        assert!(!core.is_empty());
+        assert_eq!(scoped.len(), 8);
+        assert_eq!(aux.len(), 13);
+        for s in scoped {
+            assert!(!core.contains(s), "scoped source leaked into core sources");
+            assert!(!aux.contains(s), "scoped source overlapped aux sources");
+        }
+        for s in aux {
+            assert!(!core.contains(s), "aux source leaked into core sources");
+        }
+        assert_eq!(rules_for(b"not-a-dxbc"), NO_RULES);
+    }
+
+    fn cs_program(wave64: bool, threads: [u32; 3]) -> crate::native::NativeProgram {
+        crate::native::NativeProgram {
+            stage: crate::native::HwStage::Cs,
+            wave64,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 0, threads }),
+            code: 0xBF81_0000u32.to_le_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn tag13_gate_respects_wave64_cs_threads_and_host() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0001;
+        assert_eq!(rule_of(UNLISTED), None);
+        for threads in [[64, 1, 1], [8, 8, 1], [128, 1, 1]] {
+            let p = cs_program(true, threads);
+            let mut tags = Vec::new();
+            let d = rules_digest(UNLISTED, Some(&p), Rules::default(), true, Some(&mut tags));
+            assert!(tags.contains(&13), "threads {threads:?} on wave32 host must emit tag 13");
+            assert_ne!(d, NO_RULES);
+
+            tags.clear();
+            let d_off = rules_digest(UNLISTED, Some(&p), Rules::default(), false, Some(&mut tags));
+            assert!(!tags.contains(&13), "wave64 host must not emit tag 13");
+            assert_eq!(d_off, NO_RULES);
+        }
+
+        let small = cs_program(true, [32, 1, 1]);
+        let mut tags = Vec::new();
+        let d_small = rules_digest(UNLISTED, Some(&small), Rules::default(), true, Some(&mut tags));
+        assert!(!tags.contains(&13));
+        assert_eq!(d_small, NO_RULES);
+
+        let w32 = cs_program(false, [64, 1, 1]);
+        tags.clear();
+        let _ = rules_digest(UNLISTED, Some(&w32), Rules::default(), true, Some(&mut tags));
+        assert!(!tags.contains(&13));
+
+        for stage in [crate::native::HwStage::Ps, crate::native::HwStage::Vs] {
+            let mut gfx = cs_program(true, [64, 1, 1]);
+            gfx.stage = stage;
+            gfx.io = crate::native::StageIo::None;
+            tags.clear();
+            let _ = rules_digest(UNLISTED, Some(&gfx), Rules::default(), true, Some(&mut tags));
+            assert!(!tags.contains(&13), "{stage:?} must not emit tag 13");
+        }
+    }
+
+    #[test]
+    fn tag13_includes_local_waves() {
+        // `0x1aa247ed3653b616` has `Rule::LocalWaves` which falls back to `own_bits::find`.
+        const H: u64 = 0x1aa247ed3653b616;
+        assert_eq!(rule_of(H), Some(Rule::LocalWaves));
+        let p = cs_program(true, [128, 1, 1]);
+        let mut tags = Vec::new();
+        let _ = rules_digest(H, Some(&p), Rules::default(), true, Some(&mut tags));
+        assert!(tags.contains(&3));
+        assert!(tags.contains(&13), "LocalWaves fallback must keep tag 13");
+    }
+
+    #[test]
+    fn tag12_iff_alike() {
+        let p = cs_program(true, [32, 1, 1]);
+        let mut tags = Vec::new();
+        let _ = rules_digest(ALIKE[0], Some(&p), Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&4));
+        assert!(tags.contains(&12), "ALIKE entry must emit tag 12: {tags:?}");
+
+        tags.clear();
+        let _ = rules_digest(0xDEAD_BEEF_CAFE_0002, Some(&p), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&12));
+    }
+
+    #[test]
+    fn tag11_iff_sites() {
+        let h_site = super::super::sites::first_table_hash();
+        let p = cs_program(false, [64, 1, 1]);
+        let mut tags = Vec::new();
+        let _ = rules_digest(h_site, Some(&p), Rules::default(), false, Some(&mut tags));
+        assert!(
+            tags.contains(&7) && tags.contains(&11) && tags.contains(&17),
+            "sites entry must emit tags 7, 11, and 17: {tags:?}"
+        );
+
+        tags.clear();
+        let _ = rules_digest(0xDEAD_BEEF_CAFE_0003, Some(&p), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&7) && !tags.contains(&11) && !tags.contains(&17));
+    }
+
+    #[test]
+    fn tags_14_to_17_gate_by_rule_and_code_features() {
+        let to_bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0004;
+
+        // Tag 14: Rule::LanePairs only on wave64 CS targeting wave32 host.
+        let h_pairs = WHOLE
+            .iter()
+            .find(|(_, r)| *r == Rule::LanePairs)
+            .expect("LanePairs rule entry")
+            .0;
+        let cs64 = cs_program(true, [64, 1, 1]);
+        let mut tags = Vec::new();
+        let _ = rules_digest(h_pairs, Some(&cs64), Rules::default(), true, Some(&mut tags));
+        assert!(tags.contains(&14), "LanePairs wave64 CS on wave32 must emit tag 14: {tags:?}");
+        tags.clear();
+        let _ = rules_digest(h_pairs, Some(&cs64), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&14), "wave64 host must not emit tag 14: {tags:?}");
+
+        // Tag 15: BVH opcode (`image_bvh64_intersect_ray`: MIMG op 0xE7 => bit 7 in bit 0).
+        let mut p_bvh = cs_program(false, [64, 1, 1]);
+        p_bvh.code = to_bytes(&[0xF000_0000 | (0x67u32 << 18) | 1, 0x0000_0000, 0xBF81_0000]);
+        tags.clear();
+        let _ = rules_digest(UNLISTED, Some(&p_bvh), Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&15) && !tags.contains(&16) && !tags.contains(&17), "{tags:?}");
+
+        // Tag 16: v_perm_b32 / v_movrel*.
+        let mut p_perm = cs_program(false, [64, 1, 1]);
+        p_perm.code = to_bytes(&[0xD400_0000 | (0x344 << 16), 0x0402_0000, 0xBF81_0000]);
+        tags.clear();
+        let _ = rules_digest(UNLISTED, Some(&p_perm), Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&16) && !tags.contains(&15) && !tags.contains(&17), "{tags:?}");
+
+        // Tag 17: backward branch.
+        let mut p_loop = cs_program(false, [64, 1, 1]);
+        p_loop.code = to_bytes(&[0x0600_0200, 0xBF82_FFFE, 0xBF81_0000]);
+        tags.clear();
+        let _ = rules_digest(UNLISTED, Some(&p_loop), Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&17) && !tags.contains(&15) && !tags.contains(&16), "{tags:?}");
+
+        // None program fails closed on code feature tags (15..=17).
+        tags.clear();
+        let _ = rules_digest(UNLISTED, None, Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&15) && tags.contains(&16) && tags.contains(&17), "{tags:?}");
+    }
+
+    #[test]
+    fn flipping_each_scoped_digest_changes_only_matching_programs() {
+        let to_bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0011;
+        let h_site = super::super::sites::first_table_hash();
+        let h_alike = ALIKE[0];
+        let h_pairs = WHOLE.iter().find(|(_, r)| *r == Rule::LanePairs).unwrap().0;
+
+        let p_plain = cs_program(false, [64, 1, 1]);
+        let p_own_off = cs_program(true, [32, 1, 1]);
+        let p_own_on = cs_program(true, [64, 1, 1]);
+        let p_pairs = {
+            let mut p = cs_program(true, [32, 1, 1]);
+            p.code = vec![0x00, 0x00, 0x81, 0xBF]; // s_endpgm
+            p
+        };
+        let mut p_bvh = cs_program(false, [64, 1, 1]);
+        p_bvh.code = to_bytes(&[0xF000_0000 | (0x67u32 << 18) | 1, 0x0000_0000, 0xBF81_0000]);
+        let mut p_perm = cs_program(false, [64, 1, 1]);
+        p_perm.code = to_bytes(&[0xD400_0000 | (0x344 << 16), 0x0402_0000, 0xBF81_0000]);
+        let mut p_loop = cs_program(false, [64, 1, 1]);
+        p_loop.code = to_bytes(&[0x0600_0200, 0xBF82_FFFE, 0xBF81_0000]);
+
+        let base: [[u8; 32]; 8] = std::array::from_fn(|i| [0x10 + i as u8; 32]);
+        let eval = |d: &[[u8; 32]; 8]| -> Vec<[u8; 32]> {
+            vec![
+                rules_digest_with_scoped(h_site, Some(&p_plain), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                rules_digest_with_scoped(h_alike, Some(&p_own_off), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_own_on), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                rules_digest_with_scoped(h_pairs, Some(&p_pairs), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_bvh), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_perm), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_loop), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_plain), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+            ]
+        };
+
+        let ref_out = eval(&base);
+        // Expected changed indices when each scoped module digest flips:
+        // 0:rayquery -> [0], 1:sites/plan -> [0], 2:alike -> [1], 3:own_bits -> [2],
+        // 4:pairs -> [3], 5:intersect -> [4], 6:perm -> [5], 7:counted -> [0, 6]
+        let expected: [&[usize]; 8] = [&[0], &[0], &[1], &[2], &[3], &[4], &[5], &[0, 6]];
+        for (slot, want_changed) in expected.iter().enumerate() {
+            let mut mutated = base;
+            mutated[slot][0] ^= 1;
+            let got = eval(&mutated);
+            for (idx, (g, r)) in got.iter().zip(ref_out.iter()).enumerate() {
+                assert_eq!(
+                    g != r,
+                    want_changed.contains(&idx),
+                    "slot {slot} flip mismatched at program index {idx}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn digest_injective_over_tables() {
+        let mut all_hashes: Vec<u64> = WHOLE
+            .iter()
+            .map(|e| e.0)
+            .chain(OWN_BARRIERS.iter().map(|e| e.0))
+            .chain(IDLE_LDS_READS.iter().copied())
+            .chain(ALIKE.iter().copied())
+            .chain(HALF_WAVE_LDS.iter().copied())
+            .chain(BATCHED_LANE_READS.iter().copied())
+            .chain(COUNTED_VIEWS.iter().copied())
+            .chain(CHOSEN_SAMPLERS.iter().copied())
+            .chain(ORDERED_VIEWS.iter().copied())
+            .chain(EXCHANGED_ADDS.iter().copied())
+            .chain(STRIPPED_GONE.iter().copied())
+            .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
+            .chain(super::super::sites::table_hashes())
+            .collect();
+        all_hashes.sort_unstable();
+        all_hashes.dedup();
+
+        let site_digest = |h: u64| -> Option<[u8; 32]> {
+            let mut f = Feed(blake3::Hasher::new());
+            super::super::sites::feed(h, &mut f).then(|| *f.0.finalize().as_bytes())
+        };
+        let mut rows: Vec<(u64, [u8; 32])> = all_hashes
+            .into_iter()
+            .map(|h| (h, rules_digest(h, None, Rules::default(), false, None)))
+            .collect();
+        for i in 0..rows.len() {
+            for j in (i + 1)..rows.len() {
+                let (h1, d1) = rows[i];
+                let (h2, d2) = rows[j];
+                let eq_vals = rule_of(h1) == rule_of(h2)
+                    && lowering_of(h1) == lowering_of(h2)
+                    && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
+                    && stripped_gone_of(h1) == stripped_gone_of(h2)
+                    && site_digest(h1) == site_digest(h2);
+                assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
+            }
+        }
+        rows.clear();
+    }
+}
+
+#[cfg(test)]
+mod tiled_shadow_tests {
+    use super::stripped_gone_of;
+
+    /// The nine tiled shadow programs this test names: a stripped form of any of them keeps its
+    /// marks. On a 32-lane host three (`d7db57731ada919b`, `b4b0427232707598`,
+    /// `abd7a22106898c66`) take lane pairs first (`Rule::LanePairs` in `WHOLE`), so for them a
+    /// stripped form, and the whole stall guard in it, runs only if lane pairs refuse the
+    /// program.
+    const SHADOWS: [u64; 9] = [
+        0xd7db57731ada919b,
+        0xb4b0427232707598,
+        0xabd7a22106898c66,
+        0xf133e35efed2a48a,
+        0x20b78ee12ecdb57d,
+        0xce79e9eba7ae0348,
+        0xfa0bd10a35bfef3c,
+        0x922e1d0ee1e19a85,
+        0xbe6ce5d849d51127,
+    ];
+
+    #[test]
+    fn every_shadow_program_is_stripped_gone() {
+        for h in SHADOWS {
+            assert!(stripped_gone_of(h), "{h:#018x}");
+>>>>>>> origin/stage2-v20
         }
     }
 }
