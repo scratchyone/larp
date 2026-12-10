@@ -24,9 +24,12 @@
    4. compare: the first -Compare selectors: pre, run, run again (with
                --micro-base pre) -> diff-i.txt (run vs run2 must be SAME)
    5. swap:    when -ReplaceDir holds <hash>.<stage>.dxil for a program the
-               frames call, its first call with that replacement and without
-               it (a copy of the folder minus that program): pre, run, run,
-               time, time -> swap-diff.txt, swap-time.txt
+               frames call: A = the folder minus that program (its
+               translation), B = its replacement given as --micro-variant (made
+               in the same process). pre, run A, run B, run with the whole
+               folder (B made at start: must equal run B) -> swap-diff.txt;
+               time A/B interleaved in one process, and time with the whole
+               folder -> swap-timing.txt
    6. in-frame: -InFrameTiming (a replay's timing.csv), its rows of frames
                -First..-Last, copied as inframe-timing.csv
 
@@ -174,7 +177,8 @@ for ($i = 0; $i -lt [math]::Min($Compare, $picked.Count); $i++) {
 if ($ReplaceDir -and (Test-Path -LiteralPath $ReplaceDir) -and (Test-Path -LiteralPath $calls)) {
     $have = @{}
     Get-ChildItem -LiteralPath $ReplaceDir -Filter '*.dxil' | ForEach-Object { $have[$_.Name.Split('.')[0].ToLowerInvariant()] = $_.Name }
-    $rows = Import-Csv -LiteralPath $calls -Delimiter "`t" | Where-Object { [int]$_.frame -ge $First -and [int]$_.frame -le $Last }
+    # Its first call of all (an earlier call of it would run B before the bench in the folder arm).
+    $rows = Import-Csv -LiteralPath $calls -Delimiter "`t" | Where-Object { [int]$_.frame -le $Last }
     $hit = $null
     foreach ($r in $rows) {
         foreach ($p in $r.programs.Split('+')) {
@@ -187,19 +191,27 @@ if ($ReplaceDir -and (Test-Path -LiteralPath $ReplaceDir) -and (Test-Path -Liter
         $r = $hit[0]; $h = $hit[1]
         $s = "frame=$($r.frame),nth=$($r.nth)"
         $without = Join-Path $Out 'replace-without'
-        if (Test-Path -LiteralPath $without) { Remove-Item -LiteralPath $without -Recurse -Force }
+        $variant = Join-Path $Out "variant-$h"
+        foreach ($d in @($without, $variant)) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
         Copy-Item -LiteralPath $ReplaceDir -Destination $without -Recurse
-        Get-ChildItem -LiteralPath $without -Recurse -Filter "$h.*" | Remove-Item -Force
-        Note "`n== swap: program $h ($s), with $ReplaceDir vs without it ($without)"
-        $with = @{ LARP_SHADER_REPLACE = $ReplaceDir }
+        New-Item -ItemType Directory -Force -Path $variant | Out-Null
+        Get-ChildItem -LiteralPath $without -Recurse -File -Filter "$h.*" | ForEach-Object {
+            $rel = $_.FullName.Substring($without.Length).TrimStart('\')
+            $dest = Join-Path $variant $rel
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+            Move-Item -LiteralPath $_.FullName -Destination $dest
+        }
+        Note "`n== swap: program $h ($s). A = the translation (LARP_SHADER_REPLACE=$without), B = its replacement from $ReplaceDir (--micro-variant $variant, made in the same process)"
         $wo = @{ LARP_SHADER_REPLACE = $without }
-        $null = Invoke-Larp 'swap-pre' @('replay', $Capture, '--micro', $s, '--micro-arm', 'pre', '--out', (Join-Path $Out 'swap-pre')) $with
-        $null = Invoke-Larp 'swap-with' @('replay', $Capture, '--micro', $s, '--micro-arm', 'run', '--micro-base', (Join-Path $Out 'swap-pre'), '--out', (Join-Path $Out 'swap-with')) $with
-        $null = Invoke-Larp 'swap-without' @('replay', $Capture, '--micro', $s, '--micro-arm', 'run', '--micro-base', (Join-Path $Out 'swap-pre'), '--out', (Join-Path $Out 'swap-without')) $wo
-        Invoke-Diff 'swap-diff' @('swap-pre', 'swap-with', 'swap-without')
-        $null = Invoke-Larp 'swap-time-with' @('replay', $Capture, '--micro', $s, '--micro-reps', "$Reps", '--out', (Join-Path $Out 'swap-time-with')) $with
-        $null = Invoke-Larp 'swap-time-without' @('replay', $Capture, '--micro', $s, '--micro-reps', "$Reps", '--out', (Join-Path $Out 'swap-time-without')) $wo
-        Invoke-Diff 'swap-time' @('swap-time-with', 'swap-time-without')
+        $with = @{ LARP_SHADER_REPLACE = $ReplaceDir }
+        $null = Invoke-Larp 'swap-pre' @('replay', $Capture, '--micro', $s, '--micro-arm', 'pre', '--out', (Join-Path $Out 'swap-pre')) $wo
+        $null = Invoke-Larp 'swap-a' @('replay', $Capture, '--micro', $s, '--micro-arm', 'run', '--micro-base', (Join-Path $Out 'swap-pre'), '--out', (Join-Path $Out 'swap-a')) $wo
+        $null = Invoke-Larp 'swap-b' @('replay', $Capture, '--micro', $s, '--micro-arm', 'run', '--micro-variant', $variant, '--micro-base', (Join-Path $Out 'swap-pre'), '--out', (Join-Path $Out 'swap-b')) $wo
+        $null = Invoke-Larp 'swap-b-folder' @('replay', $Capture, '--micro', $s, '--micro-arm', 'run', '--micro-base', (Join-Path $Out 'swap-pre'), '--out', (Join-Path $Out 'swap-b-folder')) $with
+        Invoke-Diff 'swap-diff' @('swap-pre', 'swap-a', 'swap-b', 'swap-b-folder')
+        $null = Invoke-Larp 'swap-time' @('replay', $Capture, '--micro', $s, '--micro-variant', $variant, '--micro-reps', "$Reps", '--out', (Join-Path $Out 'swap-time')) $wo
+        $null = Invoke-Larp 'swap-time-folder' @('replay', $Capture, '--micro', $s, '--micro-reps', "$Reps", '--out', (Join-Path $Out 'swap-time-folder')) $with
+        Invoke-Diff 'swap-timing' @('swap-time', 'swap-time-folder')
     } else {
         Note "`n== swap: no replacement in $ReplaceDir is for a program of frames $First..$Last"
     }
