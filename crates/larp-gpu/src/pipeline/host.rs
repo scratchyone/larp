@@ -2513,7 +2513,7 @@ impl HostPipeline {
                 && crate::perf_flags::mesh_as_vs()
                 && mesh_split.is_none()
             {
-                crate::meshsplit::mesh_only(crate::meshsplit::class_of(&ms.hash), "a pipeline of it does not split");
+                crate::meshsplit::mesh_only(ms.mesh_class(), "a pipeline of it does not split");
             }
             return Some(BuiltPipeline {
                 host: HostPipeline {
@@ -3190,6 +3190,12 @@ fn mesh_split(
     shaders: &[Arc<Shader>],
 ) -> Option<Box<crate::meshsplit::SplitHost>> {
     use windows::core::Interface;
+    // The split's first-lane reads are proven for host waves of 32 that run
+    // aligned runs of the group's threads.
+    if !larp_shader::emit::host_uses_wave32() {
+        crate::meshsplit::MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
     let split = ms.mesh_split_for(pixel)?;
     let refused = |what: &str, e: Option<&windows::core::Error>| {
         if crate::meshsplit::MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
@@ -3295,7 +3301,7 @@ fn mesh_split(
         out_param,
         params: params.len() as u32,
         max_prims: split.max_prims,
-        class: crate::meshsplit::class_of(&ms.hash),
+        class: ms.mesh_class(),
     }))
 }
 

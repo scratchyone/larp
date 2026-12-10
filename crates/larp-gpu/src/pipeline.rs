@@ -71,6 +71,8 @@ pub(crate) struct Shader {
     /// A mesh program's vertex split for a pixel stage, by the BLAKE3 of
     /// that stage's code ([`Shader::mesh_split_for`]).
     splits: Mutex<HashMap<[u8; 32], Option<Arc<larp_shader::emit::MeshSplit>>>>,
+    /// A mesh program's invariance class ([`Shader::mesh_class`]).
+    mesh_class: OnceLock<u64>,
     /// Cached legacy `95bc573` `VSH1` host shader + cache key (loaded from disk at most once
     /// per unique shader, zero CPU translation).
     legacy_host: OnceLock<Option<(Arc<larp_shader::emit::HostShader>, [u8; 32])>>,
@@ -145,6 +147,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 quad: OnceLock::new(),
                 cuts: Mutex::new(HashMap::new()),
                 splits: Mutex::new(HashMap::new()),
+                mesh_class: OnceLock::new(),
                 legacy_host: OnceLock::new(),
                 legacy_quad_host: OnceLock::new(),
                 legacy_translated: OnceLock::new(),
@@ -513,6 +516,21 @@ impl Shader {
             .clone()
     }
 
+    /// A mesh program's invariance class (`crate::meshsplit::mesh_only`):
+    /// the key of the computation of its position and depth outputs
+    /// (`larp_shader::emit::mesh_position_class`), so programs that compute
+    /// the same position bits (a depth pre-pass's and the pass after it) are
+    /// drawn the same way; its own hash when that has no key. Made once.
+    pub(crate) fn mesh_class(&self) -> u64 {
+        *self.mesh_class.get_or_init(|| {
+            let _zone = larp_tracy::zone!("shader translation (mesh position class)", "{}", self.hash);
+            match larp_shader::emit::mesh_position_class(&self.container) {
+                Some(key) => u64::from_le_bytes(key[..8].try_into().expect("8 bytes")),
+                None => crate::meshsplit::class_of(&self.hash),
+            }
+        })
+    }
+
     /// A mesh program's vertex split for a pipeline whose pixel stage's code
     /// is `pixel` (`larp_shader::emit::translate_mesh_split`), made once per
     /// pixel stage. None for other stages, for a replacement's code, and for
@@ -676,6 +694,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         quad: OnceLock::new(),
         cuts: Mutex::new(HashMap::new()),
         splits: Mutex::new(HashMap::new()),
+        mesh_class: OnceLock::new(),
         legacy_host: OnceLock::new(),
         legacy_quad_host: OnceLock::new(),
         legacy_translated: OnceLock::new(),
@@ -947,6 +966,7 @@ pub(crate) fn bench_stage(stage: &'static str, hash: &str, param: u32, host: lar
         quad: OnceLock::new(),
         cuts: Mutex::new(HashMap::new()),
         splits: Mutex::new(HashMap::new()),
+        mesh_class: OnceLock::new(),
         legacy_host: OnceLock::new(),
         legacy_quad_host: OnceLock::new(),
         legacy_translated: OnceLock::new(),

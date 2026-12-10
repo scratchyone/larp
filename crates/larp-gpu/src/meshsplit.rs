@@ -60,17 +60,19 @@ impl Fallback {
     pub(crate) const COUNT: usize = 5;
 }
 
-/// Mesh programs (by the first 8 bytes of their BLAKE3, `Shader::hash`)
-/// that run as mesh programs for the rest of the run, in every pipeline:
-/// some pipeline or dispatch of theirs could not be drawn split. A program
-/// is drawn one way only, so what its pipelines write for a position (a
-/// depth pre-pass and the pass after it, a shadow pass) stays the same bits
-/// whichever pipeline draws it: the split is proven equal to the mesh
-/// program on the DXIL, not in the driver's code for the two stages.
+/// Invariance classes of mesh programs (`Shader::mesh_class`: the key of
+/// the computation of their position and depth outputs, else the program's
+/// own hash) whose programs run as mesh programs for the rest of the run, in
+/// every pipeline: some pipeline or dispatch of a program of the class could
+/// not be drawn split. A class is drawn one way only, so what its pipelines
+/// write for a position (a depth pre-pass and the pass after it, a shadow
+/// pass) stays the same bits whichever pipeline and program draws it: the
+/// split is proven equal to the mesh program on the DXIL, not in the
+/// driver's code for the two stages.
 static MESH_ONLY: std::sync::RwLock<Vec<u64>> = std::sync::RwLock::new(Vec::new());
 static MESH_ONLY_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The class of a mesh program `hash` ([`MESH_ONLY`]).
+/// The class of a mesh program `hash` that has no position key ([`MESH_ONLY`]).
 pub(crate) fn class_of(hash: &str) -> u64 {
     u64::from_str_radix(hash.get(..16).unwrap_or(hash), 16).unwrap_or_else(|_| {
         let h = blake3::hash(hash.as_bytes());
