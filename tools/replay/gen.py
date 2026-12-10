@@ -294,7 +294,7 @@ def emit(out):
                 else:
                     w(f'            let {a}: {RUST[b]} = rd.v();\n')
             elif e == 'o':
-                w(f'            let {a}: This = rd.obj();\n')
+                w(f'            let {a}: This = rd.obj_made()?;\n')
             elif e == 'iid':
                 w(f'            let {a} = rd.bytes().0.cast_const();\n')
             elif e == 'oo':

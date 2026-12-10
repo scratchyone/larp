@@ -92,8 +92,13 @@ fn report<R>(f: impl FnOnce(&mut Report) -> R) -> R {
 }
 
 pub(crate) fn missing_object(run: u64) {
-    report(|r| r.missing_objects += 1);
-    tracing::debug!(run = format_args!("{run:#x}"), "replay: an object of the run the player has not made");
+    let n = report(|r| {
+        r.missing_objects += 1;
+        r.missing_objects
+    });
+    if n <= 20 {
+        tracing::warn!(run = format_args!("{run:#x}"), "replay: an object of the run the player has not made");
+    }
 }
 
 pub(crate) fn note(what: &'static str) {

@@ -257,6 +257,19 @@ impl<'a> Rd<'a> {
         })
     }
 
+    /// An object of the run that must have been made: an error names it if
+    /// the player has none (the call is not played).
+    pub fn obj_made(&mut self) -> Result<crate::object::This, String> {
+        let run = self.p();
+        match super::object(run) {
+            Some(o) => Ok(o),
+            None => {
+                super::play::missing_object(run);
+                Err(format!("an object of the run the player has not made ({run:#x})"))
+            }
+        }
+    }
+
     /// Bytes recorded with [`Rec::bytes`]: a pointer to a copy (null for a
     /// null), and the length.
     pub fn bytes(&mut self) -> (*mut u8, usize) {

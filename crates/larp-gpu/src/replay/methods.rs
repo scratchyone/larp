@@ -3819,7 +3819,7 @@ pub(super) fn install() {
 pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> {
     match (table, slot) {
         (0, 0) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if this.is_null() { return Err("no object".into()); }
@@ -3833,7 +3833,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 1) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 1)) };
@@ -3843,7 +3843,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 2) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 2)) };
@@ -3853,7 +3853,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 0) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if this.is_null() { return Err("no object".into()); }
@@ -3867,7 +3867,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 1) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 1)) };
@@ -3877,7 +3877,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 2) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 2)) };
@@ -3887,7 +3887,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 0) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if this.is_null() { return Err("no object".into()); }
@@ -3901,7 +3901,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 1) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 1)) };
@@ -3911,7 +3911,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 2) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 2)) };
@@ -3921,7 +3921,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (3, 0) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if this.is_null() { return Err("no object".into()); }
@@ -3935,7 +3935,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (3, 1) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 1)) };
@@ -3945,7 +3945,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (3, 2) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 2)) };
@@ -3955,7 +3955,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (4, 0) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if this.is_null() { return Err("no object".into()); }
@@ -3969,7 +3969,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (4, 1) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 1)) };
@@ -3979,7 +3979,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (4, 2) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 2)) };
@@ -3989,7 +3989,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (5, 0) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if this.is_null() { return Err("no object".into()); }
@@ -4003,7 +4003,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (5, 1) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 1)) };
@@ -4013,7 +4013,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (5, 2) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 2)) };
@@ -4023,7 +4023,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (6, 0) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if this.is_null() { return Err("no object".into()); }
@@ -4037,7 +4037,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (6, 1) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 1)) };
@@ -4047,7 +4047,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (6, 2) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 2)) };
@@ -4058,7 +4058,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (7, 0) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if this.is_null() { return Err("no object".into()); }
@@ -4072,7 +4072,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (7, 1) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 1)) };
@@ -4082,7 +4082,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (7, 2) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 2)) };
@@ -4092,7 +4092,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (8, 0) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if this.is_null() { return Err("no object".into()); }
@@ -4106,7 +4106,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (8, 1) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 1)) };
@@ -4116,7 +4116,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (8, 2) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 2)) };
@@ -4126,7 +4126,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (9, 0) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if this.is_null() { return Err("no object".into()); }
@@ -4140,7 +4140,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (9, 1) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 1)) };
@@ -4150,7 +4150,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (9, 2) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 2)) };
@@ -4160,7 +4160,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (10, 0) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if this.is_null() { return Err("no object".into()); }
@@ -4174,7 +4174,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (10, 1) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 1)) };
@@ -4184,7 +4184,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (10, 2) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 2)) };
@@ -4194,7 +4194,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (11, 0) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if this.is_null() { return Err("no object".into()); }
@@ -4208,7 +4208,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (11, 1) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 1)) };
@@ -4218,7 +4218,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (11, 2) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 2)) };
@@ -4228,7 +4228,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (12, 0) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if this.is_null() { return Err("no object".into()); }
@@ -4242,7 +4242,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (12, 1) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 1)) };
@@ -4252,7 +4252,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (12, 2) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 2)) };
@@ -4262,7 +4262,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (13, 0) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if this.is_null() { return Err("no object".into()); }
@@ -4276,7 +4276,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (13, 1) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 1)) };
@@ -4286,7 +4286,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (13, 2) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(super::play::method(this, 2)) };
@@ -4296,7 +4296,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 8) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let desc = rd.bytes().0 as *const u8;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
@@ -4311,7 +4311,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 9) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let kind: u32 = rd.v();
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
@@ -4326,7 +4326,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 10) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let desc = custom::dec_graphics(rd) as *const u8;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
@@ -4341,7 +4341,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 11) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let desc = custom::dec_compute(rd) as *const u8;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
@@ -4356,11 +4356,11 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 12) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let nodes: u32 = rd.v();
             let kind: u32 = rd.v();
-            let allocator: This = rd.obj();
-            let pipeline: This = rd.obj();
+            let allocator: This = rd.obj_made()?;
+            let pipeline: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if dev.is_null() { return Err("no object".into()); }
@@ -4374,7 +4374,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 14) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let desc = rd.bytes().0 as *const u8;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
@@ -4389,7 +4389,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 16) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let nodes: u32 = rd.v();
             let blob = rd.bytes().0 as *const u8;
             let size: usize = rd.v();
@@ -4406,7 +4406,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 17) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let desc = rd.bytes().0 as *const u8;
             let handle: u64 = rd.v();
             if dev.is_null() { return Err("no object".into()); }
@@ -4416,8 +4416,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 18) => {
-            let dev: This = rd.obj();
-            let resource: This = rd.obj();
+            let dev: This = rd.obj_made()?;
+            let resource: This = rd.obj_made()?;
             let desc = rd.bytes().0 as *const u8;
             let handle: u64 = rd.v();
             if dev.is_null() { return Err("no object".into()); }
@@ -4427,9 +4427,9 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 19) => {
-            let dev: This = rd.obj();
-            let resource: This = rd.obj();
-            let counter: This = rd.obj();
+            let dev: This = rd.obj_made()?;
+            let resource: This = rd.obj_made()?;
+            let counter: This = rd.obj_made()?;
             let desc = rd.bytes().0 as *const u8;
             let handle: u64 = rd.v();
             if dev.is_null() { return Err("no object".into()); }
@@ -4439,8 +4439,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 20) => {
-            let dev: This = rd.obj();
-            let resource: This = rd.obj();
+            let dev: This = rd.obj_made()?;
+            let resource: This = rd.obj_made()?;
             let desc = rd.bytes().0 as *const u8;
             let handle: u64 = rd.v();
             if dev.is_null() { return Err("no object".into()); }
@@ -4450,8 +4450,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 21) => {
-            let dev: This = rd.obj();
-            let resource: This = rd.obj();
+            let dev: This = rd.obj_made()?;
+            let resource: This = rd.obj_made()?;
             let desc = rd.bytes().0 as *const u8;
             let handle: u64 = rd.v();
             if dev.is_null() { return Err("no object".into()); }
@@ -4461,7 +4461,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 22) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let desc = rd.bytes().0 as *const u8;
             let handle: u64 = rd.v();
             if dev.is_null() { return Err("no object".into()); }
@@ -4471,7 +4471,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 23) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let dst_ranges: u32 = rd.v();
             let dst_starts = rd.bytes().0 as *const u8;
             let dst_sizes = rd.bytes().0 as *const u8;
@@ -4486,7 +4486,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 24) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let dst: u64 = rd.v();
             let src: u64 = rd.v();
@@ -4498,7 +4498,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 27) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let heap = rd.bytes().0 as *const u8;
             let heap_flags: u32 = rd.v();
             let desc = rd.bytes().0 as *const u8;
@@ -4517,7 +4517,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 28) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let desc = rd.bytes().0 as *const u8;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
@@ -4532,8 +4532,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 29) => {
-            let dev: This = rd.obj();
-            let heap: This = rd.obj();
+            let dev: This = rd.obj_made()?;
+            let heap: This = rd.obj_made()?;
             let offset: u64 = rd.v();
             let desc = rd.bytes().0 as *const u8;
             let state: u32 = rd.v();
@@ -4551,7 +4551,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 36) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let initial: u64 = rd.v();
             let flags: u32 = rd.v();
             let iid = rd.bytes().0.cast_const();
@@ -4568,7 +4568,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 39) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let desc = rd.bytes().0 as *const u8;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
@@ -4583,9 +4583,9 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 41) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let desc = custom::dec_signature(rd) as *const u8;
-            let root: This = rd.obj();
+            let root: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if dev.is_null() { return Err("no object".into()); }
@@ -4599,7 +4599,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 48) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let desc = rd.bytes().0 as *const u8;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
@@ -4614,7 +4614,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 61) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let desc = rd.bytes().0 as *const u8;
             let handle: u64 = rd.v();
             if dev.is_null() { return Err("no object".into()); }
@@ -4624,7 +4624,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 62) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let desc = custom::dec_compute(rd) as *const u8;
             let extensions: u32 = rd.v();
             let extended: *const u8 = std::ptr::null_mut();
@@ -4641,7 +4641,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 70) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let resource = rd.bytes().0 as *const u8;
             let desc = rd.bytes().0 as *const u8;
             let handle: u64 = rd.v();
@@ -4652,7 +4652,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 71) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let resource = rd.bytes().0 as *const u8;
             let desc = rd.bytes().0 as *const u8;
             let handle: u64 = rd.v();
@@ -4663,10 +4663,10 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 73) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let desc = rd.bytes().0 as *const u8;
-            let allocator: This = rd.obj();
-            let pipeline: This = rd.obj();
+            let allocator: This = rd.obj_made()?;
+            let pipeline: This = rd.obj_made()?;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
             if dev.is_null() { return Err("no object".into()); }
@@ -4680,7 +4680,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 76) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let heap = rd.bytes().0 as *const u8;
             let heap_flags: u32 = rd.v();
             let desc = rd.bytes().0 as *const u8;
@@ -4699,7 +4699,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 78) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let output = rd.p() as This;
             let length: u32 = rd.v();
             let period: u32 = rd.v();
@@ -4713,7 +4713,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 79) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let kind: u32 = rd.v();
             let offset: u32 = rd.v();
             let list: *const u8 = std::ptr::null_mut();
@@ -4727,7 +4727,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 80) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let kind: u32 = rd.v();
             let timeout_ms: u32 = rd.v();
             let list: *const u8 = std::ptr::null_mut();
@@ -4742,7 +4742,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 86) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let desc = custom::dec_stream(rd) as *const u8;
             let iid = rd.bytes().0.cast_const();
             let out = rd.room(8);
@@ -4757,13 +4757,13 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 127) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let heap = rd.bytes().0 as *const u8;
             let heap_flags: u32 = rd.v();
             let desc = rd.bytes().0 as *const u8;
             let layout: u32 = rd.v();
             let clear = rd.bytes().0 as *const u8;
-            let protected: This = rd.obj();
+            let protected: This = rd.obj_made()?;
             let castable_count: u32 = rd.v();
             let castable = rd.bytes().0 as *const u8;
             let iid = rd.bytes().0.cast_const();
@@ -4779,7 +4779,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (0, 133) => {
-            let dev: This = rd.obj();
+            let dev: This = rd.obj_made()?;
             let address: u64 = rd.v();
             let desc = rd.bytes().0 as *const u8;
             let layout: u32 = rd.v();
@@ -4797,7 +4797,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 9) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> i32 = unsafe { std::mem::transmute(super::play::method(this, 9)) };
@@ -4807,9 +4807,9 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 10) => {
-            let this: This = rd.obj();
-            let allocator: This = rd.obj();
-            let pipeline: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let allocator: This = rd.obj_made()?;
+            let pipeline: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, This, This) -> i32 = unsafe { std::mem::transmute(super::play::method(this, 10)) };
@@ -4819,7 +4819,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 12) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let a: u32 = rd.v();
             let b: u32 = rd.v();
             let c: u32 = rd.v();
@@ -4831,7 +4831,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 13) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let a: u32 = rd.v();
             let b: u32 = rd.v();
             let c: u32 = rd.v();
@@ -4844,7 +4844,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 14) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let x: u32 = rd.v();
             let y: u32 = rd.v();
             let z: u32 = rd.v();
@@ -4855,10 +4855,10 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 15) => {
-            let this: This = rd.obj();
-            let dst: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let dst: This = rd.obj_made()?;
             let dst_offset: u64 = rd.v();
-            let src: This = rd.obj();
+            let src: This = rd.obj_made()?;
             let src_offset: u64 = rd.v();
             let len: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -4868,7 +4868,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 16) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let dst = rd.bytes_objs(48, &[0]) as *const u8;
             let x: u32 = rd.v();
             let y: u32 = rd.v();
@@ -4882,9 +4882,9 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 17) => {
-            let this: This = rd.obj();
-            let dst: This = rd.obj();
-            let src: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let dst: This = rd.obj_made()?;
+            let src: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, This, This) = unsafe { std::mem::transmute(super::play::method(this, 17)) };
@@ -4892,10 +4892,10 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 19) => {
-            let this: This = rd.obj();
-            let dst: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let dst: This = rd.obj_made()?;
             let dst_sub: u32 = rd.v();
-            let src: This = rd.obj();
+            let src: This = rd.obj_made()?;
             let src_sub: u32 = rd.v();
             let format: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -4905,7 +4905,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 20) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let t: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -4914,7 +4914,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 21) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let viewports = rd.bytes().0 as *const u8;
             if this.is_null() { return Err("no object".into()); }
@@ -4924,7 +4924,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 22) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let rects = rd.bytes().0 as *const u8;
             if this.is_null() { return Err("no object".into()); }
@@ -4934,7 +4934,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 23) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let factor = rd.bytes().0 as *const u8;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -4943,7 +4943,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 24) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let reference: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -4952,8 +4952,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 25) => {
-            let this: This = rd.obj();
-            let pipeline: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let pipeline: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, This) = unsafe { std::mem::transmute(super::play::method(this, 25)) };
@@ -4961,7 +4961,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 26) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let barriers = custom::dec_barriers(rd) as *const u8;
             if this.is_null() { return Err("no object".into()); }
@@ -4973,8 +4973,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 28) => {
-            let this: This = rd.obj();
-            let heap: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let heap: This = rd.obj_made()?;
             let kind: u32 = rd.v();
             let index: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -4984,8 +4984,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 29) => {
-            let this: This = rd.obj();
-            let heap: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let heap: This = rd.obj_made()?;
             let kind: u32 = rd.v();
             let index: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -4995,12 +4995,12 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 30) => {
-            let this: This = rd.obj();
-            let heap: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let heap: This = rd.obj_made()?;
             let kind: u32 = rd.v();
             let first: u32 = rd.v();
             let count: u32 = rd.v();
-            let buffer: This = rd.obj();
+            let buffer: This = rd.obj_made()?;
             let offset: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -5009,7 +5009,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 32) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let heaps = rd.bytes_objs(8, &[0]) as *const u8;
             if this.is_null() { return Err("no object".into()); }
@@ -5019,7 +5019,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 35) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let handle: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5029,7 +5029,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 36) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let handle: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5039,7 +5039,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 37) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let value: u32 = rd.v();
             let offset: u32 = rd.v();
@@ -5050,7 +5050,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 38) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let value: u32 = rd.v();
             let offset: u32 = rd.v();
@@ -5061,7 +5061,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 39) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let count: u32 = rd.v();
             let values = rd.bytes().0 as *const u8;
@@ -5073,7 +5073,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 40) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let count: u32 = rd.v();
             let values = rd.bytes().0 as *const u8;
@@ -5085,7 +5085,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 41) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let address: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5095,7 +5095,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 42) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let address: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5105,7 +5105,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 43) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let address: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5115,7 +5115,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 44) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let address: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5125,7 +5125,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 45) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let address: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5135,7 +5135,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 46) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let address: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5145,7 +5145,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 47) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let view = rd.bytes().0 as *const u8;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -5154,7 +5154,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 48) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let start: u32 = rd.v();
             let count: u32 = rd.v();
             let views = rd.bytes().0 as *const u8;
@@ -5165,7 +5165,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 50) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let handles = rd.bytes().0 as *const u8;
             let one_range: i32 = rd.v();
@@ -5177,7 +5177,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 51) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let handle: u64 = rd.v();
             let flags: u32 = rd.v();
             let depth: f32 = rd.v();
@@ -5191,7 +5191,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 52) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let handle: u64 = rd.v();
             let color = rd.bytes().0 as *const u8;
             let count: u32 = rd.v();
@@ -5203,7 +5203,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 56) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let metadata: u32 = rd.v();
             let data = rd.bytes().0 as *const u8;
             let size: u32 = rd.v();
@@ -5214,7 +5214,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 57) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let metadata: u32 = rd.v();
             let data = rd.bytes().0 as *const u8;
             let size: u32 = rd.v();
@@ -5225,7 +5225,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 58) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) = unsafe { std::mem::transmute(super::play::method(this, 58)) };
@@ -5233,12 +5233,12 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 59) => {
-            let this: This = rd.obj();
-            let signature: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let signature: This = rd.obj_made()?;
             let max: u32 = rd.v();
-            let arguments: This = rd.obj();
+            let arguments: This = rd.obj_made()?;
             let offset: u64 = rd.v();
-            let count: This = rd.obj();
+            let count: This = rd.obj_made()?;
             let count_offset: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -5247,7 +5247,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 60) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let dst: u64 = super::play::address(rd.v());
             let src: u64 = super::play::address(rd.v());
             let len: u64 = rd.v();
@@ -5259,7 +5259,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 68) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let min: f32 = rd.v();
             let max: f32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5269,7 +5269,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 69) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let address: u64 = super::play::address(rd.v());
             let value: u32 = rd.v();
             let flush: u32 = rd.v();
@@ -5281,7 +5281,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 70) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let address: u64 = super::play::address(rd.v());
             let value: u64 = rd.v();
             let flush: u32 = rd.v();
@@ -5293,7 +5293,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 71) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let address: u64 = super::play::address(rd.v());
             let comparison: u32 = rd.v();
             let reference: u32 = rd.v();
@@ -5306,7 +5306,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 72) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let address: u64 = super::play::address(rd.v());
             let comparison: u32 = rd.v();
             let reference: u64 = rd.v();
@@ -5318,7 +5318,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 78) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let x: u32 = rd.v();
             let y: u32 = rd.v();
             let z: u32 = rd.v();
@@ -5330,7 +5330,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 83) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let dst = rd.bytes_objs(48, &[0]) as *const u8;
             let x: u32 = rd.v();
             let y: u32 = rd.v();
@@ -5345,9 +5345,9 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 84) => {
-            let this: This = rd.obj();
-            let dst: This = rd.obj();
-            let src: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let dst: This = rd.obj_made()?;
+            let src: This = rd.obj_made()?;
             let flags: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -5356,7 +5356,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 98) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let x: u32 = rd.v();
             let flags: u64 = rd.v();
             let indirect: u64 = rd.v();
@@ -5368,7 +5368,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 124) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let base_rate: u32 = rd.v();
             let combiners = rd.bytes().0 as *const u8;
             if this.is_null() { return Err("no object".into()); }
@@ -5378,8 +5378,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 125) => {
-            let this: This = rd.obj();
-            let image: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let image: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, This) = unsafe { std::mem::transmute(super::play::method(this, 125)) };
@@ -5387,7 +5387,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 126) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let settings: *const u8 = std::ptr::null_mut();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -5396,7 +5396,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 127) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let x: u32 = rd.v();
             let y: u32 = rd.v();
             let z: u32 = rd.v();
@@ -5407,7 +5407,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 129) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let flags: u32 = rd.v();
             let control: u32 = rd.v();
             let address: u64 = rd.v();
@@ -5419,7 +5419,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 130) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let flags: u32 = rd.v();
             let control: u32 = rd.v();
             let address: u64 = rd.v();
@@ -5431,9 +5431,9 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (1, 137) => {
-            let this: This = rd.obj();
-            let allocator: This = rd.obj();
-            let pipeline: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let allocator: This = rd.obj_made()?;
+            let pipeline: This = rd.obj_made()?;
             let flags: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -5444,7 +5444,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (3, 8) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> i32 = unsafe { std::mem::transmute(super::play::method(this, 8)) };
@@ -5454,7 +5454,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (6, 10) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let value: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -5465,7 +5465,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (9, 8) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let sub: u32 = rd.v();
             let read = rd.bytes().0 as *const u8;
             let out = custom::dec_room8(rd) as *mut u8;
@@ -5478,7 +5478,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (9, 9) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let sub: u32 = rd.v();
             let written = rd.bytes().0 as *const u8;
             if this.is_null() { return Err("no object".into()); }
@@ -5488,7 +5488,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (4, 10) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let lists = rd.bytes_objs(8, &[0]) as *const u8;
             if this.is_null() { return Err("no object".into()); }
@@ -5498,7 +5498,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (4, 11) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let metadata: u32 = rd.v();
             let data = rd.bytes().0 as *const u8;
             let size: u32 = rd.v();
@@ -5509,7 +5509,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (4, 12) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let metadata: u32 = rd.v();
             let data = rd.bytes().0 as *const u8;
             let size: u32 = rd.v();
@@ -5520,7 +5520,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (4, 13) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) = unsafe { std::mem::transmute(super::play::method(this, 13)) };
@@ -5528,8 +5528,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (4, 14) => {
-            let this: This = rd.obj();
-            let fence: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let fence: This = rd.obj_made()?;
             let value: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -5540,8 +5540,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (4, 15) => {
-            let this: This = rd.obj();
-            let fence: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let fence: This = rd.obj_made()?;
             let value: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -5552,7 +5552,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (4, 21) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> i32 = unsafe { std::mem::transmute(super::play::method(this, 21)) };
@@ -5562,7 +5562,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (4, 22) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> i32 = unsafe { std::mem::transmute(super::play::method(this, 22)) };
@@ -5572,7 +5572,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (4, 30) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let planes: u32 = rd.v();
             let plane_parameters = custom::dec_planes(rd) as *const u8;
             let parameters: *const u8 = std::ptr::null_mut();
@@ -5586,8 +5586,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (4, 32) => {
-            let this: This = rd.obj();
-            let fence: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let fence: This = rd.obj_made()?;
             let value: u64 = rd.v();
             let bottom: *const u8 = std::ptr::null_mut();
             let top: *const u8 = std::ptr::null_mut();
@@ -5600,7 +5600,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (4, 33) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let lists = rd.bytes_objs(8, &[0]) as *const u8;
             let token: u64 = rd.v();
@@ -5612,7 +5612,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 9) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> i32 = unsafe { std::mem::transmute(super::play::method(this, 9)) };
@@ -5622,9 +5622,9 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 10) => {
-            let this: This = rd.obj();
-            let allocator: This = rd.obj();
-            let pipeline: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let allocator: This = rd.obj_made()?;
+            let pipeline: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, This, This) -> i32 = unsafe { std::mem::transmute(super::play::method(this, 10)) };
@@ -5634,7 +5634,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 12) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let a: u32 = rd.v();
             let b: u32 = rd.v();
             let c: u32 = rd.v();
@@ -5646,7 +5646,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 13) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let a: u32 = rd.v();
             let b: u32 = rd.v();
             let c: u32 = rd.v();
@@ -5659,7 +5659,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 14) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let x: u32 = rd.v();
             let y: u32 = rd.v();
             let z: u32 = rd.v();
@@ -5670,10 +5670,10 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 15) => {
-            let this: This = rd.obj();
-            let dst: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let dst: This = rd.obj_made()?;
             let dst_offset: u64 = rd.v();
-            let src: This = rd.obj();
+            let src: This = rd.obj_made()?;
             let src_offset: u64 = rd.v();
             let len: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5683,7 +5683,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 16) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let dst = rd.bytes_objs(48, &[0]) as *const u8;
             let x: u32 = rd.v();
             let y: u32 = rd.v();
@@ -5697,9 +5697,9 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 17) => {
-            let this: This = rd.obj();
-            let dst: This = rd.obj();
-            let src: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let dst: This = rd.obj_made()?;
+            let src: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, This, This) = unsafe { std::mem::transmute(super::play::method(this, 17)) };
@@ -5707,10 +5707,10 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 19) => {
-            let this: This = rd.obj();
-            let dst: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let dst: This = rd.obj_made()?;
             let dst_sub: u32 = rd.v();
-            let src: This = rd.obj();
+            let src: This = rd.obj_made()?;
             let src_sub: u32 = rd.v();
             let format: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5720,7 +5720,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 20) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let t: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -5729,7 +5729,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 21) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let viewports = rd.bytes().0 as *const u8;
             if this.is_null() { return Err("no object".into()); }
@@ -5739,7 +5739,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 22) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let rects = rd.bytes().0 as *const u8;
             if this.is_null() { return Err("no object".into()); }
@@ -5749,7 +5749,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 23) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let factor = rd.bytes().0 as *const u8;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -5758,7 +5758,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 24) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let reference: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -5767,8 +5767,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 25) => {
-            let this: This = rd.obj();
-            let pipeline: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let pipeline: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, This) = unsafe { std::mem::transmute(super::play::method(this, 25)) };
@@ -5776,7 +5776,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 26) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let barriers = custom::dec_barriers(rd) as *const u8;
             if this.is_null() { return Err("no object".into()); }
@@ -5788,8 +5788,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 28) => {
-            let this: This = rd.obj();
-            let heap: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let heap: This = rd.obj_made()?;
             let kind: u32 = rd.v();
             let index: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5799,8 +5799,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 29) => {
-            let this: This = rd.obj();
-            let heap: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let heap: This = rd.obj_made()?;
             let kind: u32 = rd.v();
             let index: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5810,12 +5810,12 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 30) => {
-            let this: This = rd.obj();
-            let heap: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let heap: This = rd.obj_made()?;
             let kind: u32 = rd.v();
             let first: u32 = rd.v();
             let count: u32 = rd.v();
-            let buffer: This = rd.obj();
+            let buffer: This = rd.obj_made()?;
             let offset: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -5824,7 +5824,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 32) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let heaps = rd.bytes_objs(8, &[0]) as *const u8;
             if this.is_null() { return Err("no object".into()); }
@@ -5834,7 +5834,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 35) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let handle: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5844,7 +5844,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 36) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let handle: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5854,7 +5854,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 37) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let value: u32 = rd.v();
             let offset: u32 = rd.v();
@@ -5865,7 +5865,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 38) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let value: u32 = rd.v();
             let offset: u32 = rd.v();
@@ -5876,7 +5876,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 39) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let count: u32 = rd.v();
             let values = rd.bytes().0 as *const u8;
@@ -5888,7 +5888,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 40) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let count: u32 = rd.v();
             let values = rd.bytes().0 as *const u8;
@@ -5900,7 +5900,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 41) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let address: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5910,7 +5910,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 42) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let address: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5920,7 +5920,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 43) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let address: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5930,7 +5930,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 44) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let address: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5940,7 +5940,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 45) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let address: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5950,7 +5950,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 46) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
             let address: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -5960,7 +5960,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 47) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let view = rd.bytes().0 as *const u8;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -5969,7 +5969,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 48) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let start: u32 = rd.v();
             let count: u32 = rd.v();
             let views = rd.bytes().0 as *const u8;
@@ -5980,7 +5980,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 50) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let handles = rd.bytes().0 as *const u8;
             let one_range: i32 = rd.v();
@@ -5992,7 +5992,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 51) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let handle: u64 = rd.v();
             let flags: u32 = rd.v();
             let depth: f32 = rd.v();
@@ -6006,7 +6006,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 52) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let handle: u64 = rd.v();
             let color = rd.bytes().0 as *const u8;
             let count: u32 = rd.v();
@@ -6018,7 +6018,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 56) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let metadata: u32 = rd.v();
             let data = rd.bytes().0 as *const u8;
             let size: u32 = rd.v();
@@ -6029,7 +6029,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 57) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let metadata: u32 = rd.v();
             let data = rd.bytes().0 as *const u8;
             let size: u32 = rd.v();
@@ -6040,7 +6040,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 58) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) = unsafe { std::mem::transmute(super::play::method(this, 58)) };
@@ -6048,12 +6048,12 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 61) => {
-            let this: This = rd.obj();
-            let signature: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let signature: This = rd.obj_made()?;
             let max: u32 = rd.v();
-            let arguments: This = rd.obj();
+            let arguments: This = rd.obj_made()?;
             let offset: u64 = rd.v();
-            let count: This = rd.obj();
+            let count: This = rd.obj_made()?;
             let count_offset: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -6062,7 +6062,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 62) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let dst: u64 = super::play::address(rd.v());
             let src: u64 = super::play::address(rd.v());
             let len: u64 = rd.v();
@@ -6074,7 +6074,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 70) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let min: f32 = rd.v();
             let max: f32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -6084,7 +6084,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 71) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let address: u64 = super::play::address(rd.v());
             let value: u32 = rd.v();
             let flush: u32 = rd.v();
@@ -6096,7 +6096,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 72) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let address: u64 = super::play::address(rd.v());
             let value: u64 = rd.v();
             let flush: u32 = rd.v();
@@ -6108,7 +6108,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 73) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let address: u64 = super::play::address(rd.v());
             let comparison: u32 = rd.v();
             let reference: u32 = rd.v();
@@ -6121,7 +6121,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 74) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let address: u64 = super::play::address(rd.v());
             let comparison: u32 = rd.v();
             let reference: u64 = rd.v();
@@ -6133,7 +6133,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 80) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let x: u32 = rd.v();
             let y: u32 = rd.v();
             let z: u32 = rd.v();
@@ -6145,7 +6145,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 85) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let dst = rd.bytes_objs(48, &[0]) as *const u8;
             let x: u32 = rd.v();
             let y: u32 = rd.v();
@@ -6160,9 +6160,9 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 86) => {
-            let this: This = rd.obj();
-            let dst: This = rd.obj();
-            let src: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let dst: This = rd.obj_made()?;
+            let src: This = rd.obj_made()?;
             let flags: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -6171,7 +6171,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 100) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let x: u32 = rd.v();
             let flags: u64 = rd.v();
             let indirect: u64 = rd.v();
@@ -6183,7 +6183,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 126) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let base_rate: u32 = rd.v();
             let combiners = rd.bytes().0 as *const u8;
             if this.is_null() { return Err("no object".into()); }
@@ -6193,8 +6193,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 127) => {
-            let this: This = rd.obj();
-            let image: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let image: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, This) = unsafe { std::mem::transmute(super::play::method(this, 127)) };
@@ -6202,7 +6202,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 128) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let settings: *const u8 = std::ptr::null_mut();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -6211,7 +6211,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 129) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let x: u32 = rd.v();
             let y: u32 = rd.v();
             let z: u32 = rd.v();
@@ -6222,7 +6222,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 131) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let flags: u32 = rd.v();
             let control: u32 = rd.v();
             let address: u64 = rd.v();
@@ -6234,7 +6234,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 132) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let flags: u32 = rd.v();
             let control: u32 = rd.v();
             let address: u64 = rd.v();
@@ -6246,9 +6246,9 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 139) => {
-            let this: This = rd.obj();
-            let allocator: This = rd.obj();
-            let pipeline: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let allocator: This = rd.obj_made()?;
+            let pipeline: This = rd.obj_made()?;
             let flags: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -6259,7 +6259,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 59) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let opcode: u8 = rd.v();
             let data = rd.bytes().0 as *const u8;
             let size: u32 = rd.v();
@@ -6270,7 +6270,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 142) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let mask: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -6279,7 +6279,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 146) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let groups = custom::dec_groups(rd) as *const u8;
             if this.is_null() { return Err("no object".into()); }
@@ -6289,7 +6289,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (2, 148) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let size: u32 = rd.v();
             let alignment: u32 = rd.v();
             if this.is_null() { return Err("no object".into()); }
@@ -6302,7 +6302,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (5, 10) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let lists = rd.bytes_objs(8, &[0]) as *const u8;
             if this.is_null() { return Err("no object".into()); }
@@ -6312,7 +6312,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (5, 11) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let metadata: u32 = rd.v();
             let data = rd.bytes().0 as *const u8;
             let size: u32 = rd.v();
@@ -6323,7 +6323,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (5, 12) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let metadata: u32 = rd.v();
             let data = rd.bytes().0 as *const u8;
             let size: u32 = rd.v();
@@ -6334,7 +6334,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (5, 13) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) = unsafe { std::mem::transmute(super::play::method(this, 13)) };
@@ -6342,8 +6342,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (5, 16) => {
-            let this: This = rd.obj();
-            let fence: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let fence: This = rd.obj_made()?;
             let value: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -6354,8 +6354,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (5, 17) => {
-            let this: This = rd.obj();
-            let fence: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let fence: This = rd.obj_made()?;
             let value: u64 = rd.v();
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
@@ -6366,7 +6366,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (5, 23) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> i32 = unsafe { std::mem::transmute(super::play::method(this, 23)) };
@@ -6376,7 +6376,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (5, 24) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This) -> i32 = unsafe { std::mem::transmute(super::play::method(this, 24)) };
@@ -6386,7 +6386,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (5, 32) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let planes: u32 = rd.v();
             let plane_parameters = custom::dec_planes(rd) as *const u8;
             let parameters: *const u8 = std::ptr::null_mut();
@@ -6400,8 +6400,8 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (5, 34) => {
-            let this: This = rd.obj();
-            let fence: This = rd.obj();
+            let this: This = rd.obj_made()?;
+            let fence: This = rd.obj_made()?;
             let value: u64 = rd.v();
             let bottom: *const u8 = std::ptr::null_mut();
             let top: *const u8 = std::ptr::null_mut();
@@ -6414,7 +6414,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (5, 35) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let count: u32 = rd.v();
             let lists = rd.bytes_objs(8, &[0]) as *const u8;
             let token: u64 = rd.v();
@@ -6426,7 +6426,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             Ok(())
         }
         (5, 14) => {
-            let this: This = rd.obj();
+            let this: This = rd.obj_made()?;
             let opcode: u8 = rd.v();
             let data = rd.bytes().0 as *const u8;
             let size: u32 = rd.v();
