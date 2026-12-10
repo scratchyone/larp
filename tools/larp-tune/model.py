@@ -42,10 +42,16 @@ def load_pack(pack):
     return progs, refs
 
 
+SAME = collections.Counter()
+
+
 def load_results(dirs):
-    """(program, variant) -> list of per-frame ratios to the reference; plus mismatches."""
+    """(program, variant) -> list of per-frame ratios to the reference; plus mismatches.
+    SAME counts, per (program, variant), the distinct (frame, command) runs whose written
+    bytes were identical to the reference's."""
     runs = collections.defaultdict(lambda: collections.defaultdict(list))
     bad = collections.Counter()
+    same = collections.defaultdict(set)
     for d in dirs or []:
         path = d if d.endswith(".jsonl") else os.path.join(d, "results.jsonl")
         for l in open(path):
@@ -56,6 +62,8 @@ def load_results(dirs):
             runs[key][r["variant"]].append(r["ns"])
             if r["variant"] != "ref" and r.get("same_as_ref") is False:
                 bad[(r["program"], r["variant"])] += 1
+            if r["variant"] != "ref" and r.get("same_as_ref") is True and not r.get("warm"):
+                same[(r["program"], r["variant"])].add((r.get("frame"), tuple(r.get("cmd", []))))
     ratios = collections.defaultdict(list)
     for (prog, _, _), by in runs.items():
         if "ref" not in by or len(by["ref"]) < 3:
@@ -64,6 +72,8 @@ def load_results(dirs):
         for v, ns in by.items():
             if v != "ref" and len(ns) >= 3 and ref > 0:
                 ratios[(prog, v)].append(math.log(statistics.median(ns) / ref))
+    SAME.clear()
+    SAME.update({k: len(v) for k, v in same.items()})
     return {k: statistics.median(v) for k, v in ratios.items()}, bad
 
 
@@ -125,11 +135,19 @@ class Ensemble:
         return P.mean(0), P.std(0)
 
 
-def allowed(r, keep_only):
+def allowed(r, keep_only, real_frames=0):
+    """keep_only: may the game use it. Proven (the default ship bar), or with real_frames > 0
+    also Tested variants that the lane saw write bytes identical to the reference's on at
+    least that many distinct real (frame, command) runs and never differ (Captain's second
+    keep path, 2026-12-10). Never a variant that touches the invariant slice."""
     if r["ref"]:
         return False
     if keep_only:
-        return r["tier"] in KEEP_TIERS and r["invariant_slice"] in KEEP_SLICES
+        if r["invariant_slice"] not in KEEP_SLICES:
+            return False
+        if r["tier"] in KEEP_TIERS:
+            return True
+        return real_frames > 0 and r["tier"] == "Tested" and SAME[(r["program"], r["id"])] >= real_frames
     return r["tier"] != "Failed"
 
 
@@ -225,10 +243,11 @@ def cmd_best(a):
     out = {}
     for (p, v), r in y.items():
         rec = progs.get(p, {}).get(v)
-        if not rec or not allowed(rec, True) or bad[(p, v)]:
+        if not rec or not allowed(rec, True, a.real_frames) or bad[(p, v)]:
             continue
         if r < math.log(1 - a.min_gain) and (p not in out or r < out[p]["log_ratio"]):
-            out[p] = {"variant": v, "knobs": rec["knobs"], "log_ratio": r, "tier": rec["tier"]}
+            path = "proven" if rec["tier"] in KEEP_TIERS else f"real-frame ({SAME[(p, v)]} identical runs)"
+            out[p] = {"variant": v, "knobs": rec["knobs"], "log_ratio": r, "tier": rec["tier"], "keep_path": path}
     json.dump(out, open(a.out, "w"), indent=1)
     with open(os.path.splitext(a.out)[0] + ".table", "w") as t:
         t.write("# larp-tune: this machine's proven winners (LARP_TUNE_TABLE)\n")
@@ -311,6 +330,8 @@ def main():
             s.add_argument("--keep-only", action="store_true")
         if name == "best":
             s.add_argument("--min-gain", type=float, default=0.02)
+            s.add_argument("--real-frames", type=int, default=0,
+                           help="also keep Tested variants bit-identical on this many real runs (0: Proven only)")
     s = sp.add_parser("mutate")
     s.add_argument("--pack", required=True)
     s.add_argument("--results", nargs="*", default=[])
