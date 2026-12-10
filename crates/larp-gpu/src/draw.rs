@@ -450,6 +450,9 @@ pub(crate) struct State {
     /// ([`State::note_views`]).
     #[cfg(feature = "diagnostics")]
     views: Views,
+    /// `LARP_OPT_PASS_FUSION`: the render graph of the host list's
+    /// dispatches and the barriers it owes (`crate::render_graph`).
+    graph: crate::render_graph::Graph<crate::barriers::Global>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -3638,9 +3641,126 @@ impl State {
     /// checked for `untouched()` or closed.
     pub(crate) fn flush_kept(&mut self, list: &HostList) {
         self.flush_batch(list, Why::Close);
+        if crate::perf_flags::opt_pass_fusion() {
+            self.settle_owed(list);
+            crate::render_graph::publish(&mut self.graph.stats);
+        }
         if self.kept_list == list.id() && !self.kept_unk.is_empty() {
             list.keep_batch(&mut self.kept_unk);
         }
+    }
+
+    /// `LARP_OPT_PASS_FUSION`: a command the render graph does not track
+    /// follows on `list`: the barriers it owes are recorded first, and the
+    /// work since its last ordering is unknown to it from here.
+    pub(crate) fn settle_owed(&mut self, list: &HostList) {
+        if !crate::perf_flags::opt_pass_fusion() {
+            return;
+        }
+        if let Some(owed) = self.graph.settle() {
+            self.flush_batch(list);
+            crate::barriers::record_owed(list, &owed);
+        }
+        self.graph.unseen();
+    }
+
+    /// `LARP_OPT_PASS_FUSION`: a title barrier call on `list`, as
+    /// `crate::barriers::title_groups` tells the render graph of it; the
+    /// barriers to record now.
+    pub(crate) fn owe(&mut self, list: &HostList, owe: crate::barriers::Owe<'_>) -> Option<Vec<crate::barriers::Global>> {
+        use crate::barriers::Owe;
+        match owe {
+            Owe::Offer(globals, order) => self.graph.defer(list.id(), globals, order),
+            Owe::Settle => self.graph.settle(),
+            Owe::Recorded(order, unseen) => {
+                self.graph.recorded(order);
+                if unseen {
+                    self.graph.unseen();
+                }
+                None
+            }
+        }
+    }
+
+    /// `LARP_OPT_PASS_FUSION`: what a dispatch of compute pipeline `p` with
+    /// the root arguments set now reads and writes of title memory, for the
+    /// render graph (`crate::render_graph::Access`). The views its tables
+    /// name and its root views, as the title's records have them now; a
+    /// view's span is the memory of its buffer range or of its whole
+    /// texture. Unknown (a hazard with everything) wherever a stage reaches
+    /// memory those do not name: reads of title memory by address, stores
+    /// through addresses, tables read through lists, views picked by a root
+    /// constant or from the heap, structures, a view that does not resolve,
+    /// stores with no unordered-access view to make them through.
+    fn dispatch_access(&self, p: &HostPipeline) -> crate::render_graph::Access {
+        use crate::render_graph::Access;
+        let roots = &self.compute;
+        let mut a = Access::default();
+        for stage in &p.stages {
+            let t = stage.translated();
+            let plan = &stage.plan;
+            if t.stores_by_address
+                || plan.memory
+                || plan.lists
+                || plan.structures
+                || stage.walks_listed
+                || stage.heap_structures
+                || plan.tables.iter().any(|tp| !tp.indexed.is_empty())
+            {
+                return Access::unknown();
+            }
+            let writes = t.stores || t.stores_images;
+            let mut unordered = 0;
+            for u in &t.used {
+                match (u.root, u.kind) {
+                    (_, ResourceType::Sampler)
+                    | (RootType::Constants | RootType::ImmediateSampler | RootType::SamplerHeap, _) => {}
+                    // The root views, below.
+                    (RootType::Descriptor, ResourceType::Srv | ResourceType::Uav | ResourceType::Cbv) => {
+                        let rooted = |views: &[(u8, u32)]| views.iter().any(|v| v.0 == u.slot);
+                        if !(rooted(&stage.root_cbvs) || rooted(&stage.root_srvs) || rooted(&stage.root_uavs)) {
+                            return Access::unknown();
+                        }
+                    }
+                    (RootType::Table, kind @ (ResourceType::Srv | ResourceType::Uav | ResourceType::Cbv)) => {
+                        let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                            return Access::unknown();
+                        };
+                        let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                            return Access::unknown();
+                        };
+                        let uav = kind == ResourceType::Uav;
+                        unordered += usize::from(uav);
+                        if !view_spans(&view, uav && writes, &mut a) {
+                            return Access::unknown();
+                        }
+                    }
+                    _ => return Access::unknown(),
+                }
+            }
+            let views = stage.root_cbvs.iter().chain(&stage.root_srvs).map(|v| (v.0, false));
+            for (slot, uav) in views.chain(stage.root_uavs.iter().map(|v| (v.0, true))) {
+                if slot >= larp_shader::emit::sites::SLOT_RTAS {
+                    return Access::unknown();
+                }
+                let Some(&Root::View(address, size)) = roots.get(usize::from(slot)) else {
+                    return Access::unknown();
+                };
+                // No size stored by the setter: all memory from the address.
+                let len = if size == 0 { u64::MAX - address } else { size };
+                a.read(address, len);
+                if uav {
+                    unordered += 1;
+                    if writes {
+                        a.write(address, len);
+                    }
+                }
+            }
+            if writes && unordered == 0 {
+                return Access::unknown();
+            }
+        }
+        a
     }
 
     /// Keeps `unk` for the list, once; whether this was the first time.
@@ -3706,6 +3826,7 @@ impl State {
             quad_unused,
             #[cfg(feature = "diagnostics")]
             views,
+            graph,
             host_pipeline,
             host_roots,
             sent,
@@ -3781,6 +3902,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         views.reuse();
+        graph.reset();
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
@@ -6043,9 +6165,25 @@ impl State {
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let fusion = crate::perf_flags::opt_pass_fusion();
+        if fusion {
+            let access = self.dispatch_access(p);
+            let stage = p.stages.first();
+            let grid = crate::render_graph::Grid {
+                groups: [x, y, z],
+                threads: stage.and_then(|s| s.translated().threads).unwrap_or_default(),
+                pointwise: *p.pointwise.get_or_init(|| {
+                    stage.is_some_and(|s| crate::render_graph::fusion::container_pointwise(s.shader.container()))
+                }),
+            };
+            if let Some(owed) = self.graph.dispatch(list.id(), &access, Some(grid)) {
+                self.flush_batch(list);
+                crate::barriers::record_owed(list, &owed);
+            }
+        }
         let split_large = matches!(p.group_base, Some(_) if x > crate::indirect::PART);
         let rays = crate::ser::rays(p, [x, y, z], split_large);
-        let can_batch = rays.is_none() && batching() && !split_large && !list.queries().open();
+        let can_batch = rays.is_none() && batching() && !fusion && !split_large && !list.queries().open();
         if can_batch {
             if self.sent.held_kind().is_some_and(|k| k != crate::host::BatchKind::Dispatch) {
                 self.flush_batch(list, Why::Kind);
@@ -12163,5 +12301,47 @@ mod command_bench {
             let (best, median, fp, calls) = measure(&w, threads, 0, 15, reps);
             println!("BENCH dispatches threads={threads}: {best:.1} ns/dispatch best, {median:.1} median; stream {fp:016x}, {calls} host calls");
         }
+    }
+}
+
+/// `LARP_OPT_PASS_FUSION`: the title memory `view` reads, into `a` (and
+/// writes, with `write`): a buffer view's range (and its counter's buffer),
+/// a texture's whole memory, a constant view's bytes. Whether the view's
+/// memory is known.
+fn view_spans(view: &View, write: bool, a: &mut crate::render_graph::Access) -> bool {
+    let mut add = |span: Option<(u64, u64)>| match span {
+        Some((at, len)) => {
+            a.read(at, len.max(1));
+            if write {
+                a.write(at, len.max(1));
+            }
+            true
+        }
+        None => false,
+    };
+    let resource = |r: usize| {
+        let r = r as This;
+        crate::resource::buffer_bytes(r)
+            .map(|(at, len)| (at as u64, len))
+            .or_else(|| crate::resource::texture_span(r))
+    };
+    if let Some(range) = crate::descriptor::host::buffer_range(view) {
+        if !add(Some(range)) {
+            return false;
+        }
+        return match view {
+            View::Unordered(_, counter, _) if *counter != 0 => add(resource(*counter)),
+            _ => true,
+        };
+    }
+    match view {
+        View::Constant(at, size) => add(Some((*at, u64::from(*size)))),
+        View::Shader(r, _) => add(resource(*r)),
+        View::Unordered(r, counter, _) => add(resource(*r)) && (*counter == 0 || add(resource(*counter))),
+        View::Placed(_, desc, view) => {
+            let at = u64::from(view[10]) | u64::from(view[11]) << 32;
+            add(crate::resource::placed_bytes(desc).map(|len| (at, len)))
+        }
+        View::Sampler(_) | View::ConsoleSampler(_) => true,
     }
 }

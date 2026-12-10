@@ -365,20 +365,35 @@ fn split_cut(list: &mut List, cut: crate::asyncsplit::Cut) {
 }
 
 /// Flushes any buffered `ExecuteIndirect` draw/dispatch batch on `this` before
-/// recording a non-draw command into its host list.
+/// recording a non-draw command into its host list, and the barriers the
+/// render graph owes (`LARP_OPT_PASS_FUSION`).
 #[inline]
 fn flush_pending(this: This, why: crate::draw::Why) {
-    with_state(this, |host, state| state.flush_batch(host, why));
+    with_state(this, |host, state| {
+        state.flush_batch(host, why);
+        state.settle_owed(host);
+    });
 }
 
 /// Flushes any buffered draw/dispatch batch and invalidates cached VRS rate
-/// image tracking before a barrier, copy, or resolve.
+/// image tracking before a barrier, copy, or resolve, and records the
+/// barriers the render graph owes (`LARP_OPT_PASS_FUSION`).
 #[inline]
 fn flush_pending_barrier(this: This, why: crate::draw::Why) {
     with_state(this, |host, state| {
         state.flush_batch(host, why);
         state.invalidate_vrs_image();
+        state.settle_owed(host);
     });
+}
+
+/// `LARP_OPT_PASS_FUSION`: a command of the title's the render graph does
+/// not track follows on `this`: the barriers it owes are recorded first.
+#[inline]
+fn settle(this: This) {
+    if crate::perf_flags::opt_pass_fusion() {
+        with_state(this, |host, state| state.settle_owed(host));
+    }
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -2335,6 +2350,7 @@ extern "system" fn resolve_queries(
 ) {
     split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
+    settle(this);
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
@@ -2723,6 +2739,7 @@ mod state {
         super::count_draw();
         with_state(this, |list, s| {
             if !list.is_compute() {
+                s.settle_owed(list);
                 s.draw(list, vertices, instances, first, first_instance)
             }
         });
@@ -2751,6 +2768,7 @@ mod state {
         }
         with_state(this, |list, s| {
             if !list.is_compute() {
+                s.settle_owed(list);
                 s.dispatch_mesh(list, x);
             }
         });
@@ -2775,6 +2793,7 @@ mod state {
         }
         with_state(this, |list, s| {
             if !list.is_compute() {
+                s.settle_owed(list);
                 s.dispatch_mesh(list, x);
             }
         });
@@ -2792,6 +2811,7 @@ mod state {
         super::count_draw();
         with_state(this, |list, s| {
             if !list.is_compute() {
+                s.settle_owed(list);
                 s.draw_indexed(list, indices, instances, first, base, first_instance)
             }
         });
@@ -2826,6 +2846,7 @@ extern "system" fn execute_indirect(
     split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
+    settle(this);
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
@@ -2989,6 +3010,7 @@ impl ValueWait {
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Option<u32>) {
     let _zone = larp_tracy::zone_fine!("list: wait for a memory value");
+    settle(this);
     let wait = ValueWait {
         address,
         comparison,
@@ -3047,6 +3069,7 @@ extern "system" fn wait_value64(
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
+    let fusion = crate::perf_flags::opt_pass_fusion();
     if count > 0 && crate::asyncsplit::on() {
         split_at(this, crate::asyncsplit::Op::Barrier(crate::barriers::split_class(count, groups)));
     }
@@ -3061,7 +3084,14 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
-        let _orders = crate::barriers::title_groups(list, count, groups);
+        let _orders = if fusion {
+            // SAFETY: the title passes one of our lists.
+            let state = unsafe { &(*this.cast::<List>()).state };
+            let mut owe = |o: crate::barriers::Owe<'_>| state.lock().unwrap_or_else(|e| e.into_inner()).owe(list, o);
+            crate::barriers::title_groups(list, count, groups, Some(&mut owe))
+        } else {
+            crate::barriers::title_groups(list, count, groups, None)
+        };
         #[cfg(feature = "diagnostics")]
         if _orders {
             crate::barriers::title_ordered_indirect(list);
@@ -3083,12 +3113,14 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
     split_at(this, crate::asyncsplit::Op::Other);
+    settle(this);
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
     split_at(this, crate::asyncsplit::Op::Other);
+    settle(this);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
