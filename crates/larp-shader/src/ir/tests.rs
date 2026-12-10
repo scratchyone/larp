@@ -575,3 +575,23 @@ fn webs_that_do_not_all_get_a_pair_keep_none() {
     // (53 even codes named, and each web's six sites alone)
     assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
 }
+
+/// `v_swap_b32 v5, v5` writes v5 once (a second write of it made the value defined after its
+/// use), and what reads v5 after it reads that write.
+#[test]
+fn a_swap_of_a_register_with_itself_writes_it_once() {
+    let p = built_on(
+        &[
+            0x7E0A_0281, // v_mov_b32 v5, 1
+            0x7E0A_CB05, // v_swap_b32 v5, v5
+            0x7E00_0305, // v_mov_b32 v0, v5
+        ],
+        false,
+        true,
+    );
+    let swap = instructions(&p, "v_swap_b32");
+    assert_eq!(swap.len(), 1);
+    assert_eq!(regs(&swap[0].writes), [Reg::V(5)]);
+    let read = instructions(&p, "v_mov_b32")[1].read(Reg::V(5));
+    assert_eq!(read, Some(swap[0].writes[0].1));
+}

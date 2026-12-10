@@ -19182,6 +19182,13 @@ mod int_image_load_tests {
         assert_eq!(dxil, emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]));
     }
 
+    #[test]
+    fn a_swap_of_a_register_with_itself_lowers() {
+        // `v_swap_b32 v5, v5` after the load, then v0 = v5, which is stored
+        let swap = vop1(0x065, 5, 256 + 5);
+        lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[swap, vop1(0x001, 0, 256 + 5)]);
+    }
+
     /// A pixel program that reads its four root constants (user data 0 to 3, `s0..s3`) and
     /// writes them to its target, lowered on a host that is NVIDIA's (`nvidia`) or not: the
     /// stage and vendor go through [`super::user_zero_wanted`] as on a real host.
