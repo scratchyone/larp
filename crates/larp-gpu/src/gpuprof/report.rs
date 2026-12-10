@@ -131,8 +131,8 @@ pub(crate) struct Stretch {
     pub(crate) start: u64,
     pub(crate) end: u64,
     /// The title's phase the work was recorded under
-    /// (`crate::cardzones::title_records`): while a capture plays, its open
-    /// PIX events.
+    /// (`crate::cardzones::title_records`); while a capture plays, its open
+    /// PIX events on the list (`crate::cardzones::list_records`).
     pub(crate) scope: Option<&'static str>,
 }
 

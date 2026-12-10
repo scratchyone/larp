@@ -1558,6 +1558,7 @@ extern "system" fn w_list_41(this: This, slot: u32, address: u64) {
     r.p(this);
     r.v(slot);
     r.v(address);
+    super::mem::address_used(address);
     let ret = f(this, slot, address);
     r.finish();
     ret
@@ -1572,6 +1573,7 @@ extern "system" fn w_list_42(this: This, slot: u32, address: u64) {
     r.p(this);
     r.v(slot);
     r.v(address);
+    super::mem::address_used(address);
     let ret = f(this, slot, address);
     r.finish();
     ret
@@ -1586,6 +1588,7 @@ extern "system" fn w_list_43(this: This, slot: u32, address: u64) {
     r.p(this);
     r.v(slot);
     r.v(address);
+    super::mem::address_used(address);
     let ret = f(this, slot, address);
     r.finish();
     ret
@@ -1600,6 +1603,7 @@ extern "system" fn w_list_44(this: This, slot: u32, address: u64) {
     r.p(this);
     r.v(slot);
     r.v(address);
+    super::mem::address_used(address);
     let ret = f(this, slot, address);
     r.finish();
     ret
@@ -1614,6 +1618,7 @@ extern "system" fn w_list_45(this: This, slot: u32, address: u64) {
     r.p(this);
     r.v(slot);
     r.v(address);
+    super::mem::address_used(address);
     let ret = f(this, slot, address);
     r.finish();
     ret
@@ -1628,6 +1633,7 @@ extern "system" fn w_list_46(this: This, slot: u32, address: u64) {
     r.p(this);
     r.v(slot);
     r.v(address);
+    super::mem::address_used(address);
     let ret = f(this, slot, address);
     r.finish();
     ret
@@ -1779,7 +1785,9 @@ extern "system" fn w_list_60(this: This, dst: u64, src: u64, len: u64, flags: u3
     let mut r = Rec::new(1, 60);
     r.p(this);
     r.v(dst);
+    super::mem::address_used(dst);
     r.v(src);
+    super::mem::address_used(src);
     r.v(len);
     r.v(flags);
     let ret = f(this, dst, src, len, flags);
@@ -1809,6 +1817,7 @@ extern "system" fn w_list_69(this: This, address: u64, value: u32, flush: u32, f
     let mut r = Rec::new(1, 69);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(value);
     r.v(flush);
     r.v(flags);
@@ -1825,6 +1834,7 @@ extern "system" fn w_list_70(this: This, address: u64, value: u64, flush: u32, f
     let mut r = Rec::new(1, 70);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(value);
     r.v(flush);
     r.v(flags);
@@ -1841,6 +1851,7 @@ extern "system" fn w_list_71(this: This, address: u64, comparison: u32, referenc
     let mut r = Rec::new(1, 71);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(comparison);
     r.v(reference);
     r.v(mask);
@@ -1858,6 +1869,7 @@ extern "system" fn w_list_72(this: This, address: u64, comparison: u32, referenc
     let mut r = Rec::new(1, 72);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(comparison);
     r.v(reference);
     r.v(flags);
@@ -2656,6 +2668,7 @@ extern "system" fn w_newer_list_41(this: This, slot: u32, address: u64) {
     r.p(this);
     r.v(slot);
     r.v(address);
+    super::mem::address_used(address);
     let ret = f(this, slot, address);
     r.finish();
     ret
@@ -2670,6 +2683,7 @@ extern "system" fn w_newer_list_42(this: This, slot: u32, address: u64) {
     r.p(this);
     r.v(slot);
     r.v(address);
+    super::mem::address_used(address);
     let ret = f(this, slot, address);
     r.finish();
     ret
@@ -2684,6 +2698,7 @@ extern "system" fn w_newer_list_43(this: This, slot: u32, address: u64) {
     r.p(this);
     r.v(slot);
     r.v(address);
+    super::mem::address_used(address);
     let ret = f(this, slot, address);
     r.finish();
     ret
@@ -2698,6 +2713,7 @@ extern "system" fn w_newer_list_44(this: This, slot: u32, address: u64) {
     r.p(this);
     r.v(slot);
     r.v(address);
+    super::mem::address_used(address);
     let ret = f(this, slot, address);
     r.finish();
     ret
@@ -2712,6 +2728,7 @@ extern "system" fn w_newer_list_45(this: This, slot: u32, address: u64) {
     r.p(this);
     r.v(slot);
     r.v(address);
+    super::mem::address_used(address);
     let ret = f(this, slot, address);
     r.finish();
     ret
@@ -2726,6 +2743,7 @@ extern "system" fn w_newer_list_46(this: This, slot: u32, address: u64) {
     r.p(this);
     r.v(slot);
     r.v(address);
+    super::mem::address_used(address);
     let ret = f(this, slot, address);
     r.finish();
     ret
@@ -2877,7 +2895,9 @@ extern "system" fn w_newer_list_62(this: This, dst: u64, src: u64, len: u64, fla
     let mut r = Rec::new(2, 62);
     r.p(this);
     r.v(dst);
+    super::mem::address_used(dst);
     r.v(src);
+    super::mem::address_used(src);
     r.v(len);
     r.v(flags);
     let ret = f(this, dst, src, len, flags);
@@ -2907,6 +2927,7 @@ extern "system" fn w_newer_list_71(this: This, address: u64, value: u32, flush: 
     let mut r = Rec::new(2, 71);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(value);
     r.v(flush);
     r.v(flags);
@@ -2923,6 +2944,7 @@ extern "system" fn w_newer_list_72(this: This, address: u64, value: u64, flush: 
     let mut r = Rec::new(2, 72);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(value);
     r.v(flush);
     r.v(flags);
@@ -2939,6 +2961,7 @@ extern "system" fn w_newer_list_73(this: This, address: u64, comparison: u32, re
     let mut r = Rec::new(2, 73);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(comparison);
     r.v(reference);
     r.v(mask);
@@ -2956,6 +2979,7 @@ extern "system" fn w_newer_list_74(this: This, address: u64, comparison: u32, re
     let mut r = Rec::new(2, 74);
     r.p(this);
     r.v(address);
+    super::mem::address_used(address);
     r.v(comparison);
     r.v(reference);
     r.v(flags);
@@ -5093,7 +5117,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         (1, 41) => {
             let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, u64) = unsafe { std::mem::transmute(super::play::method(this, 41)) };
@@ -5103,7 +5127,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         (1, 42) => {
             let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, u64) = unsafe { std::mem::transmute(super::play::method(this, 42)) };
@@ -5113,7 +5137,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         (1, 43) => {
             let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, u64) = unsafe { std::mem::transmute(super::play::method(this, 43)) };
@@ -5123,7 +5147,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         (1, 44) => {
             let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, u64) = unsafe { std::mem::transmute(super::play::method(this, 44)) };
@@ -5133,7 +5157,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         (1, 45) => {
             let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, u64) = unsafe { std::mem::transmute(super::play::method(this, 45)) };
@@ -5143,7 +5167,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         (1, 46) => {
             let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, u64) = unsafe { std::mem::transmute(super::play::method(this, 46)) };
@@ -5910,7 +5934,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         (2, 41) => {
             let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, u64) = unsafe { std::mem::transmute(super::play::method(this, 41)) };
@@ -5920,7 +5944,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         (2, 42) => {
             let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, u64) = unsafe { std::mem::transmute(super::play::method(this, 42)) };
@@ -5930,7 +5954,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         (2, 43) => {
             let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, u64) = unsafe { std::mem::transmute(super::play::method(this, 43)) };
@@ -5940,7 +5964,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         (2, 44) => {
             let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, u64) = unsafe { std::mem::transmute(super::play::method(this, 44)) };
@@ -5950,7 +5974,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         (2, 45) => {
             let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, u64) = unsafe { std::mem::transmute(super::play::method(this, 45)) };
@@ -5960,7 +5984,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
         (2, 46) => {
             let this: This = rd.obj_made()?;
             let slot: u32 = rd.v();
-            let address: u64 = rd.v();
+            let address: u64 = super::play::address(rd.v());
             if this.is_null() { return Err("no object".into()); }
             // SAFETY: the player's object of the slot's kind; its table's method has this signature.
             let f: extern "system" fn(This, u32, u64) = unsafe { std::mem::transmute(super::play::method(this, 46)) };

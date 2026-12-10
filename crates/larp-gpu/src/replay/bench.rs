@@ -30,6 +30,17 @@ use std::time::Duration;
 /// once the card is done (they land on threads of their own).
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// How long a frame's end waits for its lists' times. The title records a
+/// frame's lists up to a present ahead, so some of a frame's lists are
+/// submitted only in the next: waiting the full patience for them cost
+/// 5 s a frame (cap2rep1). `LARP_REPLAY_TIMING_WAIT_MS`, default 250.
+fn timing_patience() -> Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("LARP_REPLAY_TIMING_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(250)
+    }))
+}
+
 /// The timing and picture writer of one replay.
 pub struct Bench {
     out: PathBuf,
@@ -72,7 +83,7 @@ impl Bench {
     /// its picture.
     pub fn frame_end(&mut self, frame: u64, repeat: u32) -> anyhow::Result<()> {
         if self.timed
-            && let Some(capture) = crate::gpuprof::replay_frame_end(PATIENCE)
+            && let Some(capture) = crate::gpuprof::replay_frame_end(timing_patience())
         {
             if capture.lists_missing != 0 || capture.marks_dropped != 0 {
                 tracing::warn!(
@@ -332,23 +343,24 @@ pub fn finish() -> anyhow::Result<()> {
 }
 
 /// The open PIX events of a title list, outermost first, as the pass a
-/// replayed stretch is under (`crate::cardzones::title_records`): one
+/// replayed stretch is under (`crate::cardzones::list_records`): one
 /// name kept for the process per distinct path.
-pub(crate) fn pass_scope(open: &[String]) -> Option<&'static str> {
-    use std::collections::HashSet;
+pub(crate) fn pass_scope(open: &[String]) -> Option<&'static &'static str> {
+    use std::collections::HashMap;
     use std::sync::Mutex;
-    static NAMES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+    static NAMES: Mutex<Option<HashMap<&'static str, &'static &'static str>>> = Mutex::new(None);
     if open.is_empty() {
         return None;
     }
     let path = open.join("/");
     let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    let names = names.get_or_insert_with(HashSet::new);
+    let names = names.get_or_insert_with(HashMap::new);
     if let Some(&kept) = names.get(path.as_str()) {
         return Some(kept);
     }
-    let kept: &'static str = Box::leak(path.into_boxed_str());
-    names.insert(kept);
+    let name: &'static str = Box::leak(path.into_boxed_str());
+    let kept: &'static &'static str = Box::leak(Box::new(name));
+    names.insert(name, kept);
     Some(kept)
 }
 
@@ -377,8 +389,9 @@ mod tests {
     fn a_pass_is_its_open_events_joined_and_kept_once() {
         assert_eq!(pass_scope(&[]), None);
         let a = pass_scope(&["Frame".into(), "Shadows".into()]).unwrap();
-        assert_eq!(a, "Frame/Shadows");
+        assert_eq!(*a, "Frame/Shadows");
         let b = pass_scope(&["Frame".into(), "Shadows".into()]).unwrap();
-        assert!(std::ptr::eq(a, b), "one name per path: marks tell scopes apart by address");
+        assert!(std::ptr::eq(*a, *b), "one name per path: marks tell scopes apart by address");
+        assert!(std::ptr::eq(a, b));
     }
 }

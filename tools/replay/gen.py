@@ -109,7 +109,7 @@ lst = [
     (L, 38, 'graphics_constant', [O, ('slot', 'u32', 'v'), ('value', 'u32', 'v'), ('offset', 'u32', 'v')], ''),
     (L, 39, 'compute_constants', [O, ('slot', 'u32', 'v'), ('count', 'u32', 'v'), ('values', 'p', 'b:count*4'), ('offset', 'u32', 'v')], ''),
     (L, 40, 'graphics_constants', [O, ('slot', 'u32', 'v'), ('count', 'u32', 'v'), ('values', 'p', 'b:count*4'), ('offset', 'u32', 'v')], ''),
-] + [(L, s, n, [O, ('slot', 'u32', 'v'), ('address', 'u64', 'v')], '') for s, n in
+] + [(L, s, n, [O, ('slot', 'u32', 'v'), ('address', 'u64', 'a')], '') for s, n in
      [(41, 'compute_view'), (42, 'graphics_view'), (43, 'compute_srv'), (44, 'graphics_srv'), (45, 'compute_uav'), (46, 'graphics_uav')]] + [
     (L, 47, 'index_buffer', [O, ('view', 'p', 'b:16')], ''),
     (L, 48, 'vertex_buffers', [O, ('start', 'u32', 'v'), ('count', 'u32', 'v'), ('views', 'p', 'b:count*16')], ''),
@@ -228,6 +228,7 @@ def emit(out):
         for a, b, e in args:
             if e == 'a':
                 w(f'    r.v({a});\n')
+                w(f'    super::mem::address_used({a});\n')
             elif e == 'v':
                 if b in ('p', 'mp', 'This'):
                     w(f'    r.p({a});\n')

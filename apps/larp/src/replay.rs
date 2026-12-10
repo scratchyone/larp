@@ -63,6 +63,10 @@ pub(crate) fn run(
     if repeat_index == 0 {
         std::fs::write(out.join("run.txt"), run_text(dir, frames, repeat))?;
     }
+    match larp_gpu::replay::play::apply_run_settings(dir) {
+        Ok(applied) => tracing::info!(switches = applied.join(" "), "replay: the run's settings"),
+        Err(e) => tracing::warn!(%e, "replay: the run's settings could not be read; this process's own hold"),
+    }
     prepare()?;
     larp_gpu::replay::bench::start(&out, frames, repeat_index)?;
     // `LARP_REPLAY_VERIFY=1`: the seed against the capture's card.pack, and

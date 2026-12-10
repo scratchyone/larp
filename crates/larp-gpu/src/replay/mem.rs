@@ -96,6 +96,26 @@ pub(crate) fn reserved_seen(at: usize, len: usize, watched: bool) {
     state().get_or_insert_default().seen.insert(at, (len, watched));
 }
 
+/// An address a list names for the card to wait on, write or copy (title
+/// semaphores and flags live outside any resource): the reservation it
+/// lies in is tracked from now on.
+pub(crate) fn address_used(address: u64) {
+    if address == 0 {
+        return;
+    }
+    {
+        let s = state();
+        if let Some(s) = s.as_ref()
+            && s.ranges.range(..=address as usize).next_back().is_some_and(|(&a, r)| a + r.len > address as usize)
+        {
+            return;
+        }
+    }
+    if let Some((base, len)) = crate::regions::extent_of(address as usize) {
+        track(base, len, None);
+    }
+}
+
 /// A list's upload block: sent whole with each submission of the list.
 pub(crate) fn upload_block(list: This, at: usize, len: usize) {
     if !super::capturing() {

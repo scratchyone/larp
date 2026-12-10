@@ -237,11 +237,24 @@ pub(crate) fn init() {
         methods::install();
         set_mode(Mode::Capture);
         let mut r = rec::Rec::event(rec::Ev::Meta);
-        let meta = format!(
-            "version=1\nengine={}\nlast={last}\npid={}\n",
+        let mut meta = format!(
+            "version=1\nengine={}\nlast={last}\npid={}\nconsole={}\ncard_budget={}\n",
             env!("CARGO_PKG_VERSION"),
-            std::process::id()
+            std::process::id(),
+            u8::from(crate::console::current() == crate::console::Console::SeriesS),
+            crate::cardmem::asked().unwrap_or(0),
         );
+        // The run's switches (the settings menu's choices are env by now),
+        // so a player runs as the run did unless an arm says otherwise.
+        let mut vars: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| (k.starts_with("LARP_") || k.starts_with("DARNER_")) && !k.starts_with("LARP_REPLAY") && k != "LARP_CAPTURE")
+            .collect();
+        vars.sort();
+        for (k, v) in vars {
+            if !v.contains('\n') {
+                meta.push_str(&format!("env.{k}={v}\n"));
+            }
+        }
         r.raw(meta.as_bytes());
         r.finish();
         // `LARP_REPLAY_ORACLE=<first>:<end>`: the golden oracle of those

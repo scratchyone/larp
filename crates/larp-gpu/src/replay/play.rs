@@ -559,3 +559,38 @@ fn outside_ours(at: u64, len: u64) -> Vec<(u64, u64)> {
     }
     out
 }
+
+/// Before the player runs (and before the device exists): the run's
+/// console, card budget and `LARP_*` switches from the capture's first
+/// record, each switch unless this process already sets it (an arm's own
+/// choice wins). The switches applied, for the log.
+pub fn apply_run_settings(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
+    use std::io::Read;
+    let mut head = vec![0u8; 1 << 20];
+    let n = std::fs::File::open(dir.join("calls.bin"))?.read(&mut head)?;
+    head.truncate(n);
+    anyhow::ensure!(head.len() >= 8 && &head[..8] == rec::MAGIC, "not a replay capture stream");
+    let len = u32::from_le_bytes(head[8..12].try_into()?) as usize;
+    let body = head.get(12..12 + len).ok_or_else(|| anyhow::anyhow!("first record cut short"))?;
+    anyhow::ensure!(body[12] == rec::T_EVENT && u16::from_le_bytes([body[13], body[14]]) == Ev::Meta as u16, "the first record is not the capture's facts");
+    let text = String::from_utf8_lossy(&body[rec::HEADER..]).into_owned();
+    let mut applied = Vec::new();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        match k {
+            "console" => crate::console::set(if v == "1" { crate::console::Console::SeriesS } else { crate::console::Console::SeriesX }),
+            "card_budget" => crate::cardmem::ask(v.parse::<u64>().ok().filter(|&b| b != 0)),
+            _ => {
+                if let Some(var) = k.strip_prefix("env.")
+                    && std::env::var_os(var).is_none()
+                {
+                    // SAFETY: before the player's threads exist (the runner
+                    // calls this first).
+                    unsafe { std::env::set_var(var, v) };
+                    applied.push(format!("{var}={v}"));
+                }
+            }
+        }
+    }
+    Ok(applied)
+}
