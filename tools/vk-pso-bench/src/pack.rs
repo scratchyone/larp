@@ -16,6 +16,8 @@ pub struct Sub {
 pub struct Record {
     pub kind: u8,
     pub subs: Vec<Sub>,
+    /// The record's bytes as the pack holds them, to write a subset pack.
+    pub raw: Vec<u8>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -63,7 +65,7 @@ pub fn read(path: &str) -> Vec<Record> {
                 let data = b.bytes32()?;
                 subs.push(Sub { kind, data });
             }
-            Some(Record { kind, subs })
+            Some(Record { kind, subs, raw: body.clone() })
         };
         match parse() {
             Some(rec) => out.push(rec),
@@ -71,6 +73,16 @@ pub fn read(path: &str) -> Vec<Record> {
         }
     }
     out
+}
+
+/// A pack of the given record bodies, readable by `read` and by `pso-probe`.
+pub fn write(path: &std::path::Path, bodies: &[&[u8]]) -> std::io::Result<()> {
+    let mut out = MAGIC.to_vec();
+    for b in bodies {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+    std::fs::write(path, out)
 }
 
 pub fn hash(parts: &[&[u8]]) -> u64 {

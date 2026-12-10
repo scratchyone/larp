@@ -43,13 +43,14 @@ struct Args {
     stats: bool,
     lto: bool,
     binaries: Option<PathBuf>,
+    per_kind: usize,
 }
 
 static OUT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 fn args() -> Args {
     let a: Vec<String> = std::env::args().collect();
-    let usage = "vk-pso-bench <pack> caps|convert|pipe|shobj|gpl [--out DIR] [--dxil-spirv EXE] [--only compute|graphics|mesh] [--limit N] [--threads N] [--cache FILE] [--stats] [--lto] [--binaries DIR]";
+    let usage = "vk-pso-bench <pack> caps|subset|convert|pipe|shobj|gpl [--out DIR] [--dxil-spirv EXE] [--only compute|graphics|mesh] [--limit N] [--threads N] [--cache FILE] [--stats] [--lto] [--binaries DIR] [--per-kind N]";
     if a.len() < 3 {
         eprintln!("{usage}");
         std::process::exit(2);
@@ -74,6 +75,7 @@ fn args() -> Args {
         stats: a.iter().any(|x| x == "--stats"),
         lto: a.iter().any(|x| x == "--lto"),
         binaries: value("--binaries").map(PathBuf::from),
+        per_kind: value("--per-kind").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
     }
 }
 
@@ -86,6 +88,8 @@ struct Shader {
 
 /// One distinct pipeline of the pack, decoded.
 struct Pipe {
+    /// Index in the loaded (and `subset`) order.
+    idx: usize,
     kind: u8,
     stages: Vec<(vk::ShaderStageFlags, u64)>,
     blend: Blend,
@@ -129,12 +133,14 @@ fn stage_of(kind: i32) -> Option<vk::ShaderStageFlags> {
     })
 }
 
-fn load(a: &Args) -> (Vec<Pipe>, HashMap<u64, Shader>, usize) {
+fn load(a: &Args) -> (Vec<Pipe>, HashMap<u64, Shader>, usize, Vec<Vec<u8>>) {
     let records = pack::read(&a.pack);
     let total = records.len();
     let mut shaders: HashMap<u64, Shader> = HashMap::new();
     let mut seen = std::collections::HashSet::new();
+    let mut per_kind: HashMap<u8, usize> = HashMap::new();
     let mut pipes = Vec::new();
+    let mut raws = Vec::new();
     for r in records {
         let kind = pack::KINDS.get(r.kind as usize).copied().unwrap_or("?");
         if let Some(o) = &a.only
@@ -154,6 +160,11 @@ fn load(a: &Args) -> (Vec<Pipe>, HashMap<u64, Shader>, usize) {
         if pipes.len() >= a.limit {
             break;
         }
+        let taken = per_kind.entry(r.kind).or_insert(0usize);
+        if *taken >= a.per_kind {
+            continue;
+        }
+        *taken += 1;
         let sub = |k: i32| r.subs.iter().find(|s| s.kind == k).map(|s| s.data.as_slice());
         let mut stages = Vec::new();
         for s in &r.subs {
@@ -191,7 +202,9 @@ fn load(a: &Args) -> (Vec<Pipe>, HashMap<u64, Shader>, usize) {
         let sd = sub(pack::SAMPLE_DESC).unwrap_or(empty);
         let sm = sub(pack::SAMPLE_MASK).unwrap_or(empty);
         let dsf = sub(pack::DS_FORMAT).unwrap_or(empty);
+        raws.push(r.raw.clone());
         pipes.push(Pipe {
+            idx: pipes.len(),
             kind: r.kind,
             vi_key: pack::hash(&[il, &topo.to_le_bytes(), strip, &shader_hash(pack::VS)]),
             pre_key: pack::hash(&[&shader_hash(pack::VS), &shader_hash(pack::AS), &shader_hash(pack::MS), ras, &topo.to_le_bytes()]),
@@ -209,7 +222,7 @@ fn load(a: &Args) -> (Vec<Pipe>, HashMap<u64, Shader>, usize) {
             sample_mask,
         });
     }
-    (pipes, shaders, total)
+    (pipes, shaders, total, raws)
 }
 
 /// Runs `f` over `0..n` on `threads` threads; each item's milliseconds and result, and the wall time.
@@ -1070,7 +1083,17 @@ fn main() {
     let t0 = Instant::now();
     let _ = std::fs::create_dir_all(&a.out);
     let _ = OUT.set(a.out.clone());
-    let (pipes, mut shaders, total) = load(&a);
+    let (pipes, mut shaders, total, raws) = load(&a);
+    if a.mode == "subset" {
+        let path = a.out.join("subset.bin");
+        let bodies: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+        match pack::write(&path, &bodies) {
+            Ok(()) => println!("subset,{} records,{}", bodies.len(), path.display()),
+            Err(e) => println!("error,subset,{e}"),
+        }
+        return;
+    }
+    drop(raws);
     let mut by_stage: BTreeMap<String, usize> = BTreeMap::new();
     for s in shaders.values() {
         *by_stage.entry(format!("{:?}", s.stage)).or_default() += 1;
@@ -1094,6 +1117,15 @@ fn main() {
         k.sort_unstable();
         k
     };
+    if a.mode != "convert" {
+        let mut csv = String::from("i,hash,stage,dxil_bytes,spirv_words\n");
+        for (i, k) in keys.iter().enumerate() {
+            let sh = &shaders[k];
+            let words = read_spv(&spv_path(&a, *k)).map_or(0, |w| w.len());
+            csv += &format!("{i},{k:016x},{},{},{words}\n", sh.stage.as_raw(), sh.dxil.len());
+        }
+        let _ = std::fs::write(a.out.join("shaders.csv"), csv);
+    }
     if a.mode == "convert" {
         std::fs::create_dir_all(a.out.join("spv")).expect("out dir");
         let (items, wall) = timed(keys.len(), a.threads, |i| convert_one(&a, keys[i], &shaders[&keys[i]].dxil).map(|w| w.len()));
@@ -1138,12 +1170,13 @@ fn main() {
     let graphics_pipes: Vec<&Pipe> = pipes.iter().filter(|p| !p.is_compute()).collect();
     let compute_pipes: Vec<&Pipe> = pipes.iter().filter(|p| p.is_compute()).collect();
     {
-        let mut csv = String::from("list,i,kind,stages,vi,pre,fs,fo\n");
+        let mut csv = String::from("list,i,pack_i,kind,stages,vi,pre,fs,fo\n");
         for (list, v) in [("graphics", &graphics_pipes), ("compute", &compute_pipes)] {
             for (i, p) in v.iter().enumerate() {
                 let stages: Vec<String> = p.stages.iter().map(|(st, h)| format!("{}:{h:016x}", st.as_raw())).collect();
                 csv += &format!(
-                    "{list},{i},{},{},{:016x},{:016x},{:016x},{:016x}\n",
+                    "{list},{i},{},{},{},{:016x},{:016x},{:016x},{:016x}\n",
+                    p.idx,
                     pack::KINDS.get(p.kind as usize).copied().unwrap_or("?"),
                     stages.join(" "),
                     p.vi_key,
@@ -1275,6 +1308,7 @@ fn main() {
                     ls.push(*libs[j].get(&k).ok_or("a library was not made")?);
                 }
                 let empty = Pipe {
+                    idx: p.idx,
                     kind: p.kind,
                     stages: Vec::new(),
                     blend: p.blend.clone(),
