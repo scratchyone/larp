@@ -63,6 +63,8 @@ fn row(i: usize, c: &[u8], dump: Option<&str>, validate: bool) -> String {
             Verdict::Tested { unproven } => unproven.join(";"),
             Verdict::Failed(w) | Verdict::Fallback(w) => w.clone(),
         };
+        let mm = m.rules.iter().filter(|r| r.contains("FMinMaxReference") || r.contains("FMed3Reference")).count();
+        let why = if mm > 0 { format!("[ref-minmax] {why}") } else { why };
         (kind, m.lifted_dxil, why)
     } else {
         match LiftEmit.make(c) {
