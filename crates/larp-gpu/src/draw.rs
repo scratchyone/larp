@@ -12621,6 +12621,21 @@ mod command_bench {
         super::JIT_TEST.with(|j| j.set(None));
     }
 
+    /// Compiled binds in steady state alone (one pipeline a list), for a
+    /// profile of a compiled draw.
+    #[test]
+    #[ignore = "benchmark"]
+    fn command_stream_compiled_steady() {
+        let w = workload(512, 128, 200);
+        let reps = std::env::var("LARP_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        RUN.with(|r| r.set(50));
+        super::JIT_TEST.with(|j| j.set(Some(true)));
+        let (best, median, fp, calls) = measure(&w, 1, 50, 0, reps);
+        println!("BENCH compiled steady: {best:.1} ns/draw best, {median:.1} median; stream {fp:016x}, {calls} host calls");
+        RUN.with(|r| r.set(4));
+        super::JIT_TEST.with(|j| j.set(None));
+    }
+
     /// With `LARP_CMDSTREAM=<dir> LARP_CMDSTREAM_START=0
     /// LARP_CMDSTREAM_FRAMES=3`: a capture of three frames of the workload
     /// (`tools/cmdstream/analyze.py`'s smoke test).
