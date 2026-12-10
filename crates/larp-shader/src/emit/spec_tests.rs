@@ -70,17 +70,18 @@ fn spec_differential() {
     }
     let drop: u64 = std::env::var("SPEC_DROP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let passes = (super::shader_opt() | super::bitcode::opt::ROOT_CBV) & !drop;
-    let (mut programs, mut runs, mut differ, unfinished) = (0, 0usize, 0usize, 0);
+    let (mut programs, mut runs, mut differ, mut unfinished) = (0, 0usize, 0usize, 0usize);
     for (h, raw) in found {
         let Ok(plain) = super::with_shader_opt(passes, || super::translate(raw)) else {
             eprintln!("{h}: does not translate");
             continue;
         };
         let _ = spec::observed();
-        let trial = |passes: u64, kind: u32, s0: u64| -> Option<(Vec<u64>, usize)> {
+        let trial = |passes: u64, kind: u32, s0: u64| -> Option<(Vec<u64>, usize, usize, [u32; 4])> {
             let mut s = s0;
             let plain = super::with_shader_opt(passes, || super::translate(raw)).ok()?;
             let pm = spec::observed()?;
+            let ps = spec::last_stats().map(|x| x.0).unwrap_or_default();
             let mut views: HashMap<(u8, u32), Vec<u8>> = HashMap::new();
             for &(slot, dword) in &plain.table_cbvs {
                 views.entry((slot, dword / 8)).or_insert_with(|| view_bytes(kind, 4096, &mut s));
@@ -89,6 +90,7 @@ fn spec_differential() {
             let (variant, guard) = spec::with_values(values, || super::with_shader_opt(passes, || super::translate(raw)));
             let variant = variant.ok()?;
             let vm = spec::observed()?;
+            let vs = spec::last_stats().map(|x| x.0).unwrap_or_default();
             if variant.table_cbvs.iter().any(|&(slot, dword)| !views.contains_key(&(slot, dword / 8))) {
                 return None;
             }
@@ -102,14 +104,17 @@ fn spec_differential() {
             };
             let (pb, vb) = (place_bytes(&plain.table_cbvs), place_bytes(&variant.table_cbvs));
             let mut bad_seeds = Vec::new();
+            let mut unfinished = 0;
             for seed in 0..seeds {
                 let a = interp::with_cbv_bytes(pb.clone(), || interp::run(&pm, seed, limit));
                 let b = interp::with_cbv_bytes(vb.clone(), || interp::run(&vm, seed, limit));
-                if a.finished && b.finished && a.effects != b.effects {
+                if !a.finished || !b.finished {
+                    unfinished += 1;
+                } else if a.effects != b.effects {
                     bad_seeds.push(seed);
                 }
             }
-            Some((bad_seeds, guard.len()))
+            Some((bad_seeds, guard.len(), unfinished, [ps.insts, vs.insts, ps.peak, vs.peak]))
         };
         if plain.table_cbvs.is_empty() {
             eprintln!("{h}: no table constants read at fixed offsets");
@@ -119,12 +124,14 @@ fn spec_differential() {
         let s0 = blake3::hash(h.as_bytes()).as_bytes()[0] as u64 + 1;
         let (mut bad, mut guards) = (0, 0);
         for kind in 0..3 {
-            let Some((bad_seeds, g)) = trial(passes, kind, s0 + u64::from(kind)) else {
+            let Some((bad_seeds, g, unf, c)) = trial(passes, kind, s0 + u64::from(kind)) else {
                 eprintln!("{h}: kind {kind} not compared");
                 continue;
             };
             runs += seeds as usize;
+            unfinished += unf;
             guards = guards.max(g);
+            eprintln!("COUNTS {h} kind {kind} insts {} -> {} peak {} -> {}", c[0], c[1], c[2], c[3]);
             if bad_seeds.is_empty() {
                 continue;
             }
@@ -137,7 +144,7 @@ fn spec_differential() {
                         continue;
                     }
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| trial(passes & !b, kind, s0 + u64::from(kind))));
-                    if let Ok(Some((bs, _))) = r && bs.is_empty() {
+                    if let Ok(Some((bs, ..))) = r && bs.is_empty() {
                         eprintln!("{h}: kind {kind}: same without pass bit {bit} ({b})");
                     }
                 }
