@@ -71,6 +71,11 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/compiler/analysis.rs"),
+        include_str!("emit/bitcode/compiler/manager.rs"),
+        include_str!("emit/bitcode/compiler/mod.rs"),
+        include_str!("emit/bitcode/compiler/registry.rs"),
+        include_str!("emit/bitcode/compiler/verify.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/bitcode/opt/mesh_pso.rs"),
@@ -124,6 +129,8 @@ pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/bitcode/bfe_tests.rs"),
         include_str!("emit/bitcode/bloat_tests.rs"),
+        include_str!("emit/bitcode/compiler/differential.rs"),
+        include_str!("emit/bitcode/compiler/tests.rs"),
         include_str!("emit/bitcode/cfg_tests.rs"),
         include_str!("emit/bitcode/cut_tests.rs"),
         include_str!("emit/bitcode/hoist_tests.rs"),
@@ -148,6 +155,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_EDGE_FLAGS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_SHADER_PASSES",
 ];
 
 /// Content-addressed BLAKE3 digest of emitted host DXIL stage bytecode.

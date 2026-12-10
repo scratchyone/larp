@@ -231,11 +231,24 @@ pub fn loop_report() -> bool {
 ///   fact learning, `legacy_mul` constant-factor guard narrowing, and
 ///   dominator-tree late sinking).
 ///
+/// `LARP_SHADER_PASSES` then edits that set by name (`+name`, `-name`,
+/// `all`, `module`, `none`; the names are `bitcode::compiler::registry`'s:
+/// `LARP_SHADER_PASSES=-hoist,-cfg`). A word that names no pass is left
+/// out.
+///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| {
+        let bits = parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref());
+        apply_shader_passes(bits, std::env::var("LARP_SHADER_PASSES").ok().as_deref())
+    })
+}
+
+/// `bits` edited by `LARP_SHADER_PASSES`'s value.
+fn apply_shader_passes(bits: u32, spec: Option<&str>) -> u32 {
+    spec.map_or(bits, |spec| bitcode::compiler::registry::apply(bits, spec).0)
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or

@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub(crate) mod compiler;
 pub mod opt;
 mod pairs;
 #[cfg(test)]
@@ -127,6 +128,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[derive(Clone)]
 struct Global {
     name: String,
     ty: Ty,
@@ -280,6 +282,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[derive(Clone)]
 struct Func {
     name: String,
     ty: Ty,
@@ -291,13 +294,14 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[derive(Clone)]
 enum MdDef {
     Str(String),
     Value(Ty, V),
     Node(Vec<Option<Md>>),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: FxHashMap<TypeDef, u32>,

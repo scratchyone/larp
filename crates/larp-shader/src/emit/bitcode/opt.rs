@@ -492,14 +492,7 @@ enum Moved {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
-    /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
-    /// Immediate dominator per block (`usize::MAX` for unreachable blocks).
-    idom: Vec<usize>,
-}
+use super::compiler::analysis::{DefUse, DomTree as Tree};
 
 fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
     if a >= idom.len() || b >= idom.len() || idom[a] == usize::MAX || idom[b] == usize::MAX {
@@ -689,8 +682,14 @@ pub(super) fn effect(f: &Func) -> Effect {
 }
 
 impl Module {
-    /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    /// Runs the clean-up passes named in `passes` ([`ALL`]: every one),
+    /// through the pass pipeline (`compiler::manager::STANDARD`).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        super::compiler::PassManager::new(passes).run(self);
+    }
+
+    /// The pipeline's first step: every pass before the barrier clean-up.
+    pub(super) fn optimise_front(&mut self, passes: u32) {
         let guarded_fuse = passes & GUARDED_FUSE != 0;
         let ms_ps_hot = passes & MS_PS_HOT != 0;
         let cs_hot = passes & CS_HOT != 0;
@@ -938,24 +937,19 @@ impl Module {
                 self.merge(passes);
             }
         }
-        if passes & WAVE_BARRIERS != 0 {
-            if cs_hot {
-                self.eliminate_redundant_tgsm_barriers();
-            }
-            self.merge_adjacent_barriers();
-        }
-        if passes & DEAD != 0 {
-            self.drop_dead();
-        }
-        if mesh_pso_opt {
-            self.narrow_raw_load_masks();
-            self.sink_dominator_tree(guarded_fuse, ms_ps_hot);
-        } else if cs_hot {
-            self.sink_single_branch();
-        }
-        if self.is_mesh_or_pixel && passes & MS_PS_REMAT != 0 && self.remat_cheap_values() {
+    }
+
+    /// [`MS_PS_REMAT`] and the clean-up after it (`compiler::manager`).
+    pub(super) fn remat_and_drop_dead(&mut self) {
+        if self.remat_cheap_values() {
             self.drop_dead_insts();
         }
+    }
+
+    /// [`MESH_PSO_OPT`]'s last passes (`compiler::manager`).
+    pub(super) fn narrow_raw_load_masks_and_sink(&mut self, guarded_fuse: bool, ms_ps_hot: bool) {
+        self.narrow_raw_load_masks();
+        self.sink_dominator_tree(guarded_fuse, ms_ps_hot);
     }
 
     /// Per function: what a call of it does.
@@ -1007,83 +1001,7 @@ impl Module {
     }
 
     fn dominator_tree(&self) -> Tree {
-        let n = self.blocks.len();
-        let succs = |b: usize| successors(self.blocks[b].term);
-        // Reverse postorder, as `write` lays the blocks out.
-        let mut seen = vec![false; n];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            top.1 += 1;
-            match succs(b).get(k) {
-                Some(&s) if !seen[s] => {
-                    seen[s] = true;
-                    stack.push((s, 0));
-                }
-                Some(_) => {}
-                None => {
-                    post.push(b);
-                    stack.pop();
-                }
-            }
-        }
-        post.reverse();
-        let order = post;
-        let mut number = vec![usize::MAX; n];
-        for (k, &b) in order.iter().enumerate() {
-            number[b] = k;
-        }
-        let mut preds = vec![Vec::new(); n];
-        for &b in &order {
-            for &s in succs(b).iter() {
-                preds[s].push(b);
-            }
-        }
-        // Immediate dominators (Cooper, Harvey and Kennedy's iteration).
-        let mut idom = vec![usize::MAX; n];
-        idom[0] = 0;
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &b in &order[1..] {
-                let mut new = usize::MAX;
-                for &p in &preds[b] {
-                    if idom[p] == usize::MAX {
-                        continue;
-                    }
-                    if new == usize::MAX {
-                        new = p;
-                        continue;
-                    }
-                    let (mut x, mut y) = (p, new);
-                    while x != y {
-                        while number[x] > number[y] {
-                            x = idom[x];
-                        }
-                        while number[y] > number[x] {
-                            y = idom[y];
-                        }
-                    }
-                    new = x;
-                }
-                if idom[b] != new {
-                    idom[b] = new;
-                    changed = true;
-                }
-            }
-        }
-        let mut children = vec![Vec::new(); n];
-        for &b in &order[1..] {
-            children[idom[b]].push(b);
-        }
-        Tree {
-            order,
-            children,
-            preds,
-            idom,
-        }
+        Tree::compute(self)
     }
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
@@ -7035,8 +6953,15 @@ impl Module {
     /// they read, transitively; empties unreachable blocks and returns
     /// reachability (leaving function/table cleanup to [`Self::drop_dead`]).
     fn drop_dead_insts(&mut self) -> Vec<bool> {
-        let effects = self.effects();
         let reached = self.reached();
+        self.drop_dead_insts_in(&reached);
+        reached
+    }
+
+    /// [`Self::drop_dead_insts`] with the blocks reached from the entry
+    /// given.
+    fn drop_dead_insts_in(&mut self, reached: &[bool]) {
+        let effects = self.effects();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
@@ -7074,14 +6999,21 @@ impl Module {
                 blk.phis.clear();
             }
         }
-        reached
     }
 
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
-        self.drop_dead_insts();
+    #[cfg(test)]
+    pub(super) fn drop_dead(&mut self) {
+        let reached = self.reached();
+        self.drop_dead_in(&reached);
+    }
+
+    /// [`DEAD`] with the blocks reached from the entry given
+    /// (`compiler::manager`).
+    pub(super) fn drop_dead_in(&mut self, reached: &[bool]) {
+        self.drop_dead_insts_in(reached);
         self.drop_unused_functions();
         self.drop_unused_tables();
     }
@@ -10375,24 +10307,29 @@ impl Module {
     /// 2. Leading barrier before disjoint LDS stores (`B1(9) -> stores(W) -> B2`)
     ///    when every backward path from `B1` reaches entry or another `barrier(>=9)`
     ///    before any LDS load/store/atomic overlapping `W` or any UAV write.
-    fn eliminate_redundant_tgsm_barriers(&mut self) -> bool {
+    #[cfg(test)]
+    pub(super) fn eliminate_redundant_tgsm_barriers(&mut self) -> bool {
+        let cfg = super::compiler::analysis::Cfg::compute(self);
+        self.eliminate_redundant_tgsm_barriers_in(&cfg.preds)
+    }
+
+    /// Whether the module declares `dx.op.barrier`.
+    pub(super) fn has_barrier_function(&self) -> bool {
+        self.funcs.iter().any(|f| f.name == "dx.op.barrier")
+    }
+
+    /// [`Self::eliminate_redundant_tgsm_barriers`] over the blocks'
+    /// predecessors (`Cfg::preds`: a block twice for a branch with both
+    /// targets the same; the backward walk visits each once).
+    pub(super) fn eliminate_redundant_tgsm_barriers_in(&mut self, preds: &[Vec<usize>]) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let has_bar = self.funcs.iter().any(|f| f.name == "dx.op.barrier");
-        if !has_bar {
+        if !self.has_barrier_function() {
             return false;
         }
 
         let n = self.blocks.len();
-        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for b in 0..n {
-            for &s in successors(self.blocks[b].term).iter() {
-                if s < n && !preds[s].contains(&b) {
-                    preds[s].push(b);
-                }
-            }
-        }
 
         let bar_mode = |m: &Self, id: u32| -> Option<u32> {
             let Op::Call(f, ref args) = m.insts[id as usize].op else {
@@ -10614,7 +10551,7 @@ impl Module {
     /// Merges adjacent `dx.op.barrier` calls within a basic block when no
     /// memory operation or non-pure call occurs between them, OR-ing their
     /// barrier mode flags.
-    fn merge_adjacent_barriers(&mut self) -> bool {
+    pub(super) fn merge_adjacent_barriers(&mut self) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -10670,38 +10607,26 @@ impl Module {
     /// single-predecessor successor when every use of the instruction lies inside
     /// that successor. Avoids executing cold-path math (such as `urem _, 4095`
     /// for VA page-fault logging) on the hot branch.
-    fn sink_single_branch(&mut self) -> bool {
+    #[cfg(test)]
+    pub(super) fn sink_single_branch(&mut self) -> bool {
+        if self.blocks.len() < 2 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let edges_in = super::compiler::analysis::Cfg::compute(self).edges_in();
+        let uses = DefUse::compute(self);
+        self.sink_single_branch_in(&tree, &edges_in, &uses)
+    }
+
+    /// [`Self::sink_single_branch`] with the dominator tree, each block's
+    /// incoming edges (the entry's one more) and the def-use chains given
+    /// (`compiler::manager`).
+    pub(super) fn sink_single_branch_in(&mut self, tree: &Tree, pred_count: &[u32], uses: &DefUse) -> bool {
         let n_blocks = self.blocks.len();
         if n_blocks < 2 {
             return false;
         }
         let effects = self.effects_with_lane_id(true, true);
-        let tree = self.dominator_tree();
-        let mut pred_count = vec![0u32; n_blocks];
-        pred_count[0] = 1;
-        for blk in &self.blocks {
-            match blk.term {
-                Some(Term::Br(s)) => pred_count[s] += 1,
-                Some(Term::CondBr(_, t, f)) => {
-                    pred_count[t] += 1;
-                    pred_count[f] += 1;
-                }
-                _ => {}
-            }
-        }
-        let mut total_uses = vec![0u32; self.insts.len()];
-        for blk in &self.blocks {
-            for &id in blk.phis.iter().chain(&blk.body) {
-                for_each_operand(&self.insts[id as usize].op, |v| {
-                    if let V::Inst(u) = v {
-                        total_uses[u as usize] += 1;
-                    }
-                });
-            }
-            if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term {
-                total_uses[c as usize] += 1;
-            }
-        }
         let mut changed = false;
         for &b in &tree.order {
             let Some(Term::CondBr(cond, t, f)) = self.blocks[b].term else {
@@ -10747,8 +10672,8 @@ impl Module {
                 let mut kept: Vec<u32> = Vec::with_capacity(self.blocks[b].body.len());
                 for &id in self.blocks[b].body.iter().rev() {
                     let sinkable = V::Inst(id) != cond
-                        && total_uses[id as usize] > 0
-                        && uses_in_target.get(&id).copied().unwrap_or(0) == total_uses[id as usize]
+                        && uses.use_count(id) > 0
+                        && uses_in_target.get(&id).copied().unwrap_or(0) == uses.use_count(id)
                         && match &self.insts[id as usize].op {
                             Op::Bin(op, _, rhs) => {
                                 if self.int_bits(self.insts[id as usize].ty).is_some()

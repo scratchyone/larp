@@ -1,0 +1,229 @@
+//! The pass pipeline: an ordered list of steps, each switched on by the
+//! registered switches ([`super::registry`]) and the kind of program, run
+//! over one [`AnalysisCache`] so that what one step computes the next one
+//! reads, until a step reports that it changed what the analysis depends
+//! on ([`Preserved`]).
+//!
+//! The steps the clean-up had before this pipeline existed run as they
+//! did, one legacy step each ([`front`], [`mesh_pso_tail`], [`remat`]),
+//! keeping no analysis. The ported steps ([`wave_barriers`], [`dead`],
+//! [`cs_sink`]) take the control-flow graph, the dominator tree and the
+//! def-use chains from the cache and keep the graph, so the graph and the
+//! tree are computed once for all three.
+
+use super::super::Module;
+use super::super::opt::{
+    CS_HOT, DEAD, GUARDED_FUSE, HOIST, MESH_PSO_OPT, MODULE, MS_PS_HOT, MS_PS_REMAT, WAVE_BARRIERS,
+};
+use super::analysis::{AnalysisCache, Preserved, Stats};
+use super::verify::verify_module;
+
+/// What a step did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Outcome {
+    pub changed: bool,
+    /// What it left as it was (when it changed anything).
+    pub kept: Preserved,
+}
+
+impl Outcome {
+    /// A legacy step: whatever it did, it keeps nothing.
+    const LEGACY: Outcome = Outcome {
+        changed: true,
+        kept: Preserved::Nothing,
+    };
+
+    fn kept_cfg(changed: bool) -> Outcome {
+        Outcome {
+            changed,
+            kept: if changed {
+                Preserved::Cfg
+            } else {
+                Preserved::All
+            },
+        }
+    }
+}
+
+/// One step of the pipeline.
+pub(crate) struct Step {
+    pub name: &'static str,
+    /// The switches it answers to (it runs when [`Step::enabled`] says so).
+    pub switches: u32,
+    /// Whether the step runs for this module under these switches.
+    pub enabled: fn(&Module, u32) -> bool,
+    pub run: fn(&mut Module, &mut AnalysisCache, u32) -> Outcome,
+}
+
+/// Every module pass before the barrier clean-up, as the clean-up ran
+/// them (`Module::optimise_front`): the rounds of folding, reuse, facts,
+/// hoisting and control-flow simplification, then the passes that follow
+/// them.
+fn front(m: &mut Module, _: &mut AnalysisCache, passes: u32) -> Outcome {
+    m.optimise_front(passes);
+    Outcome::LEGACY
+}
+
+/// [`WAVE_BARRIERS`]: with [`CS_HOT`], TGSM barriers no LDS access between
+/// them and the next needs are dropped; then adjacent barriers merge.
+/// Only block bodies change.
+fn wave_barriers(m: &mut Module, cache: &mut AnalysisCache, passes: u32) -> Outcome {
+    let mut changed = false;
+    if passes & CS_HOT != 0 && m.has_barrier_function() {
+        let cfg = cache.cfg(m);
+        changed |= m.eliminate_redundant_tgsm_barriers_in(&cfg.preds);
+    }
+    changed |= m.merge_adjacent_barriers();
+    Outcome::kept_cfg(changed)
+}
+
+/// [`DEAD`]: what nothing with an effect reads leaves the module, and
+/// unreached blocks are emptied; the blocks' edges stay.
+fn dead(m: &mut Module, cache: &mut AnalysisCache, _: u32) -> Outcome {
+    let cfg = cache.cfg(m);
+    m.drop_dead_in(&cfg.reached);
+    // Which instructions are left is not tracked: report a change.
+    Outcome::kept_cfg(true)
+}
+
+/// [`MESH_PSO_OPT`]'s last passes: raw load masks narrowed, then values
+/// sunk down the dominator tree to their uses.
+fn mesh_pso_tail(m: &mut Module, _: &mut AnalysisCache, passes: u32) -> Outcome {
+    m.narrow_raw_load_masks_and_sink(passes & GUARDED_FUSE != 0, passes & MS_PS_HOT != 0);
+    Outcome::LEGACY
+}
+
+/// [`CS_HOT`] without [`MESH_PSO_OPT`]: pure values only one side of a
+/// branch reads move into that side.
+fn cs_sink(m: &mut Module, cache: &mut AnalysisCache, _: u32) -> Outcome {
+    if m.blocks.len() < 2 {
+        return Outcome::kept_cfg(false);
+    }
+    let cfg = cache.cfg(m);
+    let dom = cache.dom_tree(m);
+    let uses = cache.def_use(m);
+    Outcome::kept_cfg(m.sink_single_branch_in(&dom, &cfg.edges_in(), &uses))
+}
+
+/// [`MS_PS_REMAT`]: cheap values made again at their uses in mesh and
+/// pixel programs.
+fn remat(m: &mut Module, _: &mut AnalysisCache, _: u32) -> Outcome {
+    m.remat_and_drop_dead();
+    Outcome::LEGACY
+}
+
+/// The clean-up, in order.
+pub(crate) const STANDARD: &[Step] = &[
+    Step {
+        name: "front",
+        switches: MODULE & !WAVE_BARRIERS,
+        enabled: |_, _| true,
+        run: front,
+    },
+    Step {
+        name: "wave-barriers",
+        switches: WAVE_BARRIERS | CS_HOT,
+        enabled: |_, p| p & WAVE_BARRIERS != 0,
+        run: wave_barriers,
+    },
+    Step {
+        name: "dead",
+        switches: DEAD,
+        enabled: |_, p| p & DEAD != 0,
+        run: dead,
+    },
+    Step {
+        name: "mesh-pso-tail",
+        switches: MESH_PSO_OPT | GUARDED_FUSE | MS_PS_HOT | HOIST,
+        enabled: |_, p| p & MESH_PSO_OPT != 0,
+        run: mesh_pso_tail,
+    },
+    Step {
+        name: "cs-sink",
+        switches: CS_HOT,
+        enabled: |_, p| p & MESH_PSO_OPT == 0 && p & CS_HOT != 0,
+        run: cs_sink,
+    },
+    Step {
+        name: "ms-ps-remat",
+        switches: MS_PS_REMAT,
+        enabled: |m, p| m.is_mesh_or_pixel && p & MS_PS_REMAT != 0,
+        run: remat,
+    },
+];
+
+/// What one run did.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Report {
+    /// The steps that ran, and whether each changed the module.
+    pub ran: Vec<(&'static str, bool)>,
+    pub stats: Stats,
+}
+
+/// Runs a pipeline of [`Step`]s over a module.
+pub(crate) struct PassManager {
+    passes: u32,
+    pipeline: &'static [Step],
+    verify: bool,
+}
+
+/// `LARP_SHADER_VERIFY` (with the `diagnostics` feature): check the module
+/// after every step, and name the step that broke it.
+fn verify_from_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics")
+            && std::env::var_os("LARP_SHADER_VERIFY").is_some_and(|v| v != "0")
+    })
+}
+
+impl PassManager {
+    /// The standard pipeline under the switches `passes` (`LARP_SHADER_OPT`
+    /// bits).
+    pub(crate) fn new(passes: u32) -> Self {
+        PassManager {
+            passes,
+            pipeline: STANDARD,
+            verify: verify_from_env(),
+        }
+    }
+
+    /// Checks the module before the first step and after each one
+    /// ([`verify_module`]), panicking with the step's name on a fault.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn verify_each(mut self, on: bool) -> Self {
+        self.verify = on;
+        self
+    }
+
+    pub(crate) fn run(&self, m: &mut Module) -> Report {
+        let mut cache = AnalysisCache::default();
+        let mut report = Report::default();
+        if self.verify {
+            check(m, "lowering", 0);
+        }
+        for step in self.pipeline {
+            if !(step.enabled)(m, self.passes) {
+                continue;
+            }
+            let out = (step.run)(m, &mut cache, self.passes);
+            cache.invalidate(out.kept);
+            report.ran.push((step.name, out.changed));
+            if self.verify {
+                check(m, step.name, step.switches & self.passes);
+            }
+        }
+        report.stats = cache.stats;
+        report
+    }
+}
+
+fn check(m: &Module, after: &str, switches: u32) {
+    if let Err(faults) = verify_module(m) {
+        panic!(
+            "larp-shader: the module is broken after step `{after}` (switches {:?}):\n  {}",
+            super::registry::names(switches),
+            faults.join("\n  ")
+        );
+    }
+}
