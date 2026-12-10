@@ -503,6 +503,10 @@ def overlaps(stretches: Sequence[Stretch]) -> List[float]:
 # In-process range-profiler metric bases (Nsight Perf SDK names) -> our keys.
 RANGE_PCT = [
     ("sm__throughput", "unit:SM"),
+    ("sm__inst_executed_pipe_", "unit:SM"),
+    ("sm__pipe_", "unit:SM"),
+    ("l1tex__", "unit:L1TEX"),
+    ("lts__", "unit:L2"),
     ("sm__inst_executed", "unit:SM issue"),
     ("l1tex__throughput", "unit:L1TEX"),
     ("lts__throughput", "unit:L2"),
@@ -691,6 +695,32 @@ def aggregate(cap: Capture, att: Optional[List[Attributed]]) -> List[Row]:
         if r.ms > 0:
             r.pct = {k: v / r.ms for k, v in r.pct.items()}
     return list(rows.values())
+
+
+def merge_counters(rows: List[Row], others: List[Capture]) -> None:
+    """Fill each row's counters from later captures (rotated counter groups),
+    weighting each capture's value by that pipeline's ms in it."""
+    acc: Dict[str, Dict[str, List[float]]] = {}
+    sums: Dict[str, Dict[str, float]] = {}
+    for c in others:
+        att = attribute_inline(c)
+        if att is None:
+            continue
+        for r in aggregate(c, att):
+            for k, v in r.pct.items():
+                a = acc.setdefault(r.key, {}).setdefault(k, [0.0, 0.0])
+                a[0] += v * r.ms
+                a[1] += r.ms
+            for k, v in r.sums.items():
+                sums.setdefault(r.key, {}).setdefault(k, v)
+    for r in rows:
+        for k, (num, den) in acc.get(r.key, {}).items():
+            if k not in r.pct and den > 0:
+                r.pct[k] = num / den
+        for k, v in sums.get(r.key, {}).items():
+            r.sums.setdefault(k, v)
+        if r.key in acc:
+            r.samples = max(r.samples, 100.0)
 
 
 def expansion_for(r: Row, static: Dict[str, Dict[str, float]], probe: Dict[str, Dict[str, float]]) -> Tuple[float, str]:
@@ -1020,7 +1050,7 @@ def row_dict(r: Row) -> dict:
 
 def run(argv: Optional[Sequence[str]] = None) -> dict:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--gpuprof", required=True, help="gpu-profile-*.json (schema larp-gpuprof-1)")
+    p.add_argument("--gpuprof", required=True, nargs="+", help="gpu-profile-*.json (schema larp-gpuprof-1); several captures with rotated counter groups are merged per pipeline, the first gives the times")
     p.add_argument("--nsys", help="nsys export -t sqlite of the GPU-metrics report taken during the capture")
     p.add_argument("--static", help="TSV: hash, console_insts, translated_insts[, regs]")
     p.add_argument("--probe", help="blackwell-probe measure --json output")
@@ -1038,7 +1068,8 @@ def run(argv: Optional[Sequence[str]] = None) -> dict:
     p.add_argument("--launch-floor-us", type=float, default=0.0, help="per-call floor for the native estimate (0 = none)")
     args = p.parse_args(argv)
 
-    cap = load_capture(args.gpuprof)
+    caps = [load_capture(g) for g in args.gpuprof]
+    cap = caps[0]
     ctr = None
     if args.nsys:
         rng = None
@@ -1060,6 +1091,9 @@ def run(argv: Optional[Sequence[str]] = None) -> dict:
         if att is not None:
             al = None
     rows = aggregate(cap, att)
+    if len(caps) > 1:
+        merge_counters(rows, caps[1:])
+        cap.notes.append(f"counters merged per pipeline across {len(caps)} captures (different frames): cross-frame estimate")
     model(rows, load_static(args.static), load_probe(args.probe), args)
     attribute_causes(rows, load_attrib(args.attrib))
     rows.sort(key=lambda r: -(r.gap_ms if not math.isnan(r.gap_ms) else r.ms))

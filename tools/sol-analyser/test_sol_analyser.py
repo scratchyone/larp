@@ -185,6 +185,25 @@ class EndToEnd(unittest.TestCase):
             with open(out + ".md") as f:
                 self.assertIn("Gap by cause", f.read())
 
+    def test_rotated_groups_merge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gp, _ = make(tmp, 70_000_000.0, 0)
+            d = json.load(open(gp))
+            g1, g2 = json.loads(json.dumps(d)), json.loads(json.dumps(d))
+            for st in g1["runs"][0]["stretches"]:
+                st["counters"] = {"gpu__time_duration.sum": 1e6, "sm__inst_executed.avg.pct_of_peak_sustained_elapsed": 30.0}
+            for st in g2["runs"][0]["stretches"]:
+                st["counters"] = {"gpu__time_duration.sum": 1e6, "lts__t_sectors.avg.pct_of_peak_sustained_elapsed": 90.0,
+                                  "sm__inst_executed_pipe_fma.avg.pct_of_peak_sustained_elapsed": 20.0}
+            p1, p2 = os.path.join(tmp, "g1.json"), os.path.join(tmp, "g2.json")
+            json.dump(g1, open(p1, "w")); json.dump(g2, open(p2, "w"))
+            out = os.path.join(tmp, "r")
+            res = sa.run(["--gpuprof", p1, p2, "--out", out])
+            b = {r["key"]: r for r in res["rows"]}["cs bbbbbbbbbbbbbbbb"]
+            self.assertEqual(b["limiter"], "L2 throughput")
+            self.assertAlmostEqual(b["counters"]["unit:SM issue"], 30.0)
+            self.assertAlmostEqual(b["counters"]["unit:SM"], 20.0)
+
     def test_timing_only_without_counters(self):
         with tempfile.TemporaryDirectory() as tmp:
             gp, _ = make(tmp, 70_000_000.0, 0)
