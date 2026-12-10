@@ -240,6 +240,11 @@ where
     let blas = dev.create_accel(AccelKind::Bottom, &blas_buf, 0, bs.result)?;
     let clone = dev.create_accel(AccelKind::Bottom, &blas_buf, first, bs.result)?;
     let sizes = h.readback(16)?;
+    eprintln!(
+        "# structure address == buffer address + offset: {} {}",
+        dev.accel_address(&blas) == a(&blas_buf),
+        dev.accel_address(&clone) == a(&blas_buf) + first
+    );
     h.run(QueueKind::Graphics, |l| {
         l.build_accel(
             &blas,
