@@ -40,7 +40,7 @@ pub fn on() -> bool {
 
 fn probing() -> bool {
     static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *P.get_or_init(|| std::env::var("LARP_AUTO_QUALITY_PROBE").is_ok_and(|v| v.trim() == "1"))
+    *P.get_or_init(|| larp_core::switch::on("LARP_AUTO_QUALITY_PROBE"))
 }
 
 /// The render scale's range (`LARP_AUTO_QUALITY_SCALE=min-max`, each side's
@@ -115,7 +115,7 @@ fn ask() -> Ask {
 fn below_console() -> bool {
     static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
-        std::env::var("LARP_AUTO_QUALITY_FLOOR").is_ok_and(|v| v.trim().eq_ignore_ascii_case("low"))
+        larp_core::switch::word("LARP_AUTO_QUALITY_FLOOR", &["console", "low"]) == Some("low")
     })
 }
 
