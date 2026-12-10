@@ -367,6 +367,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-rhi-rt"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "larp-rhi",
+]
+
+[[package]]
 name = "larp-rhi-tex"
 version = "0.1.0"
 dependencies = [

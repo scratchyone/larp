@@ -40,7 +40,13 @@ where
     };
     let mut bad = 0;
     match larp_rhi::accel_check::rayquery(&h) {
-        Ok(bytes) => println!("{:<24} ok   {} {}", "rayquery", blake3::hash(&bytes).to_hex(), bytes.len()),
+        Ok((bytes, problems)) => {
+            println!("{:<24} ok   {} {}", "rayquery", blake3::hash(&bytes).to_hex(), bytes.len());
+            for p in &problems {
+                bad += 1;
+                println!("{:<24} FAIL {p}", "compaction");
+            }
+        }
         Err(e) => { bad += 1; println!("{:<24} FAIL {e:#}", "rayquery") }
     }
     for n in [16u32, 128, 512] {
@@ -142,6 +148,11 @@ fn main() {
         #[cfg(windows)]
         ("tape-play", BackendKind::D3d12) => match larp_rhi::d3d12::D3d12Device::new(&Default::default()) {
             Ok(d) => tape_play(d, filter.unwrap_or("conform.tape")),
+            Err(e) => { println!("device FAIL {e:#}"); 2 }
+        },
+        #[cfg(windows)]
+        ("accel", BackendKind::D3d12) => match larp_rhi::d3d12::D3d12Device::new(&Default::default()) {
+            Ok(d) => accel(d),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },
         ("bench", _) => { larp_rhi::bench::main(backend, &args[3..]); 0 }
