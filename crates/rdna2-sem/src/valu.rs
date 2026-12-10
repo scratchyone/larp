@@ -339,8 +339,9 @@ fn out_mods<B: Bv>(mode: &B, name: &str, f: Fmt, x: B, omod: u8, clamp: bool) ->
         cc.den_in = B::t();
         cc.den_out = B::f();
         let y = fp::mul(f, &x, &B::lit(f.w(), k), &cc);
-        // a zero or flushed result is +0
-        let y = B::ite(&fp::is_zero(f, &y), &B::zero(f.w()), &y);
+        // A zero result scales to +0; a result the scaling makes denormal flushes
+        // to a zero of its sign (AnyPS5 F32OutputModifier, gfx1036).
+        let y = B::ite(&fp::is_zero(f, &x), &B::zero(f.w()), &y);
         let on = if f == fp::F32 && omod_any_denorm(name) {
             c.ieee.not()
         } else {

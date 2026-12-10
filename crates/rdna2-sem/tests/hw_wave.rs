@@ -3,7 +3,8 @@
 //! The vectors are AnyPS5's execution tests (github.com/boykopovar/AnyPS5, GPL-2.0,
 //! `core/libs/prx/libSceAgcDriver/tests/execution/`: Dpp16InactiveSource,
 //! Dpp16RowShareXmask, Dpp8, Permlane16, DsSwizzle, DsPermute, SdwaIntegerSelectors,
-//! IntegerSourceModifiers),
+//! IntegerSourceModifiers, Dpp16Operands, DppReversedSource1, F32ResultClamp, Dx10Clamp,
+//! F32OutputModifier),
 //! whose expectation tables that project pins as measured on RDNA2 (gfx1036). They
 //! carry that project's test programs, so they are not kept in this repository:
 //! `tools/anyps5_wave.py <AnyPS5 checkout> <file>` writes them, and this test reads
@@ -160,9 +161,10 @@ fn anyps5_wave_vectors() {
                 mem.wr(ob + 4 * (t * expect.0 + i) as u64, 0xdead_beef);
             }
         }
-        // the test's FLOAT_MODE byte, DX10_CLAMP on, IEEE off
-        let fm = u8::from_str_radix(mode, 16).unwrap();
-        let mut w = Wave::new(lanes, 64, rdna2_sem::mode::initial(fm, true, false));
+        // the test's FLOAT_MODE byte; DX10_CLAMP on unless `n`, IEEE off unless `i`
+        let fm = u8::from_str_radix(mode.trim_end_matches(['n', 'i']), 16).unwrap();
+        let m = rdna2_sem::mode::initial(fm, !mode.contains('n'), mode.contains('i'));
+        let mut w = Wave::new(lanes, 64, m);
         let desc = |b: u64| [b as u32, (b >> 32) as u32, 0x10000, 0x3101_6fac];
         for (i, x) in desc(ib).into_iter().chain(desc(ob)).enumerate() {
             w.sgpr[i] = C::u32(x);
