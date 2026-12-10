@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 larp-shader = { workspace = true, features = ["midir"] }
 larp-spirv = { path = "../larp-spirv" }
+larp-egraph = { path = "../larp-egraph" }
 
 [dev-dependencies]
 blake3.workspace = true

@@ -8,6 +8,7 @@ pub use larp_shader::emit::midir_bridge as bridge;
 
 pub mod dump;
 pub mod dxil;
+pub mod egraph;
 pub mod idiom;
 pub mod ir;
 pub mod lift;
@@ -41,7 +42,7 @@ pub struct Outcome {
 pub fn enabled(name: &str) -> bool {
     match std::env::var("LARP_MIDIR_PASSES") {
         Ok(v) => v.split(',').any(|x| x.trim() == name || x.trim() == "all"),
-        Err(_) => name != "sink",
+        Err(_) => name != "sink" && name != "egraph",
     }
 }
 
@@ -87,7 +88,15 @@ pub fn run(bridge: &mut Bridge<'_>, mode: Mode) -> Result<(Outcome, Mode), Strin
 
 /// Lifts the module behind `bridge`, structures it, and lowers it back.
 pub fn roundtrip(bridge: &mut Bridge<'_>, pressure: bool) -> Result<Outcome, String> {
+    let eg = enabled("egraph").then(larp_egraph::Config::default);
+    roundtrip_with(bridge, pressure, eg.as_ref()).map(|x| x.0)
+}
+
+/// [`roundtrip`], with the e-graph superoptimiser after the clean-up when
+/// `eg` is set.
+pub fn roundtrip_with(bridge: &mut Bridge<'_>, pressure: bool, eg: Option<&larp_egraph::Config>) -> Result<(Outcome, egraph::Stats), String> {
     let (mut f, cfg) = lift::lift(bridge.snapshot());
+    let mut egs = egraph::Stats::default();
     let structure = structurize::structurize(&mut f, &cfg)?;
     let mut st = passes::Stats::default();
     if enabled("fold") {
@@ -98,6 +107,12 @@ pub fn roundtrip(bridge: &mut Bridge<'_>, pressure: bool) -> Result<Outcome, Str
         passes::fold(&mut f, &mut st);
     }
     if enabled("dead") {
+        passes::dead(&mut f, &mut st);
+    }
+    if let Some(c) = eg {
+        egs = egraph::run(&mut f, c);
+        passes::number(&mut f, &mut st);
+        passes::fold(&mut f, &mut st);
         passes::dead(&mut f, &mut st);
     }
     if pressure && enabled("remat") {
@@ -115,5 +130,5 @@ pub fn roundtrip(bridge: &mut Bridge<'_>, pressure: bool) -> Result<Outcome, Str
     let mut d = f.clone();
     vector::scalarize(&mut d);
     dxil::lower(&mut d, bridge)?;
-    Ok(Outcome { structure, passes: st, vector: vstats, idioms, scalar: Some(scalar), vector_tree: Some(f) })
+    Ok((Outcome { structure, passes: st, vector: vstats, idioms, scalar: Some(scalar), vector_tree: Some(f) }, egs))
 }
