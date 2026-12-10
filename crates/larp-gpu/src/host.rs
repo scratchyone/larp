@@ -5975,9 +5975,6 @@ struct Sent {
     sent_at: crate::cardzones::Sending,
 }
 
-/// A submission on the card that has not been waited for ([`late`]): its
-/// host lists, taken from the title's (which it may reset meanwhile), and
-/// what is to be done once it has run.
 /// Submissions split for async spans, and the segments they went in
 /// (`crate::asyncsplit`, [`Host::execute_split`]).
 pub(crate) static ASYNC_SPLIT_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -6010,6 +6007,26 @@ pub(crate) fn segments(kinds: &[(bool, bool)]) -> Vec<Segment> {
     segs
 }
 
+/// The fence values per host queue a segment of a split submission
+/// ([`Host::execute_split`]) goes behind: the submission's own `after`, and
+/// for a compute segment everything sent to the graphics queue so far, for
+/// a graphics segment that starts at a join everything sent to the compute
+/// queue so far (`signalled`), both for a `serial` segment.
+pub(crate) fn segment_after(seg: &Segment, serial: bool, after: [u64; 2], signalled: [u64; 2]) -> [u64; 2] {
+    use crate::queues::{COMPUTE, GRAPHICS};
+    let mut a = after;
+    if seg.queue == COMPUTE || serial {
+        a[GRAPHICS] = a[GRAPHICS].max(signalled[GRAPHICS]);
+    }
+    if (seg.queue == GRAPHICS && seg.behind_other) || serial {
+        a[COMPUTE] = a[COMPUTE].max(signalled[COMPUTE]);
+    }
+    a
+}
+
+/// A submission on the card that has not been waited for ([`late`]): its
+/// host lists, taken from the title's (which it may reset meanwhile), and
+/// what is to be done once it has run.
 struct Flight {
     number: u64,
     /// The host queue its lists run on (`crate::queues`), and the value
@@ -11642,6 +11659,16 @@ impl Host {
         }
     }
 
+    /// Host queue `queue`'s timestamp counter and the CPU's performance
+    /// counter read at one moment (`GetClockCalibration`): the two queues'
+    /// timestamps on one clock.
+    pub(crate) fn queue_calibration(&self, queue: usize) -> Option<(u64, u64)> {
+        let (mut card, mut cpu) = (0, 0);
+        // SAFETY: a plain query of our queue.
+        unsafe { self.queues[queue].GetClockCalibration(&mut card, &mut cpu).ok()? };
+        Some((card, cpu))
+    }
+
     /// Records a PIX `SetMarker` onto the host command queue for `kind`.
     pub(crate) fn queue_pix_set_marker(&self, kind: u32, name: &str) {
         let queue = crate::queues::for_kind(kind);
@@ -12239,14 +12266,8 @@ impl Host {
         ASYNC_SPLIT_STATS[0].fetch_add(1, Ordering::Relaxed);
         ASYNC_SPLIT_STATS[1].fetch_add(segs.len() as u64, Ordering::Relaxed);
         let behind = |seg: &Segment, serial: bool| {
-            let mut a = after;
-            if seg.queue == COMPUTE || serial {
-                a[GRAPHICS] = a[GRAPHICS].max(self.signalled[GRAPHICS].load(Ordering::Acquire));
-            }
-            if (seg.queue == GRAPHICS && seg.behind_other) || serial {
-                a[COMPUTE] = a[COMPUTE].max(self.signalled[COMPUTE].load(Ordering::Acquire));
-            }
-            a
+            let signalled = [GRAPHICS, COMPUTE].map(|q| self.signalled[q].load(Ordering::Acquire));
+            segment_after(seg, serial, after, signalled)
         };
         if shared {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -22970,5 +22991,224 @@ mod async_split_segment_tests {
             }
             assert_eq!(next, kinds.len());
         }
+    }
+}
+
+/// A symbolic model of the two host queues under async split: what
+/// [`Host::execute_split`] and `Host::order` put on them (segments,
+/// `Wait`s on the other queue's fence at values already signalled, one
+/// `Signal` behind each submission), run by every interleaving a seeded
+/// scheduler picks, checked for deadlock and for the order each split
+/// promises.
+#[cfg(test)]
+mod async_split_queue_sync_tests {
+    use super::{Segment, segment_after, segments};
+    use crate::queues::{COMPUTE, GRAPHICS};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Item {
+        Wait(u64),
+        Run(usize),
+        Signal(u64),
+    }
+
+    /// One segment sent: which submission, its queue, and whether it
+    /// joins (graphics behind the compute queue).
+    #[derive(Clone, Copy, Debug)]
+    struct Sent {
+        submission: usize,
+        queue: usize,
+        joins: bool,
+        title_compute: bool,
+    }
+
+    #[derive(Default)]
+    struct Queues {
+        items: [Vec<Item>; 2],
+        submitted: [u64; 2],
+        waited: [u64; 2],
+        sent: Vec<Sent>,
+    }
+
+    impl Queues {
+        /// `Host::submit` as far as order goes: a wait on the other queue
+        /// when `after` asks for more than the queue was told, the lists,
+        /// a signal.
+        fn submit(&mut self, queue: usize, after: [u64; 2], sent: Sent) {
+            let other = 1 - queue;
+            assert!(after[other] <= self.submitted[other], "a wait for a value not signalled yet");
+            if after[other] > self.waited[queue] {
+                self.items[queue].push(Item::Wait(after[other]));
+                self.waited[queue] = after[other];
+            }
+            self.sent.push(sent);
+            self.items[queue].push(Item::Run(self.sent.len() - 1));
+            self.submitted[queue] += 1;
+            self.items[queue].push(Item::Signal(self.submitted[queue]));
+        }
+
+        /// A title graphics submission whose lists are `kinds`, as
+        /// `Host::execute_late` sends it.
+        fn graphics(&mut self, submission: usize, kinds: &[(bool, bool)], after: [u64; 2], shared: bool) {
+            let segs = segments(kinds);
+            for seg in &segs {
+                let a = segment_after(seg, shared, after, self.submitted);
+                let sent = Sent { submission, queue: seg.queue, joins: seg.behind_other, title_compute: false };
+                self.submit(seg.queue, a, sent);
+            }
+        }
+    }
+
+    /// Runs both queues as a card does (each in order, a wait until the
+    /// other's fence reaches its value), picking which queue moves with
+    /// `pick`. Returns, per run item, the runs that happen before it, or
+    /// `None` on a deadlock.
+    fn run(q: &Queues, mut pick: impl FnMut() -> usize) -> Option<Vec<Vec<bool>>> {
+        let n = q.sent.len();
+        let mut at = [0usize; 2];
+        let mut fence = [0u64; 2];
+        // What each queue's next item comes after, and what each signal
+        // value of each queue carries.
+        let mut known = [vec![false; n], vec![false; n]];
+        let mut carried: [Vec<Vec<bool>>; 2] = [vec![vec![false; n]], vec![vec![false; n]]];
+        let mut before: Vec<Vec<bool>> = vec![Vec::new(); n];
+        loop {
+            let ready: Vec<usize> = (0..2)
+                .filter(|&k| match q.items[k].get(at[k]) {
+                    Some(Item::Wait(v)) => fence[1 - k] >= *v,
+                    Some(_) => true,
+                    None => false,
+                })
+                .collect();
+            if ready.is_empty() {
+                return (at[0] == q.items[0].len() && at[1] == q.items[1].len()).then_some(before);
+            }
+            let k = ready[pick() % ready.len()];
+            match q.items[k][at[k]] {
+                Item::Wait(v) => {
+                    let from = &carried[1 - k][v as usize];
+                    for (x, &y) in known[k].iter_mut().zip(from) {
+                        *x |= y;
+                    }
+                }
+                Item::Run(r) => {
+                    before[r] = known[k].clone();
+                    known[k][r] = true;
+                }
+                Item::Signal(v) => {
+                    fence[k] = v;
+                    assert_eq!(carried[k].len() as u64, v);
+                    carried[k].push(known[k].clone());
+                }
+            }
+            at[k] += 1;
+        }
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    /// Builds a random line of title submissions: graphics ones with spans
+    /// (some shared), title compute-queue ones, each behind random values
+    /// already signalled (the title's value waits met by flights).
+    fn random_line(rng: &mut Rng) -> Queues {
+        let mut q = Queues::default();
+        for submission in 0..(2 + rng.next() % 10) as usize {
+            let after = [0, 1].map(|k| rng.next() % (q.submitted[k] + 1));
+            if rng.next() % 4 == 0 {
+                let sent = Sent { submission, queue: COMPUTE, joins: false, title_compute: true };
+                q.submit(COMPUTE, after, sent);
+                continue;
+            }
+            let len = 1 + (rng.next() % 7) as usize;
+            let mut kinds: Vec<(bool, bool)> = Vec::new();
+            let mut in_span = false;
+            for _ in 0..len {
+                let k = if in_span {
+                    match rng.next() % 3 {
+                        0 => (true, false),
+                        1 => (false, false),
+                        _ => (false, true),
+                    }
+                } else if rng.next() % 2 == 0 {
+                    (true, false)
+                } else {
+                    (false, false)
+                };
+                in_span = k.0 || (in_span && !k.1);
+                kinds.push(k);
+            }
+            // Rule 3: every title list ends joined.
+            if in_span {
+                kinds.push((false, true));
+            }
+            q.graphics(submission, &kinds, after, rng.next() % 8 == 0);
+        }
+        q
+    }
+
+    #[test]
+    fn split_submissions_never_deadlock_and_keep_every_promised_order() {
+        let mut rng = Rng(0x2930_A5C0_FFEE_1234);
+        let mut overlapped = 0u32;
+        for _ in 0..3000 {
+            let q = random_line(&mut rng);
+            for _ in 0..4 {
+                let before = run(&q, || rng.next() as usize).expect("the queues deadlocked");
+                for (r, s) in q.sent.iter().enumerate() {
+                    for (e, t) in q.sent.iter().enumerate().take(r) {
+                        // A span starts behind everything sent to the
+                        // graphics queue before it.
+                        if s.queue == COMPUTE && !s.title_compute && t.queue == GRAPHICS {
+                            assert!(before[r][e], "a span ran beside earlier graphics work: {:?} {:?}", t, s);
+                        }
+                        // A join waits for every span sent before it.
+                        if s.queue == GRAPHICS && s.joins && t.queue == COMPUTE {
+                            assert!(before[r][e], "a join did not wait for a span: {:?} {:?}", t, s);
+                        }
+                        // Each submission ends on the graphics queue behind
+                        // all of its own segments (the title's signal after
+                        // it covers its spans).
+                        let last = q.sent.iter().rposition(|x| x.submission == s.submission);
+                        if last == Some(r) && !s.title_compute && t.submission == s.submission {
+                            assert_eq!(s.queue, GRAPHICS);
+                            assert!(before[r][e], "a submission's end is not behind its {:?}", t);
+                        }
+                    }
+                }
+                // Somewhere a graphics run beside a span is unordered
+                // against it: the split overlaps.
+                for (r, s) in q.sent.iter().enumerate() {
+                    if s.queue == GRAPHICS
+                        && !s.joins
+                        && let Some(e) = r.checked_sub(1)
+                        && q.sent[e].queue == COMPUTE
+                        && !q.sent[e].title_compute
+                        && !before[r][e]
+                    {
+                        overlapped += 1;
+                    }
+                }
+            }
+        }
+        assert!(overlapped > 0, "no interleaving ran a direct part beside a span");
+    }
+
+    #[test]
+    fn a_compute_segment_waits_for_graphics_and_a_join_for_compute() {
+        let seg = |queue, behind_other| Segment { queue, range: 0..1, behind_other };
+        assert_eq!(segment_after(&seg(COMPUTE, false), false, [1, 2], [7, 9]), [7, 2]);
+        assert_eq!(segment_after(&seg(GRAPHICS, false), false, [1, 2], [7, 9]), [1, 2]);
+        assert_eq!(segment_after(&seg(GRAPHICS, true), false, [1, 2], [7, 9]), [1, 9]);
+        assert_eq!(segment_after(&seg(GRAPHICS, false), true, [1, 2], [7, 9]), [7, 9]);
+        // Never below what the title's own waits ask.
+        assert_eq!(segment_after(&seg(COMPUTE, false), true, [8, 10], [7, 9]), [8, 10]);
     }
 }

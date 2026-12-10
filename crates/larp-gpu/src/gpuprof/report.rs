@@ -152,6 +152,81 @@ pub(crate) struct Capture {
     pub(crate) stamps_cap: u32,
     /// The frames before the key, headed first in the text.
     pub(crate) retro: Option<super::retro::Snapshot>,
+    /// Per host queue, one `GetClockCalibration` pair: its timestamp
+    /// counter and the CPU's performance counter at the same moment.
+    pub(crate) calibration: [Option<(u64, u64)>; 2],
+    /// The CPU's performance counter ticks per second.
+    pub(crate) cpu_hz: u64,
+}
+
+/// How long both host queues ran lists at once, on one clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Overlap {
+    /// Time covered by lists of both queues at once.
+    pub(crate) both_ms: f64,
+    /// Time covered by lists of either queue.
+    pub(crate) either_ms: f64,
+}
+
+/// A queue's stretches as nanoseconds on the CPU's performance counter,
+/// through its calibration pair `(card, cpu)`.
+fn on_cpu_clock(spans: &[(u64, u64)], hz: u64, (card, cpu): (u64, u64), cpu_hz: u64) -> Vec<(i128, i128)> {
+    let at = |t: u64| {
+        (i128::from(cpu) * 1_000_000_000 / i128::from(cpu_hz.max(1)))
+            + (i128::from(t) - i128::from(card)) * 1_000_000_000 / i128::from(hz.max(1))
+    };
+    spans.iter().filter(|(a, b)| b > a).map(|&(a, b)| (at(a), at(b))).collect()
+}
+
+/// Sorted, disjoint cover of `spans`.
+fn merged(mut spans: Vec<(i128, i128)>) -> Vec<(i128, i128)> {
+    spans.retain(|(a, b)| b > a);
+    spans.sort_unstable();
+    let mut out: Vec<(i128, i128)> = Vec::with_capacity(spans.len());
+    for (a, b) in spans {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Length covered by both `a` and `b`, and by either.
+pub(crate) fn both_and_either(a: Vec<(i128, i128)>, b: Vec<(i128, i128)>) -> (i128, i128) {
+    let (a, b) = (merged(a), merged(b));
+    let (mut i, mut j, mut both) = (0, 0, 0i128);
+    while i < a.len() && j < b.len() {
+        let lo = a[i].0.max(b[j].0);
+        let hi = a[i].1.min(b[j].1);
+        if hi > lo {
+            both += hi - lo;
+        }
+        if a[i].1 < b[j].1 { i += 1 } else { j += 1 }
+    }
+    let len = |v: &[(i128, i128)]| v.iter().map(|(x, y)| y - x).sum::<i128>();
+    (both, len(&a) + len(&b) - both)
+}
+
+/// [`Overlap`] of a capture, where both queues ran lists and were
+/// calibrated (each queue's timestamps count on a clock of its own).
+pub(crate) fn overlap(c: &Capture) -> Option<Overlap> {
+    let [Some(cal0), Some(cal1)] = c.calibration else { return None };
+    if c.cpu_hz == 0 || c.hz.contains(&0) {
+        return None;
+    }
+    let spans = |queue: usize| -> Vec<(u64, u64)> {
+        c.runs
+            .iter()
+            .filter(|r| r.queue == queue)
+            .flat_map(|r| r.stretches.iter().map(|x| (x.start, x.end)))
+            .collect()
+    };
+    let (both, either) = both_and_either(
+        on_cpu_clock(&spans(0), c.hz[0], cal0, c.cpu_hz),
+        on_cpu_clock(&spans(1), c.hz[1], cal1, c.cpu_hz),
+    );
+    Some(Overlap { both_ms: both as f64 / 1e6, either_ms: either as f64 / 1e6 })
 }
 
 pub(crate) const QUEUES: [&str; 2] = ["direct", "compute"];
@@ -469,6 +544,25 @@ pub(crate) fn render(c: &Capture) -> String {
         "GPU frame: direct queue {:.3} ms busy ({:.3} ms first-to-last timestamp, {} lists); compute queue {:.3} ms busy ({} lists)",
         s.busy_ms[0], s.wall_ms[0], s.lists[0], s.busy_ms[1], s.lists[1]
     );
+    match overlap(c) {
+        Some(v) if s.lists[1] > 0 => {
+            let _ = writeln!(
+                o,
+                "queue overlap: {:.3} ms with both queues running lists ({:.0}% of the compute queue's busy time); \
+                 {:.3} ms with either; {:.3} ms of the two queues' busy time saved by running at once",
+                v.both_ms,
+                pct(v.both_ms, s.busy_ms[1]),
+                v.either_ms,
+                (s.busy_ms[0] + s.busy_ms[1] - v.either_ms).max(0.0)
+            );
+        }
+        Some(_) => {
+            let _ = writeln!(o, "queue overlap: none (the compute queue ran no lists)");
+        }
+        None => {
+            let _ = writeln!(o, "queue overlap: unknown (no clock calibration of both queues)");
+        }
+    }
     let _ = writeln!(
         o,
         "measured {:.3} ms in all stretches of both queues (the % columns are of this); {} draws, {} dispatches; \
@@ -950,5 +1044,41 @@ mod tests {
         assert!(text.contains("-- Top 15 inter-list GPU gaps (direct total 4.000 ms across 2 gaps"));
         assert!(text.contains("list-a"));
         assert!(text.contains("list-b"));
+    }
+
+    #[test]
+    fn overlap_is_measured_on_one_clock_across_queues() {
+        // Direct 0..10 ms; compute 5..15 ms but its counter runs 3,000
+        // ticks ahead of the direct queue's, at 2 MHz instead of 1 MHz.
+        let mut c = capture(vec![
+            Run { queue: 0, list: "g", stretches: vec![draw("pass", "p1", 1, 0, 10_000)] },
+            Run { queue: 1, list: "c", stretches: vec![dispatch("cs", 1, 16_000, 36_000)] },
+        ]);
+        c.hz = [1_000_000, 2_000_000];
+        // Both counters read at CPU tick 0 (10 MHz): direct 0, compute 6,000.
+        c.calibration = [Some((0, 0)), Some((6_000, 0))];
+        c.cpu_hz = 10_000_000;
+        let v = overlap(&c).unwrap();
+        assert!((v.both_ms - 5.0).abs() < 1e-9, "{v:?}");
+        assert!((v.either_ms - 15.0).abs() < 1e-9, "{v:?}");
+        let text = render(&c);
+        assert!(text.contains("queue overlap: 5.000 ms with both queues running lists (50% of the compute queue's busy time)"), "{text}");
+        assert!(text.contains("15.000 ms with either; 5.000 ms of the two queues' busy time saved"), "{text}");
+    }
+
+    #[test]
+    fn overlap_merges_each_queue_first_and_needs_both_calibrations() {
+        let a = vec![(0, 10), (5, 12), (20, 30)];
+        let b = vec![(8, 22), (25, 26), (40, 41)];
+        // a covers 0..12, 20..30; b 8..22, 25..26, 40..41.
+        assert_eq!(both_and_either(a, b), (4 + 2 + 1, 12 + 10 + 14 + 1 + 1 - 7));
+        assert_eq!(both_and_either(vec![], vec![(1, 2)]), (0, 1));
+        let mut c = capture(vec![Run { queue: 0, list: "g", stretches: vec![draw("pass", "p1", 1, 0, 10)] }]);
+        assert_eq!(overlap(&c), None);
+        assert!(render(&c).contains("queue overlap: unknown"));
+        c.calibration = [Some((0, 0)); 2];
+        c.cpu_hz = 1_000_000;
+        assert_eq!(overlap(&c), Some(Overlap { both_ms: 0.0, either_ms: 0.01 }));
+        assert!(render(&c).contains("queue overlap: none (the compute queue ran no lists)"));
     }
 }

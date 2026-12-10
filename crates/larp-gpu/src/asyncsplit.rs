@@ -95,7 +95,11 @@ pub(crate) fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
     if text.eq_ignore_ascii_case("census") || text.eq_ignore_ascii_case("measure") {
         return Mode::Census;
     }
-    if crate::host::parse_opt_in_flag(Some(value)) { Mode::Split } else { Mode::Off }
+    if text == "1" || text.eq_ignore_ascii_case("on") || text.eq_ignore_ascii_case("true") {
+        Mode::Split
+    } else {
+        Mode::Off
+    }
 }
 
 /// The value that picks the mode: `LARP_OPT_ASYNC_SPLIT` when set, else
@@ -581,6 +585,16 @@ mod tests {
         assert_eq!(parse_mode(Some(OsStr::new("on"))), Mode::Split);
         assert_eq!(parse_mode(Some(OsStr::new("census"))), Mode::Census);
         assert_eq!(parse_mode(Some(OsStr::new(" CENSUS "))), Mode::Census);
+    }
+
+    #[test]
+    fn the_split_flag_wins_over_its_async_compute_alias() {
+        let (one, zero) = (Some(OsStr::new("1")), Some(OsStr::new("0")));
+        assert_eq!(parse_mode(requested(None, one)), Mode::Split);
+        assert_eq!(parse_mode(requested(None, Some(OsStr::new("census")))), Mode::Census);
+        assert_eq!(parse_mode(requested(zero, one)), Mode::Off);
+        assert_eq!(parse_mode(requested(one, zero)), Mode::Split);
+        assert_eq!(parse_mode(requested(None, None)), Mode::Off);
     }
 
     #[test]

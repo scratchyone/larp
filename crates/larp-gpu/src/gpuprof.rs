@@ -575,6 +575,10 @@ fn turn(frame: u64) {
 fn finish(state: &mut State, open: u64) -> report::Capture {
     let host = crate::host::host();
     let hz = [0, 1].map(|q| host.and_then(|h| h.queue_clock(q)).map_or(0, |(_, hz)| hz));
+    let calibration = [0, 1].map(|q| host.and_then(|h| h.queue_calibration(q)));
+    let mut cpu_hz = 0i64;
+    // SAFETY: a plain query into a local.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut cpu_hz) };
     let mut runs = std::mem::take(&mut state.runs);
     for b in std::mem::take(&mut state.brackets) {
         match b.slots.read(2) {
@@ -603,6 +607,8 @@ fn finish(state: &mut State, open: u64) -> report::Capture {
         stamps_used: NEXT.load(Relaxed).min(STAMPS),
         stamps_cap: STAMPS,
         retro: state.retro.take(),
+        calibration,
+        cpu_hz: u64::try_from(cpu_hz).unwrap_or(0),
     }
 }
 
