@@ -353,6 +353,17 @@ impl Bridge<'_> {
         }
     }
 
+    /// The bits of f32 constant `v`, when it is one.
+    pub fn const_float(&self, v: Val) -> Option<u32> {
+        match v {
+            Val::Const(c) => match self.m.consts[c as usize].1 {
+                Const::Float(x) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The type id of global `g` as a value (a pointer to its type in its space).
     pub fn global_ptr_type(&self, g: u32) -> u32 {
         self.m.globals[g as usize].ptr.0

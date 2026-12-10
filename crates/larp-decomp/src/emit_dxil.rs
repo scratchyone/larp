@@ -77,6 +77,10 @@ pub enum Rule {
     ClampSaturate,
     /// `FMin`/`FMax` as `dx.op.binary(FMin/FMax)`.
     FMinMaxOp,
+    /// f32 `FMin`/`FMax` as the reference's `max_min` (DXIL min/max plus the ±0 order).
+    FMinMaxReference,
+    /// f32 `FMed3` as the reference's `med3` (median, the least where any is NaN).
+    FMed3Reference,
     /// `FMed3` as max(min(a, b), min(max(a, b), c)).
     FMed3MinMax,
     /// Float compares as `fcmp` with the same predicate.
@@ -847,22 +851,34 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 self.rule(Rule::ClampSaturate);
                 each!(|me: &mut Self, e| me.unary_op("unary", s, 7, el(0, e)))
             }
-            Op::FMin { .. } | Op::FMax { .. } => {
+            Op::FMin { .. } | Op::FMax { .. } if discharged => {
                 need(2)?;
                 self.rule(Rule::FMinMaxOp);
-                self.stats.discharged += usize::from(discharged);
+                self.stats.discharged += 1;
                 let code = if matches!(i.op, Op::FMax { .. }) { 35 } else { 36 };
                 each!(|me: &mut Self, e| me.binary_op(s, code, el(0, e), el(1, e)))
             }
-            Op::FMed3 { .. } => {
+            Op::FMin { .. } | Op::FMax { .. } if s == Scalar::F32 => {
+                need(2)?;
+                self.rule(Rule::FMinMaxReference);
+                let max = matches!(i.op, Op::FMax { .. });
+                each!(|me: &mut Self, e| me.max_min(max, el(0, e), el(1, e)))
+            }
+            Op::FMed3 { .. } if discharged => {
                 need(3)?;
                 self.rule(Rule::FMed3MinMax);
+                self.stats.discharged += 1;
                 each!(|me: &mut Self, e| {
                     let lo = me.binary_op(s, 36, el(0, e), el(1, e))?;
                     let hi = me.binary_op(s, 35, el(0, e), el(1, e))?;
                     let hc = me.binary_op(s, 36, hi, el(2, e))?;
                     me.binary_op(s, 35, lo, hc)
                 })
+            }
+            Op::FMed3 { .. } if s == Scalar::F32 => {
+                need(3)?;
+                self.rule(Rule::FMed3Reference);
+                each!(|me: &mut Self, e| me.med3(el(0, e), el(1, e), el(2, e)))
             }
             Op::FCmp(cc) => {
                 need(2)?;
@@ -1481,6 +1497,73 @@ impl<'b, 'm> Emitter<'b, 'm> {
         Ok(out)
     }
 
+    /// `v_max_f32`/`v_min_f32` exactly as the reference lowers them (lower.rs `max_min`):
+    /// DXIL FMax/FMin, then of two zeros +0 unless both are -0 (max), -0 unless neither
+    /// (min); bare under the same host and clean-up switches the reference reads.
+    fn max_min(&mut self, max: bool, a: Val, b: Val) -> Result<Val> {
+        let r = self.binary_op(Scalar::F32, if max { 35 } else { 36 }, a, b)?;
+        let nonzero_k = |me: &Self, v: Val| me.br.const_float(v).is_some_and(|k| k & 0x7FFF_FFFF != 0);
+        if larp_shader::emit::host_float_bits() & 1 != 0
+            || (larp_shader::emit::shader_opt() & larp_shader::emit::bitcode::opt::BIT_ALG != 0
+                && (a == b || nonzero_k(self, a) || nonzero_k(self, b)))
+        {
+            return Ok(r);
+        }
+        let i32t = self.int_ty(32);
+        let f32t = self.scalar_ty(Scalar::F32);
+        let ia = self.cast(11, a, i32t)?;
+        let ib = self.cast(11, b, i32t)?;
+        let either = self.bin(11, ia, ib)?;
+        let magnitude = self.i32k(0x7FFF_FFFF);
+        let either = self.bin(10, either, magnitude)?;
+        let zero = self.i32k(0);
+        let zeros = self.cmp(32, either, zero)?;
+        let sign = self.bin(if max { 10 } else { 11 }, ia, ib)?;
+        let signed = self.cast(11, sign, f32t)?;
+        self.select(zeros, signed, r)
+    }
+
+    /// `v_med3_f32` exactly as the reference lowers it (lower.rs `med3`): the median by
+    /// DXIL FMin/FMax, the least of the three where any is NaN.
+    fn med3(&mut self, a: Val, b: Val, third: Val) -> Result<Val> {
+        if larp_shader::emit::host_float_bits() & 4 != 0 {
+            let k = [a, b, third].map(|x| self.br.const_float(x).map(f32::from_bits));
+            let ordered = match k {
+                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                _ => None,
+            };
+            if let Some((v, k1, k2, x, y)) = ordered
+                && !x.is_nan()
+                && !y.is_nan()
+            {
+                let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
+                let raised = self.binary_op(Scalar::F32, 35, v, lo)?;
+                return self.binary_op(Scalar::F32, 36, raised, hi);
+            }
+        }
+        let lo = self.binary_op(Scalar::F32, 36, a, b)?;
+        let hi = self.binary_op(Scalar::F32, 35, a, b)?;
+        let t = self.binary_op(Scalar::F32, 36, hi, third)?;
+        let median = self.binary_op(Scalar::F32, 35, lo, t)?;
+        let least = self.binary_op(Scalar::F32, 36, lo, third)?;
+        let i32t = self.int_ty(32);
+        let mut nan = None;
+        for x in [a, b, third] {
+            let bits = self.cast(11, x, i32t)?;
+            let mask = self.i32k(0x7FFF_FFFF);
+            let abs = self.bin(10, bits, mask)?;
+            let inf = self.i32k(0x7F80_0000);
+            let n = self.cmp(34, abs, inf)?;
+            nan = Some(match nan {
+                None => n,
+                Some(m) => self.bin(11, m, n)?,
+            });
+        }
+        self.select(nan.expect("three"), least, median)
+    }
+
     /// ISA float → int conversion: NaN → 0, saturating at the type's range.
     fn ftoi(&mut self, x: Val, signed: bool) -> Result<Val> {
         // As the reference lowers `v_cvt_[iu]32_f32`: D3D's `fpto[su]i` saturates and gives
@@ -1606,6 +1689,9 @@ fn native_exact(op: &Op) -> bool {
             | Op::Bfe { .. }
             | Op::FirstBit { .. }
             | Op::Kill
+            | Op::FMin { ieee: true }
+            | Op::FMax { ieee: true }
+            | Op::FMed3 { ieee: true }
     )
 }
 
