@@ -3402,7 +3402,7 @@ fn parse_texture_at_cache(raw: Option<&str>) -> bool {
 fn texture_at_cache_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_texture_at_cache(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref());
+        let on = parse_texture_at_cache(larp_core::switch::var("LARP_TEXTURE_AT_CACHE").ok().as_deref());
         if on {
             tracing::info!("resource: LARP_TEXTURE_AT_CACHE=1, per-thread texture_at cache enabled");
         }

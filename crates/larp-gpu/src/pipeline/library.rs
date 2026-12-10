@@ -65,7 +65,7 @@ pub(super) fn library_switch(value: Option<&str>) -> bool {
 fn library_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = library_switch(std::env::var("LARP_PIPELINE_LIBRARY").ok().as_deref());
+        let on = library_switch(larp_core::switch::var("LARP_PIPELINE_LIBRARY").ok().as_deref());
         if !on {
             tracing::info!(
                 "pipeline library: off (LARP_PIPELINE_LIBRARY=0), using individual blobs"
@@ -400,10 +400,10 @@ fn current_warm_stamp(device: Option<&ID3D12Device>) -> Option<[u8; 32]> {
     // signature + pipeline state + GPU adapter/driver identity.
     let translator: Option<[u8; 32]> = None;
     let replace = crate::shader_replace::fingerprint();
-    let leave_out = std::env::var("LARP_LEAVE_OUT").unwrap_or_default();
+    let leave_out = larp_core::switch::var("LARP_LEAVE_OUT").unwrap_or_default();
     let amd_glass_prepass =
-        std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
-    let skip_pipelines = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
+        larp_core::switch::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
+    let skip_pipelines = larp_core::switch::var("LARP_SKIP_PIPELINES").unwrap_or_default();
     compute_warm_stamp(
         translator,
         replace,
@@ -800,7 +800,7 @@ pub(super) fn parse_flush_quiet_ms(value: Option<&str>) -> u64 {
 fn flush_quiet_ms() -> u64 {
     static MS: OnceLock<u64> = OnceLock::new();
     *MS.get_or_init(|| {
-        let ms = parse_flush_quiet_ms(std::env::var("LARP_PLIB_FLUSH_QUIET_MS").ok().as_deref());
+        let ms = parse_flush_quiet_ms(larp_core::switch::var("LARP_PLIB_FLUSH_QUIET_MS").ok().as_deref());
         tracing::info!(
             quiet_ms = ms,
             "pipeline library: background .plib flushes and recycles wait for no title submission this long \
@@ -2250,7 +2250,7 @@ pub(super) fn migrate_on_warm() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = |name: &str| {
-            std::env::var(name).is_ok_and(|v| {
+            larp_core::switch::var(name).is_ok_and(|v| {
                 matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
             })
         };

@@ -1231,7 +1231,7 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
 pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
     static NAMES: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
     let names = NAMES.get_or_init(|| {
-        let text = std::env::var_os("LARP_SHADER_NAMES").and_then(|path| std::fs::read_to_string(path).ok());
+        let text = larp_core::switch::var_os("LARP_SHADER_NAMES").and_then(|path| std::fs::read_to_string(path).ok());
         text.iter()
             .flat_map(|t| t.lines())
             .filter_map(|line| {

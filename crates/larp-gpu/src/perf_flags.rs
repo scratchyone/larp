@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
-        let on = flag_on(std::env::var_os(var).as_deref());
+        let on = flag_on(larp_core::switch::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
@@ -44,7 +44,7 @@ pub(crate) fn opt_async_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     opt_copy_batch()
         && *ON.get_or_init(|| {
-            let on = async_copy_said(std::env::var_os("LARP_OPT_ASYNC_COPY").as_deref());
+            let on = async_copy_said(larp_core::switch::var_os("LARP_OPT_ASYNC_COPY").as_deref());
             tracing::info!(on, "perf: copy-queue batch sent from its own thread (LARP_OPT_ASYNC_COPY)");
             on
         })
@@ -147,7 +147,7 @@ pub(crate) fn parse_late_most(value: Option<&str>) -> usize {
 pub(crate) fn late_most() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let cap = parse_late_most(std::env::var("LARP_LATE_MOST").ok().as_deref());
+        let cap = parse_late_most(larp_core::switch::var("LARP_LATE_MOST").ok().as_deref());
         tracing::info!(cap, "perf: in-flight host list cap (LARP_LATE_MOST)");
         cap
     })
@@ -196,7 +196,7 @@ pub(crate) fn opt_state_elision() -> bool {
 #[inline]
 pub(crate) fn env_bool_default_off(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
-        let on = flag_on_default_off(std::env::var_os(var).as_deref());
+        let on = flag_on_default_off(larp_core::switch::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
         on
     })

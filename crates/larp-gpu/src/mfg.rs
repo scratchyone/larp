@@ -75,7 +75,7 @@ pub(crate) fn parse_enabled(value: Option<&str>) -> bool {
 
 /// Whether `LARP_MFG_UNLOCKER` is enabled (`1`, `true`, or `on`).
 pub fn enabled() -> bool {
-    parse_enabled(std::env::var("LARP_MFG_UNLOCKER").ok().as_deref())
+    parse_enabled(larp_core::switch::var("LARP_MFG_UNLOCKER").ok().as_deref())
 }
 
 /// Records whether an external `mfg\winmm.dll` / `MFGUnlocker.dll` was loaded.

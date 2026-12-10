@@ -38,7 +38,7 @@ pub fn ask_scale(value: f64) {
 pub fn virtual_hud() -> bool {
     static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *VIRTUAL.get_or_init(|| {
-        let value = std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").ok();
+        let value = larp_core::switch::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").ok();
         virtual_hud_said(value.as_deref())
     })
 }

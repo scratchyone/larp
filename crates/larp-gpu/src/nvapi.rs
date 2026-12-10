@@ -97,7 +97,7 @@ fn parse_env_bool(value: &str) -> Option<bool> {
 }
 
 fn cvv_asked() -> bool {
-    if let Ok(v) = std::env::var("LARP_CVV")
+    if let Ok(v) = larp_core::switch::var("LARP_CVV")
         && let Some(parsed) = parse_env_bool(&v)
     {
         return parsed;

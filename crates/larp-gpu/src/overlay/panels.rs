@@ -53,7 +53,7 @@ pub fn background() -> [[f32; 3]; 4] {
 
 
 fn var(key: &str) -> Option<String> {
-    std::env::var(format!("LARP_{}", key.to_ascii_uppercase())).ok().filter(|v| !v.trim().is_empty())
+    larp_core::switch::var(format!("LARP_{}", key.to_ascii_uppercase())).ok().filter(|v| !v.trim().is_empty())
 }
 
 /// A corner by its name: the top right unless another is named (`left` is

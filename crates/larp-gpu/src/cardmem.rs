@@ -415,7 +415,7 @@ static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
 /// `false`/`off`/`no`) says it for the run, whatever the card.
 fn pressure_on() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
-        parse_stream_pressure_override(std::env::var_os("LARP_STREAM_PRESSURE").as_deref())
+        parse_stream_pressure_override(larp_core::switch::var_os("LARP_STREAM_PRESSURE").as_deref())
     });
     static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if let Some(on) = *ASKED {
@@ -580,7 +580,7 @@ pub(crate) fn pressure() -> bool {
 /// says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| parse_alias_share_override(std::env::var_os("LARP_ALIAS_SHARE").as_deref()));
+        std::sync::LazyLock::new(|| parse_alias_share_override(larp_core::switch::var_os("LARP_ALIAS_SHARE").as_deref()));
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

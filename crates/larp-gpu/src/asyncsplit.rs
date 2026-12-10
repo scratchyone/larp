@@ -118,8 +118,8 @@ pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let asked = parse_mode(requested(
-            std::env::var_os("LARP_OPT_ASYNC_SPLIT").as_deref(),
-            std::env::var_os("LARP_OPT_ASYNC_COMPUTE").as_deref(),
+            larp_core::switch::var_os("LARP_OPT_ASYNC_SPLIT").as_deref(),
+            larp_core::switch::var_os("LARP_OPT_ASYNC_COMPUTE").as_deref(),
         ));
         let mode = if asked == Mode::Split && !crate::queues::async_compute() {
             tracing::warn!(
@@ -153,7 +153,7 @@ pub(crate) fn agnostic_layouts() -> bool {
 }
 
 fn env_count(name: &str, default: u32) -> u32 {
-    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    larp_core::switch::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
 /// The fewest dispatches a key's last span had for its next to be moved

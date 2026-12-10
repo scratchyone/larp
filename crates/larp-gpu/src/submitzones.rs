@@ -309,7 +309,7 @@ pub(crate) fn count(c: Count, n: u64) {
 /// word; off by default).
 fn parts_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parts_said(std::env::var_os("LARP_SUBMIT_PARTS").as_deref()))
+    *ON.get_or_init(|| parts_said(larp_core::switch::var_os("LARP_SUBMIT_PARTS").as_deref()))
 }
 
 /// `LARP_SUBMIT_PARTS`'s value read with the shared switch words

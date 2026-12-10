@@ -380,7 +380,7 @@ fn beside_exe(dir_name: &str) -> Result<String, String> {
 
 /// The DLL to load for `library`, or why there is none to look for.
 fn library_path(library: Library) -> Result<String, String> {
-    let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
+    let named = |var: &str| larp_core::switch::var(var).ok().filter(|p| !p.trim().is_empty());
     match library {
         Library::Amd => {
             let folder = match named("LARP_FSR_PATH") {

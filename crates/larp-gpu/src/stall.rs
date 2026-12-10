@@ -241,7 +241,7 @@ pub(crate) fn took(which: usize) {
 /// (`LARP_STALL_S`, 20 by default; 0: never).
 fn after_s() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| parse_stall_s(std::env::var("LARP_STALL_S").ok().as_deref()))
+    *S.get_or_init(|| parse_stall_s(larp_core::switch::var("LARP_STALL_S").ok().as_deref()))
 }
 
 /// `LARP_STALL_S`'s value in seconds, 20 when unset or not a number.
@@ -401,7 +401,7 @@ pub(crate) fn say(why: &str) {
     // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
     // if what stopped the title is the log itself (a writer that no
     // longer reads the output), the lines below never come out.
-    if let Some(dir) = std::env::var_os("LARP_DATA_DIR") {
+    if let Some(dir) = larp_core::switch::var_os("LARP_DATA_DIR") {
         use std::io::Write;
         if let Ok(mut file) =
             std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))

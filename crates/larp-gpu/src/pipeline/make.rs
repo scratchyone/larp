@@ -862,8 +862,8 @@ fn keep_drawn_pipelines_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         // The same reading as the preload run's own check (`preload_asked`),
         // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
-        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
-        !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
+        let preload = preload_asked(larp_core::switch::var("LARP_PRELOAD").ok().as_deref());
+        !preload && parse_keep_drawn_pipelines(larp_core::switch::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
     })
 }
 
@@ -983,7 +983,7 @@ fn keep_drawn_pipeline(key: &str) -> bool {
 
 fn keep_compute_pipeline() -> bool {
     static PRELOAD: OnceLock<bool> = OnceLock::new();
-    let preload = *PRELOAD.get_or_init(|| preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()));
+    let preload = *PRELOAD.get_or_init(|| preload_asked(larp_core::switch::var("LARP_PRELOAD").ok().as_deref()));
     if preload {
         return false;
     }
@@ -1013,11 +1013,11 @@ fn parse_keep_mesh_pipelines(value: Option<&str>, ram_gib: Option<u64>) -> usize
 fn keep_mesh_pipelines_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        let preload = preload_asked(larp_core::switch::var("LARP_PRELOAD").ok().as_deref());
         let cap = if preload {
             0
         } else {
-            parse_keep_mesh_pipelines(std::env::var("LARP_KEEP_MESH_PIPELINES").ok().as_deref(), total_ram_gib())
+            parse_keep_mesh_pipelines(larp_core::switch::var("LARP_KEEP_MESH_PIPELINES").ok().as_deref(), total_ram_gib())
         };
         if cap > 0 {
             refresh_proactive_mem_guard();
@@ -1087,10 +1087,10 @@ fn parse_warm_unique_ms(value: Option<&str>) -> bool {
 fn warm_unique_ms_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        let preload = preload_asked(larp_core::switch::var("LARP_PRELOAD").ok().as_deref());
         let on = !crate::host::on_wine()
             && !preload
-            && parse_warm_unique_ms(std::env::var("LARP_WARM_UNIQUE_MS").ok().as_deref());
+            && parse_warm_unique_ms(larp_core::switch::var("LARP_WARM_UNIQUE_MS").ok().as_deref());
         tracing::info!(
             warm_unique_ms = on,
             preload,
@@ -1144,7 +1144,7 @@ fn parse_warm_pace_ms(value: Option<&str>) -> u64 {
 fn warm_pace_ms() -> u64 {
     static PACE: OnceLock<u64> = OnceLock::new();
     *PACE.get_or_init(|| {
-        parse_warm_pace_ms(std::env::var("LARP_WARM_UNIQUE_MS_PACE_MS").ok().as_deref())
+        parse_warm_pace_ms(larp_core::switch::var("LARP_WARM_UNIQUE_MS_PACE_MS").ok().as_deref())
     })
 }
 
@@ -1270,7 +1270,7 @@ fn resident_max() -> usize {
     static MAX: OnceLock<usize> = OnceLock::new();
     *MAX.get_or_init(|| {
         let fix = super::ram_fix_enabled();
-        let max = parse_resident_max(std::env::var("LARP_PIPELINE_RESIDENT_MAX").ok().as_deref(), fix);
+        let max = parse_resident_max(larp_core::switch::var("LARP_PIPELINE_RESIDENT_MAX").ok().as_deref(), fix);
         tracing::info!(
             ram_fix = fix,
             resident_max = max,
@@ -1673,7 +1673,7 @@ fn budgeted_wait(
 fn quad_variant_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
+        let on = larp_core::switch::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
         if on {
             tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
         }
@@ -1728,7 +1728,7 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
+        let budget = parse_wait_budget(larp_core::switch::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
@@ -2418,7 +2418,7 @@ fn parse_keep_world_load(value: Option<&str>) -> bool {
 
 fn keep_world_load() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_keep_world_load(std::env::var("LARP_KEEP_WORLD_LOAD").ok().as_deref()))
+    *ON.get_or_init(|| parse_keep_world_load(larp_core::switch::var("LARP_KEEP_WORLD_LOAD").ok().as_deref()))
 }
 
 /// The detour of the title's render-phase build is placed
@@ -2544,7 +2544,7 @@ fn listed() {
 fn quad_prewarm() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_quad_prewarm(std::env::var("LARP_QUAD_PREWARM").ok().as_deref());
+        let on = parse_quad_prewarm(larp_core::switch::var("LARP_QUAD_PREWARM").ok().as_deref());
         if on {
             tracing::info!("pipelines (LARP_QUAD_PREWARM): quad mask variants of every depth-tested triangle pipeline are prewarmed");
         }
@@ -2794,7 +2794,7 @@ fn progress() {
                             "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
                         );
                     }
-                    if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
+                    if preload_asked(larp_core::switch::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);
                     } else {
                         super::blobs::flush_soon();
@@ -3474,8 +3474,8 @@ fn worker_count() -> (usize, usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let default = default_workers_for(logical, ram_gib);
-    let env_val = std::env::var("LARP_PRELOAD_THREADS")
-        .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
+    let env_val = larp_core::switch::var("LARP_PRELOAD_THREADS")
+        .or_else(|_| larp_core::switch::var("LARP_PRELOAD_CPU"))
         .ok();
     let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => Some((logical / 4).max(1)),
@@ -3591,7 +3591,7 @@ fn leaves_for_phase(index: usize, steady: usize, in_play: usize, holding: bool, 
 /// under Wine, the default elsewhere. Reserved, not committed: it costs
 /// address space, not memory.
 fn worker_stack() -> Option<usize> {
-    let mb = std::env::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let mb = larp_core::switch::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
     match mb {
         Some(0) => None,
         Some(mb) => Some(mb.min(1024) << 20),
@@ -3919,7 +3919,7 @@ fn workers() -> bool {
 /// `LARP_PIPELINE_HOLD_PRIORITY=normal|below`.
 fn raise_in_hold() -> bool {
     static RAISE: OnceLock<bool> = OnceLock::new();
-    *RAISE.get_or_init(|| parse_raise_in_hold(std::env::var("LARP_PIPELINE_HOLD_PRIORITY").ok().as_deref()))
+    *RAISE.get_or_init(|| parse_raise_in_hold(larp_core::switch::var("LARP_PIPELINE_HOLD_PRIORITY").ok().as_deref()))
 }
 
 fn parse_raise_in_hold(value: Option<&str>) -> bool {
@@ -4233,7 +4233,7 @@ fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        let value = std::env::var("LARP_LEAVE_OUT").ok();
+        let value = larp_core::switch::var("LARP_LEAVE_OUT").ok();
         let (hashes, invalid) = parse_leave_out(value.as_deref());
         if !invalid.is_empty() {
             tracing::warn!(
@@ -4248,7 +4248,7 @@ fn leave_out() -> &'static [String] {
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
+    if *KEEP.get_or_init(|| larp_core::switch::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
         return false;
     }
     static IS_AMD: OnceLock<bool> = OnceLock::new();
@@ -4275,7 +4275,7 @@ fn preload_done(made: u64) {
     super::blobs::flush();
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
-    let limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
+    let limit = Duration::from_secs(flush_limit_s(larp_core::switch::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
     let began = Instant::now();
     while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
         std::thread::sleep(Duration::from_millis(100));

@@ -2336,7 +2336,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            if std::env::var_os("LARP_TEST_SKIP_COMPUTE_PSO").is_some() {
+            if larp_core::switch::var_os("LARP_TEST_SKIP_COMPUTE_PSO").is_some() {
                 return None;
             }
             let content_hit = super::blobs::has_on_disk_or_library(&name, "mesh");
@@ -3410,7 +3410,7 @@ fn compiler_children_env() -> usize {
     static CHILDREN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CHILDREN.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let children = std::env::var("LARP_COMPILER_CHILDREN")
+        let children = larp_core::switch::var("LARP_COMPILER_CHILDREN")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&n| n > 0)
@@ -3460,14 +3460,14 @@ fn compute_slots(ram_fix: bool, blob_dir: bool, wine: bool, children: impl FnOnc
 }
 
 fn compiler_mem_mb_env() -> Option<u64> {
-    std::env::var("LARP_COMPILER_MEM_MB")
+    larp_core::switch::var("LARP_COMPILER_MEM_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| mb > 0)
 }
 
 fn compiler_recycle_env() -> u32 {
-    std::env::var("LARP_COMPILER_RECYCLE")
+    larp_core::switch::var("LARP_COMPILER_RECYCLE")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&n| n > 0)

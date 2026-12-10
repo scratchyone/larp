@@ -19,7 +19,7 @@ fn parse_rows(raw: Option<&str>) -> usize {
 /// Rows each "top" table shows in this run, read once.
 fn rows() -> usize {
     static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *ROWS.get_or_init(|| parse_rows(std::env::var("LARP_GPU_PROFILE_TOP").ok().as_deref()))
+    *ROWS.get_or_init(|| parse_rows(larp_core::switch::var("LARP_GPU_PROFILE_TOP").ok().as_deref()))
 }
 
 /// What a pipeline's work is.

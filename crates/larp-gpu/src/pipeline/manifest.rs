@@ -104,6 +104,190 @@ const PLACES: [&str; 11] = [
     "LARP_SDL_PATH",
     "LARP_MFG_UNLOCKER_DLL",
 ];
+/// The `LARP_` variables `larp-gpu` reads that do change, or have not been
+/// shown not to change, what a pipeline is described as: what
+/// [`affects_blobs`] already does with every `LARP_` variable not in
+/// [`RUNTIME_ONLY`], [`RUNTIME_ONLY_PREFIXES`] or [`PLACES`]. Listing them
+/// changes nothing; it makes each read a choice. A new read goes here or in
+/// `RUNTIME_ONLY` (`crates/larp-core/tests/env_switches.rs` fails otherwise;
+/// `docs/switches.md`). Moving one to `RUNTIME_ONLY` changes the identity of
+/// every manifest made with it set, so it is a decision, not a tidy-up.
+#[cfg_attr(not(test), allow(dead_code))]
+const MANIFEST_AFFECTING: [&str; 173] = [
+    "LARP_AFTERMATH",
+    "LARP_AFTERMATH_PATH",
+    "LARP_ALIAS_POOL_DUMP",
+    "LARP_ALIAS_SHARE",
+    "LARP_ALLOW_NO_RT",
+    "LARP_AMD_GLASS_PREPASS",
+    "LARP_ASK_WHY",
+    "LARP_ASYNC_COMPUTE",
+    "LARP_B8F3F797_REPLACE",
+    "LARP_BLOB_COMPILER",
+    "LARP_BORDERLESS_COMPOSED",
+    "LARP_BORDERLESS_EXACT",
+    "LARP_BUILD",
+    "LARP_BYTE_VIEWS",
+    "LARP_CAPTURE_FRAMES",
+    "LARP_CAPTURE_WORLD",
+    "LARP_CAPTURE_WORLD_EVERY",
+    "LARP_COMPILER_CHILDREN",
+    "LARP_COMPILER_MEM_MB",
+    "LARP_COMPILER_RECYCLE",
+    "LARP_COPY_MEMO",
+    "LARP_COPY_QUEUE_MIPS",
+    "LARP_CVV",
+    "LARP_D3D12_DEBUG",
+    "LARP_D3D12_DRED",
+    "LARP_D3D12_GBV",
+    "LARP_DESCRIPTOR_STRIPES",
+    "LARP_DISPLAY_MODE",
+    "LARP_DLSS_BIAS_MASK",
+    "LARP_DLSS_CROP_PADDING",
+    "LARP_DLSS_JITTER",
+    "LARP_DLSS_LOG",
+    "LARP_DLSS_PRESET",
+    "LARP_DLSS_RR",
+    "LARP_DLSS_RR_CAMERA",
+    "LARP_DLSS_RR_GBUFFER",
+    "LARP_DLSS_RR_HIT",
+    "LARP_DLSS_RR_PRESET",
+    "LARP_DLSS_RR_PROBE",
+    "LARP_DLSS_RR_PROBE_DIR",
+    "LARP_DLSS_RR_TRANSLATION",
+    "LARP_DRIVER_CACHE_KINDS",
+    "LARP_DUMP_DRAW_BYTES",
+    "LARP_DUMP_TARGETS",
+    "LARP_EXPERIMENTAL_VIRTUAL_HUD",
+    "LARP_FAST_HEAP_TABLES",
+    "LARP_FG_BACKEND",
+    "LARP_FG_HUDLESS",
+    "LARP_FG_HUDLESS_HASHES",
+    "LARP_FG_MIDFRAME",
+    "LARP_FG_PACE_MADE",
+    "LARP_FG_REFLEX_LIMIT",
+    "LARP_FORCE_ANISO",
+    "LARP_FSR_AUTO_EXPOSURE",
+    "LARP_FSR_FG_VERSION",
+    "LARP_FSR_PRE_EXPOSURE",
+    "LARP_GEOMETRY_TILED",
+    "LARP_GPU_DETILE",
+    "LARP_GPU_DETILE_MIN_BYTES",
+    "LARP_GPU_PROFILE_TOP",
+    "LARP_GPU_TIMING",
+    "LARP_GUARD_HOT",
+    "LARP_HDR",
+    "LARP_HDR_MAX_NITS",
+    "LARP_HDR_PAPER_WHITE",
+    "LARP_HEAP_CHECK",
+    "LARP_HEAP_COALESCE",
+    "LARP_HOST_RAM_FLOOR_MB",
+    "LARP_KEEP_MESH_PIPELINES",
+    "LARP_KEPT_CHECK",
+    "LARP_KEPT_MIPS_MB",
+    "LARP_LATE_MOST",
+    "LARP_LEAVE_OUT",
+    "LARP_LIBRARY_MIGRATE",
+    "LARP_MEMORY_ORPHANS",
+    "LARP_MFG_UNLOCKER",
+    "LARP_MIP_LOD_BIAS",
+    "LARP_MVFG_OFF",
+    "LARP_NAME_OBJECTS",
+    "LARP_NOTE_BUFFERS",
+    "LARP_NO_TEARING",
+    "LARP_NVIDIA_SHADOW_REPLACE",
+    "LARP_ONE_QUEUE",
+    "LARP_OPT_ASYNC_COMPUTE",
+    "LARP_OPT_ASYNC_SPLIT",
+    "LARP_OPT_ASYNC_SPLIT_MIN_DISPATCHES",
+    "LARP_OPT_ASYNC_SPLIT_MIN_DRAWS",
+    "LARP_OPT_BARRIERS",
+    "LARP_OPT_COALESCE_EXEC",
+    "LARP_OPT_COALESCE_SUBMIT",
+    "LARP_OPT_COPY_BATCH",
+    "LARP_OPT_DRAW_BATCH",
+    "LARP_OPT_DRAW_BATCH_DRAWS",
+    "LARP_OPT_FENCE_WAIT",
+    "LARP_OPT_LIST_REUSE",
+    "LARP_OPT_MERGE_GROUPS",
+    "LARP_OPT_RELEASE_HELD",
+    "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+    "LARP_OPT_SPLIT_BLOCKED",
+    "LARP_OPT_SPLIT_IDLE",
+    "LARP_OPT_STATE_ELISION",
+    "LARP_OPT_VIEW_MIRROR",
+    "LARP_OWNERLESS_VIEWS",
+    "LARP_PANEL_COLOR",
+    "LARP_PANEL_CORNER",
+    "LARP_PANEL_OPACITY",
+    "LARP_PERF_OVERLAY",
+    "LARP_PERF_OVERLAY_CORNER",
+    "LARP_PIPELINE_BLOBS",
+    "LARP_PIPELINE_LIBRARY",
+    "LARP_PIPELINE_RAM_FIX",
+    "LARP_PIPELINE_RESIDENT_MAX",
+    "LARP_PIX",
+    "LARP_PIX_MARKERS",
+    "LARP_PLIB_FLUSH_QUIET_MS",
+    "LARP_PSO_PROBE_DIR",
+    "LARP_PSO_PROBE_MAX",
+    "LARP_RECORD",
+    "LARP_RECORD_BACKLOG_MB",
+    "LARP_RECORD_CHUNK_MB",
+    "LARP_RECORD_CONSTANTS",
+    "LARP_RECORD_COPIES",
+    "LARP_RECORD_CROP",
+    "LARP_RECORD_DEPTH",
+    "LARP_RECORD_FIRST",
+    "LARP_RECORD_FLASH",
+    "LARP_RECORD_POOL_MB",
+    "LARP_RECORD_RING_MB",
+    "LARP_RECORD_TOGGLE_GB",
+    "LARP_REFLEX_SLEEP",
+    "LARP_RESIDENCY_PRIORITY",
+    "LARP_ROLLING_CONCURRENCY",
+    "LARP_ROLLING_PACE_MS",
+    "LARP_ROLLING_SHADERS",
+    "LARP_RR",
+    "LARP_RR_CAMERA",
+    "LARP_RR_GBUFFER",
+    "LARP_RR_HIT",
+    "LARP_RR_PRESET",
+    "LARP_RR_PROBE",
+    "LARP_RR_PROBE_DIR",
+    "LARP_RR_TRANSLATION",
+    "LARP_RT_POSITIONS_MB",
+    "LARP_RT_WHOLE",
+    "LARP_SAMPLER_ORDER",
+    "LARP_SER_RAYGEN",
+    "LARP_SHADER_NAMES",
+    "LARP_SHADER_REPLACE",
+    "LARP_SHADER_REPLACE_WATCH",
+    "LARP_SHADER_SAVE",
+    "LARP_SKIP_PIPELINES",
+    "LARP_SLFG_NO_CAMERA",
+    "LARP_SL_BUFFERS",
+    "LARP_SL_HUDLESS_COMPOSE",
+    "LARP_SL_TAG_BACKBUFFER",
+    "LARP_SPIN_PARK",
+    "LARP_STREAMED_FINAL_CHECK",
+    "LARP_STREAMLINE_LOG",
+    "LARP_STREAMLINE_VERIFY",
+    "LARP_STRETCH",
+    "LARP_TEST_SKIP_COMPUTE_PSO",
+    "LARP_TEXTURE_AT_CACHE",
+    "LARP_THREAD_PRIORITY",
+    "LARP_TILED_MIPS",
+    "LARP_UPSCALER",
+    "LARP_UPSCALER_EXACT_ASPECT",
+    "LARP_VRS",
+    "LARP_WARM_UNIQUE_MS",
+    "LARP_WARM_UNIQUE_MS_PACE_MS",
+    "LARP_WATCH_PICKS",
+    "LARP_WCHEAP_FINAL_CHECK",
+    "LARP_WINE_NO_SPARSE",
+    "LARP_WRITERS",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,7 +369,7 @@ pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
     }
-    let mode = parse_mode(std::env::var_os("LARP_WARM_MANIFEST").as_deref());
+    let mode = parse_mode(larp_core::switch::var_os("LARP_WARM_MANIFEST").as_deref());
     if mode == Mode::Off {
         tracing::info!("pipeline warm manifest: off (LARP_WARM_MANIFEST)");
         return;
@@ -538,7 +722,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     for name in larp_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
-        match std::env::var_os(name) {
+        match larp_core::switch::var_os(name) {
             Some(value) => {
                 let value = value.as_encoded_bytes();
                 hash.update(&[1]);
@@ -1080,6 +1264,13 @@ mod tests {
         // Not one of the words: warned of, and on.
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
+        }
+    }
+
+    #[test]
+    fn manifest_affecting_names_affect_blobs() {
+        for name in MANIFEST_AFFECTING {
+            assert!(affects_blobs(OsStr::new(name)), "{name} is listed as manifest-affecting but affects_blobs skips it");
         }
     }
 }

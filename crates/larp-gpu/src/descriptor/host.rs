@@ -717,7 +717,7 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
-        let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
+        let mode = larp_core::switch::var("LARP_DESCRIPTOR_STRIPES")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
@@ -3145,7 +3145,7 @@ fn parse_copy_memo(raw: Option<&str>) -> bool {
 pub(crate) fn copy_memo() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_copy_memo(std::env::var("LARP_COPY_MEMO").ok().as_deref());
+        let on = parse_copy_memo(larp_core::switch::var("LARP_COPY_MEMO").ok().as_deref());
         if on {
             tracing::info!("descriptor: LARP_COPY_MEMO=1, per-list weak shadow copy memo enabled");
         }
@@ -5402,7 +5402,7 @@ mod tests {
         // them, and every later one then fails to make a device (0x887A0007).
         // So this runs in a process of its own.
         const CHILD: &str = "LARP_TEST_DEBUG_LAYER_CHILD";
-        if std::env::var_os(CHILD).is_none() {
+        if larp_core::switch::var_os(CHILD).is_none() {
             let out =
                 std::process::Command::new(std::env::current_exe().expect("this test binary"))
                     .args([

@@ -172,7 +172,7 @@ fn retained_cap(value: Option<&str>) -> u64 {
 
 fn retained_cap_now() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
-    *CAP.get_or_init(|| retained_cap(std::env::var("LARP_PIPELINE_BLOBS_MEMORY_MB").ok().as_deref()))
+    *CAP.get_or_init(|| retained_cap(larp_core::switch::var("LARP_PIPELINE_BLOBS_MEMORY_MB").ok().as_deref()))
 }
 
 /// Retains `blob` under `name` in `map` for this process, the oldest
@@ -345,7 +345,7 @@ pub(super) fn store() -> Option<&'static Store> {
 pub(super) fn blobs_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = blobs_switch(std::env::var("LARP_PIPELINE_BLOBS").ok().as_deref());
+        let on = blobs_switch(larp_core::switch::var("LARP_PIPELINE_BLOBS").ok().as_deref());
         if !on {
             tracing::info!("pipeline blobs: off (LARP_PIPELINE_BLOBS=0), every pipeline is made anew");
         }
@@ -484,7 +484,7 @@ pub(crate) fn prepare_host() {
     if DIR.get().is_none() || !crate::host::on_wine() {
         return;
     }
-    let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
+    let config = larp_core::switch::var("VKD3D_CONFIG").unwrap_or_default();
     if config.split([',', ';']).any(|o| o.trim() == APP_CACHE) {
         return;
     }
@@ -950,7 +950,7 @@ pub(crate) fn reset_how() {
 fn driver_cache_only(kind: usize) -> bool {
     static KINDS_ON: OnceLock<[bool; 3]> = OnceLock::new();
     KINDS_ON.get_or_init(|| {
-        let value = std::env::var("LARP_DRIVER_CACHE_KINDS").unwrap_or_default();
+        let value = larp_core::switch::var("LARP_DRIVER_CACHE_KINDS").unwrap_or_default();
         let mut on = [false; 3];
         for k in value.split(',').map(str::trim) {
             if let Some(i) = KINDS.iter().position(|&n| n == k) {

@@ -313,7 +313,7 @@ pub(crate) fn legacy_95bc573_builds() -> Vec<[u8; 32]> {
             if name == "LARP_SHADER_OPT" {
                 None
             } else {
-                std::env::var_os(name).map(|v| v.as_encoded_bytes().to_vec())
+                larp_core::switch::var_os(name).map(|v| v.as_encoded_bytes().to_vec())
             }
         },
         LEGACY_95BC573_OPT_ALL,
@@ -330,7 +330,7 @@ pub(crate) fn legacy_95bc573_builds() -> Vec<[u8; 32]> {
     builds.push(default_build);
 
     // If the user explicitly set LARP_SHADER_OPT, also check the matching legacy key.
-    if let Ok(raw) = std::env::var("LARP_SHADER_OPT") {
+    if let Ok(raw) = larp_core::switch::var("LARP_SHADER_OPT") {
         let parsed = raw
             .trim()
             .strip_prefix("0x")
@@ -342,7 +342,7 @@ pub(crate) fn legacy_95bc573_builds() -> Vec<[u8; 32]> {
             heap_limit,
             title_limit,
             wave32,
-            |name| std::env::var_os(name).map(|v| v.as_encoded_bytes().to_vec()),
+            |name| larp_core::switch::var_os(name).map(|v| v.as_encoded_bytes().to_vec()),
             parsed,
         );
         if env_build != default_build {
