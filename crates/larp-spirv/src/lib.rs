@@ -33,7 +33,8 @@
 //! scratch, GDS, and the instructions no listed
 //! case covers.
 
-mod builder;
+/// The SPIR-V module builder, shared with `larp-midir`'s lowering.
+pub mod builder;
 mod compute;
 #[cfg(test)]
 mod tests;

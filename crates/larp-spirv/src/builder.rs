@@ -388,6 +388,24 @@ impl Builder {
             &[sampled_type, dim, 0, u32::from(arrayed), 0, sampled, 0],
         )
     }
+    /// `OpTypeImage` with every operand given.
+    #[allow(clippy::too_many_arguments)]
+    pub fn type_image_full(&mut self, sampled_type: Id, dim: u32, depth: u32, arrayed: bool, ms: bool, sampled: u32, format: u32) -> Id {
+        self.made(
+            op::TYPE_IMAGE,
+            &[sampled_type, dim, depth, u32::from(arrayed), u32::from(ms), sampled, format],
+        )
+    }
+    /// `OpUndef` of a type, made once (module scope).
+    pub fn undef(&mut self, ty: Id) -> Id {
+        if let Some(&id) = self.made.get(&(1, vec![ty])) {
+            return id;
+        }
+        let id = self.id();
+        put(&mut self.globals, 1, &[ty, id]);
+        self.made.insert((1, vec![ty]), id);
+        id
+    }
     pub fn type_sampler(&mut self) -> Id {
         self.made(op::TYPE_SAMPLER, &[])
     }
