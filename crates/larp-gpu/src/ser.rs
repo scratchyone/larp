@@ -12,10 +12,16 @@
 //! compute pipeline is set again after it, so the bound state stays what
 //! `crate::draw` recorded.
 //!
-//! Nothing changes without the switch, without the file, on a device below
-//! shader model 6.9, for a dispatch in parts (`group_base`) or one larger
-//! than `DispatchRays` takes, or when the state object cannot be made (each
-//! logged once): the compute dispatch runs as before.
+//! A compute dispatch of more groups than the host takes in one dimension
+//! (65,535, run in parts with a group base: `crate::draw`) is one
+//! `DispatchRays`: it takes up to 2^30 rays, and the ray generation build
+//! derives the group from the ray's index with the base left at 0.
+//!
+//! Nothing changes without the switch, without a compute replacement of the
+//! program in use or the file beside it, on a device below shader model
+//! 6.9, for a dispatch larger than `DispatchRays` takes, or when the state
+//! object cannot be made: the compute dispatch runs as before, and each
+//! reason is logged as a warning, once, with what it was for.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -96,25 +102,65 @@ fn device_runs_6_9(device: &ID3D12Device) -> bool {
 type Made = HashMap<(usize, std::path::PathBuf), (ID3D12RootSignature, Option<Arc<Rays>>)>;
 static MADE: Mutex<Option<Made>> = Mutex::new(None);
 
+/// Why a dispatch of a listed program runs as compute before its build is
+/// looked for (each logged once: [`fell_back`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fallback {
+    /// No group, or more rays than `DispatchRays` takes.
+    Size,
+    /// No compute replacement of the program in use: the ray generation
+    /// build is the replacement's and is looked for beside it.
+    NoReplacement,
+}
+
+/// The `DispatchRays` grid of a compute dispatch of `[x, y, z]` groups of
+/// [`GROUP`] threads, whatever the host's limit on groups (no parts).
+pub(crate) fn grid([x, y, z]: [u32; 3]) -> Result<[u32; 3], Fallback> {
+    let width = u64::from(x) * u64::from(GROUP);
+    let rays = width * u64::from(y) * u64::from(z);
+    if rays == 0 || rays > MAX_RAYS || width > u64::from(u32::MAX) {
+        return Err(Fallback::Size);
+    }
+    Ok([width as u32, y, z])
+}
+
+/// Says, once per reason, why a dispatch of `hash` runs as compute.
+fn fell_back(why: Fallback, hash: &str, groups: [u32; 3]) {
+    static SAID: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+    let [x, y, z] = groups;
+    SAID[why as usize].call_once(|| {
+        let what = match why {
+            Fallback::Size => "a dispatch DispatchRays cannot take (no rays, or over 2^30)",
+            Fallback::NoReplacement => {
+                "no compute replacement of the program is in use (its ray generation build is looked for in \
+                 ser\\ beside it)"
+            }
+        };
+        tracing::warn!(hash, groups = format_args!("{x}x{y}x{z}"), "SER: the program runs as compute: {what} (said once)");
+    });
+}
+
 /// The ray generation build to run in place of `p`'s compute dispatch of
 /// `groups`, if there is one to run (see the module's comment).
-pub(crate) fn rays(p: &HostPipeline, [x, y, z]: [u32; 3], in_parts: bool) -> Option<Arc<Rays>> {
-    if !on() || in_parts {
+pub(crate) fn rays(p: &HostPipeline, groups: [u32; 3]) -> Option<Arc<Rays>> {
+    if !on() {
         return None;
     }
-    let [stage] = p.stages.as_slice() else {
-        return None;
+    let hash = match p.stages.as_slice() {
+        [stage] => stage.shader.hash.as_str(),
+        _ => return None,
     };
-    let hash = stage.shader.hash.as_str();
     if !PROGRAMS.contains(&hash) {
         return None;
     }
-    let rays = u64::from(x) * u64::from(GROUP) * u64::from(y) * u64::from(z);
-    if rays == 0 || rays > MAX_RAYS || u64::from(x) * u64::from(GROUP) > u64::from(u32::MAX) {
-        once!(groups = format_args!("{x}x{y}x{z}"), "SER: a dispatch DispatchRays cannot take runs as compute");
+    if let Err(why) = grid(groups) {
+        fell_back(why, hash, groups);
         return None;
     }
-    let path = crate::shader_replace::raygen_path(hash)?;
+    let Some(path) = crate::shader_replace::raygen_path(hash) else {
+        fell_back(Fallback::NoReplacement, hash, groups);
+        return None;
+    };
     let key = (p.root.as_raw() as usize, path);
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(HashMap::new);
@@ -128,14 +174,18 @@ pub(crate) fn rays(p: &HostPipeline, [x, y, z]: [u32; 3], in_parts: bool) -> Opt
 
 /// The state object and shader table of the library at `path` under `root`.
 fn make(root: &ID3D12RootSignature, path: &std::path::Path, hash: &str) -> Option<Rays> {
-    let host = crate::host::host()?;
+    let Some(host) = crate::host::host() else {
+        tracing::warn!(hash, "SER: the program runs as compute: no host device");
+        return None;
+    };
     if !device_runs_6_9(&host.device) {
+        tracing::warn!(hash, "SER: the program runs as compute: the host device runs no shader model 6.9");
         return None;
     }
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) => {
-            tracing::info!(hash, path = %path.display(), error = %e, "SER: no ray generation build; the program runs as compute");
+            tracing::warn!(hash, path = %path.display(), error = %e, "SER: the program runs as compute: no ray generation build");
             return None;
         }
     };
@@ -185,14 +235,23 @@ fn make(root: &ID3D12RootSignature, path: &std::path::Path, hash: &str) -> Optio
             return None;
         }
     };
-    let properties: ID3D12StateObjectProperties = state.cast().ok()?;
+    let properties: ID3D12StateObjectProperties = match state.cast() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(hash, error = %e, "SER: the program runs as compute: the state object has no properties");
+            return None;
+        }
+    };
     // SAFETY: a live state object; the export is the library's.
     let id = unsafe { properties.GetShaderIdentifier(w!("main_rg")) };
     if id.is_null() {
         tracing::warn!(hash, "SER: the library has no export main_rg; the program runs as compute");
         return None;
     }
-    let table = table(&host.device, id.cast())?;
+    let Some(table) = table(&host.device, id.cast()) else {
+        tracing::warn!(hash, "SER: the program runs as compute: its shader table could not be made");
+        return None;
+    };
     // SAFETY: a live buffer.
     let record = unsafe { table.GetGPUVirtualAddress() };
     tracing::info!(
@@ -248,6 +307,11 @@ impl Rays {
     /// compute root signature and arguments are `p`'s, then sets `p`'s
     /// pipeline again.
     pub(crate) fn dispatch(&self, list: &HostList, p: &HostPipeline, [x, y, z]: [u32; 3]) {
+        let Ok([width, height, depth]) = grid([x, y, z]) else {
+            // SAFETY: an open list with everything set ([`rays`] took only a grid that fits).
+            unsafe { list.list.Dispatch(x, y, z) };
+            return;
+        };
         let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
             once!("SER: no ID3D12GraphicsCommandList4; the dispatch runs as compute");
             // SAFETY: an open list with everything set.
@@ -259,9 +323,9 @@ impl Rays {
                 StartAddress: self.record,
                 SizeInBytes: u64::from(D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES),
             },
-            Width: x * GROUP,
-            Height: y,
-            Depth: z,
+            Width: width,
+            Height: height,
+            Depth: depth,
             ..Default::default()
         };
         // SAFETY: an open list with the root signature and arguments set;
@@ -283,5 +347,27 @@ mod tests {
         assert!(PROGRAMS.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())));
         assert_eq!(TABLE_ALIGN, u64::from(D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT));
         assert!(u64::from(D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES) <= TABLE_ALIGN);
+    }
+
+    /// A dispatch the host runs in parts (over 65,535 groups in x, with a
+    /// group base) is one DispatchRays: the overnight run's `6d7fe774`
+    /// stayed compute with no reason logged when it went in parts.
+    #[test]
+    fn a_dispatch_in_parts_is_one_dispatch_rays() {
+        let part = crate::indirect::PART;
+        assert_eq!(grid([part + 1, 1, 1]), Ok([(part + 1) * GROUP, 1, 1]));
+        assert_eq!(grid([259_200, 1, 1]), Ok([259_200 * GROUP, 1, 1]));
+        assert_eq!(grid([4, 3, 2]), Ok([4 * GROUP, 3, 2]));
+    }
+
+    #[test]
+    fn dispatches_dispatch_rays_cannot_take_say_why() {
+        assert_eq!(grid([0, 1, 1]), Err(Fallback::Size));
+        assert_eq!(grid([1, 0, 1]), Err(Fallback::Size));
+        let most = (MAX_RAYS / u64::from(GROUP)) as u32;
+        assert_eq!(grid([most, 1, 1]), Ok([most * GROUP, 1, 1]));
+        assert_eq!(grid([most + 1, 1, 1]), Err(Fallback::Size));
+        assert_eq!(grid([most, 2, 1]), Err(Fallback::Size));
+        assert_eq!(grid([u32::MAX, 1, 1]), Err(Fallback::Size));
     }
 }

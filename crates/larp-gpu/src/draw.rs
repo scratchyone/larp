@@ -6044,7 +6044,7 @@ impl State {
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         let split_large = matches!(p.group_base, Some(_) if x > crate::indirect::PART);
-        let rays = crate::ser::rays(p, [x, y, z], split_large);
+        let rays = crate::ser::rays(p, [x, y, z]);
         let can_batch = rays.is_none() && batching() && !split_large && !list.queries().open();
         if can_batch {
             if self.sent.held_kind().is_some_and(|k| k != crate::host::BatchKind::Dispatch) {
@@ -6086,8 +6086,11 @@ impl State {
         list.note_program(|| format!("dispatch {}", p.name));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        match p.group_base {
-            Some((param, dword)) if x > crate::indirect::PART => {
+        match (&rays, p.group_base) {
+            // SM 6.9 Shader Execution Reordering: the program's ray generation
+            // build, in one DispatchRays whatever the groups (`crate::ser`).
+            (Some(rays), _) => rays.dispatch(list, p, [x, y, z]),
+            (None, Some((param, dword))) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
                 // and dword are the pipeline's.
@@ -6102,12 +6105,8 @@ impl State {
                 }
                 self.sent.forget(true, param);
             }
-            _ => match &rays {
-                // SM 6.9 Shader Execution Reordering: the program's ray generation build.
-                Some(rays) => rays.dispatch(list, p, [x, y, z]),
-                // SAFETY: an open list with everything set.
-                None => unsafe { list.list.Dispatch(x, y, z) },
-            },
+            // SAFETY: an open list with everything set.
+            (None, _) => unsafe { list.list.Dispatch(x, y, z) },
         }
         list.note_gpu_work();
         self.invalidate_vrs_image();
