@@ -17821,6 +17821,64 @@ mod int_image_load_tests {
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
     }
+
+    // HOME-3115: cross-lane lowering checked against the RDNA2 ISA (30-November-2020).
+
+    /// DS `ds_swizzle_b32 vdst, vaddr offset:offset` (op 53).
+    const fn ds_swizzle(vdst: u8, vaddr: u8, offset: u16) -> [u32; 2] {
+        [0x36 << 26 | 53 << 18 | offset as u32, (vdst as u32) << 24 | vaddr as u32]
+    }
+
+    /// v_readlane_b32 s2, v5, `lane` (an inline constant); v_cvt_f32_u32 v0, s2.
+    fn readlane_body(lane: u16) -> Vec<u32> {
+        let mut body = vop3(0x360, 2, 256 + 5, 128 + lane, 0).to_vec();
+        body.push(vop1(0x006, 0, 2));
+        body
+    }
+
+    /// RDNA2 ISA 12.12, V_READLANE_B32: "Lane is S1 % (32 if wave32, 64 if wave64)";
+    /// `SMEM[D] = VMEM[S0][S1[4:0]]` in wave32. So in this wave32 program lane 33 is lane 1.
+    /// (`waveReadLaneAt` of a lane past the host wave has no defined value.)
+    #[test]
+    fn wave32_readlane_takes_its_lane_modulo_32() {
+        assert_eq!(emit_image_load_cs(&readlane_body(33)), emit_image_load_cs(&readlane_body(1)));
+    }
+
+    /// RDNA2 ISA 12.12, V_WRITELANE_B32: "Lane is S1 % (32 if wave32, 64 if wave64)";
+    /// `VMEM[D][S1[4:0]] = SMEM[S0]` in wave32: lane 33 writes lane 1, where the lowering
+    /// compares the lane with 33 and writes none.
+    #[test]
+    fn wave32_writelane_takes_its_lane_modulo_32() {
+        let body = |lane: u16| vop3(0x361, 0, 2, 128 + lane, 0).to_vec();
+        assert_eq!(emit_image_load_cs(&body(33)), emit_image_load_cs(&body(1)));
+    }
+
+    /// RDNA2 ISA 12.13.1, DS_SWIZZLE_B32: offsets 0xC000..0xDFFF are the rotate mode and
+    /// 0xE000..0xFFFF the FFT mode; only offsets below 0xC000 with bit 15 set are the quad
+    /// permutation of offset[7:0]. Rotate left by 1 (0xC020) has lane 3 read lane 4, and FFT
+    /// 0xE000 has lane 1 read lane 16: neither stays in its quad.
+    #[test]
+    fn rotate_and_fft_swizzles_are_not_quad_swizzles() {
+        assert!(super::quad_swizzle(0x8000), "a basic quad permutation");
+        assert!(!super::quad_swizzle(0xC020), "rotate left by 1");
+        assert!(!super::quad_swizzle(0xC420), "rotate right by 1");
+        assert!(!super::quad_swizzle(0xE000), "FFT, mask 0");
+        assert!(!super::quad_swizzle(0xE010), "FFT, mask 0x10");
+    }
+
+    /// The same: a rotate or FFT swizzle must not lower as the quad permutation of its low
+    /// byte (0xC020 rotates left by 1; 0x8020 is quad_perm [0,0,2,0]; 0xE000 is the FFT
+    /// bit-reversal; 0x8000 broadcasts each quad's lane 0).
+    #[test]
+    fn rotate_and_fft_swizzles_lower_apart_from_quad_permutations() {
+        let swz = |offset: u16| {
+            let mut body = ds_swizzle(6, 5, offset).to_vec();
+            body.push(vop1(0x006, 0, 256 + 6));
+            emit_image_load_cs(&body)
+        };
+        assert_ne!(swz(0xC020), swz(0x8020), "rotate left by 1 lowered as quad_perm [0,0,2,0]");
+        assert_ne!(swz(0xE000), swz(0x8000), "FFT mask 0 lowered as quad_perm [0,0,0,0]");
+    }
 }
 
 #[cfg(test)]
