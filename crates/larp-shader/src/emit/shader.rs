@@ -96,6 +96,17 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// of them.
 pub const SLOT_TABLES: u8 = 252;
 
+/// `b<SLOT_TABLE_CBVS + k>` in [`ROOT_CBV_SPACE`], k below
+/// [`TABLE_CBVS_MOST`]: a root constant buffer view of the constants of the
+/// table's constant view at place k of [`super::HostShader::table_cbvs`]
+/// (`super::bitcode::opt::ROOT_CBV`). The host binds the bytes the raw view
+/// of that place's list word shows ([`SLOT_TABLES`]), on 256 bytes.
+pub const SLOT_TABLE_CBVS: u8 = 224;
+
+/// The most table places a program reads through root constant buffer
+/// views ([`SLOT_TABLE_CBVS`]).
+pub const TABLE_CBVS_MOST: u8 = 8;
+
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
 pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
@@ -220,6 +231,19 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// programs of mesh-shader pipelines (objects drawn black or flashing). The
 /// same rows read at an unknown row are always right.
 pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword the host sets: how a compute program whose
+/// host group runs several console groups of 32 threads (`slot` of them, side by side in x;
+/// [`super::lower::cs_coarsen`]) numbers its groups. [`GROUP_COARSE_AS_MADE`]: the host
+/// dispatched the title's own group count, and each host group runs its first console group
+/// alone (the program's groups are the console's). Otherwise bits 0 to 17 hold the console
+/// groups this dispatch (or part of one) runs, and bits 18 up the part: the part's first
+/// console group is the part times 65,535 times `slot`. A console group past the count runs
+/// nothing.
+pub const USER_GROUP_COARSE: u32 = 0x10b;
+/// [`USER_GROUP_COARSE`]'s value for a dispatch of the title's own group count.
+pub const GROUP_COARSE_AS_MADE: u32 = u32::MAX;
+/// Bits of [`USER_GROUP_COARSE`]'s console group count.
+pub const GROUP_COARSE_COUNT_BITS: u32 = 18;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -305,6 +329,12 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the module the last [`Shader::finish`] wrote.
+    pub(crate) static LAST_MODULE: std::cell::RefCell<Option<Module>> = const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -315,6 +345,10 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// What the lowering of a mesh shader leaves for `MESH_COUNTS`.
+    pub mesh_counts: super::bitcode::opt::MeshCounts,
+    /// Groupshared bytes `MESH_COUNTS` adds (the request it reads there).
+    pub mesh_shared_bytes: u32,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -336,6 +370,9 @@ pub(crate) struct Shader {
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
+    /// Console thread groups of 32 threads a host group of this compute shader runs, side by
+    /// side in x ([`super::lower::cs_coarsen`]); 1 for every other shader.
+    pub coarse: u32,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
@@ -347,6 +384,9 @@ impl Shader {
     /// Whether a compute shader's thread group is declared as one row (see
     /// [`Shader::host_threads`]).
     pub fn flat_group(&self) -> bool {
+        if self.coarse > 1 {
+            return true;
+        }
         match (self.threads, self.wave_size, self.mesh) {
             (Some(t), Some(wave), None) => {
                 wave != 0 && t[0] % wave != 0 && t.iter().product::<u32>() % wave == 0
@@ -374,7 +414,7 @@ impl Shader {
     /// the card until the title's watchdog ended the run).
     pub fn host_threads(&self) -> Option<[u32; 3]> {
         let t = self.threads?;
-        Some(if self.flat_group() { [t.iter().product(), 1, 1] } else { t })
+        Some(if self.flat_group() { [t.iter().product::<u32>() * self.coarse, 1, 1] } else { t })
     }
 
     pub fn new(pixel: bool) -> Self {
@@ -412,6 +452,8 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            mesh_counts: Default::default(),
+            mesh_shared_bytes: 0,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -423,6 +465,7 @@ impl Shader {
             ordered_views: false,
             threads: None,
             wave_size: None,
+            coarse: 1,
             lds_dwords: 0,
             lds: None,
             main,
@@ -892,17 +935,14 @@ impl Shader {
         });
     }
 
-    pub fn finish(mut self) -> Vec<u8> {
-        let ud_size = (self.user_data * 4).next_multiple_of(16);
-        self.fix_user_data_size(ud_size);
-        if self.mesh.is_some()
-            && let Some(inputs) = super::pixel_inputs()
-        {
-            self.cut_outputs(&inputs);
-        }
-        // The clean-up, before anything is declared about the code: a
-        // feature whose last use it removed must not be declared (the
-        // validator compares the flags with what the code uses).
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_passes(
+            super::shader_opt() & (super::bitcode::opt::MODULE | super::bitcode::opt::OPT_IN_MODULE),
+        )
+    }
+
+    /// What the clean-up reads of the program ([`Self::finish`]).
+    pub(crate) fn set_opt_context(&mut self) {
         self.m.preserve_fp_contraction = self.mesh.is_some()
             || self.geometry.is_some()
             || (!self.pixel && self.threads.is_none())
@@ -912,10 +952,54 @@ impl Shader {
                 .any(|o| o.name == "SV_Position" || o.name.starts_with("SV_Depth"));
         self.m.is_compute = self.threads.is_some();
         self.m.is_mesh_or_pixel = self.mesh.is_some() || self.pixel;
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+    }
+
+    /// [`Self::finish`] with the clean-up passes given (module bits).
+    pub(crate) fn finish_with_passes(mut self, passes: u64) -> Vec<u8> {
+        let ud_size = (self.user_data * 4).next_multiple_of(16);
+        self.fix_user_data_size(ud_size);
+        if let Some(mesh) = self.mesh
+            && super::shader_opt() & super::bitcode::opt::MESH_COUNTS != 0
+        {
+            let threads = self.threads.map_or(u32::MAX, |t| t[0]);
+            let plan = std::mem::take(&mut self.mesh_counts);
+            self.mesh_shared_bytes = self
+                .m
+                .exact_mesh_counts(&plan, mesh.max_vertices.min(threads), mesh.max_primitives)
+                .unwrap_or(0);
+        }
+        if self.mesh.is_some()
+            && let Some(inputs) = super::pixel_inputs()
+        {
+            self.cut_outputs(&inputs);
+        }
+        // The clean-up, before anything is declared about the code: a
+        // feature whose last use it removed must not be declared (the
+        // validator compares the flags with what the code uses).
+        self.set_opt_context();
+        #[cfg(feature = "decomp")]
+        let hooked = super::bitcode::bridge::before(&mut self.m);
         if passes != 0 {
             self.m.optimise(passes);
+            #[cfg(feature = "decomp")]
+            super::bitcode::bridge::after(&mut self.m);
             let used = self.m.usage();
+            // A decompiler hook may have put in code that uses a feature the lowering's
+            // did not: declare what the code uses (the interface check compares SFI0).
+            #[cfg(feature = "decomp")]
+            if hooked {
+                for (flag, on) in [
+                    (flags::WAVE_OPS, used.wave_ops),
+                    (flags::INT64, used.int64),
+                    (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
+                    (flags::RESOURCE_HEAP, used.heap_views),
+                    (flags::SAMPLER_HEAP, used.heap_samplers),
+                ] {
+                    if on {
+                        self.flags |= flag;
+                    }
+                }
+            }
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
@@ -1253,15 +1337,26 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
-        let bitcode = self.m.write();
-        let mut dxil = Vec::with_capacity(24 + bitcode.len());
-        dxil.extend((kind << 16 | 0x66).to_le_bytes());
-        dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
-        dxil.extend(b"DXIL");
-        dxil.extend(0x106u32.to_le_bytes());
-        dxil.extend(16u32.to_le_bytes());
-        dxil.extend((bitcode.len() as u32).to_le_bytes());
-        dxil.extend(&bitcode);
+        #[cfg(test)]
+        super::lane_reach_tests::note_runs(&self.m);
+        // Outputs every pipeline must compute bit for bit alike (position, clip and cull
+        // distances, depth): the attribution counts their backward slice.
+        #[cfg(feature = "attrib")]
+        {
+            self.m.invariant_sigs = self
+                .outputs
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e.kind, 3 | 6 | 7 | 17 | 18 | 19))
+                .map(|(i, _)| i as i64)
+                .collect();
+        }
+        let dxil = container::program(kind << 16 | 0x66, &self.m.write());
+        // DXC's optimizer over the module (opt-in, `super::dxc`).
+        let for_dxc = super::dxc_o3()
+            .then(|| container::program(kind << 16 | 0x66, &self.m.write_for_dxc()));
+        #[cfg(test)]
+        LAST_MODULE.with(|last| *last.borrow_mut() = Some(std::mem::take(&mut self.m)));
 
         let mut features = 0u64;
         if self.flags & flags::DOUBLES != 0 {
@@ -1317,7 +1412,7 @@ impl Shader {
             inputs: &self.inputs,
             outputs: &self.outputs,
             prims: &self.prims,
-            mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
+            mesh: self.mesh.map(|m| (m, self.lds_dwords * 4 + self.mesh_shared_bytes)),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
@@ -1331,7 +1426,14 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        let made = container::build(&parts);
+        let Some(program) = for_dxc else { return made };
+        let with = |dxil: &[u8]| {
+            let mut parts: Vec<(&[u8; 4], &[u8])> = parts.clone();
+            *parts.last_mut().expect("DXIL") = (b"DXIL", dxil);
+            container::build(&parts)
+        };
+        super::dxc::optimized(&program, with).unwrap_or(made)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

@@ -307,6 +307,20 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+/// A DXIL program part: the header (`kind` the program kind and version
+/// word, DXIL 1.6) and `bitcode`.
+pub(crate) fn program(kind: u32, bitcode: &[u8]) -> Vec<u8> {
+    let mut dxil = Vec::with_capacity(24 + bitcode.len());
+    dxil.extend(kind.to_le_bytes());
+    dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
+    dxil.extend(b"DXIL");
+    dxil.extend(0x106u32.to_le_bytes());
+    dxil.extend(16u32.to_le_bytes());
+    dxil.extend((bitcode.len() as u32).to_le_bytes());
+    dxil.extend(bitcode);
+    dxil
+}
+
 /// The container: parts in order, hashed.
 pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     let table = 0x20 + 4 * parts.len();

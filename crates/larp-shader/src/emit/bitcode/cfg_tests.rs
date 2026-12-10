@@ -8,7 +8,7 @@
 //! empty diamonds, one-way branches and chains of blocks with one way in.
 
 use super::interp::{Record, check_dominance, run};
-use super::opt::{CFG, MODULE};
+use super::opt::{CFG, GUARD_REGIONS, MODULE};
 use super::{Attr, Bin, Cast, Module, Term, Ty, V, pred};
 
 struct Rng(u64);
@@ -492,3 +492,103 @@ fn cfg_programs_compute_the_same() {
     assert!(fewer > 300);
 }
 
+
+/// A program of guarded runs as the lowering writes a body a console compiler ran with EXEC
+/// cleared: under one condition (either way round), work whose results are selected against
+/// the registers' old values, later work reading those selects, now and then a value read
+/// after the run or by a store inside it, other work in between, and a join after.
+fn guarded_program(seed: u64) -> Module {
+    let mut g = Gen::new(seed ^ 0x6a09_e667_f3bc_c908);
+    let mut pool: Vec<V> = (0..4).map(|_| g.read(0)).collect();
+    let mut conds = Vec::new();
+    let mut b = 0;
+    const OPS: [Bin; 6] = [Bin::Add, Bin::Sub, Bin::Mul, Bin::Xor, Bin::And, Bin::UDiv];
+    for _ in 0..1 + g.r.below(3) {
+        let c = g.cond(b, &pool, &mut conds);
+        let when = g.r.below(2) == 0;
+        for _ in 0..4 + g.r.below(12) {
+            match g.r.below(10) {
+                0 => {
+                    let x = g.pick(&pool);
+                    g.store(b, x);
+                }
+                1 => {
+                    let (x, y) = (g.pick(&pool), g.pick(&pool));
+                    let v = g.m.bin(b, Bin::Add, x, y);
+                    pool.push(v);
+                }
+                _ => {
+                    let op = OPS[g.r.below(OPS.len() as u64) as usize];
+                    let (x, y) = (g.pick(&pool), g.pick(&pool));
+                    let v = g.m.bin(b, op, x, y);
+                    let old = g.pick(&pool);
+                    let s = if when { g.m.select(b, c, v, old) } else { g.m.select(b, c, old, v) };
+                    pool.push(s);
+                    if g.r.below(8) == 0 {
+                        pool.push(v);
+                    }
+                }
+            }
+        }
+        if g.r.below(2) == 0 {
+            let (t, j) = (g.m.new_block(), g.m.new_block());
+            let d = g.cond(b, &pool, &mut conds);
+            g.m.terminate(b, Term::CondBr(d, t, j));
+            let x = g.pick(&pool);
+            let y = g.m.bin(t, Bin::Add, x, x);
+            g.m.terminate(t, Term::Br(j));
+            let phi = g.m.phi(j, g.i32t);
+            let z = g.pick(&pool);
+            g.m.set_phi(phi, vec![(y, t), (z, b)]);
+            pool.push(phi);
+            b = j;
+        }
+    }
+    for k in 0..4.min(pool.len()) {
+        let v = pool[pool.len() - 1 - k];
+        g.store(b, v);
+    }
+    g.m.terminate(b, Term::Ret);
+    g.m
+}
+
+/// [`GUARD_REGIONS`]: the module with guarded runs as branches does what it did with them in
+/// line (the same effects in the same order, the same arguments to every call reading other
+/// lanes, finishing alike), keeps every value made before it is read, and makes regions.
+#[test]
+fn guarded_runs_as_branches_compute_the_same() {
+    let (mut made, mut selects_before, mut selects_after) = (0, 0, 0);
+    let selects = |m: &Module| {
+        let reached = m.reached();
+        (0..m.blocks.len())
+            .filter(|&b| reached[b])
+            .flat_map(|b| m.blocks[b].body.iter())
+            .filter(|&&i| matches!(m.insts[i as usize].op, super::Op::Select(..)))
+            .count()
+    };
+    for seed in 0..1500u64 {
+        let original = guarded_program(seed);
+        check_dominance(&original).unwrap_or_else(|e| panic!("program {seed} (made): {e}"));
+        let mut without = guarded_program(seed);
+        without.optimise(MODULE);
+        let mut with = guarded_program(seed);
+        with.optimise(MODULE | GUARD_REGIONS);
+        check_dominance(&with).unwrap_or_else(|e| panic!("program {seed}: {e}"));
+        for s in 0..32 {
+            let y = run(&with, s, 4000);
+            for x in [run(&original, s, 4000), run(&without, s, 4000)] {
+                assert_eq!(x.finished, y.finished, "program {seed}: seed {s}: finishing");
+                assert_eq!(x.effects, y.effects, "program {seed}: seed {s}: effects");
+                let lanes = |r: &Record| r.lanes.iter().map(|l| l.1.clone()).collect::<Vec<_>>();
+                assert_eq!(lanes(&x), lanes(&y), "program {seed}: seed {s}: lane reads");
+            }
+        }
+        let (a, b) = (selects(&without), selects(&with));
+        made += usize::from(count(&with).1 > count(&without).1);
+        selects_before += a;
+        selects_after += b;
+        let _ = with.write();
+    }
+    eprintln!("regions in {made} of 1500 programs; selects {selects_before} -> {selects_after}");
+    assert!(made > 300, "{made}");
+}

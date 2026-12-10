@@ -1,0 +1,21 @@
+[package]
+name = "larp-decomp"
+description = "Decompile GFX10 machine SSA into a typed structured IR (DIR) and recompile it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-shader = { workspace = true, features = ["decomp"] }
+larp-midir = { path = "../larp-midir" }
+
+[dev-dependencies]
+zlib-rs.workspace = true
+blake3.workspace = true
+# The ISA reference interpreter the lift is tested against (synthetic programs only).
+rdna2-sem = { path = "../rdna2-sem" }
+
+[lints]
+workspace = true
