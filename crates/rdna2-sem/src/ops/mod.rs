@@ -14,6 +14,7 @@ pub mod wave;
 pub mod int;
 pub mod conv;
 pub mod trans;
+pub mod fuzzextra;
 
 /// How an operand or result is typed, for modifiers and for tests' input choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,6 +134,7 @@ pub fn all() -> Vec<Op> {
     v.extend(int::ops());
     v.extend(conv::ops());
     v.extend(trans::ops());
+    v.extend(fuzzextra::ops());
     v
 }
 
