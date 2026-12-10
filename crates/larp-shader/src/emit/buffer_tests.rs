@@ -924,6 +924,42 @@ mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// The f32 output modifier turns a zero result into +0 (RDNA2 with IEEE off
+    /// and f32 denormals flushed): `v_add_f32 v0, v1, v2` with `mul:2`, `mul:4`
+    /// and `div:2` on sums that are -0, +0 or nonzero. A nonzero result keeps
+    /// its sign; a plain multiply would keep -0 as -0.
+    #[test]
+    fn f32_output_modifier_gives_positive_zero_for_a_zero_result() {
+        let f = |x: f32| x.to_bits();
+        let pairs = [
+            (0x8000_0000, 0x8000_0000),
+            (0x8000_0000, 0x0000_0000),
+            (0x0000_0000, 0x8000_0000),
+            (f(1.0), f(-1.0)),
+            (f(-1.5), f(0.25)),
+            (0x8000_0000, f(-2.0)),
+            (f(3.0), 0x0000_0000),
+        ];
+        let cases: Vec<[u32; 4]> = pairs.iter().map(|&(a, b)| [a, b, 0, 0]).collect();
+        for (omod, k) in [(1u32, 2.0f32), (2, 4.0), (3, 0.5)] {
+            // VOP3 v_add_f32 v0, v1, v2 (opcode 0x103) with the omod field set.
+            let body = [
+                0x35 << 26 | 0x103 << 16,
+                omod << 27 | (vgpr(2) as u32) << 9 | vgpr(1) as u32,
+            ];
+            let shader = build_valu_cs(&body);
+            run_cases(&shader, &cases, |backend, case, got| {
+                let sum = f32::from_bits(case[0]) + f32::from_bits(case[1]);
+                let want = if sum == 0.0 { 0 } else { (sum * k).to_bits() };
+                assert_eq!(
+                    got, want,
+                    "{backend}: {:#010x} + {:#010x}, omod {omod}: {got:#010x}, want {want:#010x}",
+                    case[0], case[1]
+                );
+            });
+        }
+    }
+
     mod host_float_tests {
         use super::*;
 
