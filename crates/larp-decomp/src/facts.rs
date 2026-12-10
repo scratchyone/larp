@@ -703,6 +703,35 @@ fn u24(a: IFact) -> IFact {
     if a.hi < 1 << 24 { a } else { iand(a, IFact::konst(0x00FF_FFFF)) }
 }
 
+/// What the facts may assume about DXIL ops the checker (T4, `smt.rs`) does not define to
+/// the bit. Off by default: the checker models them as uninterpreted functions with no
+/// constraint, so a fact derived from their results (and every rewrite relying on it)
+/// cannot be proven there. `LARP_T2_AXIOMS` (comma list) turns them on for measurement
+/// or once the checker asserts the same axioms:
+/// - `uf`: results of `rcp`/`rsq`/`sqrt`/`exp2`/`log2`/`sin`/`cos`/`frc`/f32 `fma` (dx.op
+///   FMad) are bounded as the hardware computes them (relative slack [`APPROX`]).
+/// - `zpair`: DXIL FMax/FMin of a +0/−0 pair returns one of the two zeros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Axioms {
+    pub uf: bool,
+    pub zpair: bool,
+}
+
+pub fn axioms() -> Axioms {
+    static A: std::sync::OnceLock<Axioms> = std::sync::OnceLock::new();
+    *A.get_or_init(|| {
+        let v = std::env::var("LARP_T2_AXIOMS").unwrap_or_default();
+        let has = |k: &str| v.split(',').any(|x| x.trim() == k);
+        Axioms { uf: has("uf"), zpair: has("zpair") }
+    })
+}
+
+/// Ops whose DXIL form is driver-defined (an unconstrained UF in the checker).
+pub fn uf_op(op: &Op, ty: Scalar) -> bool {
+    matches!(op, Op::Rcp | Op::Rsq | Op::Sqrt | Op::Exp2 | Op::Log2 | Op::Sin | Op::Cos | Op::Frac | Op::RcpVariant(_))
+        || (matches!(op, Op::Fma) && ty == Scalar::F32)
+}
+
 /// The transfer function: facts of a node from its args' facts. Every arm over-approximates
 /// the op's reference semantics.
 pub fn transfer(dag: &ExprDag, n: NodeId, f: &dyn Fn(NodeId) -> Fact) -> Fact {
@@ -722,6 +751,9 @@ pub fn transfer(dag: &ExprDag, n: NodeId, f: &dyn Fn(NodeId) -> Fact) -> Fact {
         }
         NodeOp::Ir(op) => op,
     };
+    if uf_op(op, ty) && !axioms().uf {
+        return Fact::top(ty);
+    }
     let r = match (op, ty) {
         (Op::Const(v), Scalar::F32) if v.len() == 1 => Fact::F(FFact::konst(v[0] as u32)),
         (Op::Const(v), Scalar::I32) if v.len() == 1 => Fact::I(IFact::konst(v[0] as u32)),

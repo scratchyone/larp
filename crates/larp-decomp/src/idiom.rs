@@ -343,7 +343,8 @@ pub fn find_once(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
                 let fix_dead = !(exact0(&a) && exact0(&b)) || (!a.nzero && !b.nzero) || (!a.pzero && !b.pzero);
                 if fix_dead {
                     Some(MM_NOFIX)
-                } else if insensitive(id) {
+                } else if insensitive(id) && crate::facts::axioms().zpair {
+                    // bare FMax/FMin of a ±0 pair is an unconstrained UF in the checker
                     Some(MM_SIGN_SINK)
                 } else {
                     None
@@ -634,6 +635,54 @@ mod tests {
         let all = find(&d, &t);
         assert!(all.iter().any(|r| r.node == v && r.rule == LM_SIGN_SINK), "{all:?}");
         assert!(!all.iter().any(|r| r.node == y && r.rule == LM_NATIVE), "{all:?}");
+    }
+
+    /// Counterexample (T2b soundness triage): sqrt is a driver-defined op, an unconstrained
+    /// UF in the checker. Facts that bound its result (sqrt(itof(i)) ≥ +0) let
+    /// legacy(sqrt(x), 2) become a plain fmul, but the UF may answer −0: legacy gives +0,
+    /// fmul −0. With the checker's semantics (no `uf` axiom) the rule must not fire.
+    #[test]
+    fn no_rule_on_facts_from_driver_defined_ops() {
+        use crate::dag::{ExprDag, NodeOp};
+        use crate::ir::{Op, Scalar};
+        let mut d = ExprDag::default();
+        let i = d.input(Scalar::I32, 0, false);
+        let x = d.push(NodeOp::Ir(Op::IToF { signed: false }), Scalar::F32, vec![i], false);
+        let s = d.push(NodeOp::Ir(Op::Sqrt), Scalar::F32, vec![x], false);
+        let two = d.konst(Scalar::F32, u64::from(2.0f32.to_bits()));
+        let m = d.push(NodeOp::Ir(Op::MulLegacy), Scalar::F32, vec![s, two], false);
+        d.roots.push(m);
+        let t = crate::facts::solve(&d);
+        assert_eq!(t.get(s).f(), FFact::TOP);
+        let rws = find(&d, &t);
+        // only the constant's test may go
+        assert!(rws.iter().filter(|r| r.node == m).all(|r| r.rule == LM_DROP_B), "{rws:?}");
+        // the checker's counterexample: UF sqrt = −0
+        let (a, b) = (-0.0f32, 2.0f32);
+        let legacy = if a == 0.0 || b == 0.0 { 0.0f32 } else { a * b };
+        assert_ne!(legacy.to_bits(), (a * b).to_bits());
+    }
+
+    /// Counterexample: a bare FMax of a +0/−0 pair is an unconstrained UF in the checker
+    /// (smt.rs `dx.*.35.zeros`), so even a zero-sign-insensitive reader (fcmp) can see a
+    /// different value (e.g. NaN). MM_SIGN_SINK needs the `zpair` axiom.
+    #[test]
+    fn no_maxmin_sign_sink_without_zero_pair_axiom() {
+        use crate::dag::{ExprDag, NodeOp};
+        use crate::ir::{Cc, Op, Scalar};
+        let mut d = ExprDag::default();
+        let i = d.input(Scalar::I32, 0, false);
+        let one = d.konst(Scalar::I32, 1);
+        let bit = d.push(NodeOp::Ir(Op::And), Scalar::I32, vec![i, one], false);
+        let a = d.push(NodeOp::Ir(Op::IToF { signed: false }), Scalar::F32, vec![bit], false); // {+0, 1}
+        let b = d.push(NodeOp::Ir(Op::FNeg), Scalar::F32, vec![a], false); // {−0, −1}
+        let mx = d.push(NodeOp::Ir(Op::FMax { ieee: false }), Scalar::F32, vec![a, b], false);
+        let z = d.konst(Scalar::F32, 0);
+        let c = d.push(NodeOp::Ir(Op::FCmp(Cc::Eq)), Scalar::I1, vec![mx, z], false);
+        d.roots.push(c);
+        let t = crate::facts::solve(&d);
+        let once = find_once(&d, &t);
+        assert!(!once.iter().any(|r| r.node == mx), "{once:?}");
     }
 
     #[test]
