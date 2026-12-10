@@ -22,6 +22,7 @@ pub mod shaders {
     shader!(CS_IMG, "cs_img");
     shader!(VS_PULL, "vs_pull");
     shader!(PS_COLOR, "ps_color");
+    shader!(PS_POS, "ps_pos");
     /// Vulkan only (no DXIL): the title layout.
     pub const CS_TITLE: ShaderCode<'static> = ShaderCode { dxil: &[], spirv: include_bytes!("../shaders/cs_title.spv") };
 }
@@ -183,6 +184,7 @@ pub fn checks<D: Device>() -> Vec<Check<D>> {
         ("copy_texture_regions", copy_texture_regions::<D>),
         ("timestamps_queues", timestamps_queues::<D>),
         ("occlusion", occlusion::<D>),
+        ("vrs", vrs::<D>),
     ]
 }
 
@@ -1578,6 +1580,94 @@ fn occlusion<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
         ensure!(n[0] == 64, "quad counted {} samples, not 64", n[0]);
     } else {
         ensure!(n[0] > 0, "quad counted none");
+    }
+    Ok(out)
+}
+
+/// Variable rate shading (D3D12 tier 2 / VK_KHR_fragment_shading_rate): a
+/// full-target quad whose colour is its fragment position, three ways: the
+/// list's rate 2x2; a rate image (left half of the tiles 2x2, right half 1x1)
+/// that overrides the list's 1x1; and 1x1. Each 2x2 block is one colour where
+/// the rate is 2x2, and neighbours differ where it is 1x1. Nothing to check
+/// without VRS (the bytes are then empty, on every backend).
+fn vrs<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let Some(caps) = h.dev.caps().vrs else { return Ok(Vec::new()) };
+    const S: u32 = 64;
+    let tile = caps.tile.max(1);
+    ensure!(!caps.image || S % (2 * tile) == 0, "tile {tile} does not divide the {S}-pixel target in halves");
+    let quad = [[-1.0, -1.0, 0.5, 1.0], [-1.0, 3.0, 0.5, 1.0], [3.0, -1.0, 0.5, 1.0]];
+    let _vb = vertex_buffer(h, &quad, 23)?;
+    let p = h.dev.create_graphics_pipeline(&GraphicsDesc {
+        vs: shaders::VS_PULL,
+        ps: Some(shaders::PS_POS),
+        topology: Topology::TriangleList,
+        cull: Cull::None,
+        front_ccw: false,
+        depth_clip: true,
+        targets: &[ColorTarget { format: Format::Rgba8Unorm, blend: None, write_mask: 0xf }],
+        depth: None,
+        label: "vrs",
+    })?;
+    // The rate image: one R8 texel per tile, left half 2x2, right half 1x1.
+    let (iw, ih) = (S / tile, S / tile);
+    let img_desc = TextureDesc::d2(Format::R8Uint, iw, ih, TextureUsage::SHADING_RATE | TextureUsage::COPY_DST);
+    let img = if caps.image {
+        let t = h.dev.create_texture(&img_desc, Placement::Committed)?;
+        let pitch = aligned_row_pitch(Format::R8Uint, iw);
+        let mut staged = vec![0u8; (pitch * ih) as usize];
+        for y in 0..ih as usize {
+            for x in 0..iw as usize {
+                staged[y * pitch as usize + x] = if (x as u32) < iw / 2 { ShadingRate::R2X2.0 } else { ShadingRate::R1X1.0 };
+            }
+        }
+        let up = h.upload(&staged)?;
+        h.run(QueueKind::Graphics, |l| {
+            l.barriers(&[], &[], &[tex_barrier::<D>(&t, Layout::Undefined, Layout::CopyDest)]);
+            l.copy_buffer_to_texture(&up, BufferLayout { offset: 0, row_pitch: pitch, rows: ih }, &t, TexRegion::whole(&img_desc, 0, 0));
+            l.barriers(&[], &[], &[tex_barrier::<D>(&t, Layout::CopyDest, Layout::ShadingRate)]);
+        })?;
+        Some(t)
+    } else {
+        None
+    };
+    let mut out = Vec::new();
+    for mode in 0..3 {
+        if mode == 1 && img.is_none() {
+            continue;
+        }
+        let desc = TextureDesc::d2(Format::Rgba8Unorm, S, S, TextureUsage::RENDER_TARGET);
+        let rt = h.dev.create_texture(&desc, Placement::Committed)?;
+        h.run(QueueKind::Graphics, |l| {
+            l.barriers(&[], &[], &[tex_barrier::<D>(&rt, Layout::Undefined, Layout::RenderTarget)]);
+            l.begin_render(&RenderDesc {
+                colors: &[RenderTarget { view: TextureView::target(&rt, 0, 0), load: LoadOp::Clear([0.0; 4]), store: true }],
+                depth: None,
+                width: S,
+                height: S,
+                shading_rate_image: if mode == 1 { img.as_ref() } else { None },
+            });
+            l.set_pipeline(&p);
+            l.set_descriptor_heaps(&h.res, &h.smp);
+            l.push(0, &push_words([23, 0, 0, 0], [0; 4], [0.0, 0.0, 0.25, 1.0]));
+            viewport::<D>(l, S);
+            match mode {
+                0 => l.set_shading_rate(ShadingRate::R2X2, [ShadingCombiner::Passthrough; 2]),
+                1 => l.set_shading_rate(ShadingRate::R1X1, [ShadingCombiner::Passthrough, ShadingCombiner::Override]),
+                _ => l.set_shading_rate(ShadingRate::R1X1, [ShadingCombiner::Passthrough; 2]),
+            }
+            l.draw(3, 1, 0, 0);
+            l.end_render();
+        })?;
+        let px = read_texture(h, &rt, &desc, Layout::RenderTarget)?;
+        let at = |x: u32, y: u32| &px[((y * S + x) * 4) as usize..][..4];
+        for by in (0..S).step_by(2) {
+            for bx in (0..S).step_by(2) {
+                let coarse = mode == 0 || (mode == 1 && bx < S / 2);
+                let same = at(bx, by) == at(bx + 1, by) && at(bx, by) == at(bx, by + 1) && at(bx, by) == at(bx + 1, by + 1);
+                ensure!(same == coarse, "mode {mode}: block at {bx},{by} {} one colour", if coarse { "is not" } else { "is" });
+            }
+        }
+        out.extend(px);
     }
     Ok(out)
 }
