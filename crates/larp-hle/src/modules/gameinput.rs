@@ -269,7 +269,7 @@ pub enum LastInput {
 
 /// A pad of `kind` was used: its prompts show at once ([`device`]).
 fn note_input(kind: LastInput) {
-    device::note_pad(kind);
+    device::note_pad(kind, now());
 }
 
 /// The device whose prompts show: a pad at once when it is used, the
@@ -277,6 +277,12 @@ fn note_input(kind: LastInput) {
 /// used.
 pub fn last_input() -> Option<LastInput> {
     device::shown()
+}
+
+/// Whether the keyboard and mouse are the device in use (prompts and
+/// targeting follow it).
+pub fn kbm_in_use() -> bool {
+    device::kbm_shown()
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
@@ -1310,8 +1316,9 @@ impl State {
         if pressed_now {
             device::note_kbm(device::Kbm::Press, now);
         } else if !keys.is_empty() {
-            device::note_kbm(device::Kbm::Activity, now);
+            device::note_kbm(device::Kbm::Held, now);
         }
+        crate::targeting::tick(device::kbm_shown());
         let mapped = !blocked && maps_keys();
         let mixed = !blocked && any_pad && mouse::mixed_input_active_now();
         if std::mem::replace(&mut self.mapped, mapped) != mapped && !mixed {

@@ -1222,6 +1222,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
+    // SAFETY: the caller's block.
+    unsafe { crate::targeting::applying(block) };
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
