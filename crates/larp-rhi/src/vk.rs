@@ -539,6 +539,41 @@ fn blend_op(b: BlendOp) -> vk::BlendOp {
 }
 
 impl Inner {
+    /// Fills a new buffer with zeros on the graphics queue and waits.
+    fn zero_buffer(&self, buffer: vk::Buffer, size: u64) -> Result<()> {
+        let slot = &self.queues[QueueKind::Graphics as usize];
+        let d = &self.device;
+        unsafe {
+            let pool = d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(slot.family).flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                None,
+            )?;
+            let cmd = d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
+            )?[0];
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            d.cmd_fill_buffer(cmd, buffer, 0, vk::WHOLE_SIZE, 0);
+            let b = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b));
+            d.end_command_buffer(cmd)?;
+            let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+            let r = {
+                let _g = slot.lock.lock().unwrap();
+                d.queue_submit2(slot.queue, &[vk::SubmitInfo2::default().command_buffer_infos(&cmds)], fence)
+            };
+            let w = r.and_then(|()| d.wait_for_fences(&[fence], true, u64::MAX));
+            d.destroy_fence(fence, None);
+            d.destroy_command_pool(pool, None);
+            w.with_context(|| format!("zeroing a {size}-byte buffer"))?;
+        }
+        Ok(())
+    }
+
     fn share_buffer<'a>(&'a self, info: vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
         if self.families.len() > 1 {
             info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.families)
@@ -1333,6 +1368,11 @@ impl Device for VkDevice {
             _ => std::ptr::null_mut(),
         };
         let address = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw)) };
+        if own.is_some() && desc.mem == MemKind::Device {
+            // D3D12 hands out committed resources zeroed; programs (and
+            // tapes) may rely on it.
+            self.inner.zero_buffer(raw, desc.size)?;
+        }
         Ok(Buffer { inner: self.inner.clone(), raw, own, mapped, address, desc: *desc })
     }
 
