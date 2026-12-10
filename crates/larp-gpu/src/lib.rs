@@ -115,6 +115,7 @@ pub mod reflex;
 pub mod regions;
 mod render_graph;
 mod framec;
+mod workgraph;
 mod residency;
 pub mod resource;
 pub mod root;
