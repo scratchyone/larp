@@ -257,7 +257,7 @@ fn main() {
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads {
-                    std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || {
+                    std::thread::Builder::new().stack_size(4 << 30).spawn_scoped(s, || {
                         loop {
                             let k = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&i) = ps_needed.get(k) else { break };
@@ -331,7 +331,7 @@ fn main() {
     let t0 = std::time::Instant::now();
     std::thread::scope(|s| {
         for _ in 0..threads {
-            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || {
+            std::thread::Builder::new().stack_size(4 << 30).spawn_scoped(s, || {
                 loop {
                     // Every 8th program first, then the next residue: a run cut short is
                     // still a set of whole strided slices.
