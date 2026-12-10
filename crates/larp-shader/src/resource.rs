@@ -491,7 +491,10 @@ impl<'a> Tracer<'a> {
     }
 
     /// Optimistic copy propagation: a move's result is its source's
-    /// origin, a phi's the one origin its arguments agree on.
+    /// origin, a phi's the one origin its arguments agree on. A phi whose
+    /// arguments once disagreed stays its own origin, so the rounds settle:
+    /// otherwise phis of nested loops that pass one value around can take
+    /// turns being a copy and their own origin, every round.
     fn propagate_copies(&self, n: usize) -> Result<Vec<Term>, ShaderError> {
         let mut o: Vec<Option<Term>> = vec![None; n];
         for &(_, v) in &self.p.inputs {
@@ -504,6 +507,9 @@ impl<'a> Tracer<'a> {
                 let block = &self.p.blocks[b];
                 for phi in &block.phis {
                     let own = Term::Value(phi.value);
+                    if o[phi.value.0 as usize] == Some(own) {
+                        continue;
+                    }
                     let mut args = phi
                         .args
                         .iter()
