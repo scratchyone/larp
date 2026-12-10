@@ -98,8 +98,8 @@ static ID3D12Resource* upload(const void* data, UINT64 size, D3D12_RESOURCE_STAT
 }
 
 // Build meshlet data for a layout: strips of q quads (2 rows of q+1 vertices), q*2 tris.
-static Layout buildLayout(UINT L, UINT q) {
-  UINT perRow = QUADS_X / q; Layout lay{}; lay.L = L; lay.meshlets = perRow * GRID_ROWS;
+static Layout buildLayout(UINT L, UINT q, UINT perRow) {
+  Layout lay{}; lay.L = L; lay.meshlets = perRow * GRID_ROWS;
   std::vector<uint32_t> hdr(lay.meshlets * 4), prim((size_t)lay.meshlets * L, 0);
   UINT g = 0;
   for (UINT r = 0; r < GRID_ROWS; r++) for (UINT c = 0; c < perRow; c++, g++) {
@@ -118,8 +118,8 @@ static Layout buildLayout(UINT L, UINT q) {
 
 static Geometry buildGeometry(const char* name, UINT q128) {
   Geometry g{}; g.name = name; g.q128 = q128;
-  g.l128 = buildLayout(128, q128);
-  g.l64 = buildLayout(64, q128 / 2);
+  g.l128 = buildLayout(128, q128, QUADS_X / q128);
+  g.l64 = buildLayout(64, q128 / 2, 2 * (QUADS_X / q128));
   std::vector<uint32_t> ib; g.meshletPrimStart.resize(g.l128.meshlets + 1);
   for (UINT m = 0; m < g.l128.meshlets; m++) {
     g.meshletPrimStart[m] = (UINT)(ib.size() / 3);
