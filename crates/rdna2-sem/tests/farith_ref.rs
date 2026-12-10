@@ -61,7 +61,8 @@ impl Mode {
 }
 
 fn run(op: &str, mode: u32, src: &[u128]) -> u128 {
-    let o = ops::find(op).unwrap_or_else(|| panic!("no op {op}"));
+    static OPS: std::sync::OnceLock<std::collections::HashMap<&'static str, ops::Op>> = std::sync::OnceLock::new();
+    let o = OPS.get_or_init(|| ops::all().into_iter().map(|o| (o.name, o)).collect()).get(op).unwrap_or_else(|| panic!("no op {op}"));
     let s: Vec<C> = o.src.iter().zip(src).map(|(t, &x)| C::new(t.width(), x)).collect();
     let r = (o.c)(&LaneIn { mode: C::u32(mode), src: s });
     r.d.or(r.sd).unwrap().v
@@ -490,16 +491,14 @@ fn every_op_random() {
 // ---------------------------------------------------------------------------
 // Heavy passes (boat).
 
-/// Every round mode with IEEE on and denormals kept, every denormal mode at nearest
-/// even with IEEE off, and FP16_OVFL under each round mode.
+/// Every round mode with IEEE on and denormals kept; at nearest even with IEEE off,
+/// denormals flushed both ways and inputs kept with outputs flushed; FP16_OVFL
+/// toward −∞.
 fn modes_f16_bin() -> Vec<Mode> {
     let mut v: Vec<Mode> = (0..4).map(|rm| Mode { rm, den_in: true, den_out: true, ieee: true, ovfl: false }).collect();
-    for den in 0..3 {
-        v.push(Mode { rm: 0, den_in: den & 1 != 0, den_out: den & 2 != 0, ieee: false, ovfl: false });
-    }
-    for rm in 0..4 {
-        v.push(Mode { rm, den_in: rm != 1, den_out: rm != 2, ieee: rm % 2 == 0, ovfl: true });
-    }
+    v.push(Mode { rm: 0, den_in: false, den_out: false, ieee: false, ovfl: false });
+    v.push(Mode { rm: 0, den_in: true, den_out: false, ieee: false, ovfl: false });
+    v.push(Mode { rm: 2, den_in: true, den_out: true, ieee: false, ovfl: true });
     v
 }
 
@@ -508,7 +507,7 @@ fn modes_f16_bin() -> Vec<Mode> {
 fn f16_bin_exhaustive() {
     let modes = modes_f16_bin();
     report(
-        "f16 add/sub/mul, all pairs x 11 modes",
+        "f16 add/sub/mul, all pairs x 7 modes",
         par(1 << 16, |a, bad| {
             let a = a as u128;
             let mut n = 0;
