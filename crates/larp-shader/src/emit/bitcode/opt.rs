@@ -80,6 +80,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
+mod guard_regions;
 mod guarded_facts;
 mod mesh_pso;
 mod msps;
@@ -194,6 +195,19 @@ pub const MS_PS_REMAT: u32 = 8_388_608;
 /// are that value ([`Module::eliminate_uniform_wave_reads`] in its graphics
 /// form).
 pub const MS_PS_UNIFORM: u32 = 16_777_216;
+/// Not a pass over the module: the structurisation (`structure.rs`) writes each lane
+/// condition (a branch's, an instruction's guard, what a mask join brings on an edge) as a
+/// function equal to it wherever the block's path condition holds, which every lane that
+/// gets there has, instead of one that only drops the atoms the path condition decides
+/// (`Bools::within`). A branch on EXEC under a block whose lanes all have EXEC set is then
+/// a branch on the compare alone, with no chain of selects for the path that led there.
+pub const LANE_REACH: u32 = 134_217_728;
+/// A block's selects on one condition, with the pure work only they read (on the side the
+/// condition picks), as a branch only the lanes where the condition holds take, and a join
+/// whose phis stand for the selects ([`Module::guard_regions`], `opt/guard_regions.rs`).
+/// Not in [`ALL`]: on with `LARP_OPT_GUARD_REGIONS=1` (`emit::shader_opt`), until a GPU
+/// measurement says whether the branches cost less than the selects did.
+pub const GUARD_REGIONS: u32 = 268_435_456;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD
@@ -217,7 +231,7 @@ pub const MODULE: u32 = DEAD
     | MS_PS_REMAT
     | MS_PS_UNIFORM;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
+pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT | LANE_REACH;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -955,6 +969,9 @@ impl Module {
         }
         if self.is_mesh_or_pixel && passes & MS_PS_REMAT != 0 && self.remat_cheap_values() {
             self.drop_dead_insts();
+        }
+        if passes & GUARD_REGIONS != 0 {
+            self.guard_regions();
         }
     }
 

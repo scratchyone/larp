@@ -98,6 +98,8 @@
 
 mod alike;
 mod bitcode;
+#[cfg(test)]
+mod lane_reach_tests;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
@@ -230,12 +232,49 @@ pub fn loop_report() -> bool {
 ///   non-speculative anticipable read-only SRV load hoisting, `select` branch
 ///   fact learning, `legacy_mul` constant-factor guard narrowing, and
 ///   dominator-tree late sinking).
+///   134217728 lane conditions (branches, guards, mask joins) written for the
+///   lanes that reach them: a branch on EXEC where every lane has it is a
+///   branch on its compare alone.
+///   268435456 a block's selects on one lane condition, with the work only
+///   they read, as a branch that only the lanes where it holds take and a
+///   join (the `if` a console compiler left out). Not part of the default;
+///   `LARP_OPT_GUARD_REGIONS=1` adds it to whatever `LARP_SHADER_OPT` gives
+///   (a number here cannot name it).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    SHADER_OPT.get().unwrap_or_else(|| {
+        *PASSES.get_or_init(|| {
+            let passes = parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref());
+            if std::env::var("LARP_OPT_GUARD_REGIONS").is_ok_and(|v| v.trim() == "1") {
+                passes | bitcode::opt::GUARD_REGIONS
+            } else {
+                passes
+            }
+        })
+    })
+}
+
+thread_local! {
+    /// [`with_shader_opt`]'s passes, over `LARP_SHADER_OPT`'s.
+    static SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`shader_opt`] giving `passes` on this thread, for comparing translations
+/// with and without a pass in one process.
+pub fn with_shader_opt<T>(passes: u32, f: impl FnOnce() -> T) -> T {
+    let was = SHADER_OPT.replace(Some(passes & (bitcode::opt::ALL | bitcode::opt::GUARD_REGIONS)));
+    let r = f();
+    SHADER_OPT.set(was);
+    r
+}
+
+/// Whether lane conditions are written for the lanes that reach them
+/// ([`bitcode::opt::LANE_REACH`]).
+pub(crate) fn lane_reach() -> bool {
+    shader_opt() & bitcode::opt::LANE_REACH != 0
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or

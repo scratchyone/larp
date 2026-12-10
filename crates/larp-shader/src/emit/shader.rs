@@ -912,7 +912,8 @@ impl Shader {
                 .any(|o| o.name == "SV_Position" || o.name.starts_with("SV_Depth"));
         self.m.is_compute = self.threads.is_some();
         self.m.is_mesh_or_pixel = self.mesh.is_some() || self.pixel;
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let module = super::bitcode::opt::MODULE | super::bitcode::opt::GUARD_REGIONS;
+        let passes = super::shader_opt() & module;
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
@@ -1253,6 +1254,8 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
+        #[cfg(test)]
+        super::lane_reach_tests::note_runs(&self.m);
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
