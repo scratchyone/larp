@@ -143,7 +143,33 @@ static STAGE_US: [AtomicU64; STAGES.len()] = [const { AtomicU64::new(0) }; STAGE
 
 /// Adds the time since `since` to stage `stage` ([`STAGE_US`]).
 fn charge(stage: usize, since: Instant, now: Instant) {
-    STAGE_US[stage].fetch_add(now.saturating_duration_since(since).as_micros() as u64, Ordering::Relaxed);
+    let us = now.saturating_duration_since(since).as_micros() as u64;
+    STAGE_US[stage].fetch_add(us, Ordering::Relaxed);
+    if crate::streamtape::on() {
+        TAPE_STAGE_US[stage].fetch_add(us, Ordering::Relaxed);
+    }
+}
+
+/// [`STAGE_US`], [`PART_US`] and [`COUNT_N`] since the start, for the
+/// stream tape (only with it on).
+static TAPE_STAGE_US: [AtomicU64; STAGES.len()] = [const { AtomicU64::new(0) }; STAGES.len()];
+static TAPE_PART_US: [AtomicU64; PARTS.len()] = [const { AtomicU64::new(0) }; PARTS.len()];
+static TAPE_COUNT_N: [AtomicU64; COUNTS.len()] = [const { AtomicU64::new(0) }; COUNTS.len()];
+
+/// Puts the stages, parts and counts on the stream tape.
+pub(crate) fn tape_groups() {
+    static STAGE_NAMES: [&str; STAGES.len()] = {
+        let mut n = [""; STAGES.len()];
+        let mut i = 0;
+        while i < STAGES.len() {
+            n[i] = STAGES[i].1;
+            i += 1;
+        }
+        n
+    };
+    crate::streamtape::group("stage_us", &TAPE_STAGE_US, &STAGE_NAMES);
+    crate::streamtape::group("part_us", &TAPE_PART_US, &PARTS);
+    crate::streamtape::group("send", &TAPE_COUNT_N, &COUNTS);
 }
 
 thread_local! {
@@ -265,11 +291,18 @@ pub(crate) fn count_class(class: usize, len: u64) {
     let i = Count::HeapCopies as usize + 2 * class.min(3);
     COUNT_N[i].fetch_add(1, Ordering::Relaxed);
     COUNT_N[i + 1].fetch_add(len, Ordering::Relaxed);
+    if crate::streamtape::on() {
+        TAPE_COUNT_N[i].fetch_add(1, Ordering::Relaxed);
+        TAPE_COUNT_N[i + 1].fetch_add(len, Ordering::Relaxed);
+    }
 }
 static COUNT_N: [AtomicU64; COUNTS.len()] = [const { AtomicU64::new(0) }; COUNTS.len()];
 
 pub(crate) fn count(c: Count, n: u64) {
     COUNT_N[c as usize].fetch_add(n, Ordering::Relaxed);
+    if crate::streamtape::on() {
+        TAPE_COUNT_N[c as usize].fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 /// Times a part until it goes.
@@ -278,8 +311,12 @@ pub(crate) struct PartTimer(usize, Instant);
 
 impl Drop for PartTimer {
     fn drop(&mut self) {
-        PART_US[self.0].fetch_add(self.1.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let us = self.1.elapsed().as_micros() as u64;
+        PART_US[self.0].fetch_add(us, Ordering::Relaxed);
         PART_N[self.0].fetch_add(1, Ordering::Relaxed);
+        if crate::streamtape::on() {
+            TAPE_PART_US[self.0].fetch_add(us, Ordering::Relaxed);
+        }
     }
 }
 

@@ -57,8 +57,8 @@ mod off {
         }
     }
 
-    pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
-        f()
+    pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+        super::tape::timed(phase, f)
     }
     pub(crate) fn started(_: Stamp) {}
     pub(crate) fn finished(_: &super::super::Request, _: Served) {}
@@ -138,7 +138,7 @@ mod on {
     /// Runs `f` in `phase`; a phase inside it takes its own stretch.
     pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
         let outer = boundary(Some(phase));
-        let result = f();
+        let result = super::tape::timed(phase, f);
         boundary(outer);
         result
     }
@@ -308,5 +308,90 @@ mod on {
             take(&REFUSED)
         );
         store::report();
+    }
+}
+
+/// The stream tape's side (`larp_gpu::streamtape`; nothing with it off):
+/// each worker's request time by phase, exclusive as above, and the
+/// storage counters per frame.
+pub(super) mod tape {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    use super::Phase;
+
+    pub(crate) const PHASES: usize = 5;
+
+    thread_local! {
+        static NOW: Cell<(Option<Phase>, Option<Instant>)> = const { Cell::new((None, None)) };
+        static SPENT: Cell<[u64; PHASES]> = const { Cell::new([0; PHASES]) };
+    }
+
+    fn boundary(next: Option<Phase>) -> Option<Phase> {
+        let now = Instant::now();
+        let (phase, since) = NOW.get();
+        if let (Some(phase), Some(since)) = (phase, since) {
+            let mut spent = SPENT.get();
+            spent[phase as usize] += now.duration_since(since).as_micros() as u64;
+            SPENT.set(spent);
+        }
+        NOW.set((next, Some(now)));
+        phase
+    }
+
+    /// Runs `f` in `phase`; a phase inside it takes its own stretch.
+    pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+        if !larp_gpu::streamtape::on() {
+            return f();
+        }
+        let outer = boundary(Some(phase));
+        let result = f();
+        boundary(outer);
+        result
+    }
+
+    /// This worker's microseconds by phase since the last call (read,
+    /// inflate, unpack, write, store), and the counters charged.
+    pub(crate) fn take() -> [u64; PHASES] {
+        boundary(None);
+        let spent = SPENT.replace([0; PHASES]);
+        for (i, us) in spent.iter().enumerate() {
+            COUNTERS[PHASE_US + i].fetch_add(*us, Relaxed);
+        }
+        spent
+    }
+
+    pub(crate) const SUBMITTED: usize = 0;
+    pub(crate) const SUBMITTED_BYTES: usize = 1;
+    pub(crate) const DONE: usize = 2;
+    pub(crate) const DESTINATION_BYTES: usize = 3;
+    pub(crate) const SOURCE_BYTES: usize = 4;
+    /// Plain, decoded, stored, failed (`Served` order).
+    pub(crate) const SERVED: usize = 5;
+    pub(crate) const INTO_MIPS: usize = 9;
+    pub(crate) const BUSY_US: usize = 10;
+    pub(crate) const PHASE_US: usize = 11;
+    pub(crate) const ROOM_WAIT_US: usize = 16;
+    pub(crate) const STATUSES: usize = 17;
+    pub(crate) const QUEUED_US: usize = 18;
+    pub(crate) const STATUS_US: usize = 19;
+    const N: usize = 20;
+    pub(crate) static COUNTERS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    const NAMES: [&str; N] = [
+        "submitted", "submitted_bytes", "done", "destination_bytes", "source_bytes",
+        "plain", "decoded", "stored", "failed", "into_mips", "busy_us",
+        "read_us", "inflate_us", "unpack_us", "write_us", "store_us",
+        "room_wait_us", "statuses", "queued_us", "status_us",
+    ];
+
+    pub(crate) fn add(i: usize, n: u64) {
+        COUNTERS[i].fetch_add(n, Relaxed);
+    }
+
+    /// Puts the counters on the tape (once; the first worker or submit).
+    pub(crate) fn group() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| larp_gpu::streamtape::group("ds", &COUNTERS, &NAMES));
     }
 }

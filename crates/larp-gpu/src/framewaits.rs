@@ -314,9 +314,14 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce(u32)) {
         }
     };
     if !crate::cardzones::times() {
+        let taped = crate::streamtape::on().then(Instant::now);
         sleep(asked);
+        let returned = Instant::now();
         if park_enabled {
-            noted(Instant::now());
+            noted(returned);
+        }
+        if let Some(began) = taped {
+            tape_slept(at, ms, began, returned);
         }
         return;
     }
@@ -338,6 +343,30 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce(u32)) {
     sums[1].fetch_add(returned.duration_since(began).as_nanos() as u64, Relaxed);
     sums[3].fetch_max(u64::from(ms), Relaxed);
     LAST_SLEEP.set(Some((key, returned)));
+    if crate::streamtape::on() {
+        tape_slept(at, ms, began, returned);
+    }
+}
+
+/// The title's `Sleep` calls since the start, for the stream tape: of 1 ms
+/// or more asked, their count and microseconds; of 0, the same.
+static TAPE_SLEEPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const TAPE_SLEEP_NAMES: [&str; 4] = ["sleeps", "sleep_us", "sleeps0", "sleep0_us"];
+
+pub(crate) fn tape_group() {
+    crate::streamtape::group("title", &TAPE_SLEEPS, &TAPE_SLEEP_NAMES);
+}
+
+/// A title `Sleep(ms)` from `at`, on the tape: counted, and one of 1 ms or
+/// more said as an event with its place.
+fn tape_slept(at: usize, ms: u32, began: Instant, returned: Instant) {
+    let us = returned.duration_since(began).as_micros() as u64;
+    let i = if ms == 0 { 2 } else { 0 };
+    TAPE_SLEEPS[i].fetch_add(1, Relaxed);
+    TAPE_SLEEPS[i + 1].fetch_add(us, Relaxed);
+    if ms > 0 {
+        crate::streamtape::event("L", crate::streamtape::us_of(began), format_args!("{at:#x},{ms},{us}"));
+    }
 }
 
 /// The report's line for the title's `Sleep` calls.

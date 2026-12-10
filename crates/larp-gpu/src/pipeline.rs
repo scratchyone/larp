@@ -1439,6 +1439,11 @@ mod known;
 pub(crate) mod library;
 pub(crate) mod hotreload;
 mod make;
+
+/// The pipeline counts on the stream tape.
+pub(crate) fn tape_gauges() {
+    make::tape_gauges();
+}
 pub(crate) use make::ReadyCache;
 mod manifest;
 mod probe;
