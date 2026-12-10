@@ -58,10 +58,12 @@ pub enum CandidateError {
     /// The emitter refused (the shader falls back whole).
     Emit(EmitError),
     /// The program writes a value other pipelines must reproduce bit for bit (a vertex or
-    /// mesh program's position, a pixel program's depth): until the invariant slice is
-    /// proven identical in DXIL to the reference's, such programs keep the reference
+    /// mesh program's position, a pixel program's depth) and the candidate's code for
+    /// those values is not the reference's, instruction for instruction: the program keeps the reference
     /// (Rachel's cross-pipeline invariance rule; z-fighting otherwise).
     Invariant(&'static str),
+    /// The candidate's code uses a feature (SFI0 bits) the reference's does not declare.
+    Features(u64),
     /// The hook never ran (the translation took a path without the bridge, e.g. a
     /// shader with no clean-up passes).
     NoBridge,
@@ -179,16 +181,31 @@ pub fn candidate(container: &[u8], func: Function, at: At, opt: Opt, env: Box<dy
 /// [`candidate`] with machine-model values spliced from the reference's entry block
 /// ([`SpliceEnv`]); emits before the clean-up, where the lowering's value map holds.
 pub fn candidate_spliced(container: &[u8], func: Function, opt: Opt) -> Result<Candidate, CandidateError> {
-    let out = Rc::new(RefCell::new(None));
-    let hook = EmitHook { func, at: At::BeforeCleanUp, opt, env: None, out: out.clone(), final_insts: Rc::default(), kept: Rc::default() };
-    finish(container, hook, out)
+    candidate_spliced_against(container, func, opt, None)
 }
 
-fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>) -> Result<Candidate, CandidateError> {
+/// [`candidate_spliced`] with today's translation of the same container already made
+/// (for the feature-flag and invariant-slice guards; made here when `None`).
+pub fn candidate_spliced_against(container: &[u8], func: Function, opt: Opt, reference: Option<&Reference>) -> Result<Candidate, CandidateError> {
+    let out = Rc::new(RefCell::new(None));
+    let hook = EmitHook { func, at: At::BeforeCleanUp, opt, env: None, out: out.clone(), final_insts: Rc::default(), kept: Rc::default() };
+    finish(container, hook, out, reference)
+}
+
+/// Today's translation of a container and its finished module.
+pub struct Reference {
+    pub shader: HostShader,
+    pub kept: larp_shader::emit::bitcode::check_bridge::Kept,
+}
+
+fn sfi0(dxil: &[u8]) -> Option<u64> {
+    let c = Container::parse(dxil).ok()?;
+    let p = c.parts.iter().find(|p| &p.fourcc.0 == b"SFI0")?;
+    Some(u64::from_le_bytes(p.data.get(..8)?.try_into().ok()?))
+}
+
+fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>, reference: Option<&Reference>) -> Result<Candidate, CandidateError> {
     let fin = hook.final_insts.clone();
-    if let Some(why) = invariant_outputs(container) {
-        return Err(CandidateError::Invariant(why));
-    }
     let kept = hook.kept.clone();
     let (r, _) = with_hook(Box::new(hook), || larp_shader::emit::translate(container));
     let shader = r.map_err(CandidateError::Translate)?;
@@ -198,6 +215,31 @@ fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>) -
         Some(Err(e)) => Err(CandidateError::Emit(e)),
         Some(Ok((emit, reference_insts, emitted_insts, candidate_insts, verified, opt_refused))) => {
             let module = kept.borrow_mut().take();
+            // DESIGN.md 4.1: the code for position, clip/cull, depth, discards and (then)
+            // every branch condition must be the reference's, instruction for instruction.
+            let made;
+            let reference = match reference {
+                Some(r) => Some(r),
+                None => {
+                    made = reference_kept(container);
+                    made.as_ref()
+                }
+            };
+            // The candidate may drop a feature the reference declares, never add one.
+            if let (Some(r), Some(c)) = (reference.and_then(|r| sfi0(&r.shader.dxil)), sfi0(&shader.dxil))
+                && c & !r != 0
+            {
+                return Err(CandidateError::Features(c & !r));
+            }
+            if let Some(m) = &module {
+                let mine = m.invariant_slice();
+                if !mine.is_empty() && reference.map(|r| r.kept.invariant_slice()) != Some(mine) {
+                    return Err(CandidateError::Invariant(match invariant_outputs(container) {
+                        Some(_) => "invariant slice not instruction-identical",
+                        None => "discard/branch slice not instruction-identical",
+                    }));
+                }
+            }
             Ok(Candidate { shader, emit, reference_insts, emitted_insts, candidate_insts, verified, final_insts: *fin.borrow(), opt_refused, module })
         }
     }
@@ -267,6 +309,25 @@ impl Hook for CountHook {
             eprintln!("HIST ref {}", histogram(br));
         }
     }
+}
+
+struct KeepHook(Rc<RefCell<Option<larp_shader::emit::bitcode::check_bridge::Kept>>>);
+
+
+impl Hook for KeepHook {
+    fn before_clean_up(&mut self, _: &mut Bridge<'_>) {}
+    fn after_clean_up(&mut self, br: &mut Bridge<'_>) {
+        *self.0.borrow_mut() = Some(larp_shader::emit::bitcode::check_bridge::Kept::of(br));
+    }
+}
+
+/// Today's translation of `container` and its finished module (after the clean-up).
+pub fn reference_kept(container: &[u8]) -> Option<Reference> {
+    let k = Rc::new(RefCell::new(None));
+    let (r, _) = with_hook(Box::new(KeepHook(k.clone())), || larp_shader::emit::translate(container));
+    let shader = r.ok()?;
+    let kept = k.borrow_mut().take()?;
+    Some(Reference { shader, kept })
 }
 
 /// Today's translation of `container` and `main`'s reached instructions in its finished
