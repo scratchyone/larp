@@ -14610,74 +14610,80 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn upload_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        MADE[0].fetch_add(1, Ordering::Relaxed);
-        MADE[1].fetch_add(size, Ordering::Relaxed);
-        // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
-        // sends, so what the piece held before does not matter.
-        if let Some(buffer) = crate::heaps::buffer(
-            &self.device,
-            crate::heaps::Kind::Upload,
-            pool,
-            size,
-            D3D12_RESOURCE_STATE_GENERIC_READ,
-            D3D12_RESOURCE_FLAG_NONE,
-        ) {
-            let mut data = std::ptr::null_mut();
-            // SAFETY: a live upload buffer, mapped whole.
-            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
-                note_buffer("upload", &buffer, size);
-                return Some((buffer, data.cast()));
-            }
-        }
-        crate::made::at("upload buffer", size);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_UPLOAD,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let mut buffer: Option<ID3D12Resource> = None;
+        upload_buffer_on(&self.device, pool, size)
+    }
+}
+
+/// [`Host::upload_buffer`] on `device`, for a thread that has no host.
+#[track_caller]
+pub(crate) fn upload_buffer_on(device: &ID3D12Device, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    MADE[0].fetch_add(1, Ordering::Relaxed);
+    MADE[1].fetch_add(size, Ordering::Relaxed);
+    // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
+    // sends, so what the piece held before does not matter.
+    if let Some(buffer) = crate::heaps::buffer(
+        device,
+        crate::heaps::Kind::Upload,
+        pool,
+        size,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        D3D12_RESOURCE_FLAG_NONE,
+    ) {
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
-                })
-        };
-        match made {
-            Ok(()) => Some((
-                buffer.inspect(|b| {
-                    crate::hostmem::committed(pool, &heap, b);
-                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
-                    note_buffer("upload", b, size);
-                })?,
-                data.cast(),
-            )),
-            Err(e) => {
-                tracing::warn!(error = %e, size, "host buffers: no upload buffer");
-                None
-            }
+        // SAFETY: a live upload buffer, mapped whole.
+        if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+            note_buffer("upload", &buffer, size);
+            return Some((buffer, data.cast()));
+        }
+    }
+    crate::made::at("upload buffer", size);
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_UPLOAD,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: plain creation and mapping of an upload buffer.
+    let made = unsafe {
+        device
+            .CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut buffer,
+            )
+            .and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                b.Map(0, None, Some(&mut data))
+            })
+    };
+    match made {
+        Ok(()) => Some((
+            buffer.inspect(|b| {
+                crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(device, b, crate::residency::Priority::Low);
+                note_buffer("upload", b, size);
+            })?,
+            data.cast(),
+        )),
+        Err(e) => {
+            tracing::warn!(error = %e, size, "host buffers: no upload buffer");
+            None
         }
     }
 }

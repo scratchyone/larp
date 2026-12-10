@@ -159,6 +159,9 @@ const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
 struct Slot {
     shown: AtomicBool,
     panel: Mutex<Option<(u64, Content)>>,
+    /// The number of the panel it was last shown with after being hidden:
+    /// a picture of an older panel is one of an earlier showing, not drawn.
+    since: AtomicU64,
 }
 
 /// Paints a picture for an output `width` x `height`: its size and its
@@ -173,7 +176,8 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 3] =
+    [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None), since: AtomicU64::new(0) } }; 3];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -190,6 +194,9 @@ fn put_content(place: Place, panel: Content) {
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    if !slot.shown.load(Ordering::Acquire) {
+        slot.since.store(number, Ordering::Release);
+    }
     slot.shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
 }
@@ -718,6 +725,25 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
 
 pub(crate) use copy::record;
 
+/// Of jobs asked one after another, each place's last: each reads its
+/// place's panel as it is when it runs, so one before the last of its
+/// place would make what the last makes again.
+fn latest_of_each<T>(jobs: impl IntoIterator<Item = (Place, T)>) -> Vec<(Place, T)> {
+    let mut last: [Option<T>; 3] = [None, None, None];
+    for (place, job) in jobs {
+        last[place as usize] = Some(job);
+    }
+    PLACES.into_iter().zip(last).filter_map(|(place, job)| Some((place, job?))).collect()
+}
+
+/// Whether the picture of the panel numbered `drawn` belongs to the
+/// showing of its place that began with the panel numbered `since`: one of
+/// an earlier showing (the menu as it was when last closed) is not drawn
+/// while the new one is made.
+fn current(drawn: u64, since: u64) -> bool {
+    drawn != 0 && drawn >= since
+}
+
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
 /// buffer (after Darner's see-through pass, host/overlay.rs).
@@ -912,7 +938,9 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{
+        Content, Look, PLACES, Panel, Place, SLOTS, Texel, current, encode, picture, raster, scale, size, squeeze, squeeze_of,
+    };
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -946,6 +974,181 @@ mod copy {
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+
+    /// A panel made ready for the present by [`prepare`]: its number, the
+    /// upload buffer holding it as [`Drawn::buffer`] does, its inset, and
+    /// whether it is blended (RGBA) or copied.
+    struct Prepared {
+        number: u64,
+        buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        inset: u32,
+        blend: bool,
+    }
+
+    /// The menu's and the top's panels made ready off the present's thread.
+    /// The settings menu's painted picture is the output's size (8 million
+    /// pixels at 4K, painted with GDI, then an upload buffer of 32 MiB
+    /// filled with it), made anew at each key that moves through it; made
+    /// at the present, it held the present (and frame generation's, which
+    /// waits on the same place's lock) for tens of milliseconds a key.
+    /// A present that finds a newer panel asks the overlay's thread for it
+    /// and goes on showing the one before; a later present takes it when
+    /// it is ready, and only swaps a buffer.
+    mod behind {
+        use std::sync::mpsc::{Sender, channel};
+        use std::sync::{Mutex, OnceLock};
+
+        use super::super::{Place, SLOTS, latest_of_each};
+        use super::Prepared;
+
+        /// The output a panel is made for (`Drawn::output`).
+        pub(super) type Output = (u32, u32, i32, (u32, u32));
+        type Job = (Place, (Output, Box<dyn FnOnce() -> Option<Prepared> + Send>));
+
+        /// The last panel asked for and the output it is for; the last
+        /// panel made ready, with its output.
+        struct Shared {
+            asked: Option<(u64, Output)>,
+            ready: Option<(Output, Prepared)>,
+        }
+
+        static SHARED: [Mutex<Shared>; 3] = [const { Mutex::new(Shared { asked: None, ready: None }) }; 3];
+
+        fn shared(place: Place) -> std::sync::MutexGuard<'static, Shared> {
+            SHARED[place as usize].lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// The overlay's thread, started the first time; none if it could not be.
+        fn worker() -> Option<&'static Mutex<Sender<Job>>> {
+            static WORKER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+            WORKER
+                .get_or_init(|| {
+                    let (send, take) = channel::<Job>();
+                    std::thread::Builder::new()
+                        .name("larp-overlay".into())
+                        .spawn(move || {
+                            while let Ok(first) = take.recv() {
+                                for (place, (output, job)) in latest_of_each(std::iter::once(first).chain(take.try_iter())) {
+                                    if let Some(made) = job() {
+                                        shared(place).ready = Some((output, made));
+                                    }
+                                }
+                            }
+                        })
+                        .inspect_err(
+                            |e| tracing::warn!(error = %e, "overlay: no thread of its own, panels are made at the present"),
+                        )
+                        .ok()
+                        .map(|_| Mutex::new(send))
+                })
+                .as_ref()
+        }
+
+        /// The panel of `place` newer than the one numbered `drawn`, for
+        /// `output`, if one is ready; else, if a newer panel was shown and
+        /// not asked for yet, asks for it (`make` makes it ready). Made
+        /// here where the thread could not be started.
+        pub(super) fn made(
+            place: Place,
+            drawn: u64,
+            output: Output,
+            make: impl FnOnce() -> Option<Prepared> + Send + 'static,
+        ) -> Option<Prepared> {
+            let mut s = shared(place);
+            if let Some((for_output, made)) = s.ready.take()
+                && for_output == output
+                && made.number > drawn
+            {
+                return Some(made);
+            }
+            let latest = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.0;
+            if latest == drawn || s.asked == Some((latest, output)) {
+                return None;
+            }
+            s.asked = Some((latest, output));
+            drop(s);
+            match worker() {
+                Some(w) => {
+                    let sent = w.lock().unwrap_or_else(|e| e.into_inner()).send((place, (output, Box::new(make))));
+                    if let Err(back) = sent {
+                        return (back.0.1.1)();
+                    }
+                    None
+                }
+                None => make(),
+            }
+        }
+    }
+
+    /// The panel shown at `place`, unless it is the one numbered `drawn`,
+    /// made ready for an output (`behind::Output`) of `texel`s: drawn, or
+    /// painted by its owner, then put into a new upload buffer, blended
+    /// (`blend`: a picture with its alpha where the pass for it is made)
+    /// or copied.
+    fn prepare(
+        place: Place,
+        device: &ID3D12Device,
+        output: behind::Output,
+        texel: Texel,
+        blend: bool,
+        drawn: u64,
+    ) -> Option<Prepared> {
+        let (width, height, format, sq) = output;
+        let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+        let draw = |panel: &Panel| {
+            let (picture, inset) = match place {
+                Place::Middle => {
+                    let s = scale(panel, width, height);
+                    (s > 0).then_some(())?;
+                    (raster(panel, Look::menu(s)), 0)
+                }
+                Place::Corner | Place::Top => {
+                    let look = Look::corner(corner_scale(height));
+                    let (w, h) = size(panel, &look);
+                    (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
+                    (raster(panel, look), look.px(CORNER_INSET))
+                }
+            };
+            Some((squeeze(picture, fx, fy), inset))
+        };
+        let (number, picture, inset) = picture(place, drawn, (width, height), (fx, fy), draw)?;
+        if blend && let Some(rgba) = picture.rgba.as_ref() {
+            let pitch = u64::from(picture.width) * 4;
+            let (resource, data) =
+                crate::host::upload_buffer_on(device, crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+            // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
+            unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: picture.width,
+                    Height: picture.height,
+                    Depth: 1,
+                    RowPitch: pitch as u32,
+                },
+            };
+            return Some(Prepared { number, buffer: Some((resource, footprint)), inset: 0, blend: true });
+        }
+        let pitch =
+            (picture.width as u64 * texel.bytes() as u64).next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        let (resource, data) =
+            crate::host::upload_buffer_on(device, crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT(format),
+                Width: picture.width,
+                Height: picture.height,
+                Depth: 1,
+                RowPitch: pitch as u32,
+            },
+        };
+        // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
+        // picture's rows, and nothing reads it yet.
+        unsafe { encode(&picture, texel, data, pitch as usize) };
+        Some(Prepared { number, buffer: Some((resource, footprint)), inset, blend: false })
+    }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -998,65 +1201,30 @@ mod copy {
             *drawn = None;
         }
         let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
-        let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
-        let draw = |panel: &Panel| {
-            let (picture, inset) = match place {
-                Place::Middle => {
-                    let s = scale(panel, width, height);
-                    (s > 0).then_some(())?;
-                    (raster(panel, Look::menu(s)), 0)
-                }
-                Place::Corner | Place::Top => {
-                    let look = Look::corner(corner_scale(height));
-                    let (w, h) = size(panel, &look);
-                    (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
-                    (raster(panel, look), look.px(CORNER_INSET))
-                }
-            };
-            Some((squeeze(picture, fx, fy), inset))
+        // The blend pass is made only for a painted picture, as before.
+        let painted = SLOTS[place as usize]
+            .panel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(number, content)| *number != d.number && matches!(content, Content::Painted(_)));
+        let blend = painted && super::blend::ready(host, format);
+        let device = host.device.clone();
+        let drawn_number = d.number;
+        let make = move || prepare(place, &device, output, texel, blend, drawn_number);
+        // The corner's panel is small and stays on the present.
+        let made = match place {
+            Place::Corner => make(),
+            Place::Middle | Place::Top => behind::made(place, d.number, output, make),
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
-            if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
-                let pitch = u64::from(picture.width) * 4;
-                let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-                // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
-                unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
-                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                        Width: picture.width,
-                        Height: picture.height,
-                        Depth: 1,
-                        RowPitch: pitch as u32,
-                    },
-                };
-                d.buffer = Some((resource, footprint));
-                d.number = number;
-                d.inset = 0;
-                d.blend = true;
-                return blended(host, list, back, format, width, height, d, place);
-            }
-            d.blend = false;
-            let pitch = (picture.width as u64 * texel.bytes() as u64)
-                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: 0,
-                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: format,
-                    Width: picture.width,
-                    Height: picture.height,
-                    Depth: 1,
-                    RowPitch: pitch as u32,
-                },
-            };
-            // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
-            // picture's rows, and nothing reads it yet.
-            unsafe { encode(&picture, texel, data, pitch as usize) };
-            d.buffer = Some((resource, footprint));
-            d.number = number;
-            d.inset = inset;
+        if let Some(made) = made {
+            d.buffer = made.buffer;
+            d.number = made.number;
+            d.inset = made.inset;
+            d.blend = made.blend;
+        }
+        if !current(d.number, SLOTS[place as usize].since.load(std::sync::atomic::Ordering::Acquire)) {
+            return None;
         }
         if d.blend {
             return blended(host, list, back, format, width, height, d, place);
@@ -1115,11 +1283,91 @@ mod copy {
             .then(|| buffer.clone())
     }
 
+    #[cfg(test)]
+    mod tests {
+        use std::time::{Duration, Instant};
+
+        use super::super::{Band, Panel, Row, Span, Tone, hide, show};
+        use super::{Place, Prepared, SLOTS, behind};
+
+        /// A present that finds the menu changed asks for its picture and
+        /// goes on at once: the painting (tens of milliseconds at 4K) is
+        /// the overlay thread's, and a later present takes what it made.
+        #[test]
+        fn a_present_does_not_wait_for_a_changed_menu_to_be_painted() {
+            show(Panel {
+                columns: 4,
+                rows: vec![Row {
+                    band: Band::Plain,
+                    spans: vec![Span { column: 0, text: "menu".into(), tone: Tone::Text }],
+                }],
+            });
+            let number = SLOTS[Place::Middle as usize].panel.lock().unwrap().as_ref().unwrap().0;
+            let output = (1920, 1080, 28, (4096, 4096));
+            let slow = move || {
+                std::thread::sleep(Duration::from_millis(300));
+                Some(Prepared { number, buffer: None, inset: 0, blend: true })
+            };
+            let asked = Instant::now();
+            let first = behind::made(Place::Middle, 0, output, slow);
+            let waited = asked.elapsed();
+            // Asked again before it is made: not asked twice, not waited for.
+            let again = behind::made(Place::Middle, 0, output, || panic!("the same panel asked for twice"));
+            let ready = Instant::now();
+            let made = loop {
+                if let Some(made) = behind::made(Place::Middle, 0, output, || panic!("the same panel asked for twice")) {
+                    break Some(made);
+                }
+                if ready.elapsed() > Duration::from_secs(10) {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            hide();
+            assert!(first.is_none() && again.is_none());
+            assert!(waited < Duration::from_millis(100), "the present waited {waited:?}");
+            assert_eq!(made.map(|m| m.number), Some(number));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Band, Panel, Row, Span, Tone};
+    use super::{Band, Panel, Place, Row, SLOTS, Span, Tone, current, hide_top, latest_of_each, show_at_top};
+
+    /// Of the jobs waiting, the overlay's thread makes each place's last
+    /// only: a key held through the menu makes one picture, not a queue.
+    #[test]
+    fn only_the_last_job_of_each_place_is_made() {
+        let jobs = [(Place::Middle, 1), (Place::Corner, 2), (Place::Middle, 3), (Place::Middle, 4), (Place::Top, 5)];
+        assert_eq!(latest_of_each(jobs), vec![(Place::Middle, 4), (Place::Corner, 2), (Place::Top, 5)]);
+        assert!(latest_of_each(Vec::<(Place, ())>::new()).is_empty());
+    }
+
+    /// A place shown again draws nothing of its earlier showing (the menu
+    /// as it was closed) while its new picture is made; a change while it
+    /// shows keeps the picture before until the new one is ready.
+    #[test]
+    fn a_picture_of_an_earlier_showing_is_not_drawn() {
+        let since = || SLOTS[Place::Top as usize].since.load(std::sync::atomic::Ordering::Acquire);
+        let number = || SLOTS[Place::Top as usize].panel.lock().unwrap().as_ref().unwrap().0;
+        let panel = || Panel { columns: 1, rows: Vec::new() };
+        show_at_top(panel());
+        let first = number();
+        show_at_top(panel());
+        let changed = number();
+        let while_shown = since();
+        hide_top();
+        show_at_top(panel());
+        let again = number();
+        let after = since();
+        hide_top();
+        assert_eq!(while_shown, first);
+        assert!(current(first, while_shown) && current(changed, while_shown));
+        assert_eq!(after, again);
+        assert!(!current(changed, after) && current(again, after));
+        assert!(!current(0, 0));
+    }
 
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {
