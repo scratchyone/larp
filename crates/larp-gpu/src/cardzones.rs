@@ -408,6 +408,7 @@ fn marked(
             return;
         }
         slots.stamp(list, at);
+        slots.stats(list, at, true);
         let calls = zones.calls.swap(0, Ordering::Relaxed);
         if let Some(last) = m.marks.last_mut() {
             last.calls += calls;
@@ -442,11 +443,14 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     if !m.on || count == 0 {
         return;
     }
-    if let Some(slots) = &m.capture {
+    if let Some(slots) = &mut m.capture {
+        // (a query begun is ended whether or not the capture is still read)
+        slots.stats(list, count, false);
         if slots.current() {
             // [`marked`] left room for this one.
             slots.stamp(list, count);
             slots.resolve(list, count + 1);
+            slots.resolve_stats(list, count);
             let calls = zones.calls.swap(0, Ordering::Relaxed);
             if let Some(last) = m.marks.last_mut() {
                 last.calls += calls;
@@ -869,12 +873,14 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending, what: &'static str) {
             return;
         };
         captured = read;
+        let stats = slots.read_stats(m.marks.len() as u32);
         let stretches = m
             .marks
             .iter_mut()
             .enumerate()
             .map(|(k, mark)| {
                 let info = mark.info.take();
+                let raster = info.as_ref().and_then(|i| i.raster.clone());
                 crate::gpuprof::report::Stretch {
                     name: mark.name.clone().into_owned(),
                     kind: info.as_ref().map(|i| i.kind),
@@ -883,6 +889,8 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending, what: &'static str) {
                     calls: mark.calls,
                     start: captured[k],
                     end: captured[k + 1],
+                    stats: stats[k],
+                    raster,
                 }
             })
             .collect();

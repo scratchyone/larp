@@ -1425,7 +1425,7 @@ fn try_serve_old_gen_without_new_translation(
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
-                state: String::new(),
+                state: state_text(g, depth_bounds),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: false,
@@ -1580,10 +1580,42 @@ fn try_serve_old_gen_without_new_translation(
             split_signature: std::sync::OnceLock::new(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
-            state: String::new(),
+            state: state_text(g, depth_bounds),
         },
         used_old_gen: true,
     })
+}
+
+/// A graphics pipeline's depth, stencil, cull and blend state in short
+/// ([`HostPipeline::state`]): for the frame listing and the one-frame
+/// GPU profile's raster table (`crate::gpuprof`).
+fn state_text(g: &GraphicsState, depth_bounds: bool) -> String {
+    let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
+    let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+        format!(
+            "fail {} depth-fail {} pass {} func {}",
+            f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+        )
+    };
+    let bounds = if depth_bounds { " bounds true" } else { "" };
+    format!(
+        "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+        d.DepthEnable.as_bool(),
+        d.DepthWriteMask.0,
+        d.DepthFunc.0,
+        d.StencilEnable.as_bool(),
+        d.StencilReadMask,
+        d.StencilWriteMask,
+        face(&d.FrontFace),
+        face(&d.BackFace),
+        r.CullMode.0,
+        r.FrontCounterClockwise.as_bool(),
+        b.BlendEnable.as_bool(),
+        b.SrcBlend.0,
+        b.DestBlend.0,
+        b.BlendOp.0,
+        b.RenderTargetWriteMask
+    )
 }
 
 fn log_first_zero_translate_hit(kind: &str, passed_over: bool, from_legacy: bool, plib_name: &str) {
@@ -2425,7 +2457,7 @@ impl HostPipeline {
                             slots: 0,
                             inputs: Vec::new(),
                             rects: false,
-                            state: String::new(),
+                            state: state_text(g, depth_bounds),
                             samples: g.samples.Count.max(1),
                             sample_mask: g.sample_mask,
                             quad_stage: quad_stage.is_some(),
@@ -2483,7 +2515,7 @@ impl HostPipeline {
                     slots: 0,
                     inputs: Vec::new(),
                     rects: false,
-                    state: String::new(),
+                    state: state_text(g, depth_bounds),
                     samples: g.samples.Count.max(1),
                     sample_mask: g.sample_mask,
                     quad_stage: quad_stage.is_some(),
@@ -2676,7 +2708,7 @@ impl HostPipeline {
                         split_signature: std::sync::OnceLock::new(),
                         card_name: std::sync::OnceLock::new(),
                         group_base: None,
-                        state: String::new(),
+                        state: state_text(g, depth_bounds),
                     },
                     used_old_gen: true,
                 });
@@ -2793,34 +2825,7 @@ impl HostPipeline {
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
-                state: {
-                    let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
-                    let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
-                        format!(
-                            "fail {} depth-fail {} pass {} func {}",
-                            f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
-                        )
-                    };
-                    let bounds = if depth_bounds { " bounds true" } else { "" };
-                    format!(
-                        "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
-                        d.DepthEnable.as_bool(),
-                        d.DepthWriteMask.0,
-                        d.DepthFunc.0,
-                        d.StencilEnable.as_bool(),
-                        d.StencilReadMask,
-                        d.StencilWriteMask,
-                        face(&d.FrontFace),
-                        face(&d.BackFace),
-                        r.CullMode.0,
-                        r.FrontCounterClockwise.as_bool(),
-                        b.BlendEnable.as_bool(),
-                        b.SrcBlend.0,
-                        b.DestBlend.0,
-                        b.BlendOp.0,
-                        b.RenderTargetWriteMask
-                    )
-                },
+                state: state_text(g, depth_bounds),
             },
             used_old_gen: false,
         })

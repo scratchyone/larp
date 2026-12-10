@@ -29,6 +29,7 @@
 //! Off, a mark reads [`active`] once (behind `crate::cardzones`' own
 //! check) and a present reads one flag ([`frame`]).
 
+pub(crate) mod raster;
 pub(crate) mod report;
 pub(crate) mod retro;
 
@@ -211,12 +212,197 @@ fn new_pool() -> Option<Pool> {
     })
 }
 
+// ----------------------------------------------------------------------------
+// Pipeline statistics (`LARP_GPU_PROFILE_STATS`)
+
+/// Whether a capture also takes the card's pipeline statistics for each of
+/// its stretches on the direct queue (`LARP_GPU_PROFILE_STATS` set and not
+/// `0`): pixel program invocations, primitives in and out of the clipper,
+/// vertex and mesh program invocations. They say how many pixels each
+/// pipeline shaded, against its targets' size (the report's raster
+/// tables): the overdraw by pass, and the pixels shaded by draws whose
+/// pixel program runs before the depth test. One query is open at a time on
+/// a list, from one mark to the next, so nothing nests. Off, nothing.
+pub(crate) fn stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_GPU_PROFILE_STATS").is_some_and(|v| v != "0"))
+}
+
+/// A stretch's pipeline statistics, D3D12's `PIPELINE_STATISTICS1` order
+/// (the mesh counts are 0 where the card has only the older kind).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Stats {
+    pub(crate) ia_vertices: u64,
+    pub(crate) ia_primitives: u64,
+    pub(crate) vs_invocations: u64,
+    pub(crate) gs_invocations: u64,
+    pub(crate) gs_primitives: u64,
+    pub(crate) c_invocations: u64,
+    pub(crate) c_primitives: u64,
+    pub(crate) ps_invocations: u64,
+    pub(crate) hs_invocations: u64,
+    pub(crate) ds_invocations: u64,
+    pub(crate) cs_invocations: u64,
+    pub(crate) as_invocations: u64,
+    pub(crate) ms_invocations: u64,
+    pub(crate) ms_primitives: u64,
+}
+
+impl Stats {
+    fn from_words(w: &[u64]) -> Stats {
+        let at = |i: usize| w.get(i).copied().unwrap_or(0);
+        Stats {
+            ia_vertices: at(0),
+            ia_primitives: at(1),
+            vs_invocations: at(2),
+            gs_invocations: at(3),
+            gs_primitives: at(4),
+            c_invocations: at(5),
+            c_primitives: at(6),
+            ps_invocations: at(7),
+            hs_invocations: at(8),
+            ds_invocations: at(9),
+            cs_invocations: at(10),
+            as_invocations: at(11),
+            ms_invocations: at(12),
+            ms_primitives: at(13),
+        }
+    }
+
+    pub(crate) fn add(&mut self, o: &Stats) {
+        self.ia_vertices += o.ia_vertices;
+        self.ia_primitives += o.ia_primitives;
+        self.vs_invocations += o.vs_invocations;
+        self.gs_invocations += o.gs_invocations;
+        self.gs_primitives += o.gs_primitives;
+        self.c_invocations += o.c_invocations;
+        self.c_primitives += o.c_primitives;
+        self.ps_invocations += o.ps_invocations;
+        self.hs_invocations += o.hs_invocations;
+        self.ds_invocations += o.ds_invocations;
+        self.cs_invocations += o.cs_invocations;
+        self.as_invocations += o.as_invocations;
+        self.ms_invocations += o.ms_invocations;
+        self.ms_primitives += o.ms_primitives;
+    }
+}
+
+/// The statistics heap: one query per timestamp slot of the capture's
+/// heap (a stretch's query is at its first timestamp's slot).
+struct StatsPool {
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+    at: *mut u64,
+    /// `PIPELINE_STATISTICS1` (with the mesh counts), else the older kind.
+    mesh: bool,
+}
+
+// SAFETY: as [`Pool`].
+unsafe impl Send for StatsPool {}
+unsafe impl Sync for StatsPool {}
+
+static STATS_POOL: OnceLock<Option<StatsPool>> = OnceLock::new();
+
+impl StatsPool {
+    fn kind(&self) -> D3D12_QUERY_TYPE {
+        if self.mesh { D3D12_QUERY_TYPE_PIPELINE_STATISTICS1 } else { D3D12_QUERY_TYPE_PIPELINE_STATISTICS }
+    }
+
+    fn words(&self) -> usize {
+        if self.mesh { 14 } else { 11 }
+    }
+}
+
+fn stats_pool() -> Option<&'static StatsPool> {
+    if !stats_on() {
+        return None;
+    }
+    STATS_POOL
+        .get_or_init(|| {
+            let made = new_stats_pool();
+            match &made {
+                Some(p) => tracing::info!(mesh = p.mesh, "gpu_profile: pipeline statistics on"),
+                None => tracing::warn!("gpu_profile: no pipeline statistics heap could be made"),
+            }
+            made
+        })
+        .as_ref()
+}
+
+fn new_stats_pool() -> Option<StatsPool> {
+    let device = &crate::host::host()?.device;
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS9::default();
+    // SAFETY: a plain feature query into a local of its size.
+    let mesh = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS9,
+                (&raw mut options).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS9>() as u32,
+            )
+            .is_ok()
+    } && options.MeshShaderPipelineStatsSupported.as_bool();
+    let words: u64 = if mesh { 14 } else { 11 };
+    let mut heap: Option<ID3D12QueryHeap> = None;
+    let mut back: Option<ID3D12Resource> = None;
+    let readback = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: u64::from(STAMPS) * 8 * words,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut at = std::ptr::null_mut();
+    // SAFETY: plain object creation; a read-back buffer may stay mapped.
+    unsafe {
+        device
+            .CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: if mesh {
+                        D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1
+                    } else {
+                        D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS
+                    },
+                    Count: STAMPS,
+                    NodeMask: 0,
+                },
+                &mut heap,
+            )
+            .ok()?;
+        device
+            .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+            .ok()?;
+        back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+    }
+    Some(StatsPool {
+        heap: heap?,
+        back: back?,
+        at: at.cast(),
+        mesh,
+    })
+}
+
+/// Whether `list` takes statistics: a direct list with them on.
+fn takes_stats(list: &ID3D12GraphicsCommandList) -> bool {
+    // SAFETY: a plain getter.
+    stats_on() && unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT
+}
+
 /// A captured list's timestamps: its `i`-th is at `chunks[i / CHUNK] + i % CHUNK`.
 #[derive(Default)]
 pub(crate) struct Slots {
     generation: u64,
     chunks: Vec<u32>,
     landed: bool,
+    /// The list took pipeline statistics ([`Slots::stats`]).
+    stats: bool,
 }
 
 impl Slots {
@@ -227,6 +413,7 @@ impl Slots {
             generation: GENERATION.load(Relaxed),
             chunks: Vec::new(),
             landed: false,
+            stats: false,
         }
     }
 
@@ -259,6 +446,68 @@ impl Slots {
             // SAFETY: an open list and the pool's heap, at a slot of this list's own.
             unsafe { list.EndQuery(&pool.heap, D3D12_QUERY_TYPE_TIMESTAMP, self.slot(i)) };
         }
+    }
+
+    /// At timestamp `i` of a direct list with statistics on: the query of
+    /// the stretch before it ends, and with `begin` that of the stretch from
+    /// it begins (not at the list's close).
+    pub(crate) fn stats(&mut self, list: &ID3D12GraphicsCommandList, i: u32, begin: bool) {
+        if !takes_stats(list) || (i > 0 && !self.stats) {
+            return;
+        }
+        let Some(pool) = stats_pool() else {
+            return;
+        };
+        // SAFETY: an open list and the pool's heap, at slots of this list's own.
+        unsafe {
+            if i > 0 {
+                list.EndQuery(&pool.heap, pool.kind(), self.slot(i - 1));
+            }
+            if begin {
+                list.BeginQuery(&pool.heap, pool.kind(), self.slot(i));
+            }
+        }
+        self.stats = true;
+    }
+
+    /// The statistics of the list's first `count` stretches into their
+    /// read-back buffer (direct lists with them on).
+    pub(crate) fn resolve_stats(&self, list: &ID3D12GraphicsCommandList, count: u32) {
+        if !self.stats {
+            return;
+        }
+        let Some(pool) = stats_pool() else {
+            return;
+        };
+        let size = 8 * pool.words() as u64;
+        for (c, &base) in self.chunks.iter().enumerate() {
+            let used = count.saturating_sub(c as u32 * CHUNK).min(CHUNK);
+            if used == 0 {
+                break;
+            }
+            // SAFETY: an open list, the pool's heap and read-back buffer,
+            // queries of this list's own that it ended.
+            unsafe {
+                list.ResolveQueryData(&pool.heap, pool.kind(), base, used, &pool.back, u64::from(base) * size);
+            }
+        }
+    }
+
+    /// The statistics of the first `count` stretches once the list ran
+    /// (none where the list took none).
+    pub(crate) fn read_stats(&self, count: u32) -> Vec<Option<Stats>> {
+        let Some(pool) = STATS_POOL.get().and_then(Option::as_ref).filter(|_| self.stats) else {
+            return vec![None; count as usize];
+        };
+        let words = pool.words();
+        (0..count)
+            .map(|i| {
+                let at = self.slot(i) as usize * words;
+                // SAFETY: inside the mapped buffer; the list that resolved into it ran.
+                let w: Vec<u64> = (0..words).map(|k| unsafe { pool.at.add(at + k).read_volatile() }).collect();
+                Some(Stats::from_words(&w))
+            })
+            .collect()
     }
 
     /// The list's first `count` timestamps into the read-back buffer, at
@@ -323,6 +572,54 @@ pub(crate) struct Info {
     pub(crate) kind: report::Kind,
     pub(crate) pass: Option<String>,
     pub(crate) programs: Vec<(&'static str, String)>,
+    /// A draw's: what decides where its pixel program runs against the
+    /// depth test (with statistics on).
+    pub(crate) raster: Option<std::sync::Arc<Raster>>,
+}
+
+/// What decides whether a draw's pixel program runs before or after the
+/// depth test on the host, for the report's raster table: the pipeline's
+/// depth, stencil and blend state, and of its pixel program the console's
+/// depth control (`DB_SHADER_CONTROL`) and whether the translation stores
+/// to memory (the card must then test after the program unless it is
+/// declared to test first).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Raster {
+    pub(crate) state: String,
+    /// The console's `DB_SHADER_CONTROL` of the pixel program (none: no
+    /// pixel stage, or one that is not a console program).
+    pub(crate) db_shader_control: Option<u32>,
+    /// The translation stores to memory or images.
+    pub(crate) stores: bool,
+    /// The stage runs the quad mask variant (killing pixels first, tested
+    /// after).
+    pub(crate) quad: bool,
+}
+
+impl Raster {
+    fn of(p: &crate::pipeline::host::HostPipeline) -> Raster {
+        let ps = p.stages.iter().find(|s| s.shader.stage == "pixel");
+        Raster {
+            state: p.state.clone(),
+            db_shader_control: ps.and_then(|s| s.shader.db_shader_control()),
+            stores: ps.is_some_and(|s| {
+                let t = s.override_translated.as_deref().or_else(|| s.shader.translated());
+                t.is_some_and(|t| t.stores || t.stores_images || t.stores_by_address)
+            }),
+            quad: ps.is_some_and(|s| s.quad) || p.quad_stage,
+        }
+    }
+
+    /// Made once per pipeline for the capture's marks.
+    fn cached(p: &crate::pipeline::host::HostPipeline) -> std::sync::Arc<Raster> {
+        static MADE: Mutex<Option<std::collections::HashMap<usize, std::sync::Arc<Raster>>>> = Mutex::new(None);
+        let key = p.pso.as_raw() as usize;
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        made.get_or_insert_with(Default::default)
+            .entry(key)
+            .or_insert_with(|| std::sync::Arc::new(Raster::of(p)))
+            .clone()
+    }
 }
 
 impl Info {
@@ -339,10 +636,12 @@ impl Info {
             .iter()
             .map(|s| (tag(s.shader.stage), s.shader.hash.clone()))
             .collect();
+        let raster = (stats_on() && !p.compute).then(|| Raster::cached(p));
         Info {
             kind,
             pass,
             programs,
+            raster,
         }
     }
 }
@@ -393,6 +692,7 @@ pub(crate) fn around<R>(
         generation: GENERATION.load(Relaxed),
         chunks: Vec::new(),
         landed: true,
+        stats: false,
     };
     let pairs = if slots.room(1) {
         [stamp_list(device, &slots, 0), stamp_list(device, &slots, 1)]
@@ -593,6 +893,8 @@ fn finish(state: &mut State, open: u64) -> report::Capture {
                     calls: 1,
                     start: t[0],
                     end: t[1],
+                    stats: None,
+                    raster: None,
                 }],
             }),
             None => state.unread.extend(b.lists),

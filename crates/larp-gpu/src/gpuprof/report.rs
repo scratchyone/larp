@@ -130,6 +130,10 @@ pub(crate) struct Stretch {
     pub(crate) calls: u32,
     pub(crate) start: u64,
     pub(crate) end: u64,
+    /// The card's pipeline statistics for it (`LARP_GPU_PROFILE_STATS`).
+    pub(crate) stats: Option<super::Stats>,
+    /// A draw's early-depth facts (with the statistics).
+    pub(crate) raster: Option<std::sync::Arc<super::Raster>>,
 }
 
 impl Stretch {
@@ -139,7 +143,9 @@ impl Stretch {
 
     fn category(&self) -> Category {
         Category::of(self.kind, &self.name)
-    }
+    },
+    stats: None,
+    raster: None,
 }
 
 /// One host list as the card ran it, or a bracket of the layer's own
@@ -538,7 +544,7 @@ fn kind_tag(kind: Option<Kind>) -> &'static str {
     }
 }
 
-fn cut(text: &str, width: usize) -> String {
+pub(crate) fn cut(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         text.to_owned()
     } else {
@@ -731,6 +737,7 @@ fn render_rows(c: &Capture, top: usize) -> String {
             );
         }
     }
+    super::raster::render(&mut o, c, top);
     let _ = writeln!(o, "=== gpu_profile: end ===");
     o
 }
@@ -791,6 +798,8 @@ mod tests {
             calls,
             start,
             end,
+            stats: None,
+            raster: None,
         }
     }
 
@@ -803,6 +812,8 @@ mod tests {
             calls,
             start,
             end,
+            stats: None,
+            raster: None,
         }
     }
 
@@ -815,6 +826,8 @@ mod tests {
             calls: 1,
             start,
             end,
+            stats: None,
+            raster: None,
         }
     }
 

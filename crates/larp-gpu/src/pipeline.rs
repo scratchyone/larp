@@ -289,6 +289,12 @@ impl Shader {
             && crate::shader_replace::current().changed_at(&self.hash, self.stage) != 0
     }
 
+    /// The console's `DB_SHADER_CONTROL` of a pixel program (none for other
+    /// stages and programs that are not the console's).
+    pub(crate) fn db_shader_control(&self) -> Option<u32> {
+        ps_db_shader_control(&self.container)
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once. After a reload changed its replacement, the
     /// translation made with the replacement in use now
@@ -607,6 +613,18 @@ fn depth_first(container: &[u8]) -> bool {
     programs.iter().any(|p| {
         matches!((p.stage, &p.io), (HwStage::Ps, StageIo::Ps { db_shader_control, .. })
             if db_shader_control & 1 << 12 != 0 && db_shader_control & (0b111 | 1 << 8) == 0)
+    })
+}
+
+/// The console's `DB_SHADER_CONTROL` of the pixel program in `container`
+/// (`crate::gpuprof`'s raster table).
+fn ps_db_shader_control(container: &[u8]) -> Option<u32> {
+    use larp_shader::{Container, FourCC, HwStage, native::StageIo};
+    let c = Container::parse(container).ok()?;
+    let programs = larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
+    programs.iter().find_map(|p| match (p.stage, &p.io) {
+        (HwStage::Ps, StageIo::Ps { db_shader_control, .. }) => Some(*db_shader_control),
+        _ => None,
     })
 }
 
