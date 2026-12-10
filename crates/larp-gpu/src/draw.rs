@@ -137,6 +137,10 @@ pub(crate) enum Prepare {
     Dropped,
 }
 
+/// A host pipeline lent out of a recording's cache (`crate::pipeline::ReadyCache`):
+/// its slot, and the pipeline.
+type Lent = (usize, std::sync::Arc<HostPipeline>);
+
 /// Diagnostics: the quad sample mask's counts ([`quad_report`]).
 #[cfg(feature = "diagnostics")]
 #[derive(Clone, Copy)]
@@ -1830,7 +1834,56 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
 }
 
 /// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+static DRAWN: Striped = Striped::new();
+
+/// A count every recording thread adds to at each draw or dispatch, kept
+/// in stripes a cache line each so that the threads do not take one line
+/// from each other at every add: a thread adds on its own stripe (dealt at
+/// its first add), and a read sums the stripes.
+struct Striped([Stripe; STRIPES]);
+
+#[repr(align(128))]
+struct Stripe(AtomicU64);
+
+const STRIPES: usize = 16;
+
+impl Striped {
+    const fn new() -> Self {
+        Striped([const { Stripe(AtomicU64::new(0)) }; STRIPES])
+    }
+
+    #[inline]
+    fn fetch_add(&self, n: u64, order: Ordering) {
+        self.0[stripe()].0.fetch_add(n, order);
+    }
+
+    fn load(&self, order: Ordering) -> u64 {
+        self.0.iter().fold(0u64, |sum, s| sum.wrapping_add(s.0.load(order)))
+    }
+
+    /// Takes the count, leaving 0.
+    fn take(&self, order: Ordering) -> u64 {
+        self.0.iter().fold(0u64, |sum, s| sum.wrapping_add(s.0.swap(0, order)))
+    }
+}
+
+/// This thread's stripe of a [`Striped`] count.
+#[inline]
+fn stripe() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static STRIPE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    STRIPE.with(|s| {
+        let k = s.get();
+        if k != usize::MAX {
+            return k;
+        }
+        let k = NEXT.fetch_add(1, Ordering::Relaxed) % STRIPES;
+        s.set(k);
+        k
+    })
+}
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
@@ -1851,7 +1904,7 @@ pub(crate) fn take_frame() -> Vec<String> {
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
 /// (no host pipeline) since the last call.
 pub(crate) fn take_dropped() -> u64 {
-    DROPPED.swap(0, Ordering::Relaxed)
+    DROPPED.take(Ordering::Relaxed)
 }
 
 /// Draws and dispatches dropped since the last [`take_dropped`].
@@ -2236,7 +2289,7 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     let k = joined.partition_point(|r| r.1 <= start);
     joined.get(k).is_some_and(|r| r.0 < end)
 }
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+static DROPPED: Striped = Striped::new();
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
@@ -2248,7 +2301,7 @@ fn dropped(pipeline: usize) {
 }
 
 /// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+static DISPATCHED: Striped = Striped::new();
 
 pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)
@@ -3559,13 +3612,13 @@ impl State {
     /// sample mask leaves out pixels of the quad, with their bits for its
     /// pixel stage; `p` itself otherwise, and while the variant is being made
     /// or when it cannot be (drawn whole, as without the mask).
-    fn quad_pipeline(&mut self, p: std::sync::Arc<HostPipeline>) -> std::sync::Arc<HostPipeline> {
+    fn quad_pipeline(&mut self, p: &HostPipeline) -> Option<std::sync::Arc<HostPipeline>> {
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
             self.quad_used();
         }
-        let Quad::Pixels(pixels, _partial) = self.quad_class(&p) else {
-            return p;
+        let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
+            return None;
         };
         #[cfg(feature = "diagnostics")]
         {
@@ -3580,12 +3633,12 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Variant, 1);
                 self.quad_bits = pixels;
-                v
+                Some(v)
             }
             _ => {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Whole, 1);
-                p
+                None
             }
         }
     }
@@ -4281,14 +4334,38 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Prepare {
+        let (prepared, lent) = self.prepare_lent(list, indexed, mesh);
+        self.give_back(lent);
+        prepared
+    }
+
+    /// As [`State::prepare_for`], with the bound title pipeline's host
+    /// pipeline (`crate::pipeline::host_pipeline`'s answer, not its quad
+    /// mask variant) lent from the recording's cache when there is one: give
+    /// it back ([`State::give_back`]) before the next look-up through the
+    /// cache.
+    fn prepare_lent(&mut self, list: &HostList, indexed: bool, mesh: bool) -> (Prepare, Option<Lent>) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return Prepare::Dropped;
+            return (Prepare::Dropped, None);
         }
         self.quad_variant_ahead();
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return Prepare::Dropped;
+        let Some((at, p)) = crate::pipeline::host_pipeline_drawn(self.pipeline as This, &mut self.ready) else {
+            return (Prepare::Dropped, None);
         };
-        if self.is_masked_out(&p) {
+        let prepared = self.prepare_with(list, indexed, mesh, &p);
+        (prepared, Some((at, p)))
+    }
+
+    /// Gives back the host pipeline [`State::prepare_lent`] lent.
+    #[inline]
+    fn give_back(&mut self, lent: Option<Lent>) {
+        if let Some((at, p)) = lent {
+            crate::pipeline::give_back_host_pipeline(&mut self.ready, at, p);
+        }
+    }
+
+    fn prepare_with(&mut self, list: &HostList, indexed: bool, mesh: bool, p: &std::sync::Arc<HostPipeline>) -> Prepare {
+        if self.is_masked_out(p) {
             return Prepare::MaskedOut;
         }
         if p.compute || p.mesh != mesh {
@@ -4306,8 +4383,9 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
-        let p = self.quad_pipeline(p);
-        if !self.bind(list, &p, false) {
+        let variant = self.quad_pipeline(p);
+        let p = variant.as_ref().unwrap_or(p);
+        if !self.bind(list, p, false) {
             return Prepare::Dropped;
         }
         if !self.input_buffers(list, p.slots, indexed) {
@@ -6424,7 +6502,7 @@ impl State {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            let p = self.quad_pipeline(p);
+            let p = self.quad_pipeline(&p).unwrap_or(p);
             self.sent.begin_capture();
             if !self.bind(list, &p, false) || !self.input_buffers(list, p.slots, false) {
                 self.sent.abort_capture();
@@ -8098,20 +8176,17 @@ impl State {
     /// composite's shape). Only copies and bracketing barriers are recorded;
     /// invoked after `prepare` succeeds so cold pipelines are resolved and
     /// dropped draws never trigger a copy.
-    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+    fn before_shown_target(&self, list: &HostList, p: &HostPipeline, triangle: bool) {
         if self.depth != 0 {
             return;
         }
         let &[target] = self.targets.as_slice() else {
             return;
         };
-        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
-            return;
-        };
         if p.compute || p.mesh {
             return;
         }
-        crate::hudless::before_target_draw(list, target as This, &p, triangle, &self.scissors);
+        crate::hudless::before_target_draw(list, target as This, p, triangle, &self.scissors);
     }
 
     /// With frame generation (`crate::hudless`), after a draw of one
@@ -8122,17 +8197,14 @@ impl State {
     /// into a texture of ours with our copy of the scene from before the
     /// interface read in its place: the frame without the interface, in
     /// the presented texture's encoding.
-    fn after_shown_target(&mut self, list: &HostList, args: (u32, u32, u32, u32)) {
+    fn after_shown_target(&mut self, list: &HostList, p: &HostPipeline, args: (u32, u32, u32, u32)) {
         if self.depth != 0 || self.heaps[0] == 0 {
             return;
         }
         let &[target] = self.targets.as_slice() else {
             return;
         };
-        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
-            return;
-        };
-        if p.compute || p.mesh || !crate::hudless::is_hdr_display_output(&p) {
+        if p.compute || p.mesh || !crate::hudless::is_hdr_display_output(p) {
             return;
         }
         let Some(&Root::Table(table)) = self.roots_ref(false).get(usize::from(crate::hudless::HDR_SCENE_TABLE_SLOT)) else {
@@ -8148,7 +8220,7 @@ impl State {
         let Some(replay) = crate::hudless::hdr_replay(list, target as This, &source) else {
             return;
         };
-        if self.replay_without_interface(list, &p, &replay, (format, mapping), args) {
+        if self.replay_without_interface(list, p, &replay, (format, mapping), args) {
             crate::hudless::hdr_replayed(list, replay);
         } else {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -8169,17 +8241,19 @@ impl State {
     /// size and format, cleared to black and to white. Their difference is
     /// what the composite leaves of what lies under the interface
     /// (`crate::uicolour`).
-    fn after_interface_composite(&mut self, list: &HostList, (count, instances, from, first_instance): (u32, u32, u32, u32)) {
+    fn after_interface_composite(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        (count, instances, from, first_instance): (u32, u32, u32, u32),
+    ) {
         if self.depth != 0 || self.sent.capturing || !self.sent.batch.is_empty() {
             return;
         }
         let &[target] = self.targets.as_slice() else {
             return;
         };
-        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
-            return;
-        };
-        if p.compute || p.mesh || !crate::hudless::is_hdr_interface_composite(&p) {
+        if p.compute || p.mesh || !crate::hudless::is_hdr_interface_composite(p) {
             return;
         }
         let Some(replays) = crate::hudless::interface_replay(list, target as This) else {
@@ -8387,8 +8461,9 @@ impl State {
         self.flush_batch(list);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        let prepared = self.prepare(list, false);
+        let (prepared, lent) = self.prepare_lent(list, false, false);
         if prepared == Prepare::MaskedOut {
+            self.give_back(lent);
             return;
         }
         let ready = prepared == Prepare::Ready;
@@ -8396,15 +8471,15 @@ impl State {
         // vertices as they are; any other gets its rectangles expanded.
         // Guard behind `ready` so a cold pipeline skips the probe and does not
         // spuriously invalidate `self.input_vertex`.
-        let rects = ready && self.topology == RECTANGLES && !self.completes_rects();
+        let rects = ready && self.topology == RECTANGLES && !lent.as_ref().is_some_and(|(_, p)| p.rects);
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
         }
-        if ran {
+        if ran && let Some((_, p)) = &lent {
             if crate::hudless::wanted() {
-                self.before_shown_target(list, vertices == 3 && instances == 1);
+                self.before_shown_target(list, p, vertices == 3 && instances == 1);
             }
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
@@ -8441,9 +8516,9 @@ impl State {
             }
             if crate::hudless::wanted() {
                 if count == 3 && instances == 1 {
-                    self.after_shown_target(list, (count, instances, from, first_instance));
+                    self.after_shown_target(list, p, (count, instances, from, first_instance));
                 }
-                self.after_interface_composite(list, (count, instances, from, first_instance));
+                self.after_interface_composite(list, p, (count, instances, from, first_instance));
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -8459,6 +8534,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+        self.give_back(lent);
     }
 
     /// A title draw on `list`, recorded on the host if `ran`: the title's
@@ -8478,12 +8554,6 @@ impl State {
             ),
             _ => "not drawn".to_owned(),
         });
-    }
-
-    /// Whether the bound pipeline completes rectangles itself, in the
-    /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
-    fn completes_rects(&self) -> bool {
-        crate::pipeline::peek_host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
@@ -8709,14 +8779,15 @@ impl State {
         self.flush_batch(list);
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
-        let prepared = self.prepare(list, true);
+        let (prepared, lent) = self.prepare_lent(list, true, false);
         if prepared == Prepare::MaskedOut {
+            self.give_back(lent);
             return;
         }
         let ran = prepared == Prepare::Ready;
-        if ran {
+        if ran && let Some((_, p)) = &lent {
             if crate::hudless::wanted() {
-                self.before_shown_target(list, false);
+                self.before_shown_target(list, p, false);
             }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -8759,6 +8830,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+        self.give_back(lent);
     }
 }
 

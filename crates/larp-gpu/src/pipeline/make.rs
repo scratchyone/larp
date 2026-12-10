@@ -1517,6 +1517,19 @@ impl ReadyCache {
     /// it back with [`ReadyCache::give_back`].
     #[inline]
     pub(crate) fn take(&mut self, p: &Arc<Pending>) -> Option<(usize, Arc<HostPipeline>)> {
+        self.take_noting(p, true)
+    }
+
+    /// [`ReadyCache::take`] for a draw: a hit answers as [`ready`]'s path for
+    /// a pipeline already asked for and noted does (every entry's is), which
+    /// takes no use tick ([`note_used`]).
+    #[inline]
+    pub(crate) fn take_drawn(&mut self, p: &Arc<Pending>) -> Option<(usize, Arc<HostPipeline>)> {
+        self.take_noting(p, false)
+    }
+
+    #[inline]
+    fn take_noting(&mut self, p: &Arc<Pending>, note: bool) -> Option<(usize, Arc<HostPipeline>)> {
         if self.slots.is_empty() {
             self.slots.resize_with(READY_SLOTS, ReadySlot::default);
         }
@@ -1536,7 +1549,9 @@ impl ReadyCache {
                 if p.rolling_stale.load(Ordering::Relaxed) {
                     p.rolling_hits.fetch_add(1, Ordering::Relaxed);
                 }
-                note_used(p, crate::frame::current());
+                if note {
+                    note_used(p, crate::frame::current());
+                }
                 return Some((at, made));
             }
         }
