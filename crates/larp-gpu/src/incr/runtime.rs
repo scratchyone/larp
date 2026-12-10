@@ -138,6 +138,7 @@ impl Cpu for Stamps {
 /// folded), `None` if CPU writes to it are not seen. Exact only at a
 /// submission, in submission order; at a list's recording it is an
 /// estimate (a list recorded later may be submitted earlier).
+#[allow(dead_code, reason = "the API other passes key draws with")]
 pub(crate) fn version(span: Span) -> Option<u64> {
     let stamp = Stamps.stamp(span)?;
     let g = global();
