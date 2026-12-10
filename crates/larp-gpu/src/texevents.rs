@@ -3082,7 +3082,13 @@ pub(crate) fn handles_sent(shows: &[(u64, Arc<Hosted>)]) {
     if shows.is_empty() {
         return;
     }
-    let made: Vec<u64> = with_registry(|r| shows.iter().filter(|(handle, hosted)| r.handle_sent(*handle, hosted)).map(|(handle, _)| *handle).collect());
+    let made: Vec<u64> = with_registry(|r| {
+        shows
+            .iter()
+            .filter(|(handle, hosted)| r.handle_sent(*handle, hosted))
+            .map(|(handle, _)| *handle)
+            .collect()
+    });
     for handle in made {
         told(handle);
     }

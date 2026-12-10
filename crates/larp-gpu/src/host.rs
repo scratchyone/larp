@@ -21259,7 +21259,10 @@ mod mip_copy_planner_tests {
                 }
                 barriers + buffers.take().len()
             });
-            println!("mip drain ops={n} textures={textures} before_ms={before:.3} after_ms={after:.3} speedup={:.1}x", before / after);
+            println!(
+                "mip drain ops={n} textures={textures} before_ms={before:.3} after_ms={after:.3} speedup={:.1}x",
+                before / after
+            );
         }
     }
 
