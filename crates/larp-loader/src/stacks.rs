@@ -170,6 +170,12 @@ fn read_stack_bounds(teb: *const usize) -> Option<(usize, usize)> {
 
 /// The thread's frames and its current and base scheduling priority (0-31).
 fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
+    frames_of_capped(thread, COPY_BYTES)
+}
+
+/// [`frames_of`] with at most `cap` bytes of the stack copied (the frames
+/// nearest the instruction pointer; the walk ends where the copy does).
+pub(crate) fn frames_of_capped(thread: HANDLE, cap: usize) -> (Vec<u64>, (i32, i32)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     // The copy's buffer is made now, before the suspend below (a suspended
     // thread may hold the heap's lock).
@@ -217,7 +223,7 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
                 && let Some((high, low)) = read_stack_bounds(info.teb)
             {
                 let rsp = context.0.Rsp as usize;
-                let want = high.saturating_sub(rsp).min(COPY_BYTES);
+                let want = high.saturating_sub(rsp).min(cap.min(COPY_BYTES));
                 let mut read = 0usize;
                 let ok = rsp >= low
                     && want > 0
@@ -240,7 +246,7 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     (frames, (info.priority, info.base_priority))
 }
 
-fn start_of(thread: HANDLE) -> usize {
+pub(crate) fn start_of(thread: HANDLE) -> usize {
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.
     unsafe {
@@ -255,7 +261,7 @@ fn start_of(thread: HANDLE) -> usize {
     start
 }
 
-fn name_of(thread: HANDLE) -> String {
+pub(crate) fn name_of(thread: HANDLE) -> String {
     let mut name = std::ptr::null_mut();
     // SAFETY: the system allocates the string; we free it with LocalFree.
     unsafe {

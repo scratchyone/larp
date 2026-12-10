@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 28] = [
+const RUNTIME_ONLY: [&str; 31] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -80,6 +80,9 @@ const RUNTIME_ONLY: [&str; 28] = [
     "LARP_TARGETING_DIAG",
     "LARP_LOOK_STAMP",
     "LARP_LOOKDIAG",
+    "LARP_CPU_SAMPLE",
+    "LARP_CPU_SAMPLE_OUT",
+    "LARP_GEOMETRY_TILED",
 ];
 /// Nor do those with these prefixes (the bench routes move the player and
 /// the clock, never a pipeline).
@@ -113,7 +116,7 @@ const PLACES: [&str; 11] = [
 /// `docs/switches.md`). Moving one to `RUNTIME_ONLY` changes the identity of
 /// every manifest made with it set, so it is a decision, not a tidy-up.
 #[cfg_attr(not(test), allow(dead_code))]
-const MANIFEST_AFFECTING: [&str; 173] = [
+const MANIFEST_AFFECTING: [&str; 172] = [
     "LARP_AFTERMATH",
     "LARP_AFTERMATH_PATH",
     "LARP_ALIAS_POOL_DUMP",
@@ -170,7 +173,6 @@ const MANIFEST_AFFECTING: [&str; 173] = [
     "LARP_FSR_AUTO_EXPOSURE",
     "LARP_FSR_FG_VERSION",
     "LARP_FSR_PRE_EXPOSURE",
-    "LARP_GEOMETRY_TILED",
     "LARP_GPU_DETILE",
     "LARP_GPU_DETILE_MIN_BYTES",
     "LARP_GPU_PROFILE_TOP",
