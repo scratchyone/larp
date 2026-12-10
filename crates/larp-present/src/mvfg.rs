@@ -289,19 +289,19 @@ impl<D: Device> Context<D> {
             let i = self.heap(dev)?;
             let heap = &self.heaps[i];
             let (depth_a, vectors_a) = (&self.history.depth.as_ref().expect("made").0, &self.history.vectors.as_ref().expect("made").0);
-            let sampled = |slot, t| dev.write_descriptor(heap, slot, View::SampledTexture { texture: t, mip: 0, mips: 1 });
+            let sampled = |slot, t| dev.write_descriptor(heap, slot, View::SampledTexture(TextureView::mips(t, 0, 1)));
             sampled(0, &self.history.picture);
             sampled(1, f.picture);
             sampled(2, f.depth.texture);
             sampled(3, f.vectors.texture);
             sampled(4, depth_a);
             sampled(5, vectors_a);
-            dev.write_descriptor(heap, 0, View::StorageTexture { texture: &self.dilated, mip: 0 });
+            dev.write_descriptor(heap, 0, View::StorageTexture(TextureView::target(&self.dilated, 0, 0)));
             dev.write_descriptor(heap, 1, View::StorageBuffer { buffer: &self.keys, offset: 0, size: self.keys_bytes });
             for (l, level) in self.levels.iter().enumerate() {
-                dev.write_descriptor(heap, 2 + l as u32, View::StorageTexture { texture: level, mip: 0 });
+                dev.write_descriptor(heap, 2 + l as u32, View::StorageTexture(TextureView::target(level, 0, 0)));
             }
-            dev.write_descriptor(heap, 9, View::StorageTexture { texture: f.outputs[k], mip: 0 });
+            dev.write_descriptor(heap, 9, View::StorageTexture(TextureView::target(f.outputs[k], 0, 0)));
             tables.push(i);
         }
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
@@ -367,9 +367,9 @@ impl<D: Device> Context<D> {
         for output in outputs {
             let i = self.heap(dev)?;
             let heap = &self.heaps[i];
-            dev.write_descriptor(heap, 0, View::SampledTexture { texture: picture, mip: 0, mips: 1 });
-            dev.write_descriptor(heap, 1, View::SampledTexture { texture: hudless, mip: 0, mips: 1 });
-            dev.write_descriptor(heap, 9, View::StorageTexture { texture: output, mip: 0 });
+            dev.write_descriptor(heap, 0, View::SampledTexture(TextureView::mips(picture, 0, 1)));
+            dev.write_descriptor(heap, 1, View::SampledTexture(TextureView::mips(hudless, 0, 1)));
+            dev.write_descriptor(heap, 9, View::StorageTexture(TextureView::target(*output, 0, 0)));
             tables.push(i);
         }
         list.barriers(&[uav_all()], &[], &[]);

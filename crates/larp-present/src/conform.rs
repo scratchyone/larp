@@ -389,7 +389,7 @@ pub fn capture<D: Device>(h: &Harness<D>, composer: &mut Composer<D>, case: &Cas
         // A known starting image under the composite (it loads, not clears).
         l.barriers(&[], &[], &[tex_barrier::<D>(&back, Layout::Undefined, Layout::RenderTarget)]);
         l.begin_render(&RenderDesc {
-            colors: &[RenderTarget { texture: &back, mip: 0, layer: 0, load: LoadOp::Clear([0.25, 0.5, 0.75, 1.0]), store: true }],
+            colors: &[RenderTarget { view: TextureView::target(&back, 0, 0), load: LoadOp::Clear([0.25, 0.5, 0.75, 1.0]), store: true }],
             depth: None,
             width: w,
             height: ht,

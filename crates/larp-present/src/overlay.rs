@@ -145,7 +145,7 @@ impl<D: Device> OverlayBlend<D> {
             list.barriers(&[], &[], &[bar(back, Layout::CopyDest, Layout::CopySource)]);
             list.copy_texture_to_buffer(
                 back,
-                TexRegion { mip: 0, layer: 0, x: at.0, y: at.1, z: 0, width: region.0, height: region.1, depth: 1 },
+                TexRegion { plane: 0, mip: 0, layer: 0, x: at.0, y: at.1, z: 0, width: region.0, height: region.1, depth: 1 },
                 u,
                 BufferLayout { offset: 0, row_pitch: under_pitch, rows: region.1 },
             );
@@ -163,7 +163,7 @@ impl<D: Device> OverlayBlend<D> {
             list.barriers(&[], &[], &[bar(back, Layout::CopyDest, Layout::RenderTarget)]);
         }
         list.begin_render(&RenderDesc {
-            colors: &[RenderTarget { texture: back, mip: 0, layer: 0, load: LoadOp::Load, store: true }],
+            colors: &[RenderTarget { view: TextureView::target(back, 0, 0), load: LoadOp::Load, store: true }],
             depth: None,
             width,
             height,

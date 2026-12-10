@@ -170,8 +170,8 @@ impl<D: Device> Sharpen<D> {
         let (copy, _) = self.copy.as_ref().expect("made");
         let (width, height) = (desc.width, desc.height);
         let constants = config_words(strength, width, height, hdr);
-        dev.write_descriptor(heap, 0, View::SampledTexture { texture: copy, mip: 0, mips: 1 });
-        dev.write_descriptor(heap, 0, View::StorageTexture { texture: output, mip: 0 });
+        dev.write_descriptor(heap, 0, View::SampledTexture(TextureView::mips(copy, 0, 1)));
+        dev.write_descriptor(heap, 0, View::StorageTexture(TextureView::target(output, 0, 0)));
         let bar = |t, from, to| crate::planes::whole::<D>(t, from, to);
         list.barriers(&[], &[], &[bar(output, Layout::UnorderedAccess, Layout::CopySource), bar(copy, Layout::ShaderResource, Layout::CopyDest)]);
         let region = TexRegion::whole(desc, 0, 0);

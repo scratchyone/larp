@@ -302,9 +302,9 @@ impl<D: Device> Composer<D> {
             }
             let overlay = overlays.get(draw);
             let heap = &self.views[draw];
-            dev.write_descriptor(heap, 0, View::SampledTexture { texture: source.texture, mip: 0, mips: 1 });
+            dev.write_descriptor(heap, 0, View::SampledTexture(TextureView::mips(source.texture, 0, 1)));
             match overlay {
-                Some(o) => dev.write_descriptor(heap, 1, View::SampledTexture { texture: o.texture, mip: 0, mips: 1 }),
+                Some(o) => dev.write_descriptor(heap, 1, View::SampledTexture(TextureView::mips(o.texture, 0, 1))),
                 None => dev.write_descriptor(heap, 1, View::Null),
             }
             let c = constants(
@@ -319,7 +319,7 @@ impl<D: Device> Composer<D> {
             let viewport = if final_draw { frame.window_viewport } else { None };
             let load = if viewport.is_some() { LoadOp::Clear([0.0, 0.0, 0.0, 1.0]) } else { LoadOp::Load };
             list.begin_render(&RenderDesc {
-                colors: &[RenderTarget { texture: target, mip: 0, layer: 0, load, store: true }],
+                colors: &[RenderTarget { view: TextureView::target(target, 0, 0), load, store: true }],
                 depth: None,
                 width: size[0],
                 height: size[1],

@@ -75,9 +75,9 @@ impl<D: Device> UiColour<D> {
         let heap = &self.heaps[self.next % self.heaps.len()];
         self.next += 1;
         for (k, (t, _)) in pictures.iter().enumerate() {
-            dev.write_descriptor(heap, k as u32, View::SampledTexture { texture: t, mip: 0, mips: 1 });
+            dev.write_descriptor(heap, k as u32, View::SampledTexture(TextureView::mips(*t, 0, 1)));
         }
-        dev.write_descriptor(heap, 0, View::StorageTexture { texture: output, mip: 0 });
+        dev.write_descriptor(heap, 0, View::StorageTexture(TextureView::target(output, 0, 0)));
         list.set_pipeline(self.pipeline.as_ref().expect("made"));
         list.set_descriptor_heaps(heap, self.samplers.as_ref().expect("made"));
         list.push(0, &[size[0], size[1], u32::from(under.is_none()), 0]);
@@ -121,13 +121,13 @@ impl<D: Device> UiColour<D> {
             }
             let heap = &self.heaps[self.next % self.heaps.len()];
             self.next += 1;
-            dev.write_descriptor(heap, 0, View::SampledTexture { texture: final_.0, mip: 0, mips: 1 });
-            dev.write_descriptor(heap, 1, View::SampledTexture { texture: bare.0, mip: 0, mips: 1 });
+            dev.write_descriptor(heap, 0, View::SampledTexture(TextureView::mips(final_.0, 0, 1)));
+            dev.write_descriptor(heap, 1, View::SampledTexture(TextureView::mips(bare.0, 0, 1)));
             match p.alpha {
                 Some((buffer, bytes, _)) => dev.write_descriptor(heap, 2, View::StorageBuffer { buffer, offset: 0, size: bytes }),
                 None => dev.write_descriptor(heap, 2, View::Null),
             }
-            dev.write_descriptor(heap, 0, View::StorageTexture { texture: output, mip: 0 });
+            dev.write_descriptor(heap, 0, View::StorageTexture(TextureView::target(output, 0, 0)));
             let pitch = p.alpha.map_or(0, |(_, _, pitch)| pitch);
             if k > 0 {
                 list.barriers(
