@@ -904,6 +904,97 @@ impl Module {
         }
     }
 
+    /// A key of how the vertex outputs `outputs` (signature element ids: the
+    /// position and depth) are computed: a hash of what their stores need
+    /// (their values, and what those are made of, down to constants, inputs
+    /// and memory reads), each instruction by its operation, its type and its
+    /// operands' places in that graph, so that two programs that compute those
+    /// outputs by the same operations from the same inputs have one key,
+    /// whatever else they do. Branches are left out (two programs that differ
+    /// only in them share a key: a key may group more programs than compute
+    /// alike, never fewer). None: no such output is stored.
+    pub(crate) fn position_class(&self, outputs: &[u32]) -> Option<[u8; 32]> {
+        let roles = self.roles();
+        let reached = self.reached();
+        let mut stores = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                if let Some((Role::Vertex, args)) = self.call_role(&roles, i)
+                    && args.len() == 6
+                    && self.int_value(args[1]).is_some_and(|id| outputs.contains(&(id as u32)))
+                {
+                    stores.push(i);
+                }
+            }
+        }
+        if stores.is_empty() {
+            return None;
+        }
+        let mut h = blake3::Hasher::new();
+        let mut place: HashMap<u32, u64> = HashMap::new();
+        fn visit(m: &Module, v: V, h: &mut blake3::Hasher, place: &mut HashMap<u32, u64>) {
+            match v {
+                V::Const(c) => {
+                    h.update(b"k");
+                    h.update(format!("{:?}{:?}", m.types[m.consts[c as usize].0.0 as usize], m.consts[c as usize].1).as_bytes());
+                    if let super::super::Const::Aggregate(fields) = &m.consts[c as usize].1 {
+                        for &f in fields {
+                            visit(m, V::Const(f), h, place);
+                        }
+                    }
+                }
+                V::Global(g) => {
+                    h.update(b"g");
+                    h.update(m.globals[g as usize].name.as_bytes());
+                }
+                V::Func(f) => {
+                    h.update(b"f");
+                    h.update(m.funcs[f as usize].name.as_bytes());
+                }
+                V::Inst(i) => {
+                    if let Some(&p) = place.get(&i) {
+                        h.update(b"@");
+                        h.update(&p.to_le_bytes());
+                        return;
+                    }
+                    let p = place.len() as u64;
+                    place.insert(i, p);
+                    let inst = &m.insts[i as usize];
+                    h.update(b"(");
+                    h.update(format!("{:?}", m.types[inst.ty.0 as usize]).as_bytes());
+                    let mut ops = Vec::new();
+                    for_each_operand(&inst.op, |o| ops.push(o));
+                    let what = match &inst.op {
+                        Op::Bin(b, ..) => format!("bin{}", *b as u8),
+                        Op::Cast(c, _) => format!("cast{}", *c as u8),
+                        Op::Cmp(p, ..) => format!("cmp{p}"),
+                        Op::Select(..) => "select".into(),
+                        Op::Extract(_, k) => format!("extract{k}"),
+                        Op::Call(f, _) => format!("call {}", m.funcs[*f as usize].name),
+                        Op::Phi(_) => "phi".into(),
+                        Op::Gep(t, ..) => format!("gep{:?}", m.types[t.0 as usize]),
+                        Op::Load(_) => "load".into(),
+                        Op::Store(..) => "store".into(),
+                        Op::AtomicRmw(r, ..) => format!("rmw{}", *r as u8),
+                        Op::CmpXchg(..) => "cmpxchg".into(),
+                    };
+                    h.update(what.as_bytes());
+                    for o in ops {
+                        visit(m, o, h, place);
+                    }
+                    h.update(b")");
+                }
+            }
+        }
+        for i in stores {
+            visit(self, V::Inst(i), &mut h, &mut place);
+        }
+        Some(*h.finalize().as_bytes())
+    }
+
     /// Whether instruction `i` reads nothing but its operands (no memory, no
     /// other lane, no join of branches).
     fn lane_free_op(&self, i: u32) -> bool {

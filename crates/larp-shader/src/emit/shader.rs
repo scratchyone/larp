@@ -342,7 +342,7 @@ thread_local! {
     /// While set, every mesh program finished on this thread is also split.
     static SPLIT_WANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Each split mesh program's container, with its split.
-    static SPLIT_OUT: std::cell::RefCell<Vec<(Vec<u8>, Result<SplitStages, &'static str>)>> =
+    static SPLIT_OUT: std::cell::RefCell<Vec<(Vec<u8>, Option<[u8; 32]>, Result<SplitStages, &'static str>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -352,7 +352,7 @@ fn split_wanted() -> bool {
 
 /// Runs `f` with every mesh program finished on this thread split too:
 /// `f`'s result, and each mesh container finished with its split.
-pub(crate) fn splitting<T>(f: impl FnOnce() -> T) -> (T, Vec<(Vec<u8>, Result<SplitStages, &'static str>)>) {
+pub(crate) fn splitting<T>(f: impl FnOnce() -> T) -> (T, Vec<(Vec<u8>, Option<[u8; 32]>, Result<SplitStages, &'static str>)>) {
     struct Reset(bool);
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -1003,10 +1003,15 @@ impl Shader {
 
     /// [`Self::finish`] with the clean-up passes given (module bits).
     pub(crate) fn finish_with_passes(self, passes: u64) -> Vec<u8> {
-        let split = (self.mesh.is_some() && split_wanted()).then(|| self.split_stages(passes));
+        let split = (self.mesh.is_some() && split_wanted()).then(|| {
+            let ids: Vec<u32> = (0..self.outputs.len() as u32)
+                .filter(|&k| matches!(self.outputs[k as usize].kind, 3) || self.outputs[k as usize].name.starts_with("SV_Depth"))
+                .collect();
+            (self.m.position_class(&ids), self.split_stages(passes))
+        });
         let out = self.finish_stage(passes);
-        if let Some(split) = split {
-            SPLIT_OUT.with(|o| o.borrow_mut().push((out.clone(), split)));
+        if let Some((class, split)) = split {
+            SPLIT_OUT.with(|o| o.borrow_mut().push((out.clone(), class, split)));
         }
         out
     }

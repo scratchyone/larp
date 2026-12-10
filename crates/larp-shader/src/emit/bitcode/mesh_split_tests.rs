@@ -623,3 +623,17 @@ fn translations_split_into_the_same_primitives_and_vertices() {
     }
     assert!(checked > 0);
 }
+
+#[test]
+fn programs_that_compute_their_positions_alike_share_a_class() {
+    let class = |s: Shape| template(s).0.position_class(&[0]);
+    let plain = class(Shape::default());
+    assert!(plain.is_some());
+    // other work (a UAV write, a primitive output) leaves the class as it is
+    assert_eq!(class(Shape { uav: true, ..Shape::default() }), plain);
+    assert_eq!(class(Shape { prim_out: true, ..Shape::default() }), plain);
+    // another value stored as the position does not
+    assert_ne!(class(Shape { wave: true, ..Shape::default() }), plain);
+    // no such output: no class
+    assert_eq!(template(Shape::default()).0.position_class(&[7]), None);
+}

@@ -131,7 +131,7 @@ pub use lower::{
     cs_coarsen, host_float_bits, host_native16, host_nvidia, host_uses_hw_f16_rtz, host_uses_wave32, ieee_mul,
     set_host_hw_f16_rtz, set_host_max_wave, set_host_native16, set_host_nvidia,
 };
-pub use mesh_split::{MeshSplit, SPLIT_INDEX_SPACE, split_mesh_program, translate_mesh_split};
+pub use mesh_split::{MeshSplit, SPLIT_INDEX_SPACE, mesh_position_class, split_mesh_program, translate_mesh_split};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,

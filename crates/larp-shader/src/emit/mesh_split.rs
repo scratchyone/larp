@@ -59,10 +59,10 @@ fn split_of(translate: impl FnOnce() -> Result<HostShader, ShaderError>) -> Resu
     if ms.stage != HwStage::Ms {
         return Err(refused("not a mesh program"));
     }
-    let (_, split) = splits
+    let (_, _, split) = splits
         .into_iter()
         .rev()
-        .find(|(dxil, _)| *dxil == ms.dxil)
+        .find(|(dxil, ..)| *dxil == ms.dxil)
         .ok_or(refused("the translation was not split"))?;
     let split = split.map_err(refused)?;
     let stage = |stage, dxil| HostShader { stage, dxil, ..ms.clone() };
@@ -73,6 +73,20 @@ fn split_of(translate: impl FnOnce() -> Result<HostShader, ShaderError>) -> Resu
         max_prims: split.max_prims,
     };
     Ok((ms, split))
+}
+
+/// A key of the computation of the position (and depth) outputs of the mesh
+/// program in `container` (as [`super::translate`] makes it): a hash of what
+/// their stores need, by operation and type down to constants, inputs and
+/// memory reads, before the clean-up. Two programs that compute their
+/// positions by the same operations from the same inputs have the same key,
+/// whether or not they split; programs that differ only in branches may share
+/// one (a key groups more programs, never fewer). None: not a mesh program,
+/// one that does not translate, or one that stores no position.
+pub fn mesh_position_class(container: &[u8]) -> Option<[u8; 32]> {
+    let (ms, splits) = super::shader::splitting(|| super::translate(container));
+    let ms = ms.ok()?;
+    splits.into_iter().rev().find(|(dxil, ..)| *dxil == ms.dxil).and_then(|(_, class, _)| class)
 }
 
 fn refused(what: &'static str) -> ShaderError {
