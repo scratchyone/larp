@@ -323,6 +323,8 @@ pub(crate) struct Module {
     pub(crate) preserve_fp_contraction: bool,
     /// True when lowering a compute shader (`Shader::threads.is_some()`).
     pub(crate) is_compute: bool,
+    /// True when lowering a mesh or pixel shader.
+    pub(crate) is_mesh_or_pixel: bool,
 }
 
 impl Module {

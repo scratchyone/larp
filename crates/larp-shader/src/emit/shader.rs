@@ -911,6 +911,7 @@ impl Shader {
                 .iter()
                 .any(|o| o.name == "SV_Position" || o.name.starts_with("SV_Depth"));
         self.m.is_compute = self.threads.is_some();
+        self.m.is_mesh_or_pixel = self.mesh.is_some() || self.pixel;
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
