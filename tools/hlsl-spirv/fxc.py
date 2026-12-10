@@ -118,6 +118,9 @@ def one(p, a, work):
     else:
         rec.update(push=args["push"], ranges=args["ranges"], local_because=args["why"])
         cmd = [a.local_tool, str(d / "out.dxbc"), str(d / "raw.spv"), str(args["push"])] + args["ranges"]
+        if "dcl_uav_typed_buffer" in asm:
+            env = dict(env, DXBC2SPV_TEXEL_UAV="1")
+            rec["uav_buffers"] = "texel"
     r = run(cmd, env=env)
     if r.returncode:
         rec["status"] = f"vkd3d-shader failed: {r.stderr.strip()[-300:]}"

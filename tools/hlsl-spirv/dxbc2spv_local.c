@@ -13,6 +13,8 @@
  * For the passes larp-rhi's Bindless layout cannot take (HOME-3077's dxbc2spv):
  * t and u buffers at the same k, root views, or more than one constant buffer.
  * vkd3d-shader does the translation, with HOME-3077's vkd3d-srv-ssbo.patch.
+ * Raw/structured UAVs are storage buffers, typed ones texel buffers, unless
+ * DXBC2SPV_TEXEL_UAV=1 makes every buffer UAV a texel buffer.
  * Build: cc dxbc2spv_local.c $(pkg-config --cflags --libs vkd3d-shader)
  */
 #include <stdio.h>
@@ -32,6 +34,11 @@ static void *slurp(const char *path, size_t *size) {
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: dxbc2spv_local in.dxbc out.spv push_bytes [T|U|S|C:lo:hi ...]\n"); return 2; }
     unsigned push_bytes = atoi(argv[3]), n = 0;
+    /* DXBC2SPV_TEXEL_UAV=1: buffer UAVs as storage texel buffers (vkd3d-proton's
+     * default), for a pass with typed buffer UAVs: vkd3d-shader's storage-buffer
+     * form of a typed ld_uav_typed fails spirv-val (mvfg passes 3 and 6). */
+    const char *te = getenv("DXBC2SPV_TEXEL_UAV");
+    int texel = te && *te == '1';
     struct vkd3d_shader_resource_binding *b = calloc(argc, sizeof *b);
     for (int i = 4; i < argc; i++) {
         char cls; unsigned lo, hi;
@@ -67,7 +74,8 @@ int main(int argc, char **argv) {
     };
     struct vkd3d_shader_compile_option opts[] = {
         { VKD3D_SHADER_COMPILE_OPTION_STRIP_DEBUG, 1 },
-        { VKD3D_SHADER_COMPILE_OPTION_BUFFER_UAV, VKD3D_SHADER_COMPILE_OPTION_BUFFER_UAV_STORAGE_BUFFER },
+        { VKD3D_SHADER_COMPILE_OPTION_BUFFER_UAV, texel ? VKD3D_SHADER_COMPILE_OPTION_BUFFER_UAV_STORAGE_TEXEL_BUFFER
+                                                        : VKD3D_SHADER_COMPILE_OPTION_BUFFER_UAV_STORAGE_BUFFER },
         { VKD3D_SHADER_COMPILE_OPTION_TYPED_UAV, VKD3D_SHADER_COMPILE_OPTION_TYPED_UAV_READ_FORMAT_UNKNOWN },
     };
     struct vkd3d_shader_compile_info info = {
