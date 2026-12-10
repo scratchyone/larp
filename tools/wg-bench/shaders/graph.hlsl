@@ -7,10 +7,12 @@
 //  - "fanout": one CPU record into `root`, which reads the dispatch table
 //    (t0) and sends each dispatch to Leaf[variant] from the GPU.
 //  - "chain": levels of independent dispatches with a full dependency
-//    between levels. Fan[l] fans level l out to CLeaf[l*32 + v]; every
+//    between levels. Fan<l> fans level l out to CLeaf<l>[v]; every
 //    CLeaf group joins on a per-level counter and the last one sends
-//    Fan[l+1] its record (or Sink after the last level). The host makes
-//    the per-level node copies by renaming (D3D12_SHADER_NODE overrides).
+//    Fan<l+1> its record (or Sink after the last level). The host makes
+//    the per-level node copies by renaming (D3D12_SHADER_NODE overrides),
+//    a name per level: nodes of one name are one node array to the
+//    runtime, and Fan[l] -> CLeaf[..] -> Fan[l+1] would be a cycle.
 #include "common.hlsli"
 
 struct LeafRec
@@ -140,8 +142,8 @@ void root(DispatchNodeInputRecord<FanRec> r,
     o.OutputComplete();
 }
 
-// The chain's fan-out of one level; renamed to Fan[l] per level, its
-// output to CLeaf[l * 32].
+// The chain's fan-out of one level; renamed to Fan<l> per level, its
+// output to CLeaf<l>[0].
 [Shader("node")]
 [NodeLaunch("broadcasting")]
 [NodeMaxDispatchGrid(64, 1, 1)]

@@ -38,7 +38,10 @@ impl NodeId {
 
 /// A broadcasting-launch node made from a library export, renamed and with
 /// its outputs pointed elsewhere: how one shader serves at many nodes
-/// (one copy per level of a chain, or per dispatch slot).
+/// (one copy per level of a chain, or per dispatch slot). The runtime takes
+/// the nodes of one name as one node array, also for its cycle check: the
+/// levels of a chain take a name each (`Fan3`), not an index of one name
+/// (`Fan[3]`, whose `Fan` -> `CLeaf` -> `Fan` is a cycle; `tools/wg-bench`).
 #[derive(Clone, Debug)]
 pub struct ShaderNode {
     /// The library export.

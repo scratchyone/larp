@@ -419,25 +419,32 @@ fn graphs(pipelines: u32, levels: u32) -> Vec<GraphDesc> {
         nodes: Vec::new(),
     };
     let fanout = GraphDesc { program: "fanout".into(), entrypoints: vec![NodeId::new("root", 0)], nodes: Vec::new() };
+    // Each level's nodes under names of their own (`Fan3`, `CLeaf3[v]`), not
+    // indices of one name: the runtime takes the nodes of one name as one
+    // node array, so `Fan[l]` -> `CLeaf[32 l + v]` -> `Fan[l + 1]` was a
+    // cycle `Fan` -> `CLeaf` -> `Fan` (debug layer on WARP: "ExplicitlyDefinedNode[33]
+    // "Fan[1]" is in a cycle"), and the state object E_INVALIDARG.
+    let fan = |l: u32| NodeId::new(&format!("Fan{l}"), 0);
     let mut nodes = Vec::new();
     for l in 0..levels {
+        let leaves = format!("CLeaf{l}");
         nodes.push(ShaderNode {
             shader: "fan".into(),
-            rename: Some(NodeId::new("Fan", l)),
-            outputs: vec![(0, NodeId::new("CLeaf", l * VARIANTS))],
+            rename: Some(fan(l)),
+            outputs: vec![(0, NodeId::new(&leaves, 0))],
             local_root_index: None,
         });
-        let next = if l + 1 < levels { NodeId::new("Fan", l + 1) } else { NodeId::new("Sink", 0) };
+        let next = if l + 1 < levels { fan(l + 1) } else { NodeId::new("Sink", 0) };
         for v in 0..VARIANTS {
             nodes.push(ShaderNode {
                 shader: format!("cleaf_{v}"),
-                rename: Some(NodeId::new("CLeaf", l * VARIANTS + v)),
+                rename: Some(NodeId::new(&leaves, v)),
                 outputs: vec![(0, next.clone())],
                 local_root_index: None,
             });
         }
     }
-    let chain = GraphDesc { program: "chain".into(), entrypoints: vec![NodeId::new("Fan", 0)], nodes };
+    let chain = GraphDesc { program: "chain".into(), entrypoints: vec![fan(0)], nodes };
     vec![multi, fanout, chain]
 }
 
@@ -628,7 +635,7 @@ impl Bench<'_> {
                     _ => {
                         let n = if mode == Mode::GraphChain { w.levels[0].count } else { w.descs.len() as u32 };
                         let rec = FanRec { grid: [n.div_ceil(GROUP), 1, 1], first: 0, count: n, level: 0 };
-                        let entry = if mode == Mode::GraphChain { NodeId::new("Fan", 0) } else { NodeId::new("root", 0) };
+                        let entry = if mode == Mode::GraphChain { NodeId::new("Fan0", 0) } else { NodeId::new("root", 0) };
                         let (entry, _) = graph.entry(&entry).expect("an entry");
                         let input = CpuInput { entry, records: (&raw const rec).cast(), count: 1, stride: size_of::<FanRec>() as u32 };
                         // SAFETY: the record lives across the call.
