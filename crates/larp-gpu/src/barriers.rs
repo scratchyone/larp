@@ -380,6 +380,8 @@ struct TextureRecord {
     flags: u32,
     _pad: u32,
 }
+/// `D3D12_TEXTURE_BARRIER_FLAG_DISCARD`.
+const TEXTURE_FLAG_DISCARD: u32 = 0x1;
 /// A texture barrier's first mip level when it names every subresource.
 const ALL_SUBRESOURCES: u32 = u32::MAX;
 const _: () = assert!(size_of::<Group>() == 16);
@@ -1056,7 +1058,7 @@ pub(crate) struct Read {
     /// given what the depth texture holds behind the first kind, the depth
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
-    twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6], bool)>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -1345,9 +1347,9 @@ impl Read {
             self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
+                self.twins.push((true, at, twin, r.sub, r.flags & TEXTURE_FLAG_DISCARD != 0));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+                self.twins.push((false, at, twin, r.sub, false));
             }
         }
         if self.direct && zeroes(r, &copy.texture) {
@@ -1656,7 +1658,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         let is_compute = list.is_compute();
         if is_compute {
-            for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+            for (_, at, twin, sub, _) in read.twins.iter().filter(|t| !t.0) {
                 list.defer_direct_twin_out(read.copies[*at].clone(), twin.clone(), *sub);
             }
             let mut globals: Vec<Global> = read.kept.iter().copied().filter_map(sanitize_compute_global).collect();
@@ -1697,12 +1699,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                     list.record_globals(&globals);
                 }
             }
-            for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+            for (_, at, twin, sub, _) in read.twins.iter().filter(|t| t.0) {
                 list.defer_direct_twin_in(read.copies[*at].clone(), twin.clone(), *sub);
             }
         } else {
             let mut twin_out_ran = false;
-            for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+            for (_, at, twin, sub, _) in read.twins.iter().filter(|t| !t.0) {
                 list.twin_out(&read.copies[*at], twin, *sub);
                 twin_out_ran = true;
             }
@@ -1731,8 +1733,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 recorded(list, stats::SITE_TITLE);
             }
             let mut twin_in_ran = false;
-            for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-                list.twin_in(&read.copies[*at], twin, *sub);
+            for (_, at, twin, sub, discard) in read.twins.iter().filter(|t| t.0) {
+                list.twin_in(&read.copies[*at], twin, *sub, *discard);
                 twin_in_ran = true;
             }
             if twin_in_ran {

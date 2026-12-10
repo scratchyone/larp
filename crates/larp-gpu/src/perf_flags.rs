@@ -151,6 +151,20 @@ pub(crate) fn opt_coalesce_exec() -> bool {
     )
 }
 
+/// `LARP_OPT_TWIN_FRESH=1` (opt-in): a depth texture's copy into its colour
+/// twin is left out where the twin already holds what the texture holds:
+/// the same list gave the texture the whole twin last, and no command of
+/// the list has written the texture since (`crate::host::HostList::twin_in`).
+#[inline]
+pub(crate) fn opt_twin_fresh() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_OPT_TWIN_FRESH").is_some_and(|v| flag_on(Some(&v)));
+        tracing::info!(on, "perf: twins left as they are where they already hold their depth texture (LARP_OPT_TWIN_FRESH, opt-in)");
+        on
+    })
+}
+
 #[inline]
 pub(crate) fn opt_barriers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
