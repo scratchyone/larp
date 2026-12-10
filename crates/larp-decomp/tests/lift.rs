@@ -146,3 +146,27 @@ fn lanes_spills_loads_samples_exports() {
     assert_eq!(count(f, |o| matches!(o, Op::MulLegacy)), 1);
     assert_eq!(count(f, |o| matches!(o, Op::ReadFirstLane)), 1);
 }
+
+#[test]
+fn halves_keep_the_other_half_and_pack() {
+    let l = lifted(programs::HALVES, false);
+    let f = &l.function;
+    assert_eq!(f.machine_ops(), 0, "{:?}", l.stats.machine_by_name);
+    assert_eq!(count(f, |o| matches!(o, Op::FCvt { .. })), 1);
+    let pk = f.insts().into_iter().filter(|i| matches!(i.op, Op::Fma) && i.ty == larp_decomp::ir::Ty::v(larp_decomp::ir::Scalar::F16, 2)).count();
+    assert_eq!(pk, 1);
+    assert_eq!(count(f, |o| matches!(o, Op::FNeg)), 2);
+}
+
+#[test]
+fn guarded_effects_run_under_an_if() {
+    let l = lifted(programs::GUARDED_W64, true);
+    let f = &l.function;
+    assert_eq!(f.machine_ops(), 0, "{:?}", l.stats.machine_by_name);
+    assert!(f.wave64);
+    // the load and the first store under the compare; the last store in every lane
+    let s = shape(&f.body);
+    assert_eq!(s.matches("if(").count(), 2, "{s}");
+    assert_eq!(count(f, |o| matches!(o, Op::Store { .. })), 2);
+    assert_eq!(count(f, |o| matches!(o, Op::Load { .. })), 1);
+}

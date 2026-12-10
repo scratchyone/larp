@@ -164,6 +164,10 @@ struct L<'a> {
     /// Values some instruction or phi reads as data (not as a lane mask).
     data_reads: HashSet<Value>,
     casts: HashMap<(V, Ty), V>,
+    /// The SDWA fields of the VALU instruction being lifted.
+    sdwa: Option<larp_shader::gfx10::Sdwa>,
+    /// Halves of dwords read in this block: (dword, high) → i16.
+    halves: HashMap<(V, bool), V>,
     /// Tuples of dwords packed in this block.
     vectors: HashMap<Vec<Value>, V>,
     bools: HashMap<Bool, V>,
@@ -199,6 +203,8 @@ impl<'a> L<'a> {
             data_reads: data_reads(p, st),
             casts: HashMap::new(),
             vectors: HashMap::new(),
+            halves: HashMap::new(),
+            sdwa: None,
             bools: HashMap::new(),
             consts: HashMap::new(),
             lane_id: None,
@@ -436,8 +442,30 @@ impl<'a> L<'a> {
                 let m = self.k64(c);
                 Ok(self.lane_bit_of(m))
             }
-            Atom::Quad(_) | Atom::QuadLive(_) => Err("a whole-quad lane mask"),
+            Atom::Quad(v) | Atom::QuadLive(v) => {
+                let b = self.mask_bit(v)?;
+                Ok(self.emit(Op::QuadAny, Ty::I1, vec![b]))
+            }
         }
+    }
+
+    /// The lane's bit of a mask value: as written by a VALU, as the lane form knows it,
+    /// or read from its data.
+    fn mask_bit(&mut self, v: Value) -> Result<V, Why> {
+        if let Some(&b) = self.lanebit.get(&v) {
+            return Ok(b);
+        }
+        if let Some(&b) = self.st.masks.get(&v) {
+            return self.boolean(b);
+        }
+        let lo = self.dword_as(v, Ty::I32)?;
+        let hi = match self.st.highs.iter().find(|&(_, &l)| l == v) {
+            Some((&h, _)) => self.dword_as(h, Ty::I32)?,
+            None => self.k32(0),
+        };
+        let m = self.emit(Op::Vector, Ty::v(Scalar::I32, 2), vec![lo, hi]);
+        let m = self.cast(m, Ty::I64);
+        Ok(self.lane_bit_of(m))
     }
 
     /// The lane's bit of a 64-bit mask.
@@ -449,44 +477,63 @@ impl<'a> L<'a> {
     }
 
     fn boolean(&mut self, b: Bool) -> Result<V, Why> {
-        if b == Bool::TRUE {
-            return Ok(self.k1(true));
+        // post-order over the diagram without recursion (diagrams can be thousands deep)
+        let mut stack = vec![(b, false)];
+        while let Some((x, expanded)) = stack.pop() {
+            if x == Bool::TRUE || x == Bool::FALSE || self.bools.contains_key(&x) {
+                continue;
+            }
+            let (atom, lo, hi) = self.st.bools.node(x).ok_or("a lane boolean")?;
+            if !expanded {
+                stack.push((x, true));
+                stack.push((lo, false));
+                stack.push((hi, false));
+                continue;
+            }
+            let a = self.atom(atom)?;
+            let k = |l: &mut Self, y: Bool| -> V {
+                if y == Bool::TRUE {
+                    l.k1(true)
+                } else if y == Bool::FALSE {
+                    l.k1(false)
+                } else {
+                    l.bools[&y]
+                }
+            };
+            let r = match (lo, hi) {
+                (Bool::FALSE, Bool::TRUE) => a,
+                (Bool::TRUE, Bool::FALSE) => self.emit(Op::Not, Ty::I1, vec![a]),
+                (Bool::FALSE, h) => {
+                    let h = k(self, h);
+                    self.emit(Op::And, Ty::I1, vec![a, h])
+                }
+                (l, Bool::TRUE) => {
+                    let l = k(self, l);
+                    self.emit(Op::Or, Ty::I1, vec![a, l])
+                }
+                (l, Bool::FALSE) => {
+                    let l = k(self, l);
+                    self.emit(Op::AndNot, Ty::I1, vec![l, a])
+                }
+                (Bool::TRUE, h) => {
+                    let h = k(self, h);
+                    self.emit(Op::OrNot, Ty::I1, vec![h, a])
+                }
+                (l, h) => {
+                    let l = k(self, l);
+                    let h = k(self, h);
+                    self.emit(Op::Select, Ty::I1, vec![a, h, l])
+                }
+            };
+            self.bools.insert(x, r);
         }
-        if b == Bool::FALSE {
-            return Ok(self.k1(false));
-        }
-        if let Some(&v) = self.bools.get(&b) {
-            return Ok(v);
-        }
-        let (atom, lo, hi) = self.st.bools.node(b).ok_or("a lane boolean")?;
-        let a = self.atom(atom)?;
-        let r = match (lo, hi) {
-            (Bool::FALSE, Bool::TRUE) => a,
-            (Bool::TRUE, Bool::FALSE) => self.emit(Op::Not, Ty::I1, vec![a]),
-            (Bool::FALSE, h) => {
-                let h = self.boolean(h)?;
-                self.emit(Op::And, Ty::I1, vec![a, h])
-            }
-            (l, Bool::TRUE) => {
-                let l = self.boolean(l)?;
-                self.emit(Op::Or, Ty::I1, vec![a, l])
-            }
-            (l, Bool::FALSE) => {
-                let l = self.boolean(l)?;
-                self.emit(Op::AndNot, Ty::I1, vec![l, a])
-            }
-            (Bool::TRUE, h) => {
-                let h = self.boolean(h)?;
-                self.emit(Op::OrNot, Ty::I1, vec![h, a])
-            }
-            (l, h) => {
-                let l = self.boolean(l)?;
-                let h = self.boolean(h)?;
-                self.emit(Op::Select, Ty::I1, vec![a, h, l])
-            }
-        };
-        self.bools.insert(b, r);
-        Ok(r)
+        Ok(if b == Bool::TRUE {
+            self.k1(true)
+        } else if b == Bool::FALSE {
+            self.k1(false)
+        } else {
+            self.bools[&b]
+        })
     }
 
     /// The lane's bit of the mask an operand names.
@@ -604,6 +651,20 @@ impl<'a> L<'a> {
 
     fn src_k(&mut self, inst: &larp_shader::ir::Inst, srcs: &[Operand], k: usize, ty: Ty) -> Result<V, Why> {
         let op = srcs.get(k).ok_or("a missing operand")?;
+        if let Some(sd) = self.sdwa
+            && k < 2
+            && sd.src_sel[k] < 6
+        {
+            if ty.bits() != 32 {
+                return Err("SDWA on a wide operand");
+            }
+            let sel = sd.src_sel[k];
+            let x = self.src(inst, op, Ty::I32)?;
+            let (w, at) = if sel < 4 { (8, 8 * u32::from(sel)) } else { (16, 16 * u32::from(sel - 4)) };
+            let (at, w) = (self.k32(at), self.k32(w));
+            let x = self.emit(Op::Bfe { signed: sd.sext >> k & 1 != 0 }, Ty::I32, vec![x, at, w]);
+            return Ok(self.cast(x, ty));
+        }
         self.src(inst, op, ty)
     }
 
@@ -669,6 +730,32 @@ impl<'a> L<'a> {
         if matches!(op, Operand::Scalar { code: 125, .. }) {
             return Ok(());
         }
+        let x = match self.sdwa {
+            Some(sd) if sd.dst_sel < 6 => {
+                let Operand::Vector { reg, dwords: 1 } = *op else {
+                    return Err("an SDWA destination");
+                };
+                let r = self.cast(x, Ty::I32);
+                let sel = sd.dst_sel;
+                let (w, at) = if sel < 4 { (8u32, 8 * u32::from(sel)) } else { (16, 16 * u32::from(sel - 4)) };
+                let (z, wk, atk) = (self.k32(0), self.k32(w), self.k32(at));
+                let field = self.emit(Op::Bfe { signed: sd.dst_unused == 1 }, Ty::I32, vec![r, z, wk]);
+                let placed = self.emit(Op::Shl, Ty::I32, vec![field, atk]);
+                match sd.dst_unused {
+                    2 => {
+                        let old = inst.read(Reg::V(reg)).ok_or("an old value")?;
+                        let old = self.dword_as(old, Ty::I32)?;
+                        let keep = self.k32(!(((1u64 << w) - 1) as u32).rotate_left(at));
+                        let kept = self.emit(Op::And, Ty::I32, vec![old, keep]);
+                        let field = self.emit(Op::Bfe { signed: false }, Ty::I32, vec![r, z, wk]);
+                        let placed = self.emit(Op::Shl, Ty::I32, vec![field, atk]);
+                        self.emit(Op::Or, Ty::I32, vec![kept, placed])
+                    }
+                    _ => placed,
+                }
+            }
+            _ => x,
+        };
         self.write(inst, &regs, x, guard)
     }
 
@@ -686,13 +773,17 @@ impl<'a> L<'a> {
         if regs.is_empty() || matches!(op, Operand::Scalar { code: 125, .. }) {
             return Ok(());
         }
+        let lo = inst.write(regs[0]).ok_or("an unwritten mask")?;
+        for &r in &regs {
+            if let Some(x) = inst.write(r) {
+                self.lanebit.insert(x, bit);
+            }
+        }
+        self.f.map.masks.insert(lo.0, bit);
         if regs.iter().any(|&r| is_exec(r)) {
-            // v_cmpx: EXEC is the lane form's
+            // v_cmpx: EXEC itself is the lane form's
             return Ok(());
         }
-        let lo = inst.write(regs[0]).ok_or("an unwritten mask")?;
-        self.lanebit.insert(lo, bit);
-        self.f.map.masks.insert(lo.0, bit);
         let values: Vec<Value> = regs.iter().map(|&r| inst.write(r)).collect::<Option<_>>().ok_or("an unwritten mask")?;
         if !values.iter().any(|v| self.data_reads.contains(v)) {
             self.nodata.extend(values);
@@ -723,6 +814,7 @@ impl<'a> L<'a> {
     fn lift_block(&mut self, b: usize) -> Result<Option<V>, String> {
         self.casts.clear();
         self.vectors.clear();
+        self.halves.clear();
         self.bools.clear();
         let block = &self.p.blocks[b];
         // phis
@@ -972,9 +1064,6 @@ impl<'a> L<'a> {
                             vec![x, a, old],
                         );
                         self.write_op(inst, dst, r, None)
-                    }
-                    _ if name.contains("read2") || name.contains("write2") || name.contains("st64") => {
-                        Err("an LDS op with two addresses")
                     }
                     _ => {
                         let a = self.src(inst, addr.as_ref().ok_or("an address")?, Ty::I32)?;
@@ -1231,6 +1320,7 @@ impl<'a> L<'a> {
         // after the if: a fresh block; casts made inside the arm are not visible here
         self.casts.clear();
         self.vectors.clear();
+        self.halves.clear();
         self.vectors.clear();
         for (&r, &var) in regs.iter().zip(&vars) {
             let v = inst.write(r).ok_or("an unwritten destination")?;
@@ -1278,8 +1368,35 @@ impl<'a> L<'a> {
         if writes_exec || writes_mask {
             return self.mask_bookkeeping(inst);
         }
-        if name.starts_with("s_waitcnt") || name == "s_setreg_imm32_b32" && false {
+        if name.starts_with("s_waitcnt") {
             return Ok(());
+        }
+        match name {
+            // the vertex fetch call: its results are the program's inputs (as for today's
+            // path); its return address is no data
+            "s_swappc_b64" => {
+                for &(_, v) in &inst.writes {
+                    self.nodata.insert(v);
+                }
+                return Ok(());
+            }
+            // the code address, as today's path has it: the next instruction's offset
+            "s_getpc_b64" => {
+                let at = self.k32(inst.machine.offset as u32 + 4);
+                let z = self.k32(0);
+                let pair = self.emit(Op::Vector, Ty::v(Scalar::I32, 2), vec![at, z]);
+                return self.write_op(inst, dst, pair, None);
+            }
+            "s_setreg_imm32_b32" | "s_setreg_b32" => {
+                let mut args = Vec::new();
+                for op in src {
+                    args.push(self.src(inst, op, Ty::I32)?);
+                }
+                self.effect(Op::Message { name, imm: imm.unwrap_or(0) }, args);
+                return Ok(());
+            }
+            "s_version" => return Ok(()),
+            _ => {}
         }
         let wide = name.ends_with("_b64") || name.ends_with("_i64") || name.ends_with("_u64");
         let t = if wide { Ty::I64 } else { Ty::I32 };
@@ -1518,6 +1635,15 @@ impl<'a> L<'a> {
                 let r = self.emit(Op::FirstBit { msb, signed }, Ty::I32, vec![a]);
                 self.write_op(inst, dst, r, None)
             }
+            "s_bitset0_b32" | "s_bitset1_b32" => {
+                let b = s(self, 0, Ty::I32)?;
+                let old = self.src(inst, dst.as_ref().ok_or("a destination")?, Ty::I32)?;
+                let (m, one) = (self.k32(31), self.k32(1));
+                let b = self.emit(Op::And, Ty::I32, vec![b, m]);
+                let bit = self.emit(Op::Shl, Ty::I32, vec![one, b]);
+                let r = if name == "s_bitset1_b32" { self.emit(Op::Or, Ty::I32, vec![old, bit]) } else { self.emit(Op::AndNot, Ty::I32, vec![old, bit]) };
+                self.write_op(inst, dst, r, None)
+            }
             "s_brev_b32" | "s_brev_b64" => {
                 let a = s(self, 0, t)?;
                 let r = self.emit(Op::BitRev, t, vec![a]);
@@ -1602,15 +1728,278 @@ impl<'a> L<'a> {
 
     // ---------------------------------------------------------------- vector ALU
 
-    fn valu(&mut self, inst: &larp_shader::ir::Inst, name: &'static str, v: &Valu, guard: Option<V>) -> Result<(), Why> {
-        if v.sdwa.is_some() {
-            return Err("SDWA");
+    /// Half `high` of a source as f16 (or i16), with abs/neg for floats.
+    fn half_src(&mut self, inst: &larp_shader::ir::Inst, v: &Valu, k: usize, high: bool, neg: bool, ty: Ty) -> Result<V, Why> {
+        let op = v.src.get(k).ok_or("a missing operand")?;
+        let x = match *op {
+            Operand::Const(c @ 240..=248) => {
+                let bits = [0x3800u64, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118][usize::from(c - 240)];
+                self.konst(Ty::I16, vec![bits])
+            }
+            Operand::Literal(x) => self.konst(Ty::I16, vec![u64::from(x & 0xFFFF)]),
+            _ => {
+                let d = self.src(inst, op, Ty::I32)?;
+                if let Some(&x) = self.halves.get(&(d, high)) {
+                    x
+                } else {
+                let d0 = d;
+                let d = if high {
+                    let k16 = self.k32(16);
+                    self.emit(Op::LShr, Ty::I32, vec![d, k16])
+                } else {
+                    d
+                };
+                let t = self.emit(Op::Trunc, Ty::I16, vec![d]);
+                self.halves.insert((d0, high), t);
+                t
+                }
+            }
+        };
+        let mut x = self.cast(x, ty);
+        if ty == Ty::F16 {
+            if v.abs >> k & 1 != 0 {
+                x = self.emit(Op::FAbs, ty, vec![x]);
+            }
+            if neg {
+                x = self.emit(Op::FNeg, ty, vec![x]);
+            }
+        } else if neg || v.abs >> k & 1 != 0 {
+            return Err("an integer operand with float modifiers");
         }
+        Ok(x)
+    }
+
+    /// A 16-bit result into half of its VGPR (op_sel bit 3: the high half); GFX10 keeps
+    /// the other half.
+    fn write_half(&mut self, inst: &larp_shader::ir::Inst, v: &Valu, r: V, guard: Option<V>) -> Result<(), Why> {
+        let Some(Operand::Vector { reg, .. }) = v.dst else {
+            return Err("a 16-bit result outside a VGPR");
+        };
+        let old = inst.read(Reg::V(reg)).ok_or("an old value")?;
+        let old = self.dword_as(old, Ty::I32)?;
+        let bits = self.cast(r, Ty::I16);
+        let bits = self.emit(Op::Ext { signed: false }, Ty::I32, vec![bits]);
+        let high = v.opsel >> 3 & 1 != 0;
+        let (keep, sh) = if high { (0xFFFFu32, 16) } else { (0xFFFF_0000, 0) };
+        let keep = self.k32(keep);
+        let kept = self.emit(Op::And, Ty::I32, vec![old, keep]);
+        let bits = if sh != 0 {
+            let k = self.k32(sh);
+            self.emit(Op::Shl, Ty::I32, vec![bits, k])
+        } else {
+            bits
+        };
+        let x = self.emit(Op::Or, Ty::I32, vec![kept, bits]);
+        self.write_op(inst, &v.dst, x, guard)
+    }
+
+    fn half(&mut self, inst: &larp_shader::ir::Inst, name: &'static str, v: &Valu, guard: Option<V>) -> Result<(), Why> {
+        let h = Ty::F16;
+        let sel = |k: usize| v.opsel >> k & 1 != 0;
+        macro_rules! hf {
+            ($k:expr) => {
+                self.half_src(inst, v, $k, sel($k), v.neg >> $k & 1 != 0, h)?
+            };
+        }
+        let clamp = |l: &mut Self, r: V| if v.clamp { l.emit(Op::Clamp, l.f.ty(r), vec![r]) } else { r };
+        match name {
+            "v_cvt_f32_f16" => {
+                let a = hf!(0);
+                let r = self.emit(Op::FCvt { round: Round::Nearest }, Ty::F32, vec![a]);
+                let r = clamp(self, r);
+                self.write_op(inst, &v.dst, r, guard)
+            }
+            "v_cvt_f16_f32" => {
+                if v.opsel & 7 != 0 {
+                    return Err("op_sel on an f32 source");
+                }
+                let a = self.fsrc(inst, v, 0, Ty::F32)?;
+                let r = self.emit(Op::FCvt { round: Round::Nearest }, h, vec![a]);
+                let r = clamp(self, r);
+                self.write_half(inst, v, r, guard)
+            }
+            "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_min_f16" | "v_max_f16" | "v_ldexp_f16" => {
+                let a = hf!(0);
+                if name == "v_ldexp_f16" {
+                    let b = self.isrc(inst, v, 1, Ty::I32)?;
+                    let r = self.emit(Op::Ldexp, h, vec![a, b]);
+                    let r = clamp(self, r);
+                    return self.write_half(inst, v, r, guard);
+                }
+                let b = hf!(1);
+                let (op, a, b) = match name {
+                    "v_add_f16" => (Op::FAdd, a, b),
+                    "v_sub_f16" => (Op::FSub, a, b),
+                    "v_subrev_f16" => (Op::FSub, b, a),
+                    "v_mul_f16" => (Op::FMul, a, b),
+                    "v_min_f16" => (Op::FMin { ieee: true }, a, b),
+                    _ => (Op::FMax { ieee: true }, a, b),
+                };
+                let r = self.emit(op, h, vec![a, b]);
+                let r = clamp(self, r);
+                self.write_half(inst, v, r, guard)
+            }
+            "v_fma_f16" | "v_mad_f16" | "v_med3_f16" | "v_min3_f16" | "v_max3_f16" | "v_fmac_f16" | "v_mac_f16" => {
+                let (a, b) = (hf!(0), hf!(1));
+                let c = if name == "v_fmac_f16" || name == "v_mac_f16" {
+                    let Some(Operand::Vector { reg, .. }) = v.dst else { return Err("a destination") };
+                    let old = inst.read(Reg::V(reg)).ok_or("an old value")?;
+                    let old = self.dword_as(old, Ty::I32)?;
+                    let t = self.emit(Op::Trunc, Ty::I16, vec![old]);
+                    self.cast(t, h)
+                } else {
+                    hf!(2)
+                };
+                let r = match name {
+                    "v_fma_f16" | "v_fmac_f16" => self.emit(Op::Fma, h, vec![a, b, c]),
+                    "v_mad_f16" | "v_mac_f16" => self.emit(Op::FMad, h, vec![a, b, c]),
+                    "v_med3_f16" => self.emit(Op::FMed3 { ieee: true }, h, vec![a, b, c]),
+                    "v_min3_f16" => {
+                        let t = self.emit(Op::FMin { ieee: true }, h, vec![a, b]);
+                        self.emit(Op::FMin { ieee: true }, h, vec![t, c])
+                    }
+                    _ => {
+                        let t = self.emit(Op::FMax { ieee: true }, h, vec![a, b]);
+                        self.emit(Op::FMax { ieee: true }, h, vec![t, c])
+                    }
+                };
+                let r = clamp(self, r);
+                self.write_half(inst, v, r, guard)
+            }
+            "v_rcp_f16" | "v_rsq_f16" | "v_sqrt_f16" | "v_exp_f16" | "v_log_f16" | "v_sin_f16" | "v_cos_f16"
+            | "v_fract_f16" | "v_trunc_f16" | "v_floor_f16" | "v_ceil_f16" | "v_rndne_f16" => {
+                let a = hf!(0);
+                let op = match name {
+                    "v_rcp_f16" => Op::Rcp,
+                    "v_rsq_f16" => Op::Rsq,
+                    "v_sqrt_f16" => Op::Sqrt,
+                    "v_exp_f16" => Op::Exp2,
+                    "v_log_f16" => Op::Log2,
+                    "v_sin_f16" => Op::Sin,
+                    "v_cos_f16" => Op::Cos,
+                    "v_fract_f16" => Op::Frac,
+                    "v_trunc_f16" => Op::FRound(Round::Zero),
+                    "v_floor_f16" => Op::FRound(Round::Down),
+                    "v_ceil_f16" => Op::FRound(Round::Up),
+                    _ => Op::FRound(Round::Nearest),
+                };
+                let r = self.emit(op, h, vec![a]);
+                let r = clamp(self, r);
+                self.write_half(inst, v, r, guard)
+            }
+            "v_pack_b32_f16" => {
+                let (a, b) = (hf!(0), hf!(1));
+                let r = self.emit(Op::Vector, Ty::v(Scalar::F16, 2), vec![a, b]);
+                let r = self.cast(r, Ty::I32);
+                self.write_op(inst, &v.dst, r, guard)
+            }
+            _ => Err("a 16-bit op"),
+        }
+    }
+
+    /// `v_fma_mix_f32` / `v_fma_mixlo_f16` / `v_fma_mixhi_f16`: each source an f32, or with
+    /// op_sel_hi an f16 half (op_sel: the high one) widened exactly; one fused rounding to
+    /// the result type.
+    fn fma_mix(&mut self, inst: &larp_shader::ir::Inst, name: &'static str, v: &Valu, guard: Option<V>) -> Result<(), Why> {
         if v.omod != 0 {
             return Err("an output modifier");
         }
-        if v.opsel != 0 && !name.starts_with("v_pk_") {
+        let mut args = Vec::new();
+        for k in 0..3 {
+            let x = if v.opsel_hi >> k & 1 != 0 {
+                let h = self.half_src(inst, v, k, v.opsel >> k & 1 != 0, false, Ty::F16)?;
+                let mut x = self.emit(Op::FCvt { round: Round::Nearest }, Ty::F32, vec![h]);
+                if v.neg >> k & 1 != 0 {
+                    x = self.emit(Op::FNeg, Ty::F32, vec![x]);
+                }
+                x
+            } else {
+                self.fsrc(inst, v, k, Ty::F32)?
+            };
+            args.push(x);
+        }
+        match name {
+            "v_fma_mix_f32" => {
+                let mut r = self.emit(Op::Fma, Ty::F32, args);
+                if v.clamp {
+                    r = self.emit(Op::Clamp, Ty::F32, vec![r]);
+                }
+                self.write_op(inst, &v.dst, r, guard)
+            }
+            "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
+                let mut r = self.emit(Op::Fma, Ty::F16, args);
+                if v.clamp {
+                    r = self.emit(Op::Clamp, Ty::F16, vec![r]);
+                }
+                let mut w = v.clone();
+                w.opsel = if name == "v_fma_mixhi_f16" { 8 } else { 0 };
+                self.write_half(inst, &w, r, guard)
+            }
+            _ => Err("an fma_mix op"),
+        }
+    }
+
+    /// VOP3P: two 16-bit lanes; source halves by op_sel (low lane) and op_sel_hi (high
+    /// lane), negation by neg_lo/neg_hi.
+    fn packed(&mut self, inst: &larp_shader::ir::Inst, name: &'static str, v: &Valu, guard: Option<V>) -> Result<(), Why> {
+        let (n, op, float): (usize, Op, bool) = match name {
+            "v_pk_add_f16" => (2, Op::FAdd, true),
+            "v_pk_mul_f16" => (2, Op::FMul, true),
+            "v_pk_min_f16" => (2, Op::FMin { ieee: true }, true),
+            "v_pk_max_f16" => (2, Op::FMax { ieee: true }, true),
+            "v_pk_fma_f16" => (3, Op::Fma, true),
+            "v_pk_add_u16" | "v_pk_add_i16" => (2, Op::IAdd, false),
+            "v_pk_sub_u16" | "v_pk_sub_i16" => (2, Op::ISub, false),
+            "v_pk_mul_lo_u16" => (2, Op::IMul { hi: false, signed: false }, false),
+            "v_pk_min_u16" => (2, Op::IMin { signed: false }, false),
+            "v_pk_max_u16" => (2, Op::IMax { signed: false }, false),
+            "v_pk_min_i16" => (2, Op::IMin { signed: true }, false),
+            "v_pk_max_i16" => (2, Op::IMax { signed: true }, false),
+            _ => return Err("a packed 16-bit op"),
+        };
+        if v.clamp {
+            return Err("a packed clamp");
+        }
+        let ty = if float { Ty::F16 } else { Ty::I16 };
+        let mut srcs = Vec::new();
+        for k in 0..n {
+            let plain = v.opsel >> k & 1 == 0 && v.opsel_hi >> k & 1 != 0 && (v.neg | v.neg_hi | v.abs) >> k & 1 == 0;
+            if plain && matches!(v.src.get(k), Some(Operand::Vector { .. } | Operand::Scalar { .. })) {
+                let x = self.src_k(inst, &v.src, k, Ty::I32)?;
+                srcs.push(self.cast(x, Ty::v(ty.scalar, 2)));
+                continue;
+            }
+            let lo = self.half_src(inst, v, k, v.opsel >> k & 1 != 0, v.neg >> k & 1 != 0, ty)?;
+            let hi = self.half_src(inst, v, k, v.opsel_hi >> k & 1 != 0, v.neg_hi >> k & 1 != 0, ty)?;
+            srcs.push(self.emit(Op::Vector, Ty::v(ty.scalar, 2), vec![lo, hi]));
+        }
+        let r = self.emit(op, Ty::v(ty.scalar, 2), srcs);
+        let r = self.cast(r, Ty::I32);
+        self.write_op(inst, &v.dst, r, guard)
+    }
+
+    fn valu(&mut self, inst: &larp_shader::ir::Inst, name: &'static str, v: &Valu, guard: Option<V>) -> Result<(), Why> {
+        self.sdwa = v.sdwa;
+        let r = self.valu_inner(inst, name, v, guard);
+        self.sdwa = None;
+        r
+    }
+
+    fn valu_inner(&mut self, inst: &larp_shader::ir::Inst, name: &'static str, v: &Valu, guard: Option<V>) -> Result<(), Why> {
+        if v.omod != 0 && !(name.ends_with("_f32") || name.ends_with("_f64")) || v.omod != 0 && name.starts_with("v_cvt_pk") {
+            return Err("an output modifier");
+        }
+        if name.starts_with("v_fma_mix") {
+            return self.fma_mix(inst, name, v, guard);
+        }
+        if v.opsel != 0 && !name.starts_with("v_pk_") && !is_half(name) && !(name.starts_with("v_cmp") && name.contains("16")) {
             return Err("op_sel");
+        }
+        if name.starts_with("v_pk_") {
+            return self.packed(inst, name, v, guard);
+        }
+        if is_half(name) {
+            return self.half(inst, name, v, guard);
         }
         if let Some(d) = v.dpp {
             if name == "v_mov_b32" && v.neg == 0 && v.abs == 0 && guard.is_none() {
@@ -1630,7 +2019,19 @@ impl<'a> L<'a> {
         let clamp = v.clamp;
         let f32 = Ty::F32;
         let i32 = Ty::I32;
+        let omod = v.omod;
         let fin = |l: &mut Self, r: V, is_float: bool| -> Result<V, Why> {
+            let r = if omod != 0 {
+                if !is_float {
+                    return Err("an output modifier on an integer result");
+                }
+                let ty = l.f.ty(r);
+                let factor = [1.0f64, 2.0, 4.0, 0.5][usize::from(omod & 3)];
+                let k = if ty == Ty::F64 { l.konst(ty, vec![factor.to_bits()]) } else { l.kf32(factor as f32) };
+                l.emit(Op::FMul, ty, vec![r, k])
+            } else {
+                r
+            };
             if clamp {
                 if is_float {
                     Ok(l.emit(Op::Clamp, l.f.ty(r), vec![r]))
@@ -1794,20 +2195,10 @@ impl<'a> L<'a> {
                 let r = self.emit(Op::IToF { signed: false }, f32, vec![b]);
                 out!(r, true)
             }
-            "v_cvt_f32_f16" => {
-                let a = i!(0);
-                let h = self.emit(Op::Trunc, Ty::I16, vec![a]);
-                let h = self.cast(h, Ty::F16);
-                let mut r = self.emit(Op::FCvt { round: Round::Nearest }, f32, vec![h]);
-                if v.abs & 1 != 0 {
-                    r = self.emit(Op::FAbs, f32, vec![r]);
-                }
-                if v.neg & 1 != 0 {
-                    r = self.emit(Op::FNeg, f32, vec![r]);
-                }
-                out!(r, true)
-            }
             "v_cvt_pkrtz_f16_f32" => {
+                if omod != 0 || clamp {
+                    return Err("an output modifier on a pack");
+                }
                 let (a, b) = (f!(0), f!(1));
                 let r = self.emit(Op::CvtPkRtz, i32, vec![a, b]);
                 self.write_op(inst, &v.dst, r, guard)
@@ -2017,9 +2408,26 @@ impl<'a> L<'a> {
                     "f64" => Ty::F64,
                     "i32" | "u32" => i32,
                     "i64" | "u64" => Ty::I64,
-                    _ => return Err("a 16-bit compare"),
+                    "f16" => Ty::F16,
+                    "i16" | "u16" => Ty::I16,
+                    _ => return Err("a compare type"),
                 };
-                let bit = if cond == "class" {
+                let half = t.bits() == 16;
+                let bit = if half {
+                    let sel = |k: usize| v.opsel >> k & 1 != 0;
+                    let a = self.half_src(inst, v, 0, sel(0), v.neg & 1 != 0, t)?;
+                    if cond == "class" {
+                        let m = self.isrc(inst, v, 1, i32)?;
+                        self.emit(Op::FCmp(Cc::Class), Ty::I1, vec![a, m])
+                    } else {
+                        let b = self.half_src(inst, v, 1, sel(1), v.neg >> 1 & 1 != 0, t)?;
+                        if t == Ty::F16 {
+                            self.emit(Op::FCmp(float_cc(cond).ok_or("a compare")?), Ty::I1, vec![a, b])
+                        } else {
+                            self.emit(Op::ICmp(int_cc(cond, ty.starts_with('i')).ok_or("a compare")?), Ty::I1, vec![a, b])
+                        }
+                    }
+                } else if cond == "class" {
                     let a = self.fsrc(inst, v, 0, t)?;
                     let m = self.isrc(inst, v, 1, i32)?;
                     self.emit(Op::FCmp(Cc::Class), Ty::I1, vec![a, m])
@@ -2128,6 +2536,7 @@ impl Emit for L<'_> {
         let saved_bools = std::mem::take(&mut self.bools);
         let saved_casts = std::mem::take(&mut self.casts);
         let saved_vectors = std::mem::take(&mut self.vectors);
+        let saved_halves = std::mem::take(&mut self.halves);
         self.origin = Origin::NONE;
         let r = (|| -> Result<(), String> {
             for ph in &block.phis {
@@ -2171,6 +2580,7 @@ impl Emit for L<'_> {
         self.bools = saved_bools;
         self.casts = saved_casts;
         self.vectors = saved_vectors;
+        self.halves = saved_halves;
         r.map(|()| code)
     }
 
@@ -2223,6 +2633,11 @@ fn data_reads(p: &Program, st: &Structured) -> HashSet<Value> {
         }
     }
     out
+}
+
+/// A non-packed 16-bit VALU op (or a conversion with a 16-bit side).
+fn is_half(name: &str) -> bool {
+    !name.starts_with("v_pk_") && !name.starts_with("v_cmp") && (name.ends_with("_f16") || matches!(name, "v_cvt_f32_f16" | "v_cvt_f16_f32" | "v_pack_b32_f16"))
 }
 
 fn float_cc(c: &str) -> Option<Cc> {

@@ -200,6 +200,8 @@ pub enum Space {
 /// offset (`idxen`, `offen`; the address args are in ISA order: index, then offset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Addr {
+    /// LDS ops: `offset0 | offset1 << 8` (`read2`/`write2`: two offsets, scaled as the
+    /// opcode name says).
     pub offset: i32,
     pub idxen: bool,
     pub offen: bool,
@@ -321,7 +323,8 @@ pub enum Op {
     FAdd,
     FSub,
     FMul,
-    /// Fused a*b+c, one rounding.
+    /// Fused a*b+c, one rounding to the result type (`v_fma_mix*`: f32 args, an f16
+    /// result).
     Fma,
     /// `v_mad_f32`/`v_mac_f32`: a*b rounded, then +c rounded (not fused).
     FMad,
@@ -480,7 +483,8 @@ pub enum Op {
     Lanes(LaneShuffle),
     /// Pixel derivatives (`coarse`, x or y).
     Derivative { y: bool, coarse: bool },
-    /// Whole-quad: is any lane of the quad's I1 set (`s_wqm` on a mask).
+    /// Whole-quad: is the I1 set in any of the quad's four lanes, inactive (helper or
+    /// killed) lanes included (`s_wqm` on a mask, a pixel program's live mask).
     QuadAny,
 
     // ---- memory / resources ----
@@ -514,7 +518,9 @@ pub enum Op {
     Fence(&'static str),
     /// Discard the lane (the lane leaves the program; pixel shaders).
     Kill,
-    /// `s_sendmsg` and friends that have effects (GS emit/cut, done), by ISA name and imm.
+    /// `s_sendmsg` and friends that have effects (GS emit/cut, done), and `s_setreg*`
+    /// (a hardware register such as MODE set: args are the source values), by ISA name and
+    /// imm.
     Message { name: &'static str, imm: u16 },
 
     // ---- escape hatch ----
