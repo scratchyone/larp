@@ -60,6 +60,17 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
+        // DXC's optimizer (opt-in): which library made the translations,
+        // so that those made without one are not served once it loads.
+        if larp_shader::emit::dxc_o3() {
+            match larp_shader::emit::dxc::library_status() {
+                Ok(path) => {
+                    tracing::info!(path, "LARP_OPT_DXC_O3: DXC's optimizer runs over translated shaders");
+                    hash.update(path.as_bytes());
+                }
+                Err(why) => tracing::warn!("LARP_OPT_DXC_O3: {why}; shaders stay as translated"),
+            }
+        }
         for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());

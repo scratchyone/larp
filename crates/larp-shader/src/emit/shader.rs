@@ -1319,17 +1319,12 @@ impl Shader {
         self.m.single_latches();
         #[cfg(test)]
         super::lane_reach_tests::note_runs(&self.m);
-        let bitcode = self.m.write();
+        let dxil = container::program(kind << 16 | 0x66, &self.m.write());
+        // DXC's optimizer over the module (opt-in, `super::dxc`).
+        let for_dxc = super::dxc_o3()
+            .then(|| container::program(kind << 16 | 0x66, &self.m.write_for_dxc()));
         #[cfg(test)]
         LAST_MODULE.with(|last| *last.borrow_mut() = Some(std::mem::take(&mut self.m)));
-        let mut dxil = Vec::with_capacity(24 + bitcode.len());
-        dxil.extend((kind << 16 | 0x66).to_le_bytes());
-        dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
-        dxil.extend(b"DXIL");
-        dxil.extend(0x106u32.to_le_bytes());
-        dxil.extend(16u32.to_le_bytes());
-        dxil.extend((bitcode.len() as u32).to_le_bytes());
-        dxil.extend(&bitcode);
 
         let mut features = 0u64;
         if self.flags & flags::DOUBLES != 0 {
@@ -1399,7 +1394,14 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        let made = container::build(&parts);
+        let Some(program) = for_dxc else { return made };
+        let with = |dxil: &[u8]| {
+            let mut parts: Vec<(&[u8; 4], &[u8])> = parts.clone();
+            *parts.last_mut().expect("DXIL") = (b"DXIL", dxil);
+            container::build(&parts)
+        };
+        super::dxc::optimized(&program, with).unwrap_or(made)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

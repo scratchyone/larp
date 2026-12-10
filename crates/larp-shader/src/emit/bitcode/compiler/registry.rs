@@ -160,6 +160,8 @@ pub(crate) const PASSES: &[PassInfo] = &[
     module("scev", opt::SCEV),
     // Compute groups of 32 threads run two (or four) to a host group.
     opt_in_when("cs-coarsen", opt::CS_COARSEN, Stage::Lowering, "LARP_OPT_CS_COARSEN", coarsen_on),
+    // DXC's LLVM optimizer over the written DXIL, in process.
+    opt_in("dxc-o3", opt::DXC_O3, Stage::Output, "LARP_OPT_DXC_O3"),
 ];
 
 const fn same(a: &str, b: &str) -> bool {

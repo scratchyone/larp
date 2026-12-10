@@ -106,6 +106,9 @@ fn f16_round(x: f64) -> u64 {
     if a == 0.0 {
         return sign;
     }
+    if a.is_infinite() {
+        return sign | 0x7C00;
+    }
     let e = if a < 2f64.powi(-14) { -14 } else { a.log2().floor() as i32 };
     let e = if 2f64.powi(e) > a {
         e - 1

@@ -285,6 +285,10 @@ pub const SCEV: u64 = 1 << 31;
 /// on an NVIDIA host (`lower::cs_coarsen`). Opt-in, not in [`ALL`]:
 /// `LARP_OPT_CS_COARSEN=1`.
 pub const CS_COARSEN: u64 = 1 << 35;
+/// DXC's LLVM optimizer over the written module (`emit::dxc`), opt-in
+/// (`LARP_OPT_DXC_O3=1`, [`crate::emit::shader_opt`]): not a pass of
+/// [`MODULE`]; it runs over the DXIL the clean-up wrote.
+pub const DXC_O3: u64 = 1 << 36;
 /// The passes over the module.
 pub const MODULE: u64 = DEAD
     | FOLD
@@ -318,7 +322,7 @@ pub const MODULE: u64 = DEAD
 pub const ALL: u64 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT | LANE_REACH;
 /// The opt-in passes: off by default, each on with its `LARP_OPT_*` switch
 /// (`compiler::registry`), `LARP_SHADER_PASSES` or `LARP_SHADER_OPT`.
-pub const OPT_IN: u64 = ROOT_CBV | GUARD_REGIONS | CS_COARSEN;
+pub const OPT_IN: u64 = ROOT_CBV | GUARD_REGIONS | CS_COARSEN | DXC_O3;
 /// The opt-in passes over the module ([`Module::optimise`] runs them with [`MODULE`]).
 pub const OPT_IN_MODULE: u64 = GUARD_REGIONS;
 /// Every pass `LARP_SHADER_OPT` can name.

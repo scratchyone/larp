@@ -107,6 +107,7 @@ pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
+pub mod dxc;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
@@ -285,6 +286,12 @@ pub fn shader_opt() -> u64 {
             apply_shader_passes(bits, std::env::var("LARP_SHADER_PASSES").ok().as_deref())
         })
     })
+}
+
+/// Whether DXC's optimizer runs over translated shaders
+/// (`LARP_OPT_DXC_O3`, [`dxc`]).
+pub fn dxc_o3() -> bool {
+    shader_opt() & bitcode::opt::DXC_O3 != 0
 }
 
 thread_local! {
