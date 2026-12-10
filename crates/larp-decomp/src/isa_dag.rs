@@ -22,6 +22,10 @@ pub struct Marks {
     pub f16_narrow: Vec<NodeId>,
     /// f32 values read by `v_med3_f32`.
     pub med3: Vec<[NodeId; 3]>,
+    /// The ISA opcode that made each opaque value (`Input` node), for source classes.
+    pub source: HashMap<NodeId, &'static str>,
+    /// The ISA block of each node made while lowering a block's instructions.
+    pub block_of: HashMap<NodeId, usize>,
 }
 
 const NULL: u8 = 125;
@@ -434,6 +438,7 @@ pub fn build(p: &Program) -> (ExprDag, Marks) {
     // Inputs, then phis (pre-allocated so back edges can name them).
     for &(reg, v) in &p.inputs {
         let n = b.d.input(Scalar::I32, v.0, matches!(reg, Reg::S(_)));
+        b.marks.source.insert(n, if matches!(reg, Reg::S(_)) { "<input:sgpr>" } else { "<input:vgpr>" });
         b.prim.insert(v, (n, false));
     }
     let mut phis = Vec::new();
@@ -448,6 +453,7 @@ pub fn build(p: &Program) -> (ExprDag, Marks) {
     }
     let order = rpo(p);
     for &bi in &order {
+        let first = b.d.nodes.len();
         for inst in &p.blocks[bi].insts {
             if b.inst(inst).is_none() {
                 for (r, v) in &inst.reads {
@@ -459,11 +465,16 @@ pub fn build(p: &Program) -> (ExprDag, Marks) {
                 }
                 for (r, v) in &inst.writes {
                     let n = b.d.input(Scalar::I32, v.0, matches!(r, Reg::S(_) | Reg::Scc));
+                    b.marks.source.insert(n, inst.name());
                     b.prim.insert(*v, (n, false));
                 }
             }
         }
+        for n in first..b.d.nodes.len() {
+            b.marks.block_of.insert(NodeId(n as u32), bi);
+        }
     }
+
     let mut pi = 0;
     for blk in &p.blocks {
         for phi in &blk.phis {

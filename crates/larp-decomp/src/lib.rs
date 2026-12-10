@@ -6,6 +6,7 @@
 //! `opt`, `emit_dxil`, `check`, `wave`).
 
 pub mod dag;
+pub mod dir_dag;
 pub mod dump;
 pub mod facts;
 pub mod idiom;

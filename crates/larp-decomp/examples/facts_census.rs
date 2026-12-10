@@ -17,9 +17,47 @@ const COLS: &[&str] = &[
     "nodes", "cert_ok", "lm_occ", "lm_native", "lm_sink", "lmad_native", "lm_drop", "lm_none", "lm_s2_native",
     "lm_s2_drop", "mm_occ", "mm_nofix", "mm_sink", "f16_occ", "f16_saves", "f16_nonan", "f16_nonneg", "f16_normal",
     "f16_noovf", "mul24_occ", "mul24_ok", "and_nop", "bfe_shift", "rfl_uniform", "fcmp_fold", "solve_us",
+    "lm_nzn", "lane_blocks", "lane_n", "lane_k", "lane_net_x100",
 ];
 
-fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>), String> {
+/// T6's measured legacy-mul guard DXIL per occurrence on the slice (781,643 / 267,862 Cs;
+/// 1,876,545 / 646,381 all stages): 2.90.
+const GUARD_X100: u64 = 290;
+
+/// Where non-finiteness of `n` comes from: an opaque source's ISA opcode, or the modelled
+/// op that makes Inf/NaN from finite args.
+fn origin(dag: &larp_decomp::dag::ExprDag, t: &facts::FactTable, marks: &larp_decomp::isa_dag::Marks, n: NodeId) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut cur = n;
+    loop {
+        if !seen.insert(cur) {
+            return "loop-phi".into();
+        }
+        let node = dag.node(cur);
+        match &node.op {
+            NodeOp::Input(_) => return marks.source.get(&cur).map_or("<opaque>".to_string(), |s| s.to_string()),
+            NodeOp::Phi => {
+                match node.args.iter().find(|&&a| !t.get(a).f().finite() || dag.node(a).ty != Scalar::F32) {
+                    Some(&a) => cur = a,
+                    None => return "phi".into(),
+                }
+            }
+            NodeOp::Ir(op) => {
+                if matches!(op, Op::Bitcast) {
+                    cur = node.args[0];
+                    continue;
+                }
+                let bad = node.args.iter().find(|&&a| dag.node(a).ty == Scalar::F32 && !t.get(a).f().finite());
+                match bad {
+                    Some(&a) => cur = a,
+                    _ => return format!("{op:?}").split([' ', '{', '(']).next().unwrap_or("?").to_string(),
+                }
+            }
+        }
+    }
+}
+
+fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>, Vec<String>), String> {
     let c = Container::parse(c).map_err(|e| e.to_string())?;
     let dxil = c.part(FourCC::DXIL).ok_or("no DXIL part")?;
     let native = larp_shader::native_programs(dxil.data)
@@ -63,6 +101,50 @@ fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>), String> {
         fnm += u64::from(!need.denorm);
         fov += u64::from(!need.overflow);
     }
+    // Why the undischarged legacy products stay: per operand that blocks, its class.
+    let mut srcs = Vec::new();
+    let mut nzn = 0u64;
+    let full: std::collections::HashSet<NodeId> = rws
+        .iter()
+        .filter(|r| matches!(r.rule, idiom::LM_NATIVE | idiom::LM_SIGN_SINK | idiom::LMAD_NATIVE))
+        .map(|r| r.node)
+        .collect();
+    let mut lane: std::collections::HashMap<usize, (u64, std::collections::HashSet<NodeId>)> = Default::default();
+    for (i, node) in dag.nodes.iter().enumerate() {
+        let id = NodeId(i as u32);
+        if !matches!(node.op, NodeOp::Ir(Op::MulLegacy | Op::MadLegacy { .. })) || full.contains(&id) {
+            continue;
+        }
+        let (a, b) = (node.args[0], node.args[1]);
+        let (fa, fb) = (table.get(a).f(), table.get(b).f());
+        let e = lane.entry(marks.block_of.get(&id).copied().unwrap_or(usize::MAX)).or_default();
+        e.0 += 1;
+        if fa.zeroish() {
+            e.1.insert(a);
+        }
+        if fb.zeroish() {
+            e.1.insert(b);
+        }
+        let nan_a = fb.zeroish() && !fa.finite();
+        let nan_b = fa.zeroish() && !fb.finite();
+        if !nan_a && !nan_b {
+            nzn += 1;
+            srcs.push("sign-of-zero".to_string());
+        }
+        if nan_a {
+            srcs.push(origin(&dag, &table, &marks, a));
+        }
+        if nan_b {
+            srcs.push(origin(&dag, &table, &marks, b));
+        }
+    }
+    let (mut lb, mut ln, mut lk, mut lnet) = (0u64, 0u64, 0u64, 0u64);
+    for (_, (n, ops)) in &lane {
+        lb += 1;
+        ln += n;
+        lk += ops.len() as u64;
+        lnet += (n * GUARD_X100).saturating_sub(100 * (2 * ops.len() as u64 + 2));
+    }
     let v = vec![
         dag.nodes.len() as u64,
         cert_ok,
@@ -90,8 +172,13 @@ fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>), String> {
         count(&rws, idiom::RFL_UNIFORM),
         count(&rws, idiom::FCMP_FOLD),
         solve_us,
+        nzn,
+        lb,
+        ln,
+        lk,
+        lnet,
     ];
-    Ok((native.stage, v))
+    Ok((native.stage, v, srcs))
 }
 
 fn main() {
@@ -114,6 +201,7 @@ fn main() {
     let idx: Vec<usize> = (0..cs.len()).filter(|i| i % every == 0).collect();
     let next = AtomicUsize::new(0);
     let rows = Mutex::new(Vec::new());
+    let classes: Mutex<std::collections::BTreeMap<(String, String), u64>> = Mutex::new(Default::default());
     let t0 = std::time::Instant::now();
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -122,7 +210,11 @@ fn main() {
                 let Some(&i) = idx.get(k) else { break };
                 let r = std::panic::catch_unwind(|| row(cs[i]));
                 let line = match r {
-                    Ok(Ok((st, v))) => {
+                    Ok(Ok((st, v, srcs))) => {
+                        let mut cl = classes.lock().unwrap();
+                        for s in srcs {
+                            *cl.entry((format!("{st:?}"), s)).or_default() += 1;
+                        }
                         format!("{i},{st:?},{},", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))
                     }
                     Ok(Err(e)) => format!("{i},,{}{}", ",".repeat(COLS.len()), e.replace([',', '\n'], ";")),
@@ -138,6 +230,11 @@ fn main() {
     writeln!(f, "i,stage,{},error", COLS.join(",")).unwrap();
     for (_, r) in rows {
         writeln!(f, "{r}").unwrap();
+    }
+    let mut f = std::fs::File::create(format!("{}.sources.csv", a[2])).unwrap();
+    writeln!(f, "stage,blocking_source,count").unwrap();
+    for ((st, s), n) in classes.into_inner().unwrap() {
+        writeln!(f, "{st},{s},{n}").unwrap();
     }
     eprintln!("{} containers in {:.1} s", idx.len(), t0.elapsed().as_secs_f64());
 }
