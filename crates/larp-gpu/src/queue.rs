@@ -1510,12 +1510,12 @@ impl Ahead {
         {
             let mut held = lock(&queue(this).held);
             for (taken, order) in behind {
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push_back(Held::Run(taken, order, [0; 2]));
                 pushed = true;
             }
             for (waits, taken, order) in self.tail {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push_back(Held::Run(taken, order, [0; 2]));
                 pushed = true;
             }
         }
