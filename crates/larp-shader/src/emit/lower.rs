@@ -6445,6 +6445,27 @@ impl<'a> Lower<'a> {
         let (e, i32t) = (self.s.entry, self.s.t.i32);
         let lds = self.s.lds();
         let k = self.s.m.i32(slot);
+        // host waves in the group, when a power of two: numbered without a barrier
+        let waves = self.s.threads.map(|t| t.iter().product::<u32>().div_ceil(32));
+        if super::shader_opt() & super::bitcode::opt::WAVE_NUMBER != 0
+            && let Some(n) = waves.filter(|n| n.is_power_of_two())
+        {
+            let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            let zero = self.s.m.i32(0);
+            let first = self.s.m.cmp(e, pred::EQ, lane, zero);
+            let one = self.s.m.i32(1);
+            let add = self.s.m.select(e, first, one, zero);
+            let ptr = self.s.m.element(e, lds, k);
+            let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
+            let old = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+            let mask = self.s.m.i32(n - 1);
+            let index = self.s.m.bin(e, Bin::And, old, mask);
+            let five = self.s.m.i32(5);
+            let base = self.s.m.bin(e, Bin::Shl, index, five);
+            self.s.flags |= flags::WAVE_OPS;
+            self.wave_base = Some(base);
+            return Some(base);
+        }
         let ptr = self.s.m.element(e, lds, k);
         let zero = self.s.m.i32(0);
         self.s.m.store(e, ptr, zero);

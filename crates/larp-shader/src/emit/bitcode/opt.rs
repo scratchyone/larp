@@ -290,6 +290,13 @@ pub const CS_COARSEN: u64 = 1 << 35;
 /// (`LARP_OPT_DXC_O3=1`, [`crate::emit::shader_opt`]): not a pass of
 /// [`MODULE`]; it runs over the DXIL the clean-up wrote.
 pub const DXC_O3: u64 = 1 << 36;
+/// Not a pass over the module: a console wave64 compute program run as host waves of 32
+/// numbers its host waves (`lower::wave_base`) without the entry group barrier: the first
+/// lane of each host wave adds 1 to an LDS dword that nobody zeroes, and the wave takes the
+/// old value modulo the group's host wave count `n`. The `n` waves of a group get `n`
+/// consecutive old values (mod 2^32), which are `n` distinct residues when `n` divides 2^32
+/// (a power of two; other counts keep the barrier form). Opt-in: `LARP_OPT_WAVE_NUMBER=1`.
+pub const WAVE_NUMBER: u64 = 1 << 37;
 /// The passes over the module.
 pub const MODULE: u64 = DEAD
     | FOLD
@@ -323,7 +330,7 @@ pub const MODULE: u64 = DEAD
 pub const ALL: u64 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT | LANE_REACH;
 /// The opt-in passes: off by default, each on with its `LARP_OPT_*` switch
 /// (`compiler::registry`), `LARP_SHADER_PASSES` or `LARP_SHADER_OPT`.
-pub const OPT_IN: u64 = ROOT_CBV | GUARD_REGIONS | CS_COARSEN | DXC_O3;
+pub const OPT_IN: u64 = ROOT_CBV | GUARD_REGIONS | CS_COARSEN | DXC_O3 | WAVE_NUMBER;
 /// The opt-in passes over the module ([`Module::optimise`] runs them with [`MODULE`]).
 pub const OPT_IN_MODULE: u64 = GUARD_REGIONS;
 /// Every pass `LARP_SHADER_OPT` can name.

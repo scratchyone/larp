@@ -134,3 +134,58 @@ fn section() {
     assert!(matches!(v, Verdict::Refused(..)), "{v:?}");
 }
 
+
+/// Today's lowering under `LARP_OPT_WAVE_NUMBER` (larp-shader `lower::wave_base`): a
+/// half-local wave64 program in a group of 128 (four host waves of 32) numbers its host waves
+/// without the entry barrier. The classifier and the plan agree that it needs a lane map and
+/// nothing else; the translation with the option differs from the one without and both are
+/// 32-lane. (Barrier counts are checked on DXIL with `dxc -dumpbin` in the corpus census.)
+#[test]
+fn wave_number_without_barrier() {
+    use larp_shader::native::{ComputeIo, NativeProgram, StageIo};
+    use larp_shader::{HwStage, ResourceType, RootParam, RootType, UsedResource};
+    // s_mov s5, 0; s_load_dwordx4 s[8:11], s[4:5]; v1..v4 = s0..s3;
+    // v_add_nc_u32_dpp v1, v0, v0 row_shr:1; buffer_store_dword v1, v0, s[8:11] offen
+    const CODE: &[u32] = &[
+        0xBE850380, 0xF4080202, 0xFA000000, 0x7E020200, 0x7E040201, 0x7E060202, 0x7E080203, 0x4A0200FA, 0xFF011100,
+        0xBF8CC07F, 0xE0701000, 0x80020100, 0xBF810000,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [128, 1, 1] }),
+        code: CODE.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, true, 8).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let prof = profile(&p, &st, Info { group: 128, lds_bytes: 0 });
+    assert_eq!(prof.class(), Class::HalfLocal);
+    let res = larp_shader::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = larp_shader::io::raise(&p, &native).expect("io");
+    let c = larp_shader::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+    larp_shader::emit::set_host_max_wave(32);
+    use larp_shader::emit::bitcode::opt::{ALL, WAVE_NUMBER};
+    let plain = larp_shader::emit::with_shader_opt(ALL, || larp_shader::emit::emit(&c, &native, &p, &st, &io, &res)).expect("emit");
+    let numbered =
+        larp_shader::emit::with_shader_opt(ALL | WAVE_NUMBER, || larp_shader::emit::emit(&c, &native, &p, &st, &io, &res)).expect("emit");
+    assert_ne!(plain.dxil, numbered.dxil);
+    if let Ok(dir) = std::env::var("WAVE_NUMBER_DXIL") {
+        std::fs::write(format!("{dir}/plain.dxil"), &plain.dxil).unwrap();
+        std::fs::write(format!("{dir}/numbered.dxil"), &numbered.dxil).unwrap();
+    }
+}
