@@ -158,6 +158,7 @@ pub fn checks<D: Device>() -> Vec<Check<D>> {
         ("storage_image", storage_image::<D>),
         ("draw_cull_winding", draw_cull_winding::<D>),
         ("draw_depth", draw_depth::<D>),
+        ("draw_indexed", draw_indexed::<D>),
         ("draw_indexed_indirect", draw_indexed_indirect::<D>),
         ("timestamps", timestamps::<D>),
     ]
@@ -587,7 +588,15 @@ fn draw_depth<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn draw_indexed<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    quad::<D>(h, false)
+}
+
 fn draw_indexed_indirect<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    quad::<D>(h, true)
+}
+
+fn quad<D: Device>(h: &Harness<D>, indirect: bool) -> Result<Vec<u8>> {
     // A quad as two indexed triangles from four vertices, drawn indirectly.
     let _vb = vertex_buffer(h, &[[-0.5, -0.5, 0.0, 1.0], [-0.5, 0.5, 0.0, 1.0], [0.5, 0.5, 0.0, 1.0], [0.5, -0.5, 0.0, 1.0]], 22)?;
     let idx: Vec<u8> = [0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
@@ -612,18 +621,26 @@ fn draw_indexed_indirect<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
         l.push(0, &push_words([22, 0, 0, 0], [0; 4], [0.2, 0.4, 0.6, 0.8]));
         viewport::<D>(l, W);
         l.set_index_buffer(&ib, 0, IndexFormat::U16);
-        l.draw_indexed_indirect(&ab, 0, 1);
+        if indirect {
+            l.draw_indexed_indirect(&ab, 0, 1);
+        } else {
+            l.draw_indexed(6, 1, 0, 0, 0);
+        }
         l.end_render();
     })?;
     let px = read_texture(h, &rt, &desc, Layout::RenderTarget)?;
+    let mut bad = Vec::new();
     for y in 0..W {
         for x in 0..W {
             let o = ((y * W + x) * 4) as usize;
             let inside = (4..12).contains(&x) && (4..12).contains(&y);
             let want: [u8; 4] = if inside { [51, 102, 153, 204] } else { [0, 0, 0, 255] };
-            ensure!(px[o..o + 4] == want, "pixel {x},{y} = {:?}", &px[o..o + 4]);
+            if px[o..o + 4] != want {
+                bad.push(format!("{x},{y}={:?}", &px[o..o + 4]));
+            }
         }
     }
+    ensure!(bad.is_empty(), "{} pixels differ: {}", bad.len(), bad.iter().take(6).cloned().collect::<Vec<_>>().join(" "));
     Ok(px)
 }
 
