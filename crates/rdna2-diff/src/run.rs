@@ -51,6 +51,7 @@ pub const NV_GUESS: HostModel = HostModel {
     fmad_fused: true,
     zero_order: ZeroOrder::Signed,
     f32_to_f16: Rounding::TowardZero,
+    f32_tiny_before_rounding: false,
 };
 
 /// Every model the host-defined search tries.
@@ -63,7 +64,9 @@ pub fn models() -> Vec<HostModel> {
                 for fmad_fused in [true, false] {
                     for zero_order in [ZeroOrder::Signed, ZeroOrder::First, ZeroOrder::Second] {
                         for f32_to_f16 in [Rounding::TowardZero, Rounding::NearestEven] {
-                            v.push(HostModel { f32_denorm, f16_denorm, f64_denorm: f16_denorm, nan, fmad_fused, zero_order, f32_to_f16 });
+                            for f32_tiny_before_rounding in [false, true] {
+                                v.push(HostModel { f32_denorm, f16_denorm, f64_denorm: f16_denorm, nan, fmad_fused, zero_order, f32_to_f16, f32_tiny_before_rounding });
+                            }
                         }
                     }
                 }
@@ -94,6 +97,9 @@ pub fn knobs(m: &HostModel) -> String {
     }
     if m.f32_to_f16 != g.f32_to_f16 {
         v.push("f32→f16 to nearest");
+    }
+    if m.f32_tiny_before_rounding != g.f32_tiny_before_rounding {
+        v.push("f32 flush on tininess before rounding");
     }
     v.join(", ")
 }
@@ -166,6 +172,12 @@ pub fn body(op: &Op, form: Form) -> Result<Vec<u32>, String> {
             return Ok(enc::vop3p(place.op, prog::DST, srcs, m));
         }
         let e = enc::e64_op(place).ok_or("no e64 form")?;
+        if op.name.contains("mac") && n == 3 && !bit_src[2] {
+            // The accumulator is the destination (its src2 field names it).
+            let mut w = mac_preload(op);
+            w.extend(enc::vop3(e, prog::DST, None, [srcs[0], srcs[1], enc::v(prog::DST)], m));
+            return Ok(w);
+        }
         return Ok(match (place.enc, has_d, op.sd) {
             (Encoding::Vopc, _, _) => enc::vop3(e, VCC as u8, None, srcs, m),
             (_, true, true) => enc::vop3(e, prog::DST, Some(VCC as u8), srcs, m),
@@ -180,16 +192,22 @@ pub fn body(op: &Op, form: Form) -> Result<Vec<u32>, String> {
         Encoding::Vopc if n == 2 => Ok(enc::vopc(place.op, srcs[0], prog::SRC[1])),
         Encoding::Vop2 if n == 2 || (n == 3 && bit_src[2]) => Ok(enc::vop2(place.op, prog::DST, srcs[0], prog::SRC[1])),
         Encoding::Vop2 if n == 3 && op.name.contains("mac") => {
-            let mov = enc::places()["v_mov_b32"].op;
-            let mut w = enc::vop1(mov, prog::DST, prog::vsrc(2));
-            if op.src[2].width() == 64 {
-                w.extend(enc::vop1(mov, prog::DST + 1, prog::vsrc(2) + 1));
-            }
+            let mut w = mac_preload(op);
             w.extend(enc::vop2(place.op, prog::DST, srcs[0], prog::SRC[1]));
             Ok(w)
         }
         _ => Err(format!("no e32 form generated for {:?} with {n} sources", place.enc)),
     }
+}
+
+/// Moves the accumulator operand into the destination register (the mac forms).
+fn mac_preload(op: &Op) -> Vec<u32> {
+    let mov = enc::places()["v_mov_b32"].op;
+    let mut w = enc::vop1(mov, prog::DST, prog::vsrc(2));
+    if op.src[2].width() == 64 {
+        w.extend(enc::vop1(mov, prog::DST + 1, prog::vsrc(2) + 1));
+    }
+    w
 }
 
 /// The forms of `op` to try: e32 where it has one, e64, each at wave32 and wave64.
@@ -211,7 +229,7 @@ pub fn forms(op: &Op) -> Vec<Form> {
     v
 }
 
-pub fn translate(op: &Op, form: Form) -> Result<(Translated, Vec<String>), String> {
+pub fn translate(op: &Op, form: Form) -> Result<(Translated, Vec<String>, Vec<u32>), String> {
     let body = body(op, form)?;
     let d_dwords = op.dst.map_or(0, |t| if t.width() == 64 { 2 } else { 1 });
     let (code, threads) = if form.salu {
@@ -221,7 +239,7 @@ pub fn translate(op: &Op, form: Form) -> Result<(Translated, Vec<String>), Strin
     };
     let sp3 = enc::check(&body, form.wave64)?;
     let t = harness::translate(&prog::native_threads(&code, form.wave64, threads)).map_err(|e| format!("translate: {e}"))?;
-    Ok((t, sp3))
+    Ok((t, sp3, code))
 }
 
 fn wmask(w: u32) -> u64 {
@@ -248,8 +266,9 @@ fn execute(t: &Translated, op: &Op, salu: bool, cases: &[Vec<u64>], host: &HostM
     execute_n(t, op, cases, LANES, host, rng_hi, out)
 }
 
-fn execute_n(t: &Translated, op: &Op, cases: &[Vec<u64>], threads: u32, host: &HostModel, rng_hi: u64, out: &mut Report) -> Result<Vec<Option<(u64, u64)>>, String> {
-    let mut data = vec![0u32; LANES as usize * RECORD_DWORDS];
+/// The input records of `cases` (one per lane), flattened.
+fn records(op: &Op, cases: &[Vec<u64>], rng_hi: u64) -> Vec<u32> {
+    let mut data = vec![0u32; cases.len().max(1) * RECORD_DWORDS];
     for (lane, case) in cases.iter().enumerate() {
         let r = &mut data[lane * RECORD_DWORDS..][..RECORD_DWORDS];
         for (k, (ty, &x)) in op.src.iter().zip(case).enumerate() {
@@ -266,6 +285,37 @@ fn execute_n(t: &Translated, op: &Op, cases: &[Vec<u64>], threads: u32, host: &H
             r[2 * k + 1] = (x >> 32) as u32;
         }
     }
+    data
+}
+
+/// The (`d`, `sd`) a record holds, `None` without the marker.
+fn result_of(r: &[u32]) -> Option<(u64, u64)> {
+    (r[11] == MARKER).then(|| (u64::from(r[8]) | u64::from(r[9]) << 32, u64::from(r[10])))
+}
+
+/// rdna2-sem's whole-wave interpreter over the same program and records.
+fn wave_reference(code: &[u32], op: &Op, form: Form, cases: &[Vec<u64>], rng_hi: u64) -> Result<Vec<(Option<u64>, Option<u64>)>, String> {
+    let data = records(op, cases, rng_hi);
+    let mut rec: Vec<[u32; RECORD_DWORDS]> = data.chunks(RECORD_DWORDS).map(|c| c.try_into().expect("record")).collect();
+    let shape = |r: &[u32]| match result_of(r) {
+        Some((d, sd)) => (op.dst.map(|t| d & wmask(t.width())), op.sd.then_some(sd & 1)),
+        None => (None, None),
+    };
+    if form.salu {
+        let mut out = Vec::new();
+        for r in rec.iter_mut().take(cases.len()) {
+            let mut one = [*r];
+            crate::wave_ref::run(code, form.wave64, 1, TITLE_MODE, &mut one)?;
+            out.push(shape(&one[0]));
+        }
+        return Ok(out);
+    }
+    crate::wave_ref::run(code, form.wave64, cases.len(), TITLE_MODE, &mut rec)?;
+    Ok(rec.iter().take(cases.len()).map(|r| shape(r)).collect())
+}
+
+fn execute_n(t: &Translated, op: &Op, cases: &[Vec<u64>], threads: u32, host: &HostModel, rng_hi: u64, out: &mut Report) -> Result<Vec<Option<(u64, u64)>>, String> {
+    let data = records(op, cases, rng_hi);
     let mut buffers = vec![Buffer { key: ResKey::Heap(0), data }];
     let lanes = Lanes { threads: [threads, 1, 1], group: [0; 3], wave: 32 };
     let o = t.run(&lanes, &mut buffers, host)?;
@@ -283,12 +333,7 @@ fn execute_n(t: &Translated, op: &Op, cases: &[Vec<u64>], threads: u32, host: &H
         }
     }
     let data = &buffers[0].data;
-    Ok((0..cases.len())
-        .map(|lane| {
-            let r = &data[lane * RECORD_DWORDS..][..RECORD_DWORDS];
-            (r[11] == MARKER).then(|| (u64::from(r[8]) | u64::from(r[9]) << 32, u64::from(r[10])))
-        })
-        .collect())
+    Ok((0..cases.len()).map(|lane| result_of(&data[lane * RECORD_DWORDS..][..RECORD_DWORDS])).collect())
 }
 
 fn is_nan(t: Ty, x: u64) -> bool {
@@ -357,9 +402,23 @@ pub fn cases(op: &Op, random: u64, seed: u64) -> Vec<Vec<u64>> {
 }
 
 /// Runs `op` in `form` over `cases` and classifies every lane.
+/// Where the expected bits come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reference {
+    /// The registered lane op on the operands (`rdna2_sem::ops`), MODE = title.
+    Lane,
+    /// The whole program in rdna2-sem's wave interpreter (modifiers, EXEC, VCC
+    /// and the encoding's register rules included).
+    Wave,
+}
+
 pub fn check(op: &Op, form: Form, cases: &[Vec<u64>], keep_examples: usize) -> Report {
+    check_with(op, form, cases, keep_examples, Reference::Lane)
+}
+
+pub fn check_with(op: &Op, form: Form, cases: &[Vec<u64>], keep_examples: usize, reference_from: Reference) -> Report {
     let mut rep = Report::default();
-    let (t, sp3) = match translate(op, form) {
+    let (t, sp3, code) = match translate(op, form) {
         Ok(x) => x,
         Err(e) => {
             rep.error = Some(e);
@@ -379,7 +438,16 @@ pub fn check(op: &Op, form: Form, cases: &[Vec<u64>], keep_examples: usize) -> R
                 return rep;
             }
         };
-        let want: Vec<_> = batch.iter().map(|c| reference(op, c, TITLE_MODE)).collect();
+        let want: Vec<_> = match reference_from {
+            Reference::Lane => batch.iter().map(|c| reference(op, c, TITLE_MODE)).collect(),
+            Reference::Wave => match wave_reference(&code, op, form, batch, noise) {
+                Ok(w) => w,
+                Err(e) => {
+                    rep.error = Some(format!("reference: {e}"));
+                    return rep;
+                }
+            },
+        };
         let keep = HostModel { f32_denorm: Denorm::Preserve, ..NV_GUESS };
         let kept = execute(&t, op, form.salu, batch, &keep, noise, &mut Report::default()).ok();
         let mut pending: Vec<usize> = Vec::new();
@@ -459,4 +527,30 @@ pub fn check(op: &Op, form: Form, cases: &[Vec<u64>], keep_examples: usize) -> R
     }
     rep.dx_ops.sort_unstable();
     rep
+}
+
+/// A whole program through both sides: larp's translation run by the exact
+/// executor under `host`, and rdna2-sem's wave interpreter ([`crate::wave_ref`]),
+/// each from the records `init` (one per thread). Returns (larp, reference).
+pub fn run_both(
+    code: &[u32],
+    wave64: bool,
+    init: &[[u32; RECORD_DWORDS]],
+    host: &HostModel,
+) -> Result<(Vec<[u32; RECORD_DWORDS]>, Vec<[u32; RECORD_DWORDS]>), String> {
+    let threads = init.len() as u32;
+    let t = harness::translate(&prog::native_threads(code, wave64, threads)).map_err(|e| format!("translate: {e}"))?;
+    let got = run_translated(&t, init, host)?;
+    let mut want = init.to_vec();
+    crate::wave_ref::run(code, wave64, init.len(), TITLE_MODE, &mut want)?;
+    Ok((got, want))
+}
+
+/// [`run_both`]'s larp side, for a translation made once.
+pub fn run_translated(t: &Translated, init: &[[u32; RECORD_DWORDS]], host: &HostModel) -> Result<Vec<[u32; RECORD_DWORDS]>, String> {
+    let data: Vec<u32> = init.iter().flatten().copied().collect();
+    let mut buffers = vec![Buffer { key: ResKey::Heap(0), data }];
+    let lanes = Lanes { threads: [init.len() as u32, 1, 1], group: [0; 3], wave: 32 };
+    t.run(&lanes, &mut buffers, host)?;
+    Ok(buffers[0].data.chunks(RECORD_DWORDS).map(|c| c.try_into().expect("record")).collect())
 }

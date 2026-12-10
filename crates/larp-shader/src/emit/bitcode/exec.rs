@@ -117,6 +117,10 @@ pub struct HostModel {
     pub fmad_fused: bool,
     pub zero_order: ZeroOrder,
     pub f32_to_f16: Rounding,
+    /// With f32 denormals flushed: a result is flushed when its exact value is
+    /// below the least normal (tininess before rounding), else when the rounded
+    /// result is a denormal.
+    pub f32_tiny_before_rounding: bool,
 }
 
 impl HostModel {
@@ -130,6 +134,7 @@ impl HostModel {
         fmad_fused: false,
         zero_order: ZeroOrder::Signed,
         f32_to_f16: Rounding::NearestEven,
+        f32_tiny_before_rounding: false,
     };
 }
 
@@ -413,7 +418,34 @@ impl Machine<'_> {
                 f64_to_f16(r, false)
             }
         };
-        if Self::is_nan(k, r) { self.nan(k, &[a, b]) } else { self.fout(k, r) }
+        if Self::is_nan(k, r) {
+            return self.nan(k, &[a, b]);
+        }
+        if k == Fk::F && op != Bin::URem {
+            let (x, y) = (Self::to_f64(k, a), Self::to_f64(k, b));
+            let exact = match op {
+                Bin::Add => x + y,
+                Bin::Sub => x - y,
+                Bin::Mul => x * y,
+                _ => x / y,
+            };
+            return self.tiny_f32(exact, r);
+        }
+        self.fout(k, r)
+    }
+
+    /// An f32 result `r` of exact value `exact` (an f64 near enough: exact for
+    /// products and sums of f32, within an f64 rounding for the rest) as the host
+    /// writes it.
+    fn tiny_f32(&self, exact: f64, r: u64) -> u64 {
+        if self.host.f32_denorm == Denorm::Flush
+            && self.host.f32_tiny_before_rounding
+            && exact != 0.0
+            && exact.abs() < 2f64.powi(-126)
+        {
+            return u64::from(exact < 0.0) << 31;
+        }
+        self.fout(Fk::F, r)
     }
 
     fn fma(&self, k: Fk, a: u64, b: u64, c: u64, fused: bool) -> u64 {
@@ -429,7 +461,14 @@ impl Machine<'_> {
             // 53 bits, and 53 ≥ 2·11 + 2 makes the second rounding harmless.
             Fk::H => f64_to_f16(f16_to_f64(a).mul_add(f16_to_f64(b), f16_to_f64(c)), false),
         };
-        if Self::is_nan(k, r) { self.nan(k, &[a, b, c]) } else { self.fout(k, r) }
+        if Self::is_nan(k, r) {
+            return self.nan(k, &[a, b, c]);
+        }
+        if k == Fk::F {
+            let exact = Self::to_f64(k, a).mul_add(Self::to_f64(k, b), Self::to_f64(k, c));
+            return self.tiny_f32(exact, r);
+        }
+        self.fout(k, r)
     }
 
     fn fcmp(&self, k: Fk, p: u8, a: u64, b: u64) -> bool {

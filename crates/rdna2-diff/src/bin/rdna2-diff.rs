@@ -12,11 +12,13 @@ fn hex(x: Option<u64>) -> String {
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut random, mut seed, mut keep) = (100_000u64, 1u64, 4usize);
+    let mut reference = run::Reference::Lane;
     let mut names = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--random" => random = args.next().and_then(|x| x.parse().ok()).expect("--random N"),
             "--seed" => seed = args.next().and_then(|x| x.parse().ok()).expect("--seed S"),
+            "--wave" => reference = run::Reference::Wave,
             "--examples" => keep = args.next().and_then(|x| x.parse().ok()).expect("--examples K"),
             _ => names.push(a),
         }
@@ -34,7 +36,7 @@ fn main() {
         let cases = run::cases(op, random, seed);
         for f in forms {
             let t0 = std::time::Instant::now();
-            let r = run::check(op, f, &cases, keep);
+            let r = run::check_with(op, f, &cases, keep, reference);
             let c = |k: &dyn Fn(&Class) -> bool| r.counts.iter().filter(|(c, _)| k(c)).map(|(_, n)| n).sum::<u64>();
             println!(
                 "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {:?} | {}{} |",
