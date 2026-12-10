@@ -1173,22 +1173,34 @@ fn writer(folder: &Path, rx: &mpsc::Receiver<Msg>) {
 /// Before a command's first timestamp; `targets`: a draw's render targets
 /// and depth as title resources.
 #[inline]
-fn hook_before_cmd(_list: &HostList, _kind: &'static str, _targets: Option<(&[usize], Option<usize>)>) {}
+fn hook_before_cmd(_list: &HostList, _kind: &'static str, _targets: Option<(&[usize], Option<usize>)>) {
+    #[cfg(feature = "diagnostics")]
+    crate::outhash::before_cmd(_list, _kind, _targets);
+}
 
 /// After a command's last timestamp, the list still open: the command's
 /// place (list, index), its write spans and the textures it writes (title
 /// resource, place in `w`).
 #[inline]
-fn hook_after_cmd(_list: &HostList, _id: u64, _index: u32, _writes: &[Span], _textures: &[(usize, usize)]) {}
+fn hook_after_cmd(_list: &HostList, _id: u64, _index: u32, _writes: &[Span], _textures: &[(usize, usize)]) {
+    #[cfg(feature = "diagnostics")]
+    crate::outhash::after_cmd(_list, _id, _index, _writes, _textures);
+}
 
 /// At the start of the tape's close of a list.
 #[inline]
-fn hook_closing(_list: &HostList) {}
+fn hook_closing(_list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    crate::outhash::closing(_list);
+}
 
 /// More members for the line of command `index` of list `id`, as
 /// `,"name":value...`.
 #[inline]
 fn hook_fields(_id: u64, _index: u32) -> Option<String> {
+    #[cfg(feature = "diagnostics")]
+    return crate::outhash::fields(_id, _index);
+    #[cfg(not(feature = "diagnostics"))]
     None
 }
 

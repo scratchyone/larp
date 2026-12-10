@@ -3102,6 +3102,13 @@ pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
         .then_some(ObjectAt::Created)
 }
 
+/// Diagnostics (`crate::outhash`): the title texture the host writes
+/// (target, depth, unordered access) whose memory starts at `address`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn host_written_at(address: u64) -> Option<This> {
+    TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).get(&address).map(|&r| r as This)
+}
+
 /// Diagnostics: what is known of the textures whose memory starts at
 /// `address` (and of `viewed`, the resource a slot's view names): the
 /// title's objects there, a texture the host writes there, the textures

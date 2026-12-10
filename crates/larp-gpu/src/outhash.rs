@@ -1,4 +1,6 @@
-//! Diagnostics: the ground truth of the frame census (`LARP_OUTHASH=1`).
+//! Diagnostics: the ground truth of the frame census (`LARP_OUTHASH=1`,
+//! with the frame tape on, `LARP_FRAME_TAPE`: it hashes the commands the
+//! tape records).
 //! After a title command that writes, the card hashes what it wrote, so
 //! a census can tell which commands left bytes identical to those of a
 //! frame before (the bound no input key can beat). The frame tape
@@ -40,6 +42,12 @@
 //! - **Kept.** A command's hashes wait for its line at most
 //!   `LARP_OUTHASH_KEEP` frames (default 64), then are dropped and their
 //!   room given back.
+//!
+//! A write span the tape does not name as a texture is taken as the
+//! texture the host writes whose memory starts there
+//! (`crate::resource::host_written_at`: a dispatch's unordered access to
+//! a texture), else cut if any other texture's memory starts there, else
+//! hashed as buffer bytes.
 //!
 //! What it does not hash (cut): multisampled textures, textures of more
 //! than [`MOST_SUBRESOURCES`] subresources, a subresource in an undefined
@@ -345,7 +353,20 @@ pub(crate) fn after_cmd(list: &HostList, l: u64, i: u32, w: &[(u64, u64)], textu
     if !on() || w.is_empty() {
         return;
     }
-    let writers = pure::writers(l, i, w, textures);
+    let mut writers = pure::writers(l, i, w, textures);
+    // A span the tape did not name as a texture (a dispatch's unordered
+    // access to one) that starts at a texture the host writes is that
+    // texture; one that starts at any other texture's memory is not a
+    // buffer's either, and is cut rather than hashed from a buffer copy.
+    for wr in &mut writers {
+        if let Written::Span(s, _) = wr.what {
+            if let Some(r) = crate::resource::host_written_at(s) {
+                wr.what = Written::Texture(r as usize);
+            } else if crate::resource::object_at(s).is_some() || !crate::resource::textures_at(s).is_empty() {
+                wr.what = Written::Unknown;
+            }
+        }
+    }
     {
         let mut work = work();
         let lw = work.lists.entry(list.id()).or_default();
@@ -476,6 +497,7 @@ fn hash(list: &HostList, at: At, writers: Vec<Writer>) {
             (None, _) => Entry::Cut { k: writer.k },
             (Some(_), Written::Span(s, e)) => span(&mut w, &mut copies, writer.k, s, e),
             (Some(_), Written::Texture(r)) => texture(&mut w, list, &mut copies, writer.k, r),
+            (Some(_), Written::Unknown) => Entry::Cut { k: writer.k },
         };
         entries.push((writer, entry));
     }
