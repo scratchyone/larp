@@ -40,7 +40,7 @@ use super::{Host, RecordedMips, Small, fail, keep_copy};
 
 /// Ops recorded into one list at most: bounds how long the submitting
 /// thread can wait for a batch under way at its drain.
-const BATCH_MOST: usize = 512;
+const BATCH_MOST: usize = 256;
 
 /// How long the thread sleeps with nothing to take before it looks again
 /// (it is woken when ops are queued).
@@ -149,6 +149,13 @@ fn takes(op: &crate::mips::Op, shown: &mut std::collections::HashSet<usize>) -> 
 
 fn run(host: &'static Host, s: &'static Stream) {
     loop {
+        // The textures the next ops name are made first, outside the
+        // state: a drain waits for a batch being recorded, and making a
+        // texture takes tens of microseconds (made once; the recording
+        // finds it made).
+        for hosted in crate::mips::peek_textures(BATCH_MOST) {
+            let _ = hosted.texture(crate::texevents::Maker::Thread);
+        }
         let mut state = s.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.blocked || !crate::mips::has_ops() {
             drop(s.wake.wait_timeout(state, IDLE).unwrap_or_else(|e| e.into_inner()));
