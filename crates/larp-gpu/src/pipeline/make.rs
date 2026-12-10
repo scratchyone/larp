@@ -1525,19 +1525,6 @@ impl ReadyCache {
     /// it back with [`ReadyCache::give_back`].
     #[inline]
     pub(crate) fn take(&mut self, p: &Arc<Pending>) -> Option<(usize, Arc<HostPipeline>)> {
-        self.take_noting(p, true)
-    }
-
-    /// [`ReadyCache::take`] for a draw: a hit answers as [`ready`]'s path for
-    /// a pipeline already asked for and noted does (every entry's is), which
-    /// takes no use tick ([`note_used`]).
-    #[inline]
-    pub(crate) fn take_drawn(&mut self, p: &Arc<Pending>) -> Option<(usize, Arc<HostPipeline>)> {
-        self.take_noting(p, false)
-    }
-
-    #[inline]
-    fn take_noting(&mut self, p: &Arc<Pending>, note: bool) -> Option<(usize, Arc<HostPipeline>)> {
         if self.slots.is_empty() {
             self.slots.resize_with(READY_SLOTS, ReadySlot::default);
         }
@@ -1557,15 +1544,15 @@ impl ReadyCache {
                 if p.rolling_stale.load(Ordering::Relaxed) {
                     p.rolling_hits.fetch_add(1, Ordering::Relaxed);
                 }
-                if note {
-                    note_used(p, crate::frame::current());
-                }
+                note_used(p, crate::frame::current());
                 return Some((at, made));
             }
         }
         // (The epoch read before `made` is: a change in between leaves an
         // entry that misses next time, never one that hits stale.)
         let made = ready(p)?;
+        // (`ready`'s path for a pipeline already noted takes no tick.)
+        note_used(p, crate::frame::current());
         // The less recently used way goes; the new entry is the first.
         let first = std::mem::take(&mut self.slots[at]);
         self.slots[at + 1] = first;
@@ -6295,20 +6282,24 @@ mod ready_cache_tests {
     }
 
     #[test]
-    fn a_draw_hit_takes_no_use_tick_where_a_dispatch_hit_does() {
+    fn a_hit_or_a_miss_takes_its_use_tick_once_a_frame() {
         let mut cache = ReadyCache::default();
         let p = made("p");
-        let (at, hp) = cache.take_drawn(&p).unwrap();
+        let (at, hp) = cache.take(&p).unwrap();
         cache.give_back(at, hp);
         p.last_frame.store(u64::MAX, Ordering::Relaxed);
         let tick = p.last_used.load(Ordering::Relaxed);
-        let (at, hp) = cache.take_drawn(&p).unwrap();
+        let (at, hp) = cache.take(&p).unwrap();
         assert!(Arc::ptr_eq(&hp, &ready(&p).unwrap()));
         cache.give_back(at, hp);
-        assert_eq!(p.last_used.load(Ordering::Relaxed), tick, "as `ready` answers a draw: no tick");
-        let (at, hp) = cache.take(&p).unwrap();
-        cache.give_back(at, hp);
-        assert_ne!(p.last_used.load(Ordering::Relaxed), tick, "a dispatch's hit ticks once a frame");
+        assert_ne!(p.last_used.load(Ordering::Relaxed), tick, "a draw's or a dispatch's hit ticks once a frame (larp#1712)");
+        // A miss (a fresh recording's first use) ticks too.
+        let mut fresh = ReadyCache::default();
+        p.last_frame.store(u64::MAX, Ordering::Relaxed);
+        let tick = p.last_used.load(Ordering::Relaxed);
+        let (at, hp) = fresh.take(&p).unwrap();
+        fresh.give_back(at, hp);
+        assert_ne!(p.last_used.load(Ordering::Relaxed), tick, "a miss ticks once a frame (larp#1712)");
     }
 
     #[test]

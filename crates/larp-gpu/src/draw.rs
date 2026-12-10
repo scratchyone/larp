@@ -6935,7 +6935,7 @@ impl State {
         if p.rects {
             return Held::Direct;
         }
-        let p = self.quad_pipeline(p);
+        let p = self.quad_pipeline(&p).unwrap_or(p);
         if self.sent.held_kind().is_some_and(|k| k != kind) {
             self.flush_batch(list, Why::Kind);
         }

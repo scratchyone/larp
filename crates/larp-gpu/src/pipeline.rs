@@ -934,14 +934,16 @@ pub(crate) fn bench_stage(stage: &'static str, hash: &str, param: u32, host: lar
 }
 
 /// [`host_pipeline`] for a draw through a recording's cache
-/// ([`make::ReadyCache::take_drawn`]): the same answer, lent out of slot
-/// `.0`, to give back with [`give_back_host_pipeline`].
+/// ([`make::ReadyCache::take`]): the same answer, lent out of slot `.0`, to
+/// give back with [`give_back_host_pipeline`]. A hit takes the pipeline's
+/// use tick, as a dispatch's does, so a pipeline only ever drawn stays
+/// fresh to eviction and reaches the drawn rolling-upgrade tier (larp#1712).
 #[inline]
 pub(crate) fn host_pipeline_drawn(this: This, cache: &mut make::ReadyCache) -> Option<(usize, Arc<host::HostPipeline>)> {
     if this.is_null() {
         return None;
     }
-    cache.take_drawn(&pipeline(this).host)
+    cache.take(&pipeline(this).host)
 }
 
 /// Gives back what [`host_pipeline_cached`] lent.
