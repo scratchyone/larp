@@ -43,6 +43,9 @@ pub struct Stats {
     pub reads: u32,
     pub samples: u32,
     pub branches: u32,
+    /// The most 32-bit values live at once (`Module::live_peak`): the register pressure the
+    /// driver starts from.
+    pub peak: u32,
 }
 
 /// What a program's table constants alone decide, with no values ([`Ceiling`] of

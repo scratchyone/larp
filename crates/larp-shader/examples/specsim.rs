@@ -52,7 +52,7 @@ fn counted(c: &[u8]) -> Result<(String, usize, spec::Stats, [spec::Ceiling; 3]),
 }
 
 fn row(s: &spec::Stats) -> String {
-    format!("{},{},{},{},{}", s.insts, s.reads, s.samples, s.branches, s.blocks)
+    format!("{},{},{},{},{},{}", s.insts, s.reads, s.samples, s.branches, s.blocks, s.peak)
 }
 
 fn par<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> Option<T> + Sync) -> Vec<(usize, T)> {
@@ -139,14 +139,14 @@ fn main() {
                 Some(line)
             });
             let mut f = std::fs::File::create(&a[3]).unwrap();
-            let mut head = "i,hash,stage,insts,reads,samples,branches,blocks".to_owned();
+            let mut head = "i,hash,stage,insts,reads,samples,branches,blocks,peak".to_owned();
             for p in ["c", "csb", "csbu"] {
                 for f in ["seeds", "int_ops", "float_ops", "const_branches", "dead_max", "dead_min"] {
                     head += &format!(",{p}_{f}");
                 }
             }
             if zeros {
-                head += ",z_insts,z_reads,z_samples,z_branches,z_blocks,guard_dwords";
+                head += ",z_insts,z_reads,z_samples,z_branches,z_blocks,z_peak,guard_dwords";
             }
             writeln!(f, "{head}").unwrap();
             for (_, r) in &rows {
@@ -179,7 +179,7 @@ fn main() {
                 })
             });
             let mut f = std::fs::File::create(&a[4]).unwrap();
-            writeln!(f, "name,stage,insts,reads,samples,branches,blocks,dxil,s_insts,s_reads,s_samples,s_branches,s_blocks,s_dxil,guard_dwords").unwrap();
+            writeln!(f, "name,stage,insts,reads,samples,branches,blocks,peak,dxil,s_insts,s_reads,s_samples,s_branches,s_blocks,s_peak,s_dxil,guard_dwords").unwrap();
             for (_, r) in &rows {
                 writeln!(f, "{r}").unwrap();
             }
