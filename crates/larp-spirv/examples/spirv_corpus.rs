@@ -1,5 +1,5 @@
 //! spirv_corpus <created-shaders.bin> <out-dir>
-//! Runs the SPIR-V emitter (`larp_shader::spirv`) over every compute program in larp's
+//! Runs the SPIR-V emitter (`larp_spirv`) over every compute program in larp's
 //! created-shaders.bin. Writes `<out-dir>/<index>.spv` for each one that translates and prints
 //! one TSV row per compute program: index, wave64, GFX10 instructions, result (ok or the
 //! reason), SPIR-V function instructions, direct accesses, LDS accesses, subgroup ops, native f16
@@ -12,6 +12,8 @@ fn main() {
     assert!(bytes.starts_with(b"VICPSHD1"));
     let out = std::path::PathBuf::from(&a[2]);
     std::fs::create_dir_all(&out).unwrap();
+    // A Vulkan host runs console waves of 32 in subgroups of 32.
+    larp_shader::emit::set_host_max_wave(32);
     let mut o = 8;
     let mut index = 0usize;
     let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
@@ -47,7 +49,7 @@ fn main() {
         };
         total += 1;
         let gfx10 = larp_shader::gfx10::decode(&native.code).map_or(0, |l| l.len());
-        match larp_shader::spirv::compute_program(&native) {
+        match larp_spirv::compute_program(&native) {
             Ok(s) => {
                 ok += 1;
                 std::fs::write(out.join(format!("{i}.spv")), s.bytes()).unwrap();

@@ -8,7 +8,7 @@
 //! table, indexed by the format, gives each one's channel widths and numeric kind.
 
 use super::{Emit, Why};
-use crate::spirv::builder::{self as sb, Id, glsl, op, storage};
+use crate::builder::{self as sb, Id, glsl, op, storage};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Numeric {

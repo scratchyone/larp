@@ -2,7 +2,7 @@
 //! structure and, where `spirv-val` is on the PATH, by the validator (Vulkan 1.3 rules).
 
 use super::*;
-use crate::native::{ComputeIo, StageIo};
+use larp_shader::native::{ComputeIo, StageIo};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 const S_BARRIER: u32 = 0xBF8A_0000;
@@ -83,6 +83,7 @@ fn validate(s: &Spirv, name: &str) -> Option<Result<(), String>> {
 }
 
 fn checked(body: &[u32], lds: u32, name: &str) -> Spirv {
+    larp_shader::emit::set_host_max_wave(32);
     let s = compute_program(&program(body, lds)).expect("translates");
     assert_eq!(s.words[0], builder::MAGIC);
     assert_eq!(s.words[1], 0x0001_0600, "SPIR-V 1.6");
@@ -185,18 +186,22 @@ fn refuses_wave64() {
     );
 }
 
-/// The emitter is no part of the DXIL translator or of its cache key.
+/// The emitter is no part of the DXIL translator or of its kept translations' key.
 #[test]
 fn not_part_of_the_dxil_translator() {
+    let lists = [
+        larp_shader::sources(),
+        larp_shader::scoped_sources(),
+        larp_shader::aux_sources(),
+    ];
     for s in [
-        include_str!("mod.rs"),
+        include_str!("lib.rs"),
         include_str!("compute.rs"),
         include_str!("inst.rs"),
         include_str!("builder.rs"),
         include_str!("typed.rs"),
         include_str!("image.rs"),
     ] {
-        assert!(!crate::sources().contains(&s));
-        assert!(crate::aux_sources().contains(&s));
+        assert!(lists.iter().all(|l| !l.contains(&s)));
     }
 }

@@ -28,11 +28,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::Stats;
 use super::builder::{self as sb, Body, Builder, Id, builtin, cap, decoration, op, storage};
-use crate::ir::{Program, Reg, Value};
-use crate::native::{HwStage, NativeProgram, StageIo};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::Stats;
+use larp_shader::ir::{Program, Reg, Value};
+use larp_shader::native::{HwStage, NativeProgram, StageIo};
+use larp_shader::structure::{Atom, Bool, LaneExit, Structured};
 
 pub type Why = &'static str;
 
@@ -375,8 +375,8 @@ impl<'a> Emit<'a> {
         let mut origins = HashMap::new();
         for b in &p.blocks {
             for inst in &b.insts {
-                if let crate::gfx10::Fields::Smem {
-                    data: Some(crate::gfx10::Operand::Scalar { code, dwords }),
+                if let larp_shader::gfx10::Fields::Smem {
+                    data: Some(larp_shader::gfx10::Operand::Scalar { code, dwords }),
                     ..
                 } = inst.fields
                 {
@@ -397,8 +397,8 @@ impl<'a> Emit<'a> {
         let mut constants = HashMap::new();
         for b in &p.blocks {
             for inst in &b.insts {
-                let crate::gfx10::Fields::Sop {
-                    dst: Some(crate::gfx10::Operand::Scalar { code, .. }),
+                let larp_shader::gfx10::Fields::Sop {
+                    dst: Some(larp_shader::gfx10::Operand::Scalar { code, .. }),
                     src,
                     imm,
                 } = &inst.fields
@@ -406,8 +406,8 @@ impl<'a> Emit<'a> {
                     continue;
                 };
                 let x = match (inst.name(), src.first(), imm) {
-                    ("s_mov_b32", Some(crate::gfx10::Operand::Literal(x)), _) => *x,
-                    ("s_mov_b32", Some(crate::gfx10::Operand::Const(c @ 128..=208)), _) => {
+                    ("s_mov_b32", Some(larp_shader::gfx10::Operand::Literal(x)), _) => *x,
+                    ("s_mov_b32", Some(larp_shader::gfx10::Operand::Const(c @ 128..=208)), _) => {
                         if *c <= 192 {
                             u32::from(*c) - 128
                         } else {
@@ -417,9 +417,11 @@ impl<'a> Emit<'a> {
                     ("s_movk_i32", _, Some(k)) => *k as i16 as i32 as u32,
                     ("s_brev_b32" | "s_not_b32", Some(o), _) => {
                         let x = match o {
-                            crate::gfx10::Operand::Literal(x) => *x,
-                            crate::gfx10::Operand::Const(c @ 128..=192) => u32::from(*c) - 128,
-                            crate::gfx10::Operand::Const(c @ 193..=208) => {
+                            larp_shader::gfx10::Operand::Literal(x) => *x,
+                            larp_shader::gfx10::Operand::Const(c @ 128..=192) => {
+                                u32::from(*c) - 128
+                            }
+                            larp_shader::gfx10::Operand::Const(c @ 193..=208) => {
                                 (192 - i32::from(*c)) as u32
                             }
                             _ => continue,
@@ -440,9 +442,9 @@ impl<'a> Emit<'a> {
         let mut addr_needed = HashSet::new();
         for b in &p.blocks {
             for inst in &b.insts {
-                if let crate::gfx10::Fields::Image { rsrc, sampler, .. } = &inst.fields {
+                if let larp_shader::gfx10::Fields::Image { rsrc, sampler, .. } = &inst.fields {
                     for o in std::iter::once(rsrc).chain(sampler.as_ref()) {
-                        if let crate::gfx10::Operand::Scalar { code, .. } = *o
+                        if let larp_shader::gfx10::Operand::Scalar { code, .. } = *o
                             && let Some((first, _)) =
                                 inst.read(Reg::S(code)).and_then(|v| origins.get(&v))
                         {

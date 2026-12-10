@@ -18,9 +18,9 @@
 //! float view's bits (not yet told apart by the T#'s format).
 
 use super::{Emit, Key, Why};
-use crate::gfx10::{Fields, NULL, Operand};
-use crate::ir::{Inst, Reg};
-use crate::spirv::builder::{self as sb, Id, cap, decoration, op, storage};
+use crate::builder::{self as sb, Id, cap, decoration, op, storage};
+use larp_shader::gfx10::{Fields, NULL, Operand};
+use larp_shader::ir::{Inst, Reg};
 
 /// The host's image arrays: sampled (fetch, sample, gather, size) or storage (store), by shape.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -39,7 +39,7 @@ pub(super) enum Class {
 
 const SAMPLER_BINDING: u32 = 10;
 /// Samplers the program builds from constants (a root signature's static samplers): the host
-/// makes them from [`super::super::Spirv::static_samplers`], in that order.
+/// makes them from [`crate::Spirv::static_samplers`], in that order.
 const STATIC_SAMPLER_BINDING: u32 = 11;
 
 enum Kind {

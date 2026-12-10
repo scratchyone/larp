@@ -71,13 +71,6 @@ const AUX: &[&str] = &[
     "emit/rect.rs",
     "emit/validator.rs",
     "ir/tests.rs",
-    "spirv/builder.rs",
-    "spirv/compute.rs",
-    "spirv/image.rs",
-    "spirv/inst.rs",
-    "spirv/mod.rs",
-    "spirv/tests.rs",
-    "spirv/typed.rs",
 ];
 
 #[test]

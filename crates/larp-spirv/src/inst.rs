@@ -1,9 +1,9 @@
 //! One machine instruction of the lane form as SPIR-V.
 
 use super::{Emit, Key, Why};
-use crate::gfx10::{Dpp, Fields, NULL, Operand, Valu};
-use crate::ir::{Inst, Reg};
-use crate::spirv::builder::{self as sb, Id, glsl, op};
+use crate::builder::{self as sb, Id, glsl, op};
+use larp_shader::gfx10::{Dpp, Fields, NULL, Operand, Valu};
+use larp_shader::ir::{Inst, Reg};
 
 /// The inline constants (operand codes 128-248).
 fn inline(code: u8) -> Option<u32> {
@@ -299,7 +299,7 @@ impl Emit<'_> {
 
     /// Defines every lane-mask value `inst` writes (SGPRs, VCC, EXEC) as `c`.
     fn write_bits(&mut self, inst: &Inst, which: Option<&Operand>, c: Id) {
-        let regs: Vec<(Reg, crate::ir::Value)> = inst.writes.clone();
+        let regs: Vec<(Reg, larp_shader::ir::Value)> = inst.writes.clone();
         for (r, v) in regs {
             if let Reg::S(s) = r {
                 let wanted = match which {

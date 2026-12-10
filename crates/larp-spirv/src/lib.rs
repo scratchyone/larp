@@ -1,16 +1,21 @@
 //! SPIR-V 1.6 for console compute programs, through Vulkan's buffer device
-//! addresses (opt-in prototype; nothing in [`crate::emit`] calls it, so the
-//! DXIL translation is unchanged).
+//! addresses: an opt-in prototype, a crate of its own so that nothing of
+//! `larp-shader` changes (its DXIL output and the key of every kept
+//! translation stay as they are). It reads `larp-shader`'s public IR.
 //!
 //! Stage 1 of `docs/vulkan-unified-memory-rfc.md`: the same lane form the
-//! DXIL lowering starts from ([`crate::structure`]), emitted as one
+//! DXIL lowering starts from (`larp_shader::structure`), emitted as one
 //! `GLCompute` entry point in which title memory is addressed by pointer
 //! (`PhysicalStorageBuffer64`): an access is the title address the program
 //! computed, plus one push-constant offset, cast and loaded, in place of the
 //! DXIL path's descriptor analysis or 64 KiB page-directory walk
-//! (`emit/lower.rs` `memory`). A console wave of 32 is a host subgroup of 32,
-//! so lane operations are subgroup operations; packed and mixed f16
-//! arithmetic uses native `OpTypeFloat 16`.
+//! (`larp-shader` `emit/lower.rs` `memory`). A console wave of 32 is a host
+//! subgroup of 32, so lane operations are subgroup operations; packed and
+//! mixed f16 arithmetic uses native `OpTypeFloat 16`.
+//!
+//! The IR is built as `larp_shader::ir::build` builds it for the host the
+//! process says it is (`larp_shader::emit::set_host_max_wave`): set 32 lanes
+//! first, as a Vulkan host running console waves in subgroups of 32 is.
 //!
 //! The pipeline that runs a module needs: Vulkan 1.3 (SPIR-V 1.6),
 //! `bufferDeviceAddress`, `shaderFloat16`, `shaderInt64`, subgroup
@@ -33,9 +38,9 @@ mod compute;
 #[cfg(test)]
 mod tests;
 
-use crate::ShaderError;
-use crate::dxbc::{Container, FourCC};
-use crate::native::{HwStage, NativeProgram};
+use larp_shader::ShaderError;
+use larp_shader::native::{HwStage, NativeProgram};
+use larp_shader::{Container, FourCC};
 
 /// Counts for one translated program.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -94,7 +99,7 @@ pub fn compute(container: &[u8]) -> Result<Spirv, ShaderError> {
     let dxil = c
         .part(FourCC::DXIL)
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let native = larp_shader::native_programs(dxil.data)?
         .into_iter()
         .find(|p| p.stage == HwStage::Cs)
         .ok_or(ShaderError::Unsupported {
@@ -108,14 +113,14 @@ pub fn compute(container: &[u8]) -> Result<Spirv, ShaderError> {
 /// per-program rules, no spilled user-data rewrite: a spilled table is
 /// memory like any other).
 pub fn compute_program(native: &NativeProgram) -> Result<Spirv, ShaderError> {
-    let crate::native::StageIo::Cs(cs) = &native.io else {
+    let larp_shader::native::StageIo::Cs(cs) = &native.io else {
         return Err(ShaderError::Unsupported {
             offset: 0,
             what: "a program that is not compute",
         });
     };
-    let p = crate::ir::build_on(&native.code, native.wave64, native.vgprs, true)?;
-    let st = crate::structure::without_live_quads(|| crate::structure::structure(&p))?;
+    let p = larp_shader::ir::build(&native.code, native.wave64, native.vgprs)?;
+    let st = larp_shader::structure::without_live_quads(|| larp_shader::structure::structure(&p))?;
     let unsupported =
         |(offset, what): (usize, &'static str)| ShaderError::Unsupported { offset, what };
     let e = compute::Emit::new(native, &p, &st).map_err(|w| unsupported((0, w)))?;
