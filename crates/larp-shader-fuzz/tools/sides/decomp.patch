@@ -11,10 +11,10 @@ index 6af5fa30..341575a1 100644
  
  # The executor (`diff::exec`, `fuzz-diff exec`): a Windows build that runs
 diff --git a/crates/larp-shader-fuzz/src/diff/side.rs b/crates/larp-shader-fuzz/src/diff/side.rs
-index 3380efb3..fa4627f7 100644
+index 3380efb3..458564d8 100644
 --- a/crates/larp-shader-fuzz/src/diff/side.rs
 +++ b/crates/larp-shader-fuzz/src/diff/side.rs
-@@ -1,12 +1,19 @@
+@@ -1,12 +1,20 @@
 -//! The translation one side of a differential run makes. By default
 -//! today's path (`emit::translate`); a side may swap this file for another
 -//! translator through a patch (see `tools/sides/`), so `fuzz-diff
@@ -31,7 +31,8 @@ index 3380efb3..fa4627f7 100644
  pub fn translate(container: &[u8]) -> (Result<HostShader, ShaderError>, String) {
 -    (larp_shader::emit::translate(container), String::new())
 +    let m = larp_decomp::check::translate_measured(container);
-+    let note = format!("decomp={} lifted={}", m.verdict.label(), m.lifted_dxil.is_some());
++    let reason: String = m.verdict.reason().chars().take(160).map(|c| if c.is_whitespace() { '_' } else { c }).collect();
++    let note = format!("decomp={} lifted={} reason={reason}", m.verdict.label(), m.lifted_dxil.is_some());
 +    let r = m.reference.map(|mut s| {
 +        if let Some(d) = m.lifted_dxil {
 +            s.dxil = d;
