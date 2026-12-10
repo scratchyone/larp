@@ -5065,8 +5065,10 @@ impl State {
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
+        use crate::tablefill::{N, add};
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
+        add(if self.host_heaps != self.heaps { N::Heaps } else { N::HeapsSame }, 1);
         if self.host_heaps != self.heaps {
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut n = 0usize;
@@ -5087,6 +5089,7 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
+        add(if self.host_roots[usize::from(compute)] != root { N::RootSignatures } else { N::RootSignaturesSame }, 1);
         self.bind_root_if_changed(compute, root, || {
             // SAFETY: an open list and a live root signature.
             unsafe {
@@ -5105,6 +5108,7 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
+        add(if self.host_pipeline != pso { N::Pipelines } else { N::PipelinesSame }, 1);
         if self.host_pipeline != pso {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };

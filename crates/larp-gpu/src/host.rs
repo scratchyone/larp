@@ -2501,6 +2501,17 @@ fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
     )
 }
 
+/// The line said when a list's run spent all of its indirect budget
+/// ([`BUDGET_SPENT`]): the records it bounded after that ran empty, so
+/// draws the title asked for were not drawn.
+fn budget_spent_text(full: u64, frames: f64) -> String {
+    format!(
+        "indirect budget: {full} list runs over {frames:.0} frames spent all of it ({} vertex instances or threads \
+         a run); the records each clamped after that ran empty, so draws of the title's were not drawn",
+        1u64 << 27
+    )
+}
+
 /// The frame line's words for the card's busy share ([`card_clock_line`]).
 fn busy_text(busy: Option<f64>) -> String {
     match busy {
@@ -16991,6 +17002,9 @@ impl Meter {
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let [spent, full] = [0, 1].map(|i| BUDGET_SPENT[i].swap(0, Ordering::Relaxed));
+        if full > 0 {
+            tracing::info!("{}", budget_spent_text(full, frames));
+        }
         tracing::debug!(
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame \
              by records clamped for their own draw (alone or replayed); the most of a list's indirect budget one run spent {:.2}%, \
@@ -17743,6 +17757,13 @@ mod meter_tests {
         }
         let tail = " indirect executions; the card about 75% busy";
         assert!(counted.ends_with(tail), "{counted}");
+    }
+
+    #[test]
+    fn a_spent_indirect_budget_is_said_with_its_runs_and_frames() {
+        let text = budget_spent_text(3, 150.0);
+        assert!(text.starts_with("indirect budget: 3 list runs over 150 frames spent all of it"), "{text}");
+        assert!(text.contains("134217728 vertex instances or threads a run"), "{text}");
     }
 
     #[test]

@@ -585,8 +585,20 @@ fn render_rows(c: &Capture, top: usize) -> String {
     let _ = writeln!(
         o,
         "measured {:.3} ms in all stretches of both queues (the % columns are of this); {} draws, {} dispatches; \
-         timestamps {} of {}; marks dropped (heap full) {}; lists not read back {}",
-        total, s.draws, s.dispatches, c.stamps_used, c.stamps_cap, c.marks_dropped, c.lists_missing
+         timestamps {} of {}; marks dropped (heap full) {}; lists not read back {}{}",
+        total,
+        s.draws,
+        s.dispatches,
+        c.stamps_used,
+        c.stamps_cap,
+        c.marks_dropped,
+        c.lists_missing,
+        if super::by_passes() {
+            "; marked by pass (LARP_GPU_PROFILE_MARKS=passes): the pipeline and shader tables credit each stretch to \
+             its first pipeline"
+        } else {
+            ""
+        }
     );
     let _ = writeln!(o);
     let _ = writeln!(o, "-- Breakdown by category --");

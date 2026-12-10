@@ -323,6 +323,10 @@ fn mark_info(
     }
 }
 
+/// A capture's mark for a run of dispatches by pass
+/// (`crate::gpuprof::by_passes`): one key for every program.
+const DISPATCH_RUN: u64 = 0xd15a_7c4e_5000_0004;
+
 /// Before a draw or dispatch through `p` is recorded into `list`, bound to
 /// the targets `targets_key` (draws): its mark. By pipeline for
 /// dispatches, and for draws with the sums on; else by targets. A
@@ -340,7 +344,12 @@ pub(crate) fn draw(
         return;
     }
     if list.zones.capturing.load(Ordering::Relaxed) {
-        let key = p.pso.as_raw() as u64 ^ if compute { 0 } else { targets_key.rotate_left(29) };
+        let key = match (crate::gpuprof::by_passes(), compute) {
+            (true, true) => DISPATCH_RUN,
+            (true, false) => targets_key.rotate_left(29) | 2,
+            (false, true) => p.pso.as_raw() as u64,
+            (false, false) => p.pso.as_raw() as u64 ^ targets_key.rotate_left(29),
+        };
         mark_info(list, key, || pipeline(p), || {
             Some(crate::gpuprof::Info::of(p, (!compute).then(|| targets().into_owned())))
         });

@@ -77,6 +77,28 @@ pub(crate) fn active() -> bool {
     ACTIVE.load(Relaxed)
 }
 
+/// `LARP_GPU_PROFILE_MARKS=passes`: a capture marks draws by their targets
+/// alone and a run of dispatches once, not at every pipeline (read once).
+/// Its pipeline and shader tables credit each stretch to its first
+/// pipeline; what it is for is the frame's measured total with a few
+/// hundred timestamps instead of thousands, against a capture by pipeline
+/// at the same spot: the difference is what the timestamps themselves cost
+/// the card.
+pub(crate) fn by_passes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = passes_named(std::env::var("LARP_GPU_PROFILE_MARKS").ok().as_deref());
+        if on {
+            tracing::info!("gpu_profile: captures mark by pass (LARP_GPU_PROFILE_MARKS=passes)");
+        }
+        on
+    })
+}
+
+fn passes_named(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("passes"))
+}
+
 /// Whether a list starting now is captured.
 #[inline(always)]
 pub(crate) fn recording() -> bool {
@@ -654,7 +676,7 @@ fn write(capture: &report::Capture) {
 
 #[cfg(test)]
 mod tests {
-    use super::{TOAST, lock, toast, turn};
+    use super::{TOAST, lock, passes_named, toast, turn};
     use std::time::Instant;
 
     #[test]
@@ -675,5 +697,15 @@ mod tests {
         turn(0);
         assert_eq!(crate::overlay::top_shown(), None);
         assert!(lock().toast.is_none());
+    }
+
+    #[test]
+    fn marks_by_pass_only_when_named() {
+        assert!(passes_named(Some("passes")));
+        assert!(passes_named(Some(" Passes ")));
+        assert!(!passes_named(None));
+        assert!(!passes_named(Some("")));
+        assert!(!passes_named(Some("pipelines")));
+        assert!(!passes_named(Some("1")));
     }
 }
