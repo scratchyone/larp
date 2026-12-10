@@ -914,7 +914,7 @@ impl Shader {
         self.m.is_mesh_or_pixel = self.mesh.is_some() || self.pixel;
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            if super::spec::on() && self.m.preserve_fp_contraction {
+            if super::spec::on() && (self.m.preserve_fp_contraction || self.m.calls_named("dx.op.discard")) {
                 super::spec::note_refused();
             }
             self.m.optimise(passes);
