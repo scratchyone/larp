@@ -398,6 +398,7 @@ pub fn run_all<D: Device>(dev: D, ps: ShaderCode<'static>, filter: Option<&str>)
     }
     out.extend(crate::conform_ui::run_all(&h, filter));
     out.extend(crate::conform_overlay::run_all(&h, filter));
+    out.extend(crate::conform_sharpen::run_all(&h, filter));
     Ok(out)
 }
 
@@ -416,6 +417,7 @@ pub fn outputs() -> Vec<(&'static str, PlaneFormat)> {
         .map(|c| (c.name, c.out))
         .chain(crate::conform_ui::cases().into_iter().map(|c| (c.name, PlaneFormat::Rgba16Float)))
         .chain(crate::conform_overlay::cases().into_iter().map(|c| (c.name, c.back.format)))
+        .chain(crate::conform_sharpen::cases().into_iter().map(|c| (c.name, c.picture.format)))
         .collect()
 }
 

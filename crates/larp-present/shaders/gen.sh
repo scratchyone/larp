@@ -23,15 +23,29 @@ planes_ps         planes.rs    SOURCE         texel   ps_5_1 2    0    1        
 uicolour_cs       uicolour.rs  SOURCE         main    cs_5_1 3    1    0        16
 overlay_vs        overlay.rs   SOURCE         corner  vs_5_1 2    0    0        48
 overlay_ps        overlay.rs   SOURCE         shade   ps_5_1 2    0    0        48
+nis_sdr_cs        sharpen.rs   nis:0          main    cs_5_1 1    1    1        112
+nis_hdr_cs        sharpen.rs   nis:1          main    cs_5_1 1    1    1        112
 "
 : > sources.blake3
 echo "$PASSES" | while read -r name file const entry target srvs uavs samplers push; do
   [ -n "$name" ] || continue
   python3 - "../../larp-gpu/src/$file" "$const" "$tmp/$name.hlsl" <<'EOF'
-import re, sys
+import os, re, sys
 s = open(sys.argv[1]).read()
-m = re.search(r'const ' + sys.argv[2] + r': &str = r(#*)"(.*?)"\1;', s, re.S)
-open(sys.argv[3], "w", newline="").write(m.group(2))
+if sys.argv[2].startswith("nis:"):
+    # larp-gpu sharpen::source(hdr), the same text (larp-present's test checks the Rust).
+    hdr = int(sys.argv[2][4:])
+    block = re.search(r"const BLOCK: u32 = (\d+);", s).group(1)
+    threads = re.search(r"const THREADS: u32 = (\d+);", s).group(1)
+    nis = os.path.join(os.path.dirname(sys.argv[1]), "nis")
+    options = (f"#define NIS_SCALER 0\n#define NIS_HDR_MODE {hdr}\n#define NIS_CLAMP_OUTPUT {1 - hdr}\n#define NIS_BLOCK_WIDTH {block}\n"
+               f"#define NIS_BLOCK_HEIGHT {block}\n#define NIS_THREAD_GROUP_SIZE {threads}\n")
+    main = open(os.path.join(nis, "NIS_Main.hlsl"), newline="").read()
+    scaler = open(os.path.join(nis, "NIS_Scaler.h"), newline="").read()
+    text = options + main.replace('#include "NIS_Scaler.h"', scaler, 1)
+else:
+    text = re.search(r'const ' + sys.argv[2] + r': &str = r(#*)"(.*?)"\1;', s, re.S).group(2)
+open(sys.argv[3], "w", newline="").write(text)
 EOF
   wine "$FXCRUN" "$D3DCOMPILER" "$tmp/$name.hlsl" "$entry" "$target" "$name.dxbc" 2>/dev/null
   "$DXBC2SPV" "$name.dxbc" "$name.spv" "$srvs" "$uavs" "$samplers" "$push"

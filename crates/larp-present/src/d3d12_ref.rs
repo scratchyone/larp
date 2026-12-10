@@ -737,6 +737,141 @@ fn capture_overlay(gpu: &mut Gpu, root: &ID3D12RootSignature, vs: &[u8], ps: &[u
     Ok(bytes)
 }
 
+/// `larp-gpu` `sharpen::Pass::new`'s root signature: 28 root constants at
+/// b0, a table of t0 and u0, a linear clamp static sampler, all stages.
+fn nis_root(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
+    let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
+        RangeType: kind,
+        NumDescriptors: 1,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: at,
+    };
+    let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1)];
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 28 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 2, pDescriptorRanges: ranges.as_ptr() },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        MaxLOD: f32::MAX,
+        ShaderRegister: 0,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        ..Default::default()
+    };
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: 2,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 1,
+        pStaticSamplers: &sampler,
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    unsafe {
+        let mut b: Option<ID3DBlob> = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut b, None)?;
+        Ok(device.CreateRootSignature(0, blob(&b.context("no root blob")?))?)
+    }
+}
+
+fn capture_sharpen(gpu: &mut Gpu, root: &ID3D12RootSignature, psos: &[ID3D12PipelineState; 2], c: &crate::conform_sharpen::SharpenCase) -> Result<Vec<u8>> {
+    let p = &c.picture;
+    let (w, h) = (p.width, p.height);
+    let format = dxgi(p.format);
+    let start = gpu.upload_plane(p)?;
+    let out_desc = tex_desc(format, w, h, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let output = gpu.committed(D3D12_HEAP_TYPE_DEFAULT, &out_desc, D3D12_RESOURCE_STATE_COPY_DEST, None)?;
+    let copy = gpu.committed(D3D12_HEAP_TYPE_DEFAULT, &tex_desc(format, w, h, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None)?;
+    let views: ID3D12DescriptorHeap = unsafe {
+        gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })?
+    };
+    let step = gpu.srv_step as usize;
+    let cpu = |at: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: unsafe { views.GetCPUDescriptorHandleForHeapStart() }.ptr + at * step };
+    unsafe {
+        let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() } },
+        };
+        gpu.device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
+        let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        };
+        gpu.device.CreateUnorderedAccessView(&output, None::<&ID3D12Resource>, Some(&write), cpu(1));
+    }
+    let constants = crate::sharpen::config_words(c.strength, w, h, c.hdr);
+    let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut total = 0;
+    unsafe { gpu.device.GetCopyableFootprints(&out_desc, 0, 1, 0, Some(&mut fp), None, None, Some(&mut total)) };
+    let rb = gpu.committed(D3D12_HEAP_TYPE_READBACK, &buffer_desc(total), D3D12_RESOURCE_STATE_COPY_DEST, None)?;
+    gpu.submit(|l| unsafe {
+        l.ResourceBarrier(&[transition(&start, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        l.CopyResource(&output, &start);
+        // The title hands DLSS's output in unordered access; copied, then written.
+        l.ResourceBarrier(&[
+            transition(&output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(&copy, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+        ]);
+        l.CopyResource(&copy, &output);
+        l.ResourceBarrier(&[
+            transition(&output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            transition(&copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        ]);
+        l.SetDescriptorHeaps(&[Some(views.clone())]);
+        l.SetComputeRootSignature(root);
+        l.SetPipelineState(&psos[usize::from(c.hdr)]);
+        l.SetComputeRoot32BitConstants(0, 28, constants.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, views.GetGPUDescriptorHandleForHeapStart());
+        l.Dispatch(w.div_ceil(32), h.div_ceil(32), 1);
+        l.ResourceBarrier(&[transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&rb),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&output),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        Ok(())
+    })?;
+    let row = (w * p.format.bytes()) as usize;
+    let mut bytes = Vec::with_capacity(row * h as usize);
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        rb.Map(0, None, Some(&mut ptr))?;
+        for y in 0..h as usize {
+            bytes.extend_from_slice(std::slice::from_raw_parts(ptr.cast::<u8>().add(fp.Offset as usize + y * fp.Footprint.RowPitch as usize), row));
+        }
+        rb.Unmap(0, None);
+    }
+    Ok(bytes)
+}
+
 /// Runs every case on the first adapter (`PRESENT_REF_WARP=1`: WARP).
 pub fn run_all(filter: Option<&str>) -> Result<(String, Vec<(&'static str, Result<Vec<u8>>)>)> {
     let (mut gpu, name) = Gpu::new()?;
@@ -767,6 +902,25 @@ pub fn run_all(filter: Option<&str>) -> Result<(String, Vec<(&'static str, Resul
         let root: ID3D12RootSignature = unsafe { gpu.device.CreateRootSignature(0, &ps[..])? };
         for c in panels {
             out.push((c.name, capture_overlay(&mut gpu, &root, &vs, &ps, &c)));
+        }
+    }
+    let nis: Vec<_> = crate::conform_sharpen::cases().into_iter().filter(|c| filter.is_none_or(|f| c.name.contains(f))).collect();
+    if !nis.is_empty() {
+        let root = nis_root(&gpu.device)?;
+        let psos = [false, true].map(|hdr| -> Result<ID3D12PipelineState> {
+            let code = compile(&crate::sharpen::source(hdr), s!("main"), s!("cs_5_1"))?;
+            Ok(unsafe {
+                gpu.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })?
+            })
+        });
+        let [sdr, hdr] = psos;
+        let psos = [sdr?, hdr?];
+        for c in nis {
+            out.push((c.name, capture_sharpen(&mut gpu, &root, &psos, &c)));
         }
     }
     Ok((name, out))

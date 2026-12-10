@@ -36,7 +36,12 @@ pub fn stale() -> Vec<String> {
         .filter_map(|l| {
             let mut w = l.split_whitespace();
             let (file, name, hash) = (w.next()?, w.next()?, w.next()?);
-            let now = hlsl(file, name).map(|s| blake3::hash(s.as_bytes()).to_hex().to_string());
+            let text = match (file, name) {
+                ("sharpen.rs", "nis:0") => Some(crate::sharpen::source(false)),
+                ("sharpen.rs", "nis:1") => Some(crate::sharpen::source(true)),
+                _ => hlsl(file, name).map(str::to_owned),
+            };
+            let now = text.map(|s| blake3::hash(s.as_bytes()).to_hex().to_string());
             (now.as_deref() != Some(hash)).then(|| format!("{file} {name}"))
         })
         .collect()
@@ -79,6 +84,12 @@ pub const OVERLAY_PS: ShaderCode<'static> = ShaderCode {
     dxil: include_bytes!("../shaders/overlay_ps.dxbc"),
     spirv: include_bytes!("../shaders/overlay_ps.spv"),
 };
+
+/// NIS sharpen-only, SDR and linear HDR (`sharpen::source`): t0, u0, s0, 112 push bytes.
+pub const NIS_SDR_CS: ShaderCode<'static> =
+    ShaderCode { dxil: include_bytes!("../shaders/nis_sdr_cs.dxbc"), spirv: include_bytes!("../shaders/nis_sdr_cs.spv") };
+pub const NIS_HDR_CS: ShaderCode<'static> =
+    ShaderCode { dxil: include_bytes!("../shaders/nis_hdr_cs.dxbc"), spirv: include_bytes!("../shaders/nis_hdr_cs.spv") };
 
 #[cfg(test)]
 mod tests {
