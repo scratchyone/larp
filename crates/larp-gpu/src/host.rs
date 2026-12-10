@@ -21142,7 +21142,7 @@ extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if handle_presenter_window_proc(hwnd.0, message, wparam.0, lparam.0) {
-        return LRESULT(0);
+        return LRESULT(if message == WM_SETCURSOR { 1 } else { 0 });
     }
     if erase_background(hwnd.0, message, wparam.0) {
         return LRESULT(1);
