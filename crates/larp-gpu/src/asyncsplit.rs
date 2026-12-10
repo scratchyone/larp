@@ -356,6 +356,14 @@ impl Splitter {
         self.phase = Phase::Direct;
     }
 
+    /// The span just opened stays in the direct list (no compute list to
+    /// record it in): it is measured only.
+    pub(crate) fn unapply(&mut self) {
+        if let Phase::Span(span) = &mut self.phase {
+            span.apply = false;
+        }
+    }
+
     /// Whether the list records into a span now.
     pub(crate) fn in_span(&self) -> bool {
         matches!(self.phase, Phase::Span(_))
