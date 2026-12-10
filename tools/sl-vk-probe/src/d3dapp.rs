@@ -231,9 +231,14 @@ pub fn run(o: &Opts, arm: &Arm) -> Result<Run, String> {
     let freq = unsafe { queue.GetTimestampFrequency() }.unwrap_or(1) as f64;
 
     // NGX
-    let core = crate::ngx::load_core()?;
-    let mut ngx_rep = Json::obj().set("core", Json::from(core.path.clone()));
-    let ngx_fns = if arm.upscaler != Upscaler::None { Some(ngx_init(&core, &device, &o.dlss_dir, &mut ngx_rep)?) } else { None };
+    let mut ngx_rep = Json::obj();
+    let ngx_fns = if arm.upscaler != Upscaler::None {
+        let core = crate::ngx::load_core()?;
+        ngx_rep.put("core", Json::from(core.path.clone()));
+        Some(ngx_init(&core, &device, &o.dlss_dir, &mut ngx_rep)?)
+    } else {
+        None
+    };
     rep.put("ngx", ngx_rep);
 
     // swap chain

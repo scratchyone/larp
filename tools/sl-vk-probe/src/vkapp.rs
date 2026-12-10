@@ -411,8 +411,8 @@ pub fn run(o: &Opts, arm: &Arm) -> Result<Run, String> {
     rep.put("sl_requirements", reqs);
 
     // --- NGX core: its Vulkan exports and required extensions.
-    let core = crate::ngx::load_core()?;
-    let mut ngx_rep = Json::obj().set("core", Json::from(core.path.clone()));
+    let core = if arm.upscaler != Upscaler::None { Some(crate::ngx::load_core()?) } else { None };
+    let mut ngx_rep = Json::obj().set("core", Json::from(core.as_ref().map(|c| c.path.clone()).unwrap_or_default()));
     let vk_names = [
         c"NVSDK_NGX_VULKAN_RequiredExtensions",
         c"NVSDK_NGX_VULKAN_Init_ProjectID",
@@ -427,13 +427,15 @@ pub fn run(o: &Opts, arm: &Arm) -> Result<Run, String> {
         c"NVSDK_NGX_VULKAN_GetFeatureRequirements",
     ];
     let mut present = Vec::new();
-    for n in vk_names {
-        present.push(format!("{}={}", n.to_str().unwrap(), crate::ngx::export(core.module, n).is_some()));
+    if let Some(core) = &core {
+        for n in vk_names {
+            present.push(format!("{}={}", n.to_str().unwrap(), crate::ngx::export(core.module, n).is_some()));
+        }
     }
     ngx_rep.put("vk_exports", Json::strs(&present));
     let mut ngx_inst_exts: Vec<String> = Vec::new();
     let mut ngx_dev_exts: Vec<String> = Vec::new();
-    if let Some(f) = crate::ngx::export(core.module, c"NVSDK_NGX_VULKAN_RequiredExtensions") {
+    if let Some(f) = core.as_ref().and_then(|c| crate::ngx::export(c.module, c"NVSDK_NGX_VULKAN_RequiredExtensions")) {
         let f: crate::ngx::VkRequiredExtensions = unsafe { std::mem::transmute(f) };
         let (mut ni, mut nd) = (0u32, 0u32);
         let (mut pi, mut pd) = (std::ptr::null(), std::ptr::null());
@@ -622,7 +624,7 @@ pub fn run(o: &Opts, arm: &Arm) -> Result<Run, String> {
     let gipa_native: Gipa = entry.static_fn().get_instance_proc_addr;
     let gdpa_native: Gdpa = instance.fp_v1_0().get_device_proc_addr;
     let ngx_fns = if arm.upscaler != Upscaler::None {
-        Some(ngx_init(&core, &instance, pd, &device, gipa_native, gdpa_native, &o.dlss_dir, &mut ngx_rep)?)
+        Some(ngx_init(core.as_ref().unwrap(), &instance, pd, &device, gipa_native, gdpa_native, &o.dlss_dir, &mut ngx_rep)?)
     } else {
         None
     };

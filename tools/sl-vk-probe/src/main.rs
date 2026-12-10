@@ -85,6 +85,8 @@ fn main() {
         arm("vk_rr_fg_noblock", Upscaler::Rr, true, sl::QUEUE_BLOCK_NONE, true),
         arm("d3d12_rr_fg", Upscaler::Rr, true, 0, true),
         arm("vk_reflex_only", Upscaler::None, false, 0, true),
+        arm("vk_plain", Upscaler::None, false, 0, false),
+        arm("d3d12_plain", Upscaler::None, false, 0, false),
     ];
     if let Some(name) = get("--arm") {
         // child: run one arm, write its json and raw output
@@ -114,7 +116,8 @@ fn main() {
     let exe = std::env::current_exe().unwrap();
     let mut all = Json::obj();
     for (name, _) in &arms {
-        if only.as_deref().is_some_and(|o| !o.split(',').any(|x| x == *name)) {
+        let plain = name.ends_with("_plain");
+        if only.as_deref().map_or(plain, |o| !o.split(',').any(|x| x == *name)) {
             continue;
         }
         say!("arm {name} ...");
@@ -151,6 +154,11 @@ fn main() {
         }
     }
     all.put("output_compare", cmp);
+    if !has("--keep") {
+        for (name, _) in &arms {
+            let _ = std::fs::remove_file(o.out_dir.join(format!("{name}.out")));
+        }
+    }
     let _ = std::fs::write(o.out_dir.join("summary.json"), all.to_string_pretty());
     say!("done; summary.json + <arm>.json in {}", o.out_dir.display());
 }
