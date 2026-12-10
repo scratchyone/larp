@@ -14545,7 +14545,7 @@ impl<'a> Lower<'a> {
             // packed texel written to an integer view (e.g. R9G9B9E5 into
             // R32_UINT): emit `textureStore.i32` so NaN bit patterns are
             // preserved verbatim rather than flushed/quieted through float.
-            if !*d16 && let Some(channels) = self.packed_word(inst, site, src, reg) {
+            if !*d16 && int_image_store() && let Some(channels) = self.packed_word(inst, site, src, reg) {
                 let xs = [
                     self.i32_of(channels[0])?,
                     self.i32_of(channels[1])?,
@@ -15088,18 +15088,20 @@ impl<'a> Lower<'a> {
                         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
                         let zero = self.s.m.f32(0);
                         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-                        let level0 = self.s.m.i32(0);
-                        let d0 = self
-                            .s
-                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, level0]);
-                        let levels = self.s.m.extract(c, d0, 3);
-                        let levels = self.s.m.cast(c, Cast::UiToFp, levels, f32t);
                         let one = self.s.m.f32(1.0f32.to_bits());
-                        let last_level = self.s.m.bin(c, Bin::Sub, levels, one);
                         let lod = self.binary(35, lod, zero); // maximum
-                        let lod = self.unary(26, lod); // round to nearest
-                        let lod = self.binary(36, lod, last_level); // minimum
-                        let lod = self.binary(35, lod, zero); // maximum (a view without levels)
+                        let mut lod = self.unary(26, lod); // round to nearest
+                        if gather_level_clamp() {
+                            let level0 = self.s.m.i32(0);
+                            let d0 = self
+                                .s
+                                .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, level0]);
+                            let levels = self.s.m.extract(c, d0, 3);
+                            let levels = self.s.m.cast(c, Cast::UiToFp, levels, f32t);
+                            let last_level = self.s.m.bin(c, Bin::Sub, levels, one);
+                            lod = self.binary(36, lod, last_level); // minimum
+                            lod = self.binary(35, lod, zero); // maximum (a view without levels)
+                        }
                         let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
                         let d = self
                             .s
@@ -18277,6 +18279,7 @@ mod int_image_load_tests {
 
     #[test]
     fn packed_word_image_store_emits_texture_store_i32() {
+        super::set_test_opt_in(&["LARP_INT_IMAGE_STORE"]);
         // v_or_b32 v4, v1, v2; v_mov_b32 v5, v4; v_mov_b32 v6, v4; v_mov_b32 v7, v4
         let names = dxil_names(&emit_image_store_cs(&[
             vop2(0x1c, 4, 2, 256 + 1),
@@ -18290,6 +18293,7 @@ mod int_image_load_tests {
 
     #[test]
     fn regular_float_image_store_stays_texture_store_f32() {
+        super::set_test_opt_in(&["LARP_INT_IMAGE_STORE"]);
         // v_add_f32 v4, v1, v2; v_mov_b32 v5, v4; v_mov_b32 v6, v4; v_mov_b32 v7, v4
         let names = dxil_names(&emit_image_store_cs(&[
             vop2(0x03, 4, 2, 256 + 1),
@@ -18391,6 +18395,7 @@ mod int_image_load_tests {
 
     #[test]
     fn multi_store_packed_word_scales_and_honors_float_veto() {
+        super::set_test_opt_in(&["LARP_INT_IMAGE_STORE"]);
         // 128 packed-word stores (>640 instructions) lower cleanly via O(1) memoized lookups.
         let started = std::time::Instant::now();
         let names = dxil_names(&emit_multi_image_store_cs(128, false));
@@ -18532,6 +18537,7 @@ mod int_image_load_tests {
 
     #[test]
     fn cross_parameter_float_uav_store_vetoes_but_cross_parameter_srv_does_not() {
+        super::set_test_opt_in(&["LARP_INT_IMAGE_STORE"]);
         // Two root parameters bound to UAVs (one packed-word store, one float store):
         // cross-parameter UAV aliasing must veto textureStore.i32.
         let vetoed = dxil_names(&emit_two_param_image_cs(true));
