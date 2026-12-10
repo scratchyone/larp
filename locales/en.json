@@ -102,19 +102,20 @@
         "look.section.other": "Other",
         "look.section.output": "Output",
         "look.section.pad": "Controller",
-<<<<<<< HEAD
         "look.section.panel_small": "Small panel",
         "look.section.panels": "Performance panels",
-||||||| eae4837
-=======
         "look.section.shaders": "Shader replacements",
->>>>>>> origin/stage2-v20
         "look.section.untested": "Untested: read by the title, their effect here is not known",
         "look.section.upscaler": "Upscaler",
         "look.section.vehicle": "Vehicle",
         "look.see.about": "How much of the game shows through the menu's background. The text and the controls stay solid.",
         "look.see.label": "Menu background transparency",
-<<<<<<< HEAD
+        "look.shader_reload.about": "Reads the shader-replace folder again and puts added, changed and removed <hash>.<stage>.dxil files in use at once, without a restart. A file that does not load leaves its shader as it was. In game: Ctrl+F9.",
+        "look.shader_reload.asked": "Reloading: the result shows at the top of the picture.",
+        "look.shader_reload.label": "Reload shader replacements",
+        "look.shader_reload.value": "Reload now",
+        "look.shader_watch.about": "Looks at the shader-replace folder once a second and reloads when its files change (LARP_SHADER_REPLACE_WATCH=1 turns it on at the start). Off, nothing runs.",
+        "look.shader_watch.label": "Watch the folder",
         "look.share.effect": "Most settings apply at once; the ones that wait for the next start are said after the import.",
         "look.share.export.about": "Writes every F10 setting to {0} beside settings.ini and shows it in Explorer, so you can share it. Folders, paths and anything specific to this PC are left out.",
         "look.share.export.label": "Export settings",
@@ -122,15 +123,6 @@
         "look.share.import.about": "Reads an exported .ini chosen in the Windows dialog and applies it. Unknown keys are ignored; invalid values, folders and paths are skipped.",
         "look.share.import.label": "Import settings",
         "look.share.import.value": "Choose file...",
-||||||| eae4837
-=======
-        "look.shader_reload.about": "Reads the shader-replace folder again and puts added, changed and removed <hash>.<stage>.dxil files in use at once, without a restart. A file that does not load leaves its shader as it was. In game: Ctrl+F9.",
-        "look.shader_reload.asked": "Reloading: the result shows at the top of the picture.",
-        "look.shader_reload.label": "Reload shader replacements",
-        "look.shader_reload.value": "Reload now",
-        "look.shader_watch.about": "Looks at the shader-replace folder once a second and reloads when its files change (LARP_SHADER_REPLACE_WATCH=1 turns it on at the start). Off, nothing runs.",
-        "look.shader_watch.label": "Watch the folder",
->>>>>>> origin/stage2-v20
         "look.start.advisor.about": "The advisor’s checks at the start (shader heap, memory speed) in the log.",
         "look.start.advisor.label": "Start-up advice",
         "look.start.card_budget.about": "The card memory the layer goes by, where it is lower than the system’s.",
@@ -153,19 +145,14 @@
         "look.start.fixed_by": "Fixed by {0}: the menu’s choice is not used.",
         "look.start.graphics_preset.about": "Applies a reversible graphics preset: ultra-performance upscaling and textures two levels down. It leaves resolution, frame generation, memory budgets and other settings unchanged. Press A to apply or restore the previous values.",
         "look.start.graphics_preset.label": "Performance preset",
-<<<<<<< HEAD
         "look.start.haptics_gain.about": "Live actuator gain (in dB) for USB DualSense PadHaptics. Default is +8 dB.",
         "look.start.haptics_gain.label": "DualSense haptics gain",
-||||||| eae4837
-=======
         "look.start.hdr.about": "Enables native HDR10 output. Requires an HDR-capable display and HDR enabled in Windows; takes effect after restarting the game.",
         "look.start.hdr.label": "HDR output",
->>>>>>> origin/stage2-v20
         "look.start.invert_y.about": "Moving the mouse forward looks down.",
         "look.start.invert_y.label": "Invert mouse Y axis",
         "look.start.mfg_unlocker.about": "Enables the built-in multi-frame generation unlocker (2x to 6x on RTX 40/50) and loads an external mfg\\ DLL if present (RTX 30/20, needs NVIDIA Streamline's files in the streamline folder).",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
-<<<<<<< HEAD
         "look.start.panel_color.about": "The colour of the background behind the panels. Applied at once.",
         "look.start.panel_color.label": "Panel colour",
         "look.start.panel_corner.about": "The corner the small and medium panels sit in. Applied at once.",
@@ -180,13 +167,6 @@
         "look.start.panel_small_detail.label": "Frame time and 1% low",
         "look.start.perf_overlay.about": "The size the performance panel shows at from the start. F9 goes through small, medium, large and off while playing.",
         "look.start.perf_overlay.label": "Performance panel at start (F9)",
-||||||| eae4837
-        "look.start.perf_overlay.about": "Shows the performance panel from the start; F9 still shows or hides it.",
-        "look.start.perf_overlay.label": "Performance panel at start (F9)",
-=======
-        "look.start.perf_overlay.about": "Shows the performance overlay from the start: off, a compact two-line strip, or the detailed panel. F9 cycles off / compact / detailed in game.",
-        "look.start.perf_overlay.label": "Performance overlay at start (F9)",
->>>>>>> origin/stage2-v20
         "look.start.prompts.about": "Which buttons the game shows: chosen by the controller connected (auto), Xbox, PlayStation or keyboard keys.",
         "look.start.prompts.label": "Button icons",
         "look.start.sensitivity.about": "How far the camera turns for the mouse’s movement (1 is the layer’s default).",

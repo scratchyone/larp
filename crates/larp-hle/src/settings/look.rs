@@ -301,13 +301,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
         Item::ShaderWatch => larp_gpu::shader_reload::set_watching(to != 0),
-<<<<<<< HEAD
-        Item::Restart | Item::Export | Item::Import => {}
-||||||| eae4837
-        Item::Restart => {}
-=======
-        Item::Restart | Item::ShaderReload => {}
->>>>>>> origin/stage2-v20
+        Item::Restart | Item::Export | Item::Import | Item::ShaderReload => {}
     }
 }
 

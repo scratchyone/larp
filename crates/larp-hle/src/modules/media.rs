@@ -496,73 +496,6 @@ pub(crate) fn module() -> HleModule {
         name: "media",
         dlls: &["mfplat.dll"],
         exports: vec![hle_export!(MFCreateSourceResolver)],
-<<<<<<< HEAD
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::local;
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().collect()
-    }
-
-    #[test]
-    fn allows_local_paths_and_local_file_urls() {
-        for url in [
-            r"C:\game\video.mp4",
-            "file:///C:/game/video.mp4",
-            "file://localhost/C:/game/video.mp4",
-            "file:/C:/game/video.mp4",
-            r"movies\intro.mp4",
-            "file:movies/intro.mp4",
-        ] {
-            assert!(local(&wide(url)).is_ok(), "expected local URL to pass: {url}");
-        }
-    }
-
-    #[test]
-    fn rejects_remote_schemes_and_unc_paths() {
-        assert_eq!(
-            local(&wide("https://example.com/video.mp4")),
-            Err(("https".into(), "example.com".into()))
-        );
-        assert_eq!(
-            local(&wide(r"\\server\share\video.mp4")),
-            Err(("unc".into(), "server".into()))
-        );
-        assert_eq!(
-            local(&wide("//server/share/video.mp4")),
-            Err(("unc".into(), "server".into()))
-        );
-        assert_eq!(
-            local(&wide(r"\\?\UNC\server\share\video.mp4")),
-            Err(("unc".into(), "server".into()))
-        );
-        assert_eq!(
-            local(&wide("file://server/share/video.mp4")),
-            Err(("file".into(), "server".into()))
-        );
-    }
-
-    #[test]
-    fn rejects_unc_file_urls() {
-        for url in [
-            "file:////server/share/video.mp4",
-            r"file:\\server\share\video.mp4",
-            "file://localhost//server/share/video.mp4",
-            "file:///%2Fserver/share/video.mp4",
-            "file:///%5Cserver/share/video.mp4",
-        ] {
-            assert_eq!(
-                local(&wide(url)),
-                Err(("unc".into(), "server".into())),
-                "expected UNC file: URL to be rejected: {url}"
-            );
-        }
-||||||| eae4837
-=======
     }
 }
 
@@ -665,6 +598,5 @@ mod tests {
         }
         assert!(local(&wide(r"\movies\intro.mp4")).is_ok());
         assert!(local(&wide("/movies/intro.mp4")).is_ok());
->>>>>>> origin/stage2-v20
     }
 }

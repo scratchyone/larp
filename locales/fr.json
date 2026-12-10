@@ -105,19 +105,20 @@
         "look.section.other": "Autres",
         "look.section.output": "Sortie",
         "look.section.pad": "Manette",
-<<<<<<< HEAD
         "look.section.panel_small": "Petit panneau",
         "look.section.panels": "Panneaux de performances",
-||||||| eae4837
-=======
         "look.section.shaders": "Shaders de remplacement",
->>>>>>> origin/stage2-v20
         "look.section.untested": "Non testé : lu par le titre, effet ici inconnu",
         "look.section.upscaler": "Mise à l’échelle",
         "look.section.vehicle": "Véhicule",
         "look.see.about": "La part du jeu visible à travers le fond du menu. Le texte et les commandes restent opaques.",
         "look.see.label": "Transparence du fond du menu",
-<<<<<<< HEAD
+        "look.shader_reload.about": "Relit le dossier shader-replace et applique aussitôt les fichiers <hash>.<stage>.dxil ajoutés, modifiés et supprimés, sans redémarrer. Un fichier qui ne se charge pas laisse son shader tel quel. En jeu : Ctrl+F9.",
+        "look.shader_reload.asked": "Rechargement : le résultat s’affiche en haut de l’image.",
+        "look.shader_reload.label": "Recharger les shaders de remplacement",
+        "look.shader_reload.value": "Recharger maintenant",
+        "look.shader_watch.about": "Examine le dossier shader-replace une fois par seconde et recharge quand ses fichiers changent (LARP_SHADER_REPLACE_WATCH=1 l’active au démarrage). Désactivé, rien ne tourne.",
+        "look.shader_watch.label": "Surveiller le dossier",
         "look.share.effect": "La plupart des réglages s'appliquent aussitôt ; ceux qui attendent le prochain démarrage sont indiqués après l'import.",
         "look.share.export.about": "Écrit tous les réglages F10 dans {0}, à côté de settings.ini, et l'affiche dans l'Explorateur pour le partager. Dossiers, chemins et tout ce qui est propre à ce PC en sont exclus.",
         "look.share.export.label": "Exporter les réglages",
@@ -125,15 +126,6 @@
         "look.share.import.about": "Lit un .ini exporté, choisi dans la fenêtre Windows, et l'applique. Les clés inconnues sont ignorées ; valeurs invalides, dossiers et chemins sont ignorés.",
         "look.share.import.label": "Importer des réglages",
         "look.share.import.value": "Choisir un fichier...",
-||||||| eae4837
-=======
-        "look.shader_reload.about": "Relit le dossier shader-replace et applique aussitôt les fichiers <hash>.<stage>.dxil ajoutés, modifiés et supprimés, sans redémarrer. Un fichier qui ne se charge pas laisse son shader tel quel. En jeu : Ctrl+F9.",
-        "look.shader_reload.asked": "Rechargement : le résultat s’affiche en haut de l’image.",
-        "look.shader_reload.label": "Recharger les shaders de remplacement",
-        "look.shader_reload.value": "Recharger maintenant",
-        "look.shader_watch.about": "Examine le dossier shader-replace une fois par seconde et recharge quand ses fichiers changent (LARP_SHADER_REPLACE_WATCH=1 l’active au démarrage). Désactivé, rien ne tourne.",
-        "look.shader_watch.label": "Surveiller le dossier",
->>>>>>> origin/stage2-v20
         "look.start.advisor.about": "Les vérifications du conseiller au démarrage (tas de shaders, vitesse mémoire) dans le journal.",
         "look.start.advisor.label": "Conseils au démarrage",
         "look.start.card_budget.about": "La mémoire de la carte prise en compte, si elle est inférieure à celle du système.",
@@ -156,19 +148,14 @@
         "look.start.fixed_by": "Fixé par {0} : le choix du menu n’est pas utilisé.",
         "look.start.graphics_preset.about": "Applique un préréglage graphique réversible : mise à l’échelle Ultra Performance et textures deux niveaux plus bas. La résolution, la génération d’images, les budgets mémoire et les autres réglages restent inchangés. Appuyez sur A pour appliquer ou restaurer les valeurs précédentes.",
         "look.start.graphics_preset.label": "Préréglage de performances",
-<<<<<<< HEAD
         "look.start.haptics_gain.about": "Gain en direct (en dB) pour l’haptique USB PadHaptics de la DualSense. Par défaut +8 dB.",
         "look.start.haptics_gain.label": "Gain haptique DualSense",
-||||||| eae4837
-=======
         "look.start.hdr.about": "Active la sortie HDR10 native. Nécessite un écran compatible HDR et le HDR activé dans Windows ; prend effet au redémarrage du jeu.",
         "look.start.hdr.label": "Sortie HDR",
->>>>>>> origin/stage2-v20
         "look.start.invert_y.about": "Pousser la souris vers l’avant regarde vers le bas.",
         "look.start.invert_y.label": "Inverser l’axe Y de la souris",
         "look.start.mfg_unlocker.about": "Charge le déblocage de génération multi-images (winmm.dll dans le dossier mfg), pour les cartes sans génération multi-images DLSS. Nécessite les fichiers NVIDIA Streamline (sl.interposer.dll et ses plugins) dans le dossier streamline.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
-<<<<<<< HEAD
         "look.start.panel_color.about": "La couleur du fond derrière les panneaux. S’applique immédiatement.",
         "look.start.panel_color.label": "Couleur du panneau",
         "look.start.panel_corner.about": "Le coin où se placent les petit et moyen panneaux. S’applique immédiatement.",
@@ -183,13 +170,6 @@
         "look.start.panel_small_detail.label": "Temps d’image et 1 % bas",
         "look.start.perf_overlay.about": "La taille du panneau de performances dès le démarrage. F9 passe par petit, moyen, grand et éteint en jeu.",
         "look.start.perf_overlay.label": "Panneau de performances au démarrage (F9)",
-||||||| eae4837
-        "look.start.perf_overlay.about": "Affiche le panneau de performances dès le démarrage ; F9 l’affiche ou le masque toujours.",
-        "look.start.perf_overlay.label": "Panneau de performances au démarrage (F9)",
-=======
-        "look.start.perf_overlay.about": "Affiche l’overlay de performances dès le démarrage : désactivé, une bande compacte de deux lignes ou le panneau détaillé. F9 alterne désactivé / compact / détaillé en jeu.",
-        "look.start.perf_overlay.label": "Overlay de performances au démarrage (F9)",
->>>>>>> origin/stage2-v20
         "look.start.prompts.about": "Les boutons affichés : selon la manette branchée (auto), Xbox, PlayStation ou touches du clavier.",
         "look.start.prompts.label": "Icônes des boutons",
         "look.start.sensitivity.about": "Rotation de la caméra par mouvement de souris (1 par défaut).",

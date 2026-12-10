@@ -322,13 +322,8 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
-<<<<<<< HEAD
-        super::gameinput::shutdown();
-||||||| eae4837
-=======
         super::gameinput::shutdown();
         crate::settings::flush_saves();
->>>>>>> origin/stage2-v20
     }
     host::terminate_process(process, code)
 }

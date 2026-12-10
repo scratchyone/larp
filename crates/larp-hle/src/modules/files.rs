@@ -168,34 +168,6 @@ fn clean_tail(tail: &[u16]) -> Vec<u16> {
         out.push(backslash);
         out.extend_from_slice(part);
     }
-<<<<<<< HEAD
-    // A bare drive root (`\\?\C:`) names the raw volume device on Windows;
-    // keep the trailing separator so it names the root directory (`\\?\C:\`).
-    if out.last() == Some(&u16::from(b':')) {
-        out.push(backslash);
-    }
-    out
-}
-
-/// Rewrites `path` against the given host `root`, returning a NUL-terminated
-/// UTF-16 host path.
-fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
-    let needs_sep = !tail.first().is_some_and(|c| SEPARATORS.contains(c));
-    if is_verbatim || root.len() + usize::from(needs_sep) + tail.len() >= LONG {
-        let mut out = verbatim(root, tail);
-        out.push(0);
-        return out;
-    }
-    let mut out = Vec::with_capacity(root.len() + usize::from(needs_sep) + tail.len() + 1);
-    out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if needs_sep && !root.last().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
-    }
-    out.extend_from_slice(tail);
-    out.push(0);
-||||||| eae4837
-=======
     if out.is_empty() || (tail.last().is_some_and(|c| SEPARATORS.contains(c))) {
         out.push(backslash);
     }
@@ -224,7 +196,6 @@ fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> 
     // `X:` and `X:name` are relative to the root, as `X:\name` is.
     out.extend(clean);
     out.push(0);
->>>>>>> origin/stage2-v20
     out
 }
 
@@ -893,219 +864,6 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
-<<<<<<< HEAD
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn utf16(s: &str) -> Vec<u16> {
-        s.encode_utf16().collect()
-    }
-
-    fn from_zutf16(w: &[u16]) -> String {
-        assert_eq!(w.last(), Some(&0), "translated path must be NUL-terminated");
-        String::from_utf16_lossy(&w[..w.len() - 1])
-    }
-
-    #[test]
-    fn rewrite_normal_and_relative_paths() {
-        let root = utf16(r"C:\Games\Title");
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(&root, false, &utf16(r"\data\foo.rpf"))),
-            r"C:\Games\Title\data\foo.rpf"
-        );
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(&root, false, &utf16("foo.rpf"))),
-            r"C:\Games\Title\foo.rpf"
-        );
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(&root, false, &utf16(""))),
-            r"C:\Games\Title\"
-        );
-        // Bare drive root already ends with `\`, so relative `G:foo` must not double it.
-        let drive_root = utf16(r"C:\");
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(&drive_root, false, &utf16("foo.rpf"))),
-            r"C:\foo.rpf"
-        );
-    }
-
-    #[test]
-    fn rewrite_verbatim_and_unc_roots_without_double_prefix() {
-        // Already-verbatim host root must not become `\\?\\\?\C:\...`.
-        let vroot = utf16(r"\\?\C:\Games\Title");
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(
-                &vroot,
-                true,
-                &utf16(r"\data/sub\file.bin")
-            )),
-            r"\\?\C:\Games\Title\data\sub\file.bin"
-        );
-
-        // UNC host root must become `\\?\UNC\server\share\...`, not `\\?\\\server\...`.
-        let unc_root = utf16(r"\\server\share\Title");
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(
-                &unc_root,
-                true,
-                &utf16(r"\data\file.bin")
-            )),
-            r"\\?\UNC\server\share\Title\data\file.bin"
-        );
-
-        // Bare drive root in verbatim mode must preserve the trailing `\` so it names
-        // the root directory rather than the raw volume device `\\?\C:`.
-        let drive_root = utf16(r"C:\");
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(&drive_root, true, &utf16(""))),
-            r"\\?\C:\"
-        );
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(&drive_root, true, &utf16(r"\"))),
-            r"\\?\C:\"
-        );
-
-        // `..` resolves inside the virtual drive root without escaping above it.
-        let root = utf16(r"C:\Games\Title");
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(&root, true, &utf16(r"\a\..\b/./c"))),
-            r"\\?\C:\Games\Title\b\c"
-        );
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(&root, true, &utf16(r"\..\..\escape"))),
-            r"\\?\C:\Games\Title\escape"
-        );
-    }
-
-    #[test]
-    fn long_path_boundary_accounts_for_inserted_separator() {
-        let root = utf16(r"C:\Games\Title");
-        // Without a leading separator, rewriting inserts `\`, reaching exactly `LONG`.
-        let tail_len = LONG - root.len() - 1;
-        let tail_str = "a".repeat(tail_len);
-        let rewritten = from_zutf16(&rewrite_with_root(&root, false, &utf16(&tail_str)));
-        assert!(
-            rewritten.starts_with(r"\\?\"),
-            "expected verbatim prefix at length {}, got {rewritten}",
-            root.len() + 1 + tail_len
-        );
-        assert_eq!(rewritten, format!(r"\\?\C:\Games\Title\{tail_str}"));
-    }
-
-    #[test]
-    fn mount_at_translates_wide_and_narrow_and_skips_unmounted() {
-        // Use a dedicated drive letter unlikely to collide with host drives.
-        mount_at('Q', Path::new(r"C:\LarpTestRoot"));
-        assert!(translate(&utf16(r"A:\windows\win.ini")).is_none());
-        let wide_out = translate(&utf16(r"q:\data\pack.rpf")).expect("mounted Q:");
-        assert_eq!(from_zutf16(&wide_out), r"C:\LarpTestRoot\data\pack.rpf");
-
-        let unmounted = std::ffi::CString::new(r"A:\windows\win.ini").unwrap();
-        assert!(narrow(unmounted.as_ptr()).is_none());
-        let mounted = std::ffi::CString::new(r"Q:\data\pack.rpf").unwrap();
-        let narrow_out = narrow(mounted.as_ptr()).expect("narrow Q:");
-        assert_eq!(from_zutf16(&narrow_out), r"C:\LarpTestRoot\data\pack.rpf");
-    }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn benchmark_translate_and_narrow_fast_path() {
-        use std::sync::Mutex;
-        use std::time::Instant;
-
-        mount_at('Q', Path::new(r"C:\LarpTestRoot"));
-        let threads = 8usize;
-        let iters = 200_000usize;
-        let unmounted_w = utf16(r"A:\Windows\System32\kernel32.dll");
-        let mounted_w = utf16(r"Q:\data\levels\world\textures.rpf");
-        let unmounted_a = std::ffi::CString::new(r"A:\Windows\System32\kernel32.dll").unwrap();
-
-        // Simulate previous Mutex<Vec<(u16, Vec<u16>)>> lookup for baseline comparison.
-        let old_drives: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(vec![
-            (u16::from(b'G'), utf16(r"C:\LarpGame")),
-            (u16::from(b'T'), utf16(r"C:\LarpTemp")),
-            (u16::from(b'Q'), utf16(r"C:\LarpTestRoot")),
-        ]);
-        let old_translate = |path: &[u16]| -> Option<Vec<u16>> {
-            let &[letter, colon, ..] = path else {
-                return None;
-            };
-            if colon != u16::from(b':') {
-                return None;
-            }
-            let letter = u16::from(
-                u8::try_from(letter)
-                    .ok()
-                    .filter(u8::is_ascii_alphabetic)?
-                    .to_ascii_uppercase(),
-            );
-            let drives = old_drives.lock().unwrap();
-            let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
-            Some(rewrite_with_root(root, false, &path[2..]))
-        };
-        let old_narrow = |cstr: *const c_char| -> Option<Vec<u16>> {
-            let bytes = unsafe { CStr::from_ptr(cstr) }.to_bytes();
-            match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
-                [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
-                _ => return None,
-            }
-            let len = i32::try_from(bytes.len()).ok()?;
-            let wide = unsafe {
-                let n =
-                    MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
-                let mut wide = vec![0u16; usize::try_from(n).ok()?];
-                MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
-                wide
-            };
-            old_translate(&wide)
-        };
-
-        let run_mt = |f: &(dyn Fn() -> usize + Sync)| -> std::time::Duration {
-            let t0 = Instant::now();
-            std::thread::scope(|s| {
-                for _ in 0..threads {
-                    s.spawn(|| {
-                        let mut acc = 0usize;
-                        for _ in 0..iters {
-                            acc = acc.wrapping_add(f());
-                        }
-                        std::hint::black_box(acc);
-                    });
-                }
-            });
-            t0.elapsed()
-        };
-
-        let old_unmounted_w = run_mt(&|| usize::from(old_translate(&unmounted_w).is_some()));
-        let new_unmounted_w = run_mt(&|| usize::from(translate(&unmounted_w).is_some()));
-
-        let old_mounted_w = run_mt(&|| old_translate(&mounted_w).map_or(0, |v| v.len()));
-        let new_mounted_w = run_mt(&|| translate(&mounted_w).map_or(0, |v| v.len()));
-
-        let old_unmounted_a = run_mt(&|| usize::from(old_narrow(unmounted_a.as_ptr()).is_some()));
-        let new_unmounted_a = run_mt(&|| usize::from(narrow(unmounted_a.as_ptr()).is_some()));
-
-        eprintln!(
-            "8T x {iters} calls:\n\
-             wide   unmounted: old={:.2} ms -> new={:.2} ms, speedup={:.2}x\n\
-             wide   mounted:   old={:.2} ms -> new={:.2} ms, speedup={:.2}x\n\
-             narrow unmounted: old={:.2} ms -> new={:.2} ms, speedup={:.2}x",
-            old_unmounted_w.as_secs_f64() * 1e3,
-            new_unmounted_w.as_secs_f64() * 1e3,
-            old_unmounted_w.as_secs_f64() / new_unmounted_w.as_secs_f64(),
-            old_mounted_w.as_secs_f64() * 1e3,
-            new_mounted_w.as_secs_f64() * 1e3,
-            old_mounted_w.as_secs_f64() / new_mounted_w.as_secs_f64(),
-            old_unmounted_a.as_secs_f64() * 1e3,
-            new_unmounted_a.as_secs_f64() * 1e3,
-            old_unmounted_a.as_secs_f64() / new_unmounted_a.as_secs_f64(),
-        );
-||||||| eae4837
-=======
     }
 }
 
@@ -1429,6 +1187,5 @@ mod tests {
             new_unmounted_a.as_secs_f64() * 1e3,
             old_unmounted_a.as_secs_f64() / new_unmounted_a.as_secs_f64(),
         );
->>>>>>> origin/stage2-v20
     }
 }

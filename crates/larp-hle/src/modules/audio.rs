@@ -516,7 +516,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut spare = lock(&BUFFERS);
     spare.reserve(counts[4] as usize);
     while spare.len() < counts[4] as usize {
-        spare.push((VecDeque::with_capacity(2 * VOICE_SAMPLES), Vec::with_capacity(2 * xma::FRAME_SAMPLES)));
+        spare.push(new_buffers());
     }
     S_OK
 }
@@ -555,7 +555,6 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //
 // The overlap buffer (word 8) is how one voice's consecutive contexts go
 // on from each other: the title copies it from one to the next. A context
-<<<<<<< HEAD
 // with one keeps what its decoder carries when its input runs out, instead
 // of flushing it into the output; a context enabled with one written so
 // goes on from it, so the seam is not decoded from a cold state.
@@ -568,26 +567,6 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 // (`CARRY_MARK_BYTES`): whether the title passes the buffer's address on or
 // copies its bytes, the marker reaches the next context.
 //
-||||||| eae4837
-// with one keeps what its decoder carries there when its input runs out
-// (`Carry`, in a layout of ours: the title copies it as bytes), instead of
-// flushing it into the output; a context enabled with one written so goes
-// on from it, so the seam is not decoded from a cold state. Only inside
-// the heap block holding the buffer.
-=======
-// with one keeps what its decoder carries when its input runs out, instead
-// of flushing it into the output; a context enabled with one written so
-// goes on from it, so the seam is not decoded from a cold state.
-//
-// The title sizes the buffer for the hardware's own state, which need not
-// hold our decoder's carry (half a frame per channel, about 1 KiB stereo):
-// writing it all could run past the buffer into the title's memory, or not
-// fit the buffer's heap block and be lost. So the carry itself stays with
-// us, and the buffer holds only a small marker naming it
-// (`CARRY_MARK_BYTES`): whether the title passes the buffer's address on or
-// copies its bytes, the marker reaches the next context.
-//
->>>>>>> origin/stage2-v20
 // shortcut: a voice that ends on a context with an overlap buffer loses
 // its last half frame (5 ms at 48 kHz), which the next context would have
 // added to.
@@ -675,17 +654,12 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
 
 struct Voice {
     decoder: Option<xma::Decoder>,
-    /// From [`Buffers`]: given back when the voice is disabled.
+    /// From [`BUFFERS`], as are `scratch` and `frame_buf`: given back when the
+    /// voice is disabled.
     pcm: VecDeque<i16>,
-<<<<<<< HEAD
-    /// Persistent scratch buffers reused across decoded frames and flushes.
+    /// Scratch buffers reused across decoded frames and flushes.
     scratch: Vec<i16>,
     frame_buf: Vec<u8>,
-||||||| eae4837
-=======
-    /// One frame's samples as decoded, before its skips.
-    frame: Vec<i16>,
->>>>>>> origin/stage2-v20
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -758,27 +732,38 @@ static XMA: RwLock<Xma> = RwLock::new(Xma::EMPTY);
 /// voice once there are buffers (the process heap's lock is every
 /// thread's, and a long session makes it slow to get; see `apu`'s
 /// `State`).
-static BUFFERS: Mutex<Vec<(VecDeque<i16>, Vec<i16>)>> = Mutex::new(Vec::new());
+static BUFFERS: Mutex<Vec<VoiceBuffers>> = Mutex::new(Vec::new());
+
+/// A voice's output samples, one frame's decoded samples, and one frame's
+/// packed bits.
+type VoiceBuffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);
+
+fn new_buffers() -> VoiceBuffers {
+    (
+        VecDeque::with_capacity(2 * VOICE_SAMPLES),
+        Vec::with_capacity(2 * xma::FRAME_SAMPLES),
+        Vec::with_capacity(xma::PACKET_BYTES),
+    )
+}
 
 /// Room for a frame and a block on their way out, per channel.
 const VOICE_SAMPLES: usize = 2 * (xma::FRAME_SAMPLES + SAMPLES_PER_BLOCK);
 
-fn take_buffers() -> (VecDeque<i16>, Vec<i16>) {
-    lock(&BUFFERS).pop().unwrap_or_else(|| {
-        (VecDeque::with_capacity(2 * VOICE_SAMPLES), Vec::with_capacity(2 * xma::FRAME_SAMPLES))
-    })
+fn take_buffers() -> VoiceBuffers {
+    lock(&BUFFERS).pop().unwrap_or_else(new_buffers)
 }
 
-fn give_buffers(mut pcm: VecDeque<i16>, mut frame: Vec<i16>) {
+fn give_buffers((mut pcm, mut scratch, mut frame_buf): VoiceBuffers) {
     pcm.clear();
-    frame.clear();
+    scratch.clear();
+    frame_buf.clear();
     let mut spare = lock(&BUFFERS);
     // (Room for every voice was made with the context array.)
     if spare.len() < spare.capacity() {
-        spare.push((pcm, frame));
+        spare.push((pcm, scratch, frame_buf));
     } else {
         drop(spare);
-        drop((pcm, frame));
+        drop((pcm, scratch, frame_buf));
     }
 }
 
@@ -921,27 +906,21 @@ impl Xma {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
         // (A voice enabled again without being disabled gives its own.)
-        let (pcm, frame) = match voice.take() {
+        let (pcm, scratch, frame_buf) = match voice.take() {
             Some(old) => {
-                let (mut pcm, mut frame) = (old.pcm, old.frame);
+                let (mut pcm, mut scratch, mut frame_buf) = (old.pcm, old.scratch, old.frame_buf);
                 pcm.clear();
-                frame.clear();
-                (pcm, frame)
+                scratch.clear();
+                frame_buf.clear();
+                (pcm, scratch, frame_buf)
             }
             None => take_buffers(),
         };
         *voice = Some(Voice {
             decoder,
-<<<<<<< HEAD
-            pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
-            scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
-            frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
-||||||| eae4837
-            pcm: VecDeque::new(),
-=======
             pcm,
-            frame,
->>>>>>> origin/stage2-v20
+            scratch,
+            frame_buf,
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -988,7 +967,7 @@ impl Xma {
             input_bits = words.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
-        give_buffers(voice.pcm, voice.frame);
+        give_buffers((voice.pcm, voice.scratch, voice.frame_buf));
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -1186,22 +1165,9 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
-<<<<<<< HEAD
     voice.scratch.clear();
-||||||| eae4837
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
-=======
-    let pcm = &mut voice.frame;
-    pcm.clear();
->>>>>>> origin/stage2-v20
     voice.trace.frames += 1;
-<<<<<<< HEAD
     if let Err(e) = decoder.decode(&voice.frame_buf, frame.bits, &mut voice.scratch) {
-||||||| eae4837
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
-=======
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, pcm) {
->>>>>>> origin/stage2-v20
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
@@ -1336,7 +1302,6 @@ fn voice_log(xma: &Xma) {
 /// rather keeps the decoder out of the way of everything sets 0. If the
 /// thread does not start, the log says so and there is nothing to wake.
 fn wake_decoder() {
-<<<<<<< HEAD
     static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
     static PARKED: AtomicBool = AtomicBool::new(false);
     static DIRTY: AtomicBool = AtomicBool::new(false);
@@ -1349,6 +1314,8 @@ fn wake_decoder() {
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
+                // Fading voices decode to denormal floats otherwise.
+                super::placement::console_float_mode();
                 #[cfg(windows)]
                 if priority != 0 {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
@@ -1363,43 +1330,6 @@ fn wake_decoder() {
                     xma().pump(&mut busy);
                     if DIRTY.load(Ordering::Acquire) {
                         continue;
-||||||| eae4837
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            let priority = std::env::var("LARP_XMA_PRIORITY")
-                .ok()
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .map_or(1, |p| p.clamp(-2, 2));
-            tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
-            std::thread::Builder::new()
-                .name("larp XMA decoder".into())
-                .spawn(move || {
-                    #[cfg(windows)]
-                    if priority != 0 {
-                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                        // SAFETY: this thread's own priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-=======
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            let priority = std::env::var("LARP_XMA_PRIORITY")
-                .ok()
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .map_or(1, |p| p.clamp(-2, 2));
-            tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
-            std::thread::Builder::new()
-                .name("larp XMA decoder".into())
-                .spawn(move || {
-                    // Fading voices decode to denormal floats otherwise.
-                    super::placement::console_float_mode();
-                    #[cfg(windows)]
-                    if priority != 0 {
-                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                        // SAFETY: this thread's own priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
->>>>>>> origin/stage2-v20
                     }
                     PARKED.store(true, Ordering::SeqCst);
                     if !DIRTY.load(Ordering::SeqCst) {
@@ -2022,13 +1952,8 @@ mod tests {
         Voice {
             decoder: None,
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
-<<<<<<< HEAD
             scratch: Vec::new(),
             frame_buf: Vec::new(),
-||||||| eae4837
-=======
-            frame: Vec::new(),
->>>>>>> origin/stage2-v20
             skip: 0,
             ended: true,
             trace: Trace {
@@ -2379,13 +2304,8 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
-<<<<<<< HEAD
             scratch: Vec::new(),
             frame_buf: Vec::new(),
-||||||| eae4837
-=======
-            frame: Vec::new(),
->>>>>>> origin/stage2-v20
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2543,13 +2463,8 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
-<<<<<<< HEAD
             scratch: Vec::new(),
             frame_buf: Vec::new(),
-||||||| eae4837
-=======
-            frame: Vec::new(),
->>>>>>> origin/stage2-v20
             skip: 0,
             ended: false,
             trace: Trace {

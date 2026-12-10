@@ -84,12 +84,6 @@ impl Cache {
         if path.is_file() {
             return Ok((path.clone(), key));
         }
-        // Skip the registry on hits; coalesce only concurrent misses for this path.
-        let flight = Flight::new(&path);
-        let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
-        if path.is_file() {
-            return Ok(path.clone());
-        }
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
@@ -120,29 +114,14 @@ impl Cache {
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
             let _ = std::fs::remove_file(&tmp);
-<<<<<<< HEAD
-            // A concurrent process may have published the same key while we
-            // converted. If the destination now exists, treat it as a hit.
-            if path.is_file() {
-                return Ok(path.clone());
-            }
-||||||| eae4837
-=======
             // A concurrent process may have published the same key while we
             // converted. If the destination now exists, treat it as a hit.
             if path.is_file() {
                 return Ok((path.clone(), key));
             }
->>>>>>> origin/stage2-v20
         }
         published?;
-<<<<<<< HEAD
-        Ok(path.clone())
-||||||| eae4837
-        Ok(path)
-=======
         Ok((path.clone(), key))
->>>>>>> origin/stage2-v20
     }
 }
 

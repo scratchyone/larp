@@ -19,15 +19,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-<<<<<<< HEAD
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-||||||| eae4837
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
-=======
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
->>>>>>> origin/stage2-v20
 use std::time::Instant;
 
 use super::{
@@ -1188,41 +1182,6 @@ struct LiveStore {
     keyboard_driving: bool,
     enabled: bool,
     profile: Profile,
-}
-
-/// The places a `controls.ini` is looked for, in order: `searched` (the
-/// environment's, the Larp folder's, the folder of `larp.exe`, the working
-/// folder), then the folder of the title's `settings.ini` (its data folder,
-/// by `LARP_DATA_DIR` or in the user's folder), each place once (the folder
-/// of `larp.exe` is often the working folder).
-/// The first of `candidates` that can be read, with its text (an empty
-/// file counts: it is the user's, and says "no custom keys"); and the
-/// places tried, in order, up to and with it.
-fn first_controls(candidates: &[PathBuf]) -> (Option<(PathBuf, String)>, Vec<String>) {
-    let mut tried = Vec::new();
-    for path in candidates {
-        tried.push(path.display().to_string());
-        if let Some(text) = read_controls(path) {
-            return (Some((path.clone(), text)), tried);
-        }
-    }
-    (None, tried)
-}
-
-fn controls_candidates(mut searched: Vec<PathBuf>, settings: &std::path::Path) -> Vec<PathBuf> {
-    if let Some(dir) = settings.parent().filter(|d| !d.as_os_str().is_empty()) {
-        searched.push(dir.join("controls.ini"));
-    }
-    let mut seen = std::collections::HashSet::new();
-    searched.retain(|p| seen.insert(place_key(p)));
-    searched
-}
-
-/// What makes two candidate paths one place on Windows: its paths ignore
-/// case and take either slash, so `C:\Games\Larp` and `c:/games/larp` name
-/// the same folder.
-fn place_key(path: &std::path::Path) -> String {
-    path.to_string_lossy().replace('/', "\\").to_lowercase()
 }
 
 /// The places a `controls.ini` is looked for, in order: `searched` (the
@@ -2613,7 +2572,6 @@ fn owns_window_focus(capture_hwnd: usize, raw_input_hwnd: usize, hwnd: usize) ->
 }
 
 #[cfg(windows)]
-<<<<<<< HEAD
 thread_local! {
     static THREAD_HIDDEN_BY_HWND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -2651,15 +2609,6 @@ fn owns_capture(hwnd: usize) -> bool {
 #[cfg(windows)]
 fn hide_cursor_on_this_thread(hwnd: usize) {
     if hwnd == 0 {
-||||||| eae4837
-pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
-    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if !mnk_enabled() || REGISTERED.swap(true, Ordering::Relaxed) {
-=======
-pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
-    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if (!mnk_enabled() && !mixed_input_forced()) || REGISTERED.swap(true, Ordering::Relaxed) {
->>>>>>> origin/stage2-v20
         return;
     }
     let prev = THREAD_HIDDEN_BY_HWND.with(|cell| {
@@ -2816,11 +2765,14 @@ fn os_post_cursor_sync(hwnd: usize) {
     }
 }
 
+/// A raw mouse packet's relative motion and the device that sent it
+/// (`Some(hDevice)`, null for synthetic `SendInput` packets; `None` only for
+/// the tests' mock packets, which name no device).
 #[cfg(windows)]
-fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
+fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32, Option<usize>)> {
     #[cfg(test)]
     if let Some(delta) = with_mock_os(|mock| mock.raw_mouse_delta) {
-        return delta;
+        return delta.map(|(dx, dy)| (dx, dy, None));
     }
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
@@ -2847,7 +2799,7 @@ fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
     if (m.usFlags & 1) != 0 {
         return None;
     }
-    Some((m.lLastX, m.lLastY))
+    Some((m.lLastX, m.lLastY, Some(raw.header.hDevice as usize)))
 }
 
 #[cfg(windows)]
@@ -2867,7 +2819,7 @@ fn register_raw_mouse_for(hwnd: usize) -> bool {
 
 #[cfg(windows)]
 fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
-    if hwnd == 0 || !mnk_enabled() {
+    if hwnd == 0 || (!mnk_enabled() && !mixed_input_forced()) {
         return false;
     }
     let _ = load_config();
@@ -3147,7 +3099,6 @@ pub fn handle_window_message(
 ) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-<<<<<<< HEAD
     reconcile_thread_cursor();
 
     let target = hwnd as usize;
@@ -3156,14 +3107,6 @@ pub fn handle_window_message(
     } else {
         false
     };
-    if !mnk_enabled() {
-        if owns_capture(target) {
-            MAP_RELEASED.store(false, Ordering::Relaxed);
-            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
-||||||| eae4837
-    if !mnk_enabled() {
-        if CAPTURED.load(Ordering::Relaxed) {
-=======
     if !hwnd.is_null() {
         PRESENTATION_HWND.store(hwnd as usize, Ordering::Release);
     }
@@ -3206,7 +3149,10 @@ pub fn handle_window_message(
                 unsafe { wm::SetCursor(std::ptr::null_mut()) };
                 return true;
             }
-            return false;
+            // Gamepad-only mode still hides the cursor over the client area below.
+            if mnk_enabled() || mixed_input_forced() {
+                return false;
+            }
         }
         wm::WM_MOUSEMOVE => {
             if PAD_CURSOR_HIDDEN.load(Ordering::Acquire) {
@@ -3268,8 +3214,9 @@ pub fn handle_window_message(
     }
 
     if !mnk_enabled() && !mixed_input_forced() {
-        if CAPTURED.load(Ordering::Relaxed) {
->>>>>>> origin/stage2-v20
+        if owns_capture(target) {
+            MAP_RELEASED.store(false, Ordering::Relaxed);
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
         }
         let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
@@ -3293,13 +3240,7 @@ pub fn handle_window_message(
         last != 0 && super::now().saturating_sub(last) <= MAP_HINT_MAX_AGE_US
     };
     let on_map = if message == wm::WM_INPUT
-<<<<<<< HEAD
-        && owns_capture(target)
-||||||| eae4837
-        && CAPTURED.load(Ordering::Relaxed)
-=======
-        && (CAPTURED.load(Ordering::Relaxed) || mixed_input_active_now())
->>>>>>> origin/stage2-v20
+        && (owns_capture(target) || mixed_input_active_now())
         && !MAP_RELEASED.load(Ordering::Relaxed)
         && hint_fresh
         && !MAP_OPEN_HINT.load(Ordering::Relaxed)
@@ -3328,49 +3269,16 @@ pub fn handle_window_message(
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
         }
-<<<<<<< HEAD
-        if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
-||||||| eae4837
-        if matches!(
-            message,
-            wm::WM_MOUSEMOVE
-                | wm::WM_LBUTTONDOWN
-                | wm::WM_LBUTTONUP
-                | wm::WM_RBUTTONDOWN
-                | wm::WM_RBUTTONUP
-                | wm::WM_MBUTTONDOWN
-                | wm::WM_MBUTTONUP
-                | wm::WM_XBUTTONDOWN
-                | wm::WM_MOUSEWHEEL
-        ) {
-=======
-        if !PAD_CURSOR_HIDDEN.load(Ordering::Acquire)
-            && matches!(
-                message,
-                wm::WM_MOUSEMOVE
-                    | wm::WM_LBUTTONDOWN
-                    | wm::WM_LBUTTONUP
-                    | wm::WM_RBUTTONDOWN
-                    | wm::WM_RBUTTONUP
-                    | wm::WM_MBUTTONDOWN
-                    | wm::WM_MBUTTONUP
-                    | wm::WM_XBUTTONDOWN
-                    | wm::WM_MOUSEWHEEL
-            )
+        if route.to_map
+            && !PAD_CURSOR_HIDDEN.load(Ordering::Acquire)
+            && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         {
->>>>>>> origin/stage2-v20
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
-<<<<<<< HEAD
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
-||||||| eae4837
-    } else if MAP_RELEASED.load(Ordering::Relaxed)
-=======
-    } else if MAP_RELEASED.load(Ordering::Relaxed)
         && !PAD_CURSOR_HIDDEN.load(Ordering::Acquire)
->>>>>>> origin/stage2-v20
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
         && !menu_open
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
@@ -3542,7 +3450,6 @@ pub fn handle_window_message(
             }
             false
         }
-<<<<<<< HEAD
         wm::WM_SYSKEYDOWN => {
             // On Windows, F10 delivers WM_SYSKEYDOWN rather than WM_KEYDOWN.
             // Release capture when opening the menu and mark it to re-capture on close.
@@ -3552,16 +3459,6 @@ pub fn handle_window_message(
             }
             false
         }
-||||||| eae4837
-=======
-        wm::WM_SYSKEYDOWN => {
-            // On Windows, F10 delivers WM_SYSKEYDOWN rather than WM_KEYDOWN.
-            if wparam == 0x79 /* VK_F10 */ {
-                set_capture(hwnd, false);
-            }
-            false
-        }
->>>>>>> origin/stage2-v20
         wm::WM_KEYDOWN => {
             // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
@@ -3612,12 +3509,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-<<<<<<< HEAD
-            if !owns_capture(target) {
-||||||| eae4837
-            if !CAPTURED.load(Ordering::Relaxed) {
-=======
-            let captured = CAPTURED.load(Ordering::Relaxed);
+            let captured = owns_capture(target);
             let mixed = mixed_input_active_now();
             let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
             if !should_accept_raw_mouse(
@@ -3627,116 +3519,59 @@ pub fn handle_window_message(
                 crate::settings::is_open(),
                 on_map,
             ) {
->>>>>>> origin/stage2-v20
                 return false;
             }
-<<<<<<< HEAD
-            if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
+            if let Some((dx, dy, device)) = os_raw_mouse_delta(lparam) {
+                let (is_virtual, device_name) = match device {
+                    Some(hdevice) => virtual_mouse_info(hdevice as windows_sys::Win32::Foundation::HANDLE),
+                    None => (false, Arc::from("<mock>")),
+                };
+                if (dx != 0 || dy != 0) && !FIRST_DELTA_LOGGED.swap(true, Ordering::Relaxed) {
+                    let filtered = should_apply_mixed_filter(captured, mixed, is_virtual);
+                    tracing::info!(
+                        hdevice_null = device == Some(0),
+                        device_name = %device_name,
+                        is_virtual,
+                        mixed_active = mixed,
+                        captured,
+                        effective_scale = if filtered {
+                            mixed_motion_config().effective_sens(is_virtual)
+                        } else {
+                            1.0
+                        },
+                        "mouse: first WM_INPUT delta"
+                    );
+                }
                 // Relative motion
+                let (dx, dy) = if should_apply_mixed_filter(captured, mixed, is_virtual) {
+                    if !captured {
+                        // Keep cursor hidden while mixed-input gyro/trackpad aims.
+                        PAD_CURSOR_HIDDEN.store(true, Ordering::Release);
+                    }
+                    if is_virtual && (dx != 0 || dy != 0) {
+                        // Keep `LARP_MIXED_INPUT=auto` alive across sustained trackpad/gyro aim.
+                        LAST_PAD_ACTIVITY_US.store(super::now(), Ordering::Release);
+                    }
+                    let cfg = mixed_motion_config();
+                    MIXED_FILTER
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .process(dx, dy, super::now(), cfg, is_virtual)
+                } else {
+                    (dx, dy)
+                };
                 RAW_DX.fetch_add(dx, Ordering::Relaxed);
                 RAW_DY.fetch_add(dy, Ordering::Relaxed);
                 if dx != 0 || dy != 0 {
                     crate::vehicle::note_mouse_motion();
                 }
-                if deliberate_motion(dx, dy) {
+                // Gyro/trackpad aim through a virtual mouse is the pad's input, not the mouse's.
+                if !is_virtual && deliberate_motion(dx, dy) {
                     super::note_input(super::LastInput::KeyboardMouse);
                 }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
                 if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
                     crate::mousehook::add_motion(dx, dy);
-||||||| eae4837
-            let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
-            let mut size = size_of::<RAWINPUT>() as u32;
-            let got = unsafe {
-                GetRawInputData(
-                    lparam as HRAWINPUT,
-                    RID_INPUT,
-                    raw.as_mut_ptr().cast(),
-                    &mut size,
-                    size_of::<RAWINPUTHEADER>() as u32,
-                )
-            };
-            if got != u32::MAX {
-                let raw = unsafe { raw.assume_init() };
-                if raw.header.dwType == RIM_TYPEMOUSE as u32 {
-                    let m = unsafe { raw.data.mouse };
-                    if (m.usFlags & 1) == 0 {
-                        // Relative motion
-                        RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
-                        RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
-                        if m.lLastX != 0 || m.lLastY != 0 {
-                            crate::vehicle::note_mouse_motion();
-                        }
-                        // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                        if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                            crate::mousehook::add_motion(m.lLastX, m.lLastY);
-                        }
-                    }
-=======
-            let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
-            let mut size = size_of::<RAWINPUT>() as u32;
-            let got = unsafe {
-                GetRawInputData(
-                    lparam as HRAWINPUT,
-                    RID_INPUT,
-                    raw.as_mut_ptr().cast(),
-                    &mut size,
-                    size_of::<RAWINPUTHEADER>() as u32,
-                )
-            };
-            if got != u32::MAX {
-                let raw = unsafe { raw.assume_init() };
-                if raw.header.dwType == RIM_TYPEMOUSE as u32 {
-                    let (is_virtual, device_name) = virtual_mouse_info(raw.header.hDevice);
-                    let m = unsafe { raw.data.mouse };
-                    if (m.lLastX != 0 || m.lLastY != 0)
-                        && !FIRST_DELTA_LOGGED.swap(true, Ordering::Relaxed)
-                    {
-                        let filtered = should_apply_mixed_filter(captured, mixed, is_virtual);
-                        tracing::info!(
-                            hdevice_null = raw.header.hDevice.is_null(),
-                            device_name = %device_name,
-                            is_virtual,
-                            us_flags = m.usFlags,
-                            mixed_active = mixed,
-                            captured,
-                            effective_scale = if filtered {
-                                mixed_motion_config().effective_sens(is_virtual)
-                            } else {
-                                1.0
-                            },
-                            "mouse: first WM_INPUT delta"
-                        );
-                    }
-                    if (m.usFlags & 1) == 0 {
-                        let (dx, dy) = if should_apply_mixed_filter(captured, mixed, is_virtual) {
-                            if !captured {
-                                // Keep cursor hidden while mixed-input gyro/trackpad aims.
-                                PAD_CURSOR_HIDDEN.store(true, Ordering::Release);
-                            }
-                            if is_virtual && (m.lLastX != 0 || m.lLastY != 0) {
-                                // Keep `LARP_MIXED_INPUT=auto` alive across sustained trackpad/gyro aim.
-                                LAST_PAD_ACTIVITY_US.store(super::now(), Ordering::Release);
-                            }
-                            let cfg = mixed_motion_config();
-                            MIXED_FILTER
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .process(m.lLastX, m.lLastY, super::now(), cfg, is_virtual)
-                        } else {
-                            (m.lLastX, m.lLastY)
-                        };
-                        RAW_DX.fetch_add(dx, Ordering::Relaxed);
-                        RAW_DY.fetch_add(dy, Ordering::Relaxed);
-                        if dx != 0 || dy != 0 {
-                            crate::vehicle::note_mouse_motion();
-                        }
-                        // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                        if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                            crate::mousehook::add_motion(dx, dy);
-                        }
-                    }
->>>>>>> origin/stage2-v20
                 }
             }
             false
@@ -4993,7 +4828,6 @@ mod tests {
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
-<<<<<<< HEAD
     }
 
     #[test]
@@ -6265,8 +6099,6 @@ mod tests {
         assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
-||||||| eae4837
-=======
     }
 
     #[test]
@@ -6414,91 +6246,5 @@ mod tests {
             sum_x += dx;
         }
         assert!(sum_x > 150 && sum_x <= 200, "smoothed sum should track input cleanly: {sum_x}");
-    }
-
-    #[test]
-    fn controls_candidates_add_the_data_folder_last_and_each_place_once() {
-        let bin = PathBuf::from("/larp/bin/controls.ini");
-        let got = controls_candidates(
-            vec![
-                PathBuf::from("/larp/controls.ini"),
-                bin.clone(),
-                bin.clone(),
-            ],
-            std::path::Path::new("/data/7952987A/settings.ini"),
-        );
-        assert_eq!(
-            got,
-            vec![
-                PathBuf::from("/larp/controls.ini"),
-                bin,
-                PathBuf::from("/data/7952987A/controls.ini"),
-            ]
-        );
-    }
-
-    #[test]
-    fn controls_candidates_take_a_folder_once_whatever_its_case_or_slashes() {
-        let got = controls_candidates(
-            vec![
-                PathBuf::from(r"C:\Games\Larp\controls.ini"),
-                PathBuf::from(r"c:\games\larp\CONTROLS.INI"),
-                PathBuf::from("c:/Games/Larp/controls.ini"),
-            ],
-            std::path::Path::new(r"C:\GAMES\LARP\settings.ini"),
-        );
-        // The first spelling met is the one kept.
-        assert_eq!(got, vec![PathBuf::from(r"C:\Games\Larp\controls.ini")]);
-    }
-
-    #[test]
-    fn first_controls_takes_the_first_readable_file_even_when_empty() {
-        let root = std::env::temp_dir().join(format!("larp-controls-first-{}", std::process::id()));
-        let (high, data) = (root.join("larp"), root.join("data").join("7952987A"));
-        std::fs::create_dir_all(&high).unwrap();
-        std::fs::create_dir_all(&data).unwrap();
-        let missing = root.join("bin").join("controls.ini");
-        std::fs::write(data.join("controls.ini"), "sensitivity=2.5\n").unwrap();
-
-        // Only the title's data folder has one: it is loaded, its keys read.
-        let order = [
-            missing.clone(),
-            high.join("controls.ini"),
-            data.join("controls.ini"),
-        ];
-        let (found, tried) = first_controls(&order);
-        let (path, text) = found.unwrap();
-        assert_eq!(path, data.join("controls.ini"));
-        assert_eq!(
-            parse_ini_text(&text).get("sensitivity").map(String::as_str),
-            Some("2.5")
-        );
-        assert_eq!(tried.len(), 3);
-
-        // An empty file earlier in the order wins: loaded (no warning), no keys.
-        std::fs::write(high.join("controls.ini"), "").unwrap();
-        let (found, tried) = first_controls(&order);
-        let (path, text) = found.unwrap();
-        assert_eq!(path, high.join("controls.ini"));
-        assert!(parse_ini_text(&text).is_empty());
-        assert_eq!(tried.len(), 2);
-
-        // None anywhere: nothing loaded, every place tried.
-        let none = [missing.clone(), root.join("nowhere").join("controls.ini")];
-        assert_eq!(
-            first_controls(&none),
-            (None, none.iter().map(|p| p.display().to_string()).collect())
-        );
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn controls_candidates_skip_a_settings_file_with_no_folder() {
-        let got = controls_candidates(
-            vec![PathBuf::from("controls.ini")],
-            std::path::Path::new("settings.ini"),
-        );
-        assert_eq!(got, vec![PathBuf::from("controls.ini")]);
->>>>>>> origin/stage2-v20
     }
 }

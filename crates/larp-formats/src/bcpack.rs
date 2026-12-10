@@ -333,19 +333,12 @@ pub fn old_bc7_reading() -> bool {
     std::env::var_os("LARP_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
 }
 
-<<<<<<< HEAD
 const MAX_RETAINED_RECORDS: usize = 8 << 20;
 
 thread_local! {
     static RECORDS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-||||||| eae4837
-=======
-/// Maximum size retained in the thread-local decoded-records scratch buffer.
-const MAX_RETAINED_RECORDS: usize = 16 << 20;
-
->>>>>>> origin/stage2-v20
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
@@ -368,14 +361,12 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-<<<<<<< HEAD
     RECORDS.with(|scratch| {
         let mut records = scratch.borrow_mut();
         records.clear();
         records.resize(blocks * stride, 0);
         let res = (|| {
-            let mut next = src.iter().copied();
-            lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+            lanes_decode(tables, widths, per, blocks, src, &mut records)?;
             let records = records.chunks_exact(stride);
             let out = dst.chunks_exact_mut(block);
             let t = tables;
@@ -394,51 +385,6 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         }
         res
     })
-||||||| eae4837
-    let mut records = vec![0u8; blocks * stride];
-    let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-    let records = records.chunks_exact(stride);
-    let out = dst.chunks_exact_mut(block);
-    let t = tables;
-    match bc {
-        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-        6 => bc6(records, out, &t.bc6),
-        _ => bc7(records, out, t),
-    }
-=======
-    let needed = blocks * stride;
-    thread_local! {
-        static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    RECORDS.with_borrow_mut(|buf| {
-        if buf.len() < needed {
-            buf.resize(needed, 0);
-        }
-        let result = (|| {
-            let records = &mut buf[..needed];
-            lanes_decode(tables, widths, per, blocks, src, records)?;
-            let records = records.chunks_exact(stride);
-            let out = dst.chunks_exact_mut(block);
-            let t = tables;
-            match bc {
-                1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-                3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-                4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-                5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-                6 => bc6(records, out, &t.bc6),
-                _ => bc7(records, out, t),
-            }
-        })();
-        if buf.capacity() > MAX_RETAINED_RECORDS {
-            *buf = Vec::new();
-        }
-        result
-    })
->>>>>>> origin/stage2-v20
 }
 
 // Lanes.
@@ -2181,7 +2127,6 @@ mod tests {
             }
             assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
         }
-<<<<<<< HEAD
     }
 
     #[test]
@@ -2196,8 +2141,6 @@ mod tests {
         let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
         let cap_second = RECORDS.with(|s| s.borrow().capacity());
         assert_eq!(cap_second, cap_first);
-||||||| eae4837
-=======
     }
 
     struct Rng(u64);
@@ -2967,6 +2910,5 @@ mod tests {
         oversized.push(0);
         assert!(Tables::parse_with(&oversized, false).is_err());
         assert!(Tables::parse_with(&[], true).is_err());
->>>>>>> origin/stage2-v20
     }
 }

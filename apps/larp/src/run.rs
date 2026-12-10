@@ -256,12 +256,8 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
-<<<<<<< HEAD
     crate::hooks::fence_wait(&hash, image.base());
-||||||| eae4837
-=======
     crate::hooks::tint_lookup_exit(&hash, image.base());
->>>>>>> origin/stage2-v20
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
@@ -321,12 +317,6 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
-<<<<<<< HEAD
-    // Start only after setup succeeds, immediately before title code can run.
-    // The guard joins its worker before the mapped image is released.
-    let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
-||||||| eae4837
-=======
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
@@ -336,7 +326,6 @@ pub fn run(
     let _display_awake =
         keep_display_on(std::env::var_os("LARP_KEEP_DISPLAY").as_deref())
             .then(larp_gpu::power::acquire);
->>>>>>> origin/stage2-v20
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
@@ -1051,13 +1040,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-<<<<<<< HEAD
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
-||||||| eae4837
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 9] = [
-=======
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 10] = [
->>>>>>> origin/stage2-v20
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1069,7 +1052,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "keys" => Some("keys"),
             _ => None,
         }),
-<<<<<<< HEAD
+        ("hdr", "LARP_HDR", |v| (v == "1").then_some("1")),
         ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),
@@ -1105,33 +1088,13 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "14" => Some("14"),
             _ => None,
         }),
-||||||| eae4837
-        ("ds_triggers", "LARP_DS_TRIGGERS", |v| (v == "1").then_some("1")),
-=======
-        ("hdr", "LARP_HDR", |v| (v == "1").then_some("1")),
-        ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
-            "0" => Some("0"),
-            "1" => Some("1"),
-            _ => None,
-        }),
->>>>>>> origin/stage2-v20
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
-<<<<<<< HEAD
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
             "mini" => Some("mini"),
             "1" | "medium" => Some("medium"),
             _ => None,
         }),
-||||||| eae4837
-        ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),
-=======
-        ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
-            "1" => Some("compact"),
-            "2" => Some("detailed"),
-            _ => None,
-        }),
->>>>>>> origin/stage2-v20
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
         ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),

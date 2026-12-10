@@ -27,13 +27,6 @@ mod ziplogs;
 
 use std::path::{Path, PathBuf};
 
-// Microsoft's mimalloc for every allocation (feature `mimalloc`); when
-// `diagnostics` is also enabled, `larp_gpu::copystat::Counting` wraps
-// `mimalloc::MiMalloc` as the global allocator instead.
-#[cfg(all(feature = "mimalloc", not(feature = "diagnostics")))]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -311,7 +304,6 @@ fn run_cli_code() -> Result<i32> {
             card_budget,
             title_args,
         } => {
-<<<<<<< HEAD:apps/larp/src/main.rs
             // The log's first lines: which larp this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
             // Save the real executable path, then apply the mod alias before
@@ -328,38 +320,11 @@ fn run_cli_code() -> Result<i32> {
             #[cfg(not(windows))]
             let read: Option<(Option<u32>, bool)> = None;
             larp_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
-||||||| eae4837:apps/larp/src/main.rs
-=======
-            // Save the real profile name, then apply the mod alias before
-            // querying the driver. Loading `nvapi64.dll` can pull in a
-            // `winmm.dll` proxy beside larp.exe as its own dependency.
-            // A proxy or mod reads the process' name once, in its
-            // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
-            // be in place by then, or a patch gated on that name stays off.
-            #[cfg(windows)]
-            let own = nvprofile::own_name();
-            let host = execute.then(host_name::apply);
-            #[cfg(windows)]
-            let heap = nvprofile::query_heap_mb(&own);
-            #[cfg(not(windows))]
-            let heap = None;
-            larp_hle::settings::shader_heap_is(heap);
->>>>>>> origin/stage2-v20:apps/larp/src/lib.rs
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
-<<<<<<< HEAD:apps/larp/src/main.rs
             if let Some(host) = host {
                 advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
-||||||| eae4837:apps/larp/src/main.rs
-            if execute {
-                // Before anything that can pull a mod in (see `host_name::apply`).
-                let host = host_name::apply();
-                advisor::check();
-=======
-            if let Some(host) = host {
-                advisor::check(heap);
->>>>>>> origin/stage2-v20:apps/larp/src/lib.rs
                 mods::load_all(host);
             }
             run::run(
@@ -378,15 +343,6 @@ fn run_cli_code() -> Result<i32> {
         Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
-<<<<<<< HEAD:apps/larp/src/main.rs
-||||||| eae4837:apps/larp/src/main.rs
-            let own = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-            let names = nvprofile::exe_names(own.as_deref(), &exes);
-=======
-            let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
->>>>>>> origin/stage2-v20:apps/larp/src/lib.rs
             if remove {
                 nvprofile::remove()
             } else if let Some(mb) = mb {

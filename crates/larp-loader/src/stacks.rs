@@ -269,36 +269,6 @@ fn name_of(thread: HANDLE) -> String {
     }
 }
 
-<<<<<<< HEAD
-#[cfg(test)]
-mod tests {
-    use super::parse_times;
-
-    /// Valid inputs are unchanged by the clamp: sorted, exact durations.
-    #[test]
-    fn parse_times_keeps_valid_values() {
-        assert_eq!(
-            parse_times("5,2.5"),
-            vec![
-                std::time::Duration::from_secs_f64(2.5),
-                std::time::Duration::from_secs_f64(5.0)
-            ]
-        );
-    }
-
-    /// Non-finite or overflowing values saturate instead of panicking:
-    /// pre-fix, `Duration::from_secs_f64(inf)` panicked and killed the dump
-    /// thread, so no stacks were ever printed.
-    #[test]
-    fn parse_times_saturates_non_finite() {
-        assert_eq!(
-            parse_times("inf,1e30"),
-            vec![std::time::Duration::MAX, std::time::Duration::MAX]
-        );
-    }
-}
-||||||| eae4837
-=======
 #[cfg(test)]
 mod tests {
     use super::{
@@ -426,4 +396,3 @@ mod tests {
         unsafe { CloseHandle(handle) };
     }
 }
->>>>>>> origin/stage2-v20
