@@ -989,7 +989,7 @@ pub(crate) fn replay(reference: &Module, candidate: &Module, timeout_ms: u64) ->
     let xt = run(&mut g, candidate, Some(&rt.events)).map_err(|e| format!("candidate: {e}"))?;
     let (re, rl, xe, xl, obligations) = (&rt.events, &rt.lanes, &xt.events, &xt.lanes, &xt.guards);
     if rl != xl {
-        let k = rl.iter().zip(&xl).take_while(|(a, b)| a == b).count();
+        let k = rl.iter().zip(xl.iter()).take_while(|(a, b)| a == b).count();
         return Err(format!("wave operations differ at {k} ({} against {})", rl.len(), xl.len()));
     }
     for (k, (a, b)) in re.iter().zip(xe.iter()).enumerate() {
