@@ -1070,7 +1070,11 @@ pub(crate) fn under_pipeline(
             (Some(_), None) => tracing::warn!(shaders = ?base.shaders(), "pipeline: its under variant was refused"),
             (Some(_), Some(_)) => tracing::info!(shaders = ?base.shaders(), "pipeline: under variant made"),
         }
-        let _ = made.0.set(built.map(Arc::new));
+        let built = built.map(Arc::new);
+        if let Some(new) = &built {
+            crate::gpuprof::provenance::came_live(crate::gpuprof::provenance::Change::Created, new);
+        }
+        let _ = made.0.set(built);
     });
     if let Err(error) = spawned {
         tracing::warn!(%error, "pipeline: the under variant's thread could not start");

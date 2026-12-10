@@ -116,7 +116,7 @@ impl Category {
 }
 
 /// The time between two timestamps of a list: what was marked there.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Stretch {
     /// The mark's name (a pipeline's programs, or the work's name).
     pub(crate) name: String,
@@ -134,6 +134,13 @@ pub(crate) struct Stretch {
     pub(crate) stats: Option<super::Stats>,
     /// A draw's early-depth facts (with the statistics).
     pub(crate) raster: Option<std::sync::Arc<super::Raster>>,
+    /// The translator generation of the pipeline it was marked for.
+    pub(crate) generation: Option<super::provenance::Generation>,
+    /// Of `calls`: those through a fallback (old-gen) pipeline, by its
+    /// programs (the mark's own, or another's recorded under it).
+    pub(crate) fallback: Vec<(String, u32)>,
+    /// The work recorded under the mark (`super::export::Work`).
+    pub(crate) work: super::export::Work,
 }
 
 impl Stretch {
@@ -180,6 +187,9 @@ pub(crate) struct Capture {
     pub(crate) calibration: [Option<(u64, u64)>; 2],
     /// The CPU's performance counter ticks per second.
     pub(crate) cpu_hz: u64,
+    /// Host pipelines made or swapped in from the retrospective's start to
+    /// the captured frame's end.
+    pub(crate) window: Option<super::provenance::Changes>,
 }
 
 /// How long both host queues ran lists at once, on one clock.
@@ -346,7 +356,7 @@ fn run_edge_label(run: &Run, last: bool) -> String {
     }
 }
 
-fn programs_text(programs: &[(&'static str, String)]) -> String {
+pub(crate) fn programs_text(programs: &[(&'static str, String)]) -> String {
     programs
         .iter()
         .map(|(stage, hash)| format!("{stage} {hash}"))
@@ -597,6 +607,7 @@ fn render_rows(c: &Capture, top: usize) -> String {
          timestamps {} of {}; marks dropped (heap full) {}; lists not read back {}",
         total, s.draws, s.dispatches, c.stamps_used, c.stamps_cap, c.marks_dropped, c.lists_missing
     );
+    o.push_str(&super::provenance::Summary::of(c).render());
     let _ = writeln!(o);
     let _ = writeln!(o, "-- Breakdown by category --");
     let _ = writeln!(
@@ -781,6 +792,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_layers_own_passes_named_since_build_13_go_where_their_work_is() {
+        assert_eq!(Category::of(None, crate::hudless::CARD_HDR_SCENE), Category::FrameGeneration);
+        assert_eq!(Category::of(None, crate::texture::CARD_ALIAS), Category::Copies);
+        assert_eq!(Category::of(None, crate::host::TWIN_IN), Category::Other);
+        assert_eq!(Category::of(None, crate::host::TWIN_OUT), Category::Other);
+        assert_eq!(Category::of(None, crate::host::CARD_INTERFACE), Category::Present);
+    }
+
+    #[test]
     fn the_titles_work_after_its_upscaler_is_not_counted_as_dlss() {
         assert_eq!(Category::of(None, crate::cardzones::AFTER_UPSCALER), Category::Other);
         assert_eq!(Category::of(None, "layer: upscaler (DLSS-RR)"), Category::Upscale);
@@ -796,8 +816,7 @@ mod tests {
             calls,
             start,
             end,
-            stats: None,
-            raster: None,
+            ..Default::default()
         }
     }
 
@@ -810,8 +829,7 @@ mod tests {
             calls,
             start,
             end,
-            stats: None,
-            raster: None,
+            ..Default::default()
         }
     }
 
@@ -824,8 +842,7 @@ mod tests {
             calls: 1,
             start,
             end,
-            stats: None,
-            raster: None,
+            ..Default::default()
         }
     }
 

@@ -776,6 +776,9 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// The translator generation its code is of
+    /// (`crate::gpuprof::provenance`).
+    pub(crate) provenance: crate::gpuprof::provenance::Provenance,
 }
 
 static HOST_PIPELINES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1330,6 +1333,7 @@ fn try_serve_old_gen_without_new_translation(
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+                provenance: crate::gpuprof::provenance::Provenance::old_gen(&plib_name),
             },
             used_old_gen: true,
         });
@@ -1432,6 +1436,7 @@ fn try_serve_old_gen_without_new_translation(
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                provenance: crate::gpuprof::provenance::Provenance::old_gen(&plib_name),
             },
             used_old_gen: true,
         });
@@ -1581,6 +1586,7 @@ fn try_serve_old_gen_without_new_translation(
             card_name: std::sync::OnceLock::new(),
             group_base: None,
             state: state_text(g, depth_bounds),
+            provenance: crate::gpuprof::provenance::Provenance::old_gen(&plib_name),
         },
         used_old_gen: true,
     })
@@ -1800,6 +1806,7 @@ impl HostPipeline {
             }
             let mode = if shaders.iter().any(|s| s.hot_reloaded()) { BuildMode::ForceNewGen } else { mode };
             let built = Self::new_with_mode_once(shaders, g, quad, mode, pending_key);
+            debug_assert!(built.as_ref().is_none_or(|b| b.used_old_gen != b.host.provenance.is_new_gen()));
             tries += 1;
             if crate::shader_replace::seq() == seq || tries >= 4 {
                 return built;
@@ -2195,6 +2202,7 @@ impl HostPipeline {
                             split_signature: std::sync::OnceLock::new(),
                             card_name: std::sync::OnceLock::new(),
                             group_base,
+                            provenance: crate::gpuprof::provenance::Provenance::old_gen(&cand.plib_name),
                         },
                         used_old_gen: true,
                     });
@@ -2316,6 +2324,7 @@ impl HostPipeline {
                     split_signature: std::sync::OnceLock::new(),
                     card_name: std::sync::OnceLock::new(),
                     group_base,
+                    provenance: crate::gpuprof::provenance::Provenance::new_gen(),
                 },
                 used_old_gen: false,
             });
@@ -2464,6 +2473,7 @@ impl HostPipeline {
                             split_signature: std::sync::OnceLock::new(),
                             card_name: std::sync::OnceLock::new(),
                             group_base: None,
+                            provenance: crate::gpuprof::provenance::Provenance::old_gen(&cand.plib_name),
                         },
                         used_old_gen: true,
                     });
@@ -2522,6 +2532,7 @@ impl HostPipeline {
                     split_signature: std::sync::OnceLock::new(),
                     card_name: std::sync::OnceLock::new(),
                     group_base: None,
+                    provenance: crate::gpuprof::provenance::Provenance::new_gen(),
                 },
                 used_old_gen: false,
             });
@@ -2709,6 +2720,7 @@ impl HostPipeline {
                         card_name: std::sync::OnceLock::new(),
                         group_base: None,
                         state: state_text(g, depth_bounds),
+                        provenance: crate::gpuprof::provenance::Provenance::old_gen(&cand.plib_name),
                     },
                     used_old_gen: true,
                 });
@@ -2826,6 +2838,7 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
                 state: state_text(g, depth_bounds),
+                provenance: crate::gpuprof::provenance::Provenance::new_gen(),
             },
             used_old_gen: false,
         })

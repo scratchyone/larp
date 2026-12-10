@@ -3817,6 +3817,10 @@ pub(crate) struct HostList {
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
+    /// Twins that gave their depth texture all they hold in this list
+    /// ([`HostList::twin_out`]): the twin, the depth texture, and the
+    /// texture's count of writes by the list's commands right after.
+    fresh_twins: Mutex<Vec<(usize, usize, u64)>>,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -3982,11 +3986,13 @@ struct Named {
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     write: bool,
+    /// The list's commands that wrote it so far ([`HostList::uses`]).
+    writes: u64,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, write: false, writes: 0 }
     }
 }
 
@@ -4337,6 +4343,17 @@ fn record_plane_pass(
 /// write it: textures of one size in one format family, which the host
 /// copies as they are; or, for the twin of a stencil plane, that plane
 /// alone and whole, through the twin's buffer.
+/// What the card's time in the present's pass that makes DLSS-G's
+/// interface (`crate::uicolour`) goes under, in the present's list.
+pub(crate) const CARD_INTERFACE: &str = "layer: the present's interface picture (UIColorAndAlpha)";
+
+/// What the card's time in a depth texture's copy into its colour twin goes
+/// under (`crate::cardzones`).
+pub(crate) const TWIN_IN: &str = "layer: depth textures into their twins";
+/// What the card's time in a twin's copy and pass back into its depth
+/// texture goes under.
+pub(crate) const TWIN_OUT: &str = "layer: twins back into their depth textures";
+
 fn record_twin_copy(
     list: &ID3D12GraphicsCommandList,
     depth: &crate::resource::HostTexture,
@@ -8802,6 +8819,7 @@ impl Host {
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
+                fresh_twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -11686,22 +11704,18 @@ impl Host {
     /// What host queue `queue`'s clock reads now, the clock its lists'
     /// timestamps are taken from, and its ticks a second.
     pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {
+        self.queue_calibration(queue).map(|(card, _, hz)| (card, hz))
+    }
+
+    /// [`Host::queue_clock`] with the CPU's clock (QPC) read at the same
+    /// moment: the card's ticks, QPC, and the card's ticks a second.
+    pub(crate) fn queue_calibration(&self, queue: usize) -> Option<(u64, u64, u64)> {
         let (mut card, mut ours) = (0, 0);
         // SAFETY: plain queries of our queue.
         unsafe {
             self.queues[queue].GetClockCalibration(&mut card, &mut ours).ok()?;
-            Some((card, self.queues[queue].GetTimestampFrequency().ok()?))
+            Some((card, ours, self.queues[queue].GetTimestampFrequency().ok()?))
         }
-    }
-
-    /// Host queue `queue`'s timestamp counter and the CPU's performance
-    /// counter read at one moment (`GetClockCalibration`): the two queues'
-    /// timestamps on one clock.
-    pub(crate) fn queue_calibration(&self, queue: usize) -> Option<(u64, u64)> {
-        let (mut card, mut cpu) = (0, 0);
-        // SAFETY: a plain query of our queue.
-        unsafe { self.queues[queue].GetClockCalibration(&mut card, &mut cpu).ok()? };
-        Some((card, cpu))
     }
 
     /// Records a PIX `SetMarker` onto the host command queue for `kind`.
@@ -13890,6 +13904,7 @@ impl HostList {
         self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.fresh_twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -14002,6 +14017,7 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            n.writes += u64::from(write);
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -14241,11 +14257,67 @@ impl HostList {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
-        crate::cardzones::own(self, "layer: depth textures and their twins");
+        crate::cardzones::own(self, if colour { TWIN_IN } else { TWIN_OUT });
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
         true
+    }
+
+    /// The count of writes by the list's commands of host texture `copy`.
+    fn writes_of(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> u64 {
+        let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map_or(0, |n| n.writes)
+    }
+
+    /// The writes by the list's commands of depth texture `depth` and of
+    /// its twin's textures, together.
+    fn writes_with_twin(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+    ) -> u64 {
+        self.writes_of(depth) + self.writes_of(&twin.colour) + twin.plane.as_ref().map_or(0, |p| self.writes_of(p))
+    }
+
+    /// [`HostList::twin_out`] gave depth texture `depth` what `twin` holds
+    /// over `sub`: where that is the whole texture, the two hold the same
+    /// until a command of the list writes the texture (or, through its
+    /// unordered access, the twin: [`HostList::uses`] counts both). Every
+    /// draw from here notes its targets again, so that one which writes
+    /// the texture is counted.
+    fn note_fresh_twin(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        sub: [u32; 6],
+    ) {
+        let key = std::sync::Arc::as_ptr(twin) as usize;
+        let mut fresh = self.fresh_twins.lock().unwrap_or_else(|e| e.into_inner());
+        fresh.retain(|f| f.0 != key);
+        if sub == crate::barriers::WHOLE {
+            fresh.push((key, std::sync::Arc::as_ptr(depth) as usize, self.writes_with_twin(depth, twin)));
+        }
+        drop(fresh);
+        self.uses_changed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether `twin` holds what depth texture `depth` holds: this list gave
+    /// the texture the whole twin last ([`HostList::note_fresh_twin`]) and
+    /// no command of the list has written the texture since.
+    fn twin_fresh(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+    ) -> bool {
+        let key = std::sync::Arc::as_ptr(twin) as usize;
+        let at = std::sync::Arc::as_ptr(depth) as usize;
+        let writes = self.writes_with_twin(depth, twin);
+        self.fresh_twins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|&(t, d, w)| t == key && d == at && w == writes)
     }
 
     /// Behind a barrier of the title's that takes the subresources `sub`
@@ -14256,7 +14328,19 @@ impl HostList {
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
+        discard: bool,
     ) {
+        let mode = crate::perf_flags::opt_twin_fresh();
+        if mode != crate::perf_flags::TwinFresh::Off
+            && sub == crate::barriers::WHOLE
+            && !discard
+            && self.twin_fresh(depth, twin)
+        {
+            crate::resource::TWINS_FRESH.fetch_add(1, Ordering::Relaxed);
+            if mode == crate::perf_flags::TwinFresh::Skip {
+                return;
+            }
+        }
         if self.twin_copy(depth, twin, sub, true) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
@@ -14281,6 +14365,9 @@ impl HostList {
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         if !self.twin_copy(depth, twin, sub, false) {
             return;
+        }
+        if crate::perf_flags::opt_twin_fresh() != crate::perf_flags::TwinFresh::Off {
+            self.note_fresh_twin(depth, twin, sub);
         }
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
@@ -16964,11 +17051,13 @@ impl Meter {
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         crate::gpuprof::frame();
+        crate::gpuprof::export::presented(now);
         crate::shader_reload::frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        crate::gpuprof::second(now);
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
@@ -17144,6 +17233,7 @@ impl Meter {
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         // Depth planes drawn from their twins.
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
+        let fresh = crate::resource::TWINS_FRESH.swap(0, Ordering::Relaxed) as f64 / frames;
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
         #[cfg(feature = "diagnostics")]
@@ -17252,6 +17342,14 @@ impl Meter {
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
             );
+            let fresh_mode = crate::perf_flags::opt_twin_fresh();
+            if fresh_mode != crate::perf_flags::TwinFresh::Off {
+                tracing::info!(
+                    "depth twins per frame: {twin_to_colour:.1} copies into twins ({fresh:.1} of them into twins that \
+                     held their texture already, {}), {twin_to_depth:.1} copies back, {planes:.1} depth planes drawn",
+                    if fresh_mode == crate::perf_flags::TwinFresh::Skip { "left out" } else { "made all the same" },
+                );
+            }
             tracing::debug!(
                 "depth textures with unordered access, so far: {du0} made, bound as depth {du1} times, cleared as depth \
                  {du2} times, unordered views refused {du3} times; depth twins: {} alive, {} depth textures left without \
@@ -19678,6 +19776,7 @@ impl Host {
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                         )]);
                     }
+                    crate::cardzones::layer_mark(list, CARD_INTERFACE);
                     let made = hudless_output.interface(self, list, [width, height], texture, bare, under, panels);
                     if panels.is_some() {
                         list.ResourceBarrier(&[transition(
@@ -22449,6 +22548,7 @@ pub(crate) mod pix_test_support {
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
+            fresh_twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),

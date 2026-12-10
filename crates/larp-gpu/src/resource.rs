@@ -436,6 +436,11 @@ impl Drop for Twin {
 pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Copies into twins that already held their depth texture
+/// (`crate::host::HostList::twin_in`), left out with
+/// `LARP_OPT_TWIN_FRESH=1`, since the last frame-rate line.
+pub(crate) static TWINS_FRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Depth planes drawn from their twins by the pass since the last
 /// frame-rate line; and since the start, how often a depth plane's twin
 /// lacked what was written to the plane (not given to it).

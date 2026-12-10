@@ -151,6 +151,49 @@ pub(crate) fn opt_coalesce_exec() -> bool {
     )
 }
 
+/// What `LARP_OPT_TWIN_FRESH` asks (opt-in; unset, nothing is tracked):
+/// `count`, the copies of depth textures into colour twins that already
+/// hold what the texture holds are counted (the same list gave the texture
+/// the whole twin last, and no command of the list has written either
+/// since: `crate::host::HostList::twin_in`); `1`, they are also left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TwinFresh {
+    Off,
+    Count,
+    Skip,
+}
+
+pub(crate) fn parse_twin_fresh(value: Option<&str>) -> TwinFresh {
+    match value.map(str::trim) {
+        None | Some("") | Some("0") => TwinFresh::Off,
+        Some(v) if v.eq_ignore_ascii_case("off") => TwinFresh::Off,
+        Some(v) if v.eq_ignore_ascii_case("count") => TwinFresh::Count,
+        Some(_) => TwinFresh::Skip,
+    }
+}
+
+#[inline]
+pub(crate) fn opt_twin_fresh() -> TwinFresh {
+    static ON: OnceLock<TwinFresh> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let mode = parse_twin_fresh(std::env::var("LARP_OPT_TWIN_FRESH").ok().as_deref());
+        if mode != TwinFresh::Off {
+            tracing::info!(?mode, "perf: depth twins that already hold their texture (LARP_OPT_TWIN_FRESH, opt-in)");
+        }
+        mode
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn twin_fresh_is_off_unless_asked() {
+    assert_eq!(parse_twin_fresh(None), TwinFresh::Off);
+    assert_eq!(parse_twin_fresh(Some(" 0 ")), TwinFresh::Off);
+    assert_eq!(parse_twin_fresh(Some("off")), TwinFresh::Off);
+    assert_eq!(parse_twin_fresh(Some("count")), TwinFresh::Count);
+    assert_eq!(parse_twin_fresh(Some("1")), TwinFresh::Skip);
+}
+
 #[inline]
 pub(crate) fn opt_barriers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

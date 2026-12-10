@@ -30,6 +30,8 @@
 //! check) and a present reads one flag ([`frame`]).
 
 pub(crate) mod raster;
+pub(crate) mod export;
+pub(crate) mod provenance;
 pub(crate) mod report;
 pub(crate) mod retro;
 
@@ -41,10 +43,11 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-/// Timestamps of a capture: 8192 two-ended spans' worth, or 16383 marks
-/// in a row (128 KiB of read-back). A gameplay frame of 5000 to 6000
-/// draws took some 6500 (4096 used and up to 2430 dropped).
-pub(crate) const STAMPS: u32 = 16_384;
+/// Timestamps of a capture: 16384 two-ended spans' worth, or 32767 marks
+/// in a row (256 KiB of read-back). A gameplay frame of 14.8k draws filled
+/// 16384 and dropped 1043 marks, the frame's end (the layer's upscaler,
+/// frame generation and present work) folded into the mark before them.
+pub(crate) const STAMPS: u32 = 32_768;
 /// Timestamps a list takes of the heap at a time.
 pub(crate) const CHUNK: u32 = 32;
 /// Presents after the captured frame before its values are read, when
@@ -116,13 +119,22 @@ pub fn title_slept(us: u64) {
 /// Asks for the next frame to be captured (the key). Ignored while a
 /// capture is still being read back.
 pub fn arm() {
+    arm_as(export::Trigger::now(export::Source::Key, None));
+}
+
+/// [`arm`] by `trigger`: whether the arm was taken.
+pub(crate) fn arm_as(trigger: export::Trigger) -> bool {
+    let source = trigger.source.label();
     if ACTIVE.load(Relaxed) || ARMED.swap(true, Relaxed) {
-        tracing::info!("gpu_profile: a capture is still being read back; key ignored");
-        return;
+        tracing::info!(source, "gpu_profile: a capture is still being read back; arm ignored");
+        return false;
     }
+    let (qpc, label) = (trigger.qpc, trigger.label.clone().unwrap_or_default());
+    lock().trigger = Some(trigger);
     WAKE.store(true, Relaxed);
-    tracing::info!("gpu_profile: armed for next frame");
+    tracing::info!(source, qpc, label = %label, "gpu_profile: armed for next frame");
     toast("gpu_profile: armed for next frame");
+    true
 }
 
 // ----------------------------------------------------------------------------
@@ -575,6 +587,7 @@ pub(crate) struct Info {
     /// A draw's: what decides where its pixel program runs against the
     /// depth test (with statistics on).
     pub(crate) raster: Option<std::sync::Arc<Raster>>,
+    pub(crate) generation: provenance::Generation,
 }
 
 /// What decides whether a draw's pixel program runs before or after the
@@ -642,6 +655,7 @@ impl Info {
             pass,
             programs,
             raster,
+            generation: p.provenance.generation,
         }
     }
 }
@@ -781,6 +795,12 @@ struct State {
     toast: Option<(u64, Instant)>,
     /// The frames before the key ([`keep_retro`]), for the capture.
     retro: Option<retro::Snapshot>,
+    /// `crate::host::now_us` when the captured frame began and ended.
+    recorded_us: (u64, u64),
+    /// What armed the next capture.
+    trigger: Option<export::Trigger>,
+    /// The capture's clocks and trigger, for its JSON.
+    taken: Option<export::Taken>,
 }
 
 // SAFETY: the COM objects are free-threaded.
@@ -795,6 +815,9 @@ static STATE: Mutex<State> = Mutex::new(State {
     unread: Vec::new(),
     toast: None,
     retro: None,
+    recorded_us: (0, 0),
+    trigger: None,
+    taken: None,
 });
 
 fn lock() -> std::sync::MutexGuard<'static, State> {
@@ -844,12 +867,16 @@ fn turn(frame: u64) {
             state.runs.clear();
             state.brackets.clear();
             (state.phase, state.frame, state.presents) = (Phase::Recording, frame, 0);
+            let now = crate::host::now_us();
+            state.recorded_us = (now, now);
+            state.taken = Some(export::Taken::start(state.trigger.take()));
             ACTIVE.store(true, Relaxed);
             RECORDING.store(true, Relaxed);
         }
         Phase::Idle => {}
         Phase::Recording => {
             RECORDING.store(false, Relaxed);
+            state.recorded_us.1 = crate::host::now_us();
             state.phase = Phase::Settling;
         }
         Phase::Settling => {
@@ -859,9 +886,11 @@ fn turn(frame: u64) {
                 ACTIVE.store(false, Relaxed);
                 state.phase = Phase::Idle;
                 let capture = finish(&mut state, open);
+                let mut taken = state.taken.take().unwrap_or_default();
+                taken.finish();
                 std::thread::Builder::new()
                     .name("larp gpu_profile".into())
-                    .spawn(move || write(&capture))
+                    .spawn(move || write(&capture, &taken))
                     .ok();
             }
         }
@@ -875,7 +904,7 @@ fn turn(frame: u64) {
 fn finish(state: &mut State, open: u64) -> report::Capture {
     let host = crate::host::host();
     let hz = [0, 1].map(|q| host.and_then(|h| h.queue_clock(q)).map_or(0, |(_, hz)| hz));
-    let calibration = [0, 1].map(|q| host.and_then(|h| h.queue_calibration(q)));
+    let calibration = [0, 1].map(|q| host.and_then(|h| h.queue_calibration(q)).map(|(card, cpu, _)| (card, cpu)));
     let mut cpu_hz = 0i64;
     // SAFETY: a plain query into a local.
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut cpu_hz) };
@@ -893,14 +922,21 @@ fn finish(state: &mut State, open: u64) -> report::Capture {
                     calls: 1,
                     start: t[0],
                     end: t[1],
-                    stats: None,
-                    raster: None,
+                    ..Default::default()
                 }],
             }),
             None => state.unread.extend(b.lists),
         }
     }
+    // From the retrospective's first moment to the captured frame's end.
+    let window = retro::WINDOW.as_micros() as u64;
+    let from = state
+        .retro
+        .as_ref()
+        .map_or(state.recorded_us.0, |r| r.taken_us)
+        .saturating_sub(window);
     report::Capture {
+        window: Some(provenance::changes_between(from, state.recorded_us.1)),
         frame: state.frame,
         runs,
         hz,
@@ -912,6 +948,12 @@ fn finish(state: &mut State, open: u64) -> report::Capture {
         calibration,
         cpu_hz: u64::try_from(cpu_hz).unwrap_or(0),
     }
+}
+
+/// About once a second, at a present: the arms that need no key
+/// ([`export::second`]).
+pub(crate) fn second(now: Instant) {
+    export::second(now, folder);
 }
 
 /// The folder `last.log` is in: `logs` beside larp's folder or in it, else
@@ -937,7 +979,7 @@ fn folder() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn write(capture: &report::Capture) {
+fn write(capture: &report::Capture, taken: &export::Taken) {
     let text = report::render(capture);
     for line in text.lines() {
         tracing::info!("{line}");
@@ -947,10 +989,13 @@ fn write(capture: &report::Capture) {
         Ok(()) => tracing::info!(path = %path.display(), "gpu_profile: written"),
         Err(e) => tracing::warn!(path = %path.display(), error = %e, "gpu_profile: not written"),
     }
+    export::write(&folder(), capture, taken);
     let s = report::sum(capture);
+    let valid = provenance::Summary::of(capture).valid();
     toast(&format!(
-        "gpu_profile: {:.2} ms GPU, saved gpu-profile-latest.txt",
-        s.busy_ms[0]
+        "gpu_profile: {:.2} ms GPU, provenance {}, saved gpu-profile-latest.txt",
+        s.busy_ms[0],
+        if valid { "VALID" } else { "INVALID" }
     ));
 }
 
