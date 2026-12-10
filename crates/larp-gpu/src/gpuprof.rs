@@ -604,7 +604,7 @@ fn turn(frame: u64) {
 fn finish(state: &mut State, open: u64) -> report::Capture {
     let host = crate::host::host();
     let hz = [0, 1].map(|q| host.and_then(|h| h.queue_clock(q)).map_or(0, |(_, hz)| hz));
-    let calibration = [0, 1].map(|q| host.and_then(|h| h.queue_calibration(q)));
+    let calibration = [0, 1].map(|q| host.and_then(|h| h.queue_calibration(q)).map(|(card, cpu, _)| (card, cpu)));
     let mut cpu_hz = 0i64;
     // SAFETY: a plain query into a local.
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut cpu_hz) };
