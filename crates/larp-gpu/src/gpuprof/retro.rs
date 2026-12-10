@@ -50,11 +50,14 @@ pub(crate) struct Record {
     pub(crate) prep_us: u32,
     /// Waiting for the card: settles and synchronous submissions.
     pub(crate) wait_us: u32,
-    /// The title's own waits for its fences (`apps/larp` `hooks.rs`
-    /// fence wait detour) that did not find the value reached at once:
-    /// time the title's thread stood still for the card outside ours.
+    /// The submitting thread's own waits for its fences (`apps/larp`
+    /// `hooks.rs` fence wait detour) that did not find the value reached
+    /// at once: time it stood still for the card outside our settles.
     pub(crate) title_wait_us: u32,
     pub(crate) title_waits: u16,
+    /// The submitting thread's `Sleep` calls (`larp_hle` `waits.rs`).
+    pub(crate) title_sleep_us: u32,
+    pub(crate) title_sleeps: u16,
     /// Settles, by reason.
     pub(crate) settles: [u16; WHYS],
     pub(crate) submissions: u16,
@@ -85,6 +88,8 @@ impl Record {
         wait_us: 0,
         title_wait_us: 0,
         title_waits: 0,
+        title_sleep_us: 0,
+        title_sleeps: 0,
         settles: [0; WHYS],
         submissions: 0,
         lists: 0,
@@ -130,6 +135,18 @@ static PREP_US: AtomicU64 = AtomicU64::new(0);
 static WAIT_US: AtomicU64 = AtomicU64::new(0);
 static TITLE_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static TITLE_WAITS: AtomicU32 = AtomicU32::new(0);
+static TITLE_SLEEP_US: AtomicU64 = AtomicU64::new(0);
+static TITLE_SLEEPS: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    /// This thread has started a submission: the title's thread that
+    /// submits, whose own waits the retrospective counts.
+    static SUBMITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn on_submitting_thread() -> bool {
+    SUBMITS.with(std::cell::Cell::get)
+}
 static SETTLES: [AtomicU32; WHYS] = [const { AtomicU32::new(0) }; WHYS];
 static SUBMISSIONS: AtomicU32 = AtomicU32::new(0);
 static LISTS: AtomicU32 = AtomicU32::new(0);
@@ -151,11 +168,24 @@ pub(crate) fn waited(us: u64) {
     WAIT_US.fetch_add(us, Relaxed);
 }
 
-/// One wait of the title's own for its fence that took `us`.
+/// One wait of the title's own for its fence that took `us`, counted when
+/// on a thread that submits.
 #[inline(always)]
 pub(crate) fn title_fence_waited(us: u64) {
-    TITLE_WAIT_US.fetch_add(us, Relaxed);
-    TITLE_WAITS.fetch_add(1, Relaxed);
+    if on_submitting_thread() {
+        TITLE_WAIT_US.fetch_add(us, Relaxed);
+        TITLE_WAITS.fetch_add(1, Relaxed);
+    }
+}
+
+/// One `Sleep` of the title's that took `us`, counted when on a thread that
+/// submits.
+#[inline(always)]
+pub(crate) fn title_slept(us: u64) {
+    if on_submitting_thread() {
+        TITLE_SLEEP_US.fetch_add(us, Relaxed);
+        TITLE_SLEEPS.fetch_add(1, Relaxed);
+    }
 }
 
 /// A settle for `why` that waited `us`.
@@ -168,6 +198,7 @@ pub(crate) fn settled(why: usize, us: u64) {
 /// A submission of `lists` title lists starts.
 #[inline(always)]
 pub(crate) fn submission(lists: usize) {
+    SUBMITS.with(|s| s.set(true));
     let n = SUBMISSIONS.fetch_add(1, Relaxed) as usize;
     LISTS.fetch_add(lists as u32, Relaxed);
     if n < STARTS {
@@ -267,6 +298,8 @@ impl Ring {
             wait_us: us32(WAIT_US.swap(0, Relaxed)),
             title_wait_us: us32(TITLE_WAIT_US.swap(0, Relaxed)),
             title_waits: u16_of(u64::from(TITLE_WAITS.swap(0, Relaxed))),
+            title_sleep_us: us32(TITLE_SLEEP_US.swap(0, Relaxed)),
+            title_sleeps: u16_of(u64::from(TITLE_SLEEPS.swap(0, Relaxed))),
             settles: std::array::from_fn(|i| u16_of(u64::from(SETTLES[i].swap(0, Relaxed)))),
             submissions: u16_of(u64::from(submissions)),
             lists: u16_of(u64::from(LISTS.swap(0, Relaxed))),
@@ -416,7 +449,8 @@ pub(crate) fn render(s: &Snapshot) -> String {
             .collect();
         let _ = writeln!(
             o,
-            "   CPU prep {:.1} ms, GPU wait {:.1} ms; settles {}{}; title fence waits {} ({:.1} ms)",
+            "   CPU prep {:.1} ms, GPU wait {:.1} ms; settles {}{}; submitting thread: fence waits {} ({:.1} ms), \
+             sleeps {} ({:.1} ms)",
             ms(r.prep_us),
             ms(r.wait_us),
             r.settle_count(),
@@ -427,6 +461,8 @@ pub(crate) fn render(s: &Snapshot) -> String {
             },
             r.title_waits,
             ms(r.title_wait_us),
+            r.title_sleeps,
+            ms(r.title_sleep_us),
         );
         let (gap_at, gap) = r.longest_gap();
         let _ = writeln!(
@@ -596,20 +632,38 @@ mod tests {
     }
 
     #[test]
-    fn a_spike_says_how_long_the_title_waited_for_its_own_fences() {
+    fn a_spike_says_how_long_the_submitting_thread_waited_and_slept() {
         let mut ring = ring_of([33, 33, 33, 33]);
         let mut spike = record(9, ring.iter().last().unwrap().at_us + 62_700, 63);
         spike.prep_us = 10_300;
         spike.title_wait_us = 18_200;
         spike.title_waits = 3;
+        spike.title_sleep_us = 1_100;
+        spike.title_sleeps = 2;
         ring.push(spike);
         let text = render(&ring.snapshot(spike.at_us + 1_000_000));
         assert!(
-            text.contains("CPU prep 10.3 ms, GPU wait 0.0 ms; settles 0; title fence waits 3 (18.2 ms)"),
+            text.contains(
+                "CPU prep 10.3 ms, GPU wait 0.0 ms; settles 0; submitting thread: fence waits 3 (18.2 ms), sleeps 2 (1.1 ms)"
+            ),
             "{text}"
         );
         let calm = ring.iter().next().copied().unwrap();
-        assert_eq!((calm.title_waits, calm.title_wait_us), (0, 0));
+        assert_eq!((calm.title_waits, calm.title_wait_us, calm.title_sleeps), (0, 0, 0));
+    }
+
+    #[test]
+    fn only_a_thread_that_submits_has_its_waits_counted() {
+        std::thread::spawn(|| {
+            title_fence_waited(5_000);
+            title_slept(7_000);
+            assert!(!on_submitting_thread());
+            SUBMITS.with(|s| s.set(true));
+            assert!(on_submitting_thread());
+        })
+        .join()
+        .unwrap();
+        assert!(std::thread::spawn(on_submitting_thread).join().is_ok_and(|on| !on));
     }
 
     #[test]
