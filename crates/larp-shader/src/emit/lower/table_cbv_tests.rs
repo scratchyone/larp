@@ -42,11 +42,11 @@ const fn buffer_store_dword(vdata: u8, srsrc: u8) -> [u32; 2] {
     [0x38 << 26 | 0x1C << 18, 0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8]
 }
 
-fn table(slot: u8, user_data: u32) -> RootParam {
+fn table(slot: u8, user_data: u8) -> RootParam {
     RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot }
 }
 
-fn used(kind: ResourceType, slot: u8, user_data: u32, table_offset_dwords: u32) -> UsedResource {
+fn used(kind: ResourceType, slot: u8, user_data: u8, table_offset_dwords: u32) -> UsedResource {
     UsedResource {
         kind,
         root: RootType::Table,
