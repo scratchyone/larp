@@ -8,7 +8,8 @@
 //! of the card's clock at its start ([`START`]) and wherever the work
 //! recorded into it becomes another kind ([`mark`]): draws into another set of targets, dispatches of
 //! another program, work of the layer's own, the title's next render
-//! phase ([`title_records`]). Each of these places ends the host's render
+//! phase ([`title_records`], or while a capture plays its open PIX events,
+//! [`list_records`]). Each of these places ends the host's render
 //! pass anyway, or follows a call that did. The list's close takes the last
 //! one and copies them all into a buffer of the list's that stays mapped.
 //!
@@ -175,6 +176,16 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
     SCOPE.replace(what)
 }
 
+/// Says what the title records into `list` from here on (`None`: nothing
+/// named): the pass its next marks are under, before the thread's
+/// [`title_records`]. Kept per list, not per
+/// thread: a replay plays every list on one thread, in the order the run's
+/// threads returned, so a thread's pass would be whichever list last
+/// opened or closed an event.
+pub(crate) fn list_records(list: &HostList, what: Option<&'static &'static str>) {
+    list.zones.scope.store(what.map_or(std::ptr::null_mut(), |w| std::ptr::from_ref(w).cast_mut()), Ordering::Relaxed);
+}
+
 /// The timestamps of a list and where they are read.
 struct Stamps {
     heap: ID3D12QueryHeap,
@@ -230,9 +241,19 @@ pub(crate) struct OnList {
     capturing: AtomicBool,
     /// Calls under the last mark so far (captured recordings).
     calls: AtomicU32,
+    /// The pass the title records into the list under ([`list_records`]):
+    /// null, or a name kept for the process.
+    scope: std::sync::atomic::AtomicPtr<&'static str>,
 }
 
 impl OnList {
+    /// The pass the title records into the list under ([`list_records`]).
+    pub(crate) fn scope(&self) -> Option<&'static str> {
+        let p = self.scope.load(Ordering::Relaxed);
+        // SAFETY: null or a `&'static str` that [`list_records`] was given.
+        (!p.is_null()).then(|| unsafe { *p })
+    }
+
     fn marks(&self) -> std::sync::MutexGuard<'_, Marks> {
         self.marks.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -240,6 +261,7 @@ impl OnList {
     /// For a list taken into use again. Off, with no mark taken since
     /// the last reset (a capture's ended), nothing.
     pub(crate) fn reset(&self) {
+        self.scope.store(std::ptr::null_mut(), Ordering::Relaxed);
         if !on() && self.key.load(Ordering::Relaxed) == 0 {
             return;
         }
@@ -313,7 +335,7 @@ fn mark_info(
     name: impl FnOnce() -> Cow<'static, str>,
     info: impl FnOnce() -> Option<crate::gpuprof::Info>,
 ) {
-    let scope = SCOPE.get();
+    let scope = list.zones.scope().or_else(|| SCOPE.get());
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
         marked(&list.list, &list.zones, key, scope, name(), info);

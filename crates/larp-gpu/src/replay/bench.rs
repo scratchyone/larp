@@ -267,23 +267,24 @@ pub fn finish() -> anyhow::Result<()> {
 }
 
 /// The open PIX events of a title list, outermost first, as the pass a
-/// replayed stretch is under (`crate::cardzones::title_records`): one
+/// replayed stretch is under (`crate::cardzones::list_records`): one
 /// name kept for the process per distinct path.
-pub(crate) fn pass_scope(open: &[String]) -> Option<&'static str> {
-    use std::collections::HashSet;
+pub(crate) fn pass_scope(open: &[String]) -> Option<&'static &'static str> {
+    use std::collections::HashMap;
     use std::sync::Mutex;
-    static NAMES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+    static NAMES: Mutex<Option<HashMap<&'static str, &'static &'static str>>> = Mutex::new(None);
     if open.is_empty() {
         return None;
     }
     let path = open.join("/");
     let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    let names = names.get_or_insert_with(HashSet::new);
+    let names = names.get_or_insert_with(HashMap::new);
     if let Some(&kept) = names.get(path.as_str()) {
         return Some(kept);
     }
-    let kept: &'static str = Box::leak(path.into_boxed_str());
-    names.insert(kept);
+    let name: &'static str = Box::leak(path.into_boxed_str());
+    let kept: &'static &'static str = Box::leak(Box::new(name));
+    names.insert(name, kept);
     Some(kept)
 }
 
@@ -312,8 +313,9 @@ mod tests {
     fn a_pass_is_its_open_events_joined_and_kept_once() {
         assert_eq!(pass_scope(&[]), None);
         let a = pass_scope(&["Frame".into(), "Shadows".into()]).unwrap();
-        assert_eq!(a, "Frame/Shadows");
+        assert_eq!(*a, "Frame/Shadows");
         let b = pass_scope(&["Frame".into(), "Shadows".into()]).unwrap();
-        assert!(std::ptr::eq(a, b), "one name per path: marks tell scopes apart by address");
+        assert!(std::ptr::eq(*a, *b), "one name per path: marks tell scopes apart by address");
+        assert!(std::ptr::eq(a, b));
     }
 }

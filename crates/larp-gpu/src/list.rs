@@ -3180,13 +3180,12 @@ fn replay_open_pix_if(list: &List, host: &crate::host::HostList, forward: bool) 
     if !forward {
         return;
     }
-    for name in &list
-        .open_events
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .names
-    {
+    let open = list.open_events.lock().unwrap_or_else(|e| e.into_inner());
+    for name in &open.names {
         host.pix_begin_event(name);
+    }
+    if crate::replay::replaying() {
+        crate::cardzones::list_records(host, crate::replay::bench::pass_scope(&open.names));
     }
 }
 
@@ -3195,6 +3194,12 @@ fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
 }
 
 fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: bool) {
+    apply_pix_marker_in(this, marker, forward, crate::replay::replaying());
+}
+
+/// [`apply_pix_marker_if`]; with `passes`, the list's open events name the
+/// pass its next marks are under (`crate::cardzones::list_records`).
+fn apply_pix_marker_in(this: This, marker: crate::pix::DecodedMarker, forward: bool, passes: bool) {
     crate::pix::log_marker("list", &marker);
     if !forward || this.is_null() {
         return;
@@ -3217,8 +3222,8 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
             }
             host.pix_begin_event(&marker.name);
             open.names.push(marker.name);
-            if crate::replay::replaying() {
-                crate::cardzones::title_records(crate::replay::bench::pass_scope(&open.names));
+            if passes {
+                crate::cardzones::list_records(host, crate::replay::bench::pass_scope(&open.names));
             }
         }
         crate::pix::EventKind::EndEvent => {
@@ -3229,8 +3234,8 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
             }
             if open.names.pop().is_some() {
                 host.pix_end_event();
-                if crate::replay::replaying() {
-                    crate::cardzones::title_records(crate::replay::bench::pass_scope(&open.names));
+                if passes {
+                    crate::cardzones::list_records(host, crate::replay::bench::pass_scope(&open.names));
                 }
             }
         }
@@ -3614,6 +3619,38 @@ mod pix_table_tests {
                 MockListPixOp::Close,
             ]
         );
+    }
+
+    #[test]
+    fn replayed_pix_events_name_the_pass_of_their_own_list_not_the_threads() {
+        let (host_a, _) = mock_host_list();
+        let (host_b, _) = mock_host_list();
+        let mut a = test_list(host_a);
+        let mut b = test_list(host_b);
+        let this_a: This = std::ptr::from_mut::<List>(&mut *a).cast();
+        let this_b: This = std::ptr::from_mut::<List>(&mut *b).cast();
+        let scope = |l: &List| l.host.as_ref().unwrap().zones.scope();
+
+        // Two lists recorded at once, their calls played on one thread.
+        apply_pix_marker_in(this_a, marker(EventKind::BeginEvent, "Frame"), true, true);
+        apply_pix_marker_in(this_b, marker(EventKind::BeginEvent, "Shadows"), true, true);
+        apply_pix_marker_in(this_a, marker(EventKind::BeginEvent, "GBuffer"), true, true);
+        assert_eq!(scope(&a), Some("Frame/GBuffer"));
+        assert_eq!(scope(&b), Some("Shadows"));
+
+        apply_pix_marker_in(this_b, DecodedMarker::end_event(), true, true);
+        assert_eq!(scope(&b), None);
+        assert_eq!(scope(&a), Some("Frame/GBuffer"));
+        apply_pix_marker_in(this_a, DecodedMarker::end_event(), true, true);
+        assert_eq!(scope(&a), Some("Frame"));
+
+        // Not replaying: no pass is kept on the list.
+        apply_pix_marker_in(this_b, marker(EventKind::BeginEvent, "Live"), true, false);
+        assert_eq!(scope(&b), None);
+
+        // A list taken into use again starts outside any pass.
+        a.host.as_ref().unwrap().zones.reset();
+        assert_eq!(scope(&a), None);
     }
 
     #[test]
