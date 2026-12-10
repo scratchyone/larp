@@ -11,4 +11,5 @@ pub mod corpus;
 pub mod diff;
 pub mod encode;
 pub mod profile;
+pub mod shape;
 pub mod synth;

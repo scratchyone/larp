@@ -4,12 +4,14 @@
 //! weights), runs each through larp's translator, and prints the verdicts,
 //! the profile coverage (opcodes of the profile the programs reached) and
 //! the suite's own profile next to the target's. With an out dir, writes
-//! `<seed>.code` (GFX10 words) and `<seed>.meta` per program.
+//! `<stage>-<seed>.dxbc` and `.meta` per program. FUZZ_CENSUS=<isa-census.tsv>
+//! adds a coarse shape comparison (class shares, sizes, VGPRs) against it.
 use std::collections::BTreeMap;
 
 use larp_shader_fuzz::check::{Verdict, translate_container};
 use larp_shader_fuzz::synth::{Weights, compute, graphics, mesh};
 use larp_shader_fuzz::profile::{Profile, measure_program};
+use larp_shader_fuzz::shape;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -38,6 +40,7 @@ fn main() {
     let mut first_of: BTreeMap<String, u64> = BTreeMap::new();
     let mut suite = Profile::default();
     let mut dxil_bytes = 0u64;
+    let mut rows: Vec<shape::Row> = Vec::new();
     let t0 = std::time::Instant::now();
     for seed in first..first + count {
         let g = match stage {
@@ -51,6 +54,7 @@ fn main() {
             }
         }
         measure_program(&g.program, &mut suite);
+        rows.extend(shape::row(&g.program));
         let (bytes, v) = translate_container(&g.program);
         if let Verdict::Translated(h) = &v {
             dxil_bytes += h.dxil.len() as u64;
@@ -108,6 +112,11 @@ fn main() {
                 .collect();
             println!("{key} (corpus/suite): {}", row.join(" "));
         }
+    }
+    // Coarse shape against an ISA census TSV (FUZZ_CENSUS=<isa-census.tsv>).
+    if let Ok(path) = std::env::var("FUZZ_CENSUS") {
+        let census = shape::read_census(&std::fs::read_to_string(path).expect("census"));
+        print!("{}", shape::compare(&census, &rows, &format!("{stage:?}")));
     }
     std::fs::write(format!("{}", out.map_or("suite.profile".to_string(), |d| format!("{d}/suite.profile"))), suite.to_text()).ok();
 }
