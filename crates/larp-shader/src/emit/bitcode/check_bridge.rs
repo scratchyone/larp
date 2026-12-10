@@ -309,12 +309,14 @@ pub(crate) fn invariant_slice(m: &Module) -> String {
         name.starts_with("dx.op.storeOutput") || name.starts_with("dx.op.storeVertexOutput") || name.starts_with("dx.op.storePrimitiveOutput")
     };
     let mut roots: Vec<V> = Vec::new();
-    for (i, inst) in m.insts.iter().enumerate() {
+    let placed = m.blocks.iter().flat_map(|b| b.phis.iter().chain(&b.body)).copied();
+    for i in placed {
+        let inst = &m.insts[i as usize];
         if let Op::Call(f, args) = &inst.op
-            && store(&m.funcs[*f as usize].name)
+            && m.funcs.get(*f as usize).is_some_and(|f| store(&f.name))
             && args.get(1).and_then(|&a| m.int_value(a)).is_some_and(|id| ids.contains(&(id as u64)))
         {
-            roots.push(V::Inst(i as u32));
+            roots.push(V::Inst(i));
         }
     }
     if roots.is_empty() {
@@ -379,7 +381,7 @@ pub(crate) fn invariant_slice(m: &Module) -> String {
         let _ = write!(out, "%{n} = ");
         match &inst.op {
             Op::Call(f, _) => {
-                let _ = write!(out, "call {}", m.funcs[*f as usize].name);
+                let _ = write!(out, "call {}", m.funcs.get(*f as usize).map_or("?", |f| f.name.as_str()));
             }
             Op::Phi(xs) => {
                 out.push_str("phi");

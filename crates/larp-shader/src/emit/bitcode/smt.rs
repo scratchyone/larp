@@ -646,7 +646,13 @@ fn encode(e: &mut Enc) -> Result<(), String> {
         }
         for &i in &blk.body {
             let n_events = e.events.len();
-            let v = eval(e, i, always[b], discards)?;
+            let v = eval(e, i, always[b], discards).map_err(|err| {
+                let op = match &m.insts[i as usize].op {
+                    Op::Call(f, _) => m.funcs.get(*f as usize).map_or("call".to_string(), |f| f.name.clone()),
+                    other => format!("{other:?}").split('(').next().unwrap_or("").to_string(),
+                };
+                format!("{err} [{op}]")
+            })?;
             if e.events.len() > n_events {
                 e.events.last_mut().unwrap().guard = r.clone();
                 if uses(m, i) {

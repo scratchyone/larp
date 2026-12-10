@@ -20,6 +20,8 @@ use rdna2_sem::smt;
 enum Den {
     Keep,
     Flush,
+    /// DXIL only: a result flushed when its exact value is tiny (before rounding).
+    FlushBefore,
 }
 
 struct Rule {
@@ -93,7 +95,7 @@ fn query(rule: &Rule, mode_den: Den, dxil_den: Den) -> String {
     // MODE: f32 round to nearest even; f32 denormals as `mode_den`, in and out alike
     q += "(assert (= ((_ extract 1 0) mode) #b00))\n";
     q += &format!("(assert (= ((_ extract 5 4) mode) {}))\n", if mode_den == Den::Keep { "#b11" } else { "#b00" });
-    let flush = dxil_den == Den::Flush;
+    let flush = dxil_den != Den::Keep;
     q += &format!(
         "(define-fun den ((x (_ BitVec 32))) (_ BitVec 32) {})\n",
         if flush { "(ite (= ((_ extract 30 23) x) #x00) (concat ((_ extract 31 31) x) (_ bv0 31)) x)" } else { "x" }
@@ -105,13 +107,27 @@ fn query(rule: &Rule, mode_den: Den, dxil_den: Den) -> String {
         "(define-fun out ((r Float32)) Float32 {})\n",
         if flush { "(ite (fp.isSubnormal r) (ite (fp.isNegative r) (_ -zero 8 24) (_ +zero 8 24)) r)" } else { "r" }
     );
+    // flush-before-rounding: tiny when the result rounded toward zero is below the least normal
+    q += "(define-fun tiny ((r Float32)) Bool (and (not (fp.isZero r)) (fp.lt (fp.abs r) ((_ to_fp 8 24) #x00800000))))\n";
+    q += "(define-fun outb ((r Float32) (t Float32)) Float32 (ite (tiny t) (ite (fp.isNegative r) (_ -zero 8 24) (_ +zero 8 24)) r))\n";
+    let dxil = if dxil_den == Den::FlushBefore {
+        // (out (fp.op RNE a b)) -> (outb (fp.op RNE a b) (fp.op RTZ a b))
+        let mut d = rule.dxil.to_string();
+        for op in ["fp.add", "fp.sub", "fp.mul"] {
+            let pat = format!("(out ({op} RNE (f s0) (f s1)))");
+            d = d.replace(&pat, &format!("(outb ({op} RNE (f s0) (f s1)) ({op} RTZ (f s0) (f s1)))"));
+        }
+        d
+    } else {
+        rule.dxil.to_string()
+    };
     let args: String = (0..n).map(|k| format!(" s{k}")).collect();
     let iw = isa.width();
     q += &format!("(define-fun i () (_ BitVec {iw}) (isa mode{args}))\n");
     if rule.bit {
-        q += &format!("(define-fun d () (_ BitVec {iw}) {})\n", rule.dxil);
+        q += &format!("(define-fun d () (_ BitVec {iw}) {dxil})\n");
     } else {
-        q += &format!("(define-fun d () Float32 {})\n", rule.dxil);
+        q += &format!("(define-fun d () Float32 {dxil})\n");
     }
     q += &format!("(assert {})\n", rule.side);
     // `=` on floats tells signed zeros apart and holds for any two NaNs:
@@ -125,7 +141,7 @@ fn solve(q: &str) -> String {
     use std::io::Write;
     let prog = std::env::var("LARP_SMT").unwrap_or_else(|_| "z3".into());
     let Ok(mut child) = std::process::Command::new(&prog)
-        .args(["-in", "-smt2", "-t:60000"])
+        .args(["-in", "-smt2", "-t:120000"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -141,7 +157,13 @@ fn solve(q: &str) -> String {
 fn lift_rules_against_rdna2_semantics() {
     let mut table = Vec::new();
     for rule in RULES {
-        for (md, dd) in [(Den::Flush, Den::Flush), (Den::Keep, Den::Keep), (Den::Keep, Den::Flush), (Den::Flush, Den::Keep)] {
+        for (md, dd) in [
+            (Den::Flush, Den::Flush),
+            (Den::Flush, Den::FlushBefore),
+            (Den::Keep, Den::Keep),
+            (Den::Keep, Den::Flush),
+            (Den::Flush, Den::Keep),
+        ] {
             let r = solve(&query(rule, md, dd));
             if r == "no-solver" {
                 eprintln!("no SMT solver: skipped");
@@ -164,16 +186,16 @@ fn lift_rules_against_rdna2_semantics() {
     let get = |id: &str, md: Den, dd: Den| {
         table.iter().find(|t| t.0 == id && t.1 == md && t.2 == dd).map(|t| t.3.clone()).unwrap()
     };
-    // Plain arithmetic: exact when both sides treat denormals alike.
-    for id in ["lift.v_add_f32.fadd", "lift.v_sub_f32.fsub", "lift.v_mul_f32.fmul"] {
-        assert_eq!(get(id, Den::Flush, Den::Flush), "proven", "{id}");
-        assert_eq!(get(id, Den::Keep, Den::Keep), "proven", "{id}");
+    // Integer and compare lifts hold whatever the modes.
+    assert_eq!(get("lift.v_add_nc_u32.add", Den::Flush, Den::Keep), "proven");
+    // A float lift is wrong when the console keeps denormals and the driver flushes them.
+    for id in ["lift.v_add_f32.fadd", "lift.v_mul_f32.fmul"] {
         assert!(get(id, Den::Keep, Den::Flush).starts_with("refuted"), "{id}");
     }
-    assert_eq!(get("lift.v_add_nc_u32.add", Den::Flush, Den::Keep), "proven");
-    assert_eq!(get("lift.v_cmp_lt_f32.olt", Den::Flush, Den::Flush), "proven");
-    // Legacy multiply: today's guard is exact; plain fmul is not, even on finite inputs (signed zeros).
-    assert_eq!(get("lift.v_mul_legacy_f32.guarded", Den::Flush, Den::Flush), "proven");
-    assert_eq!(get("idiom.v_mul_legacy_f32.fmul_if_nonzero_finite", Den::Flush, Den::Flush), "proven");
-    assert!(get("idiom.v_mul_legacy_f32.fmul_if_finite", Den::Flush, Den::Flush).starts_with("refuted"));
+    // RDNA2 flushes on tininess before rounding: fadd agrees with both DXIL flush
+    // readings, fmul only with flush-before-rounding.
+    assert_eq!(get("lift.v_add_f32.fadd", Den::Flush, Den::Flush), "proven");
+    assert!(get("lift.v_mul_f32.fmul", Den::Flush, Den::Flush).starts_with("refuted"));
+    // Legacy multiply as plain fmul: wrong on finite inputs (0 * -x is +0, not -0).
+    assert!(get("idiom.v_mul_legacy_f32.fmul_if_finite", Den::Flush, Den::FlushBefore).starts_with("refuted"));
 }

@@ -17,8 +17,8 @@ use larp_decomp::check::{LiftEmit, Pipeline, Policy, SelfCheck, Verdict, transla
 
 fn category(v: &Verdict) -> String {
     let r = v.reason();
-    let r = r.split(['(', '%']).next().unwrap_or("").to_string();
-    r.chars().take(110).collect::<String>().replace([',', '\n', '"'], ";")
+    let r: String = r.chars().map(|c| if c.is_ascii_digit() { 'N' } else { c }).collect();
+    r.chars().take(140).collect::<String>().replace([',', '\n', '"'], ";")
 }
 
 fn main() {
