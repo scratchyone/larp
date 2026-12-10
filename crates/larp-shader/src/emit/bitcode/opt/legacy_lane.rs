@@ -71,10 +71,9 @@ pub fn last_counts() -> Option<LaneCounts> {
     LAST.take()
 }
 
-struct Guard {
-    sel: u32,
+pub(in crate::emit::bitcode) struct Guard {
     prod: V,
-    tested: Vec<V>,
+    pub(in crate::emit::bitcode) tested: Vec<V>,
 }
 
 impl Module {
@@ -99,7 +98,7 @@ impl Module {
     }
 
     /// `select(x == 0 [|| y == 0], +0.0, a * b)`, the tested values a factor each.
-    fn legacy_guard(&self, id: u32) -> Option<(Guard, Vec<u32>)> {
+    pub(in crate::emit::bitcode) fn legacy_guard(&self, id: u32) -> Option<(Guard, Vec<u32>)> {
         let Op::Select(c, t, f) = self.insts[id as usize].op else {
             return None;
         };
@@ -123,7 +122,6 @@ impl Module {
         tested.dedup();
         Some((
             Guard {
-                sel: id,
                 prod: f,
                 tested,
             },

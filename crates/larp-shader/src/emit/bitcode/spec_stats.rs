@@ -147,6 +147,16 @@ impl Module {
             }
         }
         for &i in &order {
+            if let Some((g, _)) = self.legacy_guard(i) {
+                let k = g.tested.iter().filter(|&&x| is_known(&known, x)).count();
+                if k == g.tested.len() {
+                    c.guards_decided += 1;
+                } else if k > 0 {
+                    c.guards_narrowed += 1;
+                }
+            }
+        }
+        for &i in &order {
             if !known[i as usize] {
                 continue;
             }

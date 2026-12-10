@@ -65,6 +65,11 @@ pub struct Ceiling {
     /// smaller side of each outermost one, summed (one side of each goes for any values).
     pub dead_max: u32,
     pub dead_min: u32,
+    /// Legacy multiply guards (`bitcode::opt::legacy_lane`) every tested factor of which is
+    /// such a value (the guard folds once the values are known), and those with at least one
+    /// (it narrows to the other factor, or folds where the known one is zero).
+    pub guards_decided: u32,
+    pub guards_narrowed: u32,
 }
 
 thread_local! {

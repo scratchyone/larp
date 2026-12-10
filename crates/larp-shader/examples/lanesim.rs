@@ -42,7 +42,7 @@ fn main() {
     let mut out = std::fs::File::create(&a[3]).unwrap();
     writeln!(
         out,
-        "hash,stage,dxil_bytes,insts,blocks,peak,guards,laned,regions,factors,fast_before,fast_after,fast_before_alu,fast_after_alu,skip_const,skip_unprofitable,unmatched,total_before,total_after,fast_path,total_before_alu,total_after_alu,fast_path_alu,error"
+        "hash,stage,dxil_bytes,insts,blocks,peak,guards,laned,regions,factors,fast_before,fast_after,fast_before_alu,fast_after_alu,skip_const,skip_unprofitable,unmatched,total_before,total_after,fast_path,total_before_alu,total_after_alu,fast_path_alu,spec_seeds,guards_decided_t,guards_narrowed_t,guards_decided_all,guards_narrowed_all,error"
     )
     .unwrap();
     let mut seen = HashSet::new();
@@ -56,14 +56,14 @@ fn main() {
         let r = std::panic::catch_unwind(|| larp_shader::emit::translate(c));
         match r {
             Ok(Ok(hs)) => {
-                let (s, _) = larp_shader::emit::spec::last_stats().unwrap_or_default();
+                let (s, c) = larp_shader::emit::spec::last_stats().unwrap_or_default();
                 let k = larp_shader::emit::legacy_lane_counts().unwrap_or_default();
                 if let Some(d) = &dir {
                     std::fs::write(format!("{d}/{h}.dxil"), &hs.dxil).unwrap();
                 }
                 writeln!(
                     out,
-                    "{h},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
+                    "{h},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
                     hs.stage,
                     hs.dxil.len(),
                     s.insts,
@@ -85,19 +85,24 @@ fn main() {
                     k.fast_path,
                     k.total_before_alu,
                     k.total_after_alu,
-                    k.fast_path_alu
+                    k.fast_path_alu,
+                    c[0].seeds,
+                    c[0].guards_decided,
+                    c[0].guards_narrowed,
+                    c[2].guards_decided,
+                    c[2].guards_narrowed
                 )
                 .unwrap();
             }
             Ok(Err(e)) => {
                 writeln!(
                     out,
-                    "{h},,,,,,,,,,,,,,{}",
+                    "{h},,,,,,,,,,,,,,,,,,,,,,,,,,,,{}",
                     e.to_string().replace([',', '\n'], ";")
                 )
                 .unwrap();
             }
-            Err(_) => writeln!(out, "{h},,,,,,,,,,,,,,panic").unwrap(),
+            Err(_) => writeln!(out, "{h},,,,,,,,,,,,,,,,,,,,,,,,,,,,panic").unwrap(),
         }
     }
 }
