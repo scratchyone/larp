@@ -159,7 +159,7 @@ def dxil_reflect(dump):
     sig = {}
     for kind in ("Input", "Output"):
         sm = re.search(r"; " + kind + r" signature:\n;\n;.*\n;.*\n((?:; .*\n)*)", dump)
-        rows = [l[1:].split() for l in (sm.group(1).splitlines() if sm else []) if l[1:].strip()]
+        rows = [r for r in (l[1:].split() for l in (sm.group(1).splitlines() if sm else [])) if len(r) >= 5 and r[1].isdigit()]
         sig[kind] = sorted(r[0] + r[1] for r in rows if not r[0].upper().startswith("SV_") or r[0].upper() == "SV_TARGET")
     return dict(resources=res, cbuffers=cbuf, numthreads=numthreads, sig=sig)
 
