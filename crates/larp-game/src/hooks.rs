@@ -422,6 +422,28 @@ pub struct DrsDiag {
     pub refresh: Function,
 }
 
+/// `LARP_RESET_PROFILE` (`larp_gpu::resetprof`): the title's frame reset,
+/// its callbacks timed one by one.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameReset {
+    /// `frame_reset_run_q(manager)`, the reset manager's virtual +0x80: when
+    /// the reset is asked for, the pre-step (if the pool flag is set), every
+    /// registered callback in order through its delegate's invoker
+    /// (`call [entry+0x18]` with the entry in rcx), then the post-step.
+    pub run: Function,
+    /// `frame_reset_pre_q()`: the pools' items released before the
+    /// callbacks (only with the pool flag).
+    pub pre: Function,
+    /// `frame_reset_post_q()`: the pools rebuilt after the callbacks (only
+    /// with the pool flag); also called outside the reset.
+    pub post: Function,
+    /// Offset in the image of the callbacks' count (`i32`).
+    pub count: usize,
+    /// Offset in the image of the first callback's delegate (32 bytes
+    /// each: +0 the function, +0x18 the invoker).
+    pub entries: usize,
+}
+
 /// The textures the card writes and the title's CPU reads by address
 /// (`larp_gpu` `copyback::buffers`): the title functions
 /// `apps/larp` `copyback.rs` replaces whole (each with its first
@@ -1485,6 +1507,7 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub drs_diag: Option<DrsDiag>,
+    pub frame_reset: Option<FrameReset>,
     pub capacities: Option<Capacities>,
     /// The title's 16-bit range allocator: its slot ensure wrapped in the
     /// allocator's own lock, and its free-node check made to reject the -1
@@ -1972,6 +1995,28 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x78],
             rip_relative: &[],
         },
+    }),
+    frame_reset: Some(FrameReset {
+        // push r15; push r14; push r12; push rsi; push rdi; push rbx; sub rsp, 28h.
+        run: Function {
+            rva: 0x247_3560,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // push r14; push rsi; push rdi; push rbx; sub rsp, 28h.
+        pre: Function {
+            rva: 0x247_3690,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx; sub rsp, 38h.
+        post: Function {
+            rva: 0x247_3850,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38],
+            rip_relative: &[],
+        },
+        count: 0x75D_DC1C,
+        entries: 0x75D_DC20,
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {

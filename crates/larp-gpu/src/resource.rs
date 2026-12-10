@@ -1174,6 +1174,7 @@ pub(crate) extern "system" fn create_heap(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Heap);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -1207,6 +1208,7 @@ extern "system" fn heap_query(this: This, iid: *const Iid, out: *mut This) -> HR
     object::answer(HEAP, iid, object::is(iid, &HEAP_IIDS).then_some(this), out)
 }
 extern "system" fn heap_release(this: This) -> u32 {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Release);
     object::release_boxed::<Heap>(this)
 }
 extern "system" fn heap_desc(this: This, out: *mut HeapDesc) {
@@ -2747,6 +2749,7 @@ pub(crate) extern "system" fn create_committed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Resource);
     committed(heap, heap_flags, desc, crate::barriers::state_layout(state), clear, &[], iid, out)
 }
 
@@ -2876,6 +2879,7 @@ pub(crate) extern "system" fn create_at_address(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Resource);
     if desc.is_null() {
         return E_INVALIDARG;
     }
@@ -3498,6 +3502,7 @@ pub(crate) extern "system" fn create_placed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Resource);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -3551,6 +3556,7 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Release);
     object::release_boxed::<Resource>(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null

@@ -163,6 +163,7 @@ fn release_reservation(base: usize, free: impl FnOnce() -> bool) -> bool {
 /// while [`tracking`]): the host's, and a released reservation of the
 /// title's is forgotten ([`release_reservation`]).
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    let _reset = larp_gpu::resetprof::time(larp_gpu::resetprof::Class::Memory);
     // SAFETY: the title's own arguments, to the host function of the same name.
     let free = || unsafe { VirtualFree(address, size, kind) };
     if kind & MEM_RELEASE == 0 {
@@ -359,6 +360,7 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    let _reset = larp_gpu::resetprof::time(larp_gpu::resetprof::Class::Memory);
     let (asked_kind, asked_protect) = (kind, protect);
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {

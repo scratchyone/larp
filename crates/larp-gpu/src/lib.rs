@@ -117,6 +117,7 @@ mod record_stats;
 pub mod reflex;
 pub mod regions;
 mod residency;
+pub mod resetprof;
 pub mod resource;
 pub mod root;
 pub mod rootsize;

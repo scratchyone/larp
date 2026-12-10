@@ -1649,6 +1649,7 @@ fn make_feature(
     auto_exposure: bool,
     packed: Option<bool>,
 ) -> Option<Feature> {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Upscaler);
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
