@@ -123,6 +123,8 @@ pub struct ComputeSetup {
     pub group_ids: [Option<u8>; 3],
     pub thread_id_vgprs: u8,
     pub lds_bytes: u32,
+    /// SGPRs the hardware sets up (user, system, scratch offset); reads above read 0.
+    pub initialized_sgprs: u8,
     /// Synthetic tests only: registers that are not program inputs read
     /// [`synthetic_input`] (the same function the DIR evaluator is given).
     pub synthetic: bool,
@@ -148,6 +150,7 @@ impl ComputeSetup {
             group_ids: ids,
             thread_id_vgprs: cs.thread_id_vgprs(),
             lds_bytes: cs.lds_bytes(),
+            initialized_sgprs: cs.initialized_sgprs(),
             synthetic: false,
         }
     }
@@ -1933,9 +1936,6 @@ impl<'f> SpirvEmitter<'f> {
                 self.ballot(tr)?
             }
             Reg::S(127) => self.k32(0),
-            // A thread id component the hardware does not load (TIDIG count) in a group that
-            // is 1 wide there: 0 either way.
-            Reg::V(r) if r < 3 && !st.synthetic && st.threads[usize::from(r)] <= 1 => self.k32(0),
             Reg::V(r) if st.synthetic => {
                 let lane = self.lane()?;
                 let (a, b) = (self.k32(0x0100_0193), self.k32((u32::from(r) + 1).wrapping_mul(0x9E37_79B9)));
@@ -1943,6 +1943,10 @@ impl<'f> SpirvEmitter<'f> {
                 self.i(o::I_ADD, u, &[x, b])?
             }
             Reg::S(r) if st.synthetic => self.k32((u32::from(r) + 1).wrapping_mul(0x85EB_CA6B)),
+            // As today's lowering (`lower.rs` inputs): VGPRs nobody set, SGPRs above the
+            // ones the hardware initializes, and parked scalar lanes read zero.
+            Reg::V(_) => self.k32(0),
+            Reg::S(n) if (n <= 105 && n >= st.initialized_sgprs) || n >= larp_shader::ir::PARKED => self.k32(0),
             other => return Err(EmitError::Env(format!("input {other:?}"))),
         };
         match ty {

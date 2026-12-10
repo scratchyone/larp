@@ -7,7 +7,7 @@ use larp_decomp::emit_spirv::{ComputeSetup, Options, emit_compute};
 use larp_decomp::lift::{LiftInput, lift};
 
 fn setup() -> ComputeSetup {
-    ComputeSetup { threads: [32, 1, 1], user_sgprs: 16, group_ids: [None; 3], thread_id_vgprs: 0, lds_bytes: 4096, synthetic: true }
+    ComputeSetup { threads: [32, 1, 1], user_sgprs: 16, group_ids: [None; 3], thread_id_vgprs: 0, lds_bytes: 4096, initialized_sgprs: 16, synthetic: true }
 }
 
 fn emit(name: &str, words: &[u32]) -> Result<Vec<u32>, String> {
