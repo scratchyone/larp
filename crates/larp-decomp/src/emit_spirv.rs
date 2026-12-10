@@ -426,6 +426,9 @@ fn keys_set(rs: &[Region], esc: &HashSet<u32>, av: &HashSet<u32>, out: &mut BTre
                         && esc.contains(&d.0)
                     {
                         out.insert(VAL_KEY | u64::from(d.0));
+                        if matches!(i.op, Op::Load { space: Space::ScalarGlobal, .. }) {
+                            out.insert(VAL_KEY | SHADOW_KEY | u64::from(d.0));
+                        }
                     }
                 }
             }
@@ -653,7 +656,7 @@ impl<'f> SpirvEmitter<'f> {
     }
 
     fn key_elems(&mut self, k: Key) -> (Id, usize) {
-        if k & SHADOW_KEY != 0 && k & VAL_KEY == 0 {
+        if k & SHADOW_KEY != 0 {
             return (self.t.u64_, 1);
         }
         let ty = if k & VAL_KEY != 0 { self.f.ty(V((k & !VAL_KEY) as u32)) } else { self.f.vars[k as usize].ty };
@@ -2441,6 +2444,9 @@ impl<'f> SpirvEmitter<'f> {
                     && let Some(d) = i.dst
                 {
                     self.load_addr.insert(d.0, at);
+                    if self.esc.contains(&d.0) {
+                        self.defs.insert(VAL_KEY | SHADOW_KEY | u64::from(d.0), vec![at]);
+                    }
                 }
                 let mut out = Vec::new();
                 for k in 0..n {
@@ -3118,7 +3124,17 @@ impl SpirvEmitter<'_> {
         let Some(i) = self.defs_of.get(&v.0).copied() else { return Ok(None) };
         match &i.op {
             Op::Load { space: Space::ScalarGlobal, .. } => {
-                let Some(&at) = self.load_addr.get(&v.0) else { return Ok(None) };
+                let at = if self.esc.contains(&v.0) {
+                    match self.defs.get(&(VAL_KEY | SHADOW_KEY | u64::from(v.0))) {
+                        Some(x) => x[0],
+                        None => return Ok(None),
+                    }
+                } else {
+                    match self.load_addr.get(&v.0) {
+                        Some(&a) => a,
+                        None => return Ok(None),
+                    }
+                };
                 if e == 0 {
                     return Ok(Some(at));
                 }
@@ -3164,10 +3180,11 @@ impl SpirvEmitter<'_> {
                 return Err(EmitError::Env("an edited descriptor".into()));
             }
         }
-        if self.esc.contains(&load) {
-            return Err(EmitError::Env("a descriptor load outside its construct".into()));
-        }
-        let at = *self.load_addr.get(&load).ok_or_else(|| EmitError::Env("a descriptor load not emitted".into()))?;
+        let at = if self.esc.contains(&load) {
+            self.dword_addr(V(load), 0, 0)?.ok_or_else(|| EmitError::Env("a descriptor load outside its construct".into()))?
+        } else {
+            *self.load_addr.get(&load).ok_or_else(|| EmitError::Env("a descriptor load not emitted".into()))?
+        };
         let u64_ = self.t.u64_;
         let at = if k == 0 {
             at
