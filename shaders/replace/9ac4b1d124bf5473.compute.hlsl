@@ -279,10 +279,11 @@ void comp_main()
         uint _178 = _135 * 12u;
         uint slot_T5_e0 = table_lists.Load<uint>(((_78 + 224u) >> 5u) << 2u);
         uint view_T5_e0 = min(slot_T5_e0, NULL_SLOT);
-        uint shift_T5_e0 = view_shifts.Load<uint>((min((min(slot_T5_e0, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0);
+        uint shift_T5_e0 = view_shifts.Load<uint>(((min(slot_T5_e0, 2097151u) << 2u) >> 2u) * 4 + 0);
         uint _180 = _178 + shift_T5_e0;
         uint _184 = _180 >> 2u;
-        float3 _195 = asfloat(uint3(heap_ByteAddressBuffer(view_T5_e0).Load<uint>(_184 * 4 + 0), heap_ByteAddressBuffer(view_T5_e0).Load<uint>((_184 + 1u) * 4 + 0), heap_ByteAddressBuffer(view_T5_e0).Load<uint>((_184 + 2u) * 4 + 0)));
+        uint3 _vl1 = heap_ByteAddressBuffer(view_T5_e0).Load3(((_184) << 2u));
+        float3 _195 = asfloat(uint3(_vl1.x, _vl1.y, _vl1.z));
         uint _197 = asuint(_195.x);
         float _198 = _195.y;
         uint _199 = asuint(_198);
@@ -326,7 +327,7 @@ void comp_main()
             precise float _238 = 0.5f + float(8191u & _197);
             uint slot_T5_a0 = table_lists.Load<uint>(((_78 + 160u) >> 5u) << 2u);
             uint view_T5_a0 = min(slot_T5_a0, NULL_SLOT);
-            uint shift_T5_a0 = view_shifts.Load<uint>((min((min(slot_T5_a0, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0);
+            uint shift_T5_a0 = view_shifts.Load<uint>(((min(slot_T5_a0, 2097151u) << 2u) >> 2u) * 4 + 0);
             uint _239 = 76u + shift_T5_a0;
             float _247 = asfloat(heap_ByteAddressBuffer(view_T5_a0).Load<uint>(_239));
             uint _248 = 80u + shift_T5_a0;
@@ -413,7 +414,8 @@ void comp_main()
                 float4 _492 = heap_Buffer_float4(view_T5_80).Load(_173);
                 float _493 = _492.x;
                 uint _517 = min((base_T5_1c0 + 272u), 2147483584u) >> 2u;
-                float4 _530 = asfloat(uint4(heap_ByteAddressBuffer(view_T5_1c0).Load<uint>(_517 * 4 + 0), heap_ByteAddressBuffer(view_T5_1c0).Load<uint>((_517 + 1u) * 4 + 0), heap_ByteAddressBuffer(view_T5_1c0).Load<uint>((_517 + 2u) * 4 + 0), heap_ByteAddressBuffer(view_T5_1c0).Load<uint>((_517 + 3u) * 4 + 0)));
+                uint4 _vl2 = heap_ByteAddressBuffer(view_T5_1c0).Load4(((_517) << 2u));
+                float4 _530 = asfloat(uint4(_vl2.x, _vl2.y, _vl2.z, _vl2.w));
                 float _531 = _530.x;
                 precise float _535 = _530.y - _531;
                 float _538 = mad(_535, clamp(mad(_493, _530.z, _530.w), 0.0f, 1.0f), _531);
@@ -459,7 +461,7 @@ void comp_main()
             uint _658 = asuint(_657);
             uint slot_T4_380 = table_lists.Load<uint>(((_110 + 896u) >> 5u) << 2u);
             uint view_T4_380 = min(slot_T4_380, NULL_SLOT);
-            uint shift_T4_380 = view_shifts.Load<uint>((min((min(slot_T4_380, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0);
+            uint shift_T4_380 = view_shifts.Load<uint>(((min(slot_T4_380, 2097151u) << 2u) >> 2u) * 4 + 0);
             uint _661 = 1200u + shift_T4_380;
             uint _670 = 1204u + shift_T4_380;
             uint _679 = 1208u + shift_T4_380;
@@ -647,7 +649,7 @@ void comp_main()
                 bool _3591;
                 uint slot_T4_260 = table_lists.Load<uint>(((_110 + 608u) >> 5u) << 2u);
                 uint view_T4_260 = min(slot_T4_260, NULL_SLOT);
-                uint shift_T4_260 = view_shifts.Load<uint>((min((min(slot_T4_260, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0);
+                uint shift_T4_260 = view_shifts.Load<uint>(((min(slot_T4_260, 2097151u) << 2u) >> 2u) * 4 + 0);
                 if ((((3u >> _953) & 1u) != 0u) || ((((3u >> _975) & 1u) != 0u) || (((3u >> _997) & 1u) != 0u)))
                 {
                     _1362 = 0u;
@@ -2814,7 +2816,7 @@ void comp_main()
     }
     uint slot_T5_100 = table_lists.Load<uint>(((_78 + 256u) >> 5u) << 2u);
     uint view_T5_100 = min(slot_T5_100, NULL_SLOT);
-    uint shift_T5_100 = view_shifts.Load<uint>((min((min(slot_T5_100, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0);
+    uint shift_T5_100 = view_shifts.Load<uint>(((min(slot_T5_100, 2097151u) << 2u) >> 2u) * 4 + 0);
     uint _3108;
     uint _3105 = 0u;
     uint _3107 = 1u;
