@@ -116,15 +116,11 @@ impl Kept {
     }
 }
 
-/// The SMT proof of `candidate` against `reference` in both f32 denormal
-/// modes ([`super::smt::prove`]), each with `timeout_ms`.
+/// The SMT proof of `candidate` against `reference` in every f32 denormal
+/// behaviour (`smt::DENORMS`) ([`super::smt::prove`]), each with `timeout_ms`.
 #[cfg(feature = "decomp")]
-pub fn prove_kept(reference: &Kept, candidate: &Kept, timeout_ms: u64) -> [super::smt::Smt; 2] {
-    use super::smt::{Denorm, prove};
-    [
-        prove(&reference.0, &candidate.0, Denorm::Preserve, timeout_ms),
-        prove(&reference.0, &candidate.0, Denorm::FlushToZero, timeout_ms),
-    ]
+pub fn prove_kept(reference: &Kept, candidate: &Kept, timeout_ms: u64) -> Vec<super::smt::Smt> {
+    super::smt::DENORMS.iter().map(|&d| super::smt::prove(&reference.0, &candidate.0, d, timeout_ms)).collect()
 }
 
 /// [`differential`] of two kept modules.
@@ -256,10 +252,176 @@ impl Kept {
 /// re-checked here: the same code outside the regions, and each region's
 /// roots equal for all values of its leaves, in both f32 denormal modes.
 #[cfg(feature = "decomp")]
-pub fn prove_regions_kept(reference: &Kept, candidate: &Kept, regions: &[super::smt::Region], timeout_ms: u64) -> [super::smt::Smt; 2] {
-    use super::smt::{Denorm, prove_regions};
-    [
-        prove_regions(&reference.0, &candidate.0, regions, Denorm::Preserve, timeout_ms),
-        prove_regions(&reference.0, &candidate.0, regions, Denorm::FlushToZero, timeout_ms),
-    ]
+pub fn prove_regions_kept(reference: &Kept, candidate: &Kept, regions: &[super::smt::Region], timeout_ms: u64) -> Vec<super::smt::Smt> {
+    super::smt::DENORMS
+        .iter()
+        .map(|&d| super::smt::prove_regions(&reference.0, &candidate.0, regions, d, timeout_ms))
+        .collect()
+}
+
+/// Output signature ids whose values other pipelines must reproduce bit for
+/// bit: SV_Position (3), SV_ClipDistance (6), SV_CullDistance (7), SV_Depth
+/// and its bounded forms (17-19).
+fn invariant_outputs(m: &Module) -> Vec<u64> {
+    use super::MdDef;
+    let node = |k: super::Md| match &m.mds[k.0 as usize] {
+        MdDef::Node(xs) => Some(xs.clone()),
+        _ => None,
+    };
+    let int = |k: Option<super::Md>| match k.map(|k| &m.mds[k.0 as usize]) {
+        Some(MdDef::Value(_, v)) => m.int_value(*v).map(|x| x as u64),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for (name, nodes) in &m.named {
+        if name != "dx.entryPoints" {
+            continue;
+        }
+        for &entry in nodes {
+            let Some(entry) = node(entry) else { continue };
+            let Some(Some(sigs)) = entry.get(2) else { continue };
+            let Some(sigs) = node(*sigs) else { continue };
+            let Some(Some(outputs)) = sigs.get(1) else { continue };
+            for e in node(*outputs).unwrap_or_default().into_iter().flatten() {
+                let Some(e) = node(e) else { continue };
+                if let (Some(id), Some(kind)) = (int(e.first().copied().flatten()), int(e.get(3).copied().flatten()))
+                    && matches!(kind, 3 | 6 | 7 | 17..=19)
+                {
+                    out.push(id);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The code that makes the invariant outputs ([`invariant_outputs`]) and
+/// every branch condition, printed as a DAG with values named by what they
+/// are: two modules print the same text exactly when the driver is handed
+/// the same instructions, in the same order and with the same operands, for
+/// those values. Empty when the program writes none.
+pub(crate) fn invariant_slice(m: &Module) -> String {
+    use super::{Op, Term, V};
+    use std::collections::HashMap;
+    use std::fmt::Write as _;
+    let ids = invariant_outputs(m);
+    let store = |name: &str| {
+        name.starts_with("dx.op.storeOutput") || name.starts_with("dx.op.storeVertexOutput") || name.starts_with("dx.op.storePrimitiveOutput")
+    };
+    let mut roots: Vec<V> = Vec::new();
+    for (i, inst) in m.insts.iter().enumerate() {
+        if let Op::Call(f, args) = &inst.op
+            && store(&m.funcs[*f as usize].name)
+            && args.get(1).and_then(|&a| m.int_value(a)).is_some_and(|id| ids.contains(&(id as u64)))
+        {
+            roots.push(V::Inst(i as u32));
+        }
+    }
+    if roots.is_empty() {
+        return String::new();
+    }
+    for b in &m.blocks {
+        if let Some(Term::CondBr(c, ..)) = b.term {
+            roots.push(c);
+        }
+    }
+    let mut names: HashMap<u32, usize> = HashMap::new();
+    let mut out = String::new();
+    let mut stack: Vec<(V, bool)> = roots.iter().rev().map(|&v| (v, false)).collect();
+    let operands = |i: u32| -> Vec<V> {
+        match &m.insts[i as usize].op {
+            Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => vec![*a, *b],
+            Op::Cast(_, a) | Op::Extract(a, _) | Op::Load(a) => vec![*a],
+            Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => vec![*a, *b, *c],
+            Op::Call(_, xs) => xs.clone(),
+            Op::Phi(xs) => xs.iter().map(|(v, _)| *v).collect(),
+            Op::Gep(_, a, xs) => std::iter::once(*a).chain(xs.iter().copied()).collect(),
+        }
+    };
+    let mut onstack = std::collections::HashSet::new();
+    while let Some((v, ready)) = stack.pop() {
+        let V::Inst(i) = v else { continue };
+        if names.contains_key(&i) {
+            continue;
+        }
+        if !ready {
+            if !onstack.insert(i) {
+                continue; // a phi cycle: printed by reference below
+            }
+            stack.push((v, true));
+            for o in operands(i) {
+                if let V::Inst(k) = o
+                    && !names.contains_key(&k)
+                {
+                    stack.push((o, false));
+                }
+            }
+            continue;
+        }
+        let n = names.len();
+        names.insert(i, n);
+        let inst = &m.insts[i as usize];
+        let name_of = |o: V, out: &mut String| match o {
+            V::Inst(k) => match names.get(&k) {
+                Some(n) => {
+                    let _ = write!(out, "%{n}");
+                }
+                None => {
+                    let _ = write!(out, "%cycle");
+                }
+            },
+            V::Const(c) => {
+                let _ = write!(out, "{:?}", m.consts[c as usize].1);
+            }
+            V::Func(f) => out.push_str(&m.funcs[f as usize].name),
+            V::Global(g) => out.push_str(&m.globals[g as usize].name),
+        };
+        let _ = write!(out, "%{n} = ");
+        match &inst.op {
+            Op::Call(f, _) => {
+                let _ = write!(out, "call {}", m.funcs[*f as usize].name);
+            }
+            Op::Phi(xs) => {
+                out.push_str("phi");
+                for (_, b) in xs {
+                    let _ = write!(out, " b{b}");
+                }
+            }
+            other => {
+                let s = format!("{other:?}");
+                out.push_str(s.split('(').next().unwrap_or(""));
+                if let Op::Bin(o, ..) = other {
+                    let _ = write!(out, ".{o:?}");
+                }
+                if let Op::AtomicRmw(o, ..) = other {
+                    let _ = write!(out, ".{o:?}");
+                }
+                if let Op::Cmp(p, ..) = other {
+                    let _ = write!(out, ".{p}");
+                }
+                if let Op::Cast(c, _) = other {
+                    let _ = write!(out, ".{c:?}");
+                }
+                if let Op::Extract(_, k) = other {
+                    let _ = write!(out, ".{k}");
+                }
+            }
+        }
+        let _ = write!(out, " : {:?}", m.types[inst.ty.0 as usize]);
+        for o in operands(i) {
+            out.push(' ');
+            name_of(o, &mut out);
+        }
+        out.push('\n');
+    }
+    let _ = writeln!(out, "roots {}", roots.len());
+    out
+}
+
+#[cfg(feature = "decomp")]
+impl Kept {
+    /// [`invariant_slice`] of the kept module.
+    pub fn invariant_slice(&self) -> String {
+        invariant_slice(&self.0)
+    }
 }

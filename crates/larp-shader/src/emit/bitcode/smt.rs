@@ -54,8 +54,17 @@ pub const MAX_TERMS: usize = 60_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Denorm {
     Preserve,
+    /// Inputs and results flushed; a result is flushed when it is a denormal
+    /// after rounding.
     FlushToZero,
+    /// Inputs flushed; a result is flushed when its exact value is below the
+    /// least normal, before rounding (as RDNA2 does, HOME-2982): IEEE lets
+    /// either detect tininess, and DXIL says nothing.
+    FlushBeforeRounding,
 }
+
+/// Every f32 denormal behaviour the driver may pick; a proof must hold in each.
+pub const DENORMS: [Denorm; 3] = [Denorm::Preserve, Denorm::FlushToZero, Denorm::FlushBeforeRounding];
 
 /// The solver's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,7 +264,7 @@ impl Enc<'_> {
 
     /// The float `x` (bits) as the denormal mode reads it.
     fn den_bits(&self, x: &str, w: u32) -> String {
-        if w == 32 && self.den == Denorm::FlushToZero {
+        if w == 32 && self.den != Denorm::Preserve {
             format!("(ite (= ((_ extract 30 23) {x}) #x00) (concat ((_ extract 31 31) {x}) (_ bv0 31)) {x})")
         } else {
             x.to_string()
@@ -270,10 +279,19 @@ impl Enc<'_> {
     /// The bits of float `r` (an FP term): NaN as one value, then the denormal mode.
     fn bits_of(&mut self, r: String, w: u32) -> Result<String, String> {
         let (e, s) = fsort(w)?;
-        let rn = self.def_fp(r, e, s);
-        let b = self.fresh(&format!("(_ BitVec {w})"));
-        let _ = writeln!(self.out, "(assert (= ((_ to_fp {e} {s}) {b}) {rn}))");
+        let rn = self.def_fp(r.clone(), e, s);
+        // z3's `fp.to_ieee_bv`: one function of the value, so equal terms on the
+        // two sides stay syntactically equal; NaN is replaced just below
+        let b = format!("(fp.to_ieee_bv {rn})");
         let raw = format!("(ite (fp.isNaN {rn}) {} {b})", bv(canon_nan(w), w));
+        let rounded = ["(fp.add RNE ", "(fp.sub RNE ", "(fp.mul RNE "];
+        if w == 32 && self.den == Denorm::FlushBeforeRounding && rounded.iter().any(|p| r.starts_with(p)) {
+            let rtz = self.def_fp(r.replacen(" RNE ", " RTZ ", 1), e, s);
+            let tiny = format!("(and (not (fp.isZero {rtz})) (fp.lt (fp.abs {rtz}) ((_ to_fp 8 24) #x00800000)))");
+            let zero = format!("(concat ((_ extract 31 31) {b}) (_ bv0 31))");
+            let flushed = format!("(ite {tiny} {zero} {raw})");
+            return Ok(self.def(self.den_bits(&flushed, w), w));
+        }
         Ok(self.def(self.den_bits(&raw, w), w))
     }
 
@@ -715,7 +733,7 @@ fn eval(e: &mut Enc, i: u32, always_block: bool, discards: bool) -> Result<Val, 
             let t = match w {
                 32 => t.to_string(),
                 w if w < 32 => format!("((_ zero_extend {}) {t})", 32 - w),
-                w => format!("((_ extract 31 0) {t})"),
+                _ => format!("((_ extract 31 0) {t})"),
             };
             if w > 32 {
                 return Err("gep index wider than 32 bits".into());
@@ -804,7 +822,7 @@ pub(crate) fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, Strin
             return Err(format!("{tag} stores to memory"));
         }
     }
-    let mut out = String::from("(set-logic ALL)\n");
+    let mut out = String::from("(set-logic QF_FPBV)\n");
     let mut ufs = HashMap::new();
     let mut fresh = 0;
     let mut undefs = Vec::new();
@@ -897,6 +915,10 @@ pub(crate) fn prove(r: &Module, x: &Module, den: Denorm, timeout_ms: u64) -> Smt
 /// Runs one SMT-LIB 2 query; `unsat` is [`Smt::Equal`].
 pub fn solve(q: &str, timeout_ms: u64) -> Smt {
     use std::io::Write;
+    if let Ok(dir) = std::env::var("LARP_SMT_DUMP") {
+        let n = q.len() as u64 ^ q.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b)));
+        let _ = std::fs::write(format!("{dir}/{n:016x}.smt2"), q);
+    }
     let prog = std::env::var("LARP_SMT").unwrap_or_else(|_| "z3".into());
     let child = std::process::Command::new(&prog)
         .args(["-in", "-smt2", &format!("-t:{timeout_ms}")])
@@ -1103,7 +1125,7 @@ pub(crate) fn region_query(r: &Module, x: &Module, regions: &[Region], den: Deno
             }
         }
     }
-    let mut out = String::from("(set-logic ALL)\n");
+    let mut out = String::from("(set-logic QF_FPBV)\n");
     let mut ufs = HashMap::new();
     let mut fresh = 0;
     let mut undefs = Vec::new();

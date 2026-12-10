@@ -7,9 +7,14 @@
 //!    byte-equal, and the DXIL part's program version too; the module's
 //!    interface (named metadata: entry point, signatures, resources, flags;
 //!    globals) is equal as text.
+//! 1b. **Invariant slice (DESIGN.md 4.1):** the code that makes SV_Position,
+//!    clip/cull distances and depth outputs, and every branch condition, is
+//!    instruction-identical to the reference's (same ops, order, operands),
+//!    so pipelines that share those values with this one keep matching it
+//!    bit for bit whatever the driver does with them.
 //! 2. **Translation validation (B.3, whole module):** the SMT query of
-//!    `larp_shader::emit::bitcode::smt` is `unsat` in both f32 denormal
-//!    modes: for every input the candidate makes the reference's effects,
+//!    `larp_shader::emit::bitcode::smt` is `unsat` in all three f32 denormal
+//!    behaviours (kept, flushed after rounding, flushed before rounding): for every input the candidate makes the reference's effects,
 //!    in order, with equal arguments. It checks the final modules, so it
 //!    trusts no rewrite rule, fact or certificate: a rule that is wrong
 //!    for this shader shows up here as a counterexample.
@@ -38,7 +43,7 @@ use larp_shader::emit::bitcode::smt::Smt;
 /// What the checker decided for one shader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// Interface equal, SMT-equal in both denormal modes, runs agree.
+    /// Interface equal, SMT-equal in every denormal behaviour, runs agree.
     Proven,
     /// Interface equal and runs agree, but not proven: why not, per layer.
     Tested { unproven: Vec<String> },
@@ -175,17 +180,24 @@ pub fn validate(e: &Evidence<'_>, policy: &Policy) -> Report {
         report.verdict = Verdict::Failed(format!("interface: {why}"));
         return report;
     }
+    // Cross-pipeline invariance (DESIGN.md 4.1): positions, clip/cull
+    // distances and depth must reach the driver as the very instructions the
+    // reference hands it, so every other pipeline sharing them still matches.
+    if e.reference_module.invariant_slice() != e.candidate_module.invariant_slice() {
+        report.verdict = Verdict::Failed("invariant slice (position/depth/clip/cull) not instruction-identical".into());
+        return report;
+    }
     let t = Instant::now();
-    report.smt = prove_kept(e.reference_module, e.candidate_module, policy.smt_ms).to_vec();
+    report.smt = prove_kept(e.reference_module, e.candidate_module, policy.smt_ms);
     if !e.regions.is_empty() && report.smt.iter().any(|s| matches!(s, Smt::Unsupported(_) | Smt::Unknown(_))) {
         // the certificate stands in for the whole-module query, re-checked here
         let by_regions = prove_regions_kept(e.reference_module, e.candidate_module, e.regions, policy.smt_ms);
         if by_regions.iter().all(|s| *s == Smt::Equal) || by_regions.iter().any(|s| matches!(s, Smt::Differ(_))) {
-            report.smt = by_regions.to_vec();
+            report.smt = by_regions;
         } else {
-            report.smt.extend(by_regions.iter().map(|s| match s {
+            report.smt.extend(by_regions.into_iter().map(|s| match s {
                 Smt::Unsupported(w) => Smt::Unsupported(format!("regions: {w}")),
-                other => other.clone(),
+                other => other,
             }));
         }
     }

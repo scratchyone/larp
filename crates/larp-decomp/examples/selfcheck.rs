@@ -56,7 +56,7 @@ fn main() {
     let t0 = std::time::Instant::now();
     std::thread::scope(|s| {
         for _ in 0..threads {
-            s.spawn(|| {
+            std::thread::Builder::new().stack_size(512 << 20).spawn_scoped(s, || {
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&i) = idx.get(k) else { break };
@@ -83,9 +83,12 @@ fn main() {
                         )
                     });
                     let row = r.unwrap_or_else(|_| format!("{i},,panic,,,,,,"));
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{}.part", a[2])) {
+                        let _ = writeln!(f, "{row}");
+                    }
                     rows.lock().unwrap().push((i, row));
                 }
-            });
+            }).unwrap();
         }
     });
     let mut rows = rows.into_inner().unwrap();

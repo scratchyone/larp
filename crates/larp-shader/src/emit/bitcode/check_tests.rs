@@ -70,7 +70,7 @@ fn straight(body: impl Fn(&mut Kit, usize, V, V, V) -> V) -> Module {
 }
 
 fn both(r: &Module, x: &Module) -> Vec<Smt> {
-    [Denorm::Preserve, Denorm::FlushToZero].into_iter().map(|d| prove(r, x, d, 20_000)).collect()
+    super::smt::DENORMS.into_iter().map(|d| prove(r, x, d, 20_000)).collect()
 }
 
 fn have_solver() -> bool {
@@ -331,7 +331,7 @@ fn regions_inside_loops_are_proven_by_certificate() {
     assert!(matches!(prove(&r, &c, Denorm::Preserve, 5000), Smt::Unsupported(_)));
     let leaf = inst(V::Inst(0));
     let region = Region { roots: vec![(rr, cr)], leaves: vec![(leaf, leaf)] };
-    for d in [Denorm::Preserve, Denorm::FlushToZero] {
+    for d in super::smt::DENORMS {
         assert_eq!(prove_regions(&r, &c, std::slice::from_ref(&region), d, 20_000), Smt::Equal);
     }
     // a wrong rewrite in the same place is refuted
@@ -389,4 +389,66 @@ fn constant_tables_are_read_by_index() {
         table(k, b, i, [1.0, 2.0, 4.0, 16.0])
     });
     refuted(&r, &wrong);
+}
+
+#[test]
+fn flushing_before_and_after_rounding_are_both_covered() {
+    // x*y against fma-free x*y with the operands swapped: equal in every mode
+    let r = straight(|k, b, x, y, _| fmul(k, b, x, y));
+    let c = straight(|k, b, x, y, _| fmul(k, b, y, x));
+    proven(&r, &c);
+    // (x*y)*1 is x*y after rounding but not when a flush sees the exact
+    // product first: a product just below the least normal that rounds up
+    let c2 = straight(|k, b, x, y, _| {
+        let p = fmul(k, b, x, y);
+        let half = k.m.f32(0.5f32.to_bits());
+        let two = k.m.f32(2f32.to_bits());
+        let q = fmul(k, b, p, two);
+        fmul(k, b, q, half)
+    });
+    if have_solver() {
+        let got = super::smt::DENORMS.map(|d| prove(&r, &c2, d, 20_000));
+        assert!(got.iter().any(|s| matches!(s, Smt::Differ(_))), "{got:?}");
+    }
+}
+
+/// `m` with an entry point whose output 0 is `kind` (3 SV_Position, 0 arbitrary).
+fn with_output_kind(mut m: Module, kind: u8) -> Module {
+    let id = m.i32(0);
+    let id = m.md_value(id);
+    let name = m.md_str("OUT");
+    let k8 = m.i8(9);
+    let comp = m.md_value(k8);
+    let kc = m.i8(kind);
+    let kind = m.md_value(kc);
+    let e = m.md_node(vec![Some(id), Some(name), Some(comp), Some(kind)]);
+    let outs = m.md_node(vec![Some(e)]);
+    let sigs = m.md_node(vec![None, Some(outs), None]);
+    let main = m.md_str("main");
+    let entry = m.md_node(vec![None, Some(main), Some(sigs), None, None]);
+    m.named_md("dx.entryPoints", vec![entry]);
+    m
+}
+
+#[test]
+fn invariant_outputs_must_keep_the_reference_instructions() {
+    use super::check_bridge::invariant_slice;
+    let r = straight(|k, b, x, y, _| {
+        let two = k.m.f32(2f32.to_bits());
+        let p = fmul(k, b, x, two);
+        k.m.bin(b, Bin::Add, p, y)
+    });
+    let c = straight(|k, b, x, y, _| {
+        let p = k.m.bin(b, Bin::Add, x, x);
+        k.m.bin(b, Bin::Add, p, y)
+    });
+    // value-equal (x*2 is x+x) ...
+    proven(&r, &c);
+    // ... but as a position it is other instructions: not allowed
+    let (rp, cp) = (with_output_kind(r.clone(), 3), with_output_kind(c.clone(), 3));
+    assert_ne!(invariant_slice(&rp), invariant_slice(&cp));
+    assert_eq!(invariant_slice(&rp), invariant_slice(&with_output_kind(r.clone(), 3)));
+    assert!(!invariant_slice(&rp).is_empty());
+    // as an arbitrary interpolant it is free to change
+    assert_eq!(invariant_slice(&with_output_kind(r, 0)), invariant_slice(&with_output_kind(c, 0)));
 }
