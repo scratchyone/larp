@@ -65,7 +65,12 @@ def ring_body(f, n):
     for i in range(n):
         k = i % 8
         args = [f"x{(k + j) % 8}" for j in range(f.arity)]
-        lines.append(f"    x{k} = {call(f, args)};")
+        if f.arity == 1:
+            # One-operand forms are often idempotent (abs, saturate): mix in the
+            # neighbour so the chain can't fold; at_id measures the xor alone.
+            lines.append(f"    x{k} = {call(f, args)} ^ x{(k + 1) % 8};")
+        else:
+            lines.append(f"    x{k} = {call(f, args)};")
     return "\n".join(lines)
 
 

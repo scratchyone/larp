@@ -213,6 +213,7 @@ add("c_mad", 3, "return U(mad(A, B, C));", G, note="dx.op.FMad (driver may fuse)
 # ---------------------------------------------------------------- atoms (cost per op)
 A = None
 for nm, ar, body, inp, note in [
+    ("at_id", 1, "return a;", "u", "identity: arity-1 ring baseline (the xor that mixes one-operand rings)"),
     ("at_fadd", 2, "return U(A + B);", "f", "fadd"),
     ("at_fmul", 2, "return U(A * B);", "f", "fmul"),
     ("at_fmuladd", 3, "return U(A * B + C);", "f", "fmul + fadd, no flags (fusion?)"),
