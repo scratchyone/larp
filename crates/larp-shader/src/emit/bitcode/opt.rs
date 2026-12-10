@@ -8508,15 +8508,31 @@ impl Module {
     fn legacy_mul_const_fmad(&mut self) -> bool {
         let Some(f32t) = self.ty_f32 else { return false };
         let big = |m: &Self, v: V| m.float_k(v).is_some_and(|k| k.is_normal() && k.abs() >= 1.0);
+        // `-x == 0` and `|x| == 0` test `x == 0`: a sign never changes whether a value is
+        // zero, flushed or not.
+        let unsigned = |m: &Self, v: V| -> V {
+            let V::Inst(ni) = v else { return v };
+            match &m.insts[ni as usize].op {
+                Op::Bin(Bin::Sub, z, x) if m.float_bits_k(*z) == Some(0x8000_0000) => *x,
+                Op::Call(f, args)
+                    if m.funcs[*f as usize].name == "dx.op.unary.f32"
+                        && args.len() == 2
+                        && m.int_k(args[0]) == Some((32, 6)) =>
+                {
+                    args[1]
+                }
+                _ => v,
+            }
+        };
         let zero_of = |m: &Self, v: V| -> Option<V> {
             let V::Inst(ci) = v else { return None };
             let Op::Cmp(pred::OEQ, x, y) = m.insts[ci as usize].op else {
                 return None;
             };
             if m.float_k(y) == Some(0.0) {
-                Some(x)
+                Some(unsigned(m, x))
             } else if m.float_k(x) == Some(0.0) {
-                Some(y)
+                Some(unsigned(m, y))
             } else {
                 None
             }
@@ -8540,6 +8556,7 @@ impl Module {
                 } else {
                     continue;
                 };
+                let (x, k) = (unsigned(self, x), unsigned(self, k));
                 let guards_x = match zero_of(self, cond) {
                     Some(t) => t == x,
                     None => match cond {
@@ -12613,6 +12630,30 @@ mod finite_mul_tests {
         for k in [1.0f32, -1.0, 2.0, -4.0, 1.5, 3.0e38, -f32::MAX] {
             assert_eq!(kfma_case(k, true), (0, 1), "k = {k}");
         }
+    }
+
+    #[test]
+    fn kfma_sees_the_zero_test_through_fneg_and_fabs() {
+        let was = crate::emit::lower::set_test_legacy_mul_kfma(Some(true));
+        for abs in [false, true] {
+            let (mut m, b, f32t, i32t) = mk_module();
+            let x = emit_unknown_f32(&mut m, b, f32t, "u0");
+            let t = if abs {
+                emit_unary_f32(&mut m, b, f32t, i32t, 6, x)
+            } else {
+                let nz = m.f32(0x8000_0000);
+                m.bin(b, Bin::Sub, nz, x)
+            };
+            let kv = m.f32((-20.0f32).to_bits());
+            let mul = m.bin(b, Bin::Mul, kv, x);
+            let zero = m.f32(0);
+            let z = m.cmp(b, pred::OEQ, t, zero);
+            let res = m.select(b, z, zero, mul);
+            emit_sink(&mut m, b, f32t, res);
+            m.optimise(DEAD | FOLD | FINITE_MUL);
+            assert_eq!((count_selects(&m), count_fmads(&m)), (0, 1), "abs = {abs}");
+        }
+        crate::emit::lower::set_test_legacy_mul_kfma(was);
     }
 
     #[test]
