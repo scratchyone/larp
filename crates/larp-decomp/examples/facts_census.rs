@@ -79,7 +79,7 @@ fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>, Vec<String>), String> {
             .then(|| Fact::F(FFact { nan: false, lo: -1e6, hi: 1e6, nzero: true, pzero: true, mag: 0.0 }))
     };
     let table2 = facts::solve_with(&dag, &s2);
-    let rws2 = idiom::find(&dag, &table2);
+    let rws2 = idiom::find_once(&dag, &table2);
     // S1: only uniform opaque floats (cbuffer constants, user data: checkable once per
     // draw on the CPU, or once per wave) assumed finite.
     let s1 = |n: NodeId| -> Option<Fact> {
@@ -103,8 +103,8 @@ fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>, Vec<String>), String> {
             .then(|| Fact::F(FFact { nan: false, lo: f64::from(f32::MIN_POSITIVE), hi: f64::from(f32::MAX), nzero: false, pzero: false, mag: f64::from(f32::MIN_POSITIVE) }))
     };
     let table3 = facts::solve_with(&dag, &s3);
-    let rws3 = idiom::find(&dag, &table3);
-    let rws1 = idiom::find(&dag, &table1);
+    let rws3 = idiom::find_once(&dag, &table3);
+    let rws1 = idiom::find_once(&dag, &table1);
     let count = |rs: &[idiom::Rewrite], r: idiom::RuleId| rs.iter().filter(|x| x.rule == r).count() as u64;
     let is_op = |f: &dyn Fn(&Op) -> bool| dag.nodes.iter().filter(|n| matches!(&n.op, NodeOp::Ir(op) if f(op))).count() as u64;
     let lm_occ = is_op(&|o| matches!(o, Op::MulLegacy | Op::MadLegacy { .. }));
