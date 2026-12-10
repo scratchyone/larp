@@ -150,6 +150,8 @@ static std::vector<Draw> makeDraws(UINT meshlets, bool tiny) {
   return d;
 }
 
+static bool g_zTest = false;
+static void zt(D3D12_DEPTH_STENCIL_DESC& d) { if (g_zTest) { d.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL; d.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO; } }
 static ID3D12PipelineState* makeMeshPso(const Blob* ms, const Blob* ps) {
   struct { CD3DX12_PIPELINE_STATE_STREAM_ROOT_SIGNATURE rs; CD3DX12_PIPELINE_STATE_STREAM_MS ms; CD3DX12_PIPELINE_STATE_STREAM_PS ps;
            CD3DX12_PIPELINE_STATE_STREAM_RENDER_TARGET_FORMATS rtf; CD3DX12_PIPELINE_STATE_STREAM_DEPTH_STENCIL_FORMAT dsf;
@@ -158,7 +160,7 @@ static ID3D12PipelineState* makeMeshPso(const Blob* ms, const Blob* ps) {
   D3D12_RT_FORMAT_ARRAY f{}; f.NumRenderTargets = 1; f.RTFormats[0] = DXGI_FORMAT_R32_UINT; s.rtf = f;
   s.dsf = DXGI_FORMAT_D32_FLOAT;
   CD3DX12_RASTERIZER_DESC rd(D3D12_DEFAULT); rd.CullMode = D3D12_CULL_MODE_NONE; s.rast = rd;
-  CD3DX12_DEPTH_STENCIL_DESC dd(D3D12_DEFAULT); s.dss = dd;
+  CD3DX12_DEPTH_STENCIL_DESC dd(D3D12_DEFAULT); zt(dd); s.dss = dd;
   D3D12_PIPELINE_STATE_STREAM_DESC sd{ sizeof(s), &s };
   ID3D12PipelineState* p; CK(dev->CreatePipelineState(&sd, IID_PPV_ARGS(&p))); return p;
 }
@@ -167,14 +169,14 @@ static ID3D12PipelineState* makeVsPso(const Blob* vs, const Blob* ps) {
   d.VS = { vs->data, vs->size }; d.PS = { ps->data, ps->size };
   d.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT); d.SampleMask = ~0u;
   d.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT); d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-  d.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+  d.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT); zt(d.DepthStencilState);
   d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; d.NumRenderTargets = 1; d.RTVFormats[0] = DXGI_FORMAT_R32_UINT;
   d.DSVFormat = DXGI_FORMAT_D32_FLOAT; d.SampleDesc.Count = 1;
   ID3D12PipelineState* p; CK(dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p))); return p;
 }
 static ID3D12PipelineState* csPso;
 
-enum Kind { MS, VS_SPLIT_NAIVE, VS_SPLIT_HOIST, VS_PREBUILT };
+enum Kind { MS, VS_SPLIT_NAIVE, VS_SPLIT_HOIST, VS_PREBUILT, VS_SPLIT_SINGLE };
 struct Variant { std::string name; Kind kind; int L; ID3D12PipelineState* pso[2]; int hashGroup; };
 
 static UINT32 fbits(float f) { UINT32 u; memcpy(&u, &f, 4); return u; }
@@ -187,18 +189,18 @@ static void setRoot(ID3D12GraphicsCommandList6* l, bool compute, UINT first) {
 enum Mode { CLEAN, PERDRAW, STATS };
 static const UINT MAX_TS = 65536;
 
-static UINT record(ID3D12GraphicsCommandList6* l, const Variant& v, const Geometry& g, const std::vector<Draw>& draws, Mode mode) {
+static UINT record(ID3D12GraphicsCommandList6* l, const Variant& v, const Geometry& g, const std::vector<Draw>& draws, Mode mode, bool keepDepth = false) {
   const Layout& lay = (v.L == 64) ? g.l64 : g.l128;
   auto rtv = cpuStart(rtvHeap); auto dsv = cpuStart(dsvHeap);
   UINT clr[4] = { 0, 0, 0, 0 }; l->ClearRenderTargetView(rtv, (float*)clr, 0, nullptr);
-  l->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+  if (!keepDepth) l->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
   l->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
   D3D12_VIEWPORT vp{ 0, 0, (float)W_RT, (float)H_RT, 0, 1 }; D3D12_RECT sc{ 0, 0, (LONG)W_RT, (LONG)H_RT };
   l->RSSetViewports(1, &vp); l->RSSetScissorRects(1, &sc);
   l->SetGraphicsRootSignature(rsGfx);
   l->SetGraphicsRootShaderResourceView(1, lay.hdr->GetGPUVirtualAddress());
   l->SetGraphicsRootShaderResourceView(2, lay.prim->GetGPUVirtualAddress());
-  bool split = v.kind == VS_SPLIT_NAIVE || v.kind == VS_SPLIT_HOIST;
+  bool split = v.kind == VS_SPLIT_NAIVE || v.kind == VS_SPLIT_HOIST || v.kind == VS_SPLIT_SINGLE;
   if (split) {
     l->SetComputeRootSignature(rsCmp);
     l->SetComputeRootShaderResourceView(1, lay.hdr->GetGPUVirtualAddress());
@@ -217,6 +219,11 @@ static UINT record(ID3D12GraphicsCommandList6* l, const Variant& v, const Geomet
   l->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, ts++);
   auto toUav = CD3DX12_RESOURCE_BARRIER::Transition(ibSplit, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   auto toIb = CD3DX12_RESOURCE_BARRIER::Transition(ibSplit, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+  if (v.kind == VS_SPLIT_SINGLE) {
+    UINT tot = 0; for (auto& d : draws) tot += d.count;
+    l->ResourceBarrier(1, &toUav); l->SetPipelineState(csPso); setRoot(l, true, draws.front().first); l->Dispatch(tot, 1, 1);
+    l->ResourceBarrier(1, &toIb);
+  }
   if (v.kind == VS_SPLIT_HOIST) {
     l->ResourceBarrier(1, &toUav); l->SetPipelineState(csPso);
     for (auto& d : draws) { setRoot(l, true, d.first); l->Dispatch(d.count, 1, 1); }
@@ -271,6 +278,36 @@ static void hashTargets(uint64_t& hr, uint64_t& hd) {
   rbDs->Unmap(0, nullptr);
 }
 
+static void zfight(const Geometry& g, FILE* zf) {
+  const char* modes[] = { "madheavy", "gisheavy", "madlight", "gislight" }; const int ks[] = { 16, 60 };
+  const char* kinds[] = { "ms128", "ms64", "vs" };
+  auto draws = makeDraws(g.l128.meshlets, false);
+  for (int K : ks) for (const char* m : modes) {
+    Variant w[3], t[3];
+    char pn[64]; snprintf(pn, sizeof pn, "zf_psmark_k%d", K); const Blob* ps = findBlob(pn);
+    for (int k = 0; k < 3; k++) {
+      char nm[64]; snprintf(nm, sizeof nm, "zf_%s_%s_k%d", kinds[k], m, K); const Blob* b = findBlob(nm);
+      if (!b || !ps) { fprintf(stderr, "missing %s\n", nm); exit(2); }
+      bool mesh = k < 2; Kind kd = mesh ? MS : VS_PREBUILT; int L = k == 1 ? 64 : 128;
+      g_zTest = false; ID3D12PipelineState* pw = mesh ? makeMeshPso(b, ps) : makeVsPso(b, ps);
+      g_zTest = true; ID3D12PipelineState* pt = mesh ? makeMeshPso(b, ps) : makeVsPso(b, ps); g_zTest = false;
+      w[k] = { kinds[k], kd, L, { pw, pw }, 0 }; t[k] = { kinds[k], kd, L, { pt, pt }, 0 };
+    }
+    for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) {
+      CK(alloc->Reset()); auto l = newList();
+      record(l, w[a], g, draws, CLEAN); record(l, t[b], g, draws, CLEAN, true);
+      CK(l->Close()); runList(l); l->Release();
+      uint64_t hr, hd; hashTargets(hr, hd);
+      long long fails = (long long)g_dcov - (long long)g_cov;
+      fprintf(zf, "%d,%s,%s,%s,%llu,%llu,%lld,%016llx\n", K, m, kinds[a], kinds[b], (unsigned long long)g_dcov, (unsigned long long)g_cov, fails, (unsigned long long)hd);
+      printf("  zfight K=%2d %-9s depth by %-5s then EQUAL by %-5s: covered %llu passed %llu FAIL %lld  depth %016llx\n", K, m, kinds[a], kinds[b],
+             (unsigned long long)g_dcov, (unsigned long long)g_cov, fails, (unsigned long long)hd);
+    }
+    fflush(zf); fflush(stdout);
+    for (int k = 0; k < 3; k++) { w[k].pso[0]->Release(); t[k].pso[0]->Release(); }
+  }
+}
+
 static bool larpRunning() {
   HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); PROCESSENTRY32W e{ sizeof(e) }; bool found = false;
   if (Process32FirstW(s, &e)) do { if (_wcsicmp(e.szExeFile, L"larp.exe") == 0) found = true; } while (Process32NextW(s, &e));
@@ -280,9 +317,10 @@ static bool larpRunning() {
 static double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0 : v[v.size() / 2]; }
 
 int main(int argc, char** argv) {
-  int reps = 11, warm = 2, pdReps = 3; bool quick = false, debug = false;
+  int reps = 11, warm = 2, pdReps = 3; bool quick = false, debug = false, zonly = false;
   for (int i = 1; i < argc; i++) { if (!strcmp(argv[i], "--quick")) quick = true; if (!strcmp(argv[i], "--reps") && i + 1 < argc) reps = atoi(argv[++i]);
     if (!strcmp(argv[i], "--debug")) debug = true;
+    if (!strcmp(argv[i], "--zfight")) zonly = true;
     if (!strcmp(argv[i], "--small")) { W_RT = 480; H_RT = 270; GRID_ROWS = 20; QUADS_X = 228; }
     if (!strcmp(argv[i], "--k") && i + 1 < argc) onlyK = atoi(argv[++i]);
     if (!strcmp(argv[i], "--w") && i + 1 < argc) onlyW = argv[++i]; }
@@ -353,6 +391,9 @@ int main(int argc, char** argv) {
     l->ResourceBarrier(1, &b); CK(l->Close()); runList(l); l->Release(); }
   for (auto& g : geos) printf("geometry %s: %u meshlets(128) %u meshlets(64) %u tris, %u verts/meshlet\n", g.name, g.l128.meshlets, g.l64.meshlets, g.totalPrims, 2 * (g.q128 + 1));
 
+  { FILE* zf = fopen("zfight.csv", "w"); fprintf(zf, "K,alu,depth_writer,equal_tester,covered_px,passed_px,fail_px,depth_hash\n");
+    printf("z-fight test (geometry full, 8 draws, PS writes 1 on EQUAL pass):\n"); zfight(geos[0], zf); fclose(zf); }
+  if (zonly) { printf("done in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()); return 0; }
   FILE* csv = fopen("msbench.csv", "w");
   fprintf(csv, "K,W,fill,draws,ndraws,variant,status,median_ms,min_ms,max_ms,perdraw_pass_ms,perdraw_sum_ms,inflation,vs_inv,ms_inv,ps_inv,c_prims,ia_prims,cs_inv,rt_hash,ds_hash,hash_group,match_ref,rt_covered_px,depth_covered_px\n");
 
@@ -378,7 +419,8 @@ int main(int argc, char** argv) {
     add("ms128_trimK2", MS, 128, true, "ms128_f32", K2, "ps_f32", 1);
     add("ms64", MS, 64, true, "ms64_f32", K, "ps_f32", 0);
     add("vs_split_naive", VS_SPLIT_NAIVE, 128, false, "vs_f32", K, "ps_f32", 0);
-    for (auto& v : vars) if (v.name == "vs_split_naive") { Variant h = v; h.name = "vs_split_hoist"; h.kind = VS_SPLIT_HOIST; vars.push_back(h); break; }
+    { std::vector<Variant> extra; for (auto& v : vars) if (v.name == "vs_split_naive") { Variant h = v; h.name = "vs_split_hoist"; h.kind = VS_SPLIT_HOIST; extra.push_back(h); h.name = "vs_split_single"; h.kind = VS_SPLIT_SINGLE; extra.push_back(h); }
+      for (auto& e : extra) vars.push_back(e); }
     add("vs_prebuilt", VS_PREBUILT, 128, false, "vs_f32", K, "ps_f32", 0);
     add("vs_prebuilt_trimK2", VS_PREBUILT, 128, false, "vs_f32", K2, "ps_f32", 1);
     double psoMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
@@ -437,7 +479,7 @@ int main(int argc, char** argv) {
       waitIdle();
       for (size_t i = 0; i < nv; i++) { clean[i]->Release(); pd[i]->Release(); st[i]->Release(); al[i]->Release(); }
     }
-    for (auto& v : vars) if (v.name != "vs_split_hoist") { v.pso[0]->Release(); v.pso[1]->Release(); }
+    for (auto& v : vars) if (v.kind != VS_SPLIT_HOIST && v.kind != VS_SPLIT_SINGLE) { v.pso[0]->Release(); v.pso[1]->Release(); }
   }
   fclose(csv);
   printf("done in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());

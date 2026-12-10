@@ -17,4 +17,6 @@ Measures pass GPU time (timestamps around the pass, median of 11 after 2 warm-up
 after every draw (profiler inflation), pipeline statistics, and FNV hashes + coverage of RT and depth, compared with
 `vs_prebuilt` (same output set). Writes msbench.csv. Refuses to run while larp.exe is running.
 
-Flags: `--quick`, `--reps N`, `--k K`, `--w light|heavy`, `--small` (480×270, for Wine/lavapipe smoke tests), `--debug`.
+Also runs a z-fight test first (zfight.csv): depth written by ms128/ms64/VS, then the same geometry drawn with depth EQUAL and no depth write by each of the three; passed pixels must equal covered pixels. Position math depends on an 8-chain ALU, emitted as mad() (dx.op.FMad) or as a*b+c (fmul+fadd, -Gis), heavy (80 rounds) and light (4).
+
+Flags: `--quick`, `--reps N`, `--k K`, `--w light|heavy`, `--small` (480×270, for Wine/lavapipe smoke tests), `--debug`, `--zfight` (z-fight test only).

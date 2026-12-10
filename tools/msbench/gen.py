@@ -120,12 +120,14 @@ void main(uint lane : SV_GroupThreadID, uint gid : SV_GroupID) {
 }
 """
 
-def compile(name, src, profile, f16=False):
+def compile(name, src, profile, f16=False, gis=False):
     hp = os.path.join(OUT, name + ".hlsl"); op = os.path.join(OUT, name + ".dxil")
     open(hp, "w").write(src)
     args = [DXC, "-T", profile, "-E", "main", "-O3", "-HV", "2021", hp, "-Fo", op]
     if f16:
         args.append("-enable-16bit-types")
+    if gis:
+        args.append("-Gis")
     r = subprocess.run(args, capture_output=True, text=True,
                        env=dict(os.environ, LD_LIBRARY_PATH=os.path.join(HERE, "dxc/lib")))
     if r.returncode != 0:
@@ -139,6 +141,45 @@ def count_ops(op):
                        env=dict(os.environ, LD_LIBRARY_PATH=os.path.join(HERE, "dxc/lib")))
     body = r.stdout.split("define void @main()", 1)[-1]
     return sum(1 for l in body.splitlines() if re.match(r"\s+(%\S+ = )?(call|f|add|mul|sub|and|or|lshr|shl|icmp|select|zext|trunc|sitofp|uitofp|fptrunc|fpext|extractvalue|xor)", l))
+
+ZF_MODES = {"madheavy": ("mad", 80), "gisheavy": ("gis", 80), "madlight": ("mad", 4), "gislight": ("gis", 4)}
+ZF_KS = [16, 60]
+
+def vertex_fn_pos(k, op, w):
+    """Position depends on the ALU chain. op=mad: mad() -> dx.op.FMad; op=gis: a*b+c as fmul+fadd (compiled with -Gis)."""
+    def OP(a, b, c):
+        return f"mad(({a}), {b}, {c})" if op == "mad" else f"(({a}) * {b} + {c})"
+    C = [0.1031, 0.1137, 0.1279, 0.1423, 0.1571, 0.1723, 0.1877, 0.2039]
+    D = [0.0731, 0.0829, 0.0917, 0.1013, 0.1103, 0.1201, 0.1307, 0.1409]
+    s = "VOut vtx(uint gx, uint gy) {\n  VOut o;\n  float fx = (float)gx, fy = (float)gy;\n"
+    for i in range(8):
+        s += f"  float s{i} = frac({OP('fx', C[i], f'fy * {D[i]}')});\n"
+    for r in range(w):
+        for i in range(8):
+            a = 1.0 + 0.0137 * ((r * 8 + i) % 29)
+            b = 0.25 + 0.0113 * ((r * 5 + i) % 31)
+            s += f"  s{i} = frac({OP(f's{i}', f'{a:.4f}', f's{(i+1)%8} * {b:.4f}')});\n"
+    s += f"  float px = {OP('s0 - 0.5', '0.3', 'fx')}, py = {OP('s1 - 0.5', '0.3', 'fy')};\n"
+    s += f"  o.pos = float4({OP('px', 'g_sx', '-1.0')}, {OP('py', '-g_sy', '1.0')}, {OP('s2', '0.5', '0.25')}, 1.0);\n"
+    vals = [f"frac({OP(f's{j%8}', f'{0.618*(j+1):.4f}', f's{(j*3+1)%8}')})" for j in range(k)]
+    idx = 0
+    for i, n in enumerate(rows(k)):
+        comps = ", ".join(vals[idx:idx+n]); idx += n
+        s += f"  o.a{i} = {vtype(n, False)}({comps});\n" if n > 1 else f"  o.a{i} = {comps};\n"
+    return s + "  return o;\n}\n"
+
+def zf_ms(k, op, w, L):
+    src = ms_src(k, 0, 0, False, L)
+    a = src.index("VOut vtx("); b = src.index("[outputtopology")
+    return src[:a] + vertex_fn_pos(k, op, w) + "\n" + src[b:]
+
+def zf_vs(k, op, w):
+    src = vs_src(k, 0, 0)
+    a = src.index("VOut vtx("); b = src.index("VOut main(")
+    return src[:a] + vertex_fn_pos(k, op, w) + "\n" + src[b:]
+
+def ps_mark(k):
+    return out_struct(k, False) + "uint main(VOut i) : SV_Target { return 1u; }\n"
 
 def main():
     blobs = []  # (name, path)
@@ -164,6 +205,16 @@ def main():
                 add(f"ms64_f32_k{k}_{wn}_{tw}", ms_src(k, w, t, False, 64), "ms_6_5")
                 add(f"vs_f32_k{k}_{wn}_{tw}", vs_src(k, w, t), "vs_6_5")
                 add(f"vs_f32_k{k2}_{wn}_{tw}", vs_src(k2, w, t), "vs_6_5")
+    for k in ZF_KS:
+        add(f"zf_psmark_k{k}", ps_mark(k), "ps_6_5")
+        for mn, (op, w) in ZF_MODES.items():
+            gis = True
+            for nm, src, prof in ((f"zf_ms128_{mn}_k{k}", zf_ms(k, op, w, 128), "ms_6_5"),
+                                  (f"zf_ms64_{mn}_k{k}", zf_ms(k, op, w, 64), "ms_6_5"),
+                                  (f"zf_vs_{mn}_k{k}", zf_vs(k, op, w), "vs_6_5")):
+                p, e = compile(nm, src, prof, False, gis)
+                if p: blobs.append((nm, p))
+                else: errors.append((nm, e))
     # dedupe names (k2 of 32 == 16 etc.)
     seen, uniq = set(), []
     for n, p in blobs:
