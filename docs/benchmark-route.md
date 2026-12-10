@@ -14,16 +14,27 @@ placed.
      caps the wanted level at zero (a police chase would make every run
      different) and makes the player invincible;
    - holds the player 300 m over the route's corner (-2600, -1000) until the
-     ground there has streamed in (up to 180 s), then puts a small car on it
-     and the player in the car.
-2. The flight: around a 2400 m square at 30 m/s, 40 m above the ground
-   (followed and smoothed), the car's collision off, the camera sweeping 60
-   degrees each way every 6 seconds. One lap is about 320 s; it keeps lapping.
+     ground there has streamed in (up to 180 s), then hides the player and
+     switches the picture to a script camera of the route's own (a *path
+     camera*).
+2. The flight: the camera itself goes around a 2400 m square at 30 m/s, 40 m
+   above the ground (followed and smoothed), sweeping 60 degrees each way
+   every 6 seconds, its corners rounded (its place and look averaged over 2 s
+   of the path). One lap is about 320 s; it keeps lapping.
 
-Traffic and pedestrians still differ from run to run; the places, the height,
-the speed, the light and the weather do not.
+No car is made and nothing carries the camera, so nothing is in the middle
+of the picture and nothing has physics to tumble with. The player goes along
+4 m behind the camera, hidden, frozen and without collision, and the title's
+streaming focus is put on the camera (SET_FOCUS_POS_AND_VEL, with its
+velocity), so the world streams in and fills with traffic and pedestrians
+around the camera as it would around the player. At the end the player is
+shown again and the focus given back.
 
-**It changes the game's state** (time, weather, the player's place and car).
+Traffic and pedestrians still differ from run to run (see `LARP_BENCH_SEED`
+below for what can be pinned); the places, the height, the speed, the light
+and the weather do not.
+
+**It changes the game's state** (time, weather, the player's place).
 Use a copy of your save folder and do not save during or after a route run.
 
 ## Measuring a lap
@@ -48,8 +59,8 @@ every script frame, so a free-roam run is not the same measurement.
 ## A still view, empty streets
 
 `LARP_BENCH_HOLD_S=<seconds>` holds the flight at that moment of the lap
-(0 to 320): the car stays in the air at one place and heading, the camera
-at one angle of its sweep. `LARP_BENCH_EMPTY=1` holds pedestrian and
+(0 to 320): the camera stays at one place and heading, at one angle of its
+sweep. `LARP_BENCH_EMPTY=1` holds pedestrian and
 traffic density at 0 every frame (no new spawns; actors already near stay).
 Both act with any route. TAA/upscaler jitter,
 particles, foliage, water and clouds still move, so compare averaged or
@@ -57,20 +68,25 @@ perceptual metrics, not exact pixels.
 
 ## Showcase routes
 
-Four more routes fly the same way, slowly, through one scene each, for
-picture A/B (a wipe or a side-by-side video) of one group of settings:
+Five more routes, each a path camera moving slowly and smoothly at eye level
+(1.7 m above the ground, 2.5 to 3.5 m over water and grass) through one
+scene, close to what it shows, for picture A/B (a wipe or a side-by-side
+video) of one group of settings. Each goes there and back along its path:
 
 | Route | Where, when | The settings it shows |
 | --- | --- | --- |
-| `reflections` | An orbit of Vice Beach Marina, 120 m out, 22 m up, 5 m/s, the camera on the basin; 17:30, sunny. A lap about 150 s. | `reflection_quality`, `water_reflection_res_x/y`, `ssro_sample_count`, `LARP_DLSS_RR=1` + `LARP_DLSS_RR_DENOISERS=spatial` |
-| `shadows` | A pan north along Shore Drive at 4 m/s, 10 m above the ground, the camera west on the hotel fronts, held 20 s at the Ocean View Hotel (64.75 s to 84.75 s of the lap); 10:00, sunny. There and back, a lap about 230 s. | `shadow_soft_shadows`, `rt_local_shadows` |
-| `lod_foliage` | A drift over Leaf Links Golf Club, 35 m above the ground at 3 m/s, looking south-east over the fairways to the Washington Beach towers, pitched 10 degrees down; 13:00, sunny. | `lod_scale`, `grass_lod`, `tex_lod_scale_*`, `LARP_MIP_LOD_BIAS`, `LARP_FORCE_ANISO` |
-| `volumetrics` | 320 m over the bay at 6 m/s, looking west at the downtown skyline and the low sun; 18:45, mixed clouds. | `volumetrics_raymarch_resolution_unclamped` |
+| `reflections` | A walk north up Shore Drive (Ocean Drive) on the park-side pavement at 2.5 m/s, looking north-west across the wet road at the hotel fronts and their neon, held 8 s at the Ocean View Hotel; 21:30, heavy rain (puddles, wet asphalt, glass). A lap about 308 s. | `reflection_quality`, `ssro_sample_count`, `LARP_DLSS_RR=1` + `LARP_DLSS_RR_DENOISERS=spatial` |
+| `reflections_water` | A low pass over the basin of Vice Beach Marina, 3.5 m over the water at 3 m/s, looking west-south-west into the low sun's glitter and along the boats; 17:30, sunny. A lap about 127 s. | `water_reflection_res_x/y`, `reflection_quality`, `ssro_sample_count` |
+| `shadows` | A walk north through the park on Shore Drive's beach side at 1.8 m/s, looking west at the palms' shadows on the grass and the hotel fronts, held 10 s across from the Ocean View Hotel (144.9 s to 154.9 s of the lap); 09:30, sunny. A lap about 379 s. | `shadow_soft_shadows`, `rt_local_shadows` |
+| `lod_foliage` | A glide 3 m over the fairways of Leaf Links Golf Club at 3 m/s, looking south-east past the trees to the Washington Beach towers; 13:00, sunny. A lap about 307 s. | `lod_scale`, `grass_lod`, `tex_lod_scale_*`, `LARP_MIP_LOD_BIAS`, `LARP_FORCE_ANISO` |
+| `volumetrics` | A walk along the beach at 2 m/s, 2.5 m up, looking west into the low sun through the palms and the gaps between the hotels; 18:45, mixed clouds. A lap about 304 s. | `volumetrics_raymarch_resolution_unclamped` |
 
 The scenes are in `crates/larp-hle/src/benchroute/showcases.ini`. Their
-places come from the GTA VI community map (map.gtadb.org, CC BY 4.0) and
-have not all been looked at in larp yet: check each once with a screenshot,
-and move it with a scene file (below) if it misses.
+places come from the GTA VI community map (map.gtadb.org, CC BY 4.0; Shore
+Drive's line fitted through its hotel pins) and have not been looked at in
+larp yet. At eye level a few metres matter (a lamp post, a palm, a hull):
+check each once with a screenshot, and move it with a scene file (below) if
+it misses.
 
 ## Scene files
 
@@ -82,11 +98,14 @@ out. Any error in the file leaves the route off, with its line in the log.
 
 ```ini
 [marina_dusk]
+camera = path                 ; the route's own camera flies the path (no car); default `follow`
+smooth_s = 2                  ; path: seconds of path its place and look are averaged over (0: none)
+fov = 50                      ; path: degrees (default: the title's)
 clock = 18:40                 ; hour:minute, the clock paused there
 weather = sunny               ; sunny, am_clear, highpressure, am_mixed, fog, am_fog,
                               ; am_heavyrain, am_thunder_storm, am_thunder_lightning_au,
                               ; am_tropical_storm, hurricane
-spawn = 1503, -81             ; where the car is made, on land (default: the first waypoint)
+spawn = 1503, -81             ; where the ground is waited for (and a car made), on land (default: the first waypoint)
 heights = absolute            ; or `ground[, reference]`: z is metres above the ground
 look = at 1356.7, -111.9, 1   ; or `travel`, or `heading <degrees>` (0 north, 90 west)
 pitch = -8                    ; degrees (default: towards a `look = at` point, else -8.6)
@@ -100,10 +119,18 @@ orbit = 1356.7, -111.9, 120, 22, 5    ; cx, cy, radius, z, m/s[, start degrees]
 ; waypoint = 1400, -200, 22, 5, 10
 ```
 
-The camera is the game's own, behind the car: the car is turned to the
-look heading (or towards the `look = at` point) and the camera is set
-relative to it, so the car stays in the picture (its paint is part of the
-reflections scene).
+With `camera = path` (every built-in route) the route's script camera is
+the flight: it moves along the waypoints at their heights, turned by `look`,
+`pitch`, `yaw` and `sweep`; nothing carries it and the player goes along
+hidden behind it. `subject`, `keep_vehicle`, `car_model`, `heading` and
+`camera_look_at` are refused with it. A path whose waypoints are at most
+8 m above the ground looks for the ground just above the camera, so
+awnings, canopies and bridges over it are not taken for the ground.
+
+Without a `camera` key the camera is the game's own, behind a car made for
+the route (as before path cameras): the car is turned to the look heading
+(or towards the `look = at` point) and the camera is set relative to it, so
+the car stays in the picture.
 
 ## Cinematic scenes
 
@@ -233,6 +260,31 @@ bench route: reflections: frame mark game_frame=48511 presented_frame=48530
 
 `ab-bench.ps1 -Capture` (the A/B harness) does this and pairs the frames.
 
+## The same live world on every boot: `LARP_BENCH_SEED`
+
+`LARP_BENCH_SEED=<u64>` (decimal or `0x` hex) makes what the title asks the
+system for to choose things the same on every boot: its calls of
+`BCryptGenRandom`, `RtlGenRandom` (`SystemFunction036`), `ProcessPrng` and
+`rand_s` get a stream made from the seed, the place in the title that asks
+and how many times it has asked (so the order the title's threads ask in
+does not matter), and its wall clock (`GetSystemTime[Precise]AsFileTime`,
+`GetSystemTime`, `GetLocalTime`, `_time64`, `_time32`) starts at 2026-06-01
+12:00:00 UTC (local time is UTC too) and `GetTickCount[64]` at 1 h, both
+running on from the start. Without the variable nothing is bound. Traffic,
+boats and pedestrians stay on (no `LARP_BENCH_EMPTY`); give A and B the same
+seed. The log names every place that draws on a seeded source
+(`bench seed: BCryptGenRandom from title+0x…`) and every seeded clock the
+title reads.
+
+What it cannot pin: `QueryPerformanceCounter` is left alone (the title's
+frame timer and larp's pacing read it), as are `rdtsc` and `rdrand` in the
+title's own code. A seed the title takes from elapsed time, and the world
+itself, which steps with the measured frame time and streams in as fast as
+the disk allows, can still make two boots' traffic drift apart. Compare the
+first minute of two boots with the same seed before relying on it.
+
+Do not save or go online with a seed set.
+
 ## If it stops
 
 `bench route: stopped: <why>` and the player is given back to the game (its
@@ -250,6 +302,9 @@ route per game frame in one elected script thread. Each native's handler is
 found at its 1.0.2.1 offset and checked to be that native (the id its error
 path writes) before anything is hooked; every call runs under an exception
 guard. Code: `crates/larp-hle/src/benchroute.rs` and `benchroute/scene.rs`.
+A path camera also uses SET_ENTITY_VISIBLE, SET_FOCUS_POS_AND_VEL and
+CLEAR_FOCUS with the camera natives, checked the same way only for a scene
+that has one.
 `scout` also uses GET_ENTITY_COORDS and GET_ENTITY_HEADING, checked the same
 way only when it is asked for.
 
