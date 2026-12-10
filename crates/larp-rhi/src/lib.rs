@@ -1,0 +1,718 @@
+//! The host GPU boundary.
+//!
+//! `larp-gpu` translates the console's D3D12.X onto a host GPU API. Today that
+//! is host D3D12 only, called directly. This crate is the boundary a second
+//! host API needs: one [`Device`] / [`CommandList`] pair of traits, shaped
+//! after what the layer records (enhanced-barrier-style barriers, placed
+//! resources for aliasing, reserved resources for sparse binding, timeline
+//! fences, timestamp queries, one bindless descriptor model), with two
+//! implementations:
+//!
+//! - [`d3d12`] (Windows only): the same `windows` COM calls the layer makes;
+//! - [`vk`]: Vulkan 1.3 through `ash`, on any platform (lavapipe on the boats,
+//!   the RTX 5070 Ti on windy).
+//!
+//! [`tape`] is the host-op tape: a frame's host commands as data, recorded
+//! once and replayed on either backend. [`conformance`] holds the checks both
+//! backends must pass byte for byte.
+//!
+//! Nothing in `larp-gpu` depends on this crate yet: the shipping D3D12 path is
+//! untouched (`docs/backend-rhi.md`).
+
+pub mod conformance;
+#[cfg(windows)]
+pub mod d3d12;
+pub mod tape;
+pub mod vk;
+
+pub use anyhow::Result;
+
+/// Bytes of push data (root constants on D3D12) every pipeline sees: the
+/// most a D3D12 root signature holds beside the two descriptor tables
+/// (64 DWORDs, one each for the tables).
+pub const PUSH_BYTES: u32 = 248;
+
+/// The queues a device has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QueueKind {
+    Graphics = 0,
+    Compute = 1,
+    Copy = 2,
+}
+
+impl QueueKind {
+    pub const ALL: [QueueKind; 3] = [QueueKind::Graphics, QueueKind::Compute, QueueKind::Copy];
+}
+
+/// Where memory lives, as D3D12's heap types name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MemKind {
+    /// Card memory the CPU never maps.
+    Device,
+    /// CPU-written, GPU-read (write-combined system memory).
+    Upload,
+    /// GPU-written, CPU-read (cached system memory).
+    Readback,
+}
+
+/// What a heap may hold (D3D12's heap tier 1 split).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HeapUse {
+    Buffers,
+    Textures,
+    RenderTargets,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HeapDesc {
+    pub size: u64,
+    pub mem: MemKind,
+    pub usage: HeapUse,
+}
+
+/// Where a resource gets its memory.
+pub enum Placement<'a, H> {
+    /// Memory of its own.
+    Committed,
+    /// At `offset` in a heap; resources placed over the same bytes alias.
+    Placed(&'a H, u64),
+    /// No memory until [`Device::bind_sparse`] binds some (buffers only).
+    Reserved,
+}
+
+macro_rules! flags {
+    ($(#[$m:meta])* $name:ident: $($flag:ident = $bit:expr),* $(,)?) => {
+        $(#[$m])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+        pub struct $name(pub u32);
+        #[allow(non_upper_case_globals)]
+        impl $name {
+            pub const NONE: Self = Self(0);
+            $(pub const $flag: Self = Self($bit);)*
+            pub const fn contains(self, other: Self) -> bool { self.0 & other.0 == other.0 && other.0 != 0 }
+            pub const fn intersects(self, other: Self) -> bool { self.0 & other.0 != 0 }
+            pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
+            pub const fn is_empty(self) -> bool { self.0 == 0 }
+        }
+        impl std::ops::BitOr for $name {
+            type Output = Self;
+            fn bitor(self, o: Self) -> Self { Self(self.0 | o.0) }
+        }
+        impl std::ops::BitOrAssign for $name {
+            fn bitor_assign(&mut self, o: Self) { self.0 |= o.0 }
+        }
+    };
+}
+
+flags!(
+    /// How a buffer is used.
+    BufferUsage:
+    COPY_SRC = 1,
+    COPY_DST = 2,
+    STORAGE = 4,
+    INDEX = 8,
+    VERTEX = 16,
+    INDIRECT = 32,
+    UNIFORM = 64,
+);
+
+flags!(
+    /// How a texture is used.
+    TextureUsage:
+    SAMPLED = 1,
+    STORAGE = 2,
+    RENDER_TARGET = 4,
+    DEPTH_STENCIL = 8,
+    COPY_SRC = 16,
+    COPY_DST = 32,
+);
+
+flags!(
+    /// Pipeline stages a barrier orders (D3D12_BARRIER_SYNC / VkPipelineStageFlags2).
+    Sync:
+    ALL = 1,
+    DRAW = 2,
+    INDEX_INPUT = 4,
+    VERTEX_SHADING = 8,
+    PIXEL_SHADING = 16,
+    DEPTH_STENCIL = 32,
+    RENDER_TARGET = 64,
+    COMPUTE_SHADING = 128,
+    COPY = 256,
+    EXECUTE_INDIRECT = 512,
+    ALL_SHADING = 1024,
+);
+
+flags!(
+    /// Memory accesses a barrier makes visible (D3D12_BARRIER_ACCESS / VkAccessFlags2).
+    /// `NONE` is "no access" (D3D12_BARRIER_ACCESS_NO_ACCESS).
+    Access:
+    COMMON = 1,
+    VERTEX_BUFFER = 2,
+    CONSTANT_BUFFER = 4,
+    INDEX_BUFFER = 8,
+    RENDER_TARGET = 16,
+    UNORDERED_ACCESS = 32,
+    DEPTH_WRITE = 64,
+    DEPTH_READ = 128,
+    SHADER_RESOURCE = 256,
+    INDIRECT_ARGUMENT = 512,
+    COPY_DEST = 1024,
+    COPY_SOURCE = 2048,
+);
+
+/// Texture layouts (D3D12_BARRIER_LAYOUT / VkImageLayout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Layout {
+    /// Contents may be dropped (only as a barrier's `before`).
+    Undefined,
+    /// Any access (D3D12 COMMON, Vulkan GENERAL).
+    Common,
+    RenderTarget,
+    UnorderedAccess,
+    DepthWrite,
+    DepthRead,
+    ShaderResource,
+    CopySource,
+    CopyDest,
+    Present,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlobalBarrier {
+    pub sync_before: Sync,
+    pub sync_after: Sync,
+    pub access_before: Access,
+    pub access_after: Access,
+}
+
+pub struct BufferBarrier<'a, D: Device> {
+    pub sync_before: Sync,
+    pub sync_after: Sync,
+    pub access_before: Access,
+    pub access_after: Access,
+    pub buffer: &'a D::Buffer,
+}
+
+/// Mips `mip..mip + mips`, layers `layer..layer + layers`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SubRange {
+    pub mip: u32,
+    pub mips: u32,
+    pub layer: u32,
+    pub layers: u32,
+}
+
+impl SubRange {
+    pub const ALL: SubRange = SubRange { mip: 0, mips: u32::MAX, layer: 0, layers: u32::MAX };
+    pub const fn one(mip: u32, layer: u32) -> Self {
+        SubRange { mip, mips: 1, layer, layers: 1 }
+    }
+}
+
+pub struct TextureBarrier<'a, D: Device> {
+    pub sync_before: Sync,
+    pub sync_after: Sync,
+    pub access_before: Access,
+    pub access_after: Access,
+    pub layout_before: Layout,
+    pub layout_after: Layout,
+    pub texture: &'a D::Texture,
+    pub range: SubRange,
+    /// The texture's contents before the barrier may be dropped.
+    pub discard: bool,
+}
+
+/// Texel formats the layer's own host resources use (a subset, grown as
+/// subsystems move onto the boundary).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Format {
+    Rgba8Unorm,
+    Bgra8Unorm,
+    Rgba8Srgb,
+    Rgb10A2Unorm,
+    Rg11B10Float,
+    Rgba16Float,
+    Rgba32Float,
+    R32Float,
+    R32Uint,
+    R16Float,
+    Rg16Float,
+    R8Unorm,
+    D32Float,
+    D24UnormS8Uint,
+    D32FloatS8Uint,
+}
+
+impl Format {
+    /// Bytes per texel.
+    pub const fn bytes(self) -> u32 {
+        match self {
+            Format::R8Unorm => 1,
+            Format::R16Float => 2,
+            Format::Rgba8Unorm
+            | Format::Bgra8Unorm
+            | Format::Rgba8Srgb
+            | Format::Rgb10A2Unorm
+            | Format::Rg11B10Float
+            | Format::R32Float
+            | Format::R32Uint
+            | Format::Rg16Float
+            | Format::D32Float
+            | Format::D24UnormS8Uint => 4,
+            Format::Rgba16Float | Format::D32FloatS8Uint => 8,
+            Format::Rgba32Float => 16,
+        }
+    }
+    pub const fn is_depth(self) -> bool {
+        matches!(self, Format::D32Float | Format::D24UnormS8Uint | Format::D32FloatS8Uint)
+    }
+    pub const fn has_stencil(self) -> bool {
+        matches!(self, Format::D24UnormS8Uint | Format::D32FloatS8Uint)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BufferDesc {
+    pub size: u64,
+    pub usage: BufferUsage,
+    pub mem: MemKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextureDim {
+    D2,
+    D3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextureDesc {
+    pub dim: TextureDim,
+    pub format: Format,
+    pub width: u32,
+    pub height: u32,
+    /// Depth for 3D textures, array layers for 2D.
+    pub depth_or_layers: u32,
+    pub mips: u32,
+    pub usage: TextureUsage,
+}
+
+impl TextureDesc {
+    pub fn d2(format: Format, width: u32, height: u32, usage: TextureUsage) -> Self {
+        TextureDesc { dim: TextureDim::D2, format, width, height, depth_or_layers: 1, mips: 1, usage }
+    }
+}
+
+/// Which descriptor heap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DescriptorHeapKind {
+    /// Images and buffer views, one slot each.
+    Resource,
+    Sampler,
+}
+
+/// What a descriptor slot shows. The bindless shader interface is fixed
+/// (`docs/backend-rhi.md` "Descriptors"):
+///
+/// | view | HLSL | D3D12 | Vulkan |
+/// |---|---|---|---|
+/// | sampled texture | `Texture2D t[] : register(t0, space0)` | SRV range 0 | set 0 binding 0 |
+/// | storage texture | `RWTexture2D u[] : register(u0, space1)` | UAV range 1 | set 0 binding 1 |
+/// | storage buffer | `RWByteAddressBuffer b[] : register(u0, space2)` | UAV range 2 | set 0 binding 2 |
+/// | sampler | `SamplerState s[] : register(s0, space0)` | sampler table | set 1 binding 0 |
+///
+/// All three resource ranges start at heap slot 0, so one slot number means
+/// the same place on both APIs.
+pub enum View<'a, D: Device + ?Sized> {
+    SampledTexture { texture: &'a D::Texture, mip: u32, mips: u32 },
+    StorageTexture { texture: &'a D::Texture, mip: u32 },
+    /// Raw bytes `offset..offset + size` (multiples of 4).
+    StorageBuffer { buffer: &'a D::Buffer, offset: u64, size: u64 },
+    Sampler(SamplerDesc),
+    Null,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Filter {
+    Point,
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AddressMode {
+    Wrap,
+    Clamp,
+    Mirror,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SamplerDesc {
+    pub filter: Filter,
+    pub address: AddressMode,
+}
+
+/// A shader for every backend: each uses its own form.
+#[derive(Clone, Copy, Debug)]
+pub struct ShaderCode<'a> {
+    pub dxil: &'a [u8],
+    pub spirv: &'a [u8],
+}
+
+pub struct ComputeDesc<'a> {
+    pub code: ShaderCode<'a>,
+    /// Vulkan's `requiredSubgroupSize`, when the program needs one.
+    pub subgroup: Option<u32>,
+    pub label: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Topology {
+    TriangleList,
+    TriangleStrip,
+    LineList,
+    PointList,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cull {
+    None,
+    Front,
+    Back,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Compare {
+    Never,
+    Less,
+    Equal,
+    LessEqual,
+    Greater,
+    NotEqual,
+    GreaterEqual,
+    Always,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlendFactor {
+    Zero,
+    One,
+    SrcAlpha,
+    InvSrcAlpha,
+    DstAlpha,
+    InvDstAlpha,
+    SrcColor,
+    InvSrcColor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlendOp {
+    Add,
+    Subtract,
+    RevSubtract,
+    Min,
+    Max,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Blend {
+    pub src: BlendFactor,
+    pub dst: BlendFactor,
+    pub op: BlendOp,
+    pub src_alpha: BlendFactor,
+    pub dst_alpha: BlendFactor,
+    pub op_alpha: BlendOp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ColorTarget {
+    pub format: Format,
+    pub blend: Option<Blend>,
+    /// RGBA bits.
+    pub write_mask: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DepthState {
+    pub format: Format,
+    pub test: bool,
+    pub write: bool,
+    pub compare: Compare,
+}
+
+pub struct GraphicsDesc<'a> {
+    pub vs: ShaderCode<'a>,
+    pub ps: Option<ShaderCode<'a>>,
+    pub topology: Topology,
+    pub cull: Cull,
+    pub front_ccw: bool,
+    pub depth_clip: bool,
+    pub targets: &'a [ColorTarget],
+    pub depth: Option<DepthState>,
+    pub label: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QueryKind {
+    Timestamp,
+    Occlusion,
+}
+
+/// A buffer's bytes as rows of a texture region (row pitch a multiple of
+/// 256, offset of 512, as D3D12 requires).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BufferLayout {
+    pub offset: u64,
+    pub row_pitch: u32,
+    /// Rows per image (3D slices or layers).
+    pub rows: u32,
+}
+
+/// A box of one subresource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TexRegion {
+    pub mip: u32,
+    pub layer: u32,
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
+impl TexRegion {
+    pub fn whole(desc: &TextureDesc, mip: u32, layer: u32) -> Self {
+        let d = if desc.dim == TextureDim::D3 { (desc.depth_or_layers >> mip).max(1) } else { 1 };
+        TexRegion {
+            mip,
+            layer,
+            x: 0,
+            y: 0,
+            z: 0,
+            width: (desc.width >> mip).max(1),
+            height: (desc.height >> mip).max(1),
+            depth: d,
+        }
+    }
+}
+
+/// The smallest row pitch D3D12 accepts for `width` texels of `format`.
+pub const fn aligned_row_pitch(format: Format, width: u32) -> u32 {
+    let raw = format.bytes() * width;
+    raw.div_ceil(256) * 256
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LoadOp {
+    Load,
+    Clear([f32; 4]),
+    Discard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DepthLoad {
+    Load,
+    Clear(f32, u8),
+    Discard,
+}
+
+pub struct RenderTarget<'a, D: Device> {
+    pub texture: &'a D::Texture,
+    pub mip: u32,
+    pub layer: u32,
+    pub load: LoadOp,
+    pub store: bool,
+}
+
+pub struct DepthTarget<'a, D: Device> {
+    pub texture: &'a D::Texture,
+    pub mip: u32,
+    pub layer: u32,
+    pub load: DepthLoad,
+    pub store: bool,
+    pub read_only: bool,
+}
+
+pub struct RenderDesc<'a, D: Device> {
+    pub colors: &'a [RenderTarget<'a, D>],
+    pub depth: Option<DepthTarget<'a, D>>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub min_depth: f32,
+    pub max_depth: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IndexFormat {
+    U16,
+    U32,
+}
+
+/// One range of a reserved buffer: bound to heap memory, or unbound.
+pub struct SparseBind<'a, H> {
+    pub offset: u64,
+    pub size: u64,
+    pub memory: Option<(&'a H, u64)>,
+}
+
+/// How the backend's descriptor heaps are implemented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DescriptorModel {
+    D3d12,
+    /// VK_EXT_descriptor_heap.
+    VkHeap,
+    /// VK_EXT_descriptor_buffer.
+    VkBuffer,
+}
+
+/// What a device can do, as the layer asks for it.
+#[derive(Clone, Debug)]
+pub struct Caps {
+    pub adapter: String,
+    pub driver: String,
+    pub descriptors: DescriptorModel,
+    /// Bytes of a resource and of a sampler descriptor.
+    pub descriptor_sizes: (u32, u32),
+    /// Granule of sparse binding (queried, never assumed).
+    pub sparse_granule: u64,
+    pub sparse_buffers: bool,
+    pub mesh_shaders: bool,
+    pub shader_objects: bool,
+    pub subgroup_sizes: (u32, u32),
+    /// Ticks per second of each queue's timestamps (`QueueKind` order).
+    pub timestamp_hz: [u64; 3],
+    pub queues: [bool; 3],
+}
+
+/// A host device.
+pub trait Device: Sized + Send + Sync + 'static {
+    type Buffer: Send + Sync;
+    type Texture: Send + Sync;
+    type Heap: Send + Sync;
+    type Timeline: Send + Sync;
+    type Pipeline: Send + Sync;
+    type DescriptorHeap: Send + Sync;
+    type QueryPool: Send + Sync;
+    type List: CommandList<Self>;
+
+    fn backend(&self) -> &'static str;
+    fn caps(&self) -> &Caps;
+
+    fn create_heap(&self, desc: &HeapDesc) -> Result<Self::Heap>;
+    /// Size and alignment of a buffer/texture placed in a heap.
+    fn buffer_footprint(&self, desc: &BufferDesc) -> (u64, u64);
+    fn texture_footprint(&self, desc: &TextureDesc) -> (u64, u64);
+    fn create_buffer(&self, desc: &BufferDesc, at: Placement<'_, Self::Heap>) -> Result<Self::Buffer>;
+    fn create_texture(&self, desc: &TextureDesc, at: Placement<'_, Self::Heap>) -> Result<Self::Texture>;
+    /// The buffer's GPU address (D3D12 GPU virtual address, Vulkan BDA).
+    fn device_address(&self, buffer: &Self::Buffer) -> u64;
+    /// The CPU pointer of an upload or readback buffer, mapped for its life.
+    fn mapped(&self, buffer: &Self::Buffer) -> Option<*mut u8>;
+
+    fn create_descriptor_heap(&self, kind: DescriptorHeapKind, slots: u32) -> Result<Self::DescriptorHeap>;
+    fn write_descriptor(&self, heap: &Self::DescriptorHeap, slot: u32, view: View<'_, Self>);
+
+    fn create_compute_pipeline(&self, desc: &ComputeDesc<'_>) -> Result<Self::Pipeline>;
+    fn create_graphics_pipeline(&self, desc: &GraphicsDesc<'_>) -> Result<Self::Pipeline>;
+
+    fn create_timeline(&self, initial: u64) -> Result<Self::Timeline>;
+    fn timeline_value(&self, timeline: &Self::Timeline) -> u64;
+    /// True when the value was reached before `timeout_ms`.
+    fn wait_timeline(&self, timeline: &Self::Timeline, value: u64, timeout_ms: u32) -> Result<bool>;
+    fn signal_timeline(&self, timeline: &Self::Timeline, value: u64) -> Result<()>;
+
+    fn create_query_pool(&self, kind: QueryKind, count: u32) -> Result<Self::QueryPool>;
+
+    fn create_list(&self, queue: QueueKind) -> Result<Self::List>;
+    fn submit(
+        &self,
+        queue: QueueKind,
+        lists: &[&Self::List],
+        waits: &[(&Self::Timeline, u64)],
+        signals: &[(&Self::Timeline, u64)],
+    ) -> Result<()>;
+    /// Binds (or unbinds) ranges of a reserved buffer, ordered on `queue`.
+    fn bind_sparse(
+        &self,
+        queue: QueueKind,
+        buffer: &Self::Buffer,
+        binds: &[SparseBind<'_, Self::Heap>],
+        waits: &[(&Self::Timeline, u64)],
+        signals: &[(&Self::Timeline, u64)],
+    ) -> Result<()>;
+    fn wait_idle(&self) -> Result<()>;
+}
+
+/// Recording into one command list.
+pub trait CommandList<D: Device>: Send {
+    /// Resets the list and opens it for recording.
+    fn begin(&mut self) -> Result<()>;
+    fn end(&mut self) -> Result<()>;
+
+    fn barriers(&mut self, globals: &[GlobalBarrier], buffers: &[BufferBarrier<'_, D>], textures: &[TextureBarrier<'_, D>]);
+
+    fn copy_buffer(&mut self, src: &D::Buffer, src_offset: u64, dst: &D::Buffer, dst_offset: u64, size: u64);
+    fn copy_buffer_to_texture(&mut self, src: &D::Buffer, layout: BufferLayout, dst: &D::Texture, region: TexRegion);
+    fn copy_texture_to_buffer(&mut self, src: &D::Texture, region: TexRegion, dst: &D::Buffer, layout: BufferLayout);
+    /// Copies `region` of `src` to the same-sized box at `dst_region`'s origin.
+    fn copy_texture(&mut self, src: &D::Texture, region: TexRegion, dst: &D::Texture, dst_region: TexRegion);
+
+    fn set_descriptor_heaps(&mut self, resources: &D::DescriptorHeap, samplers: &D::DescriptorHeap);
+    fn set_pipeline(&mut self, pipeline: &D::Pipeline);
+    /// Writes push data at `offset` bytes (a multiple of 4).
+    fn push(&mut self, offset: u32, data: &[u32]);
+
+    fn dispatch(&mut self, x: u32, y: u32, z: u32);
+    fn dispatch_indirect(&mut self, args: &D::Buffer, offset: u64);
+
+    fn begin_render(&mut self, desc: &RenderDesc<'_, D>);
+    fn end_render(&mut self);
+    fn set_viewport(&mut self, viewport: Viewport);
+    fn set_scissor(&mut self, rect: Rect);
+    fn set_index_buffer(&mut self, buffer: &D::Buffer, offset: u64, format: IndexFormat);
+    fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32);
+    fn draw_indexed(&mut self, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32);
+    fn draw_indirect(&mut self, args: &D::Buffer, offset: u64, count: u32);
+    fn draw_indexed_indirect(&mut self, args: &D::Buffer, offset: u64, count: u32);
+
+    fn reset_queries(&mut self, pool: &D::QueryPool, first: u32, count: u32);
+    fn timestamp(&mut self, pool: &D::QueryPool, index: u32);
+    /// Writes `count` u64 results to `dst` at `offset`.
+    fn resolve_queries(&mut self, pool: &D::QueryPool, first: u32, count: u32, dst: &D::Buffer, offset: u64);
+
+    fn begin_marker(&mut self, text: &str);
+    fn end_marker(&mut self);
+}
+
+/// Runtime backend choice (`LARP_BACKEND`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendKind {
+    D3d12,
+    Vulkan,
+}
+
+impl BackendKind {
+    /// `LARP_BACKEND=vulkan` picks Vulkan; anything else (or unset) D3D12.
+    pub fn from_env() -> Self {
+        match std::env::var("LARP_BACKEND") {
+            Ok(v) if v.eq_ignore_ascii_case("vulkan") || v.eq_ignore_ascii_case("vk") => BackendKind::Vulkan,
+            _ => BackendKind::D3d12,
+        }
+    }
+}
