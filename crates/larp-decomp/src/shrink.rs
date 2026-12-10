@@ -7,10 +7,18 @@
 //! phis take the merged values from them (`if a {..} else if b {..} else {..}` as one
 //! three-way join, as today's path lays it out). A pure CFG change: every path computes the
 //! same values in the same order.
+//!
+//! [`drop_noop_discards`]: `dx.op.discard(false)` does nothing (DXIL: the pixel is
+//! discarded when the condition is true); the splices copy such calls where the reference's
+//! condition was a constant in the candidate's values.
+//!
+//! [`fold_empty_arms`]: a conditional branch whose two ways reach the same block through
+//! blocks that do nothing (no body, no phis), with the join's phis taking the same value on
+//! both, is a jump.
 
 use std::collections::HashMap;
 
-use larp_shader::emit::decomp_bridge::{BlockDef, InstDef, OpDef, TermDef, Val};
+use larp_shader::emit::decomp_bridge::{BlockDef, ConstDef, InstDef, OpDef, Snapshot, TermDef, Val};
 
 fn operands(op: &OpDef, mut f: impl FnMut(Val)) {
     match op {
@@ -242,4 +250,76 @@ pub fn drop_unreachable(insts: &mut [InstDef], blocks: Vec<BlockDef>) -> Vec<Blo
         out.push(bd);
     }
     out
+}
+
+/// Removes `dx.op.discard(_, false)` calls. Returns how many.
+pub fn drop_noop_discards(snap: &Snapshot, blocks: &mut [BlockDef]) -> usize {
+    let Some(f) = snap.funcs.iter().position(|f| f.name == "dx.op.discard") else { return 0 };
+    let is_false = |v: Val| matches!(v, Val::Const(c) if matches!(snap.consts.get(c as usize), Some((_, ConstDef::Int(0)))));
+    let mut n = 0;
+    for b in blocks.iter_mut() {
+        let before = b.body.len();
+        b.body.retain(|&i| !matches!(&snap.insts[i as usize].op, OpDef::Call(g, xs) if *g as usize == f && xs.len() == 2 && is_false(xs[1])));
+        n += before - b.body.len();
+    }
+    n
+}
+
+/// Conditional branches whose two ways meet through empty blocks become jumps (see the
+/// module doc). Returns how many.
+pub fn fold_empty_arms(insts: &mut [InstDef], blocks: &mut [BlockDef]) -> usize {
+    let empty = |blocks: &[BlockDef], b: usize| blocks[b].body.is_empty() && blocks[b].phis.is_empty();
+    let mut n = 0;
+    for p in 0..blocks.len() {
+        let Some(TermDef::CondBr(_, a, b)) = blocks[p].term else { continue };
+        let fwd = |x: usize| -> (usize, usize) {
+            // (block the edge arrives at, block the join sees it from)
+            match blocks[x].term {
+                Some(TermDef::Br(t)) if empty(blocks, x) && t != x => (t, x),
+                _ => (x, p),
+            }
+        };
+        let ((ja, fa), (jb, fb)) = (if a == b { (a, p) } else { fwd(a) }, if a == b { (b, p) } else { fwd(b) });
+        if ja != jb || a == b {
+            continue;
+        }
+        let j = ja;
+        // the edges into j: from fa and from fb (one of them may be p itself)
+        let mut ok = true;
+        let mut rewrites = Vec::new();
+        for &ph in &blocks[j].phis {
+            let OpDef::Phi(xs) = &insts[ph as usize].op else {
+                ok = false;
+                break;
+            };
+            let va = xs.iter().find(|(_, f)| *f == fa).map(|(v, _)| *v);
+            let vb = xs.iter().find(|(_, f)| *f == fb).map(|(v, _)| *v);
+            if va.is_none() || va != vb {
+                ok = false;
+                break;
+            }
+            let mut out: Vec<(Val, usize)> = xs.iter().copied().filter(|(_, f)| *f != fa && *f != fb).collect();
+            out.push((va.unwrap(), p));
+            rewrites.push((ph, out));
+        }
+        if !ok {
+            continue;
+        }
+        // the empty arm blocks must have no other predecessors (else j keeps their edges)
+        let mut preds_of = |x: usize| blocks.iter().filter(|bd| targets(&bd.term).contains(&x)).count();
+        if (fa != p && preds_of(fa) != 1) || (fb != p && preds_of(fb) != 1) {
+            continue;
+        }
+        for (ph, out) in rewrites {
+            insts[ph as usize].op = OpDef::Phi(out);
+        }
+        blocks[p].term = Some(TermDef::Br(j));
+        for x in [fa, fb] {
+            if x != p {
+                blocks[x].term = Some(TermDef::Ret);
+            }
+        }
+        n += 1;
+    }
+    n
 }

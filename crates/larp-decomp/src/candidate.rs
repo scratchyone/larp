@@ -134,8 +134,11 @@ impl EmitHook {
             // T3c: merge-only join blocks folded into the join after them.
             if std::env::var_os("SHRINK_NO_FOLD").is_none() {
                 let s = br.snapshot();
-                let (mut insts, mut blocks) = (s.insts, s.blocks);
-                if crate::shrink::fold_joins(&mut insts, &mut blocks) > 0 {
+                let mut blocks = s.blocks.clone();
+                let d = crate::shrink::drop_noop_discards(&s, &mut blocks);
+                let mut insts = s.insts;
+                let e = crate::shrink::fold_empty_arms(&mut insts, &mut blocks);
+                if d + e + crate::shrink::fold_joins(&mut insts, &mut blocks) > 0 {
                     let blocks = crate::shrink::drop_unreachable(&mut insts, blocks);
                     br.replace_code(insts, blocks);
                 }
