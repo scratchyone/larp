@@ -1487,6 +1487,9 @@ fn note_used(p: &Arc<Pending>, frame: u64) {
 #[derive(Default)]
 pub(crate) struct ReadyCache {
     slots: Vec<ReadySlot>,
+    /// The pairs given an entry since the last [`ReadyCache::clear`] (their
+    /// first slots, a pair perhaps more than once): all a clear empties.
+    filled: Vec<u16>,
 }
 
 // SAFETY: as `Pending`'s: host pipelines are free-threaded D3D12 objects,
@@ -1562,6 +1565,7 @@ impl ReadyCache {
         let first = std::mem::take(&mut self.slots[at]);
         self.slots[at + 1] = first;
         self.slots[at] = ReadySlot { key, epoch, made: None };
+        self.filled.push(at as u16);
         Some((at, made))
     }
 
@@ -1575,8 +1579,10 @@ impl ReadyCache {
 
     /// Lets every host pipeline go (a recording's reset), keeping the room.
     pub(crate) fn clear(&mut self) {
-        for slot in &mut self.slots {
-            *slot = ReadySlot::default();
+        for at in self.filled.drain(..) {
+            let at = usize::from(at);
+            self.slots[at] = ReadySlot::default();
+            self.slots[at + 1] = ReadySlot::default();
         }
     }
 }
@@ -6277,6 +6283,27 @@ mod ready_cache_tests {
                 assert_eq!(name_of(&mut cache, p), Some(format!("p{i}")), "round {round}");
             }
         }
+        // A clear empties every pair an entry went to, however often.
+        cache.clear();
+        assert!(cache.slots.iter().all(|s| s.made.is_none() && s.key == 0 && s.epoch == 0));
+        assert!(cache.filled.is_empty());
+    }
+
+    #[test]
+    fn a_draw_hit_takes_no_use_tick_where_a_dispatch_hit_does() {
+        let mut cache = ReadyCache::default();
+        let p = made("p");
+        let (at, hp) = cache.take_drawn(&p).unwrap();
+        cache.give_back(at, hp);
+        p.last_frame.store(u64::MAX, Ordering::Relaxed);
+        let tick = p.last_used.load(Ordering::Relaxed);
+        let (at, hp) = cache.take_drawn(&p).unwrap();
+        assert!(Arc::ptr_eq(&hp, &ready(&p).unwrap()));
+        cache.give_back(at, hp);
+        assert_eq!(p.last_used.load(Ordering::Relaxed), tick, "as `ready` answers a draw: no tick");
+        let (at, hp) = cache.take(&p).unwrap();
+        cache.give_back(at, hp);
+        assert_ne!(p.last_used.load(Ordering::Relaxed), tick, "a dispatch's hit ticks once a frame");
     }
 
     #[test]

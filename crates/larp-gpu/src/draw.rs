@@ -11345,7 +11345,7 @@ mod command_bench {
     struct Workload {
         graphics: Vec<This>,
         compute: Vec<This>,
-        lists: Vec<(HostList, std::sync::Mutex<State>)>,
+        lists: Vec<(HostList, crate::list::StateLock)>,
     }
     // SAFETY: title pipelines and host lists are shared between recording
     // threads as in the layer; each list is recorded by one thread at a time.
@@ -11379,7 +11379,7 @@ mod command_bench {
                 crate::pipeline::bench_title_pipeline(host_pipeline(next(), true, stages))
             })
             .collect();
-        let lists = (0..lists).map(|_| (null_list(), std::sync::Mutex::new(State::default()))).collect();
+        let lists = (0..lists).map(|_| (null_list(), crate::list::StateLock::default())).collect();
         Workload { graphics, compute, lists }
     }
 
@@ -11389,7 +11389,7 @@ mod command_bench {
     /// host list.
     fn record(w: &Workload, k: usize, draws: usize, dispatches: usize) -> (u64, u64) {
         let (list, state) = &w.lists[k];
-        let with = |f: &mut dyn FnMut(&mut State)| f(&mut state.lock().unwrap_or_else(|e| e.into_inner()));
+        let with = |f: &mut dyn FnMut(&mut State)| f(&mut state.lock());
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (k as u64 + 1).wrapping_mul(0xd1b5_4a32_d192_ed03));
         take_stream();
         crate::host::pix_test_support::reopen_for_bench(list);
@@ -11449,25 +11449,29 @@ mod command_bench {
             let v = (0..n).map(|k| (k, record(w, k, draws, dispatches))).collect();
             return finish(t0.elapsed(), v);
         }
-        let barrier = std::sync::Barrier::new(threads + 1);
+        // Each thread times its own lists from the moment all have started:
+        // the frame runs from the first start to the last end.
+        let barrier = std::sync::Barrier::new(threads);
         let out = std::sync::Mutex::new(Vec::with_capacity(n));
-        let mut took = std::time::Duration::ZERO;
+        let spans = std::sync::Mutex::new(Vec::with_capacity(threads));
         std::thread::scope(|scope| {
             for t in 0..threads {
-                let (barrier, out) = (&barrier, &out);
+                let (barrier, out, spans) = (&barrier, &out, &spans);
                 scope.spawn(move || {
                     barrier.wait();
+                    let t0 = std::time::Instant::now();
                     let mine: Vec<_> =
                         (t..n).step_by(threads).map(|k| (k, record(w, k, draws, dispatches))).collect();
-                    barrier.wait();
+                    let t1 = std::time::Instant::now();
+                    spans.lock().unwrap().push((t0, t1));
                     out.lock().unwrap().extend(mine);
                 });
             }
-            barrier.wait();
-            let t0 = std::time::Instant::now();
-            barrier.wait();
-            took = t0.elapsed();
         });
+        let spans = spans.into_inner().unwrap();
+        let first = spans.iter().map(|s| s.0).min().unwrap();
+        let last = spans.iter().map(|s| s.1).max().unwrap();
+        let took = last - first;
         let v = out.into_inner().unwrap();
         finish(took, v)
     }
@@ -11565,7 +11569,11 @@ mod command_bench {
     fn command_stream_10k_draws_3k_dispatches() {
         let w = workload(512, 128, 200);
         let reps = std::env::var("LARP_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
-        for threads in [1, 6] {
+        let threads: Vec<usize> = std::env::var("LARP_BENCH_THREADS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|t| t.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![1, 6]);
+        for threads in threads {
             let (best, median, fp, calls) = measure(&w, threads, 50, 15, reps);
             println!(
                 "BENCH mixed threads={threads}: {best:.1} ns/command best, {median:.1} median ({:.3} ms best per frame of 13,000); stream {fp:016x}, {calls} host calls",
