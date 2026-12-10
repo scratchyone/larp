@@ -689,7 +689,7 @@ fn zeroing_and_heap_views_alias_like_d3d12() -> Result<()> {
     let up = mem.upload(200)?;
     fill(up.mapped().context("map")?, &bytes);
     run(&dev, &tl, 1, &[(&*z.timeline, z.value)], |l| {
-        l.copy_buffer(up.buffer(), 0, &z.buffer, 100, 200);
+        l.copy_buffer(up.buffer(), 0, z.buffer(), 100, 200);
         l.barriers(&[all_copies()], &[], &[]);
         l.copy_buffer(&whole, 0, back.buffer(), 0, lead + size);
     })?;
@@ -704,7 +704,7 @@ fn zeroing_and_heap_views_alias_like_d3d12() -> Result<()> {
         "heap not zero around the write"
     );
     // zero() over a dirty range clears exactly that range.
-    let (t, v) = mem.zero(&z.buffer, 150, 100)?;
+    let (t, v) = mem.zero(z.buffer(), 150, 100)?;
     run(&dev, &tl, 2, &[(&*t, v)], |l| {
         l.copy_buffer(&whole, 0, back.buffer(), 0, lead + size)
     })?;
@@ -717,5 +717,29 @@ fn zeroing_and_heap_views_alias_like_d3d12() -> Result<()> {
         out[at + 50..at + 150].iter().all(|&b| b == 0),
         "zero() did not clear its range"
     );
+    Ok(())
+}
+
+#[test]
+fn memory_budget_has_the_dxgi_shape() -> Result<()> {
+    let dev = device();
+    let Some(before) = dev.memory_budget() else {
+        eprintln!("no memory budget on this device: skipped");
+        return Ok(());
+    };
+    eprintln!("budget {before:?}");
+    // lavapipe's budget does not track this process's allocations (its
+    // use stays put); a card's driver does. Here only the shape is checked.
+    ensure!(
+        before.local_budget > 0 && before.local_usage <= before.local_budget,
+        "budget {before:?}"
+    );
+    let mem = Memory::new(dev.clone());
+    let z = mem.uav_buffer(16 << 20)?;
+    ensure!(
+        dev.wait_timeline(&z.timeline, z.value, 20_000)?,
+        "zeroing not done"
+    );
+    ensure!(dev.memory_budget().is_some(), "budget gone");
     Ok(())
 }

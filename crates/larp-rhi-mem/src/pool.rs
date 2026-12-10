@@ -255,6 +255,13 @@ impl<D: Device> Pools<D> {
             return None;
         };
         self.count[2].fetch_add(1, Ordering::Relaxed);
+        // As heaps.rs: card heaps Critical, system-memory heaps Low.
+        let residency = if kind.mapped() {
+            larp_rhi::Residency::Low
+        } else {
+            larp_rhi::Residency::Critical
+        };
+        self.dev.set_heap_residency(&heap, residency);
         let heap = Arc::new(heap);
         let entry = Heap {
             heap: heap.clone(),

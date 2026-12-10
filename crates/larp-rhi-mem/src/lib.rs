@@ -87,9 +87,22 @@ const ZERO_SOURCE: u64 = 4 << 20;
 /// committed memory is zero at creation; Vulkan's is not, so the first use
 /// waits on this).
 pub struct Zeroed<D: Device> {
-    pub buffer: D::Buffer,
+    buffer: Option<D::Buffer>,
+    dev: Arc<D>,
     pub timeline: Arc<D::Timeline>,
     pub value: u64,
+}
+
+impl<D: Device> Zeroed<D> {
+    pub fn buffer(&self) -> &D::Buffer {
+        self.buffer.as_ref().expect("live")
+    }
+    /// The buffer, its timeline and value: the caller now keeps it alive
+    /// until the value is reached (the layer's `retire` rule).
+    pub fn into_parts(mut self) -> (D::Buffer, Arc<D::Timeline>, u64) {
+        let b = self.buffer.take().expect("live");
+        (b, self.timeline.clone(), self.value)
+    }
 }
 
 /// Usage every host buffer of ours carries: copies both ways and raw
@@ -189,9 +202,12 @@ impl<D: Device> Memory<D> {
             },
             Placement::Committed,
         )?;
+        self.dev
+            .set_buffer_residency(&buffer, larp_rhi::Residency::Elevated);
         let (timeline, value) = self.zero(&buffer, 0, size)?;
         Ok(Zeroed {
-            buffer,
+            buffer: Some(buffer),
+            dev: self.dev.clone(),
             timeline,
             value,
         })
@@ -227,6 +243,8 @@ impl<D: Device> Memory<D> {
             mem: MemKind::Device,
             usage: larp_rhi::HeapUse::Buffers,
         })?;
+        self.dev
+            .set_heap_residency(&heap, larp_rhi::Residency::Elevated);
         let whole = self.uav_buffer_from(&heap, 0, lead + size)?;
         let (timeline, value) = self.zero(&whole, 0, lead + size)?;
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
@@ -235,7 +253,8 @@ impl<D: Device> Memory<D> {
         drop(whole);
         Ok((
             Zeroed {
-                buffer,
+                buffer: Some(buffer),
+                dev: self.dev.clone(),
                 timeline,
                 value,
             },
@@ -260,6 +279,13 @@ impl<D: Device> Memory<D> {
         let buffer = self
             .dev
             .create_buffer(&BufferDesc { size, usage, mem }, Placement::Committed)?;
+        // As residency.rs: system-memory buffers Low, card buffers Elevated.
+        let residency = if kind.mapped() {
+            larp_rhi::Residency::Low
+        } else {
+            larp_rhi::Residency::Elevated
+        };
+        self.dev.set_buffer_residency(&buffer, residency);
         let mapped = if kind.mapped() {
             self.dev.mapped(&buffer)
         } else {
@@ -355,12 +381,39 @@ impl<D: Device> Memory<D> {
                 Placement::Committed,
             )
             .ok()?;
+        self.dev
+            .set_buffer_residency(&buffer, larp_rhi::Residency::Elevated);
         let mapped = Some(self.dev.mapped(&buffer)?);
         Some(HostBuffer::Committed {
             buffer,
             mapped,
             size,
         })
+    }
+}
+
+impl<D: Device> Drop for Memory<D> {
+    /// Zeroing copies in flight name their lists and the zero source: wait
+    /// for the last before they go.
+    fn drop(&mut self) {
+        if let Some(z) = self
+            .zero
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = self.dev.wait_timeline(&z.timeline, z.next - 1, 20_000);
+        }
+    }
+}
+
+impl<D: Device> Drop for Zeroed<D> {
+    /// The zeroing copy names the buffer: a buffer dropped before it has run
+    /// (an early return) waits for it, never freeing memory under a copy.
+    fn drop(&mut self) {
+        if self.buffer.is_some() && self.dev.timeline_value(&self.timeline) < self.value {
+            let _ = self.dev.wait_timeline(&self.timeline, self.value, 20_000);
+        }
     }
 }
 
