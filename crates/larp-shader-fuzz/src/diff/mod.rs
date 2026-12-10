@@ -16,6 +16,7 @@ pub mod demo;
 pub mod exec;
 pub mod iface;
 pub mod oracle;
+pub mod side;
 pub mod values;
 pub mod world;
 

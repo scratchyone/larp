@@ -117,15 +117,15 @@ fn translate(a: &Args) {
                     let Some((name, path)) = files.get(i) else { break };
                     let bytes = std::fs::read(path).unwrap_or_default();
                     let t = Instant::now();
-                    let r = std::panic::catch_unwind(|| larp_shader::emit::translate(&bytes));
+                    let r = std::panic::catch_unwind(|| diff::side::translate(&bytes));
                     let ms = t.elapsed().as_secs_f64() * 1e3;
                     let status = match r {
-                        Ok(Ok(s)) => {
+                        Ok((Ok(s), note)) => {
                             std::fs::write(out.join(format!("{name}.dxil")), &s.dxil).unwrap();
                             std::fs::write(out.join(format!("{name}.iface")), iface::dump(&s)).unwrap();
-                            format!("ok {ms:.2}")
+                            format!("ok {ms:.2}{}{note}", if note.is_empty() { "" } else { " " })
                         }
-                        Ok(Err(e)) => format!("err {} {ms:.2} {e}", diff::error_kind(&e)),
+                        Ok((Err(e), _)) => format!("err {} {ms:.2} {e}", diff::error_kind(&e)),
                         Err(p) => {
                             let m = p
                                 .downcast_ref::<String>()
