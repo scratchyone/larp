@@ -114,6 +114,7 @@ mod queues;
 mod record_stats;
 pub mod reflex;
 pub mod regions;
+pub mod replay;
 mod residency;
 pub mod resource;
 pub mod root;
