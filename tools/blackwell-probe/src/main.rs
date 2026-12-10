@@ -413,6 +413,18 @@ mod measure {
                         );
                         let _ = std::fs::write(Path::new(dir).join(f), text);
                     }
+                    for (name, bytes) in &m.target.bin_irs {
+                        let f = format!(
+                            "{}.{}.bin",
+                            safe_name(key),
+                            safe_name(name).replace(' ', "_")
+                        );
+                        let _ = std::fs::write(Path::new(dir).join(f), bytes);
+                    }
+                    if !m.cache_data.is_empty() {
+                        let f = format!("{}.vkcache", safe_name(key));
+                        let _ = std::fs::write(Path::new(dir).join(f), &m.cache_data);
+                    }
                 }
                 if r.regs.is_none() && gpu.has_stats() {
                     r.notes.push(format!(

@@ -82,6 +82,8 @@ pub struct Executable {
     pub stats: Vec<Stat>,
     /// (name, text) of each textual internal representation.
     pub irs: Vec<(String, String)>,
+    /// (name, bytes) of each binary internal representation.
+    pub bin_irs: Vec<(String, Vec<u8>)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -92,6 +94,8 @@ pub struct Measured {
     pub partners: Vec<Executable>,
     pub pipeline_kind: &'static str,
     pub compile_ms: f64,
+    /// vkGetPipelineCacheData of a cache that held only this pipeline.
+    pub cache_data: Vec<u8>,
 }
 
 fn cstr(s: &[c_char]) -> String {
@@ -550,6 +554,12 @@ impl Gpu {
             };
             let main = self.module(spirv)?;
             cleanup_modules.push(main);
+            // SAFETY: valid create info.
+            let cache = unsafe {
+                self.device
+                    .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+            }
+            .unwrap_or(vk::PipelineCache::null());
             let start = std::time::Instant::now();
             let (pipeline, kind, target_stage) = match r.model {
                 Some(Model::Compute) => {
@@ -575,7 +585,7 @@ impl Gpu {
                     // SAFETY: valid create info.
                     let p = unsafe {
                         self.device.create_compute_pipelines(
-                            vk::PipelineCache::null(),
+                            cache,
                             &[info],
                             None,
                         )
@@ -675,11 +685,20 @@ impl Gpu {
                 (None, None) => Executable::default(),
                 (None, Some(_)) => return Err("driver reported no executable for the stage".into()),
             };
+            // SAFETY: the cache is ours and no longer used by a compile.
+            let cache_data = unsafe {
+                let d = self.device.get_pipeline_cache_data(cache).unwrap_or_default();
+                if cache != vk::PipelineCache::null() {
+                    self.device.destroy_pipeline_cache(cache, None);
+                }
+                d
+            };
             Ok(Measured {
                 target,
                 partners,
                 pipeline_kind: kind,
                 compile_ms,
+                cache_data,
             })
         });
         // SAFETY: nothing uses these any more.
@@ -894,7 +913,14 @@ impl Gpu {
                 stages: p.stages,
                 subgroup_size: p.subgroup_size,
                 stats,
-                irs: self.irs(pexec, &ei),
+                irs: self.irs(pexec, &ei, true)
+                    .into_iter()
+                    .map(|(n, b)| {
+                        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                        (n, String::from_utf8_lossy(&b[..end]).into_owned())
+                    })
+                    .collect(),
+                bin_irs: self.irs(pexec, &ei, false),
             });
         }
         Ok(out)
@@ -904,7 +930,8 @@ impl Gpu {
         &self,
         pexec: &ash::khr::pipeline_executable_properties::Device,
         ei: &vk::PipelineExecutableInfoKHR,
-    ) -> Vec<(String, String)> {
+        text: bool,
+    ) -> Vec<(String, Vec<u8>)> {
         let f = pexec
             .fp()
             .get_pipeline_executable_internal_representations_khr;
@@ -933,13 +960,10 @@ impl Gpu {
             }
             reps.iter()
                 .zip(bufs)
-                .filter(|(rep, _)| rep.is_text == vk::TRUE)
-                .map(|(rep, buf)| {
-                    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-                    (
-                        cstr(&rep.name),
-                        String::from_utf8_lossy(&buf[..end]).into_owned(),
-                    )
+                .filter(|(rep, _)| (rep.is_text == vk::TRUE) == text)
+                .map(|(rep, mut buf)| {
+                    buf.truncate(rep.data_size);
+                    (cstr(&rep.name), buf)
                 })
                 .collect()
         }
