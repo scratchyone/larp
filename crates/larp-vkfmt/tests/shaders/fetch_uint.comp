@@ -1,0 +1,11 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// Fetches every texel of an unsigned view into a buffer.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform utexture2D t;
+layout(set = 0, binding = 1) buffer Out { uvec4 v[]; } o;
+layout(push_constant) uniform P { uint width; } p;
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    o.v[c.y * int(p.width) + c.x] = texelFetch(t, c, 0);
+}
