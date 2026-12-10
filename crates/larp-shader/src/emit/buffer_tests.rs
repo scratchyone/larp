@@ -662,6 +662,46 @@ mod gpu {
         assert!(ran > 0, "no SM 6.6 device");
     }
 
+    /// `v_cvt_f32_f64` flushes a tiny f32 result to a zero of its sign, as the console
+    /// does with f32 denormals off (FLOAT_MODE 0xC0): tiny is below 2^-126 after
+    /// rounding to 24 bits with an unbounded exponent, so the band just below 2^-126
+    /// that rounds up to it in f32's own grid is flushed too. "was": the unflushed
+    /// conversion the lowering returned before.
+    #[test]
+    fn cvt_f32_f64_flushes_tiny_results() {
+        // v_cvt_f32_f64 v0, v[1:2]
+        let body = [vop1(0x00F, 0, vgpr(1))];
+        let cases: &[(u64, u32)] = &[
+            (0x36A0_0000_0000_0000, 0x0000_0000), // 2^-149 (was 0x1)
+            (0xB6A0_0000_0000_0000, 0x8000_0000), // -2^-149 (was 0x8000_0001)
+            (0x3794_06A6_FAE1_B9A7, 0x0000_0000), // (was 0xA035)
+            (0x380F_FFFF_C000_0000, 0x0000_0000), // 2^-126 - 2^-149 (was 0x7F_FFFF)
+            (0x380F_FFFF_E800_0000, 0x0000_0000), // in the band (was 0x80_0000)
+            (0x380F_FFFF_F000_0000, 0x0080_0000), // rounds to 2^-126
+            (0xB80F_FFFF_F000_0000, 0x8080_0000),
+            (0x3810_0000_0000_0000, 0x0080_0000), // 2^-126
+            (0x0000_0000_0000_0001, 0x0000_0000), // an f64 denormal
+            (0x8000_0000_0000_0000, 0x8000_0000),
+            (0x3FF0_0000_0000_0000, 0x3F80_0000),
+            (0x7FF0_0000_0000_0000, 0x7F80_0000),
+        ];
+        let input: Vec<[u32; 4]> = cases
+            .iter()
+            .map(|&(x, _)| [x as u32, (x >> 32) as u32, 0, 0])
+            .collect();
+        for wave64 in [false, true] {
+            let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+            run_cases(&shader, &input, |backend, [lo, hi, ..], got| {
+                let x = u64::from(hi) << 32 | u64::from(lo);
+                let want = cases.iter().find(|c| c.0 == x).unwrap().1;
+                assert_eq!(
+                    got, want,
+                    "{backend}, wave64 {wave64}: {x:#018x} gives {got:#010x}, want {want:#010x}"
+                );
+            });
+        }
+    }
+
     /// Codes of the normalized formats sampled below: every code of up to
     /// 10 bits; for 16 bits a stride, the RX 6700 XT's division misses
     /// (257, 261, ...) and the ends.

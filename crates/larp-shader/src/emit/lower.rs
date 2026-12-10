@@ -11067,6 +11067,21 @@ impl<'a> Lower<'a> {
             "v_cvt_f32_f64" => {
                 let (lo, hi) = self.f64_pair(inst, 0)?;
                 let bits = self.f64_to_f32_bits(lo, hi);
+                // The title's FLOAT_MODE (0xC0, [`round16`]) has f32 denormals off, so a
+                // result that is tiny (below 2^-126 once rounded to 24 bits with an
+                // unbounded exponent, as RDNA2 decides it: |x| < 0x380F_FFFF_F000_0000)
+                // is flushed to a zero of its sign.
+                let mag = self.s.m.i32(0x7FFF_FFFF);
+                let mag = self.s.m.bin(c, Bin::And, hi, mag);
+                let (edge_hi, edge_lo) = (self.s.m.i32(0x380F_FFFF), self.s.m.i32(0xF000_0000));
+                let below = self.s.m.cmp(c, pred::IULT, mag, edge_hi);
+                let at = self.s.m.cmp(c, pred::EQ, mag, edge_hi);
+                let lo_below = self.s.m.cmp(c, pred::IULT, lo, edge_lo);
+                let at_below = self.s.m.bin(c, Bin::And, at, lo_below);
+                let tiny = self.s.m.bin(c, Bin::Or, below, at_below);
+                let sign = self.s.m.i32(0x8000_0000);
+                let sign = self.s.m.bin(c, Bin::And, hi, sign);
+                let bits = self.s.m.select(c, tiny, sign, bits);
                 let r = self.as_float(bits);
                 float(self, r)
             }
