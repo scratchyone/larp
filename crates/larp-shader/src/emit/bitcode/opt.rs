@@ -296,7 +296,7 @@ pub const DXC_O3: u64 = 1 << 36;
 /// old value modulo the group's host wave count `n`. The `n` waves of a group get `n`
 /// consecutive old values (mod 2^32), which are `n` distinct residues when `n` divides 2^32
 /// (a power of two; other counts keep the barrier form). Opt-in: `LARP_OPT_WAVE_NUMBER=1`.
-pub const WAVE_NUMBER: u64 = 1 << 37;
+pub const WAVE_NUMBER: u64 = 1 << 39;
 /// The passes over the module.
 pub const MODULE: u64 = DEAD
     | FOLD

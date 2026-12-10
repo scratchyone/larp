@@ -75,7 +75,7 @@ integer atomic of a wave count as the half count.
 
 Half-local programs need each host wave to be exactly one console half in lane order.
 Today's `wave_base` gets that from an LDS counter: every thread zeroes it, **group barrier**,
-each wave's first lane adds 32. With `LARP_OPT_WAVE_NUMBER=1` (opt-in, bit 37) and a group of
+each wave's first lane adds 32. With `LARP_OPT_WAVE_NUMBER=1` (opt-in, bit 39) and a group of
 `n` host waves with `n` a power of two, nobody zeroes the counter: each wave's first lane
 adds 1 and the wave takes `(old mod n) * 32`. The `n` waves read `n` consecutive values
 `g, g+1, .., g+n-1` (mod 2^32) for whatever `g` the dword held, and those have `n` distinct
