@@ -38,10 +38,19 @@ const ROUND_BYTES: usize = 8;
 /// The tables larp ships with (see [`Tables::parse`]).
 const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 
-/// What decides this decoder's output: its source and its tables. The
-/// storage module's store of decoded results is valid only for the decoder
-/// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
+/// The version of what this decoder writes for a given stream and tables.
+/// Raise it with any change to the decoded bytes, and only then: an edit
+/// that leaves them as they are keeps it, and with it every store of
+/// decoded results. `golden_output_is_pinned_to_format_version` fails when
+/// the output changes and it is not raised.
+pub const FORMAT_VERSION: u32 = 1;
+
+const FORMAT_VERSION_BYTES: [u8; 4] = FORMAT_VERSION.to_le_bytes();
+
+/// What decides this decoder's output: [`FORMAT_VERSION`] and its tables.
+/// The storage module's store of decoded results is valid only for the
+/// decoder that filled it; another keeps a store of its own.
+pub const IDENTITY: [&[u8]; 2] = [&FORMAT_VERSION_BYTES, BUILTIN];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -2910,5 +2919,70 @@ mod tests {
         oversized.push(0);
         assert!(Tables::parse_with(&oversized, false).is_err());
         assert!(Tables::parse_with(&[], true).is_err());
+    }
+
+    /// The decoded bytes of [`golden_streams`], hashed, for every
+    /// [`FORMAT_VERSION`] so far, oldest first. A change to them adds a
+    /// version here and raises [`FORMAT_VERSION`] to it.
+    const GOLDEN_OUTPUT: &[(u32, u64)] = &[(1, 0xf2bb_41ab_b6e8_b903)];
+    /// [`golden_streams`]' streams, hashed: a change to the test encoder
+    /// moves the streams, not the decoder.
+    const GOLDEN_INPUT: u64 = 0xd893_8601_2ad3_6f1c;
+
+    fn fnv64(mut hash: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        hash
+    }
+
+    /// Fixed streams of every format, with the BC7 dictionary read both
+    /// ways, decoded: the hashes of the streams and of what they decode to.
+    fn golden_streams() -> (u64, u64) {
+        const START: u64 = 0xcbf2_9ce4_8422_2325;
+        let tables = [Tables::parse_with(BUILTIN, false).unwrap(), Tables::parse_with(BUILTIN, true).unwrap()];
+        let (mut input, mut output) = (START, START);
+        for (old_bc7, decoding) in tables.iter().enumerate() {
+            for &bc in &[1u8, 3, 4, 5, 6, 7] {
+                if old_bc7 == 1 && bc != 7 {
+                    continue;
+                }
+                let (block, _, _) = bc_params(bc);
+                let mut streams: Vec<(usize, Vec<u8>)> = [(1usize, 13usize), (17, 19), (257, 128), (1024, 512)]
+                    .iter()
+                    .map(|&(blocks, frag)| {
+                        let seed = 0x601d_0000 ^ (u64::from(bc) << 32) ^ (blocks as u64) ^ ((frag as u64) << 16);
+                        (blocks, build_bcpack_stream(&tables[0], bc, blocks, seed, frag).0)
+                    })
+                    .collect();
+                streams.push((2048, build_realistic_bcpack_stream(&tables[0], bc, 2048, 0x601d_cafe + u64::from(bc)).0));
+                for (blocks, src) in streams {
+                    let mut dst = vec![0u8; blocks * block];
+                    let ok = decode(bc, &src, &mut dst, decoding).is_ok();
+                    input = fnv64(input, &src);
+                    output = fnv64(fnv64(output, &[u8::from(ok)]), &dst);
+                }
+            }
+        }
+        (input, output)
+    }
+
+    #[test]
+    fn golden_output_is_pinned_to_format_version() {
+        let (input, output) = golden_streams();
+        assert_eq!(input, GOLDEN_INPUT, "the golden streams changed ({input:#018x}): the test encoder moved, set GOLDEN_INPUT and check the output hash again");
+        assert!(GOLDEN_OUTPUT.windows(2).all(|w| w[0].0 < w[1].0), "versions only go up");
+        for (i, (_, a)) in GOLDEN_OUTPUT.iter().enumerate() {
+            assert!(GOLDEN_OUTPUT[i + 1..].iter().all(|(_, b)| b != a), "every version decodes differently");
+        }
+        let &(version, expected) = GOLDEN_OUTPUT.last().unwrap();
+        assert_eq!(version, FORMAT_VERSION, "FORMAT_VERSION is the last version in GOLDEN_OUTPUT");
+        assert_eq!(
+            output,
+            expected,
+            "the decoded bytes changed ({output:#018x}): raise FORMAT_VERSION to {} and add ({}, {output:#018x}) to GOLDEN_OUTPUT",
+            FORMAT_VERSION + 1,
+            FORMAT_VERSION + 1
+        );
     }
 }
