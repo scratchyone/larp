@@ -131,6 +131,8 @@ pub struct Profile {
     pub atomics_ret: usize,
     /// Branches larp's lane form takes wave-wide (`Structured::wide`).
     pub wide: usize,
+    /// For each varying first-lane read: the opcode that made its operand (diagnostics).
+    pub firstlane_from: Vec<&'static str>,
 }
 
 impl Profile {
@@ -278,7 +280,15 @@ pub fn profile(p: &Program, st: &Structured, info: Info) -> Profile {
                 } else if !in_section {
                     match n {
                         "v_readlane_b32" | "v_writelane_b32" => srcs |= src::READLANE,
-                        "v_readfirstlane_b32" if read_vary => srcs |= src::FIRSTLANE,
+                        "v_readfirstlane_b32" if read_vary => {
+                            srcs |= src::FIRSTLANE;
+                            if first {
+                                let from = inst.reads.iter().find(|(r, _)| matches!(r, Reg::V(_))).and_then(|&(_, v)| {
+                                    p.blocks.iter().flat_map(|b| b.insts.iter()).find(|i| i.writes.iter().any(|&(_, w)| w == v)).map(|i| i.name())
+                                });
+                                out.firstlane_from.push(from.unwrap_or("phi/input"));
+                            }
+                        }
                         _ if n.starts_with("v_mbcnt") => srcs |= src::MBCNT,
                         "ds_permute_b32" => srcs |= src::PERMUTE,
                         _ => {}

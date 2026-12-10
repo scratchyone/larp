@@ -62,7 +62,7 @@ fn row(i: usize, c: &[u8], dir: Option<&str>) -> String {
     let kinds: Vec<&str> = wave::classify::src::NAMES.iter().filter(|(k, _)| prof.source_kinds() & k != 0).map(|(_, n)| *n).collect();
     let seen: Vec<&str> = wave::classify::src::NAMES.iter().filter(|(k, _)| prof.observed() & k != 0).map(|(_, n)| *n).collect();
     format!(
-        "{i},{stage},1,{group},{lds},{},{},{},{},{},{},{obl},{why}|{sink}|src={}|obs={}",
+        "{i},{stage},1,{group},{lds},{},{},{},{},{},{},{obl},{why}|{sink}|src={}|obs={}|fl={}",
         prof.class().name(),
         verdict.name(),
         prof.barriers,
@@ -71,6 +71,7 @@ fn row(i: usize, c: &[u8], dir: Option<&str>) -> String {
         prof.atomics_ret,
         kinds.join("+"),
         seen.join("+"),
+        prof.firstlane_from.join("+"),
     )
 }
 
