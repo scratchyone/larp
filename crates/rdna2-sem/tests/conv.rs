@@ -1124,10 +1124,16 @@ fn shard() -> (u64, u64) {
     (i * span, if i + 1 == n { 1 << 32 } else { (i + 1) * span })
 }
 
+/// Worker threads: `CONV_THREADS`, else every core.
+fn threads() -> u64 {
+    std::env::var("CONV_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) as u64)
+}
+
 fn par(lo: u64, hi: u64, f: impl Fn(u64) + Sync) {
-    let t = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4) as u64;
+    let t = threads();
     let chunk = (hi - lo).div_ceil(t);
     std::thread::scope(|sc| {
         for k in 0..t {
@@ -1392,9 +1398,7 @@ fn conv_ternary_random_large() {
     for name in &names {
         let o = op(name);
         let t0 = std::time::Instant::now();
-        let t = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4) as u64;
+        let t = threads();
         std::thread::scope(|sc| {
             for k in 0..t {
                 let (o, modes) = (&o, &modes);
