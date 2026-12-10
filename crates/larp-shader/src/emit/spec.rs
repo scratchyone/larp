@@ -107,7 +107,7 @@ pub(super) fn on() -> bool {
 /// Whether an execution whose views hold `views` may run the variant `guard` was taken for.
 pub fn guard(guard: &[Guard], views: &HashMap<(u8, u32), Vec<u8>>) -> bool {
     guard.iter().all(|&(s, e, b, v)| {
-        views.get(&(s, e)).and_then(|x| x.get(b as usize..b as usize + 4)).map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        views.get(&(s, e / 8)).and_then(|x| x.get(b as usize..b as usize + 4)).map(|w| u32::from_le_bytes(w.try_into().unwrap()))
             == Some(v)
     })
 }
