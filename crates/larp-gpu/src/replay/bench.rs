@@ -215,6 +215,17 @@ struct Active {
     /// The frames are the window's, set when it opens (a live capture's
     /// `LARP_REPLAY_ORACLE=window`).
     follows_window: bool,
+    /// Of the window's frames, the most taken.
+    window_most: Option<u64>,
+}
+
+/// A live capture's oracle frames (`LARP_REPLAY_ORACLE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveFrames {
+    /// `<first>:<end>` of the run.
+    Range(u64, u64),
+    /// The window's frames, once it opens; with `most`, its first that many.
+    Window { most: Option<u64> },
 }
 
 static ACTIVE: std::sync::Mutex<Option<Active>> = std::sync::Mutex::new(None);
@@ -239,7 +250,7 @@ impl Active {
 /// Opens the output in `out` for a play that times `frames` (all when
 /// `None`) as repeat `repeat`, and begins frame 0. Before the player runs.
 pub fn start(out: &Path, frames: Option<(u64, u64)>, repeat: u32) -> anyhow::Result<()> {
-    let mut a = Active { bench: Bench::open(out)?, frames, repeat, frame: 0, open: false, failed: None, follows_window: false };
+    let mut a = Active { bench: Bench::open(out)?, frames, repeat, frame: 0, open: false, failed: None, follows_window: false, window_most: None };
     a.begin();
     *active() = Some(a);
     Ok(())
@@ -249,7 +260,11 @@ pub fn start(out: &Path, frames: Option<(u64, u64)>, repeat: u32) -> anyhow::Res
 /// `frames` of the run, or (`None`) the window's, from when it opens
 /// ([`window_opens`]). Not timed. Frames count presents from the first
 /// call into the layer, as a play counts them.
-pub(crate) fn start_live(out: &Path, frames: Option<(u64, u64)>) -> anyhow::Result<()> {
+pub(crate) fn start_live(out: &Path, live: LiveFrames) -> anyhow::Result<()> {
+    let (frames, window_most) = match live {
+        LiveFrames::Range(a, b) => (Some((a, b)), None),
+        LiveFrames::Window { most } => (None, most),
+    };
     let mut bench = Bench::open(out)?;
     bench.timing_on = false;
     let mut a = Active {
@@ -260,6 +275,7 @@ pub(crate) fn start_live(out: &Path, frames: Option<(u64, u64)>) -> anyhow::Resu
         open: false,
         failed: None,
         follows_window: frames.is_none(),
+        window_most,
     };
     a.begin();
     *active() = Some(a);
@@ -284,6 +300,7 @@ pub(crate) fn window_opens(frame: u64, count: u64) {
     if !a.follows_window {
         return;
     }
+    let count = a.window_most.map_or(count, |most| most.min(count));
     a.frames = Some((frame, frame.saturating_add(count)));
     tracing::info!(first = frame, end = frame.saturating_add(count), "replay capture: the golden oracle takes the window's frames");
     if !a.open && a.frame == frame {
