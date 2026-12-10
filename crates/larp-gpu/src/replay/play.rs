@@ -375,7 +375,7 @@ fn trim_plan(records: &[rec::Record<'_>]) -> anyhow::Result<Skip> {
         .map(|r| r.seq)
         .ok_or_else(|| anyhow::anyhow!("replay: this capture has no window (LARP_REPLAY_WINDOW); play it whole"))?;
     let execute = |r: &rec::Record<'_>| {
-        matches!((r.table, r.slot), (rec::T_QUEUE, 10 | 33) | (rec::T_NEWER_QUEUE, 12 | 35))
+        matches!((r.table, r.slot), (rec::T_QUEUE, 10 | 33) | (rec::T_NEWER_QUEUE, 10 | 35))
     };
     let mut submitted = std::collections::HashSet::new();
     for r in records.iter().filter(|r| r.seq >= window && execute(r)) {
