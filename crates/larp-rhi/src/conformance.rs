@@ -329,7 +329,9 @@ fn sparse_buffer<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
         &[(&h.tl, v)],
     )?;
     ensure!(h.dev.wait_timeline(&h.tl, v, 20_000)?, "bind not done");
-    let pattern: Vec<u8> = (0..2 * g as usize).map(|i| (i * 7 + (i >> 9)) as u8).collect();
+    // Bytes depend on (range, offset in range), never on the granule.
+    let gs = g as usize;
+    let pattern: Vec<u8> = (0..2 * gs).map(|i| ((i % gs) * 7 + (i / gs) * 13 + ((i % gs) >> 9)) as u8).collect();
     let up = h.upload(&pattern)?;
     let rb = h.readback(2 * g)?;
     h.run(QueueKind::Graphics, |l| {
