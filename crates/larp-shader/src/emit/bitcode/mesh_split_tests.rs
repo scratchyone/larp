@@ -31,6 +31,9 @@ struct Shape {
     /// the vertex count read from the first lane (a value every lane holds
     /// alike), and a primitive's dword too (one no vertex needs).
     console_order: bool,
+    /// Thread `l` emits primitive `l ^ prim_xor` (0: its own), every slot
+    /// still written by exactly one thread.
+    prim_xor: u32,
 }
 
 /// A mesh program shaped as the lowering makes the console's meshlet
@@ -143,7 +146,13 @@ fn template(s: Shape) -> (Module, MeshCounts) {
     let (k168, k128) = (k(&mut m, 168), k(&mut m, 128));
     let counts = m.call(e, f_counts, vec![k168, k128, k128]);
     let (k169, z) = (k(&mut m, 169), k(&mut m, 0));
-    let cull = m.call(e, f_indices, vec![k169, flat, z, z, z]);
+    let slot = if s.prim_xor != 0 {
+        let kx = k(&mut m, s.prim_xor);
+        m.bin(e, Bin::Xor, flat, kx)
+    } else {
+        flat
+    };
+    let cull = m.call(e, f_indices, vec![k169, slot, z, z, z]);
     let k94 = k(&mut m, 94);
     let g = m.call(e, f_gid, vec![k94, z]);
     let k16 = k(&mut m, 16);
@@ -246,7 +255,7 @@ fn template(s: Shape) -> (Module, MeshCounts) {
         corners.push(x);
     }
     let sel: Vec<V> = corners.iter().map(|&x| m.select(prim, culled, z, x)).collect();
-    m.call(prim, f_indices, vec![k169, flat, sel[0], sel[1], sel[2]]);
+    m.call(prim, f_indices, vec![k169, slot, sel[0], sel[1], sel[2]]);
     if s.prim_out {
         let (k172, k2) = (m.i32(172), m.i32(2));
         m.call(prim, f_pi, vec![k172, k2, z, c0, flat, flat]);
@@ -573,4 +582,23 @@ fn translations_split_into_the_same_primitives_and_vertices() {
         checked += 1;
     }
     assert!(checked > 0);
+}
+
+/// SCR-1655 red team: a program whose thread `l` emits primitive `l ^ 32`
+/// (each slot written by one thread, a legal mesh program). The index
+/// program fills slot `l` degenerate in thread `l` and stores the real
+/// primitive from thread `l ^ 32`, with no device-memory barrier between the
+/// two threads' stores to the same slot, so which one lands is a race. Here
+/// threads run one after another in id order (the friendliest schedule
+/// there is), and the later thread's degenerate fill still overwrites the
+/// earlier thread's primitive.
+#[test]
+fn scr1655_a_primitive_emitted_by_another_thread_survives_the_degenerate_fill() {
+    for xor in [1u32, 32] {
+        let (ms, _plan) = template(Shape { prim_xor: xor, ..Shape::default() });
+        let mut cs = ms.clone();
+        cs.mesh_index_program(LANES, MAX_PRIMS).expect("the split accepts it");
+        let (p, v) = check_split(&ms, &[], 0, 8, 2, !0);
+        assert!(p > 100 && v > 100, "xor {xor}: too little checked: {p} primitives, {v} vertices");
+    }
 }
