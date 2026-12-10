@@ -203,13 +203,50 @@ impl Gpu {
     }
 
     fn upload_plane(&mut self, p: &PlaneSpec) -> Result<ID3D12Resource> {
+        self.upload_plane_bytes(p, &texels(p))
+    }
+
+    /// A texture holding `data`, read back after `state` (left in COPY_SOURCE).
+    fn read_texture(&mut self, t: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, bpt: u32) -> Result<Vec<u8>> {
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0;
+        unsafe { self.device.GetCopyableFootprints(desc, 0, 1, 0, Some(&mut fp), None, None, Some(&mut total)) };
+        let rb = self.committed(D3D12_HEAP_TYPE_READBACK, &buffer_desc(total), D3D12_RESOURCE_STATE_COPY_DEST, None)?;
+        self.submit(|l| unsafe {
+            l.ResourceBarrier(&[transition(t, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rb),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(t),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            Ok(())
+        })?;
+        let row = (desc.Width as u32 * bpt) as usize;
+        let mut bytes = Vec::with_capacity(row * desc.Height as usize);
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut ptr))?;
+            for y in 0..desc.Height as usize {
+                bytes.extend_from_slice(std::slice::from_raw_parts(ptr.cast::<u8>().add(fp.Offset as usize + y * fp.Footprint.RowPitch as usize), row));
+            }
+            rb.Unmap(0, None);
+        }
+        Ok(bytes)
+    }
+
+    fn upload_plane_bytes(&mut self, p: &PlaneSpec, data: &[u8]) -> Result<ID3D12Resource> {
         let desc = tex_desc(dxgi(p.format), p.width, p.height, D3D12_RESOURCE_FLAG_NONE);
         let tex = self.committed(D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None)?;
         let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total = 0;
         unsafe { self.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut fp), None, None, Some(&mut total)) };
         let up = self.committed(D3D12_HEAP_TYPE_UPLOAD, &buffer_desc(total), D3D12_RESOURCE_STATE_GENERIC_READ, None)?;
-        let data = texels(p);
         let row = (p.width * p.format.bytes()) as usize;
         unsafe {
             let mut ptr = std::ptr::null_mut();
@@ -231,7 +268,7 @@ impl Gpu {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
             };
             l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-            l.ResourceBarrier(&[transition(&tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+            l.ResourceBarrier(&[transition(&tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE)]);
             Ok(())
         })?;
         Ok(tex)
@@ -672,7 +709,7 @@ fn capture_overlay(gpu: &mut Gpu, root: &ID3D12RootSignature, vs: &[u8], ps: &[u
     let rb = gpu.committed(D3D12_HEAP_TYPE_READBACK, &buffer_desc(total), D3D12_RESOURCE_STATE_COPY_DEST, None)?;
     let rtv = gpu.rtv(0, &back);
     gpu.submit(|list| unsafe {
-        list.ResourceBarrier(&[transition(&start, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.ResourceBarrier(&[transition(&start, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         list.CopyResource(&back, &start);
         if let Some(under) = &under {
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -827,7 +864,7 @@ fn capture_sharpen(gpu: &mut Gpu, root: &ID3D12RootSignature, psos: &[ID3D12Pipe
     unsafe { gpu.device.GetCopyableFootprints(&out_desc, 0, 1, 0, Some(&mut fp), None, None, Some(&mut total)) };
     let rb = gpu.committed(D3D12_HEAP_TYPE_READBACK, &buffer_desc(total), D3D12_RESOURCE_STATE_COPY_DEST, None)?;
     gpu.submit(|l| unsafe {
-        l.ResourceBarrier(&[transition(&start, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        l.ResourceBarrier(&[transition(&start, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         l.CopyResource(&output, &start);
         // The title hands DLSS's output in unordered access; copied, then written.
         l.ResourceBarrier(&[
@@ -868,6 +905,254 @@ fn capture_sharpen(gpu: &mut Gpu, root: &ID3D12RootSignature, psos: &[ID3D12Pipe
             bytes.extend_from_slice(std::slice::from_raw_parts(ptr.cast::<u8>().add(fp.Offset as usize + y * fp.Footprint.RowPitch as usize), row));
         }
         rb.Unmap(0, None);
+    }
+    Ok(bytes)
+}
+
+/// `larp-gpu` `mvfg::Shared::new`'s root signature: 16 constants at b0, a
+/// table of t0-t5 then u0-u9, a linear clamp static sampler.
+fn mvfg_root(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
+    let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
+        RangeType: kind,
+        NumDescriptors: count,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: at,
+    };
+    let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 6, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 10, 6)];
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 16 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 2, pDescriptorRanges: ranges.as_ptr() },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        MaxLOD: f32::MAX,
+        ShaderRegister: 0,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        ..Default::default()
+    };
+    let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: params.as_ptr(), NumStaticSamplers: 1, pStaticSamplers: &sampler, Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE };
+    unsafe {
+        let mut b: Option<ID3DBlob> = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut b, None)?;
+        Ok(device.CreateRootSignature(0, blob(&b.context("no root blob")?))?)
+    }
+}
+
+/// `larp-gpu` `mvfg::Context::{make, generate}` and `mvfg::interface` for one case, literally.
+fn capture_mvfg(gpu: &mut Gpu, root: &ID3D12RootSignature, psos: &[ID3D12PipelineState], c: &crate::conform_mvfg::MvfgCase) -> Result<Vec<u8>> {
+    use crate::conform_mvfg::{OUTPUTS, hudless_bytes, inputs};
+    let [w, h] = c.size;
+    let format = dxgi(c.format);
+    let render = c.size;
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let tex = |gpu: &Gpu, s: [u32; 2], f: DXGI_FORMAT, flags, state| gpu.committed(D3D12_HEAP_TYPE_DEFAULT, &tex_desc(f, s[0].max(1), s[1].max(1), flags), state, None);
+    let dilated = tex(gpu, render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav, ua)?;
+    let elements = u64::from(render[0].max(1)) * u64::from(render[1].max(1));
+    let mut keys_desc = buffer_desc(elements * 4);
+    keys_desc.Flags = uav;
+    let keys = gpu.committed(D3D12_HEAP_TYPE_DEFAULT, &keys_desc, ua, None)?;
+    let mut levels = Vec::new();
+    let mut level_size = Vec::new();
+    let mut s = render;
+    for l in 0..=6 {
+        if l > 0 {
+            s = [s[0].div_ceil(2).max(1), s[1].div_ceil(2).max(1)];
+        }
+        levels.push(tex(gpu, s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav, ua)?);
+        level_size.push(s);
+    }
+    let hist_picture = tex(gpu, c.size, format, D3D12_RESOURCE_FLAG_NONE, rest)?;
+    let hist_depth = tex(gpu, render, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, rest)?;
+    let hist_vectors = tex(gpu, render, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, rest)?;
+    let outs = (0..3).map(|_| tex(gpu, c.size, format, uav, ua)).collect::<Result<Vec<_>>>()?;
+    // Inputs, in the state of a shader's read outside the pixel stage.
+    let mut frames = Vec::new();
+    for k in 0..2 {
+        let i = inputs(c, k);
+        let picture = gpu.upload_plane(&i.picture)?;
+        let hudless = gpu.upload_plane_bytes(&i.hudless, &hudless_bytes(&i))?;
+        let depth = gpu.upload_plane(&i.depth)?;
+        let vectors = gpu.upload_plane(&i.vectors)?;
+        frames.push((picture, hudless, depth, vectors));
+    }
+    // `mvfg::Frame`'s inputs rest in a shader's read outside the pixel stage.
+    gpu.submit(|l| unsafe {
+        for (a, b, c2, d) in &frames {
+            l.ResourceBarrier(&[a, b, c2, d].map(|r| transition(r, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, rest)));
+        }
+        Ok(())
+    })?;
+    let views: ID3D12DescriptorHeap = unsafe {
+        gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 16 * 8,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })?
+    };
+    let step = gpu.srv_step as usize;
+    let cpu_at = |slot: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: unsafe { views.GetCPUDescriptorHandleForHeapStart() }.ptr + slot * step };
+    let gpu_at = |slot: usize| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: unsafe { views.GetGPUDescriptorHandleForHeapStart() }.ptr + (slot * step) as u64 };
+    let device = gpu.device.clone();
+    let srv = |r: &ID3D12Resource, f: DXGI_FORMAT, at| unsafe {
+        let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: f,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() } },
+        };
+        device.CreateShaderResourceView(r, Some(&d), at)
+    };
+    let uav_tex = |r: &ID3D12Resource, f: DXGI_FORMAT, at| unsafe {
+        let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: f,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        };
+        device.CreateUnorderedAccessView(r, None::<&ID3D12Resource>, Some(&d), at)
+    };
+    let all_uav = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+        },
+    };
+    let mut table = 0usize;
+    let mut next_out = 0usize;
+    let mut valid = false;
+    let (mut h_render, mut h_scale) = ([0u32; 2], [0f32; 2]);
+    for (k, (picture, hudless, depth, vectors)) in frames.iter().enumerate() {
+        let count = OUTPUTS[k];
+        let targets: Vec<&ID3D12Resource> = outs[next_out..next_out + count].iter().collect();
+        next_out += count;
+        let reset = k == 1 && c.reset_second;
+        let show_b = !valid || reset;
+        let mut flags = crate::mvfg::switches() | crate::mvfg::color_flags(c.color_space);
+        if c.depth_inverted {
+            flags |= 1;
+        }
+        if show_b {
+            flags |= 4;
+        }
+        let scale = [w as f32, h as f32];
+        let a_render = if valid { h_render } else { render };
+        let a_scale = if valid { h_scale } else { scale };
+        let mut tables = Vec::new();
+        for o in &targets {
+            let base = table * 16;
+            table += 1;
+            srv(&hist_picture, format, cpu_at(base));
+            srv(picture, format, cpu_at(base + 1));
+            srv(depth, DXGI_FORMAT_R32_FLOAT, cpu_at(base + 2));
+            srv(vectors, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu_at(base + 3));
+            srv(&hist_depth, DXGI_FORMAT_R32_FLOAT, cpu_at(base + 4));
+            srv(&hist_vectors, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu_at(base + 5));
+            uav_tex(&dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu_at(base + 6));
+            unsafe {
+                let kd = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_UINT,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: (elements) as u32, ..Default::default() } },
+                };
+                device.CreateUnorderedAccessView(&keys, None::<&ID3D12Resource>, Some(&kd), cpu_at(base + 7));
+            }
+            for (l, level) in levels.iter().enumerate() {
+                uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu_at(base + 8 + l));
+            }
+            uav_tex(o, format, cpu_at(base + 15));
+            tables.push(gpu_at(base));
+        }
+        let inter = if k == 1 {
+            let mut t = Vec::new();
+            for o in &targets {
+                let base = table * 16;
+                table += 1;
+                srv(picture, format, cpu_at(base));
+                srv(hudless, format, cpu_at(base + 1));
+                uav_tex(o, format, cpu_at(base + 15));
+                t.push(gpu_at(base));
+            }
+            t
+        } else {
+            Vec::new()
+        };
+        let planes = c.planes;
+        gpu.submit(|l| unsafe {
+            let dispatch = |pass: usize, t: D3D12_GPU_DESCRIPTOR_HANDLE, cs: &[u32; 16], size: [u32; 2]| {
+                l.SetPipelineState(&psos[pass]);
+                l.SetComputeRoot32BitConstants(0, 16, cs.as_ptr().cast(), 0);
+                l.SetComputeRootDescriptorTable(1, t);
+                l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+                l.ResourceBarrier(std::slice::from_ref(&all_uav));
+            };
+            l.SetDescriptorHeaps(&[Some(views.clone())]);
+            l.SetComputeRootSignature(root);
+            let cons = |t: f32, level: u32| crate::mvfg::constants(render, a_render, c.size, scale, a_scale, t, level, flags, planes);
+            if !show_b {
+                dispatch(1, tables[0], &cons(0.5, 0), render);
+            }
+            for (j, &t) in tables.iter().enumerate() {
+                let tt = (j + 1) as f32 / (count + 1) as f32;
+                if !show_b {
+                    dispatch(0, t, &cons(tt, 0), render);
+                    dispatch(2, t, &cons(tt, 0), render);
+                    dispatch(3, t, &cons(tt, 0), render);
+                    for lv in 0..6 {
+                        dispatch(4, t, &cons(tt, lv as u32), level_size[lv + 1]);
+                    }
+                    for lv in (0..6).rev() {
+                        dispatch(5, t, &cons(tt, lv as u32), level_size[lv]);
+                    }
+                }
+                dispatch(6, t, &cons(tt, 0), c.size);
+            }
+            let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
+                l.ResourceBarrier(&[transition(from, rest, D3D12_RESOURCE_STATE_COPY_SOURCE), transition(to, rest, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                l.CopyResource(to, from);
+                l.ResourceBarrier(&[transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, rest), transition(to, D3D12_RESOURCE_STATE_COPY_DEST, rest)]);
+            };
+            copy(picture, &hist_picture);
+            copy(depth, &hist_depth);
+            copy(vectors, &hist_vectors);
+            if !inter.is_empty() {
+                let ic = crate::mvfg::interface_constants(c.size, c.color_space);
+                l.ResourceBarrier(std::slice::from_ref(&all_uav));
+                l.SetPipelineState(&psos[7]);
+                l.SetComputeRoot32BitConstants(0, 16, ic.as_ptr().cast(), 0);
+                for t in &inter {
+                    l.SetComputeRootDescriptorTable(1, *t);
+                    l.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+                }
+                l.ResourceBarrier(std::slice::from_ref(&all_uav));
+            }
+            Ok(())
+        })?;
+        valid = true;
+        h_render = render;
+        h_scale = scale;
+    }
+    let mut bytes = Vec::new();
+    for o in &outs {
+        bytes.extend(gpu.read_texture(o, &tex_desc(format, w, h, uav), ua, c.format.bytes())?);
     }
     Ok(bytes)
 }
@@ -921,6 +1206,25 @@ pub fn run_all(filter: Option<&str>) -> Result<(String, Vec<(&'static str, Resul
         let psos = [sdr?, hdr?];
         for c in nis {
             out.push((c.name, capture_sharpen(&mut gpu, &root, &psos, &c)));
+        }
+    }
+    let mv: Vec<_> = crate::conform_mvfg::cases().into_iter().filter(|c| filter.is_none_or(|f| c.name.contains(f))).collect();
+    if !mv.is_empty() {
+        let root = mvfg_root(&gpu.device)?;
+        let psos = (0..8)
+            .map(|pass| -> Result<ID3D12PipelineState> {
+                let code = compile(&crate::mvfg::source(pass), s!("main"), s!("cs_5_1"))?;
+                Ok(unsafe {
+                    gpu.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                        ..Default::default()
+                    })?
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for c in mv {
+            out.push((c.name, capture_mvfg(&mut gpu, &root, &psos, &c)));
         }
     }
     Ok((name, out))

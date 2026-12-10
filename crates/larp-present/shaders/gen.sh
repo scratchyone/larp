@@ -25,6 +25,14 @@ overlay_vs        overlay.rs   SOURCE         corner  vs_5_1 2    0    0        
 overlay_ps        overlay.rs   SOURCE         shade   ps_5_1 2    0    0        48
 nis_sdr_cs        sharpen.rs   nis:0          main    cs_5_1 1    1    1        112
 nis_hdr_cs        sharpen.rs   nis:1          main    cs_5_1 1    1    1        112
+mvfg_0_cs         mvfg.rs      pass:0         main    cs_5_1 6    10   1        64
+mvfg_1_cs         mvfg.rs      pass:1         main    cs_5_1 6    10   1        64
+mvfg_2_cs         mvfg.rs      pass:2         main    cs_5_1 6    10   1        64
+mvfg_3_cs         mvfg.rs      pass:3         main    cs_5_1 6    10   1        64
+mvfg_4_cs         mvfg.rs      pass:4         main    cs_5_1 6    10   1        64
+mvfg_5_cs         mvfg.rs      pass:5         main    cs_5_1 6    10   1        64
+mvfg_6_cs         mvfg.rs      pass:6         main    cs_5_1 6    10   1        64
+mvfg_7_cs         mvfg.rs      pass:7         main    cs_5_1 6    10   1        64
 "
 : > sources.blake3
 echo "$PASSES" | while read -r name file const entry target srvs uavs samplers push; do
@@ -43,6 +51,10 @@ if sys.argv[2].startswith("nis:"):
     main = open(os.path.join(nis, "NIS_Main.hlsl"), newline="").read()
     scaler = open(os.path.join(nis, "NIS_Scaler.h"), newline="").read()
     text = options + main.replace('#include "NIS_Scaler.h"', scaler, 1)
+elif sys.argv[2].startswith("pass:"):
+    # larp-gpu mvfg::compile(pass): format!("#define PASS {pass}\n{SOURCE}"), SOURCE = mvfg.hlsl.
+    hlsl = open(os.path.join(os.path.dirname(sys.argv[1]), "mvfg.hlsl"), newline="").read()
+    text = f"#define PASS {sys.argv[2][5:]}\n" + hlsl
 else:
     text = re.search(r'const ' + sys.argv[2] + r': &str = r(#*)"(.*?)"\1;', s, re.S).group(2)
 open(sys.argv[3], "w", newline="").write(text)

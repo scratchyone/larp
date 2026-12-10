@@ -39,6 +39,7 @@ pub fn stale() -> Vec<String> {
             let text = match (file, name) {
                 ("sharpen.rs", "nis:0") => Some(crate::sharpen::source(false)),
                 ("sharpen.rs", "nis:1") => Some(crate::sharpen::source(true)),
+                ("mvfg.rs", pass) if pass.starts_with("pass:") => pass[5..].parse().ok().map(crate::mvfg::source),
                 _ => hlsl(file, name).map(str::to_owned),
             };
             let now = text.map(|s| blake3::hash(s.as_bytes()).to_hex().to_string());
@@ -90,6 +91,18 @@ pub const NIS_SDR_CS: ShaderCode<'static> =
     ShaderCode { dxil: include_bytes!("../shaders/nis_sdr_cs.dxbc"), spirv: include_bytes!("../shaders/nis_sdr_cs.spv") };
 pub const NIS_HDR_CS: ShaderCode<'static> =
     ShaderCode { dxil: include_bytes!("../shaders/nis_hdr_cs.dxbc"), spirv: include_bytes!("../shaders/nis_hdr_cs.spv") };
+
+/// MVFG's eight passes by PASS (`mvfg::compile`): t0-t5, u0-u9, s0, 64 push bytes.
+pub const MVFG_CS: [ShaderCode<'static>; 8] = [
+    ShaderCode { dxil: include_bytes!("../shaders/mvfg_0_cs.dxbc"), spirv: include_bytes!("../shaders/mvfg_0_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/mvfg_1_cs.dxbc"), spirv: include_bytes!("../shaders/mvfg_1_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/mvfg_2_cs.dxbc"), spirv: include_bytes!("../shaders/mvfg_2_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/mvfg_3_cs.dxbc"), spirv: include_bytes!("../shaders/mvfg_3_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/mvfg_4_cs.dxbc"), spirv: include_bytes!("../shaders/mvfg_4_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/mvfg_5_cs.dxbc"), spirv: include_bytes!("../shaders/mvfg_5_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/mvfg_6_cs.dxbc"), spirv: include_bytes!("../shaders/mvfg_6_cs.spv") },
+    ShaderCode { dxil: include_bytes!("../shaders/mvfg_7_cs.dxbc"), spirv: include_bytes!("../shaders/mvfg_7_cs.spv") },
+];
 
 #[cfg(test)]
 mod tests {
