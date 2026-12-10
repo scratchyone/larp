@@ -193,6 +193,7 @@ pub(crate) fn classify(f: &Fixed, p: &Programs) -> Class {
     match f.depth_func {
         func::LESS | func::LESS_EQUAL => Class::Write(Op::Min),
         func::GREATER | func::GREATER_EQUAL => Class::Write(Op::Max),
+        func::EQUAL | func::NOT_EQUAL | func::ALWAYS => Class::No(Reason::Func),
         _ => Class::No(Reason::Func),
     }
 }
@@ -639,8 +640,7 @@ impl Track {
 
     fn finish(&mut self, p: Pass) {
         #[cfg(test)]
-        self.ended.push(p);
-        #[cfg(not(test))]
+        self.ended.push(p.clone());
         pass_ended(p);
     }
 
@@ -709,7 +709,9 @@ pub(crate) fn primitives(topology: u32, vertices: u32, instances: u32) -> u64 {
 }
 
 /// Census fields for a draw's tape line (`crate::tape`, HOME-3002's
-/// recorder): `dq`, `dp`, `dk`, `dku`, `dprim`, as raw JSON values.
+/// recorder): `dq`, `dp`, `dk`, `dku`, `dprim`, as raw JSON values. Not
+/// called until this branch and the tape's are joined.
+#[allow(dead_code)]
 pub(crate) fn tape_fields(d: &Draw, pass_seq: u64) -> [(&'static str, String); 5] {
     let dq = match d.class {
         Class::Write(Op::Min) => "\"min\"".to_owned(),
