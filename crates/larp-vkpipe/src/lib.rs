@@ -9,6 +9,7 @@
 
 pub mod build;
 pub mod cache;
+pub mod config;
 pub mod d3d;
 pub mod dxil;
 pub mod map;
