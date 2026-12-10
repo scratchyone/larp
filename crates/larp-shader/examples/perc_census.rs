@@ -6,7 +6,7 @@
 //! (`PerceptualStats`). Host settings as larp-gpu sets them on a 5070 Ti
 //! (wave32, hardware f16 RTZ, native 16-bit, NVIDIA). `CENSUS_STRIDE` /
 //! `CENSUS_OFFSET` take containers `i % stride == offset`; `CENSUS_THREADS`
-//! (default all cores). Reads only the file it is given; writes only counts.
+//! (default all cores); `CENSUS_ONLY` (comma-separated indices). Reads only the file it is given; writes only counts.
 use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,7 +32,11 @@ fn main() {
         o += n;
     }
     let (stride, offset): (usize, usize) = (env("CENSUS_STRIDE", 1), env("CENSUS_OFFSET", 0));
-    let pick: Vec<usize> = (0..cs.len()).filter(|&i| i % stride == offset).collect();
+    let only: Option<Vec<usize>> =
+        std::env::var("CENSUS_ONLY").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect());
+    let pick: Vec<usize> = (0..cs.len())
+        .filter(|&i| i % stride == offset && only.as_ref().is_none_or(|o| o.contains(&i)))
+        .collect();
     let threads = env("CENSUS_THREADS", std::thread::available_parallelism().map_or(1, |n| n.get()));
     let next = AtomicUsize::new(0);
     let rows = Mutex::new(Vec::new());
