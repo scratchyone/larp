@@ -221,7 +221,7 @@ fn guide_functional_examples() {
 
 #[test]
 fn anyps5_hardware_vectors() {
-    let text = include_str!("data/anyps5_trans.txt");
+    let text = { let Some(t) = hw_data("anyps5_trans.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t };
     let mut ops_by_name: HashMap<&str, ops::Op> = HashMap::new();
     let mut stats: HashMap<(String, String), [u64; 3]> = HashMap::new();
     let mut bad = Vec::new();
@@ -288,7 +288,7 @@ fn rcp_exponent_structure_matches_hardware() {
             )
         })
     }
-    let text = include_str!("data/anyps5_trans.txt");
+    let text = { let Some(t) = hw_data("anyps5_trans.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t };
     let rows: Vec<(u128, u128)> = text
         .lines()
         .filter(|l| l.ends_with("RcpHardware"))
@@ -841,4 +841,13 @@ fn f32_axioms_exhaustive() {
         assert_eq!(fails.into_inner(), 0, "{name}");
         eprintln!("{name}: axioms hold on every in-domain argument");
     }
+}
+
+/// AnyPS5's measured tables are GPL-2.0-only, so they live outside the crate: the
+/// directory `RDNA2_SEM_HW_DATA` names (a checkout of the tables). Unset: the test
+/// prints that it skipped.
+fn hw_data(name: &str) -> Option<&'static str> {
+    let dir = std::env::var("RDNA2_SEM_HW_DATA").ok()?;
+    let text = std::fs::read_to_string(std::path::Path::new(&dir).join(name)).unwrap_or_else(|e| panic!("{dir}/{name}: {e}"));
+    Some(Box::leak(text.into_boxed_str()))
 }

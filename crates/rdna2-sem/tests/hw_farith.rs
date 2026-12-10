@@ -63,7 +63,7 @@ fn eval(op: &str, mode: u32, src: &[u128]) -> u128 {
 
 #[test]
 fn anyps5_measured_rows() {
-    let text = include_str!("data/anyps5_farith.txt");
+    let text = { let Some(t) = hw_data("anyps5_farith.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t };
     let mut bad: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut n = 0;
     for line in text.lines().filter(|l| !l.is_empty()) {
@@ -96,4 +96,13 @@ fn anyps5_measured_rows() {
         eprintln!("{k}: {} bad, e.g. {}", v.len(), v[..v.len().min(3)].join("; "));
     }
     assert_eq!(total, 0, "{total} of {n} measured rows differ");
+}
+
+/// AnyPS5's measured tables are GPL-2.0-only, so they live outside the crate: the
+/// directory `RDNA2_SEM_HW_DATA` names (a checkout of the tables). Unset: the test
+/// prints that it skipped.
+fn hw_data(name: &str) -> Option<&'static str> {
+    let dir = std::env::var("RDNA2_SEM_HW_DATA").ok()?;
+    let text = std::fs::read_to_string(std::path::Path::new(&dir).join(name)).unwrap_or_else(|e| panic!("{dir}/{name}: {e}"));
+    Some(Box::leak(text.into_boxed_str()))
 }
