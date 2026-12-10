@@ -34,12 +34,12 @@ fn s_lshl(d: u32, s: u32, by: u32) -> u32 {
     0x8000_0000 | 0x1e << 23 | d << 16 | (128 + by) << 8 | s
 }
 
-/// `buffer_load_dword v5, off, s[rsrc:rsrc+3], 0`.
+/// `buffer_load_dword v5, v0, s[rsrc:rsrc+3], 0` (no index or offset: v0 unread).
 fn buffer_load(rsrc: u32) -> [u32; 2] {
     [0xE030_0000, 0x8000_0500 | (rsrc >> 2) << 16]
 }
 
-/// `buffer_store_dword v4, off, s[rsrc:rsrc+3], 0`.
+/// `buffer_store_dword v4, v0, s[rsrc:rsrc+3], 0` (v0 unread).
 fn buffer_store(rsrc: u32) -> [u32; 2] {
     [0xE070_0000, 0x8000_0400 | (rsrc >> 2) << 16]
 }
@@ -91,17 +91,26 @@ fn copy() -> Vec<u32> {
 
 #[test]
 fn the_words_say_what_they_should() {
-    let t = text(&copy());
-    assert_eq!(t[4], "s_load_dwordx4 s[8:11], s[4:5], 0x40");
-    assert_eq!(t[5], "s_load_dwordx4 s[16:19], s[6:7], 0x20");
-    assert!(t[6].starts_with("buffer_load_dword v5, off, s[8:11], 0"), "{}", t[6]);
-    assert!(t[7].starts_with("buffer_store_dword v4, off, s[16:19], 0"), "{}", t[7]);
-    let t = text(&words(&[&BASES, &[s_lshl(12, 2, 5)], &s_load_by(8, 4, 12)]));
-    assert_eq!(t[4], "s_lshl_b32 s12, s2, 5");
-    assert_eq!(t[5], "s_load_dwordx4 s[8:11], s[4:5], s12");
-    let t = text(&words(&[&BASES, &s_load(8, 8, 4, 0x30), &s_load(1, 8, 4, -32)]));
-    assert_eq!(t[4], "s_load_dwordx8 s[8:15], s[4:5], 0x30");
-    assert!(t[5].starts_with("s_load_dword s8, s[4:5], -0x20") || t[5].starts_with("s_load_dword s8, s[4:5], 0x1fffe0"), "{}", t[5]);
+    assert_eq!(
+        text(&copy())[4..],
+        [
+            "s_load_dwordx4 s[8:11], s[4:5], 0x000040",
+            "s_load_dwordx4 s[16:19], s[6:7], 0x000020",
+            "buffer_load_dword v5, v0, s[8:11], 0",
+            "buffer_store_dword v4, v0, s[16:19], 0",
+        ]
+    );
+    let w = words(&[&[s_lshl(12, 2, 5)], &s_load_by(8, 4, 12), &s_load(8, 8, 4, 0x30), &s_load(1, 8, 4, -32), &s_load(1, 20, 4, 100)]);
+    assert_eq!(
+        text(&w),
+        [
+            "s_lshl_b32 s12, s2, 5",
+            "s_load_dwordx4 s[8:11], s[4:5], s12",
+            "s_load_dwordx8 s[8:15], s[4:5], 0x000030",
+            "s_load_dword s8, s[4:5], 0x1fffe0",
+            "s_load_dword s20, s[4:5], 0x000064",
+        ]
+    );
 }
 
 #[test]

@@ -3784,6 +3784,11 @@ impl State {
             }
             let views = stage.root_cbvs.iter().chain(&stage.root_srvs).map(|v| (v.0, false));
             for (slot, uav) in views.chain(stage.root_uavs.iter().map(|v| (v.0, true))) {
+                // Ours, written by the CPU alone: the table lists in scratch
+                // memory and the view heap's raw view shifts.
+                if !uav && (slot == larp_shader::emit::SLOT_TABLES || slot == larp_shader::emit::SLOT_SHIFTS) {
+                    continue;
+                }
                 if slot >= larp_shader::emit::sites::SLOT_RTAS {
                     return Access::unknown();
                 }
