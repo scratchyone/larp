@@ -504,6 +504,15 @@ pub fn root_dwords_share(stage: HwStage) -> u32 {
     }
 }
 
+/// The native program [`translate`] works on and its SSA form, for larp-decomp.
+#[cfg(feature = "decomp")]
+pub fn decomp_input(container: &[u8]) -> Result<(crate::native::NativeProgram, crate::ir::Program), ShaderError> {
+    let c = Container::parse(container)?;
+    let native = translated_program(&c)?;
+    let p = crate::spill::build(&native)?;
+    Ok((native, p))
+}
+
 fn translate_once(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
