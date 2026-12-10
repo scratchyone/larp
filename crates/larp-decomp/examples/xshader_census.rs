@@ -336,10 +336,9 @@ fn main() {
     std::thread::scope(|s| {
         for _ in 0..threads {
             std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || {
-                loop {
-                    // Every 8th program first, then the next residue: a run cut short is
-                    // still a set of whole strided slices.
-                    let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                // Every 8th program first, then the next residue: a run cut short is still
+                // a set of whole strided slices.
+                while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let c = cs[i];
                     if done.contains(&i) {
                         continue;
