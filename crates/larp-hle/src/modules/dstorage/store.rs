@@ -291,6 +291,8 @@ impl Hasher for KeyHasher {
 type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
 
 struct Store {
+    /// The store's folder.
+    dir: PathBuf,
     /// The data file in use, set once the store is read ([`load`]).
     data: OnceLock<PathBuf>,
     cap: u64,
@@ -305,6 +307,7 @@ struct Store {
 impl Store {
     fn new(dir: &Path, cap: u64) -> Self {
         Self {
+            dir: dir.to_path_buf(),
             data: OnceLock::new(),
             cap,
             max_entries: MAX_ENTRIES,
@@ -385,7 +388,7 @@ pub(crate) fn open(dir: PathBuf) {
         .name("dstorage store".into())
         .spawn(move || {
             let Some(store) = STORE.get() else { return };
-            match load(store, &dir) {
+            match load(store, &store.dir) {
                 Ok(files) => {
                     STATE.store(READY, Release);
                     write(store, files);
