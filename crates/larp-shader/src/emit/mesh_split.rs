@@ -38,7 +38,15 @@ pub struct MeshSplit {
     pub lanes: u32,
     /// Triangle slots a group writes.
     pub max_prims: u32,
+    /// The index program for a run of draws in one dispatch (None: not made
+    /// yet): group `g` finds its draw in a table (`t0` in
+    /// [`SPLIT_BATCH_SPACE`]), and reads that draw's user data (`t1` there).
+    pub index_cs_batched: Option<HostShader>,
 }
+
+/// The register space of a batched index program's run of draws: `b0`
+/// (draws, groups), `t0` (the draw table), `t1` (the draws' user data).
+pub const SPLIT_BATCH_SPACE: u32 = 8;
 
 /// The VS-split of the mesh program `container` for a pipeline with the
 /// pixel stage `pixel` (as [`super::translate_mesh_for`]). An error when the
@@ -71,6 +79,7 @@ fn split_of(translate: impl FnOnce() -> Result<HostShader, ShaderError>) -> Resu
         index_cs: stage(HwStage::Cs, split.cs),
         lanes: split.lanes,
         max_prims: split.max_prims,
+        index_cs_batched: None,
     };
     Ok((ms, split))
 }

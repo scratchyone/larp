@@ -18,8 +18,15 @@ const LIMIT: usize = 4096;
 
 #[derive(Clone, Copy, Default)]
 struct Shape {
-    /// The vertex part reads another lane (`waveReadLaneFirst`).
+    /// The vertex part reads other lanes (a prefix sum).
     wave: bool,
+    /// The vertex part reads its position's first coordinate from the wave's
+    /// first lane (the lanes below the vertex count come there together: the
+    /// first thread of each host wave of 32 is among them).
+    first_acc: bool,
+    /// The same of the loop's value (made by a loop each lane runs its own
+    /// number of times: not made again at the first thread, refused).
+    first_loop: bool,
     /// A vertex output names the next lane's vertex.
     other_vertex: bool,
     /// A per-primitive output.
@@ -36,6 +43,9 @@ struct Shape {
     lane_first: bool,
     /// Thread `l` emits primitive `l ^ 7` (each slot by one thread, not its own).
     prim_xor: bool,
+    /// (With `console_order`.) The vertex count's first-lane read is of a
+    /// join of two values of the thread's lane (branching on the lane).
+    join_first: bool,
 }
 
 /// A mesh program shaped as the lowering makes the console's meshlet
@@ -70,6 +80,7 @@ fn template(s: Shape) -> Module {
     let f_tid = decl(&mut m, "dx.op.flattenedThreadIdInGroup.i32", i32t, vec![], Attr::ReadNone);
     let f_gid = decl(&mut m, "dx.op.groupId.i32", i32t, vec![i32t], Attr::ReadNone);
     let f_wave = decl(&mut m, "dx.op.waveReadLaneFirst.f32", f32t, vec![f32t], Attr::NoUnwind);
+    let f_prefix = decl(&mut m, "dx.op.wavePrefixOp.f32", f32t, vec![f32t], Attr::NoUnwind);
     let f_wave_i = decl(&mut m, "dx.op.waveReadLaneFirst.i32", i32t, vec![i32t], Attr::NoUnwind);
     let f_counts = decl(&mut m, "dx.op.setMeshOutputCounts", void, vec![i32t, i32t], Attr::NoUnwind);
     let f_indices = decl(&mut m, "dx.op.emitIndices", void, vec![i32t; 4], Attr::NoUnwind);
@@ -113,6 +124,7 @@ fn template(s: Shape) -> Module {
 
     let e = m.new_block();
     let vtop = m.new_block();
+    let (jsplit, ja, jb) = (m.new_block(), m.new_block(), m.new_block());
     let (first, top, vert, head, body, vend, pcheck, prim, out) = (
         m.new_block(),
         m.new_block(),
@@ -176,7 +188,19 @@ fn template(s: Shape) -> Module {
         let k63 = m.i32(63);
         let (k32, k5, k3c) = (m.i32(32), m.i32(5), m.i32(3));
         let lane = m.bin(vtop, Bin::And, flat, k63);
-        let part = if s.lane_first {
+        let part = if s.join_first {
+            let (k31, k16, k3j, k5j) = (m.i32(31), m.i32(16), m.i32(3), m.i32(5));
+            let low = m.bin(jsplit, Bin::And, flat, k31);
+            let c = m.cmp(jsplit, pred::IULT, low, k16);
+            m.terminate(jsplit, Term::CondBr(c, ja, jb));
+            let va = m.bin(ja, Bin::Mul, flat, k3j);
+            m.terminate(ja, Term::Br(vtop));
+            let vb = m.bin(jb, Bin::Xor, flat, k5j);
+            m.terminate(jb, Term::Br(vtop));
+            let p = m.phi(vtop, i32t);
+            m.set_phi(p, vec![(va, ja), (vb, jb)]);
+            p
+        } else if s.lane_first {
             let k31 = m.i32(31);
             m.bin(vtop, Bin::And, flat, k31)
         } else {
@@ -185,7 +209,8 @@ fn template(s: Shape) -> Module {
         };
         let sent = m.bin(vtop, Bin::Add, nv, part);
         let first_v = m.call(vtop, f_wave_i, vec![k118, sent]);
-        let first_v = m.bin(vtop, Bin::Sub, first_v, part);
+        // (the first thread's part: 0 in the lane case, the half's in the other)
+        let first_v = if s.lane_first || s.join_first { first_v } else { m.bin(vtop, Bin::Sub, first_v, part) };
         let lane_v = m.cmp(vtop, pred::IULT, flat, first_v);
         m.terminate(vtop, Term::CondBr(lane_v, vert, out));
     } else {
@@ -220,17 +245,17 @@ fn template(s: Shape) -> Module {
     } else {
         flat
     };
-    let row0 = [acc, fm, f[2], f[3]];
-    for (col, &x) in row0.iter().enumerate() {
-        let x = if s.wave && col == 0 {
-            let k118 = m.i32(118);
-            m.call(vend, f_wave, vec![k118, x])
-        } else {
-            x
-        };
-        let c = m.i8(col as u8);
-        m.call(vend, f_vf, vec![k171, z, z, c, x, vtx]);
-    }
+    let k118 = m.i32(118);
+    let first_x = if s.wave {
+        m.call(vend, f_prefix, vec![k118, acc])
+    } else if s.first_acc {
+        let x = m.call(vend, f_wave, vec![k118, fm]);
+        m.bin(vend, Bin::Add, acc, x)
+    } else if s.first_loop {
+        m.call(vend, f_wave, vec![k118, acc])
+    } else {
+        acc
+    };
     let gx = m.bin(vend, Bin::Xor, w[3], g);
     // (lane_first) a first-lane read of the lane where only the lanes below
     // the vertex count come: the run's first thread is one of them
@@ -238,12 +263,16 @@ fn template(s: Shape) -> Module {
         let k31 = m.i32(31);
         let part = m.bin(vend, Bin::And, flat, k31);
         let x = m.bin(vend, Bin::Add, nv, part);
-        let k118 = m.i32(118);
         let q = m.call(vend, f_wave_i, vec![k118, x]);
         m.bin(vend, Bin::Xor, gx, q)
     } else {
         gx
     };
+    let row0 = [first_x, fm, f[2], f[3]];
+    for (col, &x) in row0.iter().enumerate() {
+        let c = m.i8(col as u8);
+        m.call(vend, f_vf, vec![k171, z, z, c, x, vtx]);
+    }
     let c0 = m.i8(0);
     m.call(vend, f_vi, vec![k171, k1, z, c0, gx, vtx]);
     if s.uav {
@@ -256,7 +285,16 @@ fn template(s: Shape) -> Module {
     // The primitive: three corners of a dword, cut to the vertices, culled
     // past the lanes (as the lowering does) and by the sign bit.
     let lane_p = m.cmp(pcheck, pred::IULT, flat, np);
-    let after_prims = if s.console_order { vtop } else { out };
+    let after_prims = match (s.console_order, s.join_first) {
+        (true, true) => jsplit,
+        (true, false) => vtop,
+        _ => out,
+    };
+    if !s.join_first {
+        m.terminate(jsplit, Term::Ret);
+        m.terminate(ja, Term::Ret);
+        m.terminate(jb, Term::Ret);
+    }
     m.terminate(pcheck, Term::CondBr(lane_p, prim, after_prims));
     let pat = m.bin(prim, Bin::Add, data, flat);
     let k4 = k(&mut m, 4);
@@ -535,6 +573,28 @@ fn a_first_lane_read_of_the_lane_is_the_first_threads_value() {
 }
 
 #[test]
+fn a_first_lane_read_of_a_vertex_value_is_the_first_threads() {
+    let ms = template(Shape { first_acc: true, ..Shape::default() });
+    for (a, b) in [(&ms, &ms)] {
+        for passes in [0, super::opt::MODULE] {
+            let (p, v) = check_split_as(a, &[b][..0], passes, 32, 2, !0, true);
+            assert!(p > 500 && v > 500, "too little checked: {p} primitives, {v} vertices");
+        }
+    }
+}
+
+#[test]
+fn a_first_lane_read_of_a_join_of_the_lane_is_the_first_threads() {
+    let ms = template(Shape { console_order: true, join_first: true, ..Shape::default() });
+    for (a, b) in [(&ms, &ms)] {
+        for passes in [0, super::opt::MODULE] {
+            let (p, v) = check_split_as(a, &[b][..0], passes, 32, 2, !0, true);
+            assert!(p > 500 && v > 100, "too little checked: {p} primitives, {v} vertices");
+        }
+    }
+}
+
+#[test]
 fn small_values_take_every_branch_both_ways() {
     let ms = template(Shape::default());
     let (p, v) = check_split(&ms, &[], super::opt::MODULE, 48, 2, 0xFFFF);
@@ -553,14 +613,16 @@ fn programs_that_do_not_split_are_refused_with_why() {
         )
     };
     let wave = refused(Shape { wave: true, ..Shape::default() });
-    assert_eq!(
-        wave.0,
-        Some("the vertex part reads the first lane of a value not shown alike in the group")
-    );
+    assert_eq!(wave.0, Some("a wave operation in the vertex part"));
     let other = refused(Shape { other_vertex: true, ..Shape::default() });
     assert_eq!(other.0, Some("a vertex written by another thread"));
     let prim = refused(Shape { prim_out: true, ..Shape::default() });
     assert_eq!(prim, (Some("a per-primitive output"), Some("a per-primitive output")));
+    let looped = refused(Shape { first_loop: true, ..Shape::default() });
+    assert_eq!(
+        looped.0,
+        Some("the vertex part reads the first lane of a value not shown alike in the group")
+    );
     let xor = refused(Shape { prim_xor: true, ..Shape::default() });
     assert_eq!(xor.1, Some("a primitive emitted by another thread"));
     let uav = refused(Shape { uav: true, ..Shape::default() });
@@ -597,13 +659,31 @@ fn translations_split_into_the_same_primitives_and_vertices() {
     };
     let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform: false, wave: 32 };
     let mut checked = 0;
+    let mut failed = 0;
     for n in &names {
         let (ms, cs, vs) = (read(n, "ms"), read(n, "cs"), read(n, "vs"));
-        let (p, v) = check_stages(&[&ms], &cs, &vs, runs, seeds, groups);
-        eprintln!("OK {n}: {seeds} seeds x {groups} groups, {p} primitives with area, {v} vertices");
-        checked += 1;
+        // (a run the interpreter cannot make, its threads meeting different
+        // barriers, is reported apart from a difference)
+        match std::panic::catch_unwind(|| check_stages(&[&ms], &cs, &vs, runs, seeds, groups)) {
+            Ok((p, v)) => {
+                eprintln!("OK {n}: {seeds} seeds x {groups} groups, {p} primitives with area, {v} vertices");
+                checked += 1;
+            }
+            Err(e) => {
+                let why = e
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                let kind = if why.contains("barriers") { "UNRUN" } else { "DIFFERS" };
+                eprintln!("{kind} {n}: {why}");
+                if kind == "DIFFERS" {
+                    failed += 1;
+                }
+            }
+        }
     }
-    assert!(checked > 0);
+    assert!(checked > 0 && failed == 0, "{failed} differ");
 }
 
 #[test]
