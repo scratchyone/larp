@@ -183,7 +183,10 @@ pub fn tick(player: impl Fn(&str) -> Option<f64>, menu_open: bool) -> Vec<Give> 
             masked: menu_open || (upscaling && !f.world),
         };
         if let Some(p) = s.probe.as_mut() {
-            gives.extend(p.frame(&f, moment, larp_gpu::dlss::frame_resets()));
+            for g in p.frame(&f, moment, larp_gpu::dlss::frame_resets()) {
+                s.giving[g.knob] = Some(g.value);
+                gives.push(g);
+            }
             continue;
         }
         // A frame with pipelines in the making is no measure of the scene
