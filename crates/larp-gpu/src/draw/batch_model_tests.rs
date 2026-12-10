@@ -1069,3 +1069,116 @@ fn batch_line_tolerates_no_frames() {
     super::batch_line(0.0);
     let _ = DrawBatch::default();
 }
+
+/// The same scenarios through [`Sent`] onto the Vulkan sink: root arguments
+/// become push data per bind point and batches are replayed record by
+/// record (`larp_rhi_rec::Recorder`). Interpreting the recorded command
+/// stream (one shared push range, as larp-rhi pipelines have), every draw
+/// must read what it read on the reference list, one by one.
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_push_data_runs_every_draw_with_the_root_arguments_of_the_draws_one_by_one() {
+    use larp_rhi_rec::mock::{Mock, MockList, Op as VkOp};
+    use larp_rhi_rec::{Identity, ParamKind, Point, PushLayout, Recorder};
+
+    use super::vk_sink::VkSink;
+
+    let kinds = |l: &[Decl]| -> Vec<ParamKind> {
+        l.iter()
+            .map(|d| match d {
+                Decl::Constants(n) => ParamKind::Constants(*n),
+                Decl::Cbv | Decl::Srv | Decl::Uav => ParamKind::View,
+                Decl::Table => ParamKind::Table,
+            })
+            .collect()
+    };
+    let mut rng = Rng(0x5eed_d3d1_2e1e_c7u64);
+    let (mut checked, mut unrolled, mut too_big) = (0usize, 0u64, 0);
+    for case in 0..1500 {
+        let s = scenario(&mut rng);
+        let _refuse = rng.chance(8);
+        let want = reference(&s);
+        let (Ok(g), Ok(c)) = (
+            PushLayout::packed(&kinds(&s.layout[0]), 0, larp_rhi::PUSH_BYTES),
+            PushLayout::packed(&kinds(&s.layout[1]), 0, larp_rhi::PUSH_BYTES),
+        ) else {
+            too_big += 1;
+            continue;
+        };
+        let mut rec: Recorder<Mock> = Recorder::new();
+        rec.set_layout(Point::Graphics, &g);
+        rec.set_layout(Point::Compute, &c);
+        let mut list = MockList::default();
+        {
+            let sink = VkSink {
+                id: 7,
+                seq: Cell::new(0),
+                rec: RefCell::new(&mut rec),
+                list: RefCell::new(&mut list),
+                resolve: &Identity,
+            };
+            let mut sent = Sent::default();
+            sent.begin(false);
+            sent.begin(true);
+            let name: std::sync::Arc<str> = "vulkan".into();
+            let put = |sent: &mut Sent, compute: bool, op: &Op| unsafe {
+                match op {
+                    Op::Constants(p, w) => sent.constants(&sink, compute, *p, w),
+                    Op::View(p, kind, v) => sent.set(&sink, compute, *p, *kind, *v),
+                }
+            };
+            for (compute, op) in &s.before {
+                put(&mut sent, *compute, op);
+            }
+            for d in &s.draws {
+                if sent.has_batch() && sent.batch.pso != d.pso && d.pso % 2 == 0 {
+                    sent.flush_batch(&sink, Why::Pipeline);
+                }
+                sent.begin_capture();
+                for op in &d.ops {
+                    put(&mut sent, d.kind.compute(), op);
+                }
+                sent.commit_staged(&sink, d.kind, d.pso, None, &name, d.args);
+            }
+            sent.flush_batch(&sink, Why::Close);
+        }
+        rec.finish(&mut list);
+        unrolled += rec.stats.unrolled_records;
+        assert_eq!(super::vk_sink::REFUSED.load(std::sync::atomic::Ordering::Relaxed), 0, "case {case}: refused");
+        // Run the stream: one push range; each action sees it as it is.
+        let mut push = [0u32; 64];
+        let mut ran: Vec<(BatchKind, Vec<u32>, [u32; 64])> = Vec::new();
+        for op in &list.ops {
+            match op {
+                VkOp::Push(at, w) => push[*at as usize / 4..*at as usize / 4 + w.len()].copy_from_slice(w),
+                VkOp::Dispatch(x, y, z) => ran.push((BatchKind::Dispatch, vec![*x, *y, *z], push)),
+                VkOp::Mesh(x, y, z) => ran.push((BatchKind::DispatchMesh, vec![*x, *y, *z], push)),
+                VkOp::Draw(a, b, c, d) => ran.push((BatchKind::Draw, vec![*a, *b, *c, *d], push)),
+                VkOp::DrawIndexed(a, b, c, d, e) => {
+                    ran.push((BatchKind::DrawIndexed, vec![*a, *b, *c, *d as u32, *e], push))
+                }
+                VkOp::BeginRender { .. } | VkOp::EndRender => {}
+                other => panic!("case {case}: unexpected {other:?}"),
+            }
+        }
+        let want_ran = want.ran.borrow();
+        assert_eq!(ran.len(), s.draws.len(), "case {case}: draws run");
+        for (i, d) in s.draws.iter().enumerate() {
+            let (w, (kind, args, push)) = (&want_ran[i], &ran[i]);
+            assert_eq!((*kind, args), (w.kind, &w.args), "case {case}, draw {i}: another draw ran");
+            let l = if d.kind.compute() { &c } else { &g };
+            for (p, slot) in read_by(d, &w.roots) {
+                let at = l.offset(p).unwrap() as usize / 4;
+                let expect: Vec<u32> = match &slot {
+                    Slot::Constants(words) => words.iter().map(|w| w.expect("reference reads undefined")).collect(),
+                    Slot::View(_, v) => vec![*v as u32, (*v >> 32) as u32],
+                    Slot::Table(v) => vec![*v as u32],
+                    Slot::Unset => panic!("case {case}, draw {i}: the reference reads unset {p}"),
+                };
+                assert_eq!(&push[at..at + expect.len()], &expect[..], "case {case}, draw {i} ({:?}): param {p}", d.kind);
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 100_000 && unrolled > 10_000 && too_big < 150, "checked {checked}, unrolled {unrolled}, layouts too big {too_big}");
+}

@@ -1,0 +1,13 @@
+#version 460
+// Writes push words 2..5 to out[4 * w[2] ..]: the out pointer is root view 0
+// (push bytes 0..8), the four words root constants (bytes 8..24).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Out { uint v[]; };
+layout(push_constant, std430) uniform Push { uint w[62]; } p;
+void main() {
+    Out o = Out(uvec2(p.w[0], p.w[1]));
+    uint at = 4u * p.w[2];
+    for (uint i = 0u; i < 4u; i++) o.v[at + i] = p.w[2u + i];
+}

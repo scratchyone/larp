@@ -33,6 +33,10 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# The Vulkan host backend (feature `vulkan`, off by default).
+larp-rhi = { path = "../larp-rhi", optional = true }
+larp-rhi-rec = { path = "../larp-rhi-rec", optional = true }
+
 # D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
 [build-dependencies]
 cc = "1"
@@ -41,6 +45,8 @@ cc = "1"
 larp-shader = { workspace = true, features = ["host"] }
 # Turns `test-shim` on for this crate's tests and for nothing else.
 larp-gpu = { path = ".", features = ["test-shim"] }
+# The Vulkan recording's mock device (`draw/batch_model_tests.rs`, feature `vulkan`).
+larp-rhi-rec = { path = "../larp-rhi-rec", features = ["mock"] }
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
@@ -50,6 +56,9 @@ aftermath = []
 # Test support only: compiles `d3d12ma/test_shim.cpp` (heaps on virtual blocks for
 # `texheap`'s tests). Turned on by the dev-dependency above; not for a build.
 test-shim = []
+# The Vulkan host backend's recording (`draw/vk_sink.rs`; HOME-3062's
+# native-Vulkan effort). Off: the D3D12 build is unchanged.
+vulkan = ["dep:larp-rhi", "dep:larp-rhi-rec"]
 
 [lints]
 workspace = true

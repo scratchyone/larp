@@ -12165,3 +12165,6 @@ mod command_bench {
         }
     }
 }
+
+#[cfg(feature = "vulkan")]
+mod vk_sink;
