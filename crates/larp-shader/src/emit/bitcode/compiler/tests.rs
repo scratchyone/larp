@@ -150,7 +150,7 @@ fn larp_shader_passes_edits_the_set_by_name() {
 #[test]
 fn the_pipeline_steps_answer_to_registered_switches() {
     for step in STANDARD {
-        assert_eq!(step.switches & !MODULE, 0, "{}", step.name);
+        assert_eq!(step.switches & !(MODULE | opt::OPT_IN_MODULE), 0, "{}", step.name);
         assert_ne!(step.switches, 0, "{}", step.name);
     }
 }
@@ -597,5 +597,8 @@ fn the_standard_pipeline_verifies_on_the_bundled_modules() {
     let mut m = k.m.clone();
     let report = PassManager::new(ALL & MODULE).verify_each(true).run(&mut m);
     let names: Vec<_> = report.ran.iter().map(|r| r.0).collect();
-    assert_eq!(names, ["front", "wave-barriers", "dead", "mesh-pso-tail"]);
+    assert_eq!(
+        names,
+        ["front", "barrier-fences", "wave-barriers", "dead", "mesh-pso-tail", "live-range"]
+    );
 }
