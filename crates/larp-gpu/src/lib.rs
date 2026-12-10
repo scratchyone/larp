@@ -120,6 +120,7 @@ pub mod regions;
 mod render_graph;
 mod framec;
 mod depthreuse;
+mod tape;
 mod residency;
 pub mod resource;
 pub mod root;

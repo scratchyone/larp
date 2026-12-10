@@ -1395,7 +1395,7 @@ const UAV_BARRIER: Barrier = Barrier {
 };
 
 /// Returns the console's barrier "actions" (none).
-extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+fn barrier_untaped(this: This, count: u32, barriers: *const Barrier) -> u32 {
     split_at(this, crate::asyncsplit::Op::Other);
     thread_local! {
         static SCRATCH: std::cell::RefCell<(Vec<crate::barriers::Transition>, Vec<Barrier>)> =
@@ -1593,7 +1593,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
 
 /// Buffer to buffer: both are host memory, copied at submission (on the
 /// card where a side is memory the GPU owns, [`copy_owned`]).
-extern "system" fn copy_buffer_region(
+fn copy_buffer_region_untaped(
     this: This,
     dst: This,
     dst_offset: u64,
@@ -1628,7 +1628,7 @@ fn unlike(dst: This, src: This) -> bool {
     unlike
 }
 
-extern "system" fn copy_resource(this: This, dst: This, src: This) {
+fn copy_resource_untaped(this: This, dst: This, src: This) {
     split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     flush_pending_barrier(this, crate::draw::Why::Copy);
@@ -1685,7 +1685,7 @@ pub(crate) struct CopyLocation {
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
-extern "system" fn copy_texture_region(
+fn copy_texture_region_untaped(
     this: This,
     dst: *const CopyLocation,
     x: u32,
@@ -2050,7 +2050,7 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
-extern "system" fn resolve(
+fn resolve_untaped(
     this: This,
     dst: This,
     dst_sub: u32,
@@ -2125,7 +2125,7 @@ pub(crate) struct Rect {
     bottom: i32,
 }
 
-extern "system" fn clear_rtv(
+fn clear_rtv_untaped(
     this: This,
     handle: u64,
     color: *const [f32; 4],
@@ -2187,7 +2187,7 @@ extern "system" fn clear_rtv(
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
-extern "system" fn clear_dsv(
+fn clear_dsv_untaped(
     this: This,
     handle: u64,
     flags: u32,
@@ -2254,7 +2254,7 @@ extern "system" fn clear_dsv(
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
-extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+fn copy_memory_untaped(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     split_at(this, crate::asyncsplit::Op::Other);
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     flush_pending_barrier(this, crate::draw::Why::Copy);
@@ -2335,7 +2335,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
-extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+fn begin_query_untaped(this: This, heap: This, kind: u32, index: u32) {
     split_at(this, crate::asyncsplit::Op::Other);
     flush_pending(this, crate::draw::Why::Query);
     if let Some(host) = host_list(this)
@@ -2346,7 +2346,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 }
 
 /// `EndQuery(heap, type, index)`, likewise.
-extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+fn end_query_untaped(this: This, heap: This, kind: u32, index: u32) {
     split_at(this, crate::asyncsplit::Op::Other);
     flush_pending(this, crate::draw::Why::Query);
     if let Some(host) = host_list(this)
@@ -2368,7 +2368,7 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
 /// run on the host GPU; their results are plausible values, not measured
 /// ones (time spans come out as the submission's length). The title
 /// resolves none of them.
-extern "system" fn resolve_queries(
+fn resolve_queries_untaped(
     this: This,
     heap: This,
     kind: u32,
@@ -2513,10 +2513,269 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 /// nothing returned.
 extern "system" fn ignored_state(_: This) {}
 
+// ----------------------------------------------------------------------------
+// The frame tape (`crate::tape`): each of the title's commands between its
+// begin and its end on the tape, described once it is recorded.
+
+/// Runs `f`, the title's command `kind` on `this`; on the tape with the
+/// description `cmd` gives once it ran. Off, one flag.
+#[inline(always)]
+fn taped<R>(this: This, kind: &'static str, f: impl FnOnce() -> R, cmd: impl FnOnce() -> crate::tape::Cmd) -> R {
+    if !crate::tape::on() {
+        return f();
+    }
+    taped_with(this, kind, None, f, cmd)
+}
+
+fn taped_with<R>(
+    this: This,
+    kind: &'static str,
+    targets: Option<(Vec<usize>, Option<usize>)>,
+    f: impl FnOnce() -> R,
+    cmd: impl FnOnce() -> crate::tape::Cmd,
+) -> R {
+    let begin = host_list(this).map(|l| crate::tape::begin(l, kind, targets.as_ref().map(|(t, d)| (t.as_slice(), *d))));
+    let r = f();
+    if let (Some(begin), Some(list)) = (begin, host_list(this)) {
+        crate::tape::end(list, begin, cmd());
+    }
+    r
+}
+
+/// The draw state of `this`, read.
+fn state_of<R>(this: This, f: impl FnOnce(&crate::draw::State) -> R) -> Option<R> {
+    let mut r = None;
+    with_state(this, |_, s| r = Some(f(s)));
+    r
+}
+
+/// [`taped`] for a draw or dispatch of the bound pipeline: described by
+/// the list's draw state (`crate::draw::State::tape_cmd`).
+#[inline(always)]
+fn taped_state(this: This, kind: &'static str, shape: crate::tape::Shape, compute: bool, f: impl FnOnce()) {
+    if !crate::tape::on() {
+        return f();
+    }
+    taped_state_with(this, kind, shape, compute, f, |c| c);
+}
+
+fn taped_state_with(
+    this: This,
+    kind: &'static str,
+    shape: crate::tape::Shape,
+    compute: bool,
+    f: impl FnOnce(),
+    more: impl FnOnce(crate::tape::Cmd) -> crate::tape::Cmd,
+) {
+    let targets = if compute { None } else { state_of(this, |s| s.tape_targets()) };
+    let describe = || {
+        more(state_of(this, |s| s.tape_cmd(kind, shape, compute)).unwrap_or_else(|| crate::tape::Cmd::unknown(kind)))
+    };
+    taped_with(this, kind, targets, f, describe);
+}
+
+/// A buffer's bytes `[offset, offset + len)` as title memory.
+fn buffer_span(buffer: This, offset: u64, len: u64) -> Option<(u64, u64)> {
+    let (at, size) = crate::resource::buffer_bytes(buffer)?;
+    (offset.checked_add(len)? <= size).then(|| (at as u64 + offset, len))
+}
+
+fn cmd_reading_writing(kind: &'static str, read: Option<(u64, u64)>, write: Option<(u64, u64)>, whole: bool) -> crate::tape::Cmd {
+    let (Some((r, rn)), Some((w, wn))) = (read, write) else {
+        return crate::tape::Cmd::unknown(kind);
+    };
+    let cmd = crate::tape::Cmd::new(kind).shape(crate::tape::Shape::Bytes(wn)).reads(r, rn);
+    if whole { cmd.overwrites(w, wn) } else { cmd.writes(w, wn) }
+}
+
+extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    taped(this, "barrier", || barrier_untaped(this, count, barriers), || {
+        let mut cmd = crate::tape::Cmd::new("barrier");
+        cmd.barrier = Some(format!("{{\"api\":\"legacy\",\"n\":{count}}}"));
+        cmd
+    })
+}
+
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    taped(this, "barrier", || barrier_groups_untaped(this, count, groups), || {
+        let mut cmd = crate::tape::Cmd::new("barrier");
+        cmd.barrier = Some(format!("{{\"api\":\"groups\",\"n\":{count}}}"));
+        cmd
+    })
+}
+
+extern "system" fn copy_buffer_region(this: This, dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64) {
+    taped(this, "copy_buffer", || copy_buffer_region_untaped(this, dst, dst_offset, src, src_offset, len), || {
+        cmd_reading_writing("copy_buffer", buffer_span(src, src_offset, len), buffer_span(dst, dst_offset, len), true)
+    })
+}
+
+extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    taped(this, "copy_resource", || copy_resource_untaped(this, dst, src), || {
+        crate::tape::Cmd::new("copy_resource").reads_resource(src as usize).writes_resource(dst as usize, true)
+    })
+}
+
+extern "system" fn copy_texture_region(
+    this: This,
+    dst: *const CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: *const CopyLocation,
+    source_box: *const [u32; 6],
+) {
+    taped(this, "copy_texture", || copy_texture_region_untaped(this, dst, x, y, z, src, source_box), || {
+        // SAFETY: the title passes both locations (null is tolerated).
+        match unsafe { (dst.as_ref(), src.as_ref()) } {
+            (Some(d), Some(s)) => {
+                crate::tape::Cmd::new("copy_texture").reads_resource(s.resource as usize).writes_resource(d.resource as usize, false)
+            }
+            _ => crate::tape::Cmd::unknown("copy_texture"),
+        }
+    })
+}
+
+extern "system" fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) {
+    taped(this, "resolve", || resolve_untaped(this, dst, dst_sub, src, src_sub, format), || {
+        crate::tape::Cmd::new("resolve").reads_resource(src as usize).writes_resource(dst as usize, false)
+    })
+}
+
+extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const Rect) {
+    taped(this, "clear_rtv", || clear_rtv_untaped(this, handle, color, count, rects), || {
+        match crate::descriptor::rtv_record(handle) {
+            Some(record) => crate::tape::Cmd::new("clear_rtv").writes_texture(record.resource as usize, false),
+            None => crate::tape::Cmd::unknown("clear_rtv"),
+        }
+    })
+}
+
+extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil: u8, count: u32, rects: *const Rect) {
+    taped(this, "clear_dsv", || clear_dsv_untaped(this, handle, flags, depth, stencil, count, rects), || {
+        match crate::descriptor::dsv_record(handle) {
+            Some(record) => crate::tape::Cmd::new("clear_dsv").writes_texture(record.resource as usize, false),
+            None => crate::tape::Cmd::unknown("clear_dsv"),
+        }
+    })
+}
+
+extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, flags: u32) {
+    taped(this, "copy_memory", || copy_memory_untaped(this, dst, src, len, flags), || {
+        cmd_reading_writing("copy_memory", Some((src, len)), Some((dst, len)), true)
+    })
+}
+
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    taped(this, "query", || begin_query_untaped(this, heap, kind, index), || crate::tape::Cmd::new("query"))
+}
+
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    taped(this, "query", || end_query_untaped(this, heap, kind, index), || crate::tape::Cmd::new("query"))
+}
+
+extern "system" fn resolve_queries(this: This, heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64) {
+    taped(this, "query_resolve", || resolve_queries_untaped(this, heap, kind, first, count, buffer, offset), || {
+        // Up to the buffer's end: each query type's result has a size of its own.
+        let rest = crate::resource::buffer_bytes(buffer).and_then(|(_, size)| size.checked_sub(offset));
+        match rest.and_then(|rest| buffer_span(buffer, offset, rest)) {
+            Some((at, len)) => crate::tape::Cmd::new("query_resolve").writes(at, len),
+            None => crate::tape::Cmd::unknown("query_resolve"),
+        }
+    })
+}
+
+extern "system" fn write32(this: This, address: u64, value: u32, flush: u32, flags: u32) {
+    taped(this, "write_value", || write32_untaped(this, address, value, flush, flags), || {
+        crate::tape::Cmd::new("write_value").overwrites(address, 4)
+    })
+}
+
+extern "system" fn write64(this: This, address: u64, value: u64, flush: u32, flags: u32) {
+    taped(this, "write_value", || write64_untaped(this, address, value, flush, flags), || {
+        crate::tape::Cmd::new("write_value").overwrites(address, 8)
+    })
+}
+
+extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u32, mask: u32, flags: u32) {
+    taped(this, "wait_value", || wait_value_untaped(this, address, comparison, reference, mask, flags), || {
+        crate::tape::Cmd::new("wait_value").reads(address, 4)
+    })
+}
+
+extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64, flags: u32) {
+    taped(this, "wait_value", || wait_value64_untaped(this, address, comparison, reference, flags), || {
+        crate::tape::Cmd::new("wait_value").reads(address, 8)
+    })
+}
+
+extern "system" fn execute_indirect(this: This, signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64) {
+    if !crate::tape::on() {
+        return execute_indirect_untaped(this, signature, max, arguments, offset, count, count_offset);
+    }
+    let layout = crate::signature::layout(signature);
+    let (kind, compute) = match layout {
+        Some((_, [[0, ..]])) => ("draw_indirect", false),
+        Some((_, [[1, ..]])) => ("draw_indexed_indirect", false),
+        Some((_, [[2 | 105, ..]])) => ("dispatch_indirect", true),
+        Some((_, [[10, ..]])) => ("mesh_indirect", false),
+        _ => ("indirect", false),
+    };
+    let stride = layout.map_or(0, |(stride, _)| u64::from(stride));
+    let args = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+    let counter = if count.is_null() { Some(None) } else { crate::resource::buffer_bytes(count).map(|(p, _)| Some(p as u64 + count_offset)) };
+    taped_state_with(
+        this,
+        kind,
+        crate::tape::Shape::Indirect { max },
+        compute,
+        || execute_indirect_untaped(this, signature, max, arguments, offset, count, count_offset),
+        |cmd| match (kind, args, counter) {
+            ("indirect", ..) | (_, None, _) | (_, _, None) => crate::tape::Cmd::unknown(kind),
+            (_, Some(args), Some(counter)) => {
+                let cmd = cmd.reads(args, stride * u64::from(max));
+                match counter {
+                    Some(c) => cmd.reads(c, 4),
+                    None => cmd,
+                }
+            }
+        },
+    );
+}
+
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
     use super::{This, with_state};
+
+    use crate::tape::Shape;
+
+    pub(super) extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+        super::taped_state(this, "draw", Shape::Draw { vertices, instances }, false, || {
+            draw_untaped(this, vertices, instances, first, first_instance)
+        });
+    }
+    pub(super) extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
+        super::taped_state(this, "draw_indexed", Shape::Indexed { indices, instances }, false, || {
+            draw_indexed_untaped(this, indices, instances, first, base, first_instance)
+        });
+    }
+    pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        super::taped_state(this, "dispatch", Shape::Grid([x, y, z]), true, || dispatch_untaped(this, x, y, z));
+    }
+    /// `DispatchX`; `threads`: x, y and z count threads.
+    pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
+        let kind = if threads { "dispatch_threads" } else { "dispatch" };
+        super::taped_state(this, kind, Shape::Grid([x, y, z]), true, || dispatch_x_untaped(this, x, y, z, threads));
+    }
+    pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        super::taped_state(this, "mesh", Shape::Grid([x, y, z]), false, || dispatch_mesh_untaped(this, x, y, z));
+    }
+    pub(super) extern "system" fn dispatch_mesh_x(this: This, x: u32, flags: u64, indirect: u64, payload: u64) {
+        let kind = if indirect != 0 { "mesh_indirect_dropped" } else { "mesh" };
+        super::taped_state(this, kind, Shape::Grid([x, 1, 1]), false, || dispatch_mesh_x_untaped(this, x, flags, indirect, payload));
+    }
+
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2756,7 +3015,7 @@ mod state {
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
         with_state(this, |list, s| s.set_targets(list, &handles, depth));
     }
-    pub(super) extern "system" fn draw(
+    fn draw_untaped(
         this: This,
         vertices: u32,
         instances: u32,
@@ -2773,21 +3032,21 @@ mod state {
             }
         });
     }
-    pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+    fn dispatch_untaped(this: This, x: u32, y: u32, z: u32) {
         super::split_at_dispatch(this);
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
-    pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
+    fn dispatch_x_untaped(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::split_at_dispatch(this);
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
-    pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+    fn dispatch_mesh_untaped(this: This, x: u32, y: u32, z: u32) {
         super::split_at(this, crate::asyncsplit::Op::Draw);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
@@ -2805,7 +3064,7 @@ mod state {
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
     /// are dropped; make them ExecuteIndirect when the title uses them.
-    pub(super) extern "system" fn dispatch_mesh_x(
+    fn dispatch_mesh_x_untaped(
         this: This,
         x: u32,
         _flags: u64,
@@ -2827,7 +3086,7 @@ mod state {
             }
         });
     }
-    pub(super) extern "system" fn draw_indexed(
+    fn draw_indexed_untaped(
         this: This,
         indices: u32,
         instances: u32,
@@ -2863,7 +3122,7 @@ fn count_draw() {
 /// through the host's indirect execution (`State::execute_indirect`).
 /// shortcut: signatures that change root arguments are dropped (logged
 /// once per signature).
-extern "system" fn execute_indirect(
+fn execute_indirect_untaped(
     this: This,
     signature: This,
     max: u32,
@@ -3070,7 +3329,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Opt
     // The list is cut here, and the wait stands before what follows.
     cut(this, wait);
 }
-extern "system" fn wait_value(
+fn wait_value_untaped(
     this: This,
     address: u64,
     comparison: u32,
@@ -3081,7 +3340,7 @@ extern "system" fn wait_value(
     split_at(this, crate::asyncsplit::Op::Other);
     wait_for(this, address, comparison, u64::from(reference), Some(mask));
 }
-extern "system" fn wait_value64(
+fn wait_value64_untaped(
     this: This,
     address: u64,
     comparison: u32,
@@ -3097,7 +3356,7 @@ extern "system" fn wait_value64(
 /// passed to the host: the buffer barriers as global barriers with their
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
-extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+fn barrier_groups_untaped(this: This, count: u32, groups: *const u8) {
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     let fusion = crate::perf_flags::owes_barriers();
     if count > 0 && crate::asyncsplit::on() {
@@ -3141,14 +3400,14 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// queue waits for them, and the title's CPU reads them without a fence
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
-extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+fn write32_untaped(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
     split_at(this, crate::asyncsplit::Op::Other);
     settle(this);
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
-extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+fn write64_untaped(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
     split_at(this, crate::asyncsplit::Op::Other);
     settle(this);
     const GPU_TIMESTAMP: u32 = 1;
