@@ -11,3 +11,4 @@ attrib = ["larp-shader/attrib"]
 
 [dependencies]
 larp-shader = { workspace = true }
+blake3 = { workspace = true }

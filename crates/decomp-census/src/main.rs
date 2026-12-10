@@ -87,8 +87,19 @@ fn main() {
     let (stride, offset): (usize, usize) = (env("CENSUS_STRIDE", 1), env("CENSUS_OFFSET", 0));
     let only: Option<Vec<usize>> =
         std::env::var("CENSUS_ONLY").ok().map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect());
+    // CENSUS_HASHES: a file of lines whose last tab/space-separated field is a container hash
+    // (blake3 of the container, first 8 bytes big-endian, as larp's by_hash names them).
+    let hashes: Option<std::collections::HashSet<u64>> = std::env::var("CENSUS_HASHES").ok().map(|p| {
+        std::fs::read_to_string(p)
+            .expect("read CENSUS_HASHES")
+            .lines()
+            .filter_map(|l| l.split_whitespace().last().and_then(|h| u64::from_str_radix(h, 16).ok()))
+            .collect()
+    });
+    let hash_of = |c: &[u8]| u64::from_be_bytes(blake3::hash(c).as_bytes()[..8].try_into().unwrap());
     let pick: Vec<usize> = (0..cs.len())
         .filter(|&i| i % stride == offset && only.as_ref().is_none_or(|o| o.contains(&i)))
+        .filter(|&i| hashes.as_ref().is_none_or(|h| h.contains(&hash_of(cs[i]))))
         .collect();
     let threads = env("CENSUS_THREADS", std::thread::available_parallelism().map_or(1, |n| n.get()));
     let (wave, view, title) = (env("CENSUS_WAVE", 32u32), env("CENSUS_VIEW", 999_999u32), env("CENSUS_TITLE", 606_782u32));
@@ -184,7 +195,7 @@ fn main() {
     let roles: &[&str] = &[larp_shader::emit::attrib::ROLES.as_slice(), &["opt_created"]].concat();
     #[cfg(not(feature = "attrib"))]
     let roles: &[&str] = &[];
-    write!(f, "i,stage,container_bytes,code_bytes,machine_ins,ir_ins,dxil_ins,dxil_bytes,translate_ms,cost_proxy,error,invariant_slice_ins").unwrap();
+    write!(f, "i,hash,stage,container_bytes,code_bytes,machine_ins,ir_ins,dxil_ins,dxil_bytes,translate_ms,cost_proxy,error,invariant_slice_ins,from_salu,from_smem,from_valu,from_vmem,from_ds,from_other").unwrap();
     for r in roles {
         write!(f, ",role_{r}").unwrap();
     }
@@ -192,8 +203,9 @@ fn main() {
     for r in &rows {
         write!(
             f,
-            "{},{},{},{},{},{},{},{},{:.2},{:.0},{},{}",
+            "{},{:016x},{},{},{},{},{},{},{},{:.2},{:.0},{},{},{}",
             r.i,
+            u64::from_be_bytes(blake3::hash(cs[r.i]).as_bytes()[..8].try_into().unwrap()),
             r.stage,
             r.container,
             r.code_bytes,
@@ -204,7 +216,27 @@ fn main() {
             r.ms,
             (r.dxil_ins as f64).powf(1.12),
             r.error,
-            r.slice.iter().sum::<u64>()
+            r.slice.iter().sum::<u64>(),
+            {
+                let mut k = [0u64; 6];
+                for (op, _, _, n) in &r.attr {
+                    let c = if op.starts_with("s_load") || op.starts_with("s_buffer_load") || op.starts_with("s_dcache") {
+                        1
+                    } else if op.starts_with("s_") {
+                        0
+                    } else if op.starts_with("v_") {
+                        2
+                    } else if ["buffer_", "tbuffer_", "image_", "global_", "flat_", "scratch_"].iter().any(|p| op.starts_with(p)) {
+                        3
+                    } else if op.starts_with("ds_") {
+                        4
+                    } else {
+                        5
+                    };
+                    k[c] += u64::from(*n);
+                }
+                k.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")
+            }
         )
         .unwrap();
         for role in roles {
