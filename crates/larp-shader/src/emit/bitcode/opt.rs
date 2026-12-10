@@ -197,7 +197,7 @@ pub const CS_HOT: u64 = 2_097_152;
 /// phi-aware CFG simplification & tiny pure-ALU if-conversion, non-speculative
 /// anticipable read-only SRV load hoisting, `select` branch fact learning,
 /// `legacy_mul` constant-factor guard narrowing, and dominator-tree late
-/// sinking.
+/// sinking (undone where it raises the program's peak register count).
 pub const MESH_PSO_OPT: u64 = 4_194_304;
 /// Mesh + Pixel register pressure: after every other pass, cheap integer
 /// values (adds, shifts, masks, clamps), pixel inputs and thread indices a
@@ -1067,7 +1067,16 @@ impl Module {
     /// [`MESH_PSO_OPT`]'s last passes (`compiler::manager`).
     pub(super) fn narrow_raw_load_masks_and_sink(&mut self, guarded_fuse: bool, ms_ps_hot: bool) {
         self.narrow_raw_load_masks();
-        self.sink_dominator_tree(guarded_fuse, ms_ps_hot);
+        // A value moved down to its uses can keep the values it is made
+        // of live in its place, more of them than it was: the move is
+        // undone where the program's peak rises.
+        let bodies: Vec<Vec<u32>> = self.blocks.iter().map(|b| b.body.clone()).collect();
+        let peak = self.peak_registers();
+        if self.sink_dominator_tree(guarded_fuse, ms_ps_hot) && self.peak_registers() > peak {
+            for (b, body) in self.blocks.iter_mut().zip(bodies) {
+                b.body = body;
+            }
+        }
     }
 
     /// Per function: what a call of it does.

@@ -525,6 +525,158 @@ impl Module {
         true
     }
 
+    /// The most 32-bit registers' worth of values live at once at any point
+    /// of the program, as a GPU holds them: `i1` none, 8- to 32-bit integers
+    /// and `half`/`float` one, 64-bit two; a read's result (`ResRet`) one per
+    /// field, each from the read to the last use of the `extractvalue` that
+    /// takes it (an `extractvalue` names a register the read wrote, it is
+    /// not a copy); constant buffer fields (`CBufRet`) none, being operands
+    /// the host's compiler reads from its constant banks.
+    pub(crate) fn peak_registers(&self) -> usize {
+        let n_insts = self.insts.len();
+        let (_, _, _, order, _) = self.natural_loops();
+        let mut placed = vec![usize::MAX; n_insts];
+        for &b in &order {
+            for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                placed[id as usize] = b;
+            }
+        }
+        let scalar = |ty: super::super::Ty| match self.types.get(ty.0 as usize) {
+            Some(TypeDef::Int(8 | 16 | 32) | TypeDef::Half | TypeDef::Float) => 1,
+            Some(TypeDef::Int(64) | TypeDef::Double) => 2,
+            _ => 0,
+        };
+        // A field taken from a read is the read's register: its def is the
+        // read, and its `extractvalue` reads nothing.
+        let mut root: Vec<u32> = (0..n_insts as u32).collect();
+        let mut fields: Vec<Vec<u32>> = vec![Vec::new(); n_insts];
+        let mut weight = vec![0usize; n_insts];
+        for (id, inst) in self.insts.iter().enumerate() {
+            match inst.op {
+                Op::Extract(V::Inst(agg), _) => {
+                    if let Some(TypeDef::Struct(name, _)) =
+                        self.types.get(self.insts[agg as usize].ty.0 as usize)
+                    {
+                        if !name.as_deref().is_some_and(|n| n.contains("CBufRet")) {
+                            root[id] = agg;
+                            fields[agg as usize].push(id as u32);
+                            weight[id] = scalar(inst.ty);
+                        }
+                    } else {
+                        weight[id] = scalar(inst.ty);
+                    }
+                }
+                _ => weight[id] = scalar(inst.ty),
+            }
+        }
+        let def_block = |id: u32| placed[root[id as usize] as usize];
+        let operands = |id: u32, f: &mut dyn FnMut(u32)| {
+            if root[id as usize] != id {
+                return;
+            }
+            for_each_operand(&self.insts[id as usize].op, |v| {
+                if let V::Inst(u) = v
+                    && weight[u as usize] > 0
+                {
+                    f(u);
+                }
+            });
+        };
+        let n = self.blocks.len();
+        let mut upward = vec![Bits::new(n_insts); n];
+        let mut defined = vec![Bits::new(n_insts); n];
+        let mut phi_out = vec![Bits::new(n_insts); n];
+        for &b in &order {
+            for &p in &self.blocks[b].phis {
+                defined[b].set(p);
+                if let Op::Phi(inc) = &self.insts[p as usize].op {
+                    for &(v, from) in inc {
+                        if let V::Inst(u) = v
+                            && from < n
+                            && weight[u as usize] > 0
+                        {
+                            phi_out[from].set(u);
+                        }
+                    }
+                }
+            }
+            for &id in &self.blocks[b].body {
+                operands(id, &mut |u| {
+                    if def_block(u) != b {
+                        upward[b].set(u);
+                    }
+                });
+                defined[b].set(id);
+                for &x in &fields[id as usize] {
+                    defined[b].set(x);
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(c), _, _)) = self.blocks[b].term
+                && def_block(c) != b
+                && weight[c as usize] > 0
+            {
+                upward[b].set(c);
+            }
+        }
+        let mut live_in = vec![Bits::new(n_insts); n];
+        let mut live_out = vec![Bits::new(n_insts); n];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in order.iter().rev() {
+                let mut out = phi_out[b].clone();
+                for &s in successors(self.blocks[b].term).iter() {
+                    out.union(&live_in[s]);
+                }
+                let mut inn = out.clone();
+                for (w, d) in inn.0.iter_mut().zip(&defined[b].0) {
+                    *w &= !*d;
+                }
+                inn.union(&upward[b]);
+                if out != live_out[b] || inn != live_in[b] {
+                    live_out[b] = out;
+                    live_in[b] = inn;
+                    changed = true;
+                }
+            }
+        }
+        let mut peak = 0;
+        for &b in &order {
+            let mut live = live_out[b].clone();
+            let mut cur: usize = 0;
+            for (w, word) in live.0.iter().enumerate() {
+                let mut bits = *word;
+                while bits != 0 {
+                    cur += weight[w * 64 + bits.trailing_zeros() as usize];
+                    bits &= bits - 1;
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(c), _, _)) = self.blocks[b].term
+                && !live.get(c)
+            {
+                live.set(c);
+                cur += weight[c as usize];
+            }
+            peak = peak.max(cur);
+            for &id in self.blocks[b].body.iter().rev() {
+                for &k in std::iter::once(&id).chain(&fields[id as usize]) {
+                    if live.get(k) {
+                        live.0[k as usize / 64] &= !(1 << (k % 64));
+                        cur -= weight[k as usize];
+                    }
+                }
+                operands(id, &mut |u| {
+                    if !live.get(u) {
+                        live.set(u);
+                        cur += weight[u as usize];
+                    }
+                });
+                peak = peak.max(cur);
+            }
+        }
+        peak
+    }
+
     /// The most values (of integer and float types but `i1`) live at once
     /// at any point of the program.
     #[cfg(test)]
