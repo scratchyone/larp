@@ -122,6 +122,9 @@ impl Hook for EmitHook {
             self.run(br);
         }
         *self.final_insts.borrow_mut() = br.reached_insts();
+        if std::env::var_os("EMIT_HIST").is_some() {
+            eprintln!("HIST cand {}", histogram(br));
+        }
     }
 }
 
@@ -204,6 +207,9 @@ impl Hook for CountHook {
     fn before_clean_up(&mut self, _: &mut Bridge<'_>) {}
     fn after_clean_up(&mut self, br: &mut Bridge<'_>) {
         *self.0.borrow_mut() = br.reached_insts();
+        if std::env::var_os("EMIT_HIST").is_some() {
+            eprintln!("HIST ref {}", histogram(br));
+        }
     }
 }
 
@@ -214,4 +220,32 @@ pub fn final_reference_insts(container: &[u8]) -> Result<(HostShader, usize), Sh
     let (r, _) = with_hook(Box::new(CountHook(n.clone())), || larp_shader::emit::translate(container));
     let k = *n.borrow();
     r.map(|s| (s, k))
+}
+
+/// Instruction kinds of `main` (LLVM op, or the callee's name), counted: for finding where
+/// a candidate differs from its reference in size. Diagnostics only.
+pub fn histogram(br: &Bridge<'_>) -> String {
+    use larp_shader::emit::decomp_bridge::OpDef;
+    let s = br.snapshot();
+    let mut h: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for b in &s.blocks {
+        for &i in b.phis.iter().chain(&b.body) {
+            let k = match &s.insts[i as usize].op {
+                OpDef::Bin(c, ..) => format!("bin{c}"),
+                OpDef::Cast(c, _) => format!("cast{c}"),
+                OpDef::Cmp(c, ..) => format!("cmp{c}"),
+                OpDef::Select(..) => "select".into(),
+                OpDef::Extract(..) => "extract".into(),
+                OpDef::Call(f, _) => s.funcs[*f as usize].name.clone(),
+                OpDef::Phi(_) => "phi".into(),
+                OpDef::Gep(..) => "gep".into(),
+                OpDef::Load(_) => "load".into(),
+                OpDef::Store(..) => "store".into(),
+                OpDef::AtomicRmw(..) => "rmw".into(),
+                OpDef::CmpXchg(..) => "cmpxchg".into(),
+            };
+            *h.entry(k).or_default() += 1;
+        }
+    }
+    h.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
 }
