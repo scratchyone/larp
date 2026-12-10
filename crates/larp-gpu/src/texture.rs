@@ -549,3 +549,54 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     }
     there
 }
+
+/// The Vulkan arm of [`alias`] (lane P6): every level and layer of `from`
+/// (in CopySource) copied as it is into `to` (in CopyDest) through a buffer at
+/// D3D12's copy footprints (`larp_rhi_tex::through`, the source's footprints
+/// both ways). The buffer is kept per placed view, as [`THROUGH`] keeps the
+/// D3D12 one. False where `alias` declines (part counts) or there is no
+/// Vulkan device.
+#[cfg(feature = "vulkan")]
+#[allow(dead_code)]
+pub(crate) fn alias_vk(
+    list: &mut larp_rhi::vk::List,
+    placed: This,
+    from: &larp_rhi::vk::Texture,
+    to: &larp_rhi::vk::Texture,
+) -> bool {
+    use larp_rhi::{BufferDesc, BufferUsage, Device, MemKind, Placement};
+    static BUFFERS: Mutex<Option<HashMap<usize, Arc<larp_rhi::vk::Buffer>>>> = Mutex::new(None);
+    let Some(plan) = larp_rhi_tex::through::plan(&from.desc, 0, &to.desc) else {
+        return false;
+    };
+    let Some(dev) = crate::host_handle::vk_device() else {
+        return false;
+    };
+    let buffer = {
+        let mut map = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = map.get_or_insert_with(HashMap::new);
+        match map.get(&(placed as usize)) {
+            Some(b) => b.clone(),
+            None => {
+                let Ok(b) = dev.create_buffer(
+                    &BufferDesc {
+                        size: plan.bytes,
+                        usage: BufferUsage::COPY_SRC | BufferUsage::COPY_DST,
+                        mem: MemKind::Device,
+                    },
+                    Placement::Committed,
+                ) else {
+                    return false;
+                };
+                let b = Arc::new(b);
+                map.insert(placed as usize, b.clone());
+                b
+            }
+        }
+    };
+    larp_rhi_tex::through::record::<larp_rhi::vk::VkDevice>(
+        list, &plan, from, &from.desc, 0, to, &to.desc, &buffer,
+    );
+    crate::formatviews::add(crate::formatviews::N::Copies, 1);
+    true
+}

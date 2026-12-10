@@ -39,7 +39,7 @@ impl Parts {
     pub(crate) fn of<'a>(&self, texture: &'a Texture) -> TextureView<'a, VkDevice> {
         TextureView {
             texture,
-            format: self.format.map(Format::Dxgi),
+            format: self.format.and_then(|f| view_format(f, texture.desc.format.dxgi())).map(Format::Dxgi),
             plane: self.plane,
             mip: self.mip,
             mips: self.mips,
@@ -48,6 +48,21 @@ impl Parts {
             shape: self.shape,
         }
     }
+}
+
+/// The format a view of `format` names on a texture made in `own`, as the
+/// D3D12 path's views do: the console's own formats as the host's
+/// (`resource::pc_format`), and a stand-in texture's views in the stand-in
+/// (`resource::view_format`, `target_format`). `None`: the texture's own.
+fn view_format(format: u32, own: u32) -> Option<u32> {
+    let f = larp_vkfmt::image::host_format(format);
+    if f == own {
+        return None;
+    }
+    if larp_vkfmt::image::STAND_INS.iter().any(|&(from, to)| from == f && to == own) {
+        return None;
+    }
+    Some(f)
 }
 
 fn format(f: i32) -> Option<u32> {
@@ -210,6 +225,16 @@ pub(crate) fn uav(d: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Option<Parts> {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    fn console_and_stand_in_formats_name_the_textures_own() {
+        assert_eq!(view_format(118, 45), None);
+        assert_eq!(view_format(119, 45), Some(46));
+        assert_eq!(view_format(86, 28), None);
+        assert_eq!(view_format(67, 10), None);
+        assert_eq!(view_format(67, 42), Some(67));
+        assert_eq!(view_format(29, 27), Some(29));
+    }
 
     #[test]
     fn targets_name_one_mip_and_their_layers() {

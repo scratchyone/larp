@@ -1459,6 +1459,7 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
 /// The footprint of subresource `sub` of a texture of description `d`, its
 /// rows, the bytes of a row with no padding, and its bytes.
 fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
+    #[cfg(feature = "vulkan")] if crate::vk_tex::on() { return footprint_vk(d, sub); }
     let host = crate::host::host()?;
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
@@ -3024,6 +3025,7 @@ impl Plan {
 
 /// The [`Plan`] of title level `level` of `hosted` (of `shape`).
 fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
+    #[cfg(feature = "vulkan")] if crate::vk_tex::on() { return plan_vk(shape, hosted, level); }
     let host = crate::host::host()?;
     let d = hosted.desc();
     let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
@@ -3443,4 +3445,46 @@ pub(crate) fn line(frames: f64) {
             t_bytes as f64 / 1e6,
         );
     }
+}
+
+/// [`footprint`] on a Vulkan host (lane P6): the same numbers from
+/// `larp_vkfmt::footprint` (`crate::vk_tex::footprints`).
+#[cfg(feature = "vulkan")]
+fn footprint_vk(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
+    let (f, rows, row_bytes, bytes) = crate::vk_tex::footprints(d, sub, 1, 0)?;
+    (bytes > 0).then_some((f[0], rows[0], row_bytes[0], bytes))
+}
+
+/// [`plan`] on a Vulkan host (lane P6): the same parts, line for line, with
+/// the footprints from `crate::vk_tex::footprints`.
+#[cfg(feature = "vulkan")]
+fn plan_vk(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
+    let d = hosted.desc();
+    let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let slices = if three_d { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
+    let (base, _) = shape.levels();
+    let mut parts = Vec::with_capacity(slices as usize);
+    let (mut total, mut rows, mut row_bytes) = (0u64, 0u32, 0u64);
+    for slice in 0..slices {
+        let sub = subresource(shape, hosted, level, slice)?;
+        total = total.next_multiple_of(PLACEMENT);
+        let (f, r, rb, bytes) = crate::vk_tex::footprints(&d, sub, 1, total)?;
+        if bytes == 0 {
+            return None;
+        }
+        (rows, row_bytes) = (r[0], rb[0]);
+        total += bytes;
+        parts.push((sub, f[0]));
+    }
+    let host_level = level.checked_sub(base)?;
+    let depth = if three_d { (u32::from(d.DepthOrArraySize) >> host_level).max(1) } else { slices };
+    Some(Plan {
+        parts,
+        total,
+        rows,
+        row_bytes: u32::try_from(row_bytes).ok()?,
+        width: u32::try_from((d.Width >> host_level).max(1)).ok()?,
+        height: (d.Height >> host_level).max(1),
+        depth,
+    })
 }

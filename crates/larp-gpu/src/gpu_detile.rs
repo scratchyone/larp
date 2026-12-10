@@ -726,3 +726,95 @@ mod tests {
         }
     }
 }
+
+/// The Vulkan arm of [`record`] (lane P6): the same dispatches through
+/// `larp_rhi_tex::Detiler`, whose SPIR-V is made from this file's HLSL with
+/// only the bindings rewritten (root SRV/UAV as buffer addresses in push
+/// data). `src` and `dst` are device addresses. False without a Vulkan
+/// device or if the pipeline could not be made (the caller detiles on the CPU).
+#[cfg(feature = "vulkan")]
+#[allow(dead_code)]
+pub(crate) fn record_vk(
+    list: &mut larp_rhi::vk::List,
+    src: u64,
+    dst: u64,
+    dispatches: &[Dispatch],
+    dst_bytes: u64,
+) -> bool {
+    use larp_rhi::vk::VkDevice;
+    static DETILER: OnceLock<Option<larp_rhi_tex::Detiler<VkDevice>>> = OnceLock::new();
+    let Some(det) = DETILER
+        .get_or_init(|| {
+            let dev = crate::host_handle::vk_device()?;
+            larp_rhi_tex::Detiler::new(&**dev)
+                .inspect_err(|e| tracing::warn!(error = %e, "gpu_detile: no Vulkan detile pipeline (CPU detiling)"))
+                .ok()
+        })
+        .as_ref()
+    else {
+        return false;
+    };
+    let d: Vec<larp_rhi_tex::Dispatch> = dispatches
+        .iter()
+        .map(|d| {
+            let c = d.constants;
+            larp_rhi_tex::Dispatch {
+                constants: [
+                    c.src_base,
+                    c.src_slice_size,
+                    c.dst_base,
+                    c.dst_row_pitch,
+                    c.dst_depth_pitch,
+                    c.width,
+                    c.height,
+                    c.depth,
+                    c.pitch_blocks,
+                    c.tail_xy,
+                    c.pack_dims,
+                    c.pack_mode,
+                    c.x_bits,
+                    c.y_bits,
+                    c.z_bits,
+                    c.linear_words_x,
+                ],
+                groups: d.groups,
+            }
+        })
+        .collect();
+    det.record(list, src, dst, &d);
+    DISPATCHES.fetch_add(dispatches.len() as u64, Relaxed);
+    GPU_BYTES.fetch_add(dst_bytes, Relaxed);
+    true
+}
+
+/// The Vulkan arm of [`alloc_scratch`]: a card buffer of `bytes` the
+/// detiler writes and copies read.
+#[cfg(feature = "vulkan")]
+#[allow(dead_code)]
+pub(crate) fn alloc_scratch_vk(bytes: u64) -> Option<larp_rhi::vk::Buffer> {
+    use larp_rhi::{BufferDesc, BufferUsage, Device, MemKind, Placement};
+    let dev = crate::host_handle::vk_device()?;
+    dev.create_buffer(
+        &BufferDesc {
+            size: bytes.max(4),
+            usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC | BufferUsage::COPY_DST,
+            mem: MemKind::Device,
+        },
+        Placement::Committed,
+    )
+    .ok()
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+mod vk_tests {
+    /// The constants' order in the Vulkan push block is the struct's.
+    #[test]
+    fn detile_constants_are_sixteen_words_in_order() {
+        assert_eq!(std::mem::offset_of!(super::DetileConstants, src_base), 0);
+        assert_eq!(
+            std::mem::offset_of!(super::DetileConstants, linear_words_x),
+            60
+        );
+        assert_eq!(std::mem::offset_of!(super::DetileConstants, pack_dims), 40);
+    }
+}

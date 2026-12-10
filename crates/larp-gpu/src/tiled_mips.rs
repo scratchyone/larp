@@ -100,6 +100,8 @@ pub(crate) fn supported() -> bool {
     if !is_enabled() {
         return false;
     }
+    // Vulkan: the reserved path (larp_rhi_tex::tiles) is not wired into TiledTexture yet: the placed path, as below Tier 4.
+    #[cfg(feature = "vulkan")] if crate::vk_tex::on() { return false; }
     let known = TIER.load(Ordering::Relaxed);
     if known >= 0 {
         return known >= D3D12_TILED_RESOURCES_TIER_4.0;
