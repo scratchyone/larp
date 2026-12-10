@@ -380,6 +380,12 @@ pub(crate) struct State {
     /// The title's calls into this list as they come, when
     /// `LARP_CMDSTREAM` records this frame (`crate::cmdstream`).
     stream: Option<Box<crate::cmdstream::Rec>>,
+    /// The run of draws under one pure pipeline the next draw may continue
+    /// with a compiled bind (`LARP_OPT_CMD_JIT`, [`State::draw_fast`]).
+    run: Option<Run>,
+    /// Compiled binds by host pipeline (`None`: not pure), kept across
+    /// recordings of the list.
+    compiled: std::collections::HashMap<usize, (std::sync::Arc<HostPipeline>, Option<std::sync::Arc<Compiled>>)>,
     hud_radar_group: u8,
     pipeline: usize,
     /// View heap, sampler heap.
@@ -3765,7 +3771,11 @@ impl State {
             ready,
             // Kept: a recording runs from the list's reset to its close.
             stream: _,
+            run,
+            // Kept: compiled binds hold their pipelines.
+            compiled: _,
         } = self;
+        *run = None;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -9030,6 +9040,9 @@ impl State {
         if self.masked_out() {
             return;
         }
+        if self.run.is_some() && self.draw_fast(list, false, [vertices, instances, first, first_instance, 0]) {
+            return;
+        }
         if batching() && crate::perf_flags::opt_draw_batch_draws() && !list.queries().open() {
             match self.hold_graphics(list, crate::host::BatchKind::Draw, [vertices, instances, first, first_instance, 0]) {
                 Held::Held | Held::MaskedOut => return,
@@ -9117,6 +9130,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+        self.after_slow_draw(list, ran, lent.as_ref().map(|l| &l.1));
         self.give_back(lent);
     }
 
@@ -9359,6 +9373,9 @@ impl State {
         if let Some(r) = self.stream.as_deref_mut() {
             r.draw_indexed(indices, instances, first, base, first_instance);
         }
+        if self.run.is_some() && self.draw_fast(list, true, [indices, instances, first, base as u32, first_instance]) {
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -9427,7 +9444,246 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+        self.after_slow_draw(list, ran, lent.as_ref().map(|l| &l.1));
         self.give_back(lent);
+    }
+}
+
+
+/// A pipeline's bind compiled for runs of draws (`LARP_OPT_CMD_JIT`): per
+/// stage, its user-data root parameter, its size in dwords, and the copies
+/// that fill it from the title's root constants. Made only for a pipeline
+/// whose bind sends nothing else ([`compile_bind`]).
+pub(crate) struct Compiled {
+    stages: Vec<(u32, u32, Vec<UserCopy>)>,
+}
+
+/// `len` dwords of the title's root constants at root parameter `slot` from
+/// `dword` on, to user-data dwords `index..` (dwords past the constants the
+/// title set read 0, as [`State::fill_user`] has them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UserCopy {
+    index: u32,
+    slot: u8,
+    dword: u32,
+    len: u32,
+}
+
+/// Why a pipeline's bind is not compiled (bits; also what
+/// `crate::cmdstream` records of a pipeline).
+pub(crate) mod impure {
+    pub(crate) const LISTS: u32 = 1;
+    pub(crate) const MEMORY: u32 = 2;
+    pub(crate) const STRUCTURES: u32 = 4;
+    pub(crate) const TABLES: u32 = 8;
+    pub(crate) const ROOT_CBVS: u32 = 16;
+    pub(crate) const ROOT_SRVS: u32 = 32;
+    pub(crate) const ROOT_UAVS: u32 = 64;
+    pub(crate) const USER_WORDS: u32 = 128;
+    pub(crate) const WALKS: u32 = 256;
+    pub(crate) const RECTS: u32 = 512;
+    pub(crate) const MESH: u32 = 1024;
+    pub(crate) const COMPUTE: u32 = 2048;
+    pub(crate) const QUAD: u32 = 4096;
+}
+
+/// [`Compiled`] for `p`, or what keeps its bind from being compiled: a bind
+/// of `p` must send exactly its user-data constants and nothing else (no
+/// descriptor tables or table lists, title memory, structures, root views,
+/// host-computed words other than zeros).
+pub(crate) fn compile_bind(p: &HostPipeline) -> Result<Compiled, u32> {
+    use crate::pipeline::host::UserOp;
+    let mut why = 0;
+    if p.compute {
+        why |= impure::COMPUTE;
+    }
+    if p.mesh {
+        why |= impure::MESH;
+    }
+    if p.rects {
+        why |= impure::RECTS;
+    }
+    let mut stages = Vec::with_capacity(p.stages.len());
+    for stage in &p.stages {
+        let t = stage.translated();
+        let plan = &stage.plan;
+        let flags = [
+            (plan.lists, impure::LISTS),
+            (plan.memory, impure::MEMORY),
+            (plan.structures, impure::STRUCTURES),
+            (!plan.table_used.is_empty(), impure::TABLES),
+            (!stage.root_cbvs.is_empty(), impure::ROOT_CBVS),
+            (!stage.root_srvs.is_empty(), impure::ROOT_SRVS),
+            (!stage.root_uavs.is_empty(), impure::ROOT_UAVS),
+            (stage.walks_listed || stage.heap_structures, impure::WALKS),
+            (stage.quad, impure::QUAD),
+        ];
+        for (on, bit) in flags {
+            if on {
+                why |= bit;
+            }
+        }
+        let Some((param, dwords)) = stage.user_data else { continue };
+        let user = &t.host.user_data;
+        let owned;
+        let ops: &[UserOp] = if plan.user_of == (user.as_ptr() as usize, user.len()) {
+            &plan.user
+        } else {
+            owned = user.iter().map(|u| UserOp::One(*u)).collect::<Vec<_>>();
+            &owned
+        };
+        let mut copies = Vec::with_capacity(ops.len());
+        for op in ops {
+            match *op {
+                UserOp::Constants { index, slot, dword, len } => copies.push(UserCopy { index, slot, dword, len }),
+                UserOp::One(u) => match u.root {
+                    RootType::Constants => copies.push(UserCopy { index: u.index, slot: u.slot, dword: u.dword, len: 1 }),
+                    // Host words that read 0 at every bind ([`State::host_word`]).
+                    RootType::Other(larp_shader::emit::USER_ZERO | larp_shader::emit::USER_GROUP_BASE) => {}
+                    _ => why |= impure::USER_WORDS,
+                },
+            }
+        }
+        if copies.iter().any(|c| c.index + c.len > dwords) || dwords > 64 {
+            why |= impure::USER_WORDS;
+        }
+        stages.push((param, dwords, copies));
+    }
+    if why != 0 { Err(why) } else { Ok(Compiled { stages }) }
+}
+
+/// Draws recorded with a compiled bind ([`State::draw_fast`]).
+static FAST_DRAWS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice of `LARP_OPT_CMD_JIT` on this thread.
+    static JIT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn jit_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = JIT_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    crate::perf_flags::opt_cmd_jit()
+}
+
+/// Draws continuing under the pipeline a slow draw just bound
+/// ([`State::draw_fast`]).
+struct Run {
+    pipeline: usize,
+    list: u64,
+    p: std::sync::Arc<HostPipeline>,
+    c: std::sync::Arc<Compiled>,
+    pso: usize,
+    root: usize,
+}
+
+impl State {
+    /// After a draw that took the general path: a run its pipeline's draws
+    /// can continue with a compiled bind, if the pipeline's bind compiles
+    /// and the draw left the host list with that pipeline bound.
+    fn after_slow_draw(&mut self, list: &HostList, ran: bool, p: Option<&std::sync::Arc<HostPipeline>>) {
+        self.run = None;
+        let Some(p) = p.filter(|_| ran && !cfg!(feature = "diagnostics")) else { return };
+        if let Some(r) = self.stream.as_deref_mut() {
+            r.pipeline_info(self.pipeline as This, compile_bind(p).err().unwrap_or(0));
+        }
+        if !jit_on() || batching() {
+            return;
+        }
+        let pso = p.pso.as_raw() as usize;
+        let root = p.root.as_raw() as usize;
+        if self.host_pipeline != pso || self.host_roots[0] != root || self.host_heaps != self.heaps || self.quad_mask.is_some() {
+            return;
+        }
+        let key = std::sync::Arc::as_ptr(p) as usize;
+        if self.compiled.len() >= 512 && !self.compiled.contains_key(&key) {
+            self.compiled.clear();
+        }
+        let c = self
+            .compiled
+            .entry(key)
+            .or_insert_with(|| (p.clone(), compile_bind(p).ok().map(std::sync::Arc::new)))
+            .1
+            .clone();
+        if let Some(c) = c {
+            self.run = Some(Run { pipeline: self.pipeline, list: list.id(), p: p.clone(), c, pso, root });
+        }
+    }
+
+    /// A draw (`indexed`: `DrawIndexedInstanced`; `a` its arguments) that
+    /// continues the run ([`State::after_slow_draw`]) with the run's compiled
+    /// bind: the same host calls, in the same order, as the general path,
+    /// which would find the pipeline, root signature and heaps bound and send
+    /// only the user-data constants that changed. False (and no run) where
+    /// anything the general path checks per draw could take another turn:
+    /// the draw then takes the general path.
+    fn draw_fast(&mut self, list: &HostList, indexed: bool, a: [u32; 5]) -> bool {
+        let Some(run) = self.run.take() else { return false };
+        if run.pipeline != self.pipeline
+            || run.list != list.id()
+            || self.host_pipeline != run.pso
+            || self.host_roots[0] != run.root
+            || self.host_heaps != self.heaps
+            || self.quad_mask.is_some()
+            || self.topology == RECTANGLES
+            || batching()
+            || list.pass_state_pending()
+            || list.queries().open()
+            || crate::hudless::wanted()
+            || crate::hud_layout::active()
+            || larp_core::NATIVE_OUTPUT.get().is_some()
+            || crate::pipeline::is_skipped(self.pipeline as This)
+        {
+            return false;
+        }
+        // The user data first: a slot that holds anything but constants
+        // takes the general path, before anything is recorded.
+        let mut words = [[0u32; 64]; 4];
+        if run.c.stages.len() > words.len() {
+            return false;
+        }
+        for (k, (_, _, copies)) in run.c.stages.iter().enumerate() {
+            for c in copies {
+                let Some(Root::Constants(v)) = self.graphics.get(usize::from(c.slot)) else {
+                    return false;
+                };
+                let to = &mut words[k][c.index as usize..(c.index + c.len) as usize];
+                let from = v.get(c.dword as usize..).unwrap_or_default();
+                let n = from.len().min(to.len());
+                to[..n].copy_from_slice(&from[..n]);
+            }
+        }
+        self.flush_batch(list, Why::Unbatched);
+        crate::cardzones::draw(list, &run.p, false, self.targets_key, || self.targets_name());
+        for (k, &(param, dwords, _)) in run.c.stages.iter().enumerate() {
+            // SAFETY: an open list with the run's root signature set; the
+            // words cover the parameter.
+            unsafe { self.sent.constants(list, false, param, &words[k][..dwords as usize]) };
+        }
+        if !self.input_buffers(list, run.p.slots, indexed) {
+            self.queried(list, false);
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        self.targets_used(list);
+        list.note_program(|| self.program_text(if indexed { "indexed" } else { "draw" }));
+        // SAFETY: an open list with everything set.
+        unsafe {
+            if indexed {
+                list.list.DrawIndexedInstanced(a[0], a[1], a[2], a[3] as i32, a[4]);
+            } else {
+                list.list.DrawInstanced(a[0], a[1], a[2], a[3]);
+            }
+        }
+        list.note_gpu_work();
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        FAST_DRAWS.fetch_add(1, Ordering::Relaxed);
+        self.queried(list, true);
+        self.run = Some(run);
+        true
     }
 }
 
@@ -12286,6 +12542,32 @@ mod command_bench {
             let (best, median, fp, calls) = measure(&w, threads, 0, 15, reps);
             println!("BENCH dispatches threads={threads}: {best:.1} ns/dispatch best, {median:.1} median; stream {fp:016x}, {calls} host calls");
         }
+    }
+
+    /// `LARP_OPT_CMD_JIT`: every list of the workload records the same host
+    /// calls, argument for argument and in the same order, with compiled
+    /// binds as with the general path, and most draws take the compiled one.
+    #[test]
+    fn compiled_binds_record_the_same_stream() {
+        let w = workload(64, 16, 24);
+        let fast = |on: bool| {
+            super::JIT_TEST.with(|j| j.set(Some(on)));
+            let before = super::FAST_DRAWS.load(Ordering::Relaxed);
+            let streams: Vec<_> = (0..w.lists.len()).map(|k| record(&w, k, 50, 15)).collect();
+            super::JIT_TEST.with(|j| j.set(None));
+            (streams, super::FAST_DRAWS.load(Ordering::Relaxed) - before)
+        };
+        let (general, none) = fast(false);
+        let (compiled, taken) = fast(true);
+        assert_eq!(none, 0);
+        for (k, (g, c)) in general.iter().zip(&compiled).enumerate() {
+            assert_eq!(g, c, "list {k}: (fingerprint, host calls) with compiled binds");
+        }
+        // Pipelines change every 4 draws: the 3 after each change continue the run.
+        assert!(taken >= (w.lists.len() * 50 * 3 / 4 - w.lists.len()) as u64, "compiled draws: {taken}");
+        // And again with the runs warm across recordings of the same lists.
+        let (again, _) = fast(true);
+        assert_eq!(general, again);
     }
 
     /// With `LARP_CMDSTREAM=<dir> LARP_CMDSTREAM_START=0

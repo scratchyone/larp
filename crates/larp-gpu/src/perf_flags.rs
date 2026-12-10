@@ -199,6 +199,17 @@ pub(crate) fn opt_draw_batch() -> bool {
     )
 }
 
+/// Compiled binds for runs of draws (`crate::draw`'s `Run`): after a draw
+/// whose pipeline's binding is pure user-data constants, the draws that
+/// follow under the same pipeline, root signature and heaps skip the general
+/// bind and send only the constants that changed, as the bind would. Opt-in
+/// (`LARP_OPT_CMD_JIT=1`).
+#[inline]
+pub(crate) fn opt_cmd_jit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "LARP_OPT_CMD_JIT", "compiled binds for runs of draws under one pure pipeline, opt-in")
+}
+
 /// With [`opt_draw_batch`] on: whether title `DrawInstanced` /
 /// `DrawIndexedInstanced` calls join batches too (default on;
 /// `LARP_OPT_DRAW_BATCH_DRAWS=0` keeps batching to mesh dispatches and

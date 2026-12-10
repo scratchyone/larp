@@ -46,6 +46,7 @@ pub(crate) enum Op {
     DispatchMesh = 16,
     ExecuteIndirect = 17,
     Break = 18,
+    PipelineInfo = 19,
 }
 
 /// What cut the stream at a [`Op::Break`].
@@ -107,6 +108,8 @@ pub(crate) struct Rec {
     frame: u64,
     list: u64,
     buf: Vec<u8>,
+    /// Pipelines this recording has described ([`Rec::pipeline_info`]).
+    described: Vec<u64>,
 }
 
 /// A recording for a title list reset now, if the window is open.
@@ -120,7 +123,7 @@ pub(crate) fn begin(list: usize) -> Option<Box<Rec>> {
         return None;
     }
     LISTS.fetch_add(1, Ordering::Relaxed);
-    Some(Box::new(Rec { frame, list: id(list), buf: Vec::with_capacity(4096) }))
+    Some(Box::new(Rec { frame, list: id(list), buf: Vec::with_capacity(4096), described: Vec::new() }))
 }
 
 /// Keeps a closed list's recording; writes the file once the window is over.
@@ -310,6 +313,17 @@ impl Rec {
             Op::ExecuteIndirect,
             &[u64::from(kind), u64::from(stride), u64::from(max), arguments, count.map_or(0, |c| c.wrapping_add(1))],
         );
+    }
+
+    /// What keeps a pipeline's bind from being compiled
+    /// (`crate::draw::impure` bits; 0: compiled), once per recording.
+    pub(crate) fn pipeline_info(&mut self, pipeline: This, impure: u32) {
+        let p = id(pipeline as usize);
+        if self.described.contains(&p) {
+            return;
+        }
+        self.described.push(p);
+        self.op(Op::PipelineInfo, &[p, u64::from(impure)]);
     }
 
     pub(crate) fn cut(&mut self, why: Break) {

@@ -14300,6 +14300,11 @@ impl HostList {
     /// list holds the state of the pass that draws a depth plane's twin
     /// into the plane ([`HostList::twin_out`]), which the caller replaces
     /// with the title's.
+    /// [`HostList::pass_state_left`] without taking it.
+    pub(crate) fn pass_state_pending(&self) -> bool {
+        self.pass_state.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn pass_state_left(&self) -> bool {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
     }
