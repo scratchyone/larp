@@ -2095,6 +2095,12 @@ pub(crate) fn note_let_go(n: u64) {
     LET_GO.fetch_add(n, Ordering::Relaxed);
 }
 
+/// PSOs let go since the last recycle was asked ([`note_let_go`]), which
+/// the libraries still hold (the memory log line, `crate::hostmem`).
+pub(crate) fn let_go_held() -> u64 {
+    LET_GO.load(Ordering::Relaxed)
+}
+
 /// Whether a recycle is due with `let_go` PSOs let go since the last one,
 /// `since_ms` after it, the card's memory short (`pressure`) or a recycle
 /// asked for (`urgent`, a rolling upgrade's end).

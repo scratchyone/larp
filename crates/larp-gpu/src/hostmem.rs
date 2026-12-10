@@ -368,8 +368,11 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
     Some([88, 48, 128].map(|at| unsafe { ((allocator + at) as *const u64).read_volatile() }))
 }
 
-/// How often the line is written.
+/// How often the line is written with debug lines on.
 const EVERY: Duration = Duration::from_secs(30);
+/// How often it is written at info, the level a player's run logs at: a
+/// session's growth is then read pool by pool from its `last.log`.
+const EVERY_INFO: Duration = Duration::from_secs(60);
 
 /// When the line was last written, in milliseconds from [`START`]; whether
 /// the card's use was above its budget at the last look.
@@ -378,20 +381,41 @@ static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
 /// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// [`EVERY`] (every [`EVERY_INFO`] with no debug lines), and at once when
+/// the card's use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    if !tracing::enabled!(tracing::Level::INFO) {
+        return;
+    }
+    let every = if tracing::enabled!(tracing::Level::DEBUG) { EVERY } else { EVERY_INFO };
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+    if !due(now, WRITTEN.load(Ordering::Relaxed), every, passed) {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
     line(groups, passed);
+}
+
+/// Whether the line is written `now_ms` (from [`START`]) with the last one
+/// at `written_ms`: `every` after it, or at once when the use just
+/// `passed` its budget.
+fn due(now_ms: u64, written_ms: u64, every: Duration, passed: bool) -> bool {
+    passed || now_ms >= written_ms + every.as_millis() as u64
+}
+
+/// The pipelines' part of the line: the host pipelines alive (each holds
+/// its PSO), and the PSOs let go since the pipeline library's last recycle,
+/// which the library still holds. Their memory on the card is in no pool.
+fn pipelines_part(alive: u64, held_by_library: u64) -> String {
+    format!(
+        "; pipelines (on the card, in no pool): {alive} alive, {held_by_library} let go and still held by the \
+         pipeline library until its next recycle"
+    )
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
@@ -430,9 +454,9 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    tracing::info!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -465,6 +489,37 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             0 => String::new(),
             n => format!("; {n} objects not counted (they took no private data)"),
         },
+        pipelines_part(crate::pipeline::host::host_pipelines_alive(), crate::pipeline::library::let_go_held()),
         crate::cardmem::line(&a, kept)
     );
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    #[test]
+    fn the_line_comes_every_interval_and_at_once_past_the_budget() {
+        let every = EVERY_INFO;
+        let ms = every.as_millis() as u64;
+        let mut written = 0;
+        let mut lines = 0;
+        // Two hours and forty minutes of seconds, as a long session.
+        for now in (1_000..=9_600_000).step_by(1_000) {
+            if due(now, written, every, false) {
+                written = now;
+                lines += 1;
+            }
+        }
+        assert_eq!(lines, 9_600_000 / ms);
+        assert!(!due(written + ms - 1, written, every, false));
+        assert!(due(written + 1, written, every, true));
+        const { assert!(EVERY_INFO.as_secs() >= 30 && EVERY_INFO.as_secs() <= 120) };
+    }
+
+    #[test]
+    fn the_pipelines_part_names_the_alive_and_the_library_held() {
+        let part = pipelines_part(8312, 977);
+        assert!(part.starts_with("; pipelines (on the card, in no pool): 8312 alive, 977 let go"), "{part}");
+    }
 }
