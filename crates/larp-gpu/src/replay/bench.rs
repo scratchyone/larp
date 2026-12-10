@@ -85,9 +85,26 @@ impl Bench {
         }
         self.timed = false;
         if repeat == 0 {
-            let mut sink = HashSink { frame, entries: Vec::new() };
+            let mut sink = super::card::HashSink::default();
             match super::card::snapshot(&mut sink) {
-                Ok(()) => self.oracle.write_all(super::oracle::lines(&sink.entries).as_bytes())?,
+                Ok(()) => {
+                    let hex = |h: &[u8; 32]| blake3::Hash::from_bytes(*h).to_hex().to_string();
+                    let entries: Vec<super::oracle::Entry> = sink
+                        .hashes
+                        .iter()
+                        .map(|(k, (_, data, meta))| super::oracle::Entry {
+                            frame,
+                            kind: k.kind,
+                            address: k.address,
+                            sub: k.sub,
+                            variant: k.variant,
+                            hash: hex(data),
+                            meta_hash: hex(meta),
+                            checkpoint: String::new(),
+                        })
+                        .collect();
+                    self.oracle.write_all(super::oracle::lines(&entries).as_bytes())?;
+                }
                 Err(e) => {
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| tracing::warn!(error = %e, "replay: no card state in the oracle (said once)"));
@@ -108,7 +125,9 @@ impl Bench {
                             kind: super::oracle::PRESENT_KIND,
                             address: 0,
                             sub: 0,
+                            variant: 0,
                             hash,
+                            meta_hash: "-".into(),
                             checkpoint: String::new(),
                         };
                         self.oracle.write_all(super::oracle::lines(&[e]).as_bytes())?;
@@ -162,30 +181,6 @@ pub(crate) fn raw_json(frame: u64, raw: &crate::screenshot::Raw, pixels: &str) -
         color_space_name(raw.color_space),
         blake3::hash(&raw.bytes).to_hex()
     )
-}
-
-/// The oracle's sink: each piece's bookkeeping and bytes, hashed.
-struct HashSink {
-    frame: u64,
-    entries: Vec<super::oracle::Entry>,
-}
-
-impl super::card::Sink for HashSink {
-    fn put(&mut self, key: &super::card::Key, meta: &[u8], bytes: &[u8]) -> anyhow::Result<()> {
-        let mut h = blake3::Hasher::new();
-        h.update(&(meta.len() as u64).to_le_bytes());
-        h.update(meta);
-        h.update(bytes);
-        self.entries.push(super::oracle::Entry {
-            frame: self.frame,
-            kind: key.kind,
-            address: key.address,
-            sub: key.sub,
-            hash: h.finalize().to_hex().to_string(),
-            checkpoint: String::new(),
-        });
-        Ok(())
-    }
 }
 
 /// The bench of this process's play, and the window it times.

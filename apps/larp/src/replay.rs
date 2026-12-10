@@ -190,16 +190,18 @@ impl Side {
 }
 
 /// A piece's place: frame, checkpoint's order in the frame, kind, address,
-/// subresource.
-type Place = (u64, usize, u16, u64, u32);
+/// subresource, variant.
+type Place = (u64, usize, u16, u64, u32, u64);
 
 /// One frame's compare of hashes.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct FrameHashes {
     pub(crate) frame: u64,
     pub(crate) equal: usize,
-    /// Keys whose hashes differ: `(checkpoint, kind, address, sub)`.
-    pub(crate) different: Vec<(String, u16, u64, u32)>,
+    /// Keys whose hashes differ: `(checkpoint, kind, address, sub, variant)`.
+    pub(crate) different: Vec<(String, u16, u64, u32, u64)>,
+    /// Keys whose bytes are equal and whose bookkeeping (layout, flags) is not.
+    pub(crate) meta_only: usize,
     pub(crate) only_a: usize,
     pub(crate) only_b: usize,
     /// The first checkpoint (in A's order) with a difference, when the
@@ -220,10 +222,13 @@ pub(crate) fn compare_hashes(a: &[oracle::Entry], b: &[oracle::Entry]) -> Vec<Fr
             *n += 1;
         }
     }
-    let index = |entries: &[oracle::Entry]| -> BTreeMap<Place, String> {
+    let index = |entries: &[oracle::Entry]| -> BTreeMap<Place, (String, String)> {
         entries
             .iter()
-            .map(|e| ((e.frame, order[&(e.frame, e.checkpoint.clone())], e.kind, e.address, e.sub), e.hash.clone()))
+            .map(|e| {
+                let at = (e.frame, order[&(e.frame, e.checkpoint.clone())], e.kind, e.address, e.sub, e.variant);
+                (at, (e.hash.clone(), e.meta_hash.clone()))
+            })
             .collect()
     };
     let checkpoint_name: BTreeMap<(u64, usize), &str> =
@@ -235,13 +240,16 @@ pub(crate) fn compare_hashes(a: &[oracle::Entry], b: &[oracle::Entry]) -> Vec<Fr
     for (k, ha) in &ia {
         let f = out.get_mut(&k.0).expect("a frame of A");
         match ib.get(k) {
-            Some(hb) if hb == ha => f.equal += 1,
+            Some(hb) if hb.0 == ha.0 => {
+                f.equal += 1;
+                f.meta_only += usize::from(hb.1 != ha.1 && hb.1 != "-" && ha.1 != "-");
+            }
             Some(_) => {
                 let cp = checkpoint_name[&(k.0, k.1)];
                 if f.first_checkpoint.is_none() && !cp.is_empty() {
                     f.first_checkpoint = Some(cp.to_string());
                 }
-                f.different.push((cp.to_string(), k.2, k.3, k.4));
+                f.different.push((cp.to_string(), k.2, k.3, k.4, k.5));
             }
             None => f.only_a += 1,
         }
@@ -388,7 +396,7 @@ pub(crate) fn diff(a: &Path, b: &Path, out: Option<PathBuf>, top: usize) -> Resu
     if oa.is_empty() && ob.is_empty() {
         let _ = writeln!(r, "no oracle.tsv on either side");
     }
-    let mut keys = String::from("frame\tcheckpoint\tkind\taddress\tsub\n");
+    let mut keys = String::from("frame\tcheckpoint\tkind\taddress\tsub\tvariant\n");
     for f in compare_hashes(&oa, &ob) {
         let verdict = if f.different.is_empty() && f.only_a == 0 && f.only_b == 0 { "equal" } else { "DIFFERENT" };
         same &= verdict == "equal";
@@ -401,12 +409,15 @@ pub(crate) fn diff(a: &Path, b: &Path, out: Option<PathBuf>, top: usize) -> Resu
             f.only_a,
             f.only_b
         );
+        if f.meta_only != 0 {
+            let _ = write!(r, " ({} equal in bytes, laid out differently)", f.meta_only);
+        }
         if let Some(cp) = &f.first_checkpoint {
             let _ = write!(r, "; first differing checkpoint: {cp}");
         }
         r.push('\n');
-        for (cp, kind, address, sub) in &f.different {
-            let _ = writeln!(keys, "{}\t{cp}\t{kind}\t{address:#x}\t{sub}", f.frame);
+        for (cp, kind, address, sub, variant) in &f.different {
+            let _ = writeln!(keys, "{}\t{cp}\t{kind}\t{address:#x}\t{sub}\t{variant:#x}", f.frame);
         }
     }
     std::fs::write(out.join("different-keys.tsv"), keys)?;
@@ -500,7 +511,16 @@ mod tests {
     use super::*;
 
     fn e(frame: u64, kind: u16, address: u64, hash: &str, cp: &str) -> oracle::Entry {
-        oracle::Entry { frame, kind, address, sub: 0, hash: hash.into(), checkpoint: cp.into() }
+        oracle::Entry {
+            frame,
+            kind,
+            address,
+            sub: 0,
+            variant: 0,
+            hash: hash.into(),
+            meta_hash: "-".into(),
+            checkpoint: cp.into(),
+        }
     }
 
     #[test]
@@ -534,9 +554,22 @@ mod tests {
         assert_eq!(got.len(), 3);
         assert_eq!((got[0].equal, got[0].different.len(), got[0].only_a, got[0].only_b), (2, 0, 0, 0));
         assert_eq!(got[1].equal, 1);
-        assert_eq!(got[1].different, [("Lighting".to_string(), 1, 0x10, 0), (String::new(), 1, 0x10, 0)]);
+        assert_eq!(got[1].different, [("Lighting".to_string(), 1, 0x10, 0, 0), (String::new(), 1, 0x10, 0, 0)]);
         assert_eq!(got[1].first_checkpoint.as_deref(), Some("Lighting"));
         assert_eq!((got[2].only_a, got[2].only_b, got[2].first_checkpoint.as_deref()), (1, 1, None));
+    }
+
+    #[test]
+    fn variants_are_apart_and_layout_alone_is_not_a_difference() {
+        let mut a = vec![e(0, 1, 0x10, "aa", ""), e(0, 1, 0x10, "bb", "")];
+        a[1].variant = 7;
+        a[0].meta_hash = "m1".into();
+        let mut b = a.clone();
+        b[0].meta_hash = "m2".into();
+        let got = compare_hashes(&a, &b);
+        assert_eq!((got[0].equal, got[0].different.len(), got[0].meta_only), (2, 0, 1));
+        b[1].hash = "cc".into();
+        assert_eq!(compare_hashes(&a, &b)[0].different, [(String::new(), 1, 0x10, 0, 7)]);
     }
 
     fn img(w: u32, h: u32, px: &[[u8; 3]]) -> png::Image {
@@ -639,7 +672,7 @@ mod tests {
         assert!(report.contains("frame     0: DIFFERENT 0 equal, 1 different"), "{report}");
         assert!(report.contains("max abs diff 20, 1 of 2 pixels"), "{report}");
         assert!(out.join("000000-diff.png").exists());
-        assert_eq!(std::fs::read_to_string(out.join("different-keys.tsv")).unwrap().lines().nth(1), Some("0\t\t1\t0x10\t0"));
+        assert_eq!(std::fs::read_to_string(out.join("different-keys.tsv")).unwrap().lines().nth(1), Some("0\t\t1\t0x10\t0\t0x0"));
         assert_eq!(diff(&a, &a, Some(root.join("same")), 10).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
