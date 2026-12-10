@@ -101,7 +101,14 @@ fn main() {
     larp_shader::emit::set_view_heap_limit(999_999);
     larp_shader::emit::set_view_title_limit(opt("--title-limit", 606_782) as u32);
     let all = containers(path);
-    let picked: Vec<(usize, Vec<u8>)> = all.into_iter().enumerate().filter(|(i, _)| i % every == 0).take(limit).collect();
+    let only = opt("--only", usize::MAX);
+    let skip: Vec<usize> = std::env::var("EMIT_PROBE_SKIP").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+    let picked: Vec<(usize, Vec<u8>)> = all
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| if only != usize::MAX { *i == only } else { i % every == 0 && !skip.contains(i) })
+        .take(limit)
+        .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let rows = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|s| {
