@@ -4,6 +4,8 @@
 //! a written range's tile hashes into its hash ([`fold`]), the room the
 //! copies and results take ([`Room`]), which writes a pass leaves
 //! ([`Pass`]) and the fields a command's tape line gets ([`fields_text`]).
+//! The reference hash and the room's count are for the tests alone.
+#![cfg_attr(not(test), allow(dead_code))]
 
 /// The lanes' seeds: four 32-bit lanes make the 128-bit hash.
 pub(crate) const SEED: [u32; 4] = [0x243F_6A88, 0x85A3_08D3, 0x1319_8A2E, 0x0370_7344];
