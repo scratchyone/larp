@@ -50,23 +50,38 @@ pub fn parse_ini(text: &str) -> (Vec<Override>, Vec<Rejected>) {
         }
         let split = match line.split_once('=') {
             Some((k, v)) => Some((k.trim(), v.trim())),
-            None => line.split_once(char::is_whitespace).map(|(k, v)| (k.trim(), v.trim())),
+            None => line
+                .split_once(char::is_whitespace)
+                .map(|(k, v)| (k.trim(), v.trim())),
         };
         let Some((key, value)) = split else {
-            rejected.push(Rejected { line: i + 1, why: "no value" });
+            rejected.push(Rejected {
+                line: i + 1,
+                why: "no value",
+            });
             continue;
         };
         if key.is_empty() || key.contains(char::is_whitespace) {
-            rejected.push(Rejected { line: i + 1, why: "not one key" });
+            rejected.push(Rejected {
+                line: i + 1,
+                why: "not one key",
+            });
             continue;
         }
         let Some(value) = value.parse::<f32>().ok().filter(|v| v.is_finite()) else {
-            rejected.push(Rejected { line: i + 1, why: "value is not a number" });
+            rejected.push(Rejected {
+                line: i + 1,
+                why: "value is not a number",
+            });
             continue;
         };
         let hash = key_hash(key);
         found.retain(|o| o.hash != hash);
-        found.push(Override { key: key.to_owned(), hash, value });
+        found.push(Override {
+            key: key.to_owned(),
+            hash,
+            value,
+        });
     }
     found.sort_by_key(|o| o.hash);
     (found, rejected)
@@ -104,9 +119,21 @@ mod tests {
         let (found, rejected) = parse_ini(text);
         assert!(rejected.is_empty(), "{rejected:?}");
         let mut want = vec![
-            Override { key: "some.Key".into(), hash: key_hash("some.key"), value: 60.0 },
-            Override { key: "other.key".into(), hash: key_hash("other.key"), value: 0.5 },
-            Override { key: "third.key".into(), hash: key_hash("third.key"), value: -12.5 },
+            Override {
+                key: "some.Key".into(),
+                hash: key_hash("some.key"),
+                value: 60.0,
+            },
+            Override {
+                key: "other.key".into(),
+                hash: key_hash("other.key"),
+                value: 0.5,
+            },
+            Override {
+                key: "third.key".into(),
+                hash: key_hash("third.key"),
+                value: -12.5,
+            },
         ];
         want.sort_by_key(|o| o.hash);
         assert_eq!(found, want);
@@ -124,17 +151,43 @@ mod tests {
 
     #[test]
     fn parse_ini_rejects_lines_it_cannot_use_by_number() {
-        let (found, rejected) = parse_ini("lonely\nx = high\ny = nan\n= 3\nz = inf\nok = 1\ntwo words = 4\n");
-        assert_eq!(found, vec![Override { key: "ok".into(), hash: key_hash("ok"), value: 1.0 }]);
+        let (found, rejected) =
+            parse_ini("lonely\nx = high\ny = nan\n= 3\nz = inf\nok = 1\ntwo words = 4\n");
+        assert_eq!(
+            found,
+            vec![Override {
+                key: "ok".into(),
+                hash: key_hash("ok"),
+                value: 1.0
+            }]
+        );
         assert_eq!(
             rejected,
             vec![
-                Rejected { line: 1, why: "no value" },
-                Rejected { line: 2, why: "value is not a number" },
-                Rejected { line: 3, why: "value is not a number" },
-                Rejected { line: 4, why: "not one key" },
-                Rejected { line: 5, why: "value is not a number" },
-                Rejected { line: 7, why: "not one key" },
+                Rejected {
+                    line: 1,
+                    why: "no value"
+                },
+                Rejected {
+                    line: 2,
+                    why: "value is not a number"
+                },
+                Rejected {
+                    line: 3,
+                    why: "value is not a number"
+                },
+                Rejected {
+                    line: 4,
+                    why: "not one key"
+                },
+                Rejected {
+                    line: 5,
+                    why: "value is not a number"
+                },
+                Rejected {
+                    line: 7,
+                    why: "not one key"
+                },
             ]
         );
     }

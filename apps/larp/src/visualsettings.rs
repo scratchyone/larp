@@ -37,7 +37,9 @@ pub fn install(blake3_hex: &str, base: usize) {
         return;
     }
     let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.visual_settings_get) else {
-        tracing::warn!("visualsettings: no getter hook for this build; LARP_VISUALSETTINGS(_LOG) ignored");
+        tracing::warn!(
+            "visualsettings: no getter hook for this build; LARP_VISUALSETTINGS(_LOG) ignored"
+        );
         return;
     };
     let mut entries = Vec::new();
@@ -46,10 +48,25 @@ pub fn install(blake3_hex: &str, base: usize) {
             Ok(text) => {
                 let (found, rejected) = parse_ini(&text);
                 for r in &rejected {
-                    tracing::warn!("visualsettings: {} line {}: {}, skipped", path.display(), r.line, r.why);
+                    tracing::warn!(
+                        "visualsettings: {} line {}: {}, skipped",
+                        path.display(),
+                        r.line,
+                        r.why
+                    );
                 }
-                tracing::info!("visualsettings: {} overrides from {}", found.len(), path.display());
-                entries = found.into_iter().map(|over| Entry { over, applied: AtomicBool::new(false) }).collect();
+                tracing::info!(
+                    "visualsettings: {} overrides from {}",
+                    found.len(),
+                    path.display()
+                );
+                entries = found
+                    .into_iter()
+                    .map(|over| Entry {
+                        over,
+                        applied: AtomicBool::new(false),
+                    })
+                    .collect();
             }
             Err(error) => tracing::warn!("visualsettings: cannot read {}: {error}", path.display()),
         }
@@ -59,9 +76,14 @@ pub fn install(blake3_hex: &str, base: usize) {
             Ok(file) => {
                 let mut file = LineWriter::new(file);
                 let _ = writeln!(file, "hash,default,value,override,caller_rva,key");
-                let _ = LOG.set(Mutex::new(Log { file, seen: HashSet::new() }));
+                let _ = LOG.set(Mutex::new(Log {
+                    file,
+                    seen: HashSet::new(),
+                }));
             }
-            Err(error) => tracing::warn!("visualsettings: cannot write {}: {error}", path.display()),
+            Err(error) => {
+                tracing::warn!("visualsettings: cannot write {}: {error}", path.display())
+            }
         }
     }
     if entries.is_empty() && LOG.get().is_none() {
@@ -71,7 +93,15 @@ pub fn install(blake3_hex: &str, base: usize) {
     BASE.store(base, Ordering::Relaxed);
     // SAFETY: this build's entry is known and compared before the jump is
     // written; the title has not started yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, get as *const () as usize, &ORIGINAL) } {
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            get as *const () as usize,
+            &ORIGINAL,
+        )
+    } {
         Ok(()) => tracing::info!("hook: installed visual settings getter"),
         Err(error) => tracing::warn!(%error, "hook: could not install visual settings getter"),
     }
@@ -87,12 +117,17 @@ extern "system" fn get(_hash: u32, _default: f32) -> f32 {
 /// `get(hash, default)` called from `caller`.
 extern "system" fn get_from(hash: u32, default: f32, caller: usize) -> f32 {
     type Original = extern "system" fn(u32, f32) -> f32;
-    let entry = OVERRIDES.get().and_then(|e| e.binary_search_by_key(&hash, |e| e.over.hash).ok().map(|i| &e[i]));
+    let entry = OVERRIDES.get().and_then(|e| {
+        e.binary_search_by_key(&hash, |e| e.over.hash)
+            .ok()
+            .map(|i| &e[i])
+    });
     let caller = caller.wrapping_sub(BASE.load(Ordering::Relaxed));
     let Some(log) = LOG.get() else {
         let Some(e) = entry else {
             // SAFETY: the installed detour saved the original with this ABI.
-            let original: Original = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
+            let original: Original =
+                unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
             return original(hash, default);
         };
         return applied(e, default, caller);
@@ -103,8 +138,13 @@ extern "system" fn get_from(hash: u32, default: f32, caller: usize) -> f32 {
     {
         let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
         if log.seen.insert(hash) {
-            let (over, key) = entry.map_or((String::new(), ""), |e| (e.over.value.to_string(), e.over.key.as_str()));
-            let _ = writeln!(log.file, "{hash:#010x},{default},{value},{over},{caller:#x},{key}");
+            let (over, key) = entry.map_or((String::new(), ""), |e| {
+                (e.over.value.to_string(), e.over.key.as_str())
+            });
+            let _ = writeln!(
+                log.file,
+                "{hash:#010x},{default},{value},{over},{caller:#x},{key}"
+            );
         }
     }
     entry.map_or(value, |e| applied(e, default, caller))
