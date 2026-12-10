@@ -702,10 +702,8 @@ impl<'w> Gen<'w> {
         let off = |g: &mut Self| -> u16 { if g.rng.chance(0.5) { 4 * g.rng.below(16) as u16 * 16 } else { 0 } };
         if name.starts_with("s_buffer_load") {
             let d = dwords(name);
-            let dst = self.s_aligned(d.min(4).max(1).next_power_of_two().min(4));
-            if d > 4 {
-                return;
-            }
+            // x8 and x16 take an aligned half or the whole 16-SGPR pool.
+            let dst = self.s_aligned(d.max(1).next_power_of_two().min(16));
             let offset = 4 * self.rng.below(64) as u32;
             self.a.w(&smem(name, dst, S_CBV, offset, NULL, false));
         } else if name.starts_with("buffer_load") || name.starts_with("tbuffer_load") {
