@@ -28,6 +28,10 @@ pub(super) const HIT_NONE: u32 = 0;
 pub(super) const HIT_SIGNED: u32 = 1;
 /// `hit` constant: full-res `abs(.x)`, `10000` (or more) on ray misses.
 pub(super) const HIT_ABS: u32 = 2;
+/// The conversion's card zone (F11 profile, `LARP_CARD_TIMES`): a row of its
+/// own under the upscaler's category, where it was before inside the stretch
+/// of whichever title draw or dispatch the list recorded last.
+pub(crate) const CARD_NAME: &str = "layer: DLSS-RR guide conversion";
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 const GROUP: u32 = 8;
@@ -401,6 +405,7 @@ pub(super) fn record(
     }
 
     let (to_uav, to_srv) = barriers_for(&outputs, first_use);
+    crate::cardzones::own(list, CARD_NAME);
     record_textures(&list.list, &to_uav);
     // SAFETY: open command list, persistent ring-buffered shader-visible heap & compiled root signature/PSO.
     unsafe {
@@ -477,6 +482,17 @@ mod tests {
         assert_eq!(HIT_NONE, 0);
         assert!(SOURCE.contains("(hit == HIT_ABS ? abs(raw) >= 9999.0 : raw < 0.0)"));
         assert!(SOURCE.contains("specular = finite3(specular) ? max(specular, 0.0) : 0.0;"));
+    }
+
+    /// The conversion is timed under its own name, counted with the
+    /// upscaler, and never folded into the RR evaluation's row.
+    #[test]
+    fn conversion_has_its_own_card_name_in_the_upscaler_category() {
+        use crate::gpuprof::report::Category;
+        assert_eq!(Category::of(None, CARD_NAME), Category::Upscale);
+        assert_ne!(CARD_NAME, "layer: upscaler (DLSS-RR)");
+        assert_ne!(CARD_NAME, crate::dlss::CARD_UPSCALING);
+        assert_ne!(CARD_NAME, crate::cardzones::AFTER_UPSCALER);
     }
 
     #[test]
