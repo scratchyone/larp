@@ -2403,7 +2403,7 @@ struct Loading {
     /// Original bytes, including tile padding that no GPU readback can supply.
     /// Discarded when a resource object can start changing the texture.
     row_prefix: Option<Arc<[u8]>>,
-    /// Its upload while the drain has not sent it ([`sent`]): where
+    /// Its upload while the drain has not sent it ([`sent_all`]): where
     /// [`level_image`] reads its levels; and whether the drain has sent its
     /// upload and exchange (its texture is in its resting state from then).
     unsent: Option<Unsent>,
@@ -2794,13 +2794,22 @@ thread_local! {
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
+///
+/// For all of a drain's handles under one lock of the handles, which the
+/// storage threads take for every read that lands.
+pub(crate) fn sent_all(handles: impl IntoIterator<Item = u64>) {
+    let mut handles = handles.into_iter().peekable();
+    if handles.peek().is_none() {
+        return;
+    }
     with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+        for handle in handles {
+            if let Ok(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                l.unsent = None;
+                l.sent = true;
+            }
         }
     });
 }
