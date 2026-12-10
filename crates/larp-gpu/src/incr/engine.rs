@@ -80,15 +80,6 @@ impl Mix {
         ws.into_iter().fold(self, Mix::word)
     }
 
-    pub(crate) fn bytes(self, bs: &[u8]) -> Self {
-        let mut m = self.word(bs.len() as u64);
-        for b in bs {
-            m.0 ^= u64::from(*b);
-            m.0 = m.0.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        m
-    }
-
     /// The hash; never 0 (0 is no version).
     pub(crate) fn done(self) -> u64 {
         // A finalizer, so that near keys give far versions.
@@ -197,6 +188,7 @@ impl Spans {
 
 /// What an execution may be: its kind and what the program allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "draws and copies are logged by the sub-pass work (HOME-3007) next")]
 pub(crate) enum Kind {
     Dispatch,
     Draw,
@@ -385,10 +377,6 @@ impl Engine {
         self.blacklist.insert(program);
     }
 
-    pub(crate) fn blacklisted(&self, program: u64) -> bool {
-        self.blacklist.contains(&program)
-    }
-
     /// A frame began: the alignment's occurrences start again.
     pub(crate) fn frame(&mut self, frame: u64) {
         if frame == self.frame {
@@ -400,6 +388,7 @@ impl Engine {
     }
 
     /// The card's version of `span` between lists.
+    #[allow(dead_code, reason = "the API other passes key draws with (`super::version`)")]
     pub(crate) fn version(&self, span: Span) -> Ver {
         self.spans.version(span)
     }
