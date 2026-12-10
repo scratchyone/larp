@@ -828,3 +828,13 @@ fn nan_select(funcs: &[larp_shader::emit::decomp_bridge::FuncDef], consts: &[(u3
         _ => None,
     }
 }
+
+/// Whether the body has invariant-slice roots the passes here must leave alone (DESIGN
+/// §4.1 and T4's slice check: discards, and then every branch condition). Compute programs
+/// and pixel programs without a discard have none here (vertex, mesh and depth-writing
+/// programs keep the reference before this runs).
+pub fn has_slice_roots(br: &Bridge<'_>) -> bool {
+    let s = br.snapshot();
+    let Some(f) = s.funcs.iter().position(|f| f.name == "dx.op.discard") else { return false };
+    s.blocks.iter().any(|b| b.body.iter().any(|&i| matches!(&s.insts[i as usize].op, OpDef::Call(g, _) if *g as usize == f)))
+}
