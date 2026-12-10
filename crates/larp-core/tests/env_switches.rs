@@ -49,14 +49,7 @@ const BUILT_NAMES: &[(&str, &[&str])] = &[(
 /// `shader_cache.rs`, which hashes itself): editing one re-translates every
 /// kept shader, so they move to `larp_core::switch` only together with a
 /// change that re-translates anyway (captain, 2026-12-10). Never raise one.
-const KEYED_RAW_READS: &[(&str, usize)] = &[
-    ("crates/larp-shader/src/emit/by_hash.rs", 1),
-    ("crates/larp-shader/src/emit/host.rs", 2),
-    ("crates/larp-shader/src/emit/lower.rs", 3),
-    ("crates/larp-shader/src/emit/mod.rs", 4),
-    ("crates/larp-shader/src/emit/validator.rs", 1),
-    ("crates/larp-gpu/src/shader_cache.rs", 1),
-];
+const KEYED_RAW_READS: &[(&str, usize)] = &[];
 
 /// Hand-parsed switch words per file, today. Lower a count when a file moves
 /// a read to `larp_core::switch`; never raise one (read the new switch with
@@ -109,8 +102,7 @@ const BESPOKE: &[(&str, usize)] = &[
     ("crates/larp-shader/src/emit/bitcode/ll.rs", 5),
     ("crates/larp-shader/src/emit/by_hash.rs", 3),
     ("crates/larp-shader/src/emit/host.rs", 1),
-    ("crates/larp-shader/src/emit/lower.rs", 12),
-    ("crates/larp-shader/src/emit/mod.rs", 2),
+    ("crates/larp-shader/src/emit/lower.rs", 10),
     ("crates/larp-shader/src/gfx10/sp3.rs", 2),
 ];
 

@@ -16,8 +16,8 @@ use super::interp::run_narrow;
 #[test]
 #[ignore]
 fn cut_meshes_store_the_same() {
-    let dir = std::env::var("LARP_CUT_DIR").expect("LARP_CUT_DIR");
-    let seeds: u64 = std::env::var("LARP_CUT_SEEDS")
+    let dir = larp_core::switch::var("LARP_CUT_DIR").expect("LARP_CUT_DIR");
+    let seeds: u64 = larp_core::switch::var("LARP_CUT_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(64);

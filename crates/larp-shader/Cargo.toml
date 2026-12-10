@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Every `LARP_` read goes through `larp_core::switch` (docs/switches.md).
+larp-core.workspace = true
 thiserror.workspace = true
 zlib-rs.workspace = true
 # Keys of the rules for single programs (`emit::by_hash`).

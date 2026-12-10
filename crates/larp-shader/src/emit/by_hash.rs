@@ -353,7 +353,7 @@ fn parse_classifier_uint(val: Option<&str>) -> bool {
 
 fn classifier_uint() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_classifier_uint(std::env::var("LARP_CLASSIFIER_UINT").ok().as_deref()))
+    *ON.get_or_init(|| parse_classifier_uint(larp_core::switch::var("LARP_CLASSIFIER_UINT").ok().as_deref()))
 }
 
 /// The lowering details of the program in `c`.
