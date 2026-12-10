@@ -46,6 +46,8 @@ struct Shape {
     /// (With `console_order`.) The vertex count's first-lane read is of a
     /// join of two values of the thread's lane (branching on the lane).
     join_first: bool,
+    /// The vertex data at another binding (register 4).
+    view_elsewhere: bool,
 }
 
 /// A mesh program shaped as the lowering makes the console's meshlet
@@ -148,7 +150,7 @@ fn template(s: Shape) -> Module {
         let k216 = m.i32(216);
         m.call(e, f_ann, vec![k216, made, props])
     };
-    let view = view_of(&mut m, 0, 3);
+    let view = view_of(&mut m, 0, if s.view_elsewhere { 4 } else { 3 });
     let uav = view_of(&mut m, 1, 1);
     let read = |m: &mut Module, b: usize, at: V, word: u32| {
         let (k139, u, mask, align) = (m.i32(139), m.undef(i32t), m.i8(15), m.i32(4));
@@ -193,7 +195,9 @@ fn template(s: Shape) -> Module {
             let low = m.bin(jsplit, Bin::And, flat, k31);
             let c = m.cmp(jsplit, pred::IULT, low, k16);
             m.terminate(jsplit, Term::CondBr(c, ja, jb));
+            // (a first-lane read on one of the ways)
             let va = m.bin(ja, Bin::Mul, flat, k3j);
+            let va = m.call(ja, f_wave_i, vec![k118, va]);
             m.terminate(ja, Term::Br(vtop));
             let vb = m.bin(jb, Bin::Xor, flat, k5j);
             m.terminate(jb, Term::Br(vtop));
@@ -694,6 +698,8 @@ fn programs_that_compute_their_positions_alike_share_a_class() {
     // other work (a UAV write, a primitive output) leaves the class as it is
     assert_eq!(class(Shape { uav: true, ..Shape::default() }), plain);
     assert_eq!(class(Shape { prim_out: true, ..Shape::default() }), plain);
+    // nor reading the same inputs bound elsewhere
+    assert_eq!(class(Shape { view_elsewhere: true, ..Shape::default() }), plain);
     // another value stored as the position does not
     assert_ne!(class(Shape { wave: true, ..Shape::default() }), plain);
     // no such output: no class

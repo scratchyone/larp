@@ -3,7 +3,8 @@
 //! settings and splits it (`emit::translate_mesh_split`, no pixel stage), writing
 //! per mesh program: index, hash (as larp-gpu's profiles print it), the split's
 //! outcome (`split` or why not) and the bytes of the mesh, vertex and index
-//! programs. With a directory, writes `<hash>.{ms,vs,cs}.dxil` there.
+//! programs, and the position class (`emit::mesh_position_class`, its first 8
+//! bytes). With a directory, writes `<hash>.{ms,vs,cs}.dxil` there.
 //! `SPLIT_PAIRS=<ms hash>:<ps hash>,...` also splits those mesh programs for
 //! their pixel stage (the rows say `pair <ps hash>`). `SPLIT_ONLY=<file>`: only the
 //! container indices listed there (comma separated).
@@ -73,21 +74,23 @@ fn main() {
                             return None;
                         }
                         let ms = t.map(|h| h.dxil).map_err(|e| e.to_string());
-                        return Some(Ok((ms, larp_shader::emit::split_mesh_program(c).map(|x| x.1))));
+                        let class = larp_shader::emit::mesh_position_class(c)
+                            .map_or("none".to_string(), |k| k[..8].iter().map(|b| format!("{b:02x}")).collect());
+                        return Some(Ok((ms, larp_shader::emit::split_mesh_program(c).map(|x| x.1), class)));
                     };
                     let ps = match larp_shader::emit::translate(cs[p]) {
                         Ok(h) => h.dxil,
                         Err(e) => return Some(Err(format!("pixel stage: {e}"))),
                     };
                     let ms = larp_shader::emit::translate_mesh_for(c, Some(&ps)).map(|h| h.dxil).map_err(|e| e.to_string());
-                    Some(Ok((ms, larp_shader::emit::translate_mesh_split(c, Some(&ps)))))
+                    Some(Ok((ms, larp_shader::emit::translate_mesh_split(c, Some(&ps)), String::new())))
                 });
                 let h = &hashes[i];
                 let tag = pixel.map_or(String::new(), |p| format!("pair {}", hashes[p]));
                 let row = match r {
                     Ok(None) => continue,
                     Ok(Some(Err(e))) => format!("{i},{h},{tag},{},0,0,0", e.replace([',', '\n'], ";")),
-                    Ok(Some(Ok((ms, split)))) => {
+                    Ok(Some(Ok((ms, split, class)))) => {
                         let ms_len = ms.as_ref().map_or(0, |d| d.len());
                         match split {
                             Ok(sp) => {
@@ -97,9 +100,9 @@ fn main() {
                                     std::fs::write(format!("{d}/{h}.{p}vs.dxil"), &sp.vs.dxil).unwrap();
                                     std::fs::write(format!("{d}/{h}.{p}cs.dxil"), &sp.index_cs.dxil).unwrap();
                                 }
-                                format!("{i},{h},{tag},split,{ms_len},{},{}", sp.vs.dxil.len(), sp.index_cs.dxil.len())
+                                format!("{i},{h},{tag},split,{ms_len},{},{},{class}", sp.vs.dxil.len(), sp.index_cs.dxil.len())
                             }
-                            Err(e) => format!("{i},{h},{tag},{},{ms_len},0,0", e.to_string().replace([',', '\n'], ";")),
+                            Err(e) => format!("{i},{h},{tag},{},{ms_len},0,0,{class}", e.to_string().replace([',', '\n'], ";")),
                         }
                     }
                     Err(_) => format!("{i},{h},{tag},panic,0,0,0"),
@@ -110,7 +113,7 @@ fn main() {
     });
     let mut rows = rows.into_inner().unwrap();
     rows.sort();
-    let mut out = String::from("index,hash,pixel,outcome,ms_bytes,vs_bytes,cs_bytes\n");
+    let mut out = String::from("index,hash,pixel,outcome,ms_bytes,vs_bytes,cs_bytes,position_class\n");
     for (_, r) in rows {
         out.push_str(&r);
         out.push('\n');
