@@ -156,7 +156,7 @@ fn world_cmd(a: &Args) {
     for (name, path) in corpus(&src) {
         let Ok(p) = diff::program(&std::fs::read(&path).unwrap_or_default()) else { continue };
         for seed in 0..seeds {
-            let w = world::world(&p, seed, bounds(&path));
+            let w = world::world(&p, seed, &bounds(&path));
             oracle::write_world(&out.join(&name).join(format!("s{seed}")), &w).unwrap();
         }
     }
@@ -375,7 +375,7 @@ fn exec(a: &Args) {
         match (&po, &pn, &so, &sn) {
             (Some(Ok(po)), Some(Ok(pn)), Some(so), Some(sn)) => {
                 for seed in 0..seeds {
-                    let w = world::world(&prog, seed, b);
+                    let w = world::world(&prog, seed, &b);
                     let run = |s, p| world::plan(s, &w, title).and_then(|plan| ex.run(p, &plan));
                     let (ro, rn) = (run(so, po), run(sn, pn));
                     ran += 1;
@@ -469,6 +469,8 @@ fn exec(a: &Args) {
     for (k, v) in tally {
         println!("  {k}: {v}");
     }
+    let ph: Vec<String> = diff::exec::PHASES.iter().map(|p| format!("{:.0}", p.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6)).collect();
+    eprintln!("run phases, cumulative ms at the end of buffers/views/record/execute/readback: {}", ph.join(" "));
 }
 
 #[cfg(not(all(windows, feature = "exec")))]

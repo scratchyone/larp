@@ -30,7 +30,7 @@ index 6a45320..c089214 100644
     LLVMTypeRef arg_types[LP_MAX_TEX_FUNC_ARGS];
     LLVMTypeRef ret_type;
 diff --git a/src/gallium/auxiliary/gallivm/lp_bld_type.h b/src/gallium/auxiliary/gallivm/lp_bld_type.h
-index 813306b..1d17b72 100644
+index 813306b..8cc1559 100644
 --- a/src/gallium/auxiliary/gallivm/lp_bld_type.h
 +++ b/src/gallium/auxiliary/gallivm/lp_bld_type.h
 @@ -59,7 +59,7 @@ extern unsigned lp_native_vector_width;
@@ -42,15 +42,6 @@ index 813306b..1d17b72 100644
  
  /**
   * Minimum vector alignment for static variable alignment
-@@ -67,7 +67,7 @@ extern unsigned lp_native_vector_width;
-  * It should always be a constant equal to LP_MAX_VECTOR_WIDTH/8.  An
-  * expression is non-portable.
-  */
--#define LP_MIN_VECTOR_ALIGN 64
-+#define LP_MIN_VECTOR_ALIGN 256
- 
- /**
-  * Several functions can only cope with vectors of length up to this value.
 diff --git a/src/gallium/drivers/llvmpipe/lp_state_cs.c b/src/gallium/drivers/llvmpipe/lp_state_cs.c
 index 2f9ef5b..c33dcf3 100644
 --- a/src/gallium/drivers/llvmpipe/lp_state_cs.c

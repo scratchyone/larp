@@ -49,11 +49,77 @@ impl std::fmt::Display for BufKey {
     }
 }
 
+/// What view of a console buffer the host makes: what the program's
+/// instructions take the descriptor as ([`views`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// A raw view; `stride` is the element size the console's descriptor
+    /// gives (`t<SLOT_STRIDES>`), for indexed (`idxen`) accesses.
+    Raw { stride: u32 },
+    /// A typed buffer view (`buffer_load_format`, `buffer_store_format`) of a
+    /// DXGI format.
+    Typed { format: u32 },
+    /// An image of `dim` (the MIMG dim field: 0 1D, 1 2D, 2 3D, 3 cube, 4 1D
+    /// array, 5 2D array): width, height, and depth or layers; four floats a texel.
+    Image { dim: u8, size: [u32; 3] },
+}
+
+/// DXGI_FORMAT_R32_FLOAT.
+pub const R32_FLOAT: u32 = 41;
+/// DXGI_FORMAT_R32G32B32A32_FLOAT.
+pub const R32G32B32A32_FLOAT: u32 = 2;
+
+/// Bytes of an element of a typed view's float format (R32G32B32A32 2,
+/// R32G32B32 6, R32G32 16, R32 41).
+pub fn format_bytes(format: u32) -> u32 {
+    match format {
+        2 => 16,
+        6 => 12,
+        16 => 8,
+        _ => 4,
+    }
+}
+
+impl View {
+    pub fn image(dim: u8) -> View {
+        let size = match dim & 7 {
+            0 => [64, 1, 1],
+            2 => [64, 64, 8],
+            3 => [64, 64, 6],
+            4 => [64, 8, 1],
+            5 => [64, 64, 8],
+            _ => [64, 64, 1],
+        };
+        View::Image { dim: dim & 7, size }
+    }
+
+    /// Bytes of the buffer, or of the image's texels row by row.
+    pub fn bytes(self, buffer_bytes: usize) -> usize {
+        match self {
+            View::Image { size: [w, h, d], .. } => (w * h * d * 16) as usize,
+            _ => buffer_bytes,
+        }
+    }
+
+    fn parse(s: &str) -> Option<View> {
+        let f: Vec<&str> = s.split(':').collect();
+        Some(match f.as_slice() {
+            ["raw"] => View::Raw { stride: 4 },
+            ["raw", n] | ["structured", n] => View::Raw { stride: n.parse().ok()? },
+            ["typed"] => View::Typed { format: R32_FLOAT },
+            ["typed", n] => View::Typed { format: n.parse().ok()? },
+            ["image", d] => View::image(d.parse().ok()?),
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConsoleBuffer {
     pub key: BufKey,
     pub kind: ResourceType,
     pub writable: bool,
+    pub view: View,
     pub bytes: Vec<u8>,
 }
 
@@ -70,7 +136,7 @@ pub struct World {
 }
 
 /// Bounds of the world, from the program's `.meta` sidecar when it has one.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Bounds {
     pub buffer_bytes: usize,
     /// Views made for each table range the used-resource list names.
@@ -78,11 +144,15 @@ pub struct Bounds {
     pub max_groups: u32,
     /// Groups to dispatch (`dispatch=XxYxZ`); else 1 to `max_groups` in x, by seed.
     pub dispatch: Option<[u32; 3]>,
+    /// `view=<root parameter>:<byte offset in its table>:<kind>[:arg]` lines, where
+    /// kind is raw[:stride], structured:stride, typed[:DXGI format] or
+    /// image:<dim>: views the program's code does not show.
+    pub views: Vec<(u8, u32, View)>,
 }
 
 impl Default for Bounds {
     fn default() -> Self {
-        Bounds { buffer_bytes: 64 << 10, entries_per_range: 8, max_groups: 3, dispatch: None }
+        Bounds { buffer_bytes: 64 << 10, entries_per_range: 8, max_groups: 3, dispatch: None, views: Vec::new() }
     }
 }
 
@@ -92,6 +162,15 @@ impl Bounds {
         let mut b = Bounds::default();
         for l in text.lines() {
             let Some((k, v)) = l.split_once('=') else { continue };
+            if k.trim() == "view" {
+                let f: Vec<&str> = v.trim().splitn(3, ':').collect();
+                if let [p, o, kind] = f[..]
+                    && let (Ok(p), Ok(o), Some(view)) = (p.parse(), o.parse(), View::parse(kind))
+                {
+                    b.views.push((p, o, view));
+                }
+                continue;
+            }
             if k.trim() == "dispatch" {
                 let g: Vec<u32> = v.trim().split('x').filter_map(|x| x.parse().ok()).collect();
                 if let [x, y, z] = g[..] {
@@ -117,8 +196,57 @@ fn first_entry(table_offset_dwords: u32) -> u32 {
     table_offset_dwords / 8
 }
 
+/// The views the program's own code takes its table descriptors as, by
+/// (root parameter, table entry): traced by larp's resource tracker
+/// (`resource::track`) to the scalar load of the descriptor, and taken from
+/// the instruction that uses it. Empty where the program cannot be traced.
+pub fn views(p: &NativeProgram) -> BTreeMap<(u8, u32), View> {
+    let mut out = BTreeMap::new();
+    let Ok(prog) = larp_shader::spill::build(p) else { return out };
+    let Ok(res) = larp_shader::resource::track(&prog, &p.layout, p.stage, None) else { return out };
+    for d in &res.descriptors {
+        if d.role != larp_shader::resource::Role::Resource {
+            continue;
+        }
+        let Some(inst) = prog.blocks.get(d.site.0).and_then(|b| b.insts.get(d.site.1)) else { continue };
+        let name = inst.name();
+        let view = match &inst.fields {
+            larp_shader::gfx10::Fields::Image { dim, .. } => View::image(*dim),
+            larp_shader::gfx10::Fields::Buffer { format: None, .. }
+                if name.starts_with("buffer_load_format") || name.starts_with("buffer_store_format") =>
+            {
+                // The float format of as many channels as the access moves.
+                let format = match name.rsplit('_').next() {
+                    Some("xy") => 16,
+                    Some("xyz") => 6,
+                    Some("xyzw") => R32G32B32A32_FLOAT,
+                    _ => R32_FLOAT,
+                };
+                View::Typed { format }
+            }
+            larp_shader::gfx10::Fields::Buffer { .. } => View::Raw { stride: 4 },
+            _ => continue,
+        };
+        for leaf in d.source.leaves() {
+            let larp_shader::resource::Source::Loaded { load, first } = leaf else { continue };
+            let Some((_, addr)) = res.scalar.iter().find(|(site, _)| site == load) else { continue };
+            let Some(param) = p.layout.get(addr.param) else { continue };
+            if param.root != RootType::Table || addr.dynamic.is_some() {
+                continue;
+            }
+            let byte = addr.offset.wrapping_add(u32::from(*first) * 4);
+            out.entry((param.slot, byte / 32)).or_insert(view);
+        }
+    }
+    out
+}
+
 /// The world of `p` for `seed`.
-pub fn world(p: &NativeProgram, seed: u64, bounds: Bounds) -> World {
+pub fn world(p: &NativeProgram, seed: u64, bounds: &Bounds) -> World {
+    let mut views = views(p);
+    for &(slot, byte, v) in &bounds.views {
+        views.insert((slot, byte / 32), v);
+    }
     let mut constants = BTreeMap::new();
     let mut buffers: BTreeMap<BufKey, ConsoleBuffer> = BTreeMap::new();
     for param in &p.layout {
@@ -136,7 +264,7 @@ pub fn world(p: &NativeProgram, seed: u64, bounds: Bounds) -> World {
                     .find(|u| u.slot == param.slot && u.root == RootType::Descriptor)
                     .map_or(ResourceType::Srv, |u| u.kind);
                 let key = BufKey::Root { slot: param.slot };
-                buffers.insert(key, buffer(seed, key, kind, bounds));
+                buffers.insert(key, buffer(seed, key, kind, View::Raw { stride: 4 }, bounds));
             }
             _ => {}
         }
@@ -152,11 +280,20 @@ pub fn world(p: &NativeProgram, seed: u64, bounds: Bounds) -> World {
             if e != first && buffers.contains_key(&key) {
                 continue;
             }
-            buffers.insert(key, buffer(seed, key, u.kind, bounds));
+            let view = views.get(&(u.slot, e)).copied().unwrap_or(View::Raw { stride: 4 });
+            buffers.insert(key, buffer(seed, key, u.kind, view, bounds));
+        }
+    }
+    // Views the code shows in tables the used-resource list leaves out.
+    for (&(slot, e), &view) in &views {
+        let key = BufKey::Table { slot, entry: e };
+        if !buffers.contains_key(&key) {
+            let kind = p.used.iter().find(|u| u.slot == slot).map_or(ResourceType::Srv, |u| u.kind);
+            buffers.insert(key, buffer(seed, key, kind, view, bounds));
         }
     }
     let title = BufKey::TitleHeap;
-    buffers.insert(title, buffer(seed, title, ResourceType::Srv, bounds));
+    buffers.insert(title, buffer(seed, title, ResourceType::Srv, View::Raw { stride: 4 }, bounds));
     let threads = match &p.io {
         StageIo::Cs(c) => c.threads,
         _ => [1, 1, 1],
@@ -166,9 +303,10 @@ pub fn world(p: &NativeProgram, seed: u64, bounds: Bounds) -> World {
     World { constants, buffers: buffers.into_values().collect(), groups, threads, seed }
 }
 
-fn buffer(seed: u64, key: BufKey, kind: ResourceType, bounds: Bounds) -> ConsoleBuffer {
+fn buffer(seed: u64, key: BufKey, kind: ResourceType, view: View, bounds: &Bounds) -> ConsoleBuffer {
     let mut r = Rng::stream(seed, &key.to_string());
-    ConsoleBuffer { key, kind, writable: kind == ResourceType::Uav, bytes: fill(&mut r, bounds.buffer_bytes) }
+    let bytes = fill(&mut r, view.bytes(bounds.buffer_bytes));
+    ConsoleBuffer { key, kind, writable: kind == ResourceType::Uav, view, bytes }
 }
 
 /// Where a plan's bytes lie: the read-only arena (shader resource views) or
@@ -210,8 +348,10 @@ pub struct Plan {
     pub user_data: Vec<u32>,
     pub read: Vec<u8>,
     pub write: Vec<u8>,
-    /// View-heap slots (raw views); slots not named hold null views.
-    pub heap: Vec<(u32, Span)>,
+    /// View-heap slots; slots not named hold null views.
+    pub heap: Vec<(u32, Span, View)>,
+    /// The `t<SLOT_STRIDES>` dword of each heap slot below `heap_size`.
+    pub strides: Vec<u32>,
     pub heap_size: u32,
     /// Root views in root-parameter order (after the user data).
     pub root_views: Vec<(RootKind, u8, Span)>,
@@ -234,9 +374,10 @@ impl Arenas {
             Arena::Write => &mut self.write,
             Arena::Zero | Arena::Strides => return Span { arena, offset: 0, len: bytes.len() as u64 },
         };
+        // 512: where a texture's texels may begin in a copy.
+        v.resize(v.len().next_multiple_of(512), 0);
         let offset = v.len() as u64;
         v.extend_from_slice(bytes);
-        v.resize(v.len().next_multiple_of(256), 0);
         Span { arena, offset, len: bytes.len() as u64 }
     }
 }
@@ -262,16 +403,24 @@ pub fn plan(s: &HostShader, w: &World, title_limit: u32) -> Result<Plan, String>
             if next_slot >= title_limit {
                 return Err("more views than the title's heap slots".into());
             }
-            heap.push((next_slot, span));
+            heap.push((next_slot, span, b.view));
             slots.insert(b.key, next_slot);
             next_slot += 1;
         }
     }
     let heap_view = emit::heap_view_slot();
     if let Some(&span) = spans.get(&BufKey::TitleHeap) {
-        heap.push((heap_view, span));
+        heap.push((heap_view, span, View::Raw { stride: 4 }));
     }
     let heap_size = (heap_view + 8).max(emit::view_heap_limit() + 1).max(next_slot + 1);
+    let mut strides = vec![0u32; heap_size as usize];
+    for &(slot, _, view) in &heap {
+        strides[slot as usize] = match view {
+            View::Raw { stride } => stride,
+            View::Typed { format } => format_bytes(format),
+            View::Image { .. } => 0,
+        };
+    }
 
     // Table lists (t252): one region of LIST_ENTRIES dwords per table.
     let mut tables: Vec<u8> = w
@@ -380,6 +529,7 @@ pub fn plan(s: &HostShader, w: &World, title_limit: u32) -> Result<Plan, String>
         read: a.read,
         write: a.write,
         heap,
+        strides,
         heap_size,
         root_views,
         outputs,
