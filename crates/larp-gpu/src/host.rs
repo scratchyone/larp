@@ -22427,11 +22427,22 @@ pub(crate) mod pix_test_support {
     /// whose vtable has `ID3D12GraphicsCommandList7`'s layout) holding two
     /// references, one for each interface the host list keeps.
     pub(crate) fn host_list_over(raw: *mut c_void) -> HostList {
+        host_list_with(raw, false)
+    }
+
+    /// [`host_list_over`] with a window that holds its compute dispatches
+    /// (`crate::framec`, as with `LARP_FRAMEC_SCHED`).
+    pub(crate) fn host_list_over_held(raw: *mut c_void) -> HostList {
+        host_list_with(raw, true)
+    }
+
+    fn host_list_with(raw: *mut c_void, held: bool) -> HostList {
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw) };
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw) };
+        let sched = held.then(|| crate::framec::Sched::new(&list, &list7));
         HostList {
-            list: crate::framec::Hooked::new(list, None),
-            list7: crate::framec::Hooked::new(list7, None),
+            list: crate::framec::Hooked::new(list, sched.clone()),
+            list7: crate::framec::Hooked::new(list7, sched),
             allocator_kind: crate::allocators::DIRECT,
             direct_deferred: Mutex::default(),
             joins: std::sync::atomic::AtomicBool::new(false),

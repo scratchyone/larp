@@ -11975,6 +11975,38 @@ mod command_bench {
         STREAM.with(|s| s.replace((0xcbf2_9ce4_8422_2325, 0)))
     }
 
+    /// The compute state a host list has, as the stubs see it set, and each
+    /// dispatch with the state it ran with (`LARP_FRAMEC_SCHED`'s test).
+    #[derive(Default)]
+    struct Model {
+        pso: u64,
+        root: u64,
+        heaps: Vec<u64>,
+        params: std::collections::BTreeMap<u32, Vec<u64>>,
+        draws: u64,
+        /// (the state and groups, folded; draws recorded before it)
+        dispatches: Vec<(u64, u64)>,
+    }
+
+    thread_local! {
+        static MODEL: std::cell::RefCell<Model> = std::cell::RefCell::new(Model::default());
+    }
+
+    fn model(f: impl FnOnce(&mut Model)) {
+        MODEL.with_borrow_mut(f);
+    }
+
+    fn model_words(param: u32, offset: u32, words: &[u32]) {
+        model(|m| {
+            let v = m.params.entry(param).or_default();
+            let end = (offset as usize + words.len()).max(v.len());
+            v.resize(end, 0);
+            for (i, w) in words.iter().enumerate() {
+                v[offset as usize + i] = u64::from(*w) | 1 << 40;
+            }
+        });
+    }
+
     /// A COM object with a name the stream records it by (pipelines, root
     /// signatures): reference counting does nothing, it lives for the run.
     #[repr(C)]
@@ -12032,19 +12064,27 @@ mod command_bench {
         0
     }
     unsafe extern "system" fn set_pso(_: *mut c_void, o: *mut c_void) {
+        model(|m| m.pso = id_of(o));
         fold(&[1, id_of(o)]);
     }
     unsafe extern "system" fn graphics_root(_: *mut c_void, o: *mut c_void) {
         fold(&[2, id_of(o)]);
     }
     unsafe extern "system" fn compute_root(_: *mut c_void, o: *mut c_void) {
+        model(|m| {
+            m.root = id_of(o);
+            m.params.clear();
+        });
         fold(&[3, id_of(o)]);
     }
     unsafe extern "system" fn heaps(_: *mut c_void, n: u32, h: *const *mut c_void) {
         fold(&[4, u64::from(n)]);
+        model(|m| m.heaps.clear());
         for i in 0..n as usize {
             // SAFETY: `n` heaps.
-            fold(&[id_of(unsafe { *h.add(i) })]);
+            let id = id_of(unsafe { *h.add(i) });
+            model(|m| m.heaps.push(id));
+            fold(&[id]);
         }
     }
     fn constants(kind: u64, param: u32, n: u32, data: *const c_void, offset: u32) {
@@ -12059,29 +12099,50 @@ mod command_bench {
         constants(5, p, n, d, o);
     }
     unsafe extern "system" fn compute_constants(_: *mut c_void, p: u32, n: u32, d: *const c_void, o: u32) {
+        // SAFETY: `n` dwords.
+        model_words(p, o, unsafe { std::slice::from_raw_parts(d.cast::<u32>(), n as usize) });
         constants(6, p, n, d, o);
     }
     unsafe extern "system" fn graphics_constant(_: *mut c_void, p: u32, v: u32, o: u32) {
         fold(&[7, u64::from(p), u64::from(v), u64::from(o)]);
     }
     unsafe extern "system" fn compute_constant(_: *mut c_void, p: u32, v: u32, o: u32) {
+        model_words(p, o, &[v]);
         fold(&[8, u64::from(p), u64::from(v), u64::from(o)]);
     }
     macro_rules! root_arg {
         ($($name:ident = $kind:expr),*) => {$(
             unsafe extern "system" fn $name(_: *mut c_void, p: u32, v: u64) {
+                if $kind >= 12 && $kind != 15 {
+                    model(|m| {
+                        m.params.insert(p, vec![$kind, v]);
+                    });
+                }
                 fold(&[$kind, u64::from(p), v]);
             }
         )*};
     }
     root_arg!(g_cbv = 9, g_srv = 10, g_uav = 11, c_cbv = 12, c_srv = 13, c_uav = 14, g_table = 15, c_table = 16);
     unsafe extern "system" fn draw_instanced(_: *mut c_void, a: u32, b: u32, c: u32, d: u32) {
+        model(|m| m.draws += 1);
         fold(&[17, u64::from(a), u64::from(b), u64::from(c), u64::from(d)]);
     }
     unsafe extern "system" fn draw_indexed(_: *mut c_void, a: u32, b: u32, c: u32, d: i32, e: u32) {
         fold(&[18, u64::from(a), u64::from(b), u64::from(c), d as u64, u64::from(e)]);
     }
     unsafe extern "system" fn dispatch(_: *mut c_void, x: u32, y: u32, z: u32) {
+        model(|m| {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            let mut add = |w: u64| h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+            for w in [m.pso, m.root, u64::from(x), u64::from(y), u64::from(z)].into_iter().chain(m.heaps.iter().copied()) {
+                add(w);
+            }
+            for (p, v) in &m.params {
+                add(u64::from(*p) | 1 << 50);
+                v.iter().for_each(|w| add(*w));
+            }
+            m.dispatches.push((h, m.draws));
+        });
         fold(&[19, u64::from(x), u64::from(y), u64::from(z)]);
     }
     unsafe extern "system" fn topology(_: *mut c_void, t: i32) {
@@ -12185,6 +12246,12 @@ mod command_bench {
         crate::host::pix_test_support::host_list_over(std::ptr::from_mut(raw).cast())
     }
 
+    /// [`null_list`] whose compute dispatches a window holds (`crate::framec`).
+    fn held_list() -> HostList {
+        let raw = Box::leak(Box::new(NullList { vtbl: &NULL_VTBL.0, refs: AtomicU32::new(2) }));
+        crate::host::pix_test_support::host_list_over_held(std::ptr::from_mut(raw).cast())
+    }
+
     /// xorshift64*: the same workload every run.
     struct Rng(u64);
     impl Rng {
@@ -12263,6 +12330,10 @@ mod command_bench {
     unsafe impl Sync for Workload {}
 
     fn workload(graphics: usize, compute: usize, lists: usize) -> Workload {
+        workload_on(graphics, compute, lists, null_list)
+    }
+
+    fn workload_on(graphics: usize, compute: usize, lists: usize, list: fn() -> HostList) -> Workload {
         let mut ids = 0u64;
         let mut next = || {
             ids += 2;
@@ -12289,7 +12360,7 @@ mod command_bench {
                 crate::pipeline::bench_title_pipeline(host_pipeline(next(), true, stages))
             })
             .collect();
-        let lists = (0..lists).map(|_| (null_list(), crate::list::StateLock::default())).collect();
+        let lists = (0..lists).map(|_| (list(), crate::list::StateLock::default())).collect();
         Workload { graphics, compute, lists }
     }
 
@@ -12414,6 +12485,47 @@ mod command_bench {
             .collect();
         ns.sort_by(f64::total_cmp);
         (ns[0], ns[ns.len() / 2], fp, calls)
+    }
+
+    /// `LARP_FRAMEC_SCHED`: a list whose dispatches a window holds records
+    /// every dispatch once, with the pipeline, root signature, heaps, root
+    /// arguments and groups it has when recorded at once, and all of them
+    /// before the draws the title recorded after them; held, the
+    /// dispatches of one pipeline run together.
+    #[test]
+    fn held_dispatches_run_with_their_own_state() {
+        let mut seen = Vec::new();
+        for list in [null_list as fn() -> HostList, held_list] {
+            let w = workload_on(96, 24, 2, list);
+            model(|m| *m = Model::default());
+            for k in 0..w.lists.len() {
+                record(&w, k, 150, 400);
+            }
+            seen.push(MODEL.with_borrow_mut(std::mem::take));
+        }
+        let (plain, held) = (&seen[0], &seen[1]);
+        assert_eq!(plain.dispatches.len(), 800);
+        assert_eq!(held.dispatches.len(), plain.dispatches.len());
+        assert_eq!(held.draws, plain.draws);
+        // Each list's dispatches before its draws: list k's after k * 150.
+        for m in [plain, held] {
+            for (i, (_, draws)) in m.dispatches.iter().enumerate() {
+                assert_eq!(*draws, (i as u64 / 400) * 150, "dispatch {i} after a draw of its list");
+            }
+        }
+        let sorted = |m: &Model, k: usize| {
+            let mut v: Vec<u64> = m.dispatches[k * 400..(k + 1) * 400].iter().map(|d| d.0).collect();
+            v.sort_unstable();
+            v
+        };
+        for k in 0..2 {
+            assert_eq!(sorted(held, k), sorted(plain, k), "list {k}: dispatches with other state");
+        }
+        assert_ne!(
+            held.dispatches.iter().map(|d| d.0).collect::<Vec<_>>(),
+            plain.dispatches.iter().map(|d| d.0).collect::<Vec<_>>(),
+            "nothing grouped"
+        );
     }
 
     /// What the title list's state lock (`crate::list::with_state`, taken at
