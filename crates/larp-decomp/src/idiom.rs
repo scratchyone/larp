@@ -88,6 +88,14 @@ rules! {
         "(FCmp cc a b)",
         "facts decide the comparison",
         "true / false", 1;
+    MM_ZERO_CONST = 13, "maxmin_zero_constant_select",
+        "(FMax x ±0) / (FMin x ±0) with lower.rs's fixup",
+        "none (exact for every x)",
+        "max(x,+0)=select(x>0,x,+0); max(x,-0)=select(x>=0,x,-0); min(x,+0)=select(x<=0,x,+0); min(x,-0)=select(x<0,x,-0)", 7;
+    MED3_NONAN = 14, "med3_no_nan_path",
+        "(FMed3 a b c) = select(nan(a)|nan(b)|nan(c), min3, median)",
+        "!nan(a) && !nan(b) && !nan(c)",
+        "median = max(min(a,b), min(max(a,b), c))", 12;
 }
 
 pub fn rule(id: RuleId) -> &'static Rule {
@@ -184,6 +192,19 @@ pub fn sign_dead(dag: &ExprDag, facts: &FactTable) -> Vec<bool> {
     }
 }
 
+/// For a max/min with a ±0 constant operand: the facts of the other operand. A denormal
+/// in it under a flushing target makes the reference's FMax(−0, +0) (not bit-defined)
+/// reachable, so the rule also needs no denormals; see rules/maxmin_zero_constant_select.smt2.
+pub fn zero_const_operand(dag: &ExprDag, facts: &FactTable, n: NodeId) -> Option<FFact> {
+    let node = dag.node(n);
+    if !matches!(node.op, NodeOp::Ir(Op::FMax { .. } | Op::FMin { .. })) {
+        return None;
+    }
+    (0..2)
+        .find(|&k| matches!(dag.const_bits(node.args[k]), Some(0 | 0x8000_0000)))
+        .map(|k| facts.get(node.args[1 - k]).f())
+}
+
 /// Finds every rewrite the facts allow, one per node (the best-saving one).
 pub fn find(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
     let dead = sign_dead(dag, facts);
@@ -222,6 +243,16 @@ pub fn find(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
                     None
                 }
             }
+            (Op::FMax { .. } | Op::FMin { .. }, Scalar::F32)
+                if zero_const_operand(dag, facts, id).is_some_and(|x| !x.neg_denorm() && !x.pos_denorm())
+                    && !{
+                        let (a, b) = (f(0), f(1));
+                        !(exact0(&a) && exact0(&b)) || (!a.nzero && !b.nzero) || (!a.pzero && !b.pzero)
+                    } =>
+            {
+                Some(MM_ZERO_CONST)
+            }
+            (Op::FMed3 { .. }, Scalar::F32) => (!f(0).nan && !f(1).nan && !f(2).nan).then_some(MED3_NONAN),
             (Op::FMax { .. } | Op::FMin { .. }, Scalar::F32) => {
                 let (a, b) = (f(0), f(1));
                 let fix_dead = !(exact0(&a) && exact0(&b)) || (!a.nzero && !b.nzero) || (!a.pzero && !b.pzero);
@@ -314,7 +345,22 @@ pub fn apply(dag: &ExprDag, rewrites: &[Rewrite]) -> (ExprDag, Vec<RuleId>) {
             BFE_SHIFT => {
                 d.nodes[n.ix()] = crate::dag::Node { op: NodeOp::Ir(Op::LShr), ty: node.ty, args: vec![node.args[0], node.args[1]], uniform: node.uniform };
             }
-            FCMP_FOLD => {}
+            FCMP_FOLD | MED3_NONAN => {}
+            MM_ZERO_CONST => {
+                let max = matches!(op_of(&node), Op::FMax { .. });
+                let k = if matches!(d.const_bits(node.args[0]), Some(0 | 0x8000_0000)) { 0 } else { 1 };
+                let (z, x) = (node.args[k], node.args[1 - k]);
+                let neg = d.const_bits(z) == Some(0x8000_0000);
+                let zero = d.konst(Scalar::F32, 0);
+                let cc = match (max, neg) {
+                    (true, false) => Cc::Gt,
+                    (true, true) => Cc::Ge,
+                    (false, false) => Cc::Le,
+                    (false, true) => Cc::Lt,
+                };
+                let c = d.push(NodeOp::Ir(Op::FCmp(cc)), Scalar::I1, vec![x, zero], node.uniform);
+                d.nodes[n.ix()] = crate::dag::Node { op: NodeOp::Ir(Op::Select), ty: Scalar::F32, args: vec![c, x, z], uniform: node.uniform };
+            }
             _ => continue,
         }
         used.push(rw.rule);

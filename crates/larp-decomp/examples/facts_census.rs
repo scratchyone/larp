@@ -17,7 +17,7 @@ const COLS: &[&str] = &[
     "nodes", "cert_ok", "lm_occ", "lm_native", "lm_sink", "lmad_native", "lm_drop", "lm_none", "lm_s2_native",
     "lm_s2_drop", "mm_occ", "mm_nofix", "mm_sink", "f16_occ", "f16_saves", "f16_nonan", "f16_nonneg", "f16_normal",
     "f16_noovf", "mul24_occ", "mul24_ok", "and_nop", "bfe_shift", "rfl_uniform", "fcmp_fold", "solve_us",
-    "lm_nzn", "lm_s1_native", "lm_s1_drop", "lm_s3_native", "lm_s3_drop", "lane_blocks", "lane_n", "lane_k", "lane_net_x100",
+    "lm_nzn", "lm_s1_native", "lm_s1_drop", "lm_s3_native", "lm_s3_drop", "mm_zero_const", "mm_zero_const_loose", "med3_occ", "med3_nonan", "lane_blocks", "lane_n", "lane_k", "lane_net_x100",
 ];
 
 /// T6's measured legacy-mul guard DXIL per occurrence on the slice (781,643 / 267,862 Cs;
@@ -202,6 +202,16 @@ fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>, Vec<String>), String> {
         count(&rws1, idiom::LM_DROP_A) + count(&rws1, idiom::LM_DROP_B),
         count(&rws3, idiom::LM_NATIVE) + count(&rws3, idiom::LM_SIGN_SINK) + count(&rws3, idiom::LMAD_NATIVE),
         count(&rws3, idiom::LM_DROP_A) + count(&rws3, idiom::LM_DROP_B),
+        count(&rws, idiom::MM_ZERO_CONST),
+        (0..dag.nodes.len())
+            .filter(|&i| {
+                let id = NodeId(i as u32);
+                idiom::zero_const_operand(&dag, &table, id).is_some()
+                    && !rws.iter().any(|r| r.node == id && matches!(r.rule, idiom::MM_NOFIX | idiom::MM_SIGN_SINK))
+            })
+            .count() as u64,
+        is_op(&|o| matches!(o, Op::FMed3 { .. })),
+        count(&rws, idiom::MED3_NONAN),
         lb,
         ln,
         lk,
