@@ -33,7 +33,7 @@ generation off.
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\scenelib\suite.ps1 -Mode integration -Boot <boot.json> [-Batch 1 | -Scenes a,b] [-Baseline last|<run dir>] [-Accept]
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\scenelib\suite.ps1 -Mode capture     -Boot <boot.json> [-Batch 1 | -Scenes a,b] [-NoReplay]
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\scenelib\suite.ps1 -Mode capture     -Boot <boot.json> [-Batch 1 | -Scenes a,b] [-OneBoot] [-NoReplay]
 ```
 
 `boot.json` is the runner's normal boot: `exe` (the DLL under test is
@@ -53,8 +53,13 @@ prints each boot's env without booting. The last stdout line is
   `LARP_REPLAY_LEAN=1`, `LARP_REPLAY_WINDOW=route:12`, `LARP_REPLAY_AFTER=90`,
   `LARP_REPLAY_ORACLE=window:6`, stopped at `replay capture: done`, then
   `larp.exe replay` with `LARP_REPLAY_TRIM=1 LARP_REPLAY_VERIFY=1` from
-  `<root>\bin`. A PASS becomes the scene's current capture and the one it
-  supersedes is deleted (logs and summaries kept). Captures are refused when
+  `<root>\bin`. With `-OneBoot` (HOME-3048's multi-window captures) the
+  whole batch is one boot: `LARP_REPLAY_WINDOWS=<n>`, each scene's route
+  start arms the next window (`card-<i>.pack`), the oracle takes the first 6
+  frames of every window, and each window is replayed on its own with
+  `LARP_REPLAY_WINDOW_INDEX=<i>`. A PASS becomes the scene's current capture;
+  a capture folder's payload is deleted once no current scene is in it (logs
+  and summaries kept). Captures are refused when
   the library would pass `limits.library_bytes` or the drive would fall under
   `limits.drive_free_floor_bytes`; a capture passing `limits.capture_bytes`
   is stopped.
