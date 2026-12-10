@@ -190,7 +190,8 @@ fn template(s: Shape) -> Module {
         };
         let sent = m.bin(vtop, Bin::Add, nv, part);
         let first_v = m.call(vtop, f_wave_i, vec![k118, sent]);
-        let first_v = m.bin(vtop, Bin::Sub, first_v, part);
+        // (the first thread's part: 0 in the lane case, the half's in the other)
+        let first_v = if s.lane_first { first_v } else { m.bin(vtop, Bin::Sub, first_v, part) };
         let lane_v = m.cmp(vtop, pred::IULT, flat, first_v);
         m.terminate(vtop, Term::CondBr(lane_v, vert, out));
     } else {
