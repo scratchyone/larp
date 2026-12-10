@@ -816,11 +816,13 @@ mod tests {
         let kept = |s: &State| menu::value(s, "display_mode");
         alt_enter_switched(&mut s, true);
         let after_on = kept(&s);
+        crate::settings::flush_saves();
         let file_on = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
         alt_enter_switched(&mut s, true);
         let after_again = kept(&s);
         alt_enter_switched(&mut s, false);
         let after_off = kept(&s);
+        crate::settings::flush_saves();
         let file_off = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(after_on.as_deref(), Some("borderless"));
