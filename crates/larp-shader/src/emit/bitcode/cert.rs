@@ -1136,6 +1136,13 @@ pub(crate) fn replay(reference: &Module, candidate: &Module, timeout_ms: u64) ->
                 .filter(|(_, q)| !subst.contains_key(q))
                 .map(|(p, q)| (V::Inst(p), V::Inst(q)))
                 .collect();
+            let debug = std::env::var("CERT_DEBUG").is_ok();
+            if debug {
+                for &(na, nb) in &found {
+                    eprintln!("round {round} site {} | {} (reps {:?} {:?})", g.diverge(na, na, 0), g.diverge(nb, nb, 0), rep_r.get(&na), rep_x.get(&nb));
+                }
+                eprintln!("roots {roots:?} regions {:?}", regions(reference, &rt, candidate, &xt, &roots).map(|r| r.len()));
+            }
             if !roots.is_empty()
                 && let Ok(regions) = regions(reference, &rt, candidate, &xt, &roots)
             {
@@ -1146,7 +1153,11 @@ pub(crate) fn replay(reference: &Module, candidate: &Module, timeout_ms: u64) ->
                         break;
                     };
                     queries += 1;
-                    if super::smt::solve(&q, timeout_ms) != super::smt::Smt::Equal {
+                    let ans = super::smt::solve(&q, timeout_ms);
+                    if debug {
+                        eprintln!("round {round} {den:?}: {ans:?}");
+                    }
+                    if ans != super::smt::Smt::Equal {
                         ok = false;
                         break;
                     }
