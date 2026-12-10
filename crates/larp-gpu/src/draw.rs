@@ -11417,14 +11417,13 @@ mod command_bench {
         // material now and then, the per-draw constants every draw.
         let base = rng.below(w.graphics.len() as u64) as usize;
         let mut draw = [0u32; DRAW_WORDS];
-        let mut material = [0u32; MATERIAL_WORDS];
         for d in 0..draws {
             if d % 4 == 0 {
                 let p = w.graphics[(base + rng.below(24) as usize) % w.graphics.len()];
                 with(&mut |s| s.set_pipeline(p));
             }
             if d % 8 == 0 {
-                material = [rng.next() as u32, rng.next() as u32, 0, 1];
+                let material: [u32; MATERIAL_WORDS] = [rng.next() as u32, rng.next() as u32, 0, 1];
                 with(&mut |s| s.set_constants(false, 3, &material, 0));
             }
             draw[0] = d as u32;
@@ -11519,6 +11518,42 @@ mod command_bench {
             best = best.min(t0.elapsed().as_nanos() as f64 / n as f64);
         }
         println!("BENCH state lock: {best:.2} ns per uncontended lock and unlock ({})", m.into_inner().unwrap());
+    }
+
+    /// What a reference count every recording thread takes and lets go at
+    /// every draw costs (a host pipeline's or the constants ring's copy
+    /// cloned out of a shared slot), against one each thread keeps to
+    /// itself: ns per clone and drop, on `threads` threads at once.
+    #[test]
+    #[ignore = "benchmark"]
+    fn shared_count_per_draw() {
+        let n = 2_000_000u64;
+        for threads in [1usize, 2, 4, 6] {
+            for shared in [false, true] {
+                let one = Arc::new(0u64);
+                let barrier = std::sync::Barrier::new(threads);
+                let took: Vec<f64> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..threads)
+                        .map(|_| {
+                            let (one, barrier) = (&one, &barrier);
+                            scope.spawn(move || {
+                                let own = Arc::new(0u64);
+                                let a = if shared { one } else { &own };
+                                barrier.wait();
+                                let t0 = std::time::Instant::now();
+                                for _ in 0..n {
+                                    drop(std::hint::black_box(Arc::clone(a)));
+                                }
+                                t0.elapsed().as_nanos() as f64 / n as f64
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                let worst = took.iter().copied().fold(0.0, f64::max);
+                println!("BENCH count threads={threads} shared={shared}: {worst:.2} ns per clone and drop");
+            }
+        }
     }
 
     /// 200 lists a frame: 10,000 draws over 512 graphics pipelines and 3,000
