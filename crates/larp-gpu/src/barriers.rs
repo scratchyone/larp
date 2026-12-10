@@ -1593,6 +1593,15 @@ pub(crate) fn record_layer(list: &HostList, globals: &[Global], textures: &[Text
         return;
     }
     list.noted_barrier();
+    if list.is_compute() {
+        let globals: Vec<Global> = globals.iter().filter_map(|&g| sanitize_compute_global(g)).collect();
+        let textures: Vec<Texture> =
+            textures.iter().map(|&t| sanitize_compute_texture(t).unwrap_or_else(|t| t)).collect();
+        if !globals.is_empty() || !textures.is_empty() {
+            record(&list.list7, &globals, &textures);
+        }
+        return;
+    }
     record(&list.list7, globals, textures);
 }
 
