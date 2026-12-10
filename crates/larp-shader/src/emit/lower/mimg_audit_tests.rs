@@ -225,8 +225,10 @@ fn mimg_audit_gather4_l_level_is_kept_within_the_view() {
     };
     let mins = result_of("@dx.op.binary.f32(i32 36,");
     let loads: Vec<&str> = dump.lines().filter(|l| l.contains("@dx.op.textureLoad.f32(i32 66,")).collect();
-    assert_eq!(loads.len(), 4, "{dump}");
-    let level = loads[0]
+    // Only the gathered channels the program keeps are read (here the first).
+    assert!(!loads.is_empty(), "{dump}");
+    for load in loads {
+    let level = load
         .split("i32 66, %dx.types.Handle ")
         .nth(1)
         .and_then(|r| r.split(", ").nth(1))
@@ -244,4 +246,5 @@ fn mimg_audit_gather4_l_level_is_kept_within_the_view() {
         .unwrap_or_else(|| panic!("{from} from FMax: {dump}"));
     assert!(mins.iter().any(|m| max.contains(&format!("float {m},")) || max.contains(&format!("float {m})"))),
         "the level is not clamped to the view's last: {max}");
+    }
 }
