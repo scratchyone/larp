@@ -8,6 +8,7 @@
 //! - `cut_outputs` on every vertex and mesh program, with the union of the parameter
 //!   inputs read by every pixel stage paired with it in `created-pipelines.bin` (a
 //!   pipeline with no pixel stage reads none).
+//!
 //! `dir` is the program's DIR after dead-code removal alone (the empty key), the baseline
 //! every reduction is measured against. Writes `rows.csv` and prints per-stage totals.
 use std::collections::{HashMap, HashSet};
@@ -231,7 +232,7 @@ fn main() {
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..threads {
-            s.spawn(|| {
+            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || {
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&i) = ps_needed.get(k) else { break };
@@ -239,7 +240,7 @@ fn main() {
                         ps_reads.lock().expect("m").insert(i, l.reads);
                     }
                 }
-            });
+            }).expect("thread");
         }
     });
     let ps_reads = ps_reads.into_inner().expect("m");
@@ -260,14 +261,14 @@ fn main() {
     let t0 = std::time::Instant::now();
     std::thread::scope(|s| {
         for _ in 0..threads {
-            s.spawn(|| {
+            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(c) = cs.get(i) else { break };
                     let r = std::panic::catch_unwind(|| analyse(c, unions.get(&i))).unwrap_or_else(|_| Row { result: "panic".into(), ..Row::default() });
                     rows.lock().expect("rows").push((i, r));
                 }
-            });
+            }).expect("thread");
         }
     });
     let mut rows = rows.into_inner().expect("rows");
