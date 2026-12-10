@@ -64,9 +64,6 @@ impl Rng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
-    fn unit(&mut self) -> f64 {
-        (self.next() >> 11) as f64 / (1u64 << 53) as f64
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -247,7 +244,7 @@ pub fn generate(dir: &Path, p: &GenParams) -> Result<(), String> {
     let scratch = lay.alloc(screen * 4);
     let lut = lay.alloc(32 * 32 * 32 * 8);
     let lutparams = lay.alloc(4096);
-    let sim = lay.alloc(16 << 20);
+    let sim = lay.alloc(((p.dispatches as u64 / 6 + 1) * 32768).max(16 << 20));
     let debug = lay.alloc(1 << 20);
     let query = lay.alloc(4096);
     let cpu_spans = vec![cam.span(), objcb.span(), lutparams.span()];
@@ -267,6 +264,13 @@ pub fn generate(dir: &Path, p: &GenParams) -> Result<(), String> {
     g.cpu_write(lutparams.at, lutparams.at + lutparams.len, 3);
     g.cpu_write(objcb.at, objcb.at + objcb.len, 4);
     let tail_static_frac = 0.6;
+    // A fixed set of objects moves (the CPU rewrites their constants every frame).
+    let is_dynamic = |o: usize| {
+        let mut h = Fnv::new();
+        h.u64(p.seed);
+        h.u64(o as u64);
+        (h.finish() >> 11) as f64 / (1u64 << 53) as f64 <= p.dyn_obj_frac
+    };
     for fi in 0..p.frames {
         let f = p.first_frame + fi as u64;
         g.lines.clear();
@@ -280,7 +284,7 @@ pub fn generate(dir: &Path, p: &GenParams) -> Result<(), String> {
         let camh = if p.camera_moving { 100 + f } else { 100 };
         g.cpu_write(cam.at, cam.at + cam.len, camh);
         for o in 0..nobj {
-            if rng.unit() < p.dyn_obj_frac {
+            if is_dynamic(o) {
                 let s = objcb.sub(o as u64 * 256, 256);
                 g.cpu_write(s.0, s.1, f * 7919 + o as u64);
                 dirty.push((s.0 & !0xfff, (s.1 + 0xfff) & !0xfff));
@@ -300,7 +304,11 @@ pub fn generate(dir: &Path, p: &GenParams) -> Result<(), String> {
             let static_cascade = c >= 2;
             g.cmd(Spec { l: l_gfx, q: "direct", k: "clear_dsv", p: vec![], shape: json!(null), r: vec![], w: vec![slice], u: false, rt: vec![], ds: Some(slice), rc: 0, dur_ns: 4000 });
             for d in 0..shadow_draws / cascades {
-                let o = (d * 7 + c) % nobj;
+                let mut o = (d * 7 + c) % nobj;
+                // Far cascades are built from static objects only.
+                while static_cascade && is_dynamic(o) {
+                    o = (o + 1) % nobj;
+                }
                 let mut r = vec![vb.sub((o as u64 * 4096) % (vb.len - 65536), 65536), objcb.sub(o as u64 * 256, 256), slice];
                 if !static_cascade {
                     r.push(cam.span());
@@ -339,7 +347,7 @@ pub fn generate(dir: &Path, p: &GenParams) -> Result<(), String> {
             let link = d % chain;
             let ch = d / chain;
             let static_chain = (ch as f64 / (tail / chain).max(1) as f64) < tail_static_frac;
-            let slot = (ch % 400) as u64 * 32768;
+            let slot = ch as u64 * 32768;
             let src = if link == 0 { vb.sub(slot % (vb.len - 32768), 32768) } else { sim.sub((slot + (link as u64 - 1) * 4096) % (sim.len - 4096), 4096) };
             let dst = sim.sub((slot + link as u64 * 4096) % (sim.len - 4096), 4096);
             let mut r = vec![src];
