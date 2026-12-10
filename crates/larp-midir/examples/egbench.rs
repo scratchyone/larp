@@ -141,7 +141,7 @@ fn main() {
     let seeds: u64 = std::env::var("SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
     let st = std::rc::Rc::new(std::cell::RefCell::new(St::default()));
     let mut hook: Box<dyn Hook> = Box::new(H(st.clone()));
-    let mut tsv = std::fs::File::create(out.join(format!("eg-{tag}.tsv"))).unwrap();
+    let mut tsv = std::fs::OpenOptions::new().create(true).append(true).open(out.join(format!("eg-{tag}.tsv"))).unwrap();
     let cols = [
         "hash", "stage", "base_insts", "mid_insts", "eg_insts", "eg_agree", "eg_verify", "mid_ms", "eg_ms", "regions", "regions_changed", "region_ops_before",
         "region_ops_after", "aborted", "stopped_early", "proven", "refuted", "unknown", "mid_err", "eg_err", "translate_err",
@@ -149,6 +149,8 @@ fn main() {
     writeln!(tsv, "{}", cols.join("\t")).unwrap();
     let mut seen = std::collections::HashSet::new();
     let (mut o, mut k) = (8usize, 0usize);
+    let skip: usize = std::env::var("SKIP").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut done_in_shard = 0usize;
     while o + 4 <= bytes.len() {
         let n = u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()) as usize;
         o += 4;
@@ -168,6 +170,11 @@ fn main() {
         {
             continue;
         }
+        done_in_shard += 1;
+        if done_in_shard <= skip {
+            continue;
+        }
+        eprintln!("start {h}");
         {
             let mut s = st.borrow_mut();
             s.on = true;
