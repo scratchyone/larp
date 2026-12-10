@@ -8,7 +8,22 @@ use larp_shader::{Container, FourCC};
 use rdna2_sem::bv::C;
 use rdna2_sem::mem::{MemState, Policy};
 use rdna2_sem::memext::MemExt;
-use rdna2_sem::wave::{Wave, step_ext};
+use rdna2_sem::wave::{Ext, Unsupported, Wave, step_ext};
+use larp_shader::gfx10::{Fields, Instruction};
+
+/// Memory plus attribute data: every attribute channel's P0/P10/P20 is an
+/// uninterpreted read of (index, chan, lane), so interpolation runs.
+struct Full(MemExt<C>);
+impl Ext<C> for Full {
+    fn exec(&mut self, w: &mut Wave<C>, inst: &Instruction, f: &Fields) -> Option<Result<(), Unsupported>> {
+        self.0.exec(w, inst, f)
+    }
+    fn attr(&mut self, _w: &Wave<C>, index: u8, chan: u8, l: u32) -> Option<[C; 3]> {
+        use rdna2_sem::bv::Bv;
+        let k = C::u32((index as u32) << 16 | (chan as u32) << 8 | l);
+        Some([C::uf("attr_p0", &[k], 32), C::uf("attr_p10", &[k], 32), C::uf("attr_p20", &[k], 32)])
+    }
+}
 use std::collections::BTreeMap;
 use std::io::Write;
 
@@ -46,9 +61,11 @@ fn main() {
                 let key = (p.wave64, inst.words.iter().copied().collect::<Vec<u32>>());
                 if !seen.contains_key(&key) {
                     let w = w.get_or_insert_with(|| Wave::init(lanes, nv, |_, w| C::new(w, 0)));
+                    // operands that index registers (M0) start at 0
+                    w.sgpr[124] = C::u32(0);
                     w.pc = inst.offset as u64;
                     w.done = false;
-                    let mut ext = MemExt::new(MemState::new(65536, Policy::RDNA2));
+                    let mut ext = Full(MemExt::new(MemState::new(65536, Policy::RDNA2)));
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step_ext(w, inst, &mut ext)));
                     let v = match r {
                         Ok(Ok(_)) => Ok(()),
