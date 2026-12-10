@@ -1,0 +1,15 @@
+[package]
+name = "larp-vkfmt"
+description = "Vulkan side of larp's host textures: DXGI to VkFormat, castable and typeless images, depth planes and stand-ins, view plans for the descriptor-buffer arrays, D3D12 states as barriers, copy footprints, clears and resolves."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "std", "debug"] }
+
+[lints]
+workspace = true

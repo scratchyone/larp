@@ -84,8 +84,8 @@ fn record<D: Device>(h: &Harness<D>, s: &Stream<D>, l: &mut D::List, ops: u32, d
     let half = ops / 2;
     // Draw half.
     l.begin_render(&RenderDesc {
-        colors: &[RenderTarget { texture: &s.rt, mip: 0, layer: 0, load: LoadOp::Clear([0.0; 4]), store: true }],
-        depth: Some(DepthTarget { texture: depth, mip: 0, layer: 0, load: DepthLoad::Clear(1.0, 0), store: true, read_only: false }),
+        colors: &[RenderTarget { view: TextureView::target(&s.rt, 0, 0), load: LoadOp::Clear([0.0; 4]), store: true }],
+        depth: Some(DepthTarget { view: TextureView::target(depth, 0, 0), load: DepthLoad::Clear(1.0, 0), store: true, read_only: false }),
         width: 4,
         height: 4,
         shading_rate_image: None,

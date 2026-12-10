@@ -22,6 +22,8 @@ pub mod shaders {
     shader!(CS_IMG, "cs_img");
     shader!(VS_PULL, "vs_pull");
     shader!(PS_COLOR, "ps_color");
+    /// Vulkan only (no DXIL): the title layout.
+    pub const CS_TITLE: ShaderCode<'static> = ShaderCode { dxil: &[], spirv: include_bytes!("../shaders/cs_title.spv") };
 }
 
 /// One check's result: the bytes it read back.
@@ -164,13 +166,29 @@ pub fn checks<D: Device>() -> Vec<Check<D>> {
         ("draw_indexed_indirect", draw_indexed_indirect::<D>),
         ("timestamps", timestamps::<D>),
         ("timestamps_reuse_calibrate", timestamps_reuse_calibrate::<D>),
+        ("cast_view_r9g9b9e5", cast_view_r9g9b9e5::<D>),
+        ("clear_uav_uint_packed", clear_uav_uint_packed::<D>),
+        ("clear_rtv_integer", clear_rtv_integer::<D>),
+        ("clear_depth_stencil", clear_depth_stencil::<D>),
+        ("resolve_average", resolve_average::<D>),
+        ("resolve_cast", resolve_cast::<D>),
+        ("title_layout", title_layout::<D>),
+        ("depth_twin_copy", depth_twin_copy::<D>),
     ]
 }
 
 pub fn run_all<D: Device>(h: &Harness<D>, filter: Option<&str>) -> Vec<Outcome> {
+    run_all_marked(h, filter, |_, _| {})
+}
+
+/// [`run_all`], calling `mark(index, name)` before each check (the tape's frame marks).
+pub fn run_all_marked<D: Device>(h: &Harness<D>, filter: Option<&str>, mark: impl Fn(u64, &str)) -> Vec<Outcome> {
     checks::<D>()
         .into_iter()
-        .filter(|(n, _)| filter.is_none_or(|f| n.contains(f)))
+        .enumerate()
+        .filter(|(_, (n, _))| filter.is_none_or(|f| n.contains(f)))
+        .map(|(i, (name, f))| (i, name, f))
+        .map(|(i, name, f)| { mark(i as u64, name); (name, f) })
         .map(|(name, f)| Outcome {
             name,
             result: std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(h)))
@@ -415,7 +433,7 @@ fn sample_texture<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
     let size = (w * ht * 32) as u64;
     let b = h.device_buffer(size, BufferUsage::STORAGE)?;
     let rb = h.readback(size)?;
-    h.dev.write_descriptor(&h.res, 10, View::SampledTexture { texture: &t, mip: 0, mips: 1 });
+    h.dev.write_descriptor(&h.res, 10, View::SampledTexture(TextureView::mips(&t, 0, 1)));
     h.dev.write_descriptor(&h.res, 11, View::StorageBuffer { buffer: &b, offset: 0, size });
     h.dev.write_descriptor(&h.smp, 2, View::Sampler(SamplerDesc { filter: Filter::Point, address: AddressMode::Clamp }));
     h.run(QueueKind::Graphics, |l| {
@@ -444,7 +462,7 @@ fn storage_image<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
     let desc = TextureDesc::d2(Format::Rgba8Unorm, w, ht, TextureUsage::STORAGE);
     let t = h.dev.create_texture(&desc, Placement::Committed)?;
     let p = h.dev.create_compute_pipeline(&ComputeDesc { code: shaders::CS_IMG, subgroup: None, label: "cs_img" })?;
-    h.dev.write_descriptor(&h.res, 12, View::StorageTexture { texture: &t, mip: 0 });
+    h.dev.write_descriptor(&h.res, 12, View::StorageTexture(TextureView::target(&t, 0, 0)));
     h.run(QueueKind::Graphics, |l| {
         l.barriers(&[], &[], &[tex_barrier::<D>(&t, Layout::Undefined, Layout::UnorderedAccess)]);
         l.set_pipeline(&p);
@@ -507,7 +525,7 @@ fn draw_cull_winding<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
         h.run(QueueKind::Graphics, |l| {
             l.barriers(&[], &[], &[tex_barrier::<D>(&rt, Layout::Undefined, Layout::RenderTarget)]);
             l.begin_render(&RenderDesc {
-                colors: &[RenderTarget { texture: &rt, mip: 0, layer: 0, load: LoadOp::Clear([0.0, 0.0, 1.0, 1.0]), store: true }],
+                colors: &[RenderTarget { view: TextureView::target(&rt, 0, 0), load: LoadOp::Clear([0.0, 0.0, 1.0, 1.0]), store: true }],
                 depth: None,
                 width: W,
                 height: W,
@@ -561,8 +579,8 @@ fn draw_depth<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
             ],
         );
         l.begin_render(&RenderDesc {
-            colors: &[RenderTarget { texture: &rt, mip: 0, layer: 0, load: LoadOp::Clear([0.0; 4]), store: true }],
-            depth: Some(DepthTarget { texture: &db, mip: 0, layer: 0, load: DepthLoad::Clear(1.0, 0), store: true, read_only: false }),
+            colors: &[RenderTarget { view: TextureView::target(&rt, 0, 0), load: LoadOp::Clear([0.0; 4]), store: true }],
+            depth: Some(DepthTarget { view: TextureView::target(&db, 0, 0), load: DepthLoad::Clear(1.0, 0), store: true, read_only: false }),
             width: W,
             height: W,
             shading_rate_image: None,
@@ -632,7 +650,7 @@ fn quad<D: Device>(h: &Harness<D>, mode: u32) -> Result<Vec<u8>> {
         l.copy_buffer(&up, 0, &ab, 0, 20);
         l.barriers(&[uav_flush::<D>()], &[], &[tex_barrier::<D>(&rt, Layout::Undefined, Layout::RenderTarget)]);
         l.begin_render(&RenderDesc {
-            colors: &[RenderTarget { texture: &rt, mip: 0, layer: 0, load: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]), store: true }],
+            colors: &[RenderTarget { view: TextureView::target(&rt, 0, 0), load: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]), store: true }],
             depth: None,
             width: W,
             height: W,
@@ -728,4 +746,293 @@ fn timestamps_reuse_calibrate<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
         }
     }
     Ok(Vec::new())
+}
+
+/// A texture of DXGI `format` with `words` (4 bytes a texel) copied in.
+fn words_texture<D: Device>(h: &Harness<D>, desc: &TextureDesc, words: &[u32], ends: Layout) -> Result<D::Texture> {
+    let t = h.dev.create_texture(desc, Placement::Committed)?;
+    let pitch = aligned_row_pitch(desc.format, desc.width);
+    let mut staged = vec![0u8; (pitch * desc.height) as usize];
+    for (i, w) in words.iter().enumerate() {
+        let (x, y) = (i as u32 % desc.width, i as u32 / desc.width);
+        staged[(y * pitch + x * 4) as usize..][..4].copy_from_slice(&w.to_le_bytes());
+    }
+    let up = h.upload(&staged)?;
+    h.run(QueueKind::Graphics, |l| {
+        l.barriers(&[], &[], &[tex_barrier::<D>(&t, Layout::Undefined, Layout::CopyDest)]);
+        l.copy_buffer_to_texture(&up, BufferLayout { offset: 0, row_pitch: pitch, rows: desc.height }, &t, TexRegion::whole(desc, 0, 0));
+        l.barriers(&[], &[], &[tex_barrier::<D>(&t, Layout::CopyDest, ends)]);
+    })?;
+    Ok(t)
+}
+
+/// The title's R32_UINT textures read through R9G9B9E5 views (larp-gpu
+/// `formatviews`): one texture made castable, its bits read as DXGI decodes
+/// R9G9B9E5 (mantissa * 2^(exponent - 24)), exactly.
+fn cast_view_r9g9b9e5<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let (w, ht) = (16u32, 8u32);
+    let bits: Vec<u32> = (0..w * ht)
+        .map(|i| {
+            let e = i % 32;
+            let m = [0u32, 1, 0x100, 0x1ff][(i / 32) as usize % 4];
+            e << 27 | ((0x1ff - m) & 0x1ff) << 18 | ((m * 7) & 0x1ff) << 9 | m
+        })
+        .collect();
+    let mut desc = TextureDesc::d2(Format::Dxgi(42), w, ht, TextureUsage::SAMPLED | TextureUsage::STORAGE);
+    desc.casts = Casts::of(&[Format::Dxgi(67)]);
+    let t = words_texture(h, &desc, &bits, Layout::ShaderResource)?;
+    let p = h.dev.create_compute_pipeline(&ComputeDesc { code: shaders::CS_TEX, subgroup: None, label: "cs_tex" })?;
+    let size = (w * ht * 32) as u64;
+    let b = h.device_buffer(size, BufferUsage::STORAGE)?;
+    let rb = h.readback(size)?;
+    h.dev.write_descriptor(&h.res, 10, View::SampledTexture(TextureView { format: Some(Format::Dxgi(67)), ..TextureView::mips(&t, 0, 1) }));
+    h.dev.write_descriptor(&h.res, 11, View::StorageBuffer { buffer: &b, offset: 0, size });
+    h.dev.write_descriptor(&h.smp, 2, View::Sampler(SamplerDesc { filter: Filter::Point, address: AddressMode::Clamp }));
+    h.run(QueueKind::Graphics, |l| {
+        l.set_pipeline(&p);
+        l.set_descriptor_heaps(&h.res, &h.smp);
+        l.push(0, &push_words([10, 2, 11, 0], [w, ht, 0, 0], [0.0; 4]));
+        l.dispatch(w / 8, ht / 8, 1);
+        l.barriers(&[uav_flush::<D>()], &[], &[]);
+        l.copy_buffer(&b, 0, &rb, 0, size);
+    })?;
+    let out = h.read(&rb, size as usize);
+    let f = words(&out);
+    for (i, t) in bits.iter().enumerate() {
+        let s = 2f32.powi((t >> 27) as i32 - 24);
+        let want = [t & 0x1ff, t >> 9 & 0x1ff, t >> 18 & 0x1ff].map(|m| (m as f32 * s).to_bits());
+        ensure!(f[i * 8..i * 8 + 3] == want, "texel {i} ({t:#x}): load {:?} want {want:?}", &f[i * 8..i * 8 + 3]);
+        ensure!(f[i * 8 + 4..i * 8 + 7] == want, "texel {i} ({t:#x}): sample {:?} want {want:?}", &f[i * 8 + 4..i * 8 + 7]);
+    }
+    Ok(out)
+}
+
+/// ClearUnorderedAccessViewUint on R11G11B10_FLOAT: raw low bits packed into
+/// the texel, whole texture and then one rect.
+fn clear_uav_uint_packed<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let (w, ht) = (8u32, 8u32);
+    let desc = TextureDesc::d2(Format::Dxgi(26), w, ht, TextureUsage::STORAGE | TextureUsage::SAMPLED);
+    let t = h.dev.create_texture(&desc, Placement::Committed)?;
+    let v = TextureView::target(&t, 0, 0);
+    h.run(QueueKind::Graphics, |l| {
+        l.barriers(&[], &[], &[tex_barrier::<D>(&t, Layout::Undefined, Layout::UnorderedAccess)]);
+        l.clear_texture(v, Layout::UnorderedAccess, ClearValue::Uint([0x3c0, 0xfff, 0x155, 9]), &[]);
+        l.clear_texture(v, Layout::UnorderedAccess, ClearValue::Uint([1, 2, 3, 0]), &[Rect { x: 2, y: 3, width: 4, height: 2 }]);
+    })?;
+    let out = read_texture(h, &t, &desc, Layout::UnorderedAccess)?;
+    let all = 0x3c0 | 0x7ff << 11 | 0x155 << 22;
+    let rect = 1 | 2 << 11 | 3 << 22;
+    for (i, got) in words(&out).into_iter().enumerate() {
+        let (x, y) = (i as u32 % w, i as u32 / w);
+        let want = if (2..6).contains(&x) && (3..5).contains(&y) { rect } else { all };
+        ensure!(got == want, "({x}, {y}): {got:#x} want {want:#x}");
+    }
+    Ok(out)
+}
+
+/// ClearRenderTargetView on R8G8B8A8_UINT: floats saturated and truncated,
+/// NaN and negatives to 0.
+fn clear_rtv_integer<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let desc = TextureDesc::d2(Format::Dxgi(30), 4, 4, TextureUsage::RENDER_TARGET);
+    let t = h.dev.create_texture(&desc, Placement::Committed)?;
+    h.run(QueueKind::Graphics, |l| {
+        l.barriers(&[], &[], &[tex_barrier::<D>(&t, Layout::Undefined, Layout::RenderTarget)]);
+        l.clear_texture(TextureView::target(&t, 0, 0), Layout::RenderTarget, ClearValue::Float([300.5, 3.9, -1.0, f32::NAN]), &[]);
+    })?;
+    let out = read_texture(h, &t, &desc, Layout::RenderTarget)?;
+    ensure!(out.chunks(4).all(|c| c == [255, 3, 0, 0]), "texels {:?}", &out[..8]);
+    Ok(out)
+}
+
+/// ClearDepthStencilView on D24S8, read back plane by plane as D3D12 copies
+/// them: depth as 4 bytes a texel (24 bits used), stencil as 1.
+fn clear_depth_stencil<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let (w, ht) = (8u32, 4u32);
+    let desc = TextureDesc::d2(Format::D24UnormS8Uint, w, ht, TextureUsage::DEPTH_STENCIL);
+    let t = h.dev.create_texture(&desc, Placement::Committed)?;
+    let rb = h.readback(2 * 256 * ht as u64)?;
+    h.run(QueueKind::Graphics, |l| {
+        l.barriers(&[], &[], &[tex_barrier::<D>(&t, Layout::Undefined, Layout::DepthWrite)]);
+        l.clear_texture(TextureView::target(&t, 0, 0), Layout::DepthWrite, ClearValue::DepthStencil(Some(0.25), Some(0x5a)), &[]);
+        l.barriers(&[], &[], &[tex_barrier::<D>(&t, Layout::DepthWrite, Layout::CopySource)]);
+        let r = TexRegion::whole(&desc, 0, 0);
+        l.copy_texture_to_buffer(&t, r, &rb, BufferLayout { offset: 0, row_pitch: 256, rows: ht });
+        l.copy_texture_to_buffer(&t, TexRegion { plane: 1, ..r }, &rb, BufferLayout { offset: 256 * ht as u64, row_pitch: 256, rows: ht });
+    })?;
+    let raw = h.read(&rb, 2 * 256 * ht as usize);
+    // Only the defined bits: the depth texel's top byte and row padding aren't.
+    let mut out = Vec::new();
+    for y in 0..ht as usize {
+        for x in 0..w as usize {
+            let d = u32::from_le_bytes(raw[y * 256 + x * 4..][..4].try_into().unwrap()) & 0xff_ffff;
+            out.extend_from_slice(&d.to_le_bytes());
+            out.push(raw[256 * ht as usize + y * 256 + x]);
+        }
+    }
+    let out_ = &raw;
+    for y in 0..ht as usize {
+        for x in 0..w as usize {
+            let d = u32::from_le_bytes(out_[y * 256 + x * 4..][..4].try_into().unwrap()) & 0xff_ffff;
+            ensure!(d == 0x40_0000, "depth ({x}, {y}) = {d:#x}");
+            let s = out_[256 * ht as usize + y * 256 + x];
+            ensure!(s == 0x5a, "stencil ({x}, {y}) = {s:#x}");
+        }
+    }
+    Ok(out)
+}
+
+fn ms_desc(format: Format, samples: u32) -> TextureDesc {
+    TextureDesc { samples, ..TextureDesc::d2(format, 8, 8, TextureUsage::RENDER_TARGET) }
+}
+
+/// ResolveSubresource of a 4-sample RGBA8 target (vkCmdResolveImage).
+fn resolve_average<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    resolve_through(h, Format::Rgba8Unorm, None)
+}
+
+/// ResolveSubresource of a typeless 4-sample target through its UNORM view
+/// (a resolve attachment of a cast view).
+fn resolve_cast<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    resolve_through(h, Format::Dxgi(27), Some(Format::Dxgi(28)))
+}
+
+fn resolve_through<D: Device>(h: &Harness<D>, format: Format, view: Option<Format>) -> Result<Vec<u8>> {
+    let src = h.dev.create_texture(&ms_desc(format, 4), Placement::Committed)?;
+    let desc = ms_desc(format, 1);
+    let dst = h.dev.create_texture(&desc, Placement::Committed)?;
+    let c = [51.0 / 255.0, 102.0 / 255.0, 204.0 / 255.0, 1.0];
+    h.run(QueueKind::Graphics, |l| {
+        l.barriers(&[], &[], &[tex_barrier::<D>(&src, Layout::Undefined, Layout::RenderTarget), tex_barrier::<D>(&dst, Layout::Undefined, Layout::CopyDest)]);
+        let v = TextureView { format: view, ..TextureView::target(&src, 0, 0) };
+        l.clear_texture(v, Layout::RenderTarget, ClearValue::Float(c), &[]);
+        l.barriers(&[], &[], &[tex_barrier::<D>(&src, Layout::RenderTarget, Layout::CopySource)]);
+        l.resolve_texture(v, TextureView { format: view, ..TextureView::target(&dst, 0, 0) }, ResolveMode::Average, None);
+    })?;
+    let out = read_texture(h, &dst, &desc, Layout::CopyDest)?;
+    ensure!(out.chunks(4).all(|t| t == [51, 102, 204, 255]), "texels {:?}", &out[..8]);
+    Ok(out)
+}
+
+/// The title layout (V1-abi v2): a float and a uint view, a sampler slot, an
+/// embedded static sampler and a UAV slot, read and written by title slot;
+/// results out by pointer. Vulkan only: other backends answer "skip".
+fn title_layout<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let heap = match h.dev.create_descriptor_heap(DescriptorHeapKind::Title, 64) {
+        Ok(heap) => heap,
+        Err(e) => bail!("skip: {e:#}"),
+    };
+    let w = 8u32;
+    let (tf, data) = make_texture(h, w, w, TextureUsage::SAMPLED, Layout::ShaderResource)?;
+    let uwords: Vec<u32> = (0..w * w).map(|i| i.wrapping_mul(0x9e37_79b9) ^ 0x55).collect();
+    let udesc = TextureDesc::d2(Format::R32Uint, w, w, TextureUsage::SAMPLED);
+    let tu = words_texture(h, &udesc, &uwords, Layout::ShaderResource)?;
+    let sdesc = TextureDesc::d2(Format::Rgba8Unorm, w, w, TextureUsage::SAMPLED | TextureUsage::STORAGE);
+    let ts = h.dev.create_texture(&sdesc, Placement::Committed)?;
+    h.dev.write_descriptor(&heap, 5, View::SampledTexture(TextureView::all(&tf)));
+    h.dev.write_descriptor(&heap, 6, View::SampledTexture(TextureView::all(&tu)));
+    h.dev.write_descriptor(&heap, 9, View::SampledTexture(TextureView::all(&ts)));
+    h.dev.write_descriptor(&heap, 3, View::Sampler(SamplerDesc { filter: Filter::Point, address: AddressMode::Clamp }));
+    let p = h.dev.create_title_compute_pipeline(
+        &ComputeDesc { code: shaders::CS_TITLE, subgroup: None, label: "cs_title" },
+        &[SamplerDesc { filter: Filter::Point, address: AddressMode::Wrap }],
+    )?;
+    let size = (w * w * 64) as u64;
+    let out = h.device_buffer(size, BufferUsage::STORAGE)?;
+    let rb = h.readback(size)?;
+    let a = h.dev.device_address(&out);
+    h.run(QueueKind::Graphics, |l| {
+        l.barriers(&[], &[], &[tex_barrier::<D>(&ts, Layout::Undefined, Layout::UnorderedAccess)]);
+        l.set_pipeline(&p);
+        l.set_title_heap(&heap);
+        l.push(0, &[a as u32, (a >> 32) as u32, 5, 6, 9, 3, w]);
+        l.dispatch(1, 1, 1);
+        l.barriers(&[uav_flush::<D>()], &[], &[]);
+        l.copy_buffer(&out, 0, &rb, 0, size);
+    })?;
+    let got = h.read(&rb, size as usize);
+    let f = words(&got);
+    for i in 0..(w * w) as usize {
+        let t = &f[i * 16..i * 16 + 16];
+        for c in 0..4 {
+            let want = data[i * 4 + c] as f32 / 255.0;
+            ensure!((f32::from_bits(t[c]) - want).abs() < 1e-6, "texel {i}.{c}: load {}", f32::from_bits(t[c]));
+            ensure!(t[8 + c] == t[c] && t[12 + c] == t[c], "texel {i}.{c}: sampled {:#x}/{:#x} != load {:#x}", t[8 + c], t[12 + c], t[c]);
+        }
+        ensure!(t[4] == uwords[i], "texel {i}: uint {:#x} want {:#x}", t[4], uwords[i]);
+    }
+    let stored = read_texture(h, &ts, &sdesc, Layout::UnorderedAccess)?;
+    for i in 0..(w * w) as usize {
+        let want = [data[i * 4 + 3], data[i * 4 + 2], data[i * 4 + 1], data[i * 4]];
+        ensure!(stored[i * 4..i * 4 + 4] == want, "uav texel {i} = {:?}", &stored[i * 4..i * 4 + 4]);
+    }
+    let mut all = got;
+    all.extend(stored);
+    Ok(all)
+}
+
+/// larp-gpu's colour twins of depth textures (`resource::twin_texture`,
+/// `host::record_twin_copy`): a depth plane copied as it is into an R32
+/// typeless colour texture, and a stencil plane into an R8 typeless one, each
+/// through a buffer at its copy footprint (Vulkan copies no depth aspect into
+/// a colour image without VK_KHR_maintenance8; the buffer route is exact on
+/// both APIs). The twins hold the planes' bits.
+fn depth_twin_copy<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
+    let (w, ht) = (16u32, 8u32);
+    let mut out = Vec::new();
+    for (format, depth_twin) in [(Format::D32Float, Format::Dxgi(39)), (Format::D24UnormS8Uint, Format::Dxgi(39))] {
+        let desc = TextureDesc::d2(format, w, ht, TextureUsage::DEPTH_STENCIL | TextureUsage::SAMPLED);
+        let d = h.dev.create_texture(&desc, Placement::Committed)?;
+        let colour_desc = TextureDesc::d2(depth_twin, w, ht, TextureUsage::STORAGE | TextureUsage::SAMPLED);
+        let colour = h.dev.create_texture(&colour_desc, Placement::Committed)?;
+        let stencil_desc = TextureDesc::d2(Format::Dxgi(60), w, ht, TextureUsage::STORAGE | TextureUsage::SAMPLED);
+        let stencil = h.dev.create_texture(&stencil_desc, Placement::Committed)?;
+        let through = h.device_buffer(2 * 256 * ht as u64, BufferUsage::COPY_SRC | BufferUsage::COPY_DST)?;
+        let stencil_at = 256 * ht as u64;
+        let v = TextureView::target(&d, 0, 0);
+        h.run(QueueKind::Graphics, |l| {
+            l.barriers(
+                &[],
+                &[],
+                &[
+                    tex_barrier::<D>(&d, Layout::Undefined, Layout::DepthWrite),
+                    tex_barrier::<D>(&colour, Layout::Undefined, Layout::CopyDest),
+                    tex_barrier::<D>(&stencil, Layout::Undefined, Layout::CopyDest),
+                ],
+            );
+            l.clear_texture(v, Layout::DepthWrite, ClearValue::DepthStencil(Some(0.375), Some(0x21)), &[]);
+            l.clear_texture(v, Layout::DepthWrite, ClearValue::DepthStencil(Some(0.8125), Some(0xc4)), &[Rect { x: 3, y: 2, width: 5, height: 4 }]);
+            l.barriers(&[], &[], &[tex_barrier::<D>(&d, Layout::DepthWrite, Layout::CopySource)]);
+            let r = TexRegion::whole(&desc, 0, 0);
+            l.copy_texture_to_buffer(&d, r, &through, BufferLayout { offset: 0, row_pitch: 256, rows: ht });
+            if format.has_stencil() {
+                l.copy_texture_to_buffer(&d, TexRegion { plane: 1, ..r }, &through, BufferLayout { offset: stencil_at, row_pitch: 256, rows: ht });
+            }
+            l.barriers(&[uav_flush::<D>()], &[], &[]);
+            l.copy_buffer_to_texture(&through, BufferLayout { offset: 0, row_pitch: 256, rows: ht }, &colour, TexRegion::whole(&colour_desc, 0, 0));
+            if format.has_stencil() {
+                l.copy_buffer_to_texture(&through, BufferLayout { offset: stencil_at, row_pitch: 256, rows: ht }, &stencil, TexRegion::whole(&stencil_desc, 0, 0));
+            }
+        })?;
+        let words_out = words(&read_texture(h, &colour, &colour_desc, Layout::CopyDest)?);
+        let inside = |x: u32, y: u32| (3..8).contains(&x) && (2..6).contains(&y);
+        for (i, got) in words_out.iter().enumerate() {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            let z = if inside(x, y) { 0.8125f32 } else { 0.375 };
+            // D32: the float's bits. D24: the UNORM value in the low 24 bits
+            // (the top byte is undefined on both APIs: not compared).
+            let (want, mask) = if format.has_stencil() { (((z as f64) * 16777215.0).round() as u32, 0xff_ffff) } else { (z.to_bits(), u32::MAX) };
+            ensure!(got & mask == want, "{format:?} twin ({x}, {y}): {got:#x} want {want:#x}");
+            out.extend_from_slice(&(got & mask).to_le_bytes());
+        }
+        if format.has_stencil() {
+            let s = read_texture(h, &stencil, &stencil_desc, Layout::CopyDest)?;
+            for (i, got) in s.iter().enumerate() {
+                let (x, y) = (i as u32 % w, i as u32 / w);
+                let want = if inside(x, y) { 0xc4 } else { 0x21 };
+                ensure!(*got == want, "stencil twin ({x}, {y}): {got:#x} want {want:#x}");
+            }
+            out.extend_from_slice(&s);
+        }
+    }
+    Ok(out)
 }

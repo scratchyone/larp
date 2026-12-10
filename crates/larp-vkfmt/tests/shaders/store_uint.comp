@@ -1,0 +1,8 @@
+#version 450
+// Writes one value to every texel of an R32_UINT storage view (a UAV clear through the UINT twin).
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, r32ui) uniform writeonly uimage2D u;
+layout(push_constant) uniform P { uint value; } p;
+void main() {
+    imageStore(u, ivec2(gl_GlobalInvocationID.xy), uvec4(p.value));
+}

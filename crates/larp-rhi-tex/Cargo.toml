@@ -1,0 +1,20 @@
+[package]
+name = "larp-rhi-tex"
+description = "larp's texture passes on the host GPU boundary (lane P6 of the Vulkan backend): the RDNA2 detiler as SPIR-V over buffer addresses, and copies between textures of one texel width through a buffer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+larp-rhi = { path = "../larp-rhi" }
+larp-vkfmt = { path = "../larp-vkfmt" }
+
+[dev-dependencies]
+# The CPU detiler larp falls back to: the reference the GPU detiler must match.
+larp-formats = { path = "../larp-formats" }
+
+[lints]
+workspace = true

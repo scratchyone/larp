@@ -338,31 +338,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "larp-present"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "larp-rhi",
- "windows",
-]
-
-[[package]]
 name = "larp-rhi"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "ash",
  "blake3",
+ "larp-vkfmt",
  "windows",
 ]
 
 [[package]]
-name = "larp-rhi-mem"
+name = "larp-rhi-tex"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "larp-formats",
  "larp-rhi",
+ "larp-vkfmt",
 ]
 
 [[package]]
@@ -391,6 +384,14 @@ dependencies = [
  "tracy-client",
  "tracy-client-sys",
  "windows-sys",
+]
+
+[[package]]
+name = "larp-vkfmt"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
 ]
 
 [[package]]
