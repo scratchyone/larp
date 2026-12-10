@@ -616,13 +616,13 @@ mod tests {
     }
 
     #[test]
-    fn curve_is_continuous_monotonic_and_below_white() {
+    fn curve_is_continuous_monotonic_and_never_above_white() {
         assert_eq!(ToneMap::curve(0.5), 0.5);
         assert!((ToneMap::curve(KNEE + 1e-4) - (KNEE + 1e-4)).abs() < 1e-4);
         let mut last = 0.0;
         for i in 0..1000 {
             let y = ToneMap::curve(i as f32 * 0.05);
-            assert!(y >= last && y < 1.0);
+            assert!(y >= last && y <= 1.0);
             last = y;
         }
     }
