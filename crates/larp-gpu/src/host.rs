@@ -8561,6 +8561,7 @@ impl Host {
                 tier = caps.tier,
                 tile_size = caps.tile_size,
                 additional_rates = caps.additional_rates,
+                sum_combiner = caps.sum_combiner,
                 enabled = crate::perf_flags::vrs() && caps.tier2(),
                 "host device: variable rate shading"
             );
@@ -16827,6 +16828,7 @@ impl Meter {
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
+        crate::vrs::line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
