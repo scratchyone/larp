@@ -35,7 +35,7 @@
 //! scratch, GDS, and the instructions no listed
 //! case covers.
 
-mod builder;
+pub mod builder;
 mod compute;
 mod opt;
 #[cfg(test)]
