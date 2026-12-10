@@ -580,6 +580,10 @@ pub(crate) fn land(backs: Vec<Back>) {
             continue;
         }
         rb.begin_land();
+        if crate::tape::on() {
+            let spans: Vec<(u64, u64)> = c.ranges.iter().map(|&(from, to)| ((rb.start + from) as u64, (rb.start + to) as u64)).collect();
+            crate::tape::liveout("readback", &spans);
+        }
         for &(from, to) in &c.ranges {
             let at = rb.start + from;
             let len = to - from;

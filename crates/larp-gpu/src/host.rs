@@ -8434,6 +8434,16 @@ fn read_backs(list: &HostList) {
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
     }
+    if crate::tape::on() {
+        let spans: Vec<(u64, u64)> = list
+            .deferred()
+            .backs
+            .iter()
+            .filter(|b| b.2[1] > 0)
+            .map(|(_, at, [row, rows, pitch])| (*at as u64, (*at + (rows - 1) * pitch + row) as u64))
+            .collect();
+        crate::tape::liveout("readback", &spans);
+    }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -8455,6 +8465,10 @@ fn read_backs(list: &HostList) {
 /// into title memory, and the ranges are done with.
 fn hand_back(back: &[Declared]) {
     let _zone = larp_tracy::zone!("hand back what shaders wrote");
+    if crate::tape::on() {
+        let spans: Vec<(u64, u64)> = back.iter().flat_map(|(_, d)| d.iter().map(|&(from, to)| (from as u64, to as u64))).collect();
+        crate::tape::liveout("copyback", &spans);
+    }
     // Every range first (the pieces that differ, found on several threads),
     // then the merges, in order. Each byte compared once: the world
     // declares dozens of views of its 174 MB heap that overlap almost

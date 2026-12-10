@@ -2449,7 +2449,10 @@ extern "system" fn resolve_queries(this: This, heap: This, kind: u32, first: u32
         // Up to the buffer's end: each query type's result has a size of its own.
         let rest = crate::resource::buffer_bytes(buffer).and_then(|(_, size)| size.checked_sub(offset));
         match rest.and_then(|rest| buffer_span(buffer, offset, rest)) {
-            Some((at, len)) => crate::tape::Cmd::new("query_resolve").writes(at, len),
+            Some((at, len)) => {
+                crate::tape::liveout("query", &[(at, at + len)]);
+                crate::tape::Cmd::new("query_resolve").writes(at, len)
+            }
             None => crate::tape::Cmd::unknown("query_resolve"),
         }
     })
