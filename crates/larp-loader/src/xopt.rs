@@ -23,6 +23,23 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::LoadedImage;
 
+/// The moved code, for crash reports: (region start, region end, image base,
+/// (new RVA, old RVA, length) sorted by new RVA).
+static MOVED: std::sync::OnceLock<(usize, usize, usize, Vec<(u32, u32, u32)>)> = std::sync::OnceLock::new();
+
+/// `module+rva (moved)` for an address in the moved code, naming where the
+/// instruction was in the image before the move.
+pub(crate) fn locate_moved(address: usize) -> Option<String> {
+    let (lo, hi, base, rows) = MOVED.get()?;
+    if address < *lo || address >= *hi {
+        return None;
+    }
+    let r = (address - base) as u32;
+    let k = rows.partition_point(|row| row.0 <= r).checked_sub(1)?;
+    let (n, o, len) = rows[k];
+    (r < n + len).then(|| format!("title+{:#x} (moved by xopt to +{r:#x})", o + (r - n)))
+}
+
 /// What was done.
 pub struct Laid {
     pub moved: usize,
@@ -159,10 +176,14 @@ pub unsafe fn optimise_layout(image: &LoadedImage, profile: &str) -> Result<Laid
     if !ok {
         tracing::warn!("xopt: RtlAddFunctionTable refused the new code's unwind table; stack walks through it will stop");
     }
+    let back: std::collections::HashMap<u32, u32> = l.moved.iter().map(|(&o, &n)| (n, o)).collect();
+    let mut rows: Vec<(u32, u32, u32)> =
+        l.new_entries.iter().filter_map(|rf| back.get(&rf.begin).map(|&o| (rf.begin, o, rf.end - rf.begin + 5))).collect();
+    rows.sort_unstable();
+    let _ = MOVED.set((region, region + len, base, rows));
     // For the CPU sampler's reader: where each moved function went (RVAs from the image base).
     if let Ok(dir) = std::env::var("LARP_CPU_SAMPLE") {
         let mut text = format!("# xopt map: old_begin new_begin len (RVAs), base {base:#x}\n");
-        let back: std::collections::HashMap<u32, u32> = l.moved.iter().map(|(&o, &n)| (n, o)).collect();
         for rf in &l.new_entries {
             if let Some(ob) = back.get(&rf.begin) {
                 text.push_str(&format!("{ob:x} {:x} {:x}\n", rf.begin, rf.end - rf.begin));

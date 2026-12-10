@@ -941,7 +941,7 @@ fn module_of(address: usize) -> Option<String> {
         )
     };
     if found == 0 {
-        return None;
+        return crate::xopt::locate_moved(address);
     }
     let mut path = [0u16; 260];
     // SAFETY: `module` is a loaded module; the buffer length is passed.
