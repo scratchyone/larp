@@ -774,6 +774,10 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// `LARP_OPT_PASS_FUSION`'s census: whether its compute program is
+    /// pointwise (`crate::render_graph::fusion`), found at its first
+    /// dispatch with the census on.
+    pub(crate) pointwise: std::sync::OnceLock<bool>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
 }
@@ -1329,6 +1333,7 @@ fn try_serve_old_gen_without_new_translation(
                 quad_stage: false,
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
+                pointwise: std::sync::OnceLock::new(),
                 group_base,
             },
             used_old_gen: true,
@@ -1431,6 +1436,7 @@ fn try_serve_old_gen_without_new_translation(
                 quad_stage: false,
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
+                pointwise: std::sync::OnceLock::new(),
                 group_base: None,
             },
             used_old_gen: true,
@@ -1579,6 +1585,7 @@ fn try_serve_old_gen_without_new_translation(
             quad_stage: false,
             split_signature: std::sync::OnceLock::new(),
             card_name: std::sync::OnceLock::new(),
+            pointwise: std::sync::OnceLock::new(),
             group_base: None,
             state: String::new(),
         },
@@ -2162,6 +2169,7 @@ impl HostPipeline {
                             quad_stage: false,
                             split_signature: std::sync::OnceLock::new(),
                             card_name: std::sync::OnceLock::new(),
+                            pointwise: std::sync::OnceLock::new(),
                             group_base,
                         },
                         used_old_gen: true,
@@ -2283,6 +2291,7 @@ impl HostPipeline {
                     quad_stage: false,
                     split_signature: std::sync::OnceLock::new(),
                     card_name: std::sync::OnceLock::new(),
+                    pointwise: std::sync::OnceLock::new(),
                     group_base,
                 },
                 used_old_gen: false,
@@ -2431,6 +2440,7 @@ impl HostPipeline {
                             quad_stage: quad_stage.is_some(),
                             split_signature: std::sync::OnceLock::new(),
                             card_name: std::sync::OnceLock::new(),
+                            pointwise: std::sync::OnceLock::new(),
                             group_base: None,
                         },
                         used_old_gen: true,
@@ -2489,6 +2499,7 @@ impl HostPipeline {
                     quad_stage: quad_stage.is_some(),
                     split_signature: std::sync::OnceLock::new(),
                     card_name: std::sync::OnceLock::new(),
+                    pointwise: std::sync::OnceLock::new(),
                     group_base: None,
                 },
                 used_old_gen: false,
@@ -2675,6 +2686,7 @@ impl HostPipeline {
                         quad_stage: quad_stage.is_some(),
                         split_signature: std::sync::OnceLock::new(),
                         card_name: std::sync::OnceLock::new(),
+                        pointwise: std::sync::OnceLock::new(),
                         group_base: None,
                         state: String::new(),
                     },
@@ -2792,6 +2804,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
+                pointwise: std::sync::OnceLock::new(),
                 group_base: None,
                 state: {
                     let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);

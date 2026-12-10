@@ -4453,6 +4453,7 @@ mod tests {
             hash: name.to_owned(),
             container: Default::default(),
             builder_spilled: OnceLock::new(),
+            table_reach: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             cuts: Default::default(),
@@ -4523,6 +4524,7 @@ mod tests {
             hash: name.to_owned(),
             container: Default::default(),
             builder_spilled: OnceLock::new(),
+            table_reach: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             cuts: Default::default(),
@@ -6197,6 +6199,7 @@ mod ready_cache_tests {
             sample_mask: u32::MAX,
             quad_stage: false,
             card_name: OnceLock::new(),
+            pointwise: OnceLock::new(),
             group_base: None,
         })
     }
