@@ -127,6 +127,63 @@ fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        "census" => {
+            // What the code is made of: call forms, ISA extensions, vector widths, odd instructions.
+            use iced_x86::{FlowControl, OpKind, Register};
+            let pe = pe::Pe::parse(std::fs::read(&args[1])?)?;
+            let an = analyze::analyze(&pe, &HashSet::new())?;
+            let mut c: BTreeMap<String, u64> = BTreeMap::new();
+            let mut targets: BTreeMap<u64, u64> = BTreeMap::new();
+            let mut n = 0u64;
+            for f in &an.funcs {
+                for i in &f.insts {
+                    n += 1;
+                    let mut add = |k: String| *c.entry(k).or_insert(0) += 1;
+                    for e in i.cpuid_features() {
+                        add(format!("isa {e:?}"));
+                    }
+                    let fc = i.flow_control();
+                    if matches!(fc, FlowControl::IndirectCall | FlowControl::IndirectBranch) {
+                        let form = match i.op0_kind() {
+                            OpKind::Register => "reg".to_string(),
+                            OpKind::Memory if i.is_ip_rel_memory_operand() => {
+                                *targets.entry(i.ip_rel_memory_address()).or_insert(0) += 1;
+                                "[rip+x]".to_string()
+                            }
+                            OpKind::Memory => format!("[{:?}+disp]", i.memory_base()),
+                            k => format!("{k:?}"),
+                        };
+                        add(format!("{fc:?} {form}"));
+                    }
+                    if fc == FlowControl::Call && matches!(i.op0_kind(), OpKind::NearBranch64) {
+                        add("Call direct".into());
+                    }
+                    let mut widest = 0;
+                    for k in 0..i.op_count() {
+                        if i.op_kind(k) == OpKind::Register {
+                            let r = i.op_register(k);
+                            if r.is_zmm() { widest = widest.max(512) } else if r.is_ymm() { widest = widest.max(256) } else if r.is_xmm() { widest = widest.max(128) }
+                        }
+                    }
+                    if widest > 0 {
+                        add(format!("vector width {widest}"));
+                    }
+                    let _ = Register::None;
+                }
+            }
+            println!("{n} instructions in {} functions", an.funcs.len());
+            let mut v: Vec<_> = c.into_iter().collect();
+            v.sort_by_key(|x| std::cmp::Reverse(x.1));
+            for (k, x) in v.iter().take(80) {
+                println!("{x:>12} {:6.2}%  {k}", 100.0 * *x as f64 / n as f64);
+            }
+            let mut t: Vec<_> = targets.into_iter().collect();
+            t.sort_by_key(|x| std::cmp::Reverse(x.1));
+            println!("top [rip+x] indirect call/jump slots:");
+            for (a, x) in t.iter().take(12) {
+                println!("  {:#x} (rva {:#x}): {x}", a, a - pe.image_base);
+            }
+        }
         "validate" => {
             let a = pe::Pe::parse(std::fs::read(&args[1])?)?;
             let b = pe::Pe::parse(std::fs::read(&args[2])?)?;
