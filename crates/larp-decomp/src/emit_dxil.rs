@@ -1411,8 +1411,8 @@ impl<'b, 'm> Emitter<'b, 'm> {
 fn reference_first(op: &Op) -> bool {
     matches!(
         op,
-        Op::FMin { ieee: false }
-            | Op::FMax { ieee: false }
+        Op::FMin { .. }
+            | Op::FMax { .. }
             | Op::FMed3 { .. }
             | Op::Clamp
             | Op::FCvt { .. }
