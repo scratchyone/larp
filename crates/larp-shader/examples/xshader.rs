@@ -549,6 +549,21 @@ fn analyse(i: usize, c: &[u8]) -> (Row, Option<Vec<u64>>, Option<Vec<u64>>) {
         .collect();
     let cd = ana.uniformity(&sysvals);
     let ana = ana;
+    if std::env::var("XS_DEBUG").ok().and_then(|v| v.parse::<usize>().ok()) == Some(i) {
+        for (b, bl) in p.blocks.iter().enumerate() {
+            for ph in &bl.phis {
+                if is_exec(ph.reg) {
+                    eprintln!("b{b} phi {:?} {:?} <- {:?}", ph.reg, ana.get(&ph.value), ph.args.iter().map(|a| ana.get(a)).collect::<Vec<_>>());
+                }
+            }
+            for ins in &bl.insts {
+                let ex: Vec<U> = ins.reads.iter().filter(|r| is_exec(r.0)).map(|r| ana.get(&r.1)).collect();
+                let w: Vec<(Reg, U)> = ins.writes.iter().map(|w| (w.0, ana.get(&w.1))).collect();
+                let r: Vec<(Reg, U)> = ins.reads.iter().filter(|r| !is_exec(r.0)).map(|r| (r.0, ana.get(&r.1))).collect();
+                eprintln!("b{b} {} exec={ex:?} w={w:?} r={r:?}", ins.name());
+            }
+        }
+    }
     let get = |v: &Value| ana.get(v);
     let getc = |v: &Value| *cd.get(v).unwrap_or(&true);
 
