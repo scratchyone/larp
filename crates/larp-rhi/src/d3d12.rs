@@ -1094,7 +1094,8 @@ impl Device for D3d12Device {
         let mut gpu = 0u64;
         let mut cpu = 0u64;
         unsafe { self.queues[queue as usize].GetClockCalibration(&mut gpu, &mut cpu) }.ok()?;
-        Some((gpu, cpu))
+        // vkd3d-proton without calibrated timestamps answers zeros.
+        (gpu != 0).then_some((gpu, cpu))
     }
 
     fn memory_budget(&self) -> Option<MemoryBudget> {
