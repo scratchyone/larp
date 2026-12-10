@@ -17,5 +17,6 @@
 pub mod conform;
 #[cfg(windows)]
 pub mod d3d12_ref;
+pub mod model;
 pub mod planes;
 pub mod shaders;
