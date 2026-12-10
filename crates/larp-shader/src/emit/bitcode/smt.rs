@@ -74,6 +74,8 @@ pub enum Smt {
 enum Val {
     S(String, u32),
     A(Vec<Val>),
+    /// An element of a constant table: the global and the index (32 bits).
+    P(u32, String),
 }
 
 impl Val {
@@ -81,6 +83,7 @@ impl Val {
         match self {
             Val::S(t, w) => Ok((t, *w)),
             Val::A(_) => Err("aggregate used as a scalar".into()),
+            Val::P(..) => Err("pointer used as a scalar".into()),
         }
     }
 }
@@ -208,7 +211,8 @@ impl Enc<'_> {
         match v {
             V::Inst(i) => self.vals.get(&i).cloned().ok_or_else(|| format!("{} %{i} read before it is made", self.tag)),
             V::Const(c) => self.constant(c),
-            V::Global(_) | V::Func(_) => Err("pointer value".into()),
+            V::Global(g) => Ok(Val::P(g, bv(0, 32))),
+            V::Func(_) => Err("function value".into()),
         }
     }
 
@@ -242,6 +246,10 @@ impl Enc<'_> {
         match v {
             Val::S(t, w) => out.push((t.clone(), *w)),
             Val::A(xs) => xs.iter().for_each(|x| self.flat(x, out)),
+            Val::P(g, i) => {
+                out.push((bv(u64::from(*g), 32), 32));
+                out.push((i.clone(), 32));
+            }
         }
     }
 
@@ -688,7 +696,7 @@ fn eval(e: &mut Enc, i: u32, always_block: bool, discards: bool) -> Result<Val, 
         }
         Op::Extract(x, k) => match e.get(*x)? {
             Val::A(xs) => xs.get(*k as usize).cloned().ok_or("extract out of range")?,
-            Val::S(..) => return Err("extract of a scalar".into()),
+            _ => return Err("extract of a scalar".into()),
         },
         Op::Call(f, args) => {
             let lane = effect(&m.funcs[*f as usize]) == Effect::Lanes;
@@ -696,6 +704,44 @@ fn eval(e: &mut Enc, i: u32, always_block: bool, discards: bool) -> Result<Val, 
                 return Err("wave operation in a module that discards".into());
             }
             e.call(i, *f, args, inst.ty, always_block)?
+        }
+        Op::Gep(_, base, idx) => {
+            let Val::P(g, at) = e.get(*base)? else { return Err("gep of a non-table".into()) };
+            if at != bv(0, 32) || idx.len() != 2 || e.m.int_value(idx[0]) != Some(0) {
+                return Err("gep shape".into());
+            }
+            let i = e.get(idx[1])?;
+            let (t, w) = i.s()?;
+            let t = match w {
+                32 => t.to_string(),
+                w if w < 32 => format!("((_ zero_extend {}) {t})", 32 - w),
+                w => format!("((_ extract 31 0) {t})"),
+            };
+            if w > 32 {
+                return Err("gep index wider than 32 bits".into());
+            }
+            Val::P(g, e.def(t, 32))
+        }
+        Op::Load(ptr) => {
+            let Val::P(g, at) = e.get(*ptr)? else { return Err("load of a non-table".into()) };
+            let Some(init) = e.m.globals[g as usize].init else { return Err("load from memory".into()) };
+            let (_, k) = e.m.consts[init as usize].clone();
+            let elems = match k {
+                Const::Aggregate(xs) => xs,
+                _ => return Err("table of no elements".into()),
+            };
+            let w = e.width(inst.ty)?;
+            let oob = e.uf(&format!("table{g}.out_of_bounds"), &[(at.clone(), 32)], w);
+            let mut acc = oob;
+            for (n, c) in elems.iter().enumerate().rev() {
+                let v = e.constant(*c)?;
+                let (cv, cw) = v.s()?;
+                if cw != w {
+                    return Err("table element type".into());
+                }
+                acc = format!("(ite (= {at} {}) {cv} {acc})", bv(n as u64, 32));
+            }
+            Val::S(e.def(acc, w), w)
         }
         Op::Phi(_) => return Err("phi in a block body".into()),
         other => return Err(format!("{} {other:?}", e.tag)),
@@ -751,8 +797,11 @@ pub(crate) fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, Strin
         if writes_memory(m) && reads_memory(m) {
             return Err(format!("{tag} reads and writes resource memory"));
         }
-        if !m.globals.is_empty() {
-            return Err(format!("{tag} has global variables"));
+        if m.globals.iter().any(|g| g.init.is_none()) {
+            return Err(format!("{tag} has group-shared memory"));
+        }
+        if m.insts.iter().any(|i| matches!(i.op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..))) {
+            return Err(format!("{tag} stores to memory"));
         }
     }
     let mut out = String::from("(set-logic ALL)\n");
@@ -1153,6 +1202,10 @@ fn flat(v: &Val, out: &mut Vec<String>) {
     match v {
         Val::S(t, _) => out.push(t.clone()),
         Val::A(xs) => xs.iter().for_each(|x| flat(x, out)),
+        Val::P(g, i) => {
+            out.push(bv(u64::from(*g), 32));
+            out.push(i.clone());
+        }
     }
 }
 

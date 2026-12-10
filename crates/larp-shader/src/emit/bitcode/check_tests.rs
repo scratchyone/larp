@@ -351,3 +351,42 @@ fn regions_inside_loops_are_proven_by_certificate() {
     let hidden = Region { roots: vec![(rr, or)], leaves: vec![(leaf, leaf)] };
     assert!(matches!(prove_regions(&r, &o, &[hidden], Denorm::Preserve, 20_000), Smt::Unsupported(_)));
 }
+
+#[test]
+fn constant_tables_are_read_by_index() {
+    // out = table[i & 3] against out = select chains of the same constants
+    let table = |k: &mut Kit, b: usize, i: V, vals: [f32; 4]| -> V {
+        let arr = k.m.array(4, k.f32t);
+        let elems: Vec<V> = vals.iter().map(|v| k.m.f32(v.to_bits())).collect();
+        let init = k.m.aggregate(arr, &elems);
+        let g = k.m.constant_global("tbl", init);
+        let p = k.m.element(b, g, i);
+        k.m.load(b, p)
+    };
+    let index = |k: &mut Kit, b: usize, x: V| -> V {
+        let xi = k.m.cast(b, super::Cast::Bitcast, x, k.i32t);
+        let three = k.m.i32(3);
+        k.m.bin(b, Bin::And, xi, three)
+    };
+    let r = straight(|k, b, x, _, _| {
+        let i = index(k, b, x);
+        table(k, b, i, [1.0, 2.0, 4.0, 8.0])
+    });
+    let c = straight(|k, b, x, _, _| {
+        let i = index(k, b, x);
+        let mut acc = k.m.f32(8f32.to_bits());
+        for (n, v) in [(2u32, 4f32), (1, 2.0), (0, 1.0)] {
+            let kn = k.m.i32(n);
+            let eq = k.m.cmp(b, pred::EQ, i, kn);
+            let kv = k.m.f32(v.to_bits());
+            acc = k.m.select(b, eq, kv, acc);
+        }
+        acc
+    });
+    proven(&r, &c);
+    let wrong = straight(|k, b, x, _, _| {
+        let i = index(k, b, x);
+        table(k, b, i, [1.0, 2.0, 4.0, 16.0])
+    });
+    refuted(&r, &wrong);
+}
