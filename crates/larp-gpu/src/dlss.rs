@@ -261,6 +261,15 @@ pub fn status() -> String {
     said.join(" ")
 }
 
+/// The title's frame resets since the start (each makes its render
+/// targets again).
+static FRAME_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// The title's frame resets so far.
+pub fn frame_resets() -> u64 {
+    FRAME_RESETS.load(Relaxed)
+}
+
 /// What the title is answered with: at its first question what is asked,
 /// from then on what its last frame reset took ([`resetting`]).
 fn taken() -> u64 {
@@ -306,6 +315,7 @@ pub(crate) fn on() -> bool {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    FRAME_RESETS.fetch_add(1, Relaxed);
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
@@ -2063,6 +2073,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         frame_ms,
     );
     if let Some(fsr) = &ctx.fsr {
+        crate::autoq::upscaled();
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
@@ -2290,6 +2301,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
 
         if code == FFX_OK {
+            crate::autoq::upscaled();
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.

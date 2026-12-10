@@ -73,6 +73,11 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// Auto quality (`crate::autoq`, `larp_hle::autoq`): 0 off, 1 on.
+    AutoQuality,
+    /// The frame rate auto quality holds, before frame generation: 0 the
+    /// frame-rate cap's.
+    AutoQualityTarget,
 }
 
 impl Target {
@@ -98,6 +103,8 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::AutoQuality => Some("off"),
+            Target::AutoQualityTarget => Some("frame cap"),
         }
     }
 
@@ -121,6 +128,8 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::AutoQuality
+            | Target::AutoQualityTarget
             | Target::Language => false,
         }
     }
@@ -222,6 +231,12 @@ const fn untested(
     when: When,
 ) -> Setting {
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
+}
+
+/// Whether auto quality, while on, moves the option of this key (the menu
+/// shows it as driven by auto and does not change it).
+pub fn driven_by_auto(key: &str) -> bool {
+    crate::autoq::driven(key)
 }
 
 /// Keys of options renamed so that the file's key spells the menu's label
@@ -348,6 +363,38 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("LARP_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "auto_quality",
+        page: Page::Picture,
+        label: "Auto quality",
+        about: "Holds the target frame rate by itself: the shadow, ray-traced shadow, detail-distance and lighting settings (and the render size, at loading screens and menus) go up where the card has room and down in heavy places, from the card's measured time each frame. It never goes below the console's settings, moves one step at a time with a pause after each, keeps the settings that would hitch for loading screens and menus, and holds everything while the frame rate is limited by the processor rather than the card. While it is on it drives the rows it moves.",
+        target: Target::AutoQuality,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_AUTO_QUALITY"),
+    },
+    Setting {
+        key: "auto_quality_target",
+        page: Page::Picture,
+        label: "Auto target (rendered fps)",
+        about: "The frame rate auto quality holds, as the title renders it: frame generation multiplies it on top. Frame cap: the frame-rate cap's. A target above the cap is held at the cap.",
+        target: Target::AutoQualityTarget,
+        choices: &[
+            c("frame cap", 0.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("45", 45.0),
+            c("50", 50.0),
+            c("60", 60.0),
+            c("72", 72.0),
+            c("80", 80.0),
+            c("90", 90.0),
+            c("100", 100.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_AUTO_QUALITY_FPS"),
     },
     Setting {
         key: "upscaler_sharpening",

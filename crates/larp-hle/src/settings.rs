@@ -331,6 +331,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        Target::AutoQuality => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
+        // The cap's (0, "frame cap", "cap"), or any frame rate from 15 to 240.
+        Target::AutoQualityTarget => match text.trim() {
+            t if t.eq_ignore_ascii_case("frame cap") || t.eq_ignore_ascii_case("cap") || t == "0" => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (15.0..=240.0).contains(v)),
+        },
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -382,6 +392,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::AutoQuality => crate::autoq::set_on(value == Some(1.0)),
+        Target::AutoQualityTarget => crate::autoq::set_target(value.unwrap_or(0.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -437,6 +449,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::AutoQuality | Target::AutoQualityTarget => crate::autoq::status(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -1113,6 +1126,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::AutoQuality
+            | Target::AutoQualityTarget
             | Target::Language => None,
         }
     }
@@ -1162,6 +1177,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::AutoQuality
+            | Target::AutoQualityTarget
             | Target::Language => {}
         }
     }
@@ -1193,14 +1210,20 @@ pub unsafe fn applying(block: *mut u8) {
     }
     let mut ours = Vec::new();
     for o in &mut s.opts {
+        // A value auto quality gives now, over the player's.
+        let auto = match o.def.target {
+            Target::Field { at, .. } => crate::autoq::field_value(at),
+            _ => None,
+        };
+        let written = auto.or_else(|| o.written());
         if o.def.key == LOD_KEY {
-            lod_want(o.written());
+            lod_want(written);
         }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        match written {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -1254,6 +1277,41 @@ pub unsafe fn updating(manager: usize) {
     unsafe { count::entered(manager) };
 }
 
+/// Block fields auto quality gives the title at the manager's next set.
+static AUTO_GIVES: Mutex<Vec<(usize, Kind, f64)>> = Mutex::new(Vec::new());
+
+/// Auto quality's frame (`crate::autoq::tick`): what it gives the title
+/// goes the way a change of the menu goes. A block field waits in
+/// [`AUTO_GIVES`] for the manager's set below; the render scale goes to the
+/// upscaler, which asks the title for its frame reset; the LOD scale is
+/// also held ([`lod_want`]).
+fn auto_quality() {
+    use larp_game::autoq::Place;
+    let gives = {
+        let guard = state();
+        let Some(s) = guard.as_ref() else { return };
+        let player = |key: &str| s.opts.iter().find(|o| o.def.key == key).and_then(|o| o.written().or(o.title));
+        crate::autoq::tick(player, menu_open())
+    };
+    if gives.is_empty() {
+        return;
+    }
+    let mut fields = AUTO_GIVES.lock().unwrap_or_else(|e| e.into_inner());
+    for g in gives {
+        match crate::autoq::knob(g.knob) {
+            (_, Place::UpscalerScale) => larp_gpu::dlss::ask_scale(g.value),
+            (key, Place::Field { at, kind }) => {
+                if key == LOD_KEY {
+                    lod_want(Some(g.value));
+                }
+                fields.retain(|f| f.0 != at);
+                fields.push((at, kind, g.value));
+            }
+        }
+    }
+    QUEUED.store(true, Ordering::Release);
+}
+
 /// At the entry of `frame_settings_mgr_needs_update(manager)`: a change
 /// waiting to take effect in this run goes to the manager's set in a copy
 /// of its current block, unless the manager holds a pending or a
@@ -1280,6 +1338,7 @@ pub unsafe fn updating(manager: usize) {
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
     lod_scale_once();
+    auto_quality();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1309,6 +1368,11 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    for (at, kind, v) in AUTO_GIVES.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { put(block, Target::Field { at, kind }, v) };
+        given.push(format!("auto {at:#x}={v}"));
+    }
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
