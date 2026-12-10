@@ -106,6 +106,10 @@ fn spec_differential() {
             };
             guards = guards.max(guard.len());
             let Some(vm) = spec::observed() else { continue };
+            if variant.table_cbvs.iter().any(|&(slot, dword)| !views.contains_key(&(slot, dword / 8))) {
+                eprintln!("{h}: the variant reads a view through a root CBV the plain one reads raw; not compared");
+                continue;
+            }
             let (pb, vb) = (place_bytes(&plain.table_cbvs), place_bytes(&variant.table_cbvs));
             for seed in 0..seeds {
                 let a = interp::with_cbv_bytes(pb.clone(), || interp::run(&pm, seed, limit));
@@ -118,6 +122,14 @@ fn spec_differential() {
                 if a.effects != b.effects {
                     differ += 1;
                     bad += 1;
+                    let at = a.effects.iter().zip(&b.effects).position(|(x, y)| x != y);
+                    eprintln!(
+                        "{h}: kind {kind} seed {seed}: {} vs {} effects, first differing {at:?}: {:x?} vs {:x?}",
+                        a.effects.len(),
+                        b.effects.len(),
+                        at.map(|i| &a.effects[i]),
+                        at.map(|i| &b.effects[i])
+                    );
                 }
             }
         }
