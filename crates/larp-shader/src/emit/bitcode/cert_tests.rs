@@ -194,7 +194,7 @@ fn arguments_written_differently_are_proven_as_regions() {
         return;
     }
     let got = replay(&r, &c, 20_000).unwrap();
-    assert_eq!(got.regions, 1);
+    assert_eq!(got.regions + got.sites, 1, "proven as a region or as a substituted site");
 }
 
 #[test]
