@@ -1096,7 +1096,7 @@ fn hw_pk_minmax() {
         h(r >> 16) << 16 | h(r & 0xffff)
     };
     let mut n = 0;
-    for line in include_str!("data/anyps5_pk_minmax.txt").lines().filter(|l| !l.starts_with('#')) {
+    for line in { let Some(t) = hw_data("anyps5_pk_minmax.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t }.lines().filter(|l| !l.starts_with('#')) {
         let w: Vec<&str> = line.split_whitespace().collect();
         let (ieee, dx10, den) = (w[0] == "1", w[1] == "1", w[2].parse::<u32>().unwrap());
         let v: Vec<u32> = w[3..7].iter().map(|x| u32::from_str_radix(x, 16).unwrap()).collect();
@@ -1132,7 +1132,7 @@ fn hex_rows(text: &str) -> Vec<Vec<u32>> {
 #[test]
 fn hw_fract_floor_ceil_denormal_modes() {
     let ops = [op("v_fract_f32"), op("v_floor_f32"), op("v_ceil_f32")];
-    let rows = hex_rows(include_str!("data/anyps5_fract_floor_ceil_den.txt"));
+    let rows = hex_rows({ let Some(t) = hw_data("anyps5_fract_floor_ceil_den.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t });
     assert_eq!(rows.len(), 64);
     for r in &rows {
         for den in [0u32, 1, 2] {
@@ -1153,7 +1153,7 @@ fn hw_fract_floor_ceil_denormal_modes() {
 #[test]
 fn hw_cvt_pk_u8() {
     let o = op("v_cvt_pk_u8_f32");
-    let rows = hex_rows(include_str!("data/anyps5_cvt_pk_u8.txt"));
+    let rows = hex_rows({ let Some(t) = hw_data("anyps5_cvt_pk_u8.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t });
     assert_eq!(rows.len(), 38);
     for r in &rows {
         for den in 0..4u32 {
@@ -1175,7 +1175,7 @@ fn hw_cvt_pk_u8() {
 #[test]
 fn hw_cvt_f16_f32() {
     let o = op("v_cvt_f16_f32");
-    let rows = hex_rows(include_str!("data/anyps5_cvt_f16_f32.txt"));
+    let rows = hex_rows({ let Some(t) = hw_data("anyps5_cvt_f16_f32.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t });
     assert_eq!(rows.len(), 28);
     for r in &rows {
         if r[1] == 1 {
@@ -1196,7 +1196,7 @@ fn hw_cvt_f16_f32() {
 #[test]
 fn hw_fma_mix16_flushed() {
     let (lo, hi) = (op("v_fma_mixlo_f16"), op("v_fma_mixhi_f16"));
-    let rows = hex_rows(include_str!("data/anyps5_fma_mix16.txt"));
+    let rows = hex_rows({ let Some(t) = hw_data("anyps5_fma_mix16.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t });
     assert_eq!(rows.len(), 16);
     for r in &rows {
         let s: Vec<u64> = r[..4].iter().map(|&x| x as u64).collect();
@@ -1224,7 +1224,7 @@ fn hw_fma_mix16_flushed() {
 #[test]
 fn hw_pk_arith() {
     let ops = [op("v_pk_add_f16"), op("v_pk_mul_f16"), op("v_pk_fma_f16")];
-    let rows = hex_rows(include_str!("data/anyps5_pk_arith.txt"));
+    let rows = hex_rows({ let Some(t) = hw_data("anyps5_pk_arith.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t });
     assert_eq!(rows.len(), 47);
     for r in &rows {
         let o = &ops[r[0] as usize];
@@ -1247,7 +1247,7 @@ fn hw_pk_arith() {
 #[test]
 fn hw_cube() {
     let ops = [op("v_cubeid_f32"), op("v_cubesc_f32"), op("v_cubetc_f32"), op("v_cubema_f32")];
-    let rows = hex_rows(include_str!("data/anyps5_cube.txt"));
+    let rows = hex_rows({ let Some(t) = hw_data("anyps5_cube.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t });
     assert_eq!(rows.len(), 32);
     // per source: 0 plain, 1 neg, 2 abs
     let mods: [[u8; 3]; 8] = [[1, 2, 0], [2, 1, 1], [1, 1, 2], [2, 0, 1], [1, 1, 1], [0, 1, 2], [2, 0, 1], [1, 2, 0]];
@@ -1281,7 +1281,7 @@ fn hw_cube() {
 fn hw_fma_mix_nan_sources() {
     let o = op("v_fma_mix_f32");
     let ctls: [u64; 8] = [0x38, 0xf8, 0xb38, 0x3f, 0x18, 0xb0, 0x2c, 0x260];
-    let rows = hex_rows(include_str!("data/anyps5_fma_mix_nan.txt"));
+    let rows = hex_rows({ let Some(t) = hw_data("anyps5_fma_mix_nan.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t });
     assert_eq!(rows.len(), 16);
     for r in &rows {
         for (table, raw) in [(0usize, 0xc0u32), (0, 0xf0), (1, 0xc0 | 1 << 9), (1, 0xf0 | 1 << 9), (2, 1 << 9)] {
@@ -1309,7 +1309,7 @@ fn hw_interp16() {
             h.to_bits() as u64
         }
     };
-    let rows = hex_rows(include_str!("data/anyps5_interp16.txt"));
+    let rows = hex_rows({ let Some(t) = hw_data("anyps5_interp16.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t });
     assert_eq!(rows.len(), 512);
     for r in &rows {
         let raw = r[0] << 9 | r[1] << 4 | r[2] << 6 | r[3] << 2 | 1 << 8;
@@ -1360,7 +1360,7 @@ fn hw_pkrtz_pack_denormal_modes() {
 #[test]
 fn hw_cvt_denormal_modes() {
     let ops = [op("v_cvt_i32_f32"), op("v_cvt_u32_f32"), op("v_cvt_pk_u8_f32"), op("v_cvt_pkrtz_f16_f32"), op("v_cvt_f16_f32")];
-    let rows = hex_rows(include_str!("data/anyps5_cvt_denormal_modes.txt"));
+    let rows = hex_rows({ let Some(t) = hw_data("anyps5_cvt_denormal_modes.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t });
     assert_eq!(rows.len(), 32);
     for r in &rows {
         let (a, b) = (r[0] as u64, r[1] as u64);
@@ -1383,7 +1383,7 @@ fn hw_cvt_denormal_modes() {
 #[test]
 fn hw_nan_quieting() {
     let (fract, floor) = (op("v_fract_f32"), op("v_floor_f32"));
-    let rows = hex_rows(include_str!("data/anyps5_nan_quieting.txt"));
+    let rows = hex_rows({ let Some(t) = hw_data("anyps5_nan_quieting.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t });
     assert_eq!(rows.len(), 32);
     for r in &rows {
         for ieee in [0u32, 1] {
@@ -1400,7 +1400,7 @@ fn hw_nan_quieting() {
 #[test]
 fn hw_cvt_f32_f64_directed() {
     let o = op("v_cvt_f32_f64");
-    let text = include_str!("data/anyps5_cvt_f32_f64.txt");
+    let text = { let Some(t) = hw_data("anyps5_cvt_f32_f64.txt") else { eprintln!("RDNA2_SEM_HW_DATA unset: skipped"); return }; t };
     let mut n = 0;
     for line in text.lines().filter(|l| !l.starts_with('#')) {
         let w: Vec<&str> = line.split_whitespace().collect();
@@ -1886,4 +1886,13 @@ fn conv_readings_all_modes() {
             assert_eq!(rdna2_sem::smt::eval(&sym, &env), conc, "{n} {vals:?} mode {raw:#x}");
         }
     }
+}
+
+/// AnyPS5's measured tables are GPL-2.0-only, so they live outside the crate: the
+/// directory `RDNA2_SEM_HW_DATA` names (a checkout of the tables). Unset: the test
+/// prints that it skipped.
+fn hw_data(name: &str) -> Option<&'static str> {
+    let dir = std::env::var("RDNA2_SEM_HW_DATA").ok()?;
+    let text = std::fs::read_to_string(std::path::Path::new(&dir).join(name)).unwrap_or_else(|e| panic!("{dir}/{name}: {e}"));
+    Some(Box::leak(text.into_boxed_str()))
 }

@@ -39,7 +39,9 @@ understood and reported (`ref`, then the classification).
 The instruction *forms* of the first two tables were chosen from forms a game's shader listings use; every operand
 word is synthetic (per the source), and no game data is recorded here.
 
-## AnyPS5 (`anyps5.tsv`)
+## AnyPS5 (`anyps5.tsv`, kept outside the crate)
+
+Because AnyPS5 is GPL-2.0-only, its table is not in this repository: `tests/hw.rs` reads `$RDNA2_SEM_HW_DATA/anyps5.tsv` when the variable is set and skips those rows otherwise. The description below documents that file.
 
 - Project: AnyPS5, a PS5 compatibility layer with an RDNA (gfx1013) → SPIR-V shader recompiler.
 - Repository: `https://github.com/boykopovar/AnyPS5` at `59176bb9c9b724da1e66a92259916b329080367f` (2026-12-10).

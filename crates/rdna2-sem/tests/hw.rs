@@ -41,6 +41,13 @@ fn hex(s: &str) -> Option<u128> {
 fn load() -> Vec<Row> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/hw");
     let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "tsv") && !p.ends_with("known.tsv")).collect();
+    // AnyPS5's rows (GPL-2.0-only) live outside the crate, in RDNA2_SEM_HW_DATA.
+    if let Ok(d) = std::env::var("RDNA2_SEM_HW_DATA") {
+        let p = Path::new(&d).join("anyps5.tsv");
+        if p.exists() {
+            files.push(p);
+        }
+    }
     files.sort();
     let mut rows = Vec::new();
     for p in files {
