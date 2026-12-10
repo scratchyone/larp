@@ -642,3 +642,100 @@ fn dce(insts: &mut [InstDef], blocks: &mut [BlockDef]) {
         }
     }
 }
+
+/// The most instructions [`if_convert`] moves out of a branch arm.
+const IF_CONVERT_MAX: usize = 6;
+
+/// `br c, A, J` where `A` only computes (arithmetic, compares, casts, selects, parts of
+/// results, readnone/readonly calls and quad reads) and jumps to `J`: `A`'s instructions run
+/// before the branch and `J`'s phis take `select(c, from A, from p)` from `p`, which jumps to
+/// `J`. Exact: nothing in `A` has an effect, so running it on the other way changes nothing
+/// that way reads; DXIL defines no fault for any of them. (Quad reads and derivatives in
+/// non-uniform control flow read lanes the branch left inactive as undefined; run
+/// unconditionally, as today's path runs them, they read the lanes' values.)
+/// Before larp-shader's clean-up only (it folds the one-way phis left behind).
+pub fn if_convert(br: &mut Bridge<'_>) -> usize {
+    let s = br.snapshot();
+    let mut insts = s.insts;
+    let mut blocks = s.blocks;
+    let n = blocks.len();
+    let speculatable = |op: &OpDef| match op {
+        OpDef::Bin(c, ..) => !(3..=6).contains(c),
+        OpDef::Cast(..) | OpDef::Cmp(..) | OpDef::Select(..) | OpDef::Extract(..) => true,
+        OpDef::Call(f, _) => s.funcs.get(*f as usize).is_some_and(|f| {
+            matches!(f.attr, Some(1) | Some(3)) || f.name.starts_with("dx.op.quadReadLaneAt") || f.name.starts_with("dx.op.quadOp")
+        }),
+        _ => false,
+    };
+    let mut done = 0;
+    let headers = loop_headers(&blocks);
+    for p in 0..n {
+        let reached = reachable(&blocks);
+        if !reached[p] {
+            continue;
+        }
+        let Some(TermDef::CondBr(c, x, y)) = blocks[p].term else { continue };
+        if x == y {
+            continue;
+        }
+        let mut npred = vec![0usize; n];
+        for (b, bd) in blocks.iter().enumerate() {
+            if reached[b] {
+                for t in targets(&bd.term) {
+                    npred[t] += 1;
+                }
+            }
+        }
+        // which way is the arm: A one of x/y, J the other, A -> J
+        let arm = [(x, y, true), (y, x, false)].into_iter().find(|&(a, j, _)| {
+            a != p && j != p && npred[a] == 1 && blocks[a].phis.is_empty() && blocks[a].term == Some(TermDef::Br(j)) && !headers[a] && !headers[j]
+                && blocks[a].body.len() <= IF_CONVERT_MAX
+                && blocks[a].body.iter().all(|&i| speculatable(&insts[i as usize].op))
+        });
+        let Some((a, j, a_is_true)) = arm else { continue };
+        let jphis = blocks[j].phis.clone();
+        let mut sels = Vec::new();
+        let mut ok = true;
+        for &ph in &jphis {
+            let OpDef::Phi(xs) = &insts[ph as usize].op else {
+                ok = false;
+                break;
+            };
+            let va = xs.iter().find(|(_, f)| *f == a).map(|(v, _)| *v);
+            let vp = xs.iter().find(|(_, f)| *f == p).map(|(v, _)| *v);
+            let (Some(va), Some(vp)) = (va, vp) else {
+                ok = false;
+                break;
+            };
+            sels.push((ph, va, vp));
+        }
+        if !ok {
+            continue;
+        }
+        let body = std::mem::take(&mut blocks[a].body);
+        blocks[p].body.extend(body);
+        for (ph, va, vp) in sels {
+            let ty = insts[ph as usize].ty;
+            let v = if va == vp {
+                va
+            } else {
+                insts.push(InstDef { ty, op: if a_is_true { OpDef::Select(c, va, vp) } else { OpDef::Select(c, vp, va) } });
+                let id = insts.len() as u32 - 1;
+                blocks[p].body.push(id);
+                Val::Inst(id)
+            };
+            if let OpDef::Phi(xs) = &mut insts[ph as usize].op {
+                xs.retain(|(_, f)| *f != a && *f != p);
+                xs.push((v, p));
+            }
+        }
+        blocks[p].term = Some(TermDef::Br(j));
+        blocks[a].term = Some(TermDef::Ret);
+        done += 1;
+    }
+    if done > 0 {
+        let blocks = drop_unreachable(&mut insts, blocks);
+        br.replace_code(insts, blocks);
+    }
+    done
+}

@@ -137,6 +137,9 @@ impl EmitHook {
             if std::env::var_os("SHRINK_NO_FACTS").is_none() {
                 crate::shrink::branch_facts(br);
             }
+            if std::env::var_os("SHRINK_NO_IFCVT").is_none() && crate::shrink::if_convert(br) > 0 {
+                crate::shrink::cfg(br);
+            }
             if diff {
                 for (k, r) in seeds.clone().zip(&ref_runs) {
                     let c = br.record(k, 200_000, u64::MAX);
