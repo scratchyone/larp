@@ -48,7 +48,14 @@
 //!   ([`forced_address`]).
 //! - Records are in the order the calls returned, across all threads.
 
+pub mod bench;
 pub(crate) mod card;
+pub mod oracle;
+pub mod png;
+pub mod ranges;
+pub mod timing;
+
+pub use bench::{Bench, PlayOptions};
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -149,4 +156,13 @@ impl ObjectMap {
         let mut map = self.0.write().unwrap_or_else(|e| e.into_inner());
         map.remove(&run);
     }
+}
+
+/// Plays the capture in `dir` (`larp replay`): the creation stream, title
+/// memory and the card's state, then the window's frames as `opts` says,
+/// each between [`Bench::frame_begin`] and [`Bench::frame_end`], with the
+/// oracle written after each. HOME-3048 writes it; until then, an error.
+pub fn play(dir: &std::path::Path, opts: &PlayOptions) -> anyhow::Result<()> {
+    let _ = (dir, opts);
+    anyhow::bail!("replay::play: not written yet (HOME-3048)")
 }

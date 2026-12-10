@@ -192,6 +192,10 @@ pub(crate) extern "system" fn wait(
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let (mut tick, mut wait, interval) = next_tick(kind);
+    // While a capture plays nothing paces it: every event has happened.
+    if crate::replay::replaying() {
+        wait = Duration::ZERO;
+    }
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
     let _timed = crate::framewaits::call(if limit < interval {

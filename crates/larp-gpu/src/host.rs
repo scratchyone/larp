@@ -19894,8 +19894,11 @@ impl Host {
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
+            // While a capture plays the window stays hidden: no display mode.
             let display_mode = std::env::var("LARP_DISPLAY_MODE")
                 .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
+                .ok()
+                .filter(|_| !crate::replay::replaying())
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
@@ -21404,13 +21407,21 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        // While a capture plays (`larp replay`) the window is never shown:
+        // made hidden, off the screens, and nothing shows it later. The
+        // swap chain presents into it all the same.
+        let (style, ex, at) = if crate::replay::replaying() {
+            (WS_OVERLAPPEDWINDOW, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, -32000)
+        } else {
+            (WS_OVERLAPPEDWINDOW | WS_VISIBLE, WINDOW_EX_STYLE(0), CW_USEDEFAULT)
+        };
         CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            ex,
             CLASS,
             w!("larp"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            style,
+            at,
+            at,
             rect.right - rect.left,
             rect.bottom - rect.top,
             None,

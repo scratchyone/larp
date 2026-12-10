@@ -130,6 +130,10 @@ pub(crate) struct Stretch {
     pub(crate) calls: u32,
     pub(crate) start: u64,
     pub(crate) end: u64,
+    /// The title's phase the work was recorded under
+    /// (`crate::cardzones::title_records`): while a capture plays, its open
+    /// PIX events.
+    pub(crate) scope: Option<&'static str>,
 }
 
 impl Stretch {
@@ -791,6 +795,7 @@ mod tests {
             calls,
             start,
             end,
+            scope: None,
         }
     }
 
@@ -803,6 +808,7 @@ mod tests {
             calls,
             start,
             end,
+            scope: None,
         }
     }
 
@@ -815,6 +821,7 @@ mod tests {
             calls: 1,
             start,
             end,
+            scope: None,
         }
     }
 

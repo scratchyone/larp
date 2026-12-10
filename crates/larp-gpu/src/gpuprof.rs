@@ -531,27 +531,18 @@ fn turn(frame: u64) {
     }
     match state.phase {
         Phase::Idle if ARMED.swap(false, Relaxed) => {
-            let Some(pool) = make_pool() else {
+            if !start(&mut state, frame) {
                 return;
-            };
-            // SAFETY: the mapped read-back buffer; no list of a capture
-            // writes into it now.
-            unsafe { std::ptr::write_bytes(pool.at, 0, STAMPS as usize) };
-            GENERATION.fetch_add(1, Relaxed);
-            NEXT.store(0, Relaxed);
-            OPEN.store(0, Relaxed);
-            DROPPED.store(0, Relaxed);
-            state.runs.clear();
-            state.brackets.clear();
-            (state.phase, state.frame, state.presents) = (Phase::Recording, frame, 0);
-            ACTIVE.store(true, Relaxed);
-            RECORDING.store(true, Relaxed);
+            }
         }
         Phase::Idle => {}
         Phase::Recording => {
             RECORDING.store(false, Relaxed);
             state.phase = Phase::Settling;
         }
+        // While a capture plays, the player reads the frame's values
+        // ([`replay_frame_end`]).
+        Phase::Settling if crate::replay::replaying() => {}
         Phase::Settling => {
             state.presents += 1;
             let open = OPEN.load(Relaxed);
@@ -568,6 +559,67 @@ fn turn(frame: u64) {
     }
     if state.phase == Phase::Idle && state.toast.is_none() && !ARMED.load(Relaxed) {
         WAKE.store(false, Relaxed);
+    }
+}
+
+/// Starts a capture: the lists whose first mark comes from now on, to the
+/// next present. Whether it could (the heap was made).
+fn start(state: &mut State, frame: u64) -> bool {
+    let Some(pool) = make_pool() else {
+        return false;
+    };
+    // SAFETY: the mapped read-back buffer; no list of a capture
+    // writes into it now.
+    unsafe { std::ptr::write_bytes(pool.at, 0, STAMPS as usize) };
+    GENERATION.fetch_add(1, Relaxed);
+    NEXT.store(0, Relaxed);
+    OPEN.store(0, Relaxed);
+    DROPPED.store(0, Relaxed);
+    state.runs.clear();
+    state.brackets.clear();
+    (state.phase, state.frame, state.presents) = (Phase::Recording, frame, 0);
+    ACTIVE.store(true, Relaxed);
+    RECORDING.store(true, Relaxed);
+    true
+}
+
+/// While a capture plays (`larp replay`): captures the lists of the frame
+/// about to be played, to its present, as the key does. Whether a capture
+/// started (none is under way, and the heap was made).
+pub(crate) fn replay_frame_begin() -> bool {
+    let mut state = lock();
+    if state.phase != Phase::Idle || !start(&mut state, crate::frame::current()) {
+        return false;
+    }
+    WAKE.store(true, Relaxed);
+    true
+}
+
+/// While a capture plays: the values of the frame [`replay_frame_begin`]
+/// started, once every list of it has landed or `patience` has passed (the
+/// player has waited for the card first). A frame with no present yet is
+/// ended here.
+pub(crate) fn replay_frame_end(patience: Duration) -> Option<report::Capture> {
+    let since = Instant::now();
+    loop {
+        {
+            let mut state = lock();
+            if state.phase == Phase::Idle {
+                return None;
+            }
+            if state.phase == Phase::Recording {
+                RECORDING.store(false, Relaxed);
+                state.phase = Phase::Settling;
+            }
+            let open = OPEN.load(Relaxed);
+            if open == 0 || since.elapsed() >= patience {
+                ACTIVE.store(false, Relaxed);
+                state.phase = Phase::Idle;
+                WAKE.store(false, Relaxed);
+                return Some(finish(&mut state, open));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -593,6 +645,7 @@ fn finish(state: &mut State, open: u64) -> report::Capture {
                     calls: 1,
                     start: t[0],
                     end: t[1],
+                    scope: None,
                 }],
             }),
             None => state.unread.extend(b.lists),
