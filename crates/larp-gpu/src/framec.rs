@@ -237,11 +237,6 @@ impl<T> Hooked<T> {
         Hooked { raw, sched }
     }
 
-    /// The list without recording what is held: for state that is not work.
-    pub(crate) fn raw(&self) -> &T {
-        &self.raw
-    }
-
     pub(crate) fn sched(&self) -> Option<&Arc<Sched>> {
         self.sched.as_ref()
     }
