@@ -69,7 +69,11 @@ def check_one(rule, ty, denorm, nan, timeout_ms):
         cb, cp = ev.ev(c)
         cs.append(z3.And(cb == 1, z3.Not(cp)))
     pre = z3.And(*(cs + env.side)) if (cs or env.side) else z3.BoolVal(True)
-    s = z3.SolverFor("QF_BVFP") if True else z3.Solver()
+    def has_float(n):
+        return is_float(n.ty) or any(has_float(a) for a in n.args)
+    flt = any(has_float(x) for x in [lhs, rhs] + conds)
+    mk = (lambda: z3.SolverFor("QF_BVFP")) if flt else (lambda: z3.SolverFor("QF_BV"))
+    s = mk()
     s.set("timeout", timeout_ms)
     s.add(pre, z3.Not(lp), z3.Or(rp, lb != rb))
     smt = s.to_smt2()
@@ -82,7 +86,7 @@ def check_one(rule, ty, denorm, nan, timeout_ms):
     if r == z3.unsat:
         out["result"] = "unsat"
         # side info: is the precondition satisfiable, can lhs be poison?
-        s2 = z3.SolverFor("QF_BVFP")
+        s2 = mk()
         s2.set("timeout", timeout_ms)
         s2.add(pre)
         v = s2.check()
@@ -110,7 +114,7 @@ def check_one(rule, ty, denorm, nan, timeout_ms):
 
 
 def prove_rule(rule, envs, timeout_ms):
-    res = {"id": rule.get("id"), "lhs": rule["lhs"], "rhs": rule["rhs"],
+    res = {"id": rule.get("id"), "num": rule.get("num"), "tier": rule.get("tier"), "lhs": rule["lhs"], "rhs": rule["rhs"],
            "cond": rule.get("cond", []), "ty": rule.get("ty"), "checks": []}
     try:
         for ty in rule_types(rule):

@@ -8,7 +8,7 @@ import json
 import re
 
 INT_TYS = {"i1": 1, "i8": 8, "i16": 16, "i32": 32, "i64": 64}
-FLOAT_TYS = {"f16": (5, 11), "f32": (8, 24)}
+FLOAT_TYS = {"f16": (5, 11), "f32": (8, 24), "f64": (11, 53)}
 ALL_TYS = list(INT_TYS) + list(FLOAT_TYS)
 
 
@@ -76,7 +76,7 @@ UF_OPS = {"fdiv", "frem", "dx.fmad", "dx.sqrt", "dx.rsqrt", "dx.exp", "dx.log", 
           "dx.cos", "dx.tan", "dx.frc", "dx.dot2", "dx.dot3", "dx.dot4",
           "legacyF16ToF32", "legacyF32ToF16"}
 
-FACTS = {"const": 1, "nonzero": 1, "finite": 1, "notnan": 1, "not_negzero": 1,
+FACTS = {"type": 2, "same_type": 2, "distinct_consts": 2, "nodenorm": 1, "const": 1, "nonzero": 1, "finite": 1, "notnan": 1, "not_negzero": 1,
          "nonneg": 1, "range": 3, "srange": 3, "knownbits": 3, "notdenorm": 1,
          "notinf": 1}
 
@@ -115,6 +115,23 @@ def parse(s):
     return r
 
 
+def parse_many(s):
+    """A condition string may hold several s-expressions."""
+    out, depth, start = [], 0, None
+    for i, ch in enumerate(s):
+        if ch == "(":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                out.append(parse(s[start:i + 1]))
+    if depth != 0 or not out:
+        raise RuleError("bad condition %r" % s)
+    return out
+
+
 def unparse(t):
     if isinstance(t, tuple):
         return "(" + " ".join(unparse(x) for x in t) + ")"
@@ -127,7 +144,7 @@ def is_var(t):
 
 FLOAT_LIT = re.compile(r"^[+-]?(\d+\.\d*(e[+-]?\d+)?|\d+e[+-]?\d+|inf|nan)$", re.I)
 INT_LIT = re.compile(r"^-?(0x[0-9a-fA-F]+|\d+)$")
-BITS_LIT = re.compile(r"^#x[0-9a-fA-F]+$|^#b[01]+$")
+BITS_LIT = re.compile(r"^#x[0-9a-fA-F]+$|^#b[01]+$|^#[0-9a-fA-F]+:[a-z0-9]+$")
 
 
 def lit_kind(t):
@@ -252,10 +269,27 @@ def infer(terms, var_tys):
             v = ti.fresh("I" if k == "B" else k)
             if k == "B":
                 ti.fix(v, "i1")
+            if t.startswith("#") and ":" in t:
+                hx, lty = t[1:].split(":")
+                ti.fix(v, lty)
+                t = "#x" + hx
             n = Node(lit=t, tv=v)
         else:
-            op, suf = split_op(t[0])
+            head = t[0]
+            rty = None
+            if ":" in head:
+                head, rty = head.split(":", 1)
+            op, suf = split_op(head)
+            suf = suf or (rty if op in CONV else None)
             args = t[1:]
+            n = walk_app(t, op, suf, args)
+            if rty is not None:
+                ti.fix(n.tv, rty)
+        allnodes.append(n)
+        return n
+
+    def walk_app(t, op, suf, args):
+        if True:
             if op in CONV:
                 sk, dk = CONV[op]
                 if len(args) != 1:
@@ -266,7 +300,7 @@ def infer(terms, var_tys):
                 res = ti.fresh(dk)
                 if suf:
                     ti.fix(res, suf)
-                n = Node(op=op, args=[a], tv=res, src=t)
+                return Node(op=op, args=[a], tv=res, src=t)
             elif op in SIG:
                 sig, rs = SIG[op]
                 if len(args) != len(sig):
@@ -287,16 +321,24 @@ def infer(terms, var_tys):
                     an = walk(a)
                     ti.unify(an.tv, slot(k))
                     ans.append(an)
-                n = Node(op=op, args=ans, tv=slot(rs), src=t)
+                return Node(op=op, args=ans, tv=slot(rs), src=t)
             else:
                 raise RuleError("unknown op %r" % t[0])
-        allnodes.append(n)
-        return n
 
     def walk_fact(t):
         name = t[0]
         if FACTS[name] != len(t) - 1:
             raise RuleError("fact %s takes %d args" % (name, FACTS[name]))
+        if name == "nodenorm":
+            name = "notdenorm"
+        if name == "type":
+            x = walk(t[1])
+            ti.fix(x.tv, t[2])
+            n = Node(op="fact.const", args=[x], tv=ti.concrete("i1"), src=t)
+            allnodes.append(n)
+            return n
+        if name == "same_type":
+            name = "const"
         x = walk(t[1])
         rest = []
         for a in t[2:]:
@@ -335,7 +377,9 @@ def typed_rule(rule, ty):
     """Parse + infer one rule at root type ty. Returns (vars, lhs, rhs, conds)."""
     lhs = parse(rule["lhs"])
     rhs = parse(rule["rhs"])
-    conds = [parse(c) for c in rule.get("cond", [])]
+    conds = []
+    for c in rule.get("cond", []):
+        conds += parse_many(c)
     terms = [(lhs, ty), (rhs, ty)] + [(c, None) for c in conds]
     vt, roots = infer(terms, rule.get("vars", {}))
     for c in roots[2:]:

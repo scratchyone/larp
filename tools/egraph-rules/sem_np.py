@@ -33,7 +33,7 @@ class NpEnv:
     def __init__(self, denorm="preserve", nan="one", nan32=0x7FFFFFFF, nan16=0x7FFF,
                  sat_negzero=False, seed=0):
         self.denorm, self.nan = denorm, nan
-        self.nanc = {"f32": nan32, "f16": nan16}
+        self.nanc = {"f32": nan32, "f16": nan16, "f64": 0x7FF8000000000001 if nan32 & 1 else 0x7FFFFFFFFFFFFFFF}
         self.sat_negzero = sat_negzero
         self.seed = seed
 
@@ -93,12 +93,16 @@ def flush(ty, x, on):
 
 
 def to_f(ty, x):
+    if ty == "f64":
+        return x.astype(U64).view(np.float64)
     if ty == "f32":
         return x.astype(np.uint32).view(np.float32)
     return x.astype(np.uint16).view(np.float16)
 
 
 def from_f(ty, f):
+    if ty == "f64":
+        return f.astype(np.float64).view(U64)
     if ty == "f32":
         return f.astype(np.float32).view(np.uint32).astype(U64)
     return f.astype(np.float16).view(np.uint16).astype(U64)
@@ -336,7 +340,7 @@ class NpEval:
             src = n.args[0].ty
             x = flush(src, b[0], env.ftz)
             with np.errstate(all="ignore"):
-                r = from_f(ty, to_f(src, x).astype(np.float32 if ty == "f32" else np.float16))
+                r = from_f(ty, to_f(src, x).astype({"f32": np.float32, "f16": np.float16, "f64": np.float64}[ty]))
             r = np.where(is_nan(ty, r), self.nan_result(op, ty, [b[0]]), r)
             return flush(ty, r, env.ftz), None
         raise RuleError("no concrete semantics for %s" % op)
@@ -346,6 +350,8 @@ class NpEval:
         x = b[0]
         if name == "const":
             return np.ones(self.n, U64)
+        if name == "distinct_consts":
+            return (x != b[1]).astype(U64)
         fl = is_float(ty)
         if name == "nonzero":
             if fl:
@@ -391,6 +397,8 @@ class NpEval:
 
 def exact_int_to_float(f64, ty):
     """f64 holds the exact integer (|v| < 2^53); round once to ty (RNE)."""
+    if ty == "f64":
+        return np.asarray(f64, dtype=np.float64).view(U64)
     if ty == "f32":
         return np.asarray(f64, dtype=np.float64).astype(np.float32).view(np.uint32).astype(U64)
     return np.asarray(f64, dtype=np.float64).astype(np.float16).view(np.uint16).astype(U64)

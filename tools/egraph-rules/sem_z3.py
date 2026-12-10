@@ -119,7 +119,7 @@ def lit_bits(lit, ty):
     k = lit_kind(lit)
     if lit in ("true", "false"):
         return 1 if lit == "true" else 0
-    if lit.startswith("#x"):
+    if lit.startswith("#x") or lit.startswith("#X"):
         return int(lit[2:], 16) & ((1 << w) - 1)
     if lit.startswith("#b"):
         return int(lit[2:], 2) & ((1 << w) - 1)
@@ -127,13 +127,16 @@ def lit_bits(lit, ty):
         if not is_float(ty):
             raise RuleError("float literal %s in %s context" % (lit, ty))
         low = lit.lower()
+        qn = {"f32": 0x7FC00000, "f16": 0x7E00, "f64": 0x7FF8000000000000}[ty]
         if low in ("nan", "+nan"):
-            return 0x7FC00000 if ty == "f32" else 0x7E00
+            return qn
         if low == "-nan":
-            return 0xFFC00000 if ty == "f32" else 0xFE00
+            return qn | (1 << (width(ty) - 1))
         v = float(lit)
         if ty == "f32":
             return struct.unpack("<I", struct.pack("<f", v))[0]
+        if ty == "f64":
+            return struct.unpack("<Q", struct.pack("<d", v))[0]
         return int(np.array([v], dtype=np.float16).view(np.uint16)[0])
     if k == "I":
         v = int(lit, 0) if not lit.startswith("-") else -int(lit[1:], 0)
@@ -378,6 +381,8 @@ class Eval:
         T = lambda c: z3.If(c, z3.BitVecVal(1, 1), z3.BitVecVal(0, 1))
         if name == "const":
             return z3.BitVecVal(1, 1)
+        if name == "distinct_consts":
+            return T(x != b[1])
         fl = is_float(ty)
         if name == "nonzero":
             if fl:  # cannot compare equal to 0.0 under any denormal mode
