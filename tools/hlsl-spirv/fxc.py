@@ -20,7 +20,9 @@ Bindless (larp-rhi's layout today, HOME-3077's dxbc2spv), when it fits:
   s_k          -> set 3 [k]     cb0 space 0               -> push data at 0
 Local (PipelineLayout::Local + push_descriptors, dxbc2spv_local) otherwise:
 a second constant buffer, b0 over PUSH_BYTES (248), a t and a u buffer at
-the same k, or typed buffer views. A register space other than 0 is refused.
+the same k, or typed buffer SRVs. A register space other than 0 is refused.
+P8b's passes (ROOT_SIZES) keep HOME-3077's root-signature sizes. Needs the
+tools with vkd3d-srv-ssbo.patch v2 (typed buffer UAVs as storage buffers).
 
 Usage: fxc.py --tools DIR --local-tool PATH --emit OUTDIR [--only S] [-j N]
        fxc.py --check OUTDIR     (sources unchanged since the emit; no tools needed)
@@ -64,6 +66,17 @@ def ranges(asm):
     return out
 
 
+# Passes P8b (HOME-3077, crates/larp-present/shaders/gen.sh) binds with the sizes of
+# their D3D12 root signatures, not of what each pass declares: the same numbers here,
+# so their binaries come out byte-identical. (srvs, uavs, samplers, push bytes)
+ROOT_SIZES = {
+    "planes.vs": (0, 0, 0, 96), "planes.ps": (2, 0, 1, 96), "uicolour.source": (3, 1, 0, 16),
+    "overlay.vs": (2, 0, 0, 48), "overlay.ps": (2, 0, 0, 48),
+    "sharpen.nis.hdr0": (1, 1, 1, 112), "sharpen.nis.hdr1": (1, 1, 1, 112),
+    **{f"mvfg.pass{k}": (6, 10, 1, 64) for k in range(8)},
+}
+
+
 def plan(decls):
     """How a pass binds on Vulkan: ("bindless", args) when larp-rhi's Bindless
     layout takes it (HOME-3077's dxbc2spv), else ("local", args) for
@@ -73,7 +86,7 @@ def plan(decls):
     cbs = [d for d in decls if d[1] == "CB"]
     push = next((d[4] * 16 for d in cbs if d[2] == 0), 0)
     buffer = lambda d: "raw" in d[0] or "structured" in d[0] or d[0].endswith("buffer")  # noqa: E731
-    typed_buffer = [d for d in decls if d[0] in ("resource_buffer", "uav_typed_buffer")]
+    typed_buffer = [d for d in decls if d[0] == "resource_buffer"]
     tb = {r for d in decls if d[1] == "T" and buffer(d) for r in range(d[2], d[3] + 1)}
     ub = {r for d in decls if d[1] == "U" and buffer(d) for r in range(d[2], d[3] + 1)}
     why_local = []
@@ -84,7 +97,7 @@ def plan(decls):
     if tb & ub:
         why_local.append(f"t and u buffers share k {sorted(tb & ub)}")
     if typed_buffer:
-        why_local.append("typed buffer views (texel buffers)")
+        why_local.append("typed buffer SRVs (texel buffers)")
     if not why_local:
         n = lambda cls: max((d[3] + 1 for d in decls if d[1] == cls), default=0)  # noqa: E731
         return "bindless", [n("T"), n("U"), n("S"), push]
@@ -107,7 +120,7 @@ def one(p, a, work):
         rec["status"] = f"fxc failed ({r.returncode}): {r.stderr.strip()[-300:]}"
         return rec
     asm = (d / "out.asm").read_text(errors="replace")
-    kind, args = plan(ranges(asm))
+    kind, args = ("bindless", list(ROOT_SIZES[p["id"]])) if p["id"] in ROOT_SIZES else plan(ranges(asm))
     rec["layout"] = kind
     if kind == "refused":
         rec["status"] = "not translated: " + "; ".join(args)
@@ -118,9 +131,6 @@ def one(p, a, work):
     else:
         rec.update(push=args["push"], ranges=args["ranges"], local_because=args["why"])
         cmd = [a.local_tool, str(d / "out.dxbc"), str(d / "raw.spv"), str(args["push"])] + args["ranges"]
-        if "dcl_uav_typed_buffer" in asm:
-            env = dict(env, DXBC2SPV_TEXEL_UAV="1")
-            rec["uav_buffers"] = "texel"
     r = run(cmd, env=env)
     if r.returncode:
         rec["status"] = f"vkd3d-shader failed: {r.stderr.strip()[-300:]}"
