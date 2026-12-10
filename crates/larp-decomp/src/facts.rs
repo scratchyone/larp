@@ -35,11 +35,14 @@ pub struct FFact {
     pub hi: f64,
     pub nzero: bool,
     pub pzero: bool,
+    /// Every nonzero, non-NaN value has magnitude at least this (0: no bound; +Inf: no
+    /// nonzero value). Lets integer-valued and constant-derived values rule out denormals.
+    pub mag: f64,
 }
 
 impl FFact {
-    pub const TOP: FFact = FFact { nan: true, lo: f64::NEG_INFINITY, hi: f64::INFINITY, nzero: true, pzero: true };
-    pub const BOTTOM: FFact = FFact { nan: false, lo: f64::INFINITY, hi: f64::NEG_INFINITY, nzero: false, pzero: false };
+    pub const TOP: FFact = FFact { nan: true, lo: f64::NEG_INFINITY, hi: f64::INFINITY, nzero: true, pzero: true, mag: 0.0 };
+    pub const BOTTOM: FFact = FFact { nan: false, lo: f64::INFINITY, hi: f64::NEG_INFINITY, nzero: false, pzero: false, mag: f64::INFINITY };
 
     pub fn konst(bits: u32) -> FFact {
         let f = f32::from_bits(bits);
@@ -47,11 +50,11 @@ impl FFact {
             return FFact { nan: true, ..FFact::BOTTOM };
         }
         let v = f64::from(f);
-        FFact { nan: false, lo: v, hi: v, nzero: bits == 0x8000_0000, pzero: bits == 0 }
+        FFact { nan: false, lo: v, hi: v, nzero: bits == 0x8000_0000, pzero: bits == 0, mag: if v == 0.0 { f64::INFINITY } else { v.abs() } }
     }
 
     pub fn range(lo: f64, hi: f64) -> FFact {
-        FFact { nan: false, lo, hi, nzero: false, pzero: lo <= 0.0 && hi >= 0.0 }
+        FFact { nan: false, lo, hi, nzero: false, pzero: lo <= 0.0 && hi >= 0.0, mag: 0.0 }
     }
 
     pub fn numeric(&self) -> bool {
@@ -74,10 +77,10 @@ impl FFact {
 
     /// A nonzero denormal possible (negative / positive).
     pub fn neg_denorm(&self) -> bool {
-        self.numeric() && self.lo < 0.0 && self.hi > -MINP
+        self.numeric() && self.lo < 0.0 && self.hi > -MINP && self.mag < MINP
     }
     pub fn pos_denorm(&self) -> bool {
-        self.numeric() && self.hi > 0.0 && self.lo < MINP
+        self.numeric() && self.hi > 0.0 && self.lo < MINP && self.mag < MINP
     }
 
     /// The value may compare equal to 0.0 under some denorm mode (±0 or a denormal).
@@ -108,6 +111,7 @@ impl FFact {
             hi: self.hi.max(o.hi),
             nzero: self.nzero || o.nzero,
             pzero: self.pzero || o.pzero,
+            mag: self.mag.min(o.mag),
         }
     }
 
@@ -115,6 +119,7 @@ impl FFact {
         (!self.nan || o.nan)
             && (!self.nzero || o.nzero)
             && (!self.pzero || o.pzero)
+            && self.mag >= o.mag
             && (!self.numeric() || (o.lo <= self.lo && self.hi <= o.hi))
     }
 
@@ -126,6 +131,7 @@ impl FFact {
         FFact {
             lo: if j.lo < self.lo { f64::NEG_INFINITY } else { j.lo },
             hi: if j.hi > self.hi { f64::INFINITY } else { j.hi },
+            mag: if j.mag < self.mag { 0.0 } else { j.mag },
             ..j
         }
     }
@@ -361,7 +367,7 @@ fn shape(nan: bool, lo: f64, hi: f64, zpos: bool, zneg: bool) -> FFact {
         l = l.min(0.0);
         h = h.max(0.0);
     }
-    FFact { nan, lo: l, hi: h, nzero: band && zneg, pzero: band && zpos }
+    FFact { nan, lo: l, hi: h, nzero: band && zneg, pzero: band && zpos, mag: 0.0 }
 }
 
 /// Relative slack for approximate ops (`rcp`, `rsq`, `exp2`, `log2`, `sin`, `cos`):
@@ -378,8 +384,23 @@ fn emul(x: f64, y: f64) -> f64 {
     if x == 0.0 || y == 0.0 { 0.0 } else { x * y }
 }
 
+/// The value as an op may see it on a flushing target: a denormal may read as a zero of its
+/// sign. Applied to the inputs and results of every arithmetic transfer, so the facts hold
+/// whether or not the target flushes.
+pub fn flush(mut a: FFact) -> FFact {
+    if a.neg_denorm() {
+        a.nzero = true;
+        a.hi = a.hi.max(0.0);
+    }
+    if a.pos_denorm() {
+        a.pzero = true;
+        a.lo = a.lo.min(0.0);
+    }
+    a
+}
+
 pub fn fneg(a: FFact) -> FFact {
-    FFact { nan: a.nan, lo: -a.hi, hi: -a.lo, nzero: a.pzero, pzero: a.nzero }
+    FFact { nan: a.nan, lo: -a.hi, hi: -a.lo, nzero: a.pzero, pzero: a.nzero, mag: a.mag }
 }
 
 pub fn fabs(a: FFact) -> FFact {
@@ -393,7 +414,7 @@ pub fn fabs(a: FFact) -> FFact {
     } else {
         (0.0, a.hi.max(-a.lo))
     };
-    FFact { nan: a.nan, lo, hi, nzero: false, pzero: a.pzero || a.nzero }
+    FFact { nan: a.nan, lo, hi, nzero: false, pzero: a.pzero || a.nzero, mag: a.mag }
 }
 
 pub fn fmul(a: FFact, b: FFact) -> FFact {
@@ -404,9 +425,13 @@ pub fn fmul(a: FFact, b: FFact) -> FFact {
     let p = [emul(a.lo, b.lo), emul(a.lo, b.hi), emul(a.hi, b.lo), emul(a.hi, b.hi)];
     let lo = p.iter().cloned().fold(f64::INFINITY, f64::min);
     let hi = p.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let zpos = (a.sign_pos() && b.sign_pos()) || (a.sign_neg() && b.sign_neg());
-    let zneg = (a.sign_pos() && b.sign_neg()) || (a.sign_neg() && b.sign_pos());
-    shape(nan, lo, hi, zpos, zneg)
+    let mag = a.mag * b.mag;
+    // a zero result: a zero operand, or underflow (or a flush) below the smallest normal
+    let zero = a.nzero || a.pzero || b.nzero || b.pzero || mag < 2.0 * MINP;
+    let zpos = zero && ((a.sign_pos() && b.sign_pos()) || (a.sign_neg() && b.sign_neg()));
+    let zneg = zero && ((a.sign_pos() && b.sign_neg()) || (a.sign_neg() && b.sign_pos()));
+    let r = shape(nan, lo, hi, zpos, zneg);
+    FFact { mag: if mag.is_finite() { (mag * (1.0 - 1.0 / 4_194_304.0) - f64::from(f32::from_bits(1))).max(0.0) } else { mag }, ..r }
 }
 
 pub fn fadd(a: FFact, b: FFact) -> FFact {
@@ -420,6 +445,13 @@ pub fn fadd(a: FFact, b: FFact) -> FFact {
     let hi = a.hi + b.hi;
     let lo = if lo.is_nan() { f64::NEG_INFINITY } else { lo };
     let hi = if hi.is_nan() { f64::INFINITY } else { hi };
+    // Same-sign operands: no cancellation, the sum's magnitude is at least each one's.
+    let same = (!a.sign_neg() && !b.sign_neg()) || (!a.sign_pos() && !b.sign_pos());
+    let mag = if same { a.mag.min(b.mag) } else { 0.0 };
+    if same && mag >= MINP {
+        let r = shape(nan, lo, hi, (a.nzero || a.pzero) && (b.nzero || b.pzero), a.nzero && b.nzero);
+        return FFact { mag, ..r };
+    }
     // −0 only from (−0) + (−0) exactly, or a negative tiny sum flushed to −0.
     let zneg = (a.sign_neg() && b.sign_neg()) || lo < 0.0;
     shape(nan, lo, hi, true, zneg)
@@ -432,7 +464,7 @@ pub fn fmaxmin(max: bool, a: FFact, b: FFact) -> FFact {
     let mut r = FFact { nan, ..FFact::BOTTOM };
     if a.numeric() && b.numeric() {
         let (lo, hi) = if max { (a.lo.max(b.lo), a.hi.max(b.hi)) } else { (a.lo.min(b.lo), a.hi.min(b.hi)) };
-        r = r.join(&FFact { nan: false, lo, hi, nzero: false, pzero: false });
+        r = r.join(&FFact { nan: false, lo, hi, nzero: false, pzero: false, mag: 0.0 });
     }
     if a.nan {
         r = r.join(&FFact { nan: false, ..b });
@@ -443,6 +475,7 @@ pub fn fmaxmin(max: bool, a: FFact, b: FFact) -> FFact {
     let has0 = r.numeric() && r.lo <= 0.0 && r.hi >= 0.0;
     r.nzero = has0 && (a.nzero || b.nzero);
     r.pzero = has0 && (a.pzero || b.pzero);
+    r.mag = a.mag.min(b.mag);
     r
 }
 
@@ -450,7 +483,7 @@ pub fn fmaxmin(max: bool, a: FFact, b: FFact) -> FFact {
 pub fn fclamp(a: FFact) -> FFact {
     let mut r = FFact { nan: false, ..FFact::BOTTOM };
     if a.numeric() {
-        r = FFact { nan: false, lo: a.lo.clamp(0.0, 1.0), hi: a.hi.clamp(0.0, 1.0), nzero: a.nzero, pzero: a.pzero || a.lo < 0.0 };
+        r = FFact { nan: false, lo: a.lo.clamp(0.0, 1.0), hi: a.hi.clamp(0.0, 1.0), nzero: a.nzero, pzero: a.pzero || a.lo < 0.0, mag: 0.0 };
         if r.lo == 0.0 && (a.lo < MINP) {
             r.pzero = true;
         }
@@ -458,6 +491,7 @@ pub fn fclamp(a: FFact) -> FFact {
     if a.nan {
         r = r.join(&FFact::konst(0));
     }
+    r.mag = a.mag.min(1.0);
     r
 }
 
@@ -472,7 +506,7 @@ pub fn ffloor_like(a: FFact) -> FFact {
     let lo = a.lo.floor();
     let hi = a.hi.ceil();
     let has0 = lo <= 0.0 && hi >= 0.0;
-    FFact { nan: a.nan, lo, hi, nzero: has0 && a.sign_neg(), pzero: has0 && (a.sign_pos() || a.lo < 0.0) }
+    FFact { nan: a.nan, lo, hi, nzero: has0 && a.sign_neg(), pzero: has0 && (a.sign_pos() || a.lo < 0.0), mag: 1.0 }
 }
 
 pub fn frcp(a: FFact) -> FFact {
@@ -508,7 +542,7 @@ pub fn fsqrt(a: FFact, rsq: bool) -> FFact {
         let hi = if p < 2.0 * MINP { f64::INFINITY } else { 1.0 / p.sqrt() };
         r = r.join(&approx(false, lo, hi, q == f64::INFINITY, false));
         if a.zeroish_neg() {
-            r = r.join(&FFact { nan: false, lo: f64::NEG_INFINITY, hi: f64::NEG_INFINITY, nzero: false, pzero: false });
+            r = r.join(&FFact { nan: false, lo: f64::NEG_INFINITY, hi: f64::NEG_INFINITY, nzero: false, pzero: false, mag: 0.0 });
         }
     } else {
         r = r.join(&approx(false, p.sqrt(), q.sqrt(), true, a.zeroish_neg()));
@@ -536,11 +570,11 @@ pub fn flog2(a: FFact) -> FFact {
 }
 
 pub fn fsincos(a: FFact) -> FFact {
-    FFact { nan: a.nan || a.inf(), lo: -1.0, hi: 1.0, nzero: true, pzero: true }
+    FFact { nan: a.nan || a.inf(), lo: -1.0, hi: 1.0, nzero: true, pzero: true, mag: 0.0 }
 }
 
 pub fn ffrac(a: FFact) -> FFact {
-    FFact { nan: a.nan || a.inf(), lo: 0.0, hi: 1.0, nzero: a.sign_neg(), pzero: true }
+    FFact { nan: a.nan || a.inf(), lo: 0.0, hi: 1.0, nzero: a.sign_neg(), pzero: true, mag: 0.0 }
 }
 
 /// Unsigned / signed int → f32 (round to nearest).
@@ -560,7 +594,7 @@ pub fn itof(a: IFact, signed: bool) -> FFact {
         (f64::from(a.lo), f64::from(a.hi))
     };
     let r = shape(false, lo, hi, true, false);
-    FFact { pzero: lo <= 0.0 && hi >= 0.0, nzero: false, ..r }
+    FFact { pzero: lo <= 0.0 && hi >= 0.0, nzero: false, mag: 1.0, ..r }
 }
 
 /// The f32 values whose bits the int fact allows.
@@ -584,7 +618,7 @@ pub fn bits_to_f(a: IFact) -> FFact {
         let (l, h) = if sign0 { (a.lo, a.hi.min(0x7F80_0000)) } else { (0, 0x7F80_0000) };
         let lo = f64::from(f32::from_bits(l.min(0x7F80_0000)));
         let hi = f64::from(f32::from_bits(h)).min(mag_hi);
-        let mut p = FFact { nan: false, lo, hi, nzero: false, pzero: l == 0 && !exp_not_zero };
+        let mut p = FFact { nan: false, lo, hi, nzero: false, pzero: l == 0 && !exp_not_zero, mag: if exp_not_zero { MINP } else { 0.0 } };
         if exp_not_zero {
             p.lo = p.lo.max(MINP);
         }
@@ -592,7 +626,7 @@ pub fn bits_to_f(a: IFact) -> FFact {
     }
     if !sign0 {
         let lo = if exp_not_all_ones { -FMAX } else { f64::NEG_INFINITY };
-        let mut n = FFact { nan: false, lo, hi: 0.0, nzero: !exp_not_zero, pzero: false };
+        let mut n = FFact { nan: false, lo, hi: 0.0, nzero: !exp_not_zero, pzero: false, mag: if exp_not_zero { MINP } else { 0.0 } };
         if exp_not_zero {
             n.hi = -MINP;
         }
@@ -674,6 +708,7 @@ pub fn transfer(dag: &ExprDag, n: NodeId, f: &dyn Fn(NodeId) -> Fact) -> Fact {
     let node = dag.node(n);
     let ty = node.ty;
     let a = |k: usize| f(node.args[k]);
+    let af = |k: usize| Fact::F(flush(f(node.args[k]).f()));
     let kint = |k: usize| a(k).i().known();
     let op = match &node.op {
         NodeOp::Input(_) => return Fact::top(ty),
@@ -690,35 +725,35 @@ pub fn transfer(dag: &ExprDag, n: NodeId, f: &dyn Fn(NodeId) -> Fact) -> Fact {
         (Op::Const(v), Scalar::F32) if v.len() == 1 => Fact::F(FFact::konst(v[0] as u32)),
         (Op::Const(v), Scalar::I32) if v.len() == 1 => Fact::I(IFact::konst(v[0] as u32)),
         (Op::Const(v), Scalar::I1) if v.len() == 1 => Fact::B(BFact { can_true: v[0] & 1 != 0, can_false: v[0] & 1 == 0 }),
-        (Op::FAdd, Scalar::F32) => Fact::F(fadd(a(0).f(), a(1).f())),
-        (Op::FSub, Scalar::F32) => Fact::F(fadd(a(0).f(), fneg(a(1).f()))),
-        (Op::FMul, Scalar::F32) => Fact::F(fmul(a(0).f(), a(1).f())),
+        (Op::FAdd, Scalar::F32) => Fact::F(fadd(af(0).f(), af(1).f())),
+        (Op::FSub, Scalar::F32) => Fact::F(fadd(af(0).f(), fneg(af(1).f()))),
+        (Op::FMul, Scalar::F32) => Fact::F(fmul(af(0).f(), af(1).f())),
         (Op::FMad | Op::Fma, Scalar::F32) => {
             // fused or not: the product's hull is within the rounded product's ± 1 ulp
-            let m = fmul(a(0).f(), a(1).f());
+            let m = fmul(af(0).f(), af(1).f());
             let m = FFact { lo: down(m.lo), hi: up(m.hi), ..m };
-            Fact::F(fadd(m, a(2).f()))
+            Fact::F(fadd(m, af(2).f()))
         }
-        (Op::MulLegacy, Scalar::F32) => Fact::F(legacy_mul(a(0).f(), a(1).f())),
+        (Op::MulLegacy, Scalar::F32) => Fact::F(legacy_mul(af(0).f(), af(1).f())),
         (Op::MadLegacy { .. }, Scalar::F32) => {
-            let m = legacy_mul(a(0).f(), a(1).f());
+            let m = legacy_mul(af(0).f(), af(1).f());
             let m = FFact { lo: down(m.lo), hi: up(m.hi), ..m };
-            Fact::F(fadd(m, a(2).f()))
+            Fact::F(fadd(m, af(2).f()))
         }
-        (Op::FNeg, Scalar::F32) => Fact::F(fneg(a(0).f())),
-        (Op::FAbs, Scalar::F32) => Fact::F(fabs(a(0).f())),
-        (Op::Clamp, Scalar::F32) => Fact::F(fclamp(a(0).f())),
-        (Op::FMax { .. }, Scalar::F32) => Fact::F(fmaxmin(true, a(0).f(), a(1).f())),
-        (Op::FMin { .. }, Scalar::F32) => Fact::F(fmaxmin(false, a(0).f(), a(1).f())),
-        (Op::FMed3 { .. }, Scalar::F32) => Fact::F(fmed3(a(0).f(), a(1).f(), a(2).f())),
-        (Op::FRound(_), Scalar::F32) => Fact::F(ffloor_like(a(0).f())),
-        (Op::Rcp, Scalar::F32) => Fact::F(frcp(a(0).f())),
-        (Op::Rsq, Scalar::F32) => Fact::F(fsqrt(a(0).f(), true)),
-        (Op::Sqrt, Scalar::F32) => Fact::F(fsqrt(a(0).f(), false)),
-        (Op::Exp2, Scalar::F32) => Fact::F(fexp2(a(0).f())),
-        (Op::Log2, Scalar::F32) => Fact::F(flog2(a(0).f())),
-        (Op::Sin | Op::Cos, Scalar::F32) => Fact::F(fsincos(a(0).f())),
-        (Op::Frac, Scalar::F32) => Fact::F(ffrac(a(0).f())),
+        (Op::FNeg, Scalar::F32) => Fact::F(fneg(af(0).f())),
+        (Op::FAbs, Scalar::F32) => Fact::F(fabs(af(0).f())),
+        (Op::Clamp, Scalar::F32) => Fact::F(fclamp(af(0).f())),
+        (Op::FMax { .. }, Scalar::F32) => Fact::F(fmaxmin(true, af(0).f(), af(1).f())),
+        (Op::FMin { .. }, Scalar::F32) => Fact::F(fmaxmin(false, af(0).f(), af(1).f())),
+        (Op::FMed3 { .. }, Scalar::F32) => Fact::F(fmed3(af(0).f(), af(1).f(), af(2).f())),
+        (Op::FRound(_), Scalar::F32) => Fact::F(ffloor_like(af(0).f())),
+        (Op::Rcp, Scalar::F32) => Fact::F(frcp(af(0).f())),
+        (Op::Rsq, Scalar::F32) => Fact::F(fsqrt(af(0).f(), true)),
+        (Op::Sqrt, Scalar::F32) => Fact::F(fsqrt(af(0).f(), false)),
+        (Op::Exp2, Scalar::F32) => Fact::F(fexp2(af(0).f())),
+        (Op::Log2, Scalar::F32) => Fact::F(flog2(af(0).f())),
+        (Op::Sin | Op::Cos, Scalar::F32) => Fact::F(fsincos(af(0).f())),
+        (Op::Frac, Scalar::F32) => Fact::F(ffrac(af(0).f())),
         (Op::IToF { signed }, Scalar::F32) if dag.node(node.args[0]).ty == Scalar::I32 => Fact::F(itof(a(0).i(), *signed)),
         (Op::Bitcast, Scalar::F32) if dag.node(node.args[0]).ty == Scalar::I32 => Fact::F(bits_to_f(a(0).i())),
         (Op::Bitcast, Scalar::I32) if dag.node(node.args[0]).ty == Scalar::F32 => Fact::I(f_to_bits(a(0).f())),
@@ -783,17 +818,21 @@ pub fn transfer(dag: &ExprDag, n: NodeId, f: &dyn Fn(NodeId) -> Fact) -> Fact {
         (Op::BitCount, Scalar::I32) => Fact::I(IFact::range(0, 32)),
         (Op::ReadFirstLane, _) => a(0),
         (Op::FToI { signed: false }, Scalar::I32) => {
-            let x = a(0).f();
+            let x = af(0).f();
             if x.finite() && x.numeric() {
                 Fact::I(IFact::range(x.lo.max(0.0) as u32, x.hi.max(0.0).min(4294967295.0).ceil() as u32))
             } else {
                 Fact::I(IFact::TOP)
             }
         }
-        (Op::FCmp(cc), Scalar::I1) => Fact::B(fcmp(*cc, a(0).f(), a(1).f())),
+        (Op::FCmp(cc), Scalar::I1) => Fact::B(fcmp(*cc, af(0).f(), af(1).f())),
         _ => Fact::top(ty),
     };
-    r
+    match (r, op) {
+        (_, Op::Select | Op::Bitcast | Op::Const(_) | Op::ReadFirstLane) => r,
+        (Fact::F(x), _) => Fact::F(flush(x)),
+        _ => r,
+    }
 }
 
 fn fcmp(cc: Cc, a: FFact, b: FFact) -> BFact {
@@ -967,7 +1006,7 @@ mod tests {
             if x == 0.0 {
                 return if x.is_sign_negative() { fa.nzero } else { fa.pzero };
             }
-            fa.numeric() && fa.lo <= f64::from(x) && f64::from(x) <= fa.hi
+            fa.numeric() && fa.lo <= f64::from(x) && f64::from(x) <= fa.hi && f64::from(x).abs() >= fa.mag
         };
         for &x in &vals {
             for &y in &vals {
@@ -985,6 +1024,71 @@ mod tests {
                 // and joined hulls
                 let j = fx.join(&FFact::konst(1.0f32.to_bits()));
                 assert!(inside(&fmul(j, fy), x * y));
+                assert!(inside(&fmul(j, fy), 1.0 * y));
+                let ix = itof(IFact::range(0, 255), false);
+                for k in [0u32, 1, 7, 255] {
+                    let kf = k as f32;
+                    assert!(inside(&fmul(ix, fy), kf * y), "itof {k} * {y:?}");
+                    assert!(inside(&fadd(ix, fy), kf + y), "itof {k} + {y:?}");
+                    assert!(inside(&ffloor_like(fy), y.floor()), "floor {y:?}");
+                    assert!(inside(&fclamp(fy), if y.is_nan() { 0.0 } else { y.clamp(0.0, 1.0) }), "clamp {y:?}");
+                }
+            }
+        }
+    }
+
+    /// Random sets of values (edge-biased), their joined facts, and every op over every
+    /// pair of members: each concrete result must lie in the op's fact (both denorm modes).
+    #[test]
+    fn transfers_sound_on_random_sets() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let edges = [0.0f32, -0.0, 1.0, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::from_bits(1), -f32::from_bits(1), f32::MIN_POSITIVE, 65504.0, 3.0e38];
+        let mut pick = |r: u64| -> f32 {
+            match r % 4 {
+                0 => edges[(r >> 8) as usize % edges.len()],
+                1 => ((r >> 8) % 512) as f32 - 256.0,
+                _ => f32::from_bits((r >> 16) as u32),
+            }
+        };
+        let inside = |fa: &FFact, x: f32| -> bool {
+            if x.is_nan() {
+                return fa.nan;
+            }
+            if x == 0.0 {
+                return if x.is_sign_negative() { fa.nzero } else { fa.pzero };
+            }
+            fa.numeric() && fa.lo <= f64::from(x) && f64::from(x) <= fa.hi && f64::from(x).abs() >= fa.mag
+        };
+        for _ in 0..40_000 {
+            let xs: Vec<f32> = (0..3).map(|_| pick(rnd())).collect();
+            let ys: Vec<f32> = (0..3).map(|_| pick(rnd())).collect();
+            let fx = xs.iter().fold(FFact::BOTTOM, |a, x| a.join(&FFact::konst(x.to_bits())));
+            let fy = ys.iter().fold(FFact::BOTTOM, |a, y| a.join(&FFact::konst(y.to_bits())));
+            for ftz in [false, true] {
+                let fl = |v: f32| if ftz && v != 0.0 && v.abs() < f32::MIN_POSITIVE { f32::from_bits(v.to_bits() & 0x8000_0000) } else { v };
+                for &x in &xs {
+                    for &y in &ys {
+                        let (a, b) = (fl(x), fl(y));
+                        let (gx, gy) = (flush(fx), flush(fy));
+                        let cases: [(FFact, f32, &str); 6] = [
+                            (flush(fmul(gx, gy)), fl(a * b), "mul"),
+                            (flush(fadd(gx, gy)), fl(a + b), "add"),
+                            (flush(fadd(gx, fneg(gy))), fl(a - b), "sub"),
+                            (flush(legacy_mul(gx, gy)), if a == 0.0 || b == 0.0 { 0.0 } else { fl(a * b) }, "legacy"),
+                            (flush(fmaxmin(true, gx, gy)), lower_max(a, b), "max"),
+                            (flush(fabs(gx)), fl(a.abs()), "abs"),
+                        ];
+                        for (fa, r, name) in cases {
+                            assert!(inside(&fa, r), "{name} ftz={ftz}: {x:?} {y:?} -> {r:?} not in {fa:?} (fx {fx:?} fy {fy:?})");
+                        }
+                    }
+                }
             }
         }
     }

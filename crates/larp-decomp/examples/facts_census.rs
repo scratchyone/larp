@@ -76,7 +76,7 @@ fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>, Vec<String>), String> {
     let s2 = |n: NodeId| -> Option<Fact> {
         let node = dag.node(n);
         (matches!(node.op, NodeOp::Ir(Op::Bitcast)) && node.ty == Scalar::F32 && matches!(dag.node(node.args[0]).op, NodeOp::Input(_)))
-            .then(|| Fact::F(FFact { nan: false, lo: -1e6, hi: 1e6, nzero: true, pzero: true }))
+            .then(|| Fact::F(FFact { nan: false, lo: -1e6, hi: 1e6, nzero: true, pzero: true, mag: 0.0 }))
     };
     let table2 = facts::solve_with(&dag, &s2);
     let rws2 = idiom::find(&dag, &table2);
@@ -88,7 +88,7 @@ fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>, Vec<String>), String> {
             && node.ty == Scalar::F32
             && matches!(dag.node(node.args[0]).op, NodeOp::Input(_))
             && dag.node(node.args[0]).uniform)
-            .then(|| Fact::F(FFact { nan: false, lo: -f64::from(f32::MAX), hi: f64::from(f32::MAX), nzero: true, pzero: true }))
+            .then(|| Fact::F(FFact { nan: false, lo: -f64::from(f32::MAX), hi: f64::from(f32::MAX), nzero: true, pzero: true, mag: 0.0 }))
     };
     let table1 = facts::solve_with(&dag, &s1);
     // S3: bind-time specialisation proxy: every uniform opaque float is a known nonzero
@@ -100,7 +100,7 @@ fn row(c: &[u8]) -> Result<(HwStage, Vec<u64>, Vec<String>), String> {
             && node.ty == Scalar::F32
             && matches!(dag.node(node.args[0]).op, NodeOp::Input(_))
             && dag.node(node.args[0]).uniform)
-            .then(|| Fact::F(FFact { nan: false, lo: f64::from(f32::MIN_POSITIVE), hi: f64::from(f32::MAX), nzero: false, pzero: false }))
+            .then(|| Fact::F(FFact { nan: false, lo: f64::from(f32::MIN_POSITIVE), hi: f64::from(f32::MAX), nzero: false, pzero: false, mag: f64::from(f32::MIN_POSITIVE) }))
     };
     let table3 = facts::solve_with(&dag, &s3);
     let rws3 = idiom::find(&dag, &table3);
