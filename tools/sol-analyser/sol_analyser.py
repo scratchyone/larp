@@ -135,6 +135,7 @@ class Stretch:
     start_ns: float  # on the analysis timeline (see Capture.to_ns)
     end_ns: float
     work: Dict[str, float]
+    counters: Dict[str, float] = field(default_factory=dict)  # in-process range-profiler metrics
 
     @property
     def ms(self) -> float:
@@ -168,7 +169,7 @@ def load_capture(path: str) -> Capture:
     for c in d.get("calibration", []) or []:
         q = int(c["queue"])
         if c.get("when", "before") == "before" or q not in cal:
-            cal[q] = (float(c["gpu_ticks"]), float(c["qpc"]), float(c["qpc_hz"]))
+            cal[q] = (int(c["gpu_ticks"]), int(c["qpc"]), float(c["qpc_hz"]))
     clock = d.get("clock") or {}
 
     raw = []
@@ -179,13 +180,18 @@ def load_capture(path: str) -> Capture:
     if not raw:
         raise SystemExit(f"{path}: no stretches")
 
-    def tick_ns(q: int, t: float) -> Tuple[float, Optional[float]]:
-        """(ns on the queue's own clock, ns on the QPC clock or None)."""
+    # Card ticks and QPC values are large integers: keep them integer until
+    # they are made relative, so float64 doesn't round them.
+    base_tick = {q: min(int(s["start"]) for qq, _, s in raw if qq == q) for q in {q for q, _, _ in raw}}
+    qpc_base = min((int(c[1]) for c in cal.values()), default=0)
+
+    def tick_ns(q: int, t: int) -> Tuple[float, Optional[float]]:
+        """(ns on the queue's own clock from its first stamp, ns on the QPC clock or None)."""
         h = hz[q] or hz[0]
-        own = t * 1e9 / h
+        own = (t - base_tick[q]) * 1e9 / h
         if q in cal:
             g0, p0, phz = cal[q]
-            return own, (p0 + (t - g0) * phz / h) * 1e9 / phz
+            return own, ((p0 - qpc_base) + (t - g0) * phz / h) * 1e9 / phz
         return own, None
 
     use_qpc = all(q in cal for q, _, _ in raw)
@@ -193,14 +199,14 @@ def load_capture(path: str) -> Capture:
         notes.append("no clock calibration for every queue: queues assumed to share one card clock")
     pts = []
     for q, lst, s in raw:
-        a_own, a_qpc = tick_ns(q, float(s["start"]))
-        b_own, b_qpc = tick_ns(q, float(s["end"]))
+        a_own, a_qpc = tick_ns(q, int(s["start"]))
+        b_own, b_qpc = tick_ns(q, int(s["end"]))
         pts.append((q, lst, s, a_qpc if use_qpc else a_own, b_qpc if use_qpc else b_own))
     t0 = min(p[3] for p in pts)
 
     utc0 = None
     if use_qpc and clock.get("qpc") is not None and clock.get("utc_ns") is not None:
-        qpc_ns = float(clock["qpc"]) * 1e9 / float(clock["qpc_hz"])
+        qpc_ns = (int(clock["qpc"]) - qpc_base) * 1e9 / float(clock["qpc_hz"])
         utc0 = float(clock["utc_ns"]) + (t0 - qpc_ns)
     elif clock.get("utc_ns") is None:
         notes.append("no QPC/UTC clock pair: frame identity in the counter stream rests on cross-correlation alone")
@@ -220,6 +226,7 @@ def load_capture(path: str) -> Capture:
                 start_ns=a - t0,
                 end_ns=b - t0,
                 work={k: float(v) for k, v in (s.get("work") or {}).items() if isinstance(v, (int, float))},
+                counters={k: float(v) for k, v in (s.get("counters") or {}).items() if isinstance(v, (int, float))},
             )
         )
     out.sort(key=lambda s: (s.start_ns, s.queue))
@@ -486,6 +493,62 @@ def overlaps(stretches: Sequence[Stretch]) -> List[float]:
     return out
 
 
+# In-process range-profiler metric bases (Nsight Perf SDK names) -> our keys.
+RANGE_PCT = [
+    ("sm__throughput", "unit:SM"),
+    ("sm__inst_executed", "unit:SM issue"),
+    ("l1tex__throughput", "unit:L1TEX"),
+    ("lts__throughput", "unit:L2"),
+    ("dram__throughput", "unit:VRAM"),
+    ("rtcore__", "unit:RT core"),
+    ("rop__throughput", "unit:Screen pipe"),
+    ("crop__throughput", "unit:Screen pipe"),
+    ("zrop__throughput", "unit:Screen pipe"),
+    ("raster__throughput", "unit:Screen pipe"),
+    ("stri__throughput", "unit:Screen pipe"),
+    ("prop__throughput", "unit:Screen pipe"),
+    ("vaf__throughput", "unit:World pipe"),
+    ("pda__throughput", "unit:World pipe"),
+    ("pes__throughput", "unit:World pipe"),
+    ("vpc__throughput", "unit:World pipe"),
+    ("sm__warps_active", "warps:all"),
+    ("tpc__warps_active", "warps:all"),
+    ("sm__cycles_active", "act:sms_active"),
+    ("gr__cycles_active", "act:gr_active"),
+]
+RANGE_SUM = [
+    ("smsp__threads_launched", "threads_cs_vtg"),
+    ("sm__threads_launched", "threads_cs_vtg"),
+    ("smsp__inst_executed", "inst_executed"),
+    ("sm__inst_executed", "inst_executed"),
+    ("dram__bytes", "vram_bytes"),
+]
+
+
+def attribute_inline(cap: Capture) -> Optional[List[Attributed]]:
+    """Counters the capture measured per range in-process (no alignment)."""
+    if not any(s.counters for s in cap.stretches):
+        return None
+    out = []
+    for s in cap.stretches:
+        pct: Dict[str, float] = {}
+        sums: Dict[str, float] = {}
+        for name, v in s.counters.items():
+            base = name.split(".", 1)[0]
+            if "pct_of_peak" in name:
+                for b, key in RANGE_PCT:
+                    if base.startswith(b):
+                        pct[key] = max(pct.get(key, 0.0), v)
+                        break
+            elif name.endswith(".sum"):
+                for b, key in RANGE_SUM:
+                    if base == b:
+                        sums.setdefault(key, v)
+                        break
+        out.append(Attributed(pct=pct, sums=sums, samples=100.0 if s.counters else 0.0, overlap=0.0))
+    return out
+
+
 def attribute(cap: Capture, ctr: Counters, offset_ns: float) -> List[Attributed]:
     step = ctr.period_ns
     wanted_pct: Dict[str, Series] = {}
@@ -655,6 +718,8 @@ def native_issue_ms(r: Row, static: Dict[str, Dict[str, float]], args) -> float:
     threads actually launched, at the card's peak issue rate (4 per SM per
     clock). Static counts: loops make it a lower bound."""
     clock_mhz = r.pct.get("clock_mhz") or args.clock_mhz
+    if clock_mhz > 1e5:  # exported in Hz despite the label
+        clock_mhz /= 1e6
     peak = args.sms * 4 * clock_mhz * 1e6  # warp-instructions per second
     total = 0.0
     for tag, h in r.programs:
@@ -724,7 +789,14 @@ def model(rows: List[Row], static, probe, args) -> None:
                 parts[u] = w
             if not math.isnan(native_issue):
                 r.native_issue_ms = native_issue
-                if not math.isnan(r.issue_ms) and native_issue > 0:
+                clock_mhz = r.pct.get("clock_mhz") or args.clock_mhz
+                if clock_mhz > 1e5:
+                    clock_mhz /= 1e6
+                if r.sums.get("inst_executed"):
+                    measured_issue = r.sums["inst_executed"] / (args.sms * 4 * clock_mhz * 1e6) * 1e3
+                    r.expansion = measured_issue / native_issue
+                    r.expansion_source = "dynamic: sm__inst_executed / (console insts x warps)"
+                elif not math.isnan(r.issue_ms) and native_issue > 0:
                     r.expansion = r.issue_ms / native_issue
                     r.expansion_source = "dynamic: measured issue / (console insts x warps)"
             native = max(parts.values())
@@ -875,6 +947,10 @@ def run(argv: Optional[Sequence[str]] = None) -> dict:
         else:
             al = align(cap, ctr, window_ns=args.window_ms * 1e6)
         att = attribute(cap, ctr, al["offset_ns"])
+    if att is None:
+        att = attribute_inline(cap)
+        if att is not None:
+            al = None
     rows = aggregate(cap, att)
     model(rows, load_static(args.static), load_probe(args.probe), args)
     rows.sort(key=lambda r: -(r.gap_ms if not math.isnan(r.gap_ms) else r.ms))

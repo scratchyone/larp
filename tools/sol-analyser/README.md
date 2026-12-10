@@ -31,7 +31,17 @@ Rows are ranked by gap. The output is `<out>.md`, `<out>.json` and `<out>.csv`.
 Without `--nsys` it ranks by measured time only. Without an expansion ratio
 for a pipeline, native SOL equals hw SOL, and the row says so.
 
-## How the counters land on the stretches
+## Counter sources
+
+1. **In-process (preferred):** gpuprof's counters mode (`LARP_GPU_PROFILE_COUNTERS=1`, the Nsight Perf
+   SDK D3D12 range profiler, single pass) writes a `counters` object on each stretch. The analyser reads
+   them directly, with no alignment.
+2. **Nsight Systems GPU Metrics (`--nsys`), device-wide sampling. Do not use it on a live larp.exe.**
+   On 2026-12-10 an 8 s gb20x-top session at 100 kHz coincided with a GPU hang (0x887A0006): the
+   hang began within 0.1 s of nsys loading PerfSDK. The 280-metric set also overflowed nsys's 2.2 GB
+   record buffer after 1.1 s. The code path stays for synthetic tests and other programs.
+
+## How sampled counters land on the stretches (`--nsys` only)
 
 Nsight Systems samples the whole device at a fixed rate (100–200 kHz) with no
 hooks in the process. The capture carries a QPC→UTC pair and each queue's
@@ -78,10 +88,9 @@ time, the counters are shared, so the row's confidence drops to `low`.
 
 ## On the card
 
-`run-windy-sol.ps1 -LogsDir <larp logs>`, elevated, during a boot that's
-already in the world. It arms the capture through `gpuprof.arm` (or `-Arm
-key` for a manual F11) inside a 4 s GPU-metrics session, and collects
-`gpumetrics.sqlite` plus the capture's JSON into `C:\larp\sol\<stamp>\`.
+In-process: boot with `LARP_GPU_PROFILE_COUNTERS=1`, then arm with `gpuprof.arm` and take
+`gpu-profile-<frame>.json`. `run-windy-sol.ps1` (nsys) is kept for reference only; see above. Export
+`.nsys-rep` to SQLite off the card (`nsys export` on Linux reads Windows reports).
 
 ## Tests
 

@@ -141,6 +141,24 @@ class EndToEnd(unittest.TestCase):
             # SM work scaled by native/measured issue; L1TEX (2.0 ms) kept
             self.assertAlmostEqual(a["native_sol_ms"], max(4.5 * native_issue / 4.0, native_issue, 2.0), delta=0.1)
 
+    def test_inline_range_counters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gp, _ = make(tmp, 70_000_000.0, 0)
+            d = json.load(open(gp))
+            for st in d["runs"][0]["stretches"]:
+                if st["programs"][0][1] == "bbbbbbbbbbbbbbbb":
+                    st["counters"] = {"sm__throughput.avg.pct_of_peak_sustained_elapsed": 20.0, "lts__throughput.avg.pct_of_peak_sustained_elapsed": 85.0, "sm__warps_active.avg.pct_of_peak_sustained_active": 40.0, "gr__cycles_active.avg.pct_of_peak_sustained_elapsed": 99.0}
+                else:
+                    st["counters"] = {"sm__throughput.avg.pct_of_peak_sustained_elapsed": 10.0}
+            with open(gp, "w") as f:
+                json.dump(d, f)
+            out = os.path.join(tmp, "r")
+            res = sa.run(["--gpuprof", gp, "--out", out])
+            self.assertIsNone(res["alignment"])
+            b = {r["key"]: r for r in res["rows"]}["cs bbbbbbbbbbbbbbbb"]
+            self.assertEqual(b["limiter"], "L2 throughput")
+            self.assertAlmostEqual(b["hw_sol_ms"], 0.85, places=6)
+
     def test_timing_only_without_counters(self):
         with tempfile.TemporaryDirectory() as tmp:
             gp, _ = make(tmp, 70_000_000.0, 0)
