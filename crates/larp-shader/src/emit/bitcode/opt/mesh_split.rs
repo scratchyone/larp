@@ -1063,7 +1063,8 @@ impl Module {
                         self.failed = Some("a first-lane read of memory");
                         return v;
                     }
-                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, _, d) if m.int_value(d).is_none_or(|k| k == 0) => {
+                    // (one where the read is always passed the first thread made too)
+                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, _, d) if !here && m.int_value(d).is_none_or(|k| k == 0) => {
                         self.failed = Some("a first-lane read of a division made again");
                         return v;
                     }
