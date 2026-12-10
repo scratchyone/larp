@@ -2474,6 +2474,10 @@ fn minimal_const_diff(old: &[u32], new: &[u32]) -> Option<(usize, usize)> {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    /// `LARP_FRAMEC_SCHED`: a bind of a dispatch the list's window holds
+    /// (`State::hold_dispatch`): arguments are only noted in `had`, as the
+    /// dispatch's, and nothing is set on the list.
+    deferring: bool,
     capturing: bool,
     staged: StagedDraw,
     batch: DrawBatch,
@@ -2596,6 +2600,11 @@ impl Sent {
     /// heap.
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
+        if self.deferring {
+            let had = self.at(compute, param);
+            (had.kind, had.value) = (kind as u8, value);
+            return;
+        }
         let table = kind == Arg::Table;
         let flush_only = matches!(kind, Arg::Table | Arg::RtasSrv);
         if self.capturing && !flush_only {
@@ -2659,6 +2668,13 @@ impl Sent {
     /// the parameter.
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
+        if self.deferring {
+            let had = self.at(compute, param);
+            had.kind = Arg::Constants as u8;
+            had.words.clear();
+            had.words.extend_from_slice(values);
+            return;
+        }
         if self.capturing {
             let start = self.staged.const_words.len();
             self.staged.const_words.extend_from_slice(values);
@@ -3219,6 +3235,9 @@ impl State {
     /// checked for `untouched()` or closed.
     pub(crate) fn flush_kept(&mut self, list: &HostList) {
         self.flush_batch(list);
+        if let Some(s) = list.list.sched() {
+            s.flush(crate::framec::Why::Close);
+        }
         if crate::perf_flags::opt_pass_fusion() {
             self.settle_owed(list);
             crate::render_graph::publish(&mut self.graph.stats);
@@ -3232,6 +3251,10 @@ impl State {
     /// follows on `list`: the barriers it owes are recorded first, and the
     /// work since its last ordering is unknown to it from here.
     pub(crate) fn settle_owed(&mut self, list: &HostList) {
+        if let Some(s) = list.list.sched() {
+            s.flush(crate::framec::Why::Other);
+            return;
+        }
         if !crate::perf_flags::opt_pass_fusion() {
             return;
         }
@@ -3247,6 +3270,22 @@ impl State {
     /// barriers to record now.
     pub(crate) fn owe(&mut self, list: &HostList, owe: crate::barriers::Owe<'_>) -> Option<Vec<crate::barriers::Global>> {
         use crate::barriers::Owe;
+        if let Some(s) = list.list.sched() {
+            return match owe {
+                Owe::Offer(globals, _) => {
+                    let now = s.barrier(globals);
+                    if now.is_none() {
+                        list.noted_barrier();
+                    }
+                    now
+                }
+                Owe::Settle => {
+                    s.flush(crate::framec::Why::Other);
+                    None
+                }
+                Owe::Recorded(..) => None,
+            };
+        }
         match owe {
             Owe::Offer(globals, order) => self.graph.defer(list.id(), globals, order),
             Owe::Settle => self.graph.settle(),
@@ -3388,6 +3427,84 @@ impl State {
             }
         }
         a
+    }
+
+    /// `LARP_FRAMEC_SCHED`: binds the dispatch of `p` over `groups` with what
+    /// the bind sets on the list kept as the dispatch's (`Sent::deferring`),
+    /// and holds it in the list's window (`crate::framec`). The bind sets
+    /// every argument the program reads: what the list had is forgotten
+    /// before it, and after it (the window sets it when it records). False
+    /// if the dispatch is to be recorded at once.
+    fn hold_dispatch(&mut self, list: &HostList, sched: &crate::framec::Sched, p: &HostPipeline, groups: [u32; 3]) -> bool {
+        self.flush_batch(list);
+        if list.pass_state_left() {
+            return false;
+        }
+        let access = self.dispatch_access(p);
+        self.forget_host_state();
+        self.sent.deferring = true;
+        let bound = self.bind(list, p, true);
+        self.sent.deferring = false;
+        let args = self.sent.had[1]
+            .iter()
+            .map(|h| match h.kind {
+                k if k == Arg::Srv as u8 || k == Arg::RtasSrv as u8 => crate::framec::RootArg::Srv(h.value),
+                k if k == Arg::Cbv as u8 => crate::framec::RootArg::Cbv(h.value),
+                k if k == Arg::Uav as u8 => crate::framec::RootArg::Uav(h.value),
+                k if k == Arg::Table as u8 => crate::framec::RootArg::Table(h.value),
+                k if k == Arg::Constants as u8 => crate::framec::RootArg::Constants(h.words.clone()),
+                _ => crate::framec::RootArg::None,
+            })
+            .collect();
+        let heaps = self.heap_objects();
+        self.forget_host_state();
+        if !bound {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        self.observe_rr_dispatch(p);
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| format!("dispatch {}", p.name));
+        let node = crate::framec::Node {
+            heaps,
+            root: p.root.clone(),
+            pso: p.pso.clone(),
+            args,
+            groups,
+            parts: p.group_base,
+        };
+        sched.hold(&access, p.pso.as_raw() as u64, node);
+        list.note_gpu_work();
+        self.invalidate_vrs_image();
+        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// What the host list has set is not known here (a window of
+    /// `crate::framec` sets it when it records): the next bind sets it all.
+    fn forget_host_state(&mut self) {
+        self.host_heaps = [0; 2];
+        self.host_roots = [0; 2];
+        self.host_pipeline = 0;
+        self.sent.begin(true);
+        self.sent.begin(false);
+    }
+
+    /// The host heaps of the title's bound heaps, in order, as `bind` sets them.
+    fn heap_objects(&self) -> [Option<ID3D12DescriptorHeap>; 2] {
+        let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+        let mut n = 0usize;
+        for &h in &self.heaps {
+            if h != 0
+                && let Some(host_heap) = crate::descriptor::heap(h as This).host()
+                && let Some(heap) = &host_heap.heap
+                && n < heaps.len()
+            {
+                heaps[n] = Some(heap.clone());
+                n += 1;
+            }
+        }
+        heaps
     }
 
     /// Keeps `unk` for the list, once; whether this was the first time.
@@ -4732,12 +4849,18 @@ impl State {
                     }
                 }
             }
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
+            if !self.sent.deferring {
+                // SAFETY: an open list and shader-visible heaps.
+                unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
+            }
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
+        let deferring = self.sent.deferring;
         self.bind_root_if_changed(compute, root, || {
+            if deferring {
+                return;
+            }
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -4756,8 +4879,10 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != pso {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            if !deferring {
+                // SAFETY: an open list and a live pipeline.
+                unsafe { l.SetPipelineState(&p.pso) };
+            }
             self.host_pipeline = pso;
             // The title may release the pipeline before it submits the list.
             if self.keep_unk(list, pso, p.pso_unk.as_ref()) {
@@ -5707,7 +5832,13 @@ impl State {
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
-        let fusion = crate::perf_flags::opt_pass_fusion();
+        if let Some(sched) = list.list.sched() {
+            if self.hold_dispatch(list, sched, p, [x, y, z]) {
+                return;
+            }
+            crate::framec::unheld();
+        }
+        let fusion = crate::perf_flags::opt_pass_fusion() && list.list.sched().is_none();
         if fusion {
             let access = self.dispatch_access(p);
             let stage = p.stages.first();

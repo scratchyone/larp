@@ -694,3 +694,6 @@ fn another_list_starts_unknown() {
     assert!(g.owes());
     assert_eq!(g.settle(), Some(vec![5]));
 }
+
+#[path = "sched_tests.rs"]
+mod sched_tests;

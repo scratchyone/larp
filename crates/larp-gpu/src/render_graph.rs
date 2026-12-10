@@ -498,6 +498,7 @@ fn overlap(a: &[Span], b: &[Span]) -> u64 {
 
 pub(crate) mod fusion;
 pub(crate) mod reach;
+pub(crate) mod sched;
 
 #[cfg(test)]
 mod tests;

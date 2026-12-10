@@ -113,6 +113,7 @@ mod record_stats;
 pub mod reflex;
 pub mod regions;
 mod render_graph;
+mod framec;
 mod residency;
 pub mod resource;
 pub mod root;
