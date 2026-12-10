@@ -513,8 +513,8 @@ fn f32_edges_and_random() {
     }
 }
 
-/// Every f32 input of every f32 op under every MODE that matters, and the axioms
-/// on every in-domain argument. Hours of CPU: run on a big box.
+/// Every f32 input of every f32 op under every MODE that matters (`TRANS_OP` picks
+/// one op). About 8 minutes per op on 4 cores: run on a big box.
 #[test]
 #[ignore]
 fn f32_exhaustive() {
@@ -805,4 +805,40 @@ fn prove_with_axioms() {
         x.ult(&S::lit(32, 0x7e00_0000)),
     ]);
     assert_eq!(equiv(&r2, &r1.subi(1 << 23), &assume), Verdict::Proven, "rcp(2x) = rcp(x)/2");
+}
+
+/// The axioms hold for the correctly rounded stand-in on every in-domain f32
+/// argument (`TRANS_UF` picks one function). Run on a big box.
+#[test]
+#[ignore]
+fn f32_axioms_exhaustive() {
+    let n = std::thread::available_parallelism().map_or(4, |n| n.get()) as u64;
+    let only: Option<String> = std::env::var("TRANS_UF").ok();
+    for name in uf_names().into_iter().filter(|n| trans::fmt_of(n) == Some(F32)) {
+        if only.as_deref().is_some_and(|o| o != name) {
+            continue;
+        }
+        let fails = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for t in 0..n {
+                let fails = &fails;
+                s.spawn(move || {
+                    let mut x = t;
+                    while x < 1 << 32 {
+                        if in_domain(name, x as u128) {
+                            let r = uf::reference(name, &[C::new(32, x as u128)], 32).v;
+                            if !axioms_hold(name, x as u128, r)
+                                && fails.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10
+                            {
+                                eprintln!("{name}({x:#x}) = {r:#x} breaks the axiom");
+                            }
+                        }
+                        x += n;
+                    }
+                });
+            }
+        });
+        assert_eq!(fails.into_inner(), 0, "{name}");
+        eprintln!("{name}: axioms hold on every in-domain argument");
+    }
 }
