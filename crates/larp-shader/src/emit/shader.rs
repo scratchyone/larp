@@ -1331,7 +1331,110 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        let cs = container::build(&parts);
+        if self.threads.is_some() && self.mesh.is_none() && super::node::wanted() {
+            let node = self.node_library(resources, features, &bindings);
+            super::node::keep(&cs, node);
+        }
+        cs
+    }
+
+    /// The compute program just written, as a `lib_6_8` library of one
+    /// broadcasting node ([`super::node`]): the same module with the
+    /// library's version, shader model and entries.
+    fn node_library(&mut self, resources: Option<Md>, features: u64, bindings: &[Binding]) -> Vec<u8> {
+        let i32c = |s: &mut Self, v: u32| {
+            let c = s.m.i32(v);
+            s.m.md_value(c)
+        };
+        let one = i32c(self, 1);
+        let six = i32c(self, 6);
+        let eight = i32c(self, 8);
+        let version = self.m.md_node(vec![Some(one), Some(eight)]);
+        self.m.set_named_md("dx.version", vec![version]);
+        self.m.set_named_md("dx.valver", vec![version]);
+        let lib = self.m.md_str("lib");
+        let sm = self.m.md_node(vec![Some(lib), Some(six), Some(eight)]);
+        self.m.set_named_md("dx.shaderModel", vec![sm]);
+
+        // The compute program's flags, so without `ResMayNotAlias` (bit 33):
+        // the views of a translated program alias (title memory), and DXIL
+        // 1.7 and later would otherwise let the driver assume they do not.
+        let lib_flags = self.flags;
+        let flags = (lib_flags != 0).then(|| {
+            let tag = i32c(self, 0);
+            let i64t = self.m.int(64);
+            let f = self.m.int_const(i64t, lib_flags as i64);
+            let f = self.m.md_value(f);
+            self.m.md_node(vec![Some(tag), Some(f)])
+        });
+        let empty = self.m.md_str("");
+        let null_entry = self.m.md_node(vec![None, Some(empty), None, resources, flags]);
+
+        let threads = self.host_threads().unwrap_or([1, 1, 1]);
+        let mut props = Vec::new();
+        let mut tag = |s: &mut Self, t: u32, v: Md| {
+            let t = i32c(s, t);
+            props.push(Some(t));
+            props.push(Some(v));
+        };
+        let node = i32c(self, 15);
+        tag(self, 8, node);
+        let broadcasting = i32c(self, 1);
+        tag(self, 13, broadcasting);
+        let main = self.m.md_str("main");
+        let zero = i32c(self, 0);
+        let id = self.m.md_node(vec![Some(main), Some(zero)]);
+        tag(self, 15, id);
+        let none = i32c(self, u32::MAX);
+        tag(self, 16, none);
+        let grid = super::node::MAX_GRID.map(|n| Some(i32c(self, n)));
+        let grid = self.m.md_node(grid.to_vec());
+        tag(self, 22, grid);
+        // One input: a dispatch record (flags 0x61) whose type is
+        // `RECORD_BYTES` bytes, `SV_DispatchGrid` three u32 at byte 0,
+        // aligned to 4.
+        let [t0, t1, t2, u32_kind, three, size, align, io] =
+            [0, 1, 2, 5, 3, super::node::RECORD_BYTES, 4, 0x61].map(|n| i32c(self, n));
+        let grid = self.m.md_node(vec![Some(t0), Some(u32_kind), Some(three)]);
+        let record = self.m.md_node(vec![Some(t0), Some(size), Some(t1), Some(grid), Some(t2), Some(align)]);
+        let input = self.m.md_node(vec![Some(t1), Some(io), Some(t2), Some(record)]);
+        let inputs = self.m.md_node(vec![Some(input)]);
+        tag(self, 20, inputs);
+        let t = threads.map(|n| Some(i32c(self, n)));
+        let t = self.m.md_node(t.to_vec());
+        tag(self, 4, t);
+        if let Some(n) = self.wave_size {
+            let [n, zero] = [n, 0].map(|n| Some(i32c(self, n)));
+            let w = self.m.md_node(vec![n, zero, zero]);
+            tag(self, 23, w);
+        }
+        let props = self.m.md_node(props);
+        let main_fn = self.m.md_value(self.main);
+        let name = self.m.md_str("main");
+        let entry = self.m.md_node(vec![Some(main_fn), Some(name), None, None, Some(props)]);
+        self.m.set_named_md("dx.entryPoints", vec![null_entry, entry]);
+
+        let bitcode = self.m.write();
+        let mut dxil = Vec::with_capacity(24 + bitcode.len());
+        dxil.extend((6u32 << 16 | 0x68).to_le_bytes());
+        dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
+        dxil.extend(b"DXIL");
+        dxil.extend(0x108u32.to_le_bytes());
+        dxil.extend(16u32.to_le_bytes());
+        dxil.extend((bitcode.len() as u32).to_le_bytes());
+        dxil.extend(&bitcode);
+        let rdat = super::node::rdat(&super::node::NodeFacts {
+            bindings,
+            threads,
+            wave_size: self.wave_size,
+            group_shared_bytes: self.m.group_shared_bytes(),
+            features,
+            requires_group: self.m.group_barrier(),
+        });
+        let sfi0 = features.to_le_bytes();
+        let hash = [0u8; 20];
+        container::build(&[(b"SFI0", &sfi0), (b"RDAT", &rdat), (b"HASH", &hash), (b"DXIL", &dxil)])
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

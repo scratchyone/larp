@@ -1,0 +1,75 @@
+//! Work graph nodes of translated compute programs ([`super::node`]): a
+//! node is written for every compute program on request, its `RDAT`
+//! describes what its module declares, and its code is the compute
+//! program's. `LARP_NODE_OUT=<dir>` writes each pair as `<name>.cs.dxil` /
+//! `<name>.node.dxil` for the DXIL validator (`dxv`); with `dxil.dll`
+//! (Windows) the nodes are validated in process.
+
+use crate as ls;
+
+#[path = "node_programs.rs"]
+#[allow(dead_code)]
+mod programs;
+
+use programs::Kind;
+
+fn cases() -> Vec<(String, Kind, [u32; 3])> {
+    let mut out = Vec::new();
+    for (kind, name) in [(Kind::Plain, "plain"), (Kind::Lds, "lds"), (Kind::Wave, "wave")] {
+        for threads in [[64, 1, 1], [8, 8, 1], [4, 4, 4], [1, 1, 1], [32, 1, 1], [256, 1, 1]] {
+            if kind == Kind::Lds && threads == [1, 1, 1] {
+                continue;
+            }
+            let [x, y, z] = threads;
+            out.push((format!("{name}_{x}x{y}x{z}"), kind, threads));
+        }
+    }
+    out
+}
+
+fn part<'a>(container: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
+    let c = ls::dxbc::Container::parse(container).expect("container");
+    c.parts.iter().find(|p| &p.fourcc.0 == fourcc).map(|p| p.data)
+}
+
+#[test]
+fn every_compute_program_has_a_node() {
+    let out = std::env::var_os("LARP_NODE_OUT").map(std::path::PathBuf::from);
+    for (name, kind, threads) in cases() {
+        let (shader, node) = programs::translate(&programs::program(kind, threads));
+        let node = node.unwrap_or_else(|| panic!("{name}: no node"));
+        assert!(part(&shader.dxil, b"PSV0").is_some(), "{name}: the compute container");
+        assert!(part(&node, b"PSV0").is_none(), "{name}: a library has no PSV0");
+        let rdat = part(&node, b"RDAT").unwrap_or_else(|| panic!("{name}: no RDAT"));
+        assert_eq!(u32::from_le_bytes(rdat[..4].try_into().unwrap()), 0x10, "{name}: RDAT version");
+        let dxil = part(&node, b"DXIL").expect("DXIL");
+        assert_eq!(u32::from_le_bytes(dxil[..4].try_into().unwrap()), 6 << 16 | 0x68, "{name}: lib_6_8");
+        assert_eq!(part(&shader.dxil, b"SFI0"), part(&node, b"SFI0"), "{name}: the same features");
+        if let Some(dir) = &out {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.cs.dxil")), &shader.dxil).unwrap();
+            std::fs::write(dir.join(format!("{name}.node.dxil")), &node).unwrap();
+        }
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            let mut copy = node.clone();
+            v.validate(&mut copy).unwrap_or_else(|e| panic!("{name}: node validation: {e}"));
+        }
+    }
+}
+
+#[test]
+fn nodes_are_written_only_on_request() {
+    let native = programs::program(Kind::Plain, [64, 1, 1]);
+    let ((), none) = ls::emit::node::capture(|| ());
+    assert!(none.is_empty());
+    let (shader, node) = programs::translate(&native);
+    assert!(node.is_some());
+    // The compute container is the same with or without its node written.
+    let p = ls::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = ls::structure::structure(&p).unwrap();
+    let res = ls::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = ls::io::raise(&p, &native).unwrap();
+    let alone = ls::emit::emit(&programs::no_container(), &native, &p, &st, &io, &res).unwrap();
+    assert_eq!(alone.dxil, shader.dxil);
+}

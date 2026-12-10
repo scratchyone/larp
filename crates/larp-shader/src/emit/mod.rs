@@ -110,6 +110,9 @@ mod counted;
 pub mod host;
 mod lower;
 mod made;
+pub mod node;
+#[cfg(test)]
+mod node_tests;
 mod own_bits;
 mod rect;
 mod sampler;
