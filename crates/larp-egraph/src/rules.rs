@@ -380,7 +380,10 @@ pub fn rules(t: &Tiers) -> Vec<Rewrite<L, An>> {
 /// `cond`, `tier`, in the prover's s-expression vocabulary.
 pub fn spec_jsonl(t: &Tiers) -> String {
     let mut s = String::new();
-    for r in specs(t) {
+    for (k, r) in specs(&Tiers { nan_canonical: true, ieee_denorm: true }).into_iter().enumerate() {
+        if (r.tier == "nan_canonical" && !t.nan_canonical) || (r.tier == "ieee_denorm" && !t.ieee_denorm) {
+            continue;
+        }
         let conds: Vec<String> = r
             .conds
             .iter()
@@ -402,7 +405,8 @@ pub fn spec_jsonl(t: &Tiers) -> String {
             })
             .collect();
         s.push_str(&format!(
-            "{{\"id\":\"{}\",\"ty\":\"{}\",\"lhs\":\"{}\",\"rhs\":\"{}\",\"cond\":[{}],\"tier\":\"{}\"}}\n",
+            "{{\"num\":{},\"id\":\"{}\",\"ty\":\"{}\",\"lhs\":\"{}\",\"rhs\":\"{}\",\"cond\":[{}],\"tier\":\"{}\"}}\n",
+            1000 + k,
             r.id,
             r.ty.name(),
             r.lhs,
