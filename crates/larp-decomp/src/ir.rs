@@ -471,16 +471,28 @@ pub enum Op {
     WriteLane,
     /// Mask of active lanes whose I1 arg is set; `ty` is I32 (wave32) or I64 (wave64).
     Ballot,
+    /// The largest (unsigned) arg over the active lanes.
+    WaveMax,
+    /// (cond: I1, x): `x` of the lowest active lane whose `cond` is set, in every lane
+    /// (undefined when none is; `v_readfirstlane` with an empty EXEC reads lane 0). What a
+    /// wave (scalar) register holds after a join lanes
+    /// reach by different ways: the value of the way the console's wave took last.
+    ReadFirstWhere,
     /// Lane's bit: is any active lane's I1 arg set / are all of them.
     WaveAny,
     WaveAll,
     /// Number of active lanes / lane id of the first active lane.
     ActiveCount,
     FirstActiveLane,
-    /// Cross-lane read of arg 0 under a permutation (extra args: selects or addresses);
-    /// lanes whose source is out of range or inactive take the last arg (the old value),
-    /// per ISA `bound_ctrl`/`fi`.
+    /// Cross-lane read of arg 0 under a permutation (extra args: selects or addresses).
+    /// A lane whose source lane is out of range, or inactive without `fi`, reads 0 with
+    /// `bound_ctrl` and else the last arg (the old value); a DPP lane whose row or bank
+    /// mask bit is clear also takes the last arg.
     Lanes(LaneShuffle),
+    /// Whether this lane writes the result of an ALU op with DPP `shuffle`: its row and
+    /// bank are enabled by the masks, and its source lane is valid (in range, and active
+    /// or `fi`) or `bound_ctrl` is set. Lanes that do not write keep their old value.
+    DppWrites(LaneShuffle),
     /// Pixel derivatives (`coarse`, x or y).
     Derivative { y: bool, coarse: bool },
     /// Whole-quad: is the I1 set in any of the quad's four lanes, inactive (helper or
@@ -518,7 +530,9 @@ pub enum Op {
     Fence(&'static str),
     /// Discard the lane (the lane leaves the program; pixel shaders).
     Kill,
-    /// `s_sendmsg` and friends that have effects (GS emit/cut, done), by ISA name and imm.
+    /// `s_sendmsg` and friends that have effects (GS emit/cut, done), and `s_setreg*`
+    /// (a hardware register such as MODE set: args are the source values), by ISA name and
+    /// imm.
     Message { name: &'static str, imm: u16 },
 
     // ---- escape hatch ----
@@ -622,11 +636,23 @@ pub struct Function {
     pub values: Vec<ValueInfo>,
     pub vars: Vec<VarInfo>,
     pub map: Correspondence,
+    /// The INVARIANT slice (DESIGN.md 4.1): every value position, depth and clip/cull
+    /// exports depend on (data, variables, and the conditions of the regions around
+    /// them). It must be bit-identical across pipelines, so no pass may rewrite it: it is
+    /// emitted as the reference emits it.
+    pub invariant: std::collections::HashSet<V>,
 }
 
 impl Function {
     pub fn new(wave64: bool) -> Function {
-        Function { wave64, body: Vec::new(), values: Vec::new(), vars: Vec::new(), map: Correspondence::default() }
+        Function {
+            wave64,
+            body: Vec::new(),
+            values: Vec::new(),
+            vars: Vec::new(),
+            map: Correspondence::default(),
+            invariant: std::collections::HashSet::new(),
+        }
     }
 
     pub fn new_value(&mut self, ty: Ty, uniformity: Uniformity) -> V {
@@ -661,6 +687,122 @@ impl Function {
         let mut out = Vec::new();
         walk(&self.body, &mut out);
         out
+    }
+
+    /// Marks [`Self::invariant`]: the backward slice of the position (`exp pos0-3`: position
+    /// and clip/cull distances) and depth (`exp mrtz`) exports.
+    pub fn mark_invariant(&mut self) {
+        let mut def: std::collections::HashMap<V, &Inst> = std::collections::HashMap::new();
+        let mut sets: std::collections::HashMap<Var, Vec<&Inst>> = std::collections::HashMap::new();
+        let mut work: Vec<V> = Vec::new();
+        fn walk<'a>(
+            rs: &'a [Region],
+            conds: &mut Vec<V>,
+            def: &mut std::collections::HashMap<V, &'a Inst>,
+            sets: &mut std::collections::HashMap<Var, Vec<&'a Inst>>,
+            work: &mut Vec<V>,
+            set_conds: &mut std::collections::HashMap<*const Inst, Vec<V>>,
+        ) {
+            for r in rs {
+                match r {
+                    Region::Block(is) => {
+                        for i in is {
+                            if let Some(d) = i.dst {
+                                def.insert(d, i);
+                            }
+                            if let Op::VarSet(v) = i.op {
+                                sets.entry(v).or_default().push(i);
+                                set_conds.insert(i as *const Inst, conds.clone());
+                            }
+                            if let Op::Export { target: ExpTarget(t), .. } = i.op
+                                && (t == 8 || (12..=15).contains(&t))
+                            {
+                                work.extend(i.args.iter().copied());
+                                work.extend(conds.iter().copied());
+                            }
+                        }
+                    }
+                    Region::If { cond, then, els } => {
+                        conds.push(*cond);
+                        walk(then, conds, def, sets, work, set_conds);
+                        walk(els, conds, def, sets, work, set_conds);
+                        conds.pop();
+                    }
+                    Region::Loop(b) => walk(b, conds, def, sets, work, set_conds),
+                    _ => {}
+                }
+            }
+        }
+        let mut set_conds = std::collections::HashMap::new();
+        walk(&self.body, &mut Vec::new(), &mut def, &mut sets, &mut work, &mut set_conds);
+        let mut seen = std::collections::HashSet::new();
+        let mut vars_seen = std::collections::HashSet::new();
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            let Some(i) = def.get(&v) else { continue };
+            work.extend(i.args.iter().copied());
+            if let Op::VarGet(var) = i.op
+                && vars_seen.insert(var)
+            {
+                for s in sets.get(&var).into_iter().flatten() {
+                    work.extend(s.args.iter().copied());
+                    work.extend(set_conds.get(&(*s as *const Inst)).into_iter().flatten().copied());
+                }
+            }
+        }
+        self.invariant = seen;
+    }
+
+    /// Structural check: every value is defined once, with the type its table says, before
+    /// every use in program order; conditions are I1; results exist exactly for non-void
+    /// types. Uses follow the control-flow graph's dominance, not lexical scope: a value
+    /// made inside an `If` arm may be read after it by lanes that ran the arm (the machine
+    /// SSA the lift comes from guarantees every lane reading it did), and one made in a
+    /// loop body after the loop (the lane's last iteration's).
+    pub fn verify(&self) -> Result<(), String> {
+        fn walk(f: &Function, rs: &[Region], scope: &mut Vec<V>, defined: &mut [bool]) -> Result<(), String> {
+            for r in rs {
+                match r {
+                    Region::Block(is) => {
+                        for i in is {
+                            for a in &i.args {
+                                if !defined.get(a.0 as usize).copied().unwrap_or(false) {
+                                    return Err(format!("{a} used before it is defined ({:?})", i.op));
+                                }
+                            }
+                            if i.dst.is_some() == i.ty.is_void() {
+                                return Err(format!("{:?}: result and type disagree", i.op));
+                            }
+                            if let Some(d) = i.dst {
+                                let k = d.0 as usize;
+                                if k >= defined.len() || defined[k] {
+                                    return Err(format!("{d} defined twice"));
+                                }
+                                if f.values[k].ty != i.ty {
+                                    return Err(format!("{d}: type {} vs {}", i.ty, f.values[k].ty));
+                                }
+                                defined[k] = true;
+                                scope.push(d);
+                            }
+                        }
+                    }
+                    Region::If { cond, then, els } => {
+                        if !defined.get(cond.0 as usize).copied().unwrap_or(false) || f.ty(*cond) != Ty::I1 {
+                            return Err(format!("if on {cond}"));
+                        }
+                        walk(f, then, scope, defined)?;
+                        walk(f, els, scope, defined)?;
+                    }
+                    Region::Loop(b) => walk(f, b, scope, defined)?,
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        let mut defined = vec![false; self.values.len()];
+        walk(self, &self.body, &mut Vec::new(), &mut defined)
     }
 
     /// Number of [`Op::Machine`] instructions (0 = fully lifted).

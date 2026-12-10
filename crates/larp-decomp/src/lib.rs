@@ -6,6 +6,7 @@
 //! `opt`, `emit_dxil`, `check`, `wave`).
 
 pub mod dump;
+pub mod eval;
 pub mod ir;
 pub mod lift;
 pub mod structurize;
