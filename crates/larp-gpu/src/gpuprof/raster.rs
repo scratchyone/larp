@@ -363,6 +363,7 @@ mod tests {
             end: ticks,
             stats: Some(Stats { ps_invocations: px, ..Default::default() }),
             raster: Some(std::sync::Arc::new(r)),
+            ..Default::default()
         };
         let c = Capture {
             runs: vec![Run {
