@@ -221,6 +221,16 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// same rows read at an unknown row are always right.
 pub const USER_ZERO: u32 = 0x10a;
 
+/// `RootType::Other` code of a user-data dword the host sets: the word of
+/// the list of the view table of root parameter `slot` at entry `dword`
+/// (the entry, not a dword of the table), as the stage reads it from
+/// `t<`[`SLOT_TABLES`]`>`: dword `offset / 32 + dword` of the stage's lists,
+/// `offset` the table's own user-data value. The lists lie in scratch memory
+/// written once at the bind and not again while the list may run, so the
+/// word the host gives is the one the card would read. Asked for with
+/// `lower::table_words` on, by pixel and compute programs.
+pub const USER_TABLE_WORD: u32 = 0x10b;
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;

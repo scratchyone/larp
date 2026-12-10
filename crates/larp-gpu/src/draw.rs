@@ -4641,6 +4641,29 @@ impl State {
         }
     }
 
+    /// The word at entry `entry` of the list of the view table of root
+    /// parameter `slot` that the stage being bound reads
+    /// (`larp_shader::emit::USER_TABLE_WORD`): the word [`State::table_lists`]
+    /// placed for it at this bind, which the card reads from the list's
+    /// scratch memory (written once, not again while the list may run).
+    fn table_word(&self, compute: bool, slot: u8, entry: u32) -> u32 {
+        let Some(p) = self.scratch.starts.iter().find(|p| p.slot == slot) else {
+            once!(slot, "table word: a stage takes one of a table whose list this bind did not place, it reads 0");
+            return 0;
+        };
+        let words: &[u32] = match p.source {
+            Source::Table(at) => &self.built_ref(compute, at).words,
+            Source::Own(start) => self.scratch.words.get(start..start + p.len).unwrap_or_default(),
+        };
+        match words.get(..p.len).and_then(|w| w.get(entry as usize)) {
+            Some(&word) => word,
+            None => {
+                once!(slot, entry, len = p.len, "table word: an entry past the list this bind placed, it reads 0");
+                0
+            }
+        }
+    }
+
     /// The title address of the ray-tracing structure the view at dword `dword` of the
     /// descriptor table of root parameter `slot` names (`crate::bvh::structure_view`).
     fn structure_view_address(&self, compute: bool, slot: u8, dword: u32) -> Option<u64> {
@@ -4690,6 +4713,9 @@ impl State {
             // The host structure view a ray query traces (`bind` binds it); the shader
             // does not read the dword.
             return 0;
+        }
+        if kind == larp_shader::emit::USER_TABLE_WORD {
+            return self.table_word(compute, slot, dword);
         }
         if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
             once!(kind, "host value: a shader reads one this build does not know, it reads 0");
@@ -8814,9 +8840,15 @@ impl State {
         let Some((user_param, user_dwords)) = stage.user_data else {
             return false;
         };
-        let Some(entry) = t.host.user_data.iter().find(|u| u.root == RootType::Table && u.slot == slot) else {
-            return false;
+        // The table's user-data dword, and the entries of its list the stage takes from its
+        // user data (`larp_shader::emit::USER_TABLE_WORD`): what the replay sets again.
+        let entry = t.host.user_data.iter().find(|u| u.root == RootType::Table && u.slot == slot);
+        let words_of = |u: &&larp_shader::emit::UserData| {
+            u.root == RootType::Other(larp_shader::emit::USER_TABLE_WORD) && u.slot == slot
         };
+        if entry.is_none() && !t.host.user_data.iter().any(|u| words_of(&u)) {
+            return false;
+        }
         let Some(plan) = stage.plan.tables.iter().find(|tp| tp.slot == slot) else {
             return false;
         };
@@ -8826,7 +8858,10 @@ impl State {
         let Some(mut values) = self
             .sent
             .current_constants(false, user_param)
-            .filter(|v| v.len() == user_dwords as usize && (entry.index as usize) < v.len())
+            .filter(|v| {
+                v.len() == user_dwords as usize
+                    && t.host.user_data.iter().filter(|u| Some(*u) == entry || words_of(u)).all(|u| (u.index as usize) < v.len())
+            })
             .map(<[u32]>::to_vec)
         else {
             return false;
@@ -8893,7 +8928,12 @@ impl State {
         if host_heap.gpu_handle(chunk_view).ptr != bound {
             return false;
         }
-        values[entry.index as usize] = (offset * 8) as u32;
+        if let Some(entry) = entry {
+            values[entry.index as usize] = (offset * 8) as u32;
+        }
+        for u in t.host.user_data.iter().filter(|u| words_of(u)) {
+            values[u.index as usize] = words.get(u.dword as usize).copied().unwrap_or(0);
+        }
         let output = &replay.output;
         let rtv = host.rtv(0, Some(output), None);
         crate::cardzones::own(list, "layer: frame generation's colour without the interface (HDR replay)");

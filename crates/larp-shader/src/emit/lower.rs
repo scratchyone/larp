@@ -2906,6 +2906,51 @@ pub fn host_uses_hw_f16_rtz() -> bool {
     env.unwrap_or_else(|| HOST_HW_F16_RTZ.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Most list words a stage takes from its user data ([`table_words`]).
+pub const TABLE_WORDS_MOST: usize = 8;
+/// Most user-data dwords a stage that takes list words may have: the host
+/// binds user data as root constants, and a root signature holds 64 dwords
+/// for every stage together.
+pub const TABLE_WORDS_USER_MOST: u32 = 24;
+/// A list word is taken from user data only for an entry at a byte below
+/// this in its table (an offset the host's list offset cannot carry into).
+pub const TABLE_WORD_BYTES_MOST: u32 = 1 << 16;
+
+/// Whether a pixel or compute program takes the words of its view tables'
+/// lists at entries its code fixes from the user data the host fills when
+/// it binds ([`super::shader::USER_TABLE_WORD`]), instead of loading them
+/// from `t<SLOT_TABLES>`. Off unless `LARP_TABLE_WORDS` is `1`.
+pub fn table_words() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_TABLE_WORDS.with(std::cell::Cell::get) {
+        return v;
+    }
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var("LARP_TABLE_WORDS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TABLE_WORDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`table_words`] set to `on` on this thread (tests).
+#[cfg(test)]
+pub(crate) fn with_table_words<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TABLE_WORDS.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_TABLE_WORDS.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    f()
+}
+
 /// Whether the host D3D12 adapter supports SM 6.2+ native 16-bit shader ops.
 pub fn host_native16() -> bool {
     #[cfg(test)]
@@ -10966,6 +11011,12 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
+        if root == RootType::Table
+            && !sampler
+            && let Some(word) = self.table_word(load, first, &a)
+        {
+            return Ok(word);
+        }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
@@ -10992,6 +11043,52 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         Ok(self.heap_slot(root, addr, sampler))
+    }
+
+    /// With [`table_words`] on: the word of a view table's list
+    /// ([`super::shader::SLOT_TABLES`]) that the scalar load at `load`
+    /// (address `a`) reads at dword `first`, as the host gives it in the
+    /// user data when it binds ([`super::shader::USER_TABLE_WORD`]), in
+    /// place of a load from the list. Only for an entry at a place the
+    /// code fixes (no computed term, no immediate offset register, no
+    /// waterfall loop), in a pixel or compute program (descriptors that
+    /// may reach a written position keep the list load), and while the
+    /// stage's user data stays within [`TABLE_WORDS_USER_MOST`] dwords.
+    fn table_word(&mut self, load: Site, first: u8, a: &crate::resource::Address) -> Option<V> {
+        if !table_words() || !matches!(self.x.native.stage, HwStage::Ps | HwStage::Cs) {
+            return None;
+        }
+        if a.dynamic.is_some() || self.x.res.waterfall.loads.contains(&load) {
+            return None;
+        }
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        let Fields::Smem { soffset, .. } = &li.fields else {
+            return None;
+        };
+        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+            return None;
+        }
+        let rp = *self.x.native.layout.get(a.param)?;
+        if rp.root != RootType::Table {
+            return None;
+        }
+        let dword = a.offset.checked_add(4 * u32::from(first))? / 4;
+        if a.offset >= TABLE_WORD_BYTES_MOST {
+            return None;
+        }
+        let entry = dword / 8;
+        let kind = RootType::Other(super::shader::USER_TABLE_WORD);
+        let known = self.user_reads.values().any(|u| u.root == kind && u.slot == rp.slot && u.dword == entry);
+        if !known {
+            let words = self.user_reads.values().filter(|u| u.root == kind).count();
+            let first = self.user_first();
+            let start = self.x.native.layout.iter().map(|e| u32::from(e.user_data) + e.sgprs).max().unwrap_or(0);
+            let end = self.user_reads.keys().next_back().map_or(0, |&k| k + 1).max(start.saturating_sub(first));
+            if words >= TABLE_WORDS_MOST || end + 2 > TABLE_WORDS_USER_MOST {
+                return None;
+            }
+        }
+        Some(self.host_word(kind, rp.slot, entry))
     }
 
     /// The heap index of the descriptor at byte `addr` of what a root

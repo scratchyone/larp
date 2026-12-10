@@ -632,7 +632,7 @@ pub(crate) struct TablePlan {
 impl Plan {
     pub(super) fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
-        use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
+        use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_TABLE_WORD, USER_VIEW_BIAS, sites};
         let host = &t.host;
         let mut biased = [0u64; 4];
         for u in host.user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)) {
@@ -647,11 +647,20 @@ impl Plan {
                 .map(|u| (u.slot, u.dword));
         }
         let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
+        // The list entries the stage takes from its user data (`USER_TABLE_WORD`): their
+        // tables' lists are placed at every bind, and reach those entries.
+        let table_words: Vec<(u8, u32)> = host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Other(USER_TABLE_WORD))
+            .map(|u| (u.slot, u.dword))
+            .collect();
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
             .filter(|u| u.root == RootType::Table)
             .map(|u| u.slot)
+            .chain(table_words.iter().map(|w| w.0))
             .chain(table_used.iter().map(|u| u.slot))
             .collect();
         slots.sort_unstable();
@@ -667,6 +676,11 @@ impl Plan {
                         named.resize(k + 1, None);
                     }
                     named[k].get_or_insert(u.kind);
+                }
+                for &(_, entry) in table_words.iter().filter(|w| w.0 == slot) {
+                    if named.len() <= entry as usize {
+                        named.resize(entry as usize + 1, None);
+                    }
                 }
                 let mut named_bits = vec![0u64; named.len().div_ceil(64)];
                 for (k, _) in named.iter().enumerate().filter(|(_, kind)| kind.is_some()) {
@@ -707,7 +721,7 @@ impl Plan {
             })
             .collect();
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            lists: host.root_srvs.contains(&SLOT_TABLES) || !table_words.is_empty(),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
