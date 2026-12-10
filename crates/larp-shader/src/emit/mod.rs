@@ -230,6 +230,9 @@ pub fn loop_report() -> bool {
 ///   non-speculative anticipable read-only SRV load hoisting, `select` branch
 ///   fact learning, `legacy_mul` constant-factor guard narrowing, and
 ///   dominator-tree late sinking).
+///   33554432 sound float facts for 512 beyond arithmetic (a `sampleCmp*`
+///   result is in [0, 1] and never NaN; `max(x, +0.0)` with its signed-zero
+///   fixup reads NaN, -0.0 and +0.0 alike).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
