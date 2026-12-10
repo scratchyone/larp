@@ -169,3 +169,8 @@ fn scalar_in_divergent() {
 fn scalar_if_else() {
     check(programs::SCALAR_IF_ELSE, false);
 }
+
+#[test]
+fn scalar_out_of_loop() {
+    check(programs::SCALAR_OUT_OF_LOOP, false);
+}
