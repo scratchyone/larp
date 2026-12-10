@@ -60,6 +60,7 @@ fn row(i: usize, c: &[u8], dump: Option<&str>) -> Option<String> {
     };
     if std::env::var_os("SPIRV_CENSUS_DIR").is_some() {
         eprintln!("{}", l.function);
+        eprintln!("machine reasons: {:?}", l.stats.machine_by_reason);
     }
     let machine = l.function.machine_ops();
     let wave = if l.function.wave64 { "w64" } else { "w32" };

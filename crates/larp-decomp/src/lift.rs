@@ -1364,7 +1364,9 @@ impl<'a> L<'a> {
                 }
             }
             Fields::Image { data, addr, rsrc, sampler, dmask, dim, unorm, r128, a16, d16, tfe, lwe, cache } => {
-                if *tfe || *lwe || *r128 || *d16 && name.starts_with("image_atomic") {
+                // r128 (a 4-dword resource) is how the ray-tracing node test names its
+                // descriptor.
+                if *tfe || *lwe || *r128 && !name.starts_with("image_bvh") || *d16 && name.starts_with("image_atomic") {
                     return Err("an image op with d16/tfe/lwe/r128");
                 }
                 let rn = Self::regs(rsrc).len() as u8;
@@ -1381,7 +1383,12 @@ impl<'a> L<'a> {
                 }
                 let info = ImageInfo { dim: *dim, dmask: *dmask, unorm: *unorm, a16: *a16, d16: *d16, glc: cache.glc, slc: cache.slc, dlc: cache.dlc };
                 let mode = sample_mode(name);
-                let op = if name.starts_with("image_sample") {
+                let op = if name.starts_with("image_bvh") {
+                    // Args: the 4 descriptor dwords, then the address dwords as the ISA
+                    // lays them out (node pointer, 1 or 2 dwords; extent; origin; direction;
+                    // inverse direction).
+                    Op::BvhIntersect { a16: *a16, b64: name.starts_with("image_bvh64") }
+                } else if name.starts_with("image_sample") {
                     Op::Sample { desc: DescRef::Dwords, samp: SampRef::Dwords, mode, info }
                 } else if name.starts_with("image_gather4") {
                     Op::Gather { desc: DescRef::Dwords, samp: SampRef::Dwords, mode, info }

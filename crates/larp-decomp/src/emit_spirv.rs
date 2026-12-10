@@ -1868,6 +1868,10 @@ impl<'f> SpirvEmitter<'f> {
                 };
                 out.push(r);
             }
+            Op::BvhIntersect { a16: false, b64 } => {
+                self.rule(Rule::EnvOp);
+                out = self.bvh(i, a, *b64)?;
+            }
             Op::Machine(m) => return Err(EmitError::Machine(m.name().unwrap_or("?").to_owned())),
             other => return Err(EmitError::Unsupported(crate::splice::op_name(other).chars().take(60).collect())),
         }
@@ -3896,6 +3900,301 @@ impl SpirvEmitter<'_> {
         let mut res = Vec::new();
         for w in out {
             res.push(self.from_u32(w, s)?);
+        }
+        Ok(res)
+    }
+}
+
+// ---- ray-tracing node test (larp-shader emit/intersect.rs op for op, as larp-spirv bvh.rs) ----
+
+impl SpirvEmitter<'_> {
+    /// Several values joined after `if c { then() }` (else `other`).
+    fn if_values(&mut self, c: Id, ty: &[Id], other: &[Id], then: &mut dyn FnMut(&mut Self) -> Result<Vec<Id>>) -> Result<Vec<Id>> {
+        let from = self.blk()?;
+        let from_l = self.blocks[from].label;
+        let (tb, join) = (self.new_block(), self.new_block());
+        let (tl, jl) = (self.blocks[tb].label, self.blocks[join].label);
+        self.terminate(Some((o::SELECTION_MERGE, vec![jl, 0])), o::BRANCH_CONDITIONAL, &[c, tl, jl]);
+        self.enter(tb);
+        let vs = then(self)?;
+        let end = self.blk()?;
+        let end_l = self.blocks[end].label;
+        self.terminate(None, o::BRANCH, &[jl]);
+        self.enter(join);
+        let mut out = Vec::new();
+        for k in 0..vs.len() {
+            out.push(self.phi(join, ty[k], vec![(vs[k], end_l), (other[k], from_l)]));
+        }
+        Ok(out)
+    }
+
+    fn node_words(&mut self, node: Id, extra: Option<Id>, offset: u32, count: u32) -> Result<Vec<Id>> {
+        let mut at = node;
+        if let Some(e) = extra {
+            let e = self.zext64(e)?;
+            at = self.add64(at, e)?;
+        }
+        let mut out = Vec::new();
+        for k in 0..count {
+            let off = self.k64(u64::from(offset + 4 * k));
+            let a = self.add64(at, off)?;
+            out.push(self.load_dword(a)?);
+        }
+        Ok(out)
+    }
+
+    fn bvh(&mut self, i: &Inst, a: &[Vec<Id>], wide: bool) -> Result<Vec<Id>> {
+        use larp_shader::bvh;
+        let (u, b, f) = (self.t.u32_, self.t.bool_, self.t.f32_);
+        let desc = i.args[0];
+        let (Some(word1), Some(word3)) = (self.const_elem(desc, 1, 0), self.const_elem(desc, 3, 0)) else {
+            return Err(EmitError::Env("a ray-tracing structure descriptor from a table".into()));
+        };
+        if word3 >> 28 != bvh::DESCRIPTOR_TYPE || word3 & bvh::RETURN_BARYCENTRICS == 0 {
+            return Err(EmitError::Env("a ray-tracing structure descriptor of another kind".into()));
+        }
+        let sort = word1 & bvh::BOX_SORT != 0;
+        let x: Vec<Id> = a[1..].iter().flatten().copied().collect();
+        let xs: Vec<Scalar> = i.args[1..].iter().flat_map(|&v| std::iter::repeat_n(self.f.ty(v).scalar, usize::from(self.f.ty(v).lanes.max(1)))).collect();
+        if x.len() != if wide { 12 } else { 11 } {
+            return Err(EmitError::Malformed("ray-tracing node test operands".into()));
+        }
+        let mut xu = Vec::new();
+        for (k, &v) in x.iter().enumerate() {
+            xu.push(self.as_u32(v, if xs[k] == Scalar::F32 { Scalar::F32 } else { Scalar::I32 })?);
+        }
+        let (w0, w1) = (a[0][0], a[0][1]);
+        let pointer = xu[0];
+        let pointer_high = if wide { xu[1] } else { self.k32(0) };
+        let fl: Vec<Id> = xu[1 + usize::from(wide)..].iter().map(|&v| self.i(o::BITCAST, f, &[v])).collect::<Result<_>>()?;
+        // D3D12 flushes denormal inputs of the compares and min/max below (G5); arithmetic
+        // flushes them on both APIs, so flushing the ray's floats once is exact.
+        let mut fz = Vec::new();
+        for &v in &fl {
+            fz.push(self.ftz(v, Scalar::F32)?);
+        }
+        let (extent, origin, direction, inverse) = (fz[0], [fz[1], fz[2], fz[3]], [fz[4], fz[5], fz[6]], [fz[7], fz[8], fz[9]]);
+        let u64_ = self.t.u64_;
+        let byte = self.k32(0xff);
+        let bh = self.i(o::BITWISE_AND, u, &[w1, byte])?;
+        let lo = self.zext64(w0)?;
+        let hi = self.zext64(bh)?;
+        let k32 = self.k32(32);
+        let hs = self.i(o::SHIFT_LEFT_LOGICAL, u64_, &[hi, k32])?;
+        let base = self.i(o::BITWISE_OR, u64_, &[lo, hs])?;
+        let k8 = self.k32(8);
+        let base = self.i(o::SHIFT_LEFT_LOGICAL, u64_, &[base, k8])?;
+        let plo = self.zext64(pointer)?;
+        let phi_ = self.zext64(pointer_high)?;
+        let phs = self.i(o::SHIFT_LEFT_LOGICAL, u64_, &[phi_, k32])?;
+        let p = self.i(o::BITWISE_OR, u64_, &[plo, phs])?;
+        let (k3, k6) = (self.k32(3), self.k32(6));
+        let p = self.i(o::SHIFT_RIGHT_LOGICAL, u64_, &[p, k3])?;
+        let p = self.i(o::SHIFT_LEFT_LOGICAL, u64_, &[p, k6])?;
+        let node = self.add64(base, p)?;
+        let (c7, c6, c4) = (self.k32(7), self.k32(6), self.k32(4));
+        let kind = self.i(o::BITWISE_AND, u, &[pointer, c7])?;
+        let pair = self.i(o::BITWISE_AND, u, &[pointer, c6])?;
+        let is_box = self.i(o::I_EQUAL, b, &[pair, c4])?;
+        let is_tri = self.i(o::U_LESS_THAN, b, &[kind, c4])?;
+        let miss: Vec<Id> = bvh::MISS.iter().map(|m| self.k32(m.to_bits())).collect();
+        let tys = [u; 4];
+        let after_box = self.if_values(is_box, &tys, &miss, &mut |me| me.bvh_boxes(node, kind, extent, origin, inverse, sort))?;
+        let result = self.if_values(is_tri, &tys, &after_box, &mut |me| me.bvh_triangle(node, kind, origin, direction, inverse))?;
+        let s = i.ty.scalar;
+        result.iter().map(|&w| self.from_u32(w, s)).collect()
+    }
+
+    fn bvh_boxes(&mut self, node: Id, kind: Id, extent: Id, origin: [Id; 3], inverse: [Id; 3], sort: bool) -> Result<Vec<Id>> {
+        use larp_shader::bvh;
+        let (u, b, f) = (self.t.u32_, self.t.bool_, self.t.f32_);
+        let children = self.node_words(node, None, 0, 4)?;
+        let c5 = self.k32(5);
+        let wide = self.i(o::I_EQUAL, b, &[kind, c5])?;
+        let zero = self.m.constant(f, 0);
+        let undef = vec![zero; 24];
+        let ftys = [f; 24];
+        let after_wide = self.if_values(wide, &ftys, &undef, &mut |me| {
+            let words = me.node_words(node, None, 16, 24)?;
+            words.iter().map(|&w| me.i(o::BITCAST, f, &[w])).collect()
+        })?;
+        let half = self.i(o::LOGICAL_NOT, b, &[wide])?;
+        let coords = self.if_values(half, &ftys, &after_wide, &mut |me| {
+            let words = me.node_words(node, None, 16, 12)?;
+            let v2 = me.m.type_vector(f, 2);
+            let mut out = Vec::new();
+            for w in words {
+                let p = me.ext(v2, 62, &[w])?;
+                out.push(me.i(o::COMPOSITE_EXTRACT, f, &[p, 0])?);
+                out.push(me.i(o::COMPOSITE_EXTRACT, f, &[p, 1])?);
+            }
+            Ok(out)
+        })?;
+        let most = self.m.constant(f, f32::MAX.to_bits());
+        let least = self.m.constant(f, (-f32::MAX).to_bits());
+        let mut inv = [zero; 3];
+        for k in 0..3 {
+            let x = self.ext(f, g::N_MAX, &[inverse[k], least])?;
+            inv[k] = self.ext(f, g::N_MIN, &[x, most])?;
+        }
+        let none = self.k32(bvh::NONE);
+        let infinity = self.m.constant(f, f32::INFINITY.to_bits());
+        let mut ids = [none; 4];
+        let mut dist = [infinity; 4];
+        for n in 0..4 {
+            let bx = &coords[6 * n..6 * n + 6];
+            let (mut near, mut far) = ([zero; 3], [zero; 3]);
+            for ax in 0..3 {
+                let low = self.farith(o::F_SUB, f, bx[ax], origin[ax])?;
+                let low = self.farith(o::F_MUL, f, low, inv[ax])?;
+                let high = self.farith(o::F_SUB, f, bx[3 + ax], origin[ax])?;
+                let high = self.farith(o::F_MUL, f, high, inv[ax])?;
+                near[ax] = self.ext(f, g::N_MIN, &[low, high])?;
+                far[ax] = self.ext(f, g::N_MAX, &[low, high])?;
+            }
+            let enter = self.ext(f, g::N_MAX, &[near[0], near[1]])?;
+            let enter = self.ext(f, g::N_MAX, &[enter, near[2]])?;
+            let leave = self.ext(f, g::N_MIN, &[far[0], far[1]])?;
+            let leave = self.ext(f, g::N_MIN, &[leave, far[2]])?;
+            let from = self.ext(f, g::N_MAX, &[enter, zero])?;
+            let through = self.i(o::F_ORD_GREATER_THAN_EQUAL, b, &[leave, from])?;
+            let before = self.i(o::F_ORD_LESS_THAN, b, &[enter, extent])?;
+            let bits = self.i(o::BITCAST, u, &[bx[0]])?;
+            let mask = self.k32(0x7FFF_FFFF);
+            let abs = self.i(o::BITWISE_AND, u, &[bits, mask])?;
+            let infb = self.k32(0x7F80_0000);
+            let off = self.i(o::U_GREATER_THAN, b, &[abs, infb])?;
+            let on = self.i(o::LOGICAL_NOT, b, &[off])?;
+            let hit = self.i(o::LOGICAL_AND, b, &[through, before])?;
+            let hit = self.i(o::LOGICAL_AND, b, &[hit, on])?;
+            ids[n] = self.sel(u, hit, children[n], none)?;
+            dist[n] = self.sel(f, hit, enter, infinity)?;
+        }
+        if sort {
+            for (x, y) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
+                let swap = self.i(o::F_ORD_LESS_THAN, b, &[dist[y], dist[x]])?;
+                let (dx, dy) = (dist[x], dist[y]);
+                dist[x] = self.sel(f, swap, dy, dx)?;
+                dist[y] = self.sel(f, swap, dx, dy)?;
+                let (ix, iy) = (ids[x], ids[y]);
+                ids[x] = self.sel(u, swap, iy, ix)?;
+                ids[y] = self.sel(u, swap, ix, iy)?;
+            }
+        }
+        Ok(ids.to_vec())
+    }
+
+    fn bvh_triangle(&mut self, node: Id, kind: Id, origin: [Id; 3], direction: [Id; 3], inverse: [Id; 3]) -> Result<Vec<Id>> {
+        use larp_shader::bvh;
+        let (u, b, f) = (self.t.u32_, self.t.bool_, self.t.f32_);
+        let id = self.node_words(node, None, 60, 1)?[0];
+        let (k2, k3, k12, k15) = (self.k32(2), self.k32(3), self.k32(12), self.k32(15));
+        let shift = self.i(o::SHIFT_LEFT_LOGICAL, u, &[kind, k3])?;
+        let id = self.i(o::SHIFT_RIGHT_LOGICAL, u, &[id, shift])?;
+        let ii = self.i(o::BITWISE_AND, u, &[id, k3])?;
+        let j = self.i(o::SHIFT_RIGHT_LOGICAL, u, &[id, k2])?;
+        let j = self.i(o::BITWISE_AND, u, &[j, k3])?;
+        let first = self.i(o::I_SUB, u, &[k3, ii])?;
+        let first = self.i(o::I_SUB, u, &[first, j])?;
+        let first = self.i(o::BITWISE_AND, u, &[first, k3])?;
+        let (k0, k1) = (self.k32(0), self.k32(1));
+        let maps: Vec<Id> = (0..4).map(|n| self.k32(bvh::vertex_map(n))).collect();
+        let is0 = self.i(o::I_EQUAL, b, &[kind, k0])?;
+        let is1 = self.i(o::I_EQUAL, b, &[kind, k1])?;
+        let is2 = self.i(o::I_EQUAL, b, &[kind, k2])?;
+        let map = self.sel(u, is2, maps[2], maps[3])?;
+        let map = self.sel(u, is1, maps[1], map)?;
+        let map = self.sel(u, is0, maps[0], map)?;
+        let mut p = Vec::new();
+        for n in [first, ii, j] {
+            let nib = self.i(o::SHIFT_LEFT_LOGICAL, u, &[n, k2])?;
+            let vertex = self.i(o::SHIFT_RIGHT_LOGICAL, u, &[map, nib])?;
+            let vertex = self.i(o::BITWISE_AND, u, &[vertex, k15])?;
+            let byte = self.i(o::I_MUL, u, &[vertex, k12])?;
+            let words = self.node_words(node, Some(byte), 0, 3)?;
+            let mut r = [k0; 3];
+            for ax in 0..3 {
+                let fw = self.i(o::BITCAST, f, &[words[ax]])?;
+                r[ax] = self.farith(o::F_SUB, f, fw, origin[ax])?;
+            }
+            p.push(r);
+        }
+        let fzero = self.m.constant(f, 0);
+        let mut size = [fzero; 3];
+        for ax in 0..3 {
+            size[ax] = self.ext(f, g::F_ABS, &[direction[ax]])?;
+        }
+        let xy = self.i(o::F_ORD_GREATER_THAN_EQUAL, b, &[size[0], size[1]])?;
+        let xz = self.i(o::F_ORD_GREATER_THAN_EQUAL, b, &[size[0], size[2]])?;
+        let yz = self.i(o::F_ORD_GREATER_THAN_EQUAL, b, &[size[1], size[2]])?;
+        let z0 = self.i(o::LOGICAL_AND, b, &[xy, xz])?;
+        let nxy = self.i(o::LOGICAL_NOT, b, &[xy])?;
+        let z1 = self.i(o::LOGICAL_AND, b, &[nxy, yz])?;
+        let pick = |me: &mut Self, q: [Id; 3], n: usize| -> Result<Id> {
+            let rest = me.sel(f, z1, q[(1 + n) % 3], q[(2 + n) % 3])?;
+            me.sel(f, z0, q[n % 3], rest)
+        };
+        let dz = pick(self, direction, 0)?;
+        let backwards = self.i(o::F_ORD_LESS_THAN, b, &[dz, fzero])?;
+        let axes = |me: &mut Self, q: [Id; 3]| -> Result<[Id; 3]> {
+            let (x, y) = (pick(me, q, 1)?, pick(me, q, 2)?);
+            Ok([me.sel(f, backwards, y, x)?, me.sel(f, backwards, x, y)?, pick(me, q, 0)?])
+        };
+        let d = axes(self, direction)?;
+        let sz = pick(self, inverse, 0)?;
+        let sx = self.farith(o::F_MUL, f, d[0], sz)?;
+        let sy = self.farith(o::F_MUL, f, d[1], sz)?;
+        let mut sh = Vec::new();
+        for r in p {
+            let r = axes(self, r)?;
+            let x = self.farith(o::F_MUL, f, sx, r[2])?;
+            let x = self.farith(o::F_SUB, f, r[0], x)?;
+            let y = self.farith(o::F_MUL, f, sy, r[2])?;
+            let y = self.farith(o::F_SUB, f, r[1], y)?;
+            let z = self.farith(o::F_MUL, f, sz, r[2])?;
+            sh.push((x, y, z));
+        }
+        let [(ax, ay, az), (bx, by, bz), (cx, cy, cz)] = sh[..] else { unreachable!() };
+        let cross = |me: &mut Self, p: Id, q: Id, r: Id, s: Id| -> Result<Id> {
+            let a = me.farith(o::F_MUL, f, p, q)?;
+            let c = me.farith(o::F_MUL, f, r, s)?;
+            me.farith(o::F_SUB, f, a, c)
+        };
+        let uu = cross(self, cx, by, cy, bx)?;
+        let v = cross(self, ax, cy, ay, cx)?;
+        let w = cross(self, bx, ay, by, ax)?;
+        let any = |me: &mut Self, p: u16| -> Result<Id> {
+            let a = me.i(p, b, &[uu, fzero])?;
+            let c = me.i(p, b, &[v, fzero])?;
+            let d = me.i(p, b, &[w, fzero])?;
+            let a = me.i(o::LOGICAL_OR, b, &[a, c])?;
+            me.i(o::LOGICAL_OR, b, &[a, d])
+        };
+        let behind = any(self, o::F_ORD_LESS_THAN)?;
+        let before = any(self, o::F_ORD_GREATER_THAN)?;
+        let outside = self.i(o::LOGICAL_AND, b, &[behind, before])?;
+        let inside = self.i(o::LOGICAL_NOT, b, &[outside])?;
+        let det = self.farith(o::F_ADD, f, v, w)?;
+        let det = self.farith(o::F_ADD, f, uu, det)?;
+        let t = self.farith(o::F_MUL, f, uu, az)?;
+        let t2 = self.farith(o::F_MUL, f, v, bz)?;
+        let t = self.farith(o::F_ADD, f, t, t2)?;
+        let t2 = self.farith(o::F_MUL, f, w, cz)?;
+        let t = self.farith(o::F_ADD, f, t, t2)?;
+        let front = self.i(o::F_ORD_GREATER_THAN, b, &[det, fzero])?;
+        let fa = self.i(o::F_ORD_GREATER_THAN_EQUAL, b, &[t, fzero])?;
+        let front = self.i(o::LOGICAL_AND, b, &[front, fa])?;
+        let back = self.i(o::F_ORD_LESS_THAN, b, &[det, fzero])?;
+        let ba = self.i(o::F_ORD_LESS_THAN_EQUAL, b, &[t, fzero])?;
+        let back = self.i(o::LOGICAL_AND, b, &[back, ba])?;
+        let ahead = self.i(o::LOGICAL_OR, b, &[front, back])?;
+        let hit = self.i(o::LOGICAL_AND, b, &[inside, ahead])?;
+        let outs = [t, det, v, w];
+        let mut res = Vec::new();
+        for n in 0..4 {
+            let m = self.m.constant(f, bvh::MISS[n].to_bits());
+            let x = self.sel(f, hit, outs[n], m)?;
+            res.push(self.i(o::BITCAST, u, &[x])?);
         }
         Ok(res)
     }
