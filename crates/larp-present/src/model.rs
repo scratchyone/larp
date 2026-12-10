@@ -33,6 +33,7 @@ pub fn fetch(p: &PlaneSpec, data: &[u8], x: u32, y: u32) -> [f32; 4] {
         }
         PlaneFormat::Rgba8 => [0, 1, 2, 3].map(|k| data[i + k] as f32 / 255.0),
         PlaneFormat::Bgra8 => [2, 1, 0, 3].map(|k| data[i + k] as f32 / 255.0),
+        PlaneFormat::R16Float => [f16_to_f32(u16::from_le_bytes([data[i], data[i + 1]])), 0.0, 0.0, 1.0],
     }
 }
 

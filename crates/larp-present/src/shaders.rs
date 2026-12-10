@@ -2,22 +2,48 @@
 
 use larp_rhi::ShaderCode;
 
-/// `larp-gpu`'s composite source file, the one source of the HLSL.
-const PLANES_RS: &str = include_str!("../../larp-gpu/src/planes.rs");
+/// `larp-gpu` source files the HLSL is taken from (the one source).
+const SOURCES: &[(&str, &str)] = &[
+    ("planes.rs", include_str!("../../larp-gpu/src/planes.rs")),
+    ("uicolour.rs", include_str!("../../larp-gpu/src/uicolour.rs")),
+];
 
-/// blake3 of the HLSL text the committed binaries were made from.
-const MADE_FROM: &str = include_str!("../shaders/planes.source.blake3");
+/// `file const blake3` per HLSL text the committed binaries were made from.
+const MADE_FROM: &str = include_str!("../shaders/sources.blake3");
 
-/// The HLSL between `const SOURCE: &str = r#"` and `"#;` in `planes.rs`.
+/// The HLSL of `const <name>: &str = r"..."` (or `r#"..."#`) in `file`.
+pub fn hlsl(file: &str, name: &str) -> Option<&'static str> {
+    let text = SOURCES.iter().find(|(f, _)| *f == file)?.1;
+    let head = format!("const {name}: &str = r");
+    let at = text.find(&head)? + head.len();
+    let hashes = text[at..].bytes().take_while(|&b| b == b'#').count();
+    let start = at + hashes + 1;
+    let close = format!("\"{}", "#".repeat(hashes));
+    let len = text[start..].find(&format!("{close};"))?;
+    Some(&text[start..start + len])
+}
+
+/// The composite's HLSL (`planes.rs` `SOURCE`).
 pub fn planes_source() -> Option<&'static str> {
-    let start = PLANES_RS.find("const SOURCE: &str = r#\"")? + "const SOURCE: &str = r#\"".len();
-    let len = PLANES_RS[start..].find("\"#;")?;
-    Some(&PLANES_RS[start..start + len])
+    hlsl("planes.rs", "SOURCE")
+}
+
+/// Every committed binary's HLSL that changed since `shaders/gen.sh` ran.
+pub fn stale() -> Vec<String> {
+    MADE_FROM
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let (file, name, hash) = (w.next()?, w.next()?, w.next()?);
+            let now = hlsl(file, name).map(|s| blake3::hash(s.as_bytes()).to_hex().to_string());
+            (now.as_deref() != Some(hash)).then(|| format!("{file} {name}"))
+        })
+        .collect()
 }
 
 /// Whether the committed DXBC/SPIR-V were generated from today's HLSL.
 pub fn source_is_current() -> bool {
-    planes_source().is_some_and(|s| blake3::hash(s.as_bytes()).to_hex().as_str() == MADE_FROM.trim())
+    stale().is_empty()
 }
 
 /// FXC's output for the vertex stage (`corner`, `vs_5_1`): the bytes D3D12 runs.
@@ -37,11 +63,18 @@ pub const PLANES_PS: ShaderCode<'static> =
 pub const PLANES_PS_MULADD: ShaderCode<'static> =
     ShaderCode { dxil: PLANES_PS_DXBC, spirv: include_bytes!("../shaders/planes_ps_muladd.spv") };
 
+/// `uicolour.rs` `SOURCE` (`main`, `cs_5_1`): t0..t2, u0, 16 push bytes.
+pub const UICOLOUR_CS: ShaderCode<'static> = ShaderCode {
+    dxil: include_bytes!("../shaders/uicolour_cs.dxbc"),
+    spirv: include_bytes!("../shaders/uicolour_cs.spv"),
+};
+
 #[cfg(test)]
 mod tests {
     #[test]
-    fn composite_binaries_match_planes_rs() {
-        assert!(super::planes_source().is_some(), "planes.rs has no SOURCE string");
-        assert!(super::source_is_current(), "planes.rs's HLSL changed: run crates/larp-present/shaders/gen.sh");
+    fn binaries_match_larp_gpu_hlsl() {
+        assert!(super::planes_source().is_some_and(|s| s.contains("float4 texel(")), "planes.rs's SOURCE not found");
+        assert!(super::hlsl("uicolour.rs", "SOURCE").is_some_and(|s| s.contains("RWTexture2D")), "uicolour.rs's SOURCE");
+        assert_eq!(super::stale(), Vec::<String>::new(), "HLSL changed: run crates/larp-present/shaders/gen.sh");
     }
 }

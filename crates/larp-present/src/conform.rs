@@ -24,6 +24,7 @@ pub enum PlaneFormat {
     Rgb10A2,
     Rgba8,
     Bgra8,
+    R16Float,
 }
 
 impl PlaneFormat {
@@ -33,6 +34,7 @@ impl PlaneFormat {
             PlaneFormat::Rgb10A2 => Format::Rgb10A2Unorm,
             PlaneFormat::Rgba8 => Format::Rgba8Unorm,
             PlaneFormat::Bgra8 => Format::Bgra8Unorm,
+            PlaneFormat::R16Float => Format::R16Float,
         }
     }
     pub fn dxgi(self) -> u32 {
@@ -41,10 +43,15 @@ impl PlaneFormat {
             PlaneFormat::Rgb10A2 => dxgi::R10G10B10A2_UNORM,
             PlaneFormat::Rgba8 => 28,
             PlaneFormat::Bgra8 => 87,
+            PlaneFormat::R16Float => 54,
         }
     }
     pub fn bytes(self) -> u32 {
-        if self == PlaneFormat::Rgba16Float { 8 } else { 4 }
+        match self {
+            PlaneFormat::Rgba16Float => 8,
+            PlaneFormat::R16Float => 2,
+            _ => 4,
+        }
     }
 }
 
@@ -60,6 +67,9 @@ pub enum Fill {
     /// SDR interface: hashed colour, premultiplied by a hashed alpha, with
     /// whole rows of alpha 0 and of alpha 255.
     UiPremul { seed: u32 },
+    /// One fp16 channel, the interface replay's `1 - alpha`: 0, 1, every
+    /// 1/2048 step next to one, ramps, and some below 0, above 1 and NaN.
+    UnderHalf { seed: u32 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -95,7 +105,7 @@ fn hash(mut x: u32) -> u32 {
     x ^ (x >> 16)
 }
 
-fn f32_to_f16(v: f32) -> u16 {
+pub(crate) fn f32_to_f16(v: f32) -> u16 {
     let b = v.to_bits();
     let sign = ((b >> 16) & 0x8000) as u16;
     let exp = ((b >> 23) & 0xff) as i32;
@@ -143,6 +153,19 @@ pub fn texels(p: &PlaneSpec) -> Vec<u8> {
                     }
                 }
                 Fill::Bytes { seed } => out.extend(hash(i + seed * 104_729).to_le_bytes()),
+                Fill::UnderHalf { seed } => {
+                    let r = hash(i + seed * 32_452_843);
+                    let v = match r % 11 {
+                        0 => 0.0,
+                        1 => 1.0,
+                        2 => 1.0 - ((r >> 8) % 64) as f32 / 2048.0,
+                        3 => -0.25,
+                        4 => 1.5,
+                        5 => f32::NAN,
+                        _ => ((r >> 8) & 0xffff) as f32 / 65535.0,
+                    };
+                    out.extend(f32_to_f16(v).to_le_bytes());
+                }
                 Fill::UiPremul { seed } => {
                     let r = hash(i + seed * 15_485_863);
                     let a = match y % 5 {
@@ -242,11 +265,11 @@ pub struct Capture {
     pub bytes: Vec<u8>,
 }
 
-fn tex_barrier<'a, D: Device>(t: &'a D::Texture, from: Layout, to: Layout) -> TextureBarrier<'a, D> {
+pub(crate) fn tex_barrier<'a, D: Device>(t: &'a D::Texture, from: Layout, to: Layout) -> TextureBarrier<'a, D> {
     planes::whole::<D>(t, from, to)
 }
 
-fn upload_plane<D: Device>(h: &Harness<D>, p: &PlaneSpec) -> Result<D::Texture> {
+pub(crate) fn upload_plane<D: Device>(h: &Harness<D>, p: &PlaneSpec) -> Result<D::Texture> {
     let desc = TextureDesc::d2(p.format.rhi(), p.width, p.height, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
     let t = h.dev.create_texture(&desc, larp_rhi::Placement::Committed)?;
     let data = texels(p);
@@ -288,7 +311,7 @@ impl<D: Device> Harness<D> {
         Ok(b)
     }
 
-    fn run(&self, queue: QueueKind, record: impl FnOnce(&mut D::List)) -> Result<()> {
+    pub(crate) fn run(&self, queue: QueueKind, record: impl FnOnce(&mut D::List)) -> Result<()> {
         let mut l = self.dev.create_list(queue)?;
         l.begin()?;
         record(&mut l);
@@ -373,6 +396,7 @@ pub fn run_all<D: Device>(dev: D, ps: ShaderCode<'static>, filter: Option<&str>)
         let mut composer = Composer::with_pixel_stage(ps);
         out.push((case.name, capture(&h, &mut composer, &case)));
     }
+    out.extend(crate::conform_ui::run_all(&h, filter));
     Ok(out)
 }
 
@@ -382,6 +406,15 @@ pub struct Diff {
     pub texels_differing: usize,
     /// Largest difference of one channel, in code values (UNORM) or fp16 ULPs.
     pub max_code_delta: u32,
+}
+
+/// Every case's name and output format, both passes.
+pub fn outputs() -> Vec<(&'static str, PlaneFormat)> {
+    cases()
+        .into_iter()
+        .map(|c| (c.name, c.out))
+        .chain(crate::conform_ui::cases().into_iter().map(|c| (c.name, PlaneFormat::Rgba16Float)))
+        .collect()
 }
 
 /// Compares two captures of an output format.
