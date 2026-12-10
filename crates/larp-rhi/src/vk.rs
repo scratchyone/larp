@@ -145,11 +145,25 @@ impl Buffer {
     }
 }
 
+/// What a view is for: the usage it is made with (VkImageViewUsageCreateInfo).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum ViewKey {
-    Sampled(u32, u32),
-    Storage(u32),
-    Target(u32, u32),
+enum Role {
+    Sampled,
+    Storage,
+    Target,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ViewKey {
+    format: vk::Format,
+    aspect: vk::ImageAspectFlags,
+    swizzle: larp_vkfmt::table::Swizzle,
+    ty: vk::ImageViewType,
+    usage: vk::ImageUsageFlags,
+    mip: u32,
+    mips: u32,
+    layer: u32,
+    layers: u32,
 }
 
 pub struct Texture {
@@ -183,44 +197,88 @@ impl Texture {
         aspect_of(self.desc.format)
     }
 
+    /// The view `v` names, for `role`.
+    fn key(&self, v: &TextureView<'_, VkDevice>, role: Role) -> ViewKey {
+        use larp_vkfmt::table::{Kind, Swizzle};
+        let own = self.desc.format;
+        let fmt = v.format.unwrap_or(own);
+        let mip = v.mip.min(self.desc.mips - 1);
+        let mips = if role == Role::Sampled { v.mips.min(self.desc.mips - mip) } else { 1 };
+        let (format, aspect, swizzle) = if own.is_depth() {
+            let stencil = v.plane == Plane::Stencil
+                || matches!(fmt, Format::Dxgi(d) if matches!(larp_vkfmt::table::info(d), Some(i) if matches!(i.kind, Kind::StencilPlane)));
+            let aspect = match (role, stencil, v.plane) {
+                (_, true, _) => vk::ImageAspectFlags::STENCIL,
+                (Role::Target, false, Plane::Color) => aspect_of(own),
+                _ => vk::ImageAspectFlags::DEPTH,
+            };
+            let swizzle = if stencil && role != Role::Target { Swizzle::StencilInGreen } else { Swizzle::Identity };
+            (format(own), aspect, swizzle)
+        } else {
+            let swizzle = match (role, fmt) {
+                (Role::Sampled, Format::Dxgi(d)) => larp_vkfmt::table::info(d).map_or(Swizzle::Identity, |i| i.swizzle),
+                _ => Swizzle::Identity,
+            };
+            (format(fmt), vk::ImageAspectFlags::COLOR, swizzle)
+        };
+        // Layers of the view's mip (a volume's W slices for targets).
+        let (total, volume) = match self.desc.dim {
+            TextureDim::D3 => ((self.desc.depth_or_layers >> mip).max(1), true),
+            _ => (self.desc.depth_or_layers, false),
+        };
+        let layer = v.layer.min(total - 1);
+        let cube = matches!(v.shape, ViewShape::Cube | ViewShape::CubeArray);
+        let layers = if cube { v.layers.saturating_mul(6) } else { v.layers }.min(total - layer);
+        use vk::ImageViewType as T;
+        let (ty, layer, layers) = match (v.shape, self.desc.dim) {
+            (ViewShape::Auto, TextureDim::D3) if role == Role::Target => (T::TYPE_2D_ARRAY, layer, layers),
+            (ViewShape::Auto, TextureDim::D3) => (T::TYPE_3D, 0, 1),
+            (ViewShape::Auto, TextureDim::D2) if layers == 1 => (T::TYPE_2D, layer, 1),
+            (ViewShape::Auto, TextureDim::D2) => (T::TYPE_2D_ARRAY, layer, layers),
+            (ViewShape::Auto, TextureDim::D1) if layers == 1 => (T::TYPE_1D, layer, 1),
+            (ViewShape::Auto, TextureDim::D1) => (T::TYPE_1D_ARRAY, layer, layers),
+            (ViewShape::D1, _) => (T::TYPE_1D, layer, 1),
+            (ViewShape::D1Array, _) => (T::TYPE_1D_ARRAY, layer, layers),
+            (ViewShape::D2, _) => (T::TYPE_2D, layer, 1),
+            (ViewShape::D2Array, _) => (T::TYPE_2D_ARRAY, layer, layers),
+            (ViewShape::D3, _) if !volume => (T::TYPE_2D_ARRAY, layer, layers),
+            (ViewShape::D3, _) => (T::TYPE_3D, 0, 1),
+            (ViewShape::Cube, _) => (T::CUBE, layer, 6),
+            (ViewShape::CubeArray, _) => (T::CUBE_ARRAY, layer, layers),
+        };
+        let usage = match role {
+            Role::Sampled => vk::ImageUsageFlags::SAMPLED,
+            Role::Storage => vk::ImageUsageFlags::STORAGE,
+            Role::Target if own.is_depth() => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            Role::Target => vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        };
+        ViewKey { format, aspect, swizzle, ty, usage, mip, mips, layer, layers }
+    }
+
     fn view(&self, key: ViewKey) -> vk::ImageView {
         let mut views = self.views.lock().unwrap();
         if let Some(v) = views.get(&key) {
             return *v;
         }
-        let (mip, mips, layer, layers) = match key {
-            ViewKey::Sampled(m, n) => (m, n.min(self.desc.mips - m), 0, self.layers()),
-            ViewKey::Storage(m) => (m, 1, 0, self.layers()),
-            ViewKey::Target(m, l) => (m, 1, l, 1),
-        };
-        let view_type = match (self.desc.dim, layers) {
-            (TextureDim::D3, _) => vk::ImageViewType::TYPE_3D,
-            (TextureDim::D2, 1) => vk::ImageViewType::TYPE_2D,
-            (TextureDim::D2, _) => vk::ImageViewType::TYPE_2D_ARRAY,
-        };
-        let mut aspect = self.aspect();
-        if !matches!(key, ViewKey::Target(..)) && self.desc.format.is_depth() {
-            aspect = vk::ImageAspectFlags::DEPTH;
-        }
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(key.usage);
         let info = vk::ImageViewCreateInfo::default()
             .image(self.raw)
-            .view_type(view_type)
-            .format(format(self.desc.format))
+            .view_type(key.ty)
+            .format(key.format)
+            .components(key.swizzle.mapping())
             .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: aspect,
-                base_mip_level: mip,
-                level_count: mips,
-                base_array_layer: layer,
-                layer_count: layers,
-            });
+                aspect_mask: key.aspect,
+                base_mip_level: key.mip,
+                level_count: key.mips,
+                base_array_layer: key.layer,
+                layer_count: key.layers,
+            })
+            .push_next(&mut usage);
         let v = unsafe { self.inner.device.create_image_view(&info, None) }.expect("vkCreateImageView");
         views.insert(key, v);
         v
     }
 
-    fn layers(&self) -> u32 {
-        if self.desc.dim == TextureDim::D3 { 1 } else { self.desc.depth_or_layers }
-    }
 }
 
 pub struct Heap {
@@ -347,6 +405,7 @@ pub fn format(f: Format) -> vk::Format {
         Format::D32Float => vk::Format::D32_SFLOAT,
         Format::D24UnormS8Uint => vk::Format::D24_UNORM_S8_UINT,
         Format::D32FloatS8Uint => vk::Format::D32_SFLOAT_S8_UINT,
+        Format::Dxgi(d) => larp_vkfmt::table::info(d).map_or(vk::Format::UNDEFINED, |i| i.vk),
     }
 }
 
@@ -490,6 +549,51 @@ impl Inner {
         } as f32
             / u32::MAX as f32;
         unsafe { (p.fp().set_device_memory_priority_ext)(p.device(), memory, v) };
+    }
+
+    /// The image a texture is made as (`larp_vkfmt::image`): the title's
+    /// DXGI formats, castable formats as a MUTABLE_FORMAT list, the UINT twin
+    /// exact UAV clears go through, EXTENDED_USAGE where a view format has a
+    /// usage the image's own lacks.
+    fn plan(&self, desc: &TextureDesc) -> Result<larp_vkfmt::image::ImagePlan> {
+        use larp_vkfmt::image::{Dim, ImageAsk, flags};
+        let u = desc.usage;
+        let mut f = 0;
+        if u.contains(TextureUsage::RENDER_TARGET) {
+            f |= flags::RENDER_TARGET;
+        }
+        if u.contains(TextureUsage::DEPTH_STENCIL) {
+            f |= flags::DEPTH_STENCIL;
+        }
+        if u.contains(TextureUsage::STORAGE) {
+            f |= flags::UNORDERED_ACCESS;
+        }
+        if !u.contains(TextureUsage::SAMPLED) {
+            f |= flags::DENY_SHADER_RESOURCE;
+        }
+        let casts: Vec<u32> = desc.casts.as_slice().iter().map(|c| c.dxgi()).collect();
+        let ask = ImageAsk {
+            format: desc.format.dxgi(),
+            dim: match desc.dim {
+                TextureDim::D1 => Dim::D1,
+                TextureDim::D2 => Dim::D2,
+                TextureDim::D3 => Dim::D3,
+            },
+            cube: desc.cube,
+            width: desc.width,
+            height: desc.height,
+            depth_or_layers: desc.depth_or_layers,
+            mips: desc.mips,
+            samples: desc.samples,
+            flags: f,
+            casts: &casts,
+        };
+        let features = |fmt: vk::Format| unsafe { self.instance.get_physical_device_format_properties(self.pdev, fmt) }.optimal_tiling_features;
+        let mut plan = larp_vkfmt::image::plan(&ask, &features).map_err(|e| anyhow!("texture {desc:?}: {e}"))?;
+        if u.contains(TextureUsage::SHADING_RATE) {
+            plan.usage |= vk::ImageUsageFlags::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR;
+        }
+        Ok(plan)
     }
 
     fn memory_type(&self, bits: u32, mem: MemKind) -> Result<u32> {
@@ -1166,7 +1270,9 @@ impl Device for VkDevice {
     }
 
     fn texture_footprint(&self, desc: &TextureDesc) -> (u64, u64) {
-        let i = unsafe { self.inner.device.create_image(&image_info(desc), None) }.expect("vkCreateImage");
+        let plan = self.inner.plan(desc).expect("texture plan");
+        let mut list = vk::ImageFormatListCreateInfo::default();
+        let i = unsafe { self.inner.device.create_image(&plan.create_info(&mut list), None) }.expect("vkCreateImage");
         let r = unsafe { self.inner.device.get_image_memory_requirements(i) };
         unsafe { self.inner.device.destroy_image(i, None) };
         (r.size, r.alignment)
@@ -1211,13 +1317,20 @@ impl Device for VkDevice {
             let ok = match desc.dim {
                 TextureDim::D2 => self.caps.sparse_textures.0,
                 TextureDim::D3 => self.caps.sparse_textures.1,
+                TextureDim::D1 => false,
             };
             if !ok {
                 bail!("no reserved {:?} textures on this device", desc.dim);
             }
         }
-        let info = if reserved { sparse_image_info(desc) } else { image_info(desc) };
-        let raw = unsafe { d.create_image(&info, None) }.context("vkCreateImage")?;
+        let raw = if reserved {
+            unsafe { d.create_image(&sparse_image_info(desc), None) }
+        } else {
+            let plan = self.inner.plan(desc)?;
+            let mut list = vk::ImageFormatListCreateInfo::default();
+            unsafe { d.create_image(&plan.create_info(&mut list), None) }
+        }
+        .context("vkCreateImage")?;
         let req = unsafe { d.get_image_memory_requirements(raw) };
         let own = match at {
             Placement::Committed => {
@@ -1310,20 +1423,20 @@ impl Device for VkDevice {
             std::slice::from_raw_parts_mut(heap.buffer.mapped.add(off as usize), size)
         };
         match view {
-            View::SampledTexture { texture, mip, mips } => {
+            View::SampledTexture(v) => {
                 assert_eq!(heap.kind, DescriptorHeapKind::Resource);
                 let info = vk::DescriptorImageInfo::default()
-                    .image_view(texture.view(ViewKey::Sampled(mip, mips)))
+                    .image_view(v.texture.view(v.texture.key(&v, Role::Sampled)))
                     .image_layout(vk::ImageLayout::READ_ONLY_OPTIMAL);
                 let get = vk::DescriptorGetInfoEXT::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
                     .data(vk::DescriptorDataEXT { p_sampled_image: &info });
                 unsafe { i.db.get_descriptor(&get, at(0, 0)) };
             }
-            View::StorageTexture { texture, mip } => {
+            View::StorageTexture(v) => {
                 assert_eq!(heap.kind, DescriptorHeapKind::Resource);
                 let info = vk::DescriptorImageInfo::default()
-                    .image_view(texture.view(ViewKey::Storage(mip)))
+                    .image_view(v.texture.view(v.texture.key(&v, Role::Storage)))
                     .image_layout(vk::ImageLayout::GENERAL);
                 let get = vk::DescriptorGetInfoEXT::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
@@ -1632,6 +1745,7 @@ impl Device for VkDevice {
         let ok = match desc.dim {
             TextureDim::D2 => self.caps.sparse_textures.0,
             TextureDim::D3 => self.caps.sparse_textures.1,
+            TextureDim::D1 => false,
         };
         if !ok {
             return None;
@@ -1832,6 +1946,7 @@ fn image_info(desc: &TextureDesc) -> vk::ImageCreateInfo<'static> {
             vk::Extent3D { width: desc.width, height: desc.height, depth: desc.depth_or_layers },
             1,
         ),
+        TextureDim::D1 => (vk::ImageType::TYPE_1D, vk::Extent3D { width: desc.width, height: 1, depth: 1 }, desc.depth_or_layers),
     };
     vk::ImageCreateInfo::default()
         .image_type(ty)
@@ -1839,28 +1954,38 @@ fn image_info(desc: &TextureDesc) -> vk::ImageCreateInfo<'static> {
         .extent(extent)
         .mip_levels(desc.mips)
         .array_layers(layers)
-        .samples(vk::SampleCountFlags::TYPE_1)
+        .samples(vk::SampleCountFlags::from_raw(desc.samples.max(1)))
         .tiling(vk::ImageTiling::OPTIMAL)
         .usage(usage)
         .initial_layout(vk::ImageLayout::UNDEFINED)
 }
 
-fn subresource_layers(t: &Texture, mip: u32, layer: u32) -> vk::ImageSubresourceLayers {
-    let mut aspect = t.aspect();
-    if t.desc.format.has_stencil() {
-        aspect = vk::ImageAspectFlags::DEPTH;
-    }
+fn subresource_layers(t: &Texture, mip: u32, layer: u32, plane: u8) -> vk::ImageSubresourceLayers {
+    let aspect = if !t.desc.format.is_depth() {
+        vk::ImageAspectFlags::COLOR
+    } else if plane == 1 {
+        vk::ImageAspectFlags::STENCIL
+    } else {
+        vk::ImageAspectFlags::DEPTH
+    };
     vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: mip, base_array_layer: layer, layer_count: 1 }
 }
 
 fn buffer_image_copy(t: &Texture, layout: BufferLayout, r: TexRegion) -> vk::BufferImageCopy {
-    let bpt = t.desc.format.bytes();
+    // D3D12 copies a depth-stencil texture plane by plane: depth as 4 bytes
+    // a texel (D24 in the low 24 bits), stencil as 1, as Vulkan's aspects do.
+    let f = t.desc.format;
+    let (bytes, block) = match (f.has_stencil(), r.plane) {
+        (true, 1) => (1, 1),
+        (true, _) => (4, 1),
+        _ => (f.bytes(), f.block()),
+    };
     let (layer, z) = if t.desc.dim == TextureDim::D3 { (0, r.z) } else { (r.layer, 0) };
     vk::BufferImageCopy {
         buffer_offset: layout.offset,
-        buffer_row_length: layout.row_pitch / bpt,
+        buffer_row_length: layout.row_pitch / bytes * block,
         buffer_image_height: layout.rows,
-        image_subresource: subresource_layers(t, r.mip, layer),
+        image_subresource: subresource_layers(t, r.mip, layer, r.plane),
         image_offset: vk::Offset3D { x: r.x as i32, y: r.y as i32, z: z as i32 },
         image_extent: vk::Extent3D { width: r.width, height: r.height, depth: r.depth },
     }
@@ -1984,9 +2109,9 @@ impl CommandList<VkDevice> for List {
 
     fn copy_texture(&mut self, src: &Texture, region: TexRegion, dst: &Texture, dst_region: TexRegion) {
         let r = [vk::ImageCopy {
-            src_subresource: subresource_layers(src, region.mip, region.layer),
+            src_subresource: subresource_layers(src, region.mip, region.layer, region.plane),
             src_offset: vk::Offset3D { x: region.x as i32, y: region.y as i32, z: region.z as i32 },
-            dst_subresource: subresource_layers(dst, dst_region.mip, dst_region.layer),
+            dst_subresource: subresource_layers(dst, dst_region.mip, dst_region.layer, dst_region.plane),
             dst_offset: vk::Offset3D { x: dst_region.x as i32, y: dst_region.y as i32, z: dst_region.z as i32 },
             extent: vk::Extent3D { width: region.width, height: region.height, depth: region.depth },
         }];
@@ -2046,6 +2171,157 @@ impl CommandList<VkDevice> for List {
         unsafe { self.inner.device.cmd_dispatch_indirect(self.cmd, args.raw, offset) };
     }
 
+    fn clear_texture(&mut self, v: TextureView<'_, VkDevice>, at: Layout, value: ClearValue, rects: &[Rect]) {
+        use larp_vkfmt::clear;
+        let t = v.texture;
+        let d = &self.inner.device;
+        let image_layout = match at {
+            Layout::RenderTarget | Layout::DepthWrite => vk::ImageLayout::ATTACHMENT_OPTIMAL,
+            _ => vk::ImageLayout::GENERAL,
+        };
+        let mut key = t.key(&TextureView { mips: 1, ..v }, Role::Target);
+        let (w, h) = ((t.desc.width >> key.mip).max(1), (t.desc.height >> key.mip).max(1));
+        let (attachment, color) = if t.desc.format.is_depth() {
+            let ClearValue::DepthStencil(z, s) = value else { return };
+            let mut aspect = vk::ImageAspectFlags::empty();
+            if z.is_some() {
+                aspect |= vk::ImageAspectFlags::DEPTH;
+            }
+            if s.is_some() && t.desc.format.has_stencil() {
+                aspect |= vk::ImageAspectFlags::STENCIL;
+            }
+            let ds = clear::depth(z.unwrap_or(0.0), s.unwrap_or(0));
+            (vk::ClearAttachment { aspect_mask: aspect, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: ds } }, false)
+        } else {
+            let fmt = v.format.unwrap_or(t.desc.format).dxgi();
+            // Integer render targets convert floats as D3D12 does; UAV clears
+            // write raw bits through the format's UINT twin.
+            let c = match (value, at) {
+                (ClearValue::Float(f), Layout::RenderTarget) => clear::rtv(fmt, f),
+                (ClearValue::Float(f), _) => clear::uav(fmt, clear::Value::Float(f)),
+                (ClearValue::Uint(u), _) => clear::uav(fmt, clear::Value::Uint(u)),
+                (ClearValue::DepthStencil(..), _) => None,
+            };
+            let Some(c) = c else { return };
+            key.format = c.vk_format;
+            key.swizzle = larp_vkfmt::table::Swizzle::Identity;
+            (
+                vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: 0, clear_value: vk::ClearValue { color: c.value } },
+                true,
+            )
+        };
+        let view = t.view(key);
+        let att = [vk::RenderingAttachmentInfo::default()
+            .image_view(view)
+            .image_layout(image_layout)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: w, height: h } };
+        let mut info = vk::RenderingInfo::default().render_area(area).layer_count(key.layers);
+        if color {
+            info = info.color_attachments(&att);
+        } else {
+            if attachment.aspect_mask.contains(vk::ImageAspectFlags::DEPTH) || t.desc.format.is_depth() {
+                info = info.depth_attachment(&att[0]);
+            }
+            if t.desc.format.has_stencil() {
+                info = info.stencil_attachment(&att[0]);
+            }
+        }
+        let whole = [Rect { x: 0, y: 0, width: w, height: h }];
+        let rects: Vec<vk::ClearRect> = (if rects.is_empty() { &whole[..] } else { rects })
+            .iter()
+            .map(|r| vk::ClearRect {
+                rect: vk::Rect2D { offset: vk::Offset2D { x: r.x, y: r.y }, extent: vk::Extent2D { width: r.width, height: r.height } },
+                base_array_layer: 0,
+                layer_count: key.layers,
+            })
+            .collect();
+        unsafe {
+            d.cmd_begin_rendering(self.cmd, &info);
+            if !attachment.aspect_mask.is_empty() {
+                d.cmd_clear_attachments(self.cmd, &[attachment], &rects);
+            }
+            d.cmd_end_rendering(self.cmd);
+        }
+    }
+
+    fn resolve_texture(&mut self, src: TextureView<'_, VkDevice>, dst: TextureView<'_, VkDevice>, mode: ResolveMode, rect: Option<Rect>) {
+        use larp_vkfmt::resolve::{How, Mode, how};
+        let d = &self.inner.device;
+        let (s, t) = (src.texture, dst.texture);
+        let fmt = src.format.unwrap_or(s.desc.format);
+        let m = match mode {
+            ResolveMode::Average => Mode::Average,
+            ResolveMode::Min => Mode::Min,
+            ResolveMode::Max => Mode::Max,
+        };
+        let sk = s.key(&TextureView { mips: 1, layers: 1, format: Some(fmt), ..src }, Role::Target);
+        let dk = t.key(&TextureView { mips: 1, layers: 1, format: Some(dst.format.unwrap_or(fmt)), ..dst }, Role::Target);
+        let (w, h) = ((s.desc.width >> sk.mip).max(1), (s.desc.height >> sk.mip).max(1));
+        let r = rect.unwrap_or(Rect { x: 0, y: 0, width: w, height: h });
+        match how(s.desc.format.dxgi(), fmt.dxgi(), m) {
+            How::ResolveImage => {
+                let sub = |k: &ViewKey| vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: k.mip, base_array_layer: k.layer, layer_count: 1 };
+                let region = vk::ImageResolve {
+                    src_subresource: sub(&sk),
+                    src_offset: vk::Offset3D { x: r.x, y: r.y, z: 0 },
+                    dst_subresource: sub(&dk),
+                    dst_offset: vk::Offset3D { x: r.x, y: r.y, z: 0 },
+                    extent: vk::Extent3D { width: r.width, height: r.height, depth: 1 },
+                };
+                unsafe {
+                    d.cmd_resolve_image(self.cmd, s.raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, t.raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region])
+                };
+            }
+            How::Attachment(mode) => {
+                // A rendering pass with no draws whose end resolves `src`
+                // into `dst`; both in GENERAL for it, then back.
+                let depth = s.desc.format.is_depth();
+                let aspect = if depth { sk.aspect } else { vk::ImageAspectFlags::COLOR };
+                let swap = |img: vk::Image, k: &ViewKey, from: vk::ImageLayout, to: vk::ImageLayout| {
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                        .old_layout(from)
+                        .new_layout(to)
+                        .image(img)
+                        .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: k.mip, level_count: 1, base_array_layer: k.layer, layer_count: 1 })
+                };
+                let to_general = [
+                    swap(s.raw, &sk, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL),
+                    swap(t.raw, &dk, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL),
+                ];
+                let back = [
+                    swap(s.raw, &sk, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+                    swap(t.raw, &dk, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+                ];
+                let att = [vk::RenderingAttachmentInfo::default()
+                    .image_view(s.view(sk))
+                    .image_layout(vk::ImageLayout::GENERAL)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .resolve_mode(mode)
+                    .resolve_image_view(t.view(dk))
+                    .resolve_image_layout(vk::ImageLayout::GENERAL)];
+                let area = vk::Rect2D { offset: vk::Offset2D { x: r.x, y: r.y }, extent: vk::Extent2D { width: r.width, height: r.height } };
+                let mut info = vk::RenderingInfo::default().render_area(area).layer_count(1);
+                info = if depth { info.depth_attachment(&att[0]) } else { info.color_attachments(&att) };
+                unsafe {
+                    d.cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_general));
+                    d.cmd_begin_rendering(self.cmd, &info);
+                    d.cmd_end_rendering(self.cmd);
+                    d.cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().image_memory_barriers(&back));
+                }
+            }
+            // Average of depth samples needs a shader pass (not ported yet);
+            // integer averages are invalid on D3D12 too; DECOMPRESS is nothing.
+            How::Shader | How::Invalid | How::Nothing => {}
+        }
+    }
+
     fn begin_render(&mut self, desc: &RenderDesc<'_, VkDevice>) {
         let colors: Vec<vk::RenderingAttachmentInfo> = desc
             .colors
@@ -2057,7 +2333,7 @@ impl CommandList<VkDevice> for List {
                     LoadOp::Discard => (vk::AttachmentLoadOp::DONT_CARE, [0.0; 4]),
                 };
                 vk::RenderingAttachmentInfo::default()
-                    .image_view(c.texture.view(ViewKey::Target(c.mip, c.layer)))
+                    .image_view(c.view.texture.view(c.view.texture.key(&c.view, Role::Target)))
                     .image_layout(vk::ImageLayout::ATTACHMENT_OPTIMAL)
                     .load_op(load)
                     .store_op(if c.store { vk::AttachmentStoreOp::STORE } else { vk::AttachmentStoreOp::DONT_CARE })
@@ -2071,7 +2347,7 @@ impl CommandList<VkDevice> for List {
                 DepthLoad::Discard => (vk::AttachmentLoadOp::DONT_CARE, (0.0, 0)),
             };
             vk::RenderingAttachmentInfo::default()
-                .image_view(d.texture.view(ViewKey::Target(d.mip, d.layer)))
+                .image_view(d.view.texture.view(d.view.texture.key(&d.view, Role::Target)))
                 .image_layout(if d.read_only { vk::ImageLayout::READ_ONLY_OPTIMAL } else { vk::ImageLayout::ATTACHMENT_OPTIMAL })
                 .load_op(load)
                 .store_op(if d.store { vk::AttachmentStoreOp::STORE } else { vk::AttachmentStoreOp::DONT_CARE })
@@ -2079,7 +2355,7 @@ impl CommandList<VkDevice> for List {
                     depth_stencil: vk::ClearDepthStencilValue { depth: clear.0, stencil: clear.1 as u32 },
                 })
         });
-        let stencil = desc.depth.as_ref().filter(|d| d.texture.desc.format.has_stencil()).and(depth);
+        let stencil = desc.depth.as_ref().filter(|d| d.view.texture.desc.format.has_stencil()).and(depth);
         let mut info = vk::RenderingInfo::default()
             .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: desc.width, height: desc.height } })
             .layer_count(1)
@@ -2093,7 +2369,10 @@ impl CommandList<VkDevice> for List {
         let tile = self.inner.vrs_tile;
         let mut rate = desc.shading_rate_image.map(|t| {
             vk::RenderingFragmentShadingRateAttachmentInfoKHR::default()
-                .image_view(t.view(ViewKey::Target(0, 0)))
+                .image_view(t.view(ViewKey {
+                    usage: vk::ImageUsageFlags::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR,
+                    ..t.key(&TextureView::target(t, 0, 0), Role::Target)
+                }))
                 .image_layout(vk::ImageLayout::FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR)
                 .shading_rate_attachment_texel_size(vk::Extent2D { width: tile, height: tile })
         });

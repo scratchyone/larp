@@ -41,8 +41,6 @@ pub struct D3d12Device {
     signatures: Mutex<HashMap<(u8, u32), ID3D12CommandSignature>>,
     view_size: u32,
     sampler_size: u32,
-    rtv_size: u32,
-    dsv_size: u32,
     idle: ID3D12Fence,
     idle_value: Mutex<u64>,
     adapter: Option<IDXGIAdapter3>,
@@ -64,8 +62,11 @@ unsafe impl std::marker::Sync for Buffer {}
 pub struct Texture {
     pub raw: ID3D12Resource,
     pub desc: TextureDesc,
-    /// Render target or depth views by (mip, layer, read-only), in a heap of their own.
-    targets: Mutex<Option<(ID3D12DescriptorHeap, HashMap<(u32, u32, bool), D3D12_CPU_DESCRIPTOR_HANDLE>)>>,
+    /// Render target or depth views by (format, mip, layer, layers, read-only), each in a heap of its own.
+    targets: Mutex<HashMap<(i32, u32, u32, u32, bool), (ID3D12DescriptorHeap, D3D12_CPU_DESCRIPTOR_HANDLE)>>,
+    /// UAVs for ClearUnorderedAccessView* by (format, mip, layer, layers): a
+    /// shader-visible heap and a CPU-only one, one slot each.
+    clears: Mutex<HashMap<(i32, u32, u32, u32), (ID3D12DescriptorHeap, ID3D12DescriptorHeap)>>,
 }
 unsafe impl Send for Texture {}
 unsafe impl std::marker::Sync for Texture {}
@@ -116,6 +117,8 @@ pub struct List {
     /// Root signature set per bind point (graphics, compute) since `begin`.
     rooted: [bool; 2],
     heaps: Option<(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE)>,
+    /// The heaps `set_descriptor_heaps` set, to set again after a UAV clear.
+    bound: Option<(ID3D12DescriptorHeap, ID3D12DescriptorHeap)>,
     push: [u32; ROOT_CONSTANTS as usize],
     pushed: u32,
     kind: usize,
@@ -151,17 +154,152 @@ pub fn dxgi(f: Format) -> DXGI_FORMAT {
         Format::D32Float => DXGI_FORMAT_D32_FLOAT,
         Format::D24UnormS8Uint => DXGI_FORMAT_D24_UNORM_S8_UINT,
         Format::D32FloatS8Uint => DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        Format::Dxgi(d) => DXGI_FORMAT(d as i32),
     }
 }
 
 /// The SRV format of a depth format (the depth plane read as colour).
 fn srv_format(f: Format) -> DXGI_FORMAT {
-    match f {
-        Format::D32Float => DXGI_FORMAT_R32_FLOAT,
-        Format::D24UnormS8Uint => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
-        Format::D32FloatS8Uint => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
-        f => dxgi(f),
+    match f.dxgi() {
+        40 => DXGI_FORMAT_R32_FLOAT,
+        45 => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        20 => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        55 => DXGI_FORMAT_R16_UNORM,
+        _ => dxgi(f),
     }
+}
+
+/// The SRV format of a depth-stencil format's stencil plane (read in `.g`).
+fn stencil_format(f: Format) -> DXGI_FORMAT {
+    match f.dxgi() {
+        20 | 19 => DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+        _ => DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+    }
+}
+
+/// Whether a view of `t` shows its stencil plane.
+fn stencil_view(t: &Texture, v: &TextureView<'_, D3d12Device>) -> bool {
+    t.desc.format.has_stencil()
+        && (v.plane == Plane::Stencil
+            || matches!(v.format, Some(Format::Dxgi(d)) if matches!(larp_vkfmt::table::info(d), Some(i) if i.kind == larp_vkfmt::table::Kind::StencilPlane)))
+}
+
+/// The format of a shader view `v`, and its plane slice.
+fn shader_view_format(v: &TextureView<'_, D3d12Device>) -> (DXGI_FORMAT, u32) {
+    let t = v.texture;
+    let own = t.desc.format;
+    if own.is_depth() {
+        if stencil_view(t, v) {
+            return (stencil_format(own), 1);
+        }
+        return (srv_format(own), 0);
+    }
+    (dxgi(v.format.unwrap_or(own)), 0)
+}
+
+/// A view's first layer and layer count (cubes: faces), clamped to the texture.
+fn view_layers(v: &TextureView<'_, D3d12Device>, mip: u32) -> (u32, u32) {
+    let d = &v.texture.desc;
+    let total = if d.dim == TextureDim::D3 { (d.depth_or_layers >> mip).max(1) } else { d.depth_or_layers };
+    let first = v.layer.min(total - 1);
+    let n = if matches!(v.shape, ViewShape::Cube | ViewShape::CubeArray) { v.layers.saturating_mul(6) } else { v.layers };
+    (first, n.min(total - first))
+}
+
+fn srv_desc(v: &TextureView<'_, D3d12Device>) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let d = &v.texture.desc;
+    let mip = v.mip.min(d.mips - 1);
+    let mips = v.mips.min(d.mips - mip);
+    let (format, plane) = shader_view_format(v);
+    let (first, n) = view_layers(v, mip);
+    let mut sd = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: format, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, ..Default::default() };
+    let shape = match (v.shape, d.dim, n) {
+        (ViewShape::Auto, TextureDim::D3, _) => ViewShape::D3,
+        (ViewShape::Auto, TextureDim::D1, 1) => ViewShape::D1,
+        (ViewShape::Auto, TextureDim::D1, _) => ViewShape::D1Array,
+        (ViewShape::Auto, TextureDim::D2, 1) => ViewShape::D2,
+        (ViewShape::Auto, TextureDim::D2, _) => ViewShape::D2Array,
+        (s, ..) => s,
+    };
+    match shape {
+        _ if d.samples > 1 => {
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+            sd.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_SRV { FirstArraySlice: first, ArraySize: n };
+        }
+        ViewShape::D3 => {
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            sd.Anonymous.Texture3D = D3D12_TEX3D_SRV { MostDetailedMip: mip, MipLevels: mips, ResourceMinLODClamp: 0.0 };
+        }
+        ViewShape::D1 => {
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+            sd.Anonymous.Texture1D = D3D12_TEX1D_SRV { MostDetailedMip: mip, MipLevels: mips, ResourceMinLODClamp: 0.0 };
+        }
+        ViewShape::D1Array => {
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+            sd.Anonymous.Texture1DArray =
+                D3D12_TEX1D_ARRAY_SRV { MostDetailedMip: mip, MipLevels: mips, FirstArraySlice: first, ArraySize: n, ResourceMinLODClamp: 0.0 };
+        }
+        ViewShape::D2 => {
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd.Anonymous.Texture2D = D3D12_TEX2D_SRV { MostDetailedMip: mip, MipLevels: mips, PlaneSlice: plane, ResourceMinLODClamp: 0.0 };
+        }
+        ViewShape::Cube => {
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+            sd.Anonymous.TextureCube = D3D12_TEXCUBE_SRV { MostDetailedMip: mip, MipLevels: mips, ResourceMinLODClamp: 0.0 };
+        }
+        ViewShape::CubeArray => {
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+            sd.Anonymous.TextureCubeArray = D3D12_TEXCUBE_ARRAY_SRV {
+                MostDetailedMip: mip,
+                MipLevels: mips,
+                First2DArrayFace: first,
+                NumCubes: n / 6,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+        _ => {
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            sd.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV {
+                MostDetailedMip: mip,
+                MipLevels: mips,
+                FirstArraySlice: first,
+                ArraySize: n,
+                PlaneSlice: plane,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+    }
+    sd
+}
+
+fn uav_desc(v: &TextureView<'_, D3d12Device>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let d = &v.texture.desc;
+    let mip = v.mip.min(d.mips - 1);
+    let (first, n) = view_layers(v, mip);
+    let mut ud = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: dxgi(v.format.unwrap_or(d.format)), ..Default::default() };
+    match (d.dim, v.shape, n) {
+        (TextureDim::D3, ..) => {
+            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+            ud.Anonymous.Texture3D = D3D12_TEX3D_UAV { MipSlice: mip, FirstWSlice: first, WSize: n };
+        }
+        (TextureDim::D1, ViewShape::Auto | ViewShape::D1, 1) => {
+            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+            ud.Anonymous.Texture1D = D3D12_TEX1D_UAV { MipSlice: mip };
+        }
+        (TextureDim::D1, ..) => {
+            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+            ud.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_UAV { MipSlice: mip, FirstArraySlice: first, ArraySize: n };
+        }
+        (TextureDim::D2, ViewShape::Auto | ViewShape::D2, 1) => {
+            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            ud.Anonymous.Texture2D = D3D12_TEX2D_UAV { MipSlice: mip, PlaneSlice: 0 };
+        }
+        (TextureDim::D2, ..) => {
+            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+            ud.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV { MipSlice: mip, FirstArraySlice: first, ArraySize: n, PlaneSlice: 0 };
+        }
+    }
+    ud
 }
 
 fn sync(s: Stage) -> D3D12_BARRIER_SYNC {
@@ -342,14 +480,18 @@ fn texture_desc(desc: &TextureDesc, reserved: bool) -> D3D12_RESOURCE_DESC {
         }
     }
     D3D12_RESOURCE_DESC {
-        Dimension: if desc.dim == TextureDim::D3 { D3D12_RESOURCE_DIMENSION_TEXTURE3D } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D },
+        Dimension: match desc.dim {
+            TextureDim::D1 => D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            TextureDim::D2 => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            TextureDim::D3 => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        },
         Alignment: 0,
         Width: desc.width as u64,
         Height: desc.height,
         DepthOrArraySize: desc.depth_or_layers as u16,
         MipLevels: desc.mips as u16,
         Format: dxgi(desc.format),
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC { Count: desc.samples.max(1), Quality: 0 },
         Layout: if reserved { D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE } else { D3D12_TEXTURE_LAYOUT_UNKNOWN },
         Flags: flags,
     }
@@ -468,8 +610,6 @@ impl D3d12Device {
             Ok(D3d12Device {
                 view_size: caps.descriptor_sizes.0,
                 sampler_size: caps.descriptor_sizes.1,
-                rtv_size: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
-                dsv_size: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV),
                 device,
                 queues,
                 root,
@@ -569,7 +709,9 @@ impl D3d12Device {
         mem: MemKind,
         at: Placement<'_, Heap>,
         texture: bool,
+        casts: &[DXGI_FORMAT],
     ) -> Result<ID3D12Resource> {
+        let casts = (!casts.is_empty()).then_some(casts);
         let dev10: ID3D12Device10 = self.device.cast()?;
         let initial = if texture { D3D12_BARRIER_LAYOUT_COMMON } else { D3D12_BARRIER_LAYOUT_UNDEFINED };
         let desc1 = D3D12_RESOURCE_DESC1 {
@@ -595,11 +737,11 @@ impl D3d12Device {
                     initial,
                     None,
                     None,
-                    None,
+                    casts,
                     &mut out,
                 )?,
-                Placement::Placed(h, off) => dev10.CreatePlacedResource2(&h.raw, off, &desc1, initial, None, None, &mut out)?,
-                Placement::Reserved => dev10.CreateReservedResource2(desc, initial, None, None, None, &mut out)?,
+                Placement::Placed(h, off) => dev10.CreatePlacedResource2(&h.raw, off, &desc1, initial, None, casts, &mut out)?,
+                Placement::Reserved => dev10.CreateReservedResource2(desc, initial, None, None, casts, &mut out)?,
             }
         }
         out.ok_or_else(|| anyhow!("no resource"))
@@ -681,7 +823,7 @@ impl Device for D3d12Device {
             Placement::Placed(h, _) => h.desc.mem,
             _ => desc.mem,
         };
-        let raw = self.create_resource(&buffer_desc(desc), mem, at, false)?;
+        let raw = self.create_resource(&buffer_desc(desc), mem, at, false, &[])?;
         let mapped = if mem.mapped() {
             let mut p = std::ptr::null_mut();
             let none = D3D12_RANGE { Begin: 0, End: 0 };
@@ -697,8 +839,9 @@ impl Device for D3d12Device {
 
     fn create_texture(&self, desc: &TextureDesc, at: Placement<'_, Heap>) -> Result<Texture> {
         let reserved = matches!(at, Placement::Reserved);
-        let raw = self.create_resource(&texture_desc(desc, reserved), MemKind::Device, at, true)?;
-        Ok(Texture { raw, desc: *desc, targets: Mutex::new(None) })
+        let casts: Vec<DXGI_FORMAT> = desc.casts.as_slice().iter().map(|&f| dxgi(f)).collect();
+        let raw = self.create_resource(&texture_desc(desc, reserved), MemKind::Device, at, true, &casts)?;
+        Ok(Texture { raw, desc: *desc, targets: Mutex::new(HashMap::new()), clears: Mutex::new(HashMap::new()) })
     }
 
     fn device_address(&self, buffer: &Buffer) -> u64 {
@@ -734,58 +877,11 @@ impl Device for D3d12Device {
         let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu.ptr + (slot * size) as usize };
         unsafe {
             match view {
-                View::SampledTexture { texture, mip, mips } => {
-                    let d = &texture.desc;
-                    let mips = mips.min(d.mips - mip);
-                    let mut sd = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: srv_format(d.format),
-                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                        ..Default::default()
-                    };
-                    match (d.dim, layers(d)) {
-                        (TextureDim::D3, _) => {
-                            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
-                            sd.Anonymous.Texture3D = D3D12_TEX3D_SRV { MostDetailedMip: mip, MipLevels: mips, ResourceMinLODClamp: 0.0 };
-                        }
-                        (TextureDim::D2, 1) => {
-                            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                            sd.Anonymous.Texture2D =
-                                D3D12_TEX2D_SRV { MostDetailedMip: mip, MipLevels: mips, PlaneSlice: 0, ResourceMinLODClamp: 0.0 };
-                        }
-                        (TextureDim::D2, n) => {
-                            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-                            sd.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV {
-                                MostDetailedMip: mip,
-                                MipLevels: mips,
-                                FirstArraySlice: 0,
-                                ArraySize: n,
-                                PlaneSlice: 0,
-                                ResourceMinLODClamp: 0.0,
-                            };
-                        }
-                    }
-                    self.device.CreateShaderResourceView(&texture.raw, Some(&sd), at);
+                View::SampledTexture(v) => {
+                    self.device.CreateShaderResourceView(&v.texture.raw, Some(&srv_desc(&v)), at);
                 }
-                View::StorageTexture { texture, mip } => {
-                    let d = &texture.desc;
-                    let mut ud = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: dxgi(d.format), ..Default::default() };
-                    match (d.dim, layers(d)) {
-                        (TextureDim::D3, _) => {
-                            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
-                            ud.Anonymous.Texture3D =
-                                D3D12_TEX3D_UAV { MipSlice: mip, FirstWSlice: 0, WSize: u32::MAX };
-                        }
-                        (TextureDim::D2, 1) => {
-                            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-                            ud.Anonymous.Texture2D = D3D12_TEX2D_UAV { MipSlice: mip, PlaneSlice: 0 };
-                        }
-                        (TextureDim::D2, n) => {
-                            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
-                            ud.Anonymous.Texture2DArray =
-                                D3D12_TEX2D_ARRAY_UAV { MipSlice: mip, FirstArraySlice: 0, ArraySize: n, PlaneSlice: 0 };
-                        }
-                    }
-                    self.device.CreateUnorderedAccessView(&texture.raw, None, Some(&ud), at);
+                View::StorageTexture(v) => {
+                    self.device.CreateUnorderedAccessView(&v.texture.raw, None, Some(&uav_desc(&v)), at);
                 }
                 View::StorageBuffer { buffer, offset, size } => {
                     let mut ud = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -992,6 +1088,7 @@ impl Device for D3d12Device {
                 root: self.root.clone(),
                 rooted: [false; 2],
                 heaps: None,
+                bound: None,
                 push: [0; ROOT_CONSTANTS as usize],
                 pushed: 0,
                 kind: KIND_COMPUTE,
@@ -1149,52 +1246,61 @@ fn set_priority(device: &ID3D12Device, object: &ID3D12Pageable, residency: Resid
 }
 
 impl Texture {
-    fn target(&self, device: &ID3D12Device, mip: u32, layer: u32, read_only: bool, rtv: u32, dsv: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        let mut t = self.targets.lock().unwrap();
+    /// The render target or depth view of one mip of `v` (layers `v.layer..`).
+    fn target(&self, device: &ID3D12Device, v: &TextureView<'_, D3d12Device>, read_only: bool) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         let d = &self.desc;
         let depth = d.format.is_depth();
-        if t.is_none() {
-            let n = d.mips * layers(d) * if depth { 2 } else { 1 };
-            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: if depth { D3D12_DESCRIPTOR_HEAP_TYPE_DSV } else { D3D12_DESCRIPTOR_HEAP_TYPE_RTV },
-                NumDescriptors: n,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-                NodeMask: 0,
-            };
-            let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc) }.expect("target view heap");
-            *t = Some((heap, HashMap::new()));
-        }
-        let (heap, map) = t.as_mut().unwrap();
-        let key = (mip, layer, read_only);
-        if let Some(h) = map.get(&key) {
+        let format = if depth { dxgi(d.format) } else { dxgi(v.format.unwrap_or(d.format)) };
+        let mip = v.mip.min(d.mips - 1);
+        let (layer, layers) = view_layers(v, mip);
+        let key = (format.0, mip, layer, layers, read_only);
+        let mut t = self.targets.lock().unwrap();
+        if let Some((_, h)) = t.get(&key) {
             return *h;
         }
-        let index = (subresource(d, mip, layer) * if depth { 2 } else { 1 }) + read_only as u32;
-        let step = if depth { dsv } else { rtv };
-        let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr + (index * step) as usize };
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: if depth { D3D12_DESCRIPTOR_HEAP_TYPE_DSV } else { D3D12_DESCRIPTOR_HEAP_TYPE_RTV },
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc) }.expect("target view heap");
+        let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let ms = d.samples > 1;
         unsafe {
             if depth {
-                let mut dd = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: dxgi(d.format), ..Default::default() };
+                let mut dd = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: format, ..Default::default() };
                 if read_only {
                     dd.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
                     if d.format.has_stencil() {
                         dd.Flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
                     }
                 }
-                if layers(d) > 1 {
+                if ms {
+                    dd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
+                    dd.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_DSV { FirstArraySlice: layer, ArraySize: layers };
+                } else if d.depth_or_layers > 1 {
                     dd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-                    dd.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_DSV { MipSlice: mip, FirstArraySlice: layer, ArraySize: 1 };
+                    dd.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_DSV { MipSlice: mip, FirstArraySlice: layer, ArraySize: layers };
                 } else {
                     dd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
                     dd.Anonymous.Texture2D = D3D12_TEX2D_DSV { MipSlice: mip };
                 }
                 device.CreateDepthStencilView(&self.raw, Some(&dd), at);
             } else {
-                let mut rd = D3D12_RENDER_TARGET_VIEW_DESC { Format: dxgi(d.format), ..Default::default() };
-                match (d.dim, layers(d)) {
+                let mut rd = D3D12_RENDER_TARGET_VIEW_DESC { Format: format, ..Default::default() };
+                match (d.dim, d.depth_or_layers) {
+                    _ if ms => {
+                        rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
+                        rd.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_RTV { FirstArraySlice: layer, ArraySize: layers };
+                    }
                     (TextureDim::D3, _) => {
                         rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
-                        rd.Anonymous.Texture3D = D3D12_TEX3D_RTV { MipSlice: mip, FirstWSlice: layer, WSize: 1 };
+                        rd.Anonymous.Texture3D = D3D12_TEX3D_RTV { MipSlice: mip, FirstWSlice: layer, WSize: layers };
+                    }
+                    (TextureDim::D1, _) => {
+                        rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
+                        rd.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: layer, ArraySize: layers };
                     }
                     (TextureDim::D2, 1) => {
                         rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
@@ -1203,14 +1309,36 @@ impl Texture {
                     (TextureDim::D2, _) => {
                         rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
                         rd.Anonymous.Texture2DArray =
-                            D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: layer, ArraySize: 1, PlaneSlice: 0 };
+                            D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: layer, ArraySize: layers, PlaneSlice: 0 };
                     }
                 }
                 device.CreateRenderTargetView(&self.raw, Some(&rd), at);
             }
         }
-        map.insert(key, at);
+        t.insert(key, (heap, at));
         at
+    }
+
+    /// The shader-visible and CPU-only heaps holding the UAV of `v` that
+    /// ClearUnorderedAccessView* takes.
+    fn clear_uav(&self, device: &ID3D12Device, v: &TextureView<'_, D3d12Device>) -> (ID3D12DescriptorHeap, ID3D12DescriptorHeap) {
+        let ud = uav_desc(v);
+        let mip = v.mip.min(self.desc.mips - 1);
+        let (layer, layers) = view_layers(v, mip);
+        let key = (ud.Format.0, mip, layer, layers);
+        let mut c = self.clears.lock().unwrap();
+        if let Some(h) = c.get(&key) {
+            return h.clone();
+        }
+        let make = |flags| {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, Flags: flags, NodeMask: 0 };
+            let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc) }.expect("clear view heap");
+            unsafe { device.CreateUnorderedAccessView(&self.raw, None, Some(&ud), heap.GetCPUDescriptorHandleForHeapStart()) };
+            heap
+        };
+        let h = (make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE), make(D3D12_DESCRIPTOR_HEAP_FLAG_NONE));
+        c.insert(key, h.clone());
+        h
     }
 }
 
@@ -1288,12 +1416,23 @@ impl List {
     }
 }
 
-fn texture_location(t: &Texture, mip: u32, layer: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+fn texture_location(t: &Texture, mip: u32, layer: u32, plane: u8) -> D3D12_TEXTURE_COPY_LOCATION {
     let layer = if t.desc.dim == TextureDim::D3 { 0 } else { layer };
+    let index = subresource(&t.desc, mip, layer) + u32::from(plane) * t.desc.mips * layers(&t.desc);
     D3D12_TEXTURE_COPY_LOCATION {
         pResource: borrow(&t.raw),
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource(&t.desc, mip, layer) },
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+    }
+}
+
+/// A copy footprint's format: a depth-stencil texture's planes copy as R32
+/// and R8 typeless (what GetCopyableFootprints gives for them).
+fn footprint_format(t: &Texture, plane: u8) -> DXGI_FORMAT {
+    match (t.desc.format.has_stencil(), plane) {
+        (true, 0) => DXGI_FORMAT_R32_TYPELESS,
+        (true, _) => DXGI_FORMAT_R8_TYPELESS,
+        _ => dxgi(t.desc.format),
     }
 }
 
@@ -1305,7 +1444,7 @@ fn buffer_location(b: &Buffer, t: &Texture, layout: BufferLayout, region: TexReg
             PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: layout.offset,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: dxgi(t.desc.format),
+                    Format: footprint_format(t, region.plane),
                     Width: region.width,
                     Height: region.height,
                     Depth: region.depth,
@@ -1432,22 +1571,22 @@ impl CommandList<D3d12Device> for List {
     }
 
     fn copy_buffer_to_texture(&mut self, src: &Buffer, layout: BufferLayout, dst: &Texture, region: TexRegion) {
-        let to = texture_location(dst, region.mip, region.layer);
+        let to = texture_location(dst, region.mip, region.layer, region.plane);
         let from = buffer_location(src, dst, layout, region);
         let bx = D3D12_BOX { left: 0, top: 0, front: 0, right: region.width, bottom: region.height, back: region.depth };
         unsafe { self.list.CopyTextureRegion(&to, region.x, region.y, region.z, &from, Some(&bx)) };
     }
 
     fn copy_texture_to_buffer(&mut self, src: &Texture, region: TexRegion, dst: &Buffer, layout: BufferLayout) {
-        let from = texture_location(src, region.mip, region.layer);
+        let from = texture_location(src, region.mip, region.layer, region.plane);
         let to = buffer_location(dst, src, layout, region);
         let bx = region_box(region);
         unsafe { self.list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&bx)) };
     }
 
     fn copy_texture(&mut self, src: &Texture, region: TexRegion, dst: &Texture, dst_region: TexRegion) {
-        let from = texture_location(src, region.mip, region.layer);
-        let to = texture_location(dst, dst_region.mip, dst_region.layer);
+        let from = texture_location(src, region.mip, region.layer, region.plane);
+        let to = texture_location(dst, dst_region.mip, dst_region.layer, dst_region.plane);
         let bx = region_box(region);
         unsafe { self.list.CopyTextureRegion(&to, dst_region.x, dst_region.y, dst_region.z, &from, Some(&bx)) };
     }
@@ -1455,6 +1594,7 @@ impl CommandList<D3d12Device> for List {
     fn set_descriptor_heaps(&mut self, resources: &DescriptorHeap, samplers: &DescriptorHeap) {
         unsafe { self.list.SetDescriptorHeaps(&[Some(resources.raw.clone()), Some(samplers.raw.clone())]) };
         self.heaps = Some((resources.gpu, samplers.gpu));
+        self.bound = Some((resources.raw.clone(), samplers.raw.clone()));
         unsafe {
             if self.rooted[KIND_GRAPHICS] {
                 self.list.SetGraphicsRootDescriptorTable(1, resources.gpu);
@@ -1500,15 +1640,83 @@ impl CommandList<D3d12Device> for List {
         self.indirect(2, args, offset, 1, 12, None);
     }
 
+    fn clear_texture(&mut self, v: TextureView<'_, D3d12Device>, at: Layout, value: ClearValue, rects: &[Rect]) {
+        let t = v.texture;
+        let r: Vec<RECT> =
+            rects.iter().map(|r| RECT { left: r.x, top: r.y, right: r.x + r.width as i32, bottom: r.y + r.height as i32 }).collect();
+        let r = (!r.is_empty()).then_some(&r[..]);
+        unsafe {
+            match (at, value) {
+                (_, ClearValue::DepthStencil(z, s)) => {
+                    let mut flags = D3D12_CLEAR_FLAGS(0);
+                    if z.is_some() {
+                        flags |= D3D12_CLEAR_FLAG_DEPTH;
+                    }
+                    if s.is_some() && t.desc.format.has_stencil() {
+                        flags |= D3D12_CLEAR_FLAG_STENCIL;
+                    }
+                    let h = t.target(&self.device, &v, false);
+                    self.list.ClearDepthStencilView(h, flags, z.unwrap_or(0.0), s.unwrap_or(0), r);
+                }
+                (Layout::RenderTarget, ClearValue::Float(c)) => {
+                    let h = t.target(&self.device, &v, false);
+                    self.list.ClearRenderTargetView(h, &c, r);
+                }
+                (_, value) => {
+                    // UAV clears take the view in a bound shader-visible heap:
+                    // bind the view's own for the clear, then the list's again.
+                    let (gpu_heap, cpu_heap) = t.clear_uav(&self.device, &v);
+                    self.list.SetDescriptorHeaps(&[Some(gpu_heap.clone())]);
+                    let (g, c) = (gpu_heap.GetGPUDescriptorHandleForHeapStart(), cpu_heap.GetCPUDescriptorHandleForHeapStart());
+                    match value {
+                        ClearValue::Uint(u) => self.list.ClearUnorderedAccessViewUint(g, c, &t.raw, &u, r.unwrap_or(&[])),
+                        ClearValue::Float(f) => self.list.ClearUnorderedAccessViewFloat(g, c, &t.raw, &f, r.unwrap_or(&[])),
+                        ClearValue::DepthStencil(..) => {}
+                    }
+                    if let Some((res, smp)) = self.bound.clone() {
+                        self.list.SetDescriptorHeaps(&[Some(res), Some(smp)]);
+                        if let Some((rg, sg)) = self.heaps {
+                            if self.rooted[KIND_GRAPHICS] {
+                                self.list.SetGraphicsRootDescriptorTable(1, rg);
+                                self.list.SetGraphicsRootDescriptorTable(2, sg);
+                            }
+                            if self.rooted[KIND_COMPUTE] {
+                                self.list.SetComputeRootDescriptorTable(1, rg);
+                                self.list.SetComputeRootDescriptorTable(2, sg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_texture(&mut self, src: TextureView<'_, D3d12Device>, dst: TextureView<'_, D3d12Device>, mode: ResolveMode, rect: Option<Rect>) {
+        let (s, d) = (src.texture, dst.texture);
+        let format = dxgi(src.format.unwrap_or(s.desc.format));
+        let sub = |v: &TextureView<'_, D3d12Device>| subresource(&v.texture.desc, v.mip.min(v.texture.desc.mips - 1), v.layer);
+        let mode = match mode {
+            ResolveMode::Average => D3D12_RESOLVE_MODE_AVERAGE,
+            ResolveMode::Min => D3D12_RESOLVE_MODE_MIN,
+            ResolveMode::Max => D3D12_RESOLVE_MODE_MAX,
+        };
+        unsafe {
+            match rect {
+                None if mode == D3D12_RESOLVE_MODE_AVERAGE => self.list.ResolveSubresource(&d.raw, sub(&dst), &s.raw, sub(&src), format),
+                _ => {
+                    let w = (s.desc.width >> src.mip).max(1);
+                    let h = (s.desc.height >> src.mip).max(1);
+                    let r = rect.unwrap_or(Rect { x: 0, y: 0, width: w, height: h });
+                    let mut rr = RECT { left: r.x, top: r.y, right: r.x + r.width as i32, bottom: r.y + r.height as i32 };
+                    self.list.ResolveSubresourceRegion(&d.raw, sub(&dst), r.x as u32, r.y as u32, &s.raw, sub(&src), Some(&mut rr), format, mode);
+                }
+            }
+        }
+    }
+
     fn begin_render(&mut self, desc: &RenderDesc<'_, D3d12Device>) {
-        let rtv_size = unsafe { self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) };
-        let dsv_size = unsafe { self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) };
-        let rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> =
-            desc.colors.iter().map(|c| c.texture.target(&self.device, c.mip, c.layer, false, rtv_size, dsv_size)).collect();
-        let dsv = desc
-            .depth
-            .as_ref()
-            .map(|d| d.texture.target(&self.device, d.mip, d.layer, d.read_only, rtv_size, dsv_size));
+        let rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = desc.colors.iter().map(|c| c.view.texture.target(&self.device, &c.view, false)).collect();
+        let dsv = desc.depth.as_ref().map(|d| d.view.texture.target(&self.device, &d.view, d.read_only));
         unsafe {
             self.list.OMSetRenderTargets(rtvs.len() as u32, Some(rtvs.as_ptr()), false, dsv.as_ref().map(|d| d as *const _));
             for (c, h) in desc.colors.iter().zip(&rtvs) {
@@ -1520,7 +1728,7 @@ impl CommandList<D3d12Device> for List {
                 && let DepthLoad::Clear(z, s) = d.load
             {
                 let mut flags = D3D12_CLEAR_FLAG_DEPTH;
-                if d.texture.desc.format.has_stencil() {
+                if d.view.texture.desc.format.has_stencil() {
                     flags |= D3D12_CLEAR_FLAG_STENCIL;
                 }
                 self.list.ClearDepthStencilView(h, flags, z, s, None);

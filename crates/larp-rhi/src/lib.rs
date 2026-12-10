@@ -23,6 +23,7 @@ pub mod accel;
 pub mod accel_check;
 pub mod bench;
 pub mod conformance;
+pub mod legacy;
 #[cfg(windows)]
 pub mod d3d12;
 pub mod tape;
@@ -269,12 +270,21 @@ pub enum Format {
     D32Float,
     D24UnormS8Uint,
     D32FloatS8Uint,
+    /// Any DXGI format by number: the title's textures (larp-gpu creates
+    /// them in the title's formats). [`larp_vkfmt::table`] has the Vulkan
+    /// format with the same bits, block size and planes for each.
+    Dxgi(u32),
 }
 
 impl Format {
-    /// Bytes per texel.
+    /// Bytes per texel (per block for block-compressed formats; 0 for a DXGI
+    /// format Vulkan has no layout for).
     pub const fn bytes(self) -> u32 {
         match self {
+            Format::Dxgi(d) => match larp_vkfmt::table::info(d) {
+                Some(i) => i.bytes,
+                None => 0,
+            },
             Format::R8Unorm | Format::R8Uint => 1,
             Format::R16Float => 2,
             Format::Rgba8Unorm
@@ -291,11 +301,56 @@ impl Format {
             Format::Rgba32Float => 16,
         }
     }
+    /// Texels per block side (4 for block compression).
+    pub const fn block(self) -> u32 {
+        match self {
+            Format::Dxgi(d) => match larp_vkfmt::table::info(d) {
+                Some(i) => i.block,
+                None => 1,
+            },
+            _ => 1,
+        }
+    }
     pub const fn is_depth(self) -> bool {
-        matches!(self, Format::D32Float | Format::D24UnormS8Uint | Format::D32FloatS8Uint)
+        match self {
+            Format::Dxgi(d) => match larp_vkfmt::table::info(d) {
+                Some(i) => i.is_depth(),
+                None => false,
+            },
+            f => matches!(f, Format::D32Float | Format::D24UnormS8Uint | Format::D32FloatS8Uint),
+        }
     }
     pub const fn has_stencil(self) -> bool {
-        matches!(self, Format::D24UnormS8Uint | Format::D32FloatS8Uint)
+        match self {
+            Format::Dxgi(d) => match larp_vkfmt::table::info(d) {
+                Some(i) => i.aspects().contains(ash::vk::ImageAspectFlags::STENCIL),
+                None => false,
+            },
+            f => matches!(f, Format::D24UnormS8Uint | Format::D32FloatS8Uint),
+        }
+    }
+    /// The DXGI format number (the D3D12 backend's format, and the key into
+    /// [`larp_vkfmt::table`]).
+    pub const fn dxgi(self) -> u32 {
+        match self {
+            Format::Rgba8Unorm => 28,
+            Format::Bgra8Unorm => 87,
+            Format::Rgba8Srgb => 29,
+            Format::Rgb10A2Unorm => 24,
+            Format::Rg11B10Float => 26,
+            Format::Rgba16Float => 10,
+            Format::Rgba32Float => 2,
+            Format::R32Float => 41,
+            Format::R32Uint => 42,
+            Format::R16Float => 54,
+            Format::Rg16Float => 34,
+            Format::R8Unorm => 61,
+            Format::R8Uint => 62,
+            Format::D32Float => 40,
+            Format::D24UnormS8Uint => 45,
+            Format::D32FloatS8Uint => 20,
+            Format::Dxgi(d) => d,
+        }
     }
 }
 
@@ -310,6 +365,33 @@ pub struct BufferDesc {
 pub enum TextureDim {
     D2,
     D3,
+    D1,
+}
+
+/// Formats a texture's views may have besides its own (D3D12's castable
+/// formats, `CreateCommittedResource3`; Vulkan's MUTABLE_FORMAT with a
+/// format list). A typeless DXGI format implies its whole family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Casts {
+    len: u8,
+    formats: [Format; Casts::MAX],
+}
+
+impl Casts {
+    pub const MAX: usize = 6;
+    pub const NONE: Casts = Casts { len: 0, formats: [Format::R8Unorm; Casts::MAX] };
+    /// The first [`Casts::MAX`] of `formats`.
+    pub fn of(formats: &[Format]) -> Self {
+        let mut c = Casts::NONE;
+        for &f in formats.iter().take(Casts::MAX) {
+            c.formats[c.len as usize] = f;
+            c.len += 1;
+        }
+        c
+    }
+    pub fn as_slice(&self) -> &[Format] {
+        &self.formats[..self.len as usize]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -322,11 +404,93 @@ pub struct TextureDesc {
     pub depth_or_layers: u32,
     pub mips: u32,
     pub usage: TextureUsage,
+    /// Samples per texel (1: not multisampled).
+    pub samples: u32,
+    /// A 2D texture of 6n layers viewed as cubes.
+    pub cube: bool,
+    pub casts: Casts,
 }
 
 impl TextureDesc {
     pub fn d2(format: Format, width: u32, height: u32, usage: TextureUsage) -> Self {
-        TextureDesc { dim: TextureDim::D2, format, width, height, depth_or_layers: 1, mips: 1, usage }
+        TextureDesc {
+            dim: TextureDim::D2,
+            format,
+            width,
+            height,
+            depth_or_layers: 1,
+            mips: 1,
+            usage,
+            samples: 1,
+            cube: false,
+            casts: Casts::NONE,
+        }
+    }
+}
+
+/// Which plane of a depth-stencil texture a view shows. `Color` is the
+/// texture's only plane, or for a depth texture the depth plane (shader
+/// views) or both (depth targets).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Plane {
+    Color,
+    Depth,
+    /// Read as D3D12's X24_TYPELESS_G8_UINT / X32_TYPELESS_G8X24_UINT do:
+    /// (0, stencil, 0, 1).
+    Stencil,
+}
+
+/// The shape a view has (D3D12's view dimension).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ViewShape {
+    /// The texture's own: 1D/2D (or arrays, by the layer count), 3D.
+    Auto,
+    D1,
+    D1Array,
+    D2,
+    D2Array,
+    D3,
+    Cube,
+    CubeArray,
+}
+
+/// A view of a texture: sampled, storage, render or depth target, clear or
+/// resolve operand.
+pub struct TextureView<'a, D: Device + ?Sized> {
+    pub texture: &'a D::Texture,
+    /// The view's format; `None` for the texture's own. Another format must
+    /// be in the texture's [`Casts`] (or its typeless family).
+    pub format: Option<Format>,
+    pub plane: Plane,
+    pub mip: u32,
+    /// Mips from `mip`; `u32::MAX` for the rest of the chain.
+    pub mips: u32,
+    /// First layer (cubes: first face; volumes as targets: first W slice).
+    pub layer: u32,
+    /// Layers from `layer` (cube shapes: cubes); `u32::MAX` for the rest.
+    pub layers: u32,
+    pub shape: ViewShape,
+}
+
+impl<D: Device + ?Sized> Clone for TextureView<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<D: Device + ?Sized> Copy for TextureView<'_, D> {}
+
+impl<'a, D: Device + ?Sized> TextureView<'a, D> {
+    /// Every mip and layer, in the texture's own format and shape.
+    pub fn all(texture: &'a D::Texture) -> Self {
+        TextureView { texture, format: None, plane: Plane::Color, mip: 0, mips: u32::MAX, layer: 0, layers: u32::MAX, shape: ViewShape::Auto }
+    }
+    /// Mips `mip..mip + mips`, every layer.
+    pub fn mips(texture: &'a D::Texture, mip: u32, mips: u32) -> Self {
+        TextureView { mip, mips, ..Self::all(texture) }
+    }
+    /// One mip and layer (a render or depth target).
+    pub fn target(texture: &'a D::Texture, mip: u32, layer: u32) -> Self {
+        TextureView { mip, mips: 1, layer, layers: 1, ..Self::all(texture) }
     }
 }
 
@@ -351,8 +515,9 @@ pub enum DescriptorHeapKind {
 /// All three resource ranges start at heap slot 0, so one slot number means
 /// the same place on both APIs.
 pub enum View<'a, D: Device + ?Sized> {
-    SampledTexture { texture: &'a D::Texture, mip: u32, mips: u32 },
-    StorageTexture { texture: &'a D::Texture, mip: u32 },
+    SampledTexture(TextureView<'a, D>),
+    /// One mip (`mips` is ignored).
+    StorageTexture(TextureView<'a, D>),
     /// Raw bytes `offset..offset + size` (multiples of 4).
     StorageBuffer { buffer: &'a D::Buffer, offset: u64, size: u64 },
     Sampler(SamplerDesc),
@@ -497,6 +662,9 @@ pub struct BufferLayout {
 /// A box of one subresource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TexRegion {
+    /// 0, or 1 for the stencil plane of a depth-stencil texture (D3D12's
+    /// plane slice; Vulkan's stencil aspect).
+    pub plane: u8,
     pub mip: u32,
     pub layer: u32,
     pub x: u32,
@@ -511,6 +679,7 @@ impl TexRegion {
     pub fn whole(desc: &TextureDesc, mip: u32, layer: u32) -> Self {
         let d = if desc.dim == TextureDim::D3 { (desc.depth_or_layers >> mip).max(1) } else { 1 };
         TexRegion {
+            plane: 0,
             mip,
             layer,
             x: 0,
@@ -525,7 +694,7 @@ impl TexRegion {
 
 /// The smallest row pitch D3D12 accepts for `width` texels of `format`.
 pub const fn aligned_row_pitch(format: Format, width: u32) -> u32 {
-    let raw = format.bytes() * width;
+    let raw = format.bytes() * width.div_ceil(format.block());
     raw.div_ceil(256) * 256
 }
 
@@ -544,17 +713,14 @@ pub enum DepthLoad {
 }
 
 pub struct RenderTarget<'a, D: Device> {
-    pub texture: &'a D::Texture,
-    pub mip: u32,
-    pub layer: u32,
+    /// One mip; `layers` layers (or W slices of a volume).
+    pub view: TextureView<'a, D>,
     pub load: LoadOp,
     pub store: bool,
 }
 
 pub struct DepthTarget<'a, D: Device> {
-    pub texture: &'a D::Texture,
-    pub mip: u32,
-    pub layer: u32,
+    pub view: TextureView<'a, D>,
     pub load: DepthLoad,
     pub store: bool,
     pub read_only: bool,
@@ -689,6 +855,26 @@ pub struct VertexBuffer<'a, D: Device> {
 pub struct IndirectCount<'a, D: Device> {
     pub buffer: &'a D::Buffer,
     pub offset: u64,
+}
+
+/// What [`CommandList::clear_texture`] writes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClearValue {
+    /// ClearRenderTargetView / ClearUnorderedAccessViewFloat: converted to
+    /// the view's format (integer formats: saturated and truncated).
+    Float([f32; 4]),
+    /// ClearUnorderedAccessViewUint: the low bits of each value, unconverted.
+    Uint([u32; 4]),
+    /// ClearDepthStencilView: the planes given.
+    DepthStencil(Option<f32>, Option<u8>),
+}
+
+/// D3D12_RESOLVE_MODE (minus DECOMPRESS, which is nothing on the host).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResolveMode {
+    Average,
+    Min,
+    Max,
 }
 
 /// One range of a reserved buffer: bound to heap memory, or unbound.
@@ -917,6 +1103,15 @@ pub trait CommandList<D: Device>: Send {
 
     fn dispatch(&mut self, x: u32, y: u32, z: u32);
     fn dispatch_indirect(&mut self, args: &D::Buffer, offset: u64);
+
+    /// Clears `rects` (all of it if empty) of one mip of `view`, whose
+    /// texture is in `layout` (RenderTarget, DepthWrite, UnorderedAccess or
+    /// Common), and leaves it there.
+    fn clear_texture(&mut self, view: TextureView<'_, D>, layout: Layout, value: ClearValue, rects: &[Rect]);
+    /// Resolves one mip and layer of multisampled `src` (in CopySource) into
+    /// `dst` (in CopyDest), through `src.format`; `rect` of `src` to the same
+    /// place in `dst` (all of it if `None`).
+    fn resolve_texture(&mut self, src: TextureView<'_, D>, dst: TextureView<'_, D>, mode: ResolveMode, rect: Option<Rect>);
 
     fn begin_render(&mut self, desc: &RenderDesc<'_, D>);
     fn end_render(&mut self);
