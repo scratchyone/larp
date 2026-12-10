@@ -196,6 +196,8 @@ struct Mark {
     /// it, and what a draw's or dispatch's pipeline and targets are.
     calls: u32,
     info: Option<Box<crate::gpuprof::Info>>,
+    /// Of `calls`: those through fallback (old-gen) pipelines, by programs.
+    fallback: Vec<(String, u32)>,
 }
 
 #[derive(Default)]
@@ -344,10 +346,30 @@ pub(crate) fn draw(
         mark_info(list, key, || pipeline(p), || {
             Some(crate::gpuprof::Info::of(p, (!compute).then(|| targets().into_owned())))
         });
+        if !p.provenance.is_new_gen() {
+            fallback_call(list, p);
+        }
     } else if compute || draws_by_pipeline() {
         mark(list, p.pso.as_raw() as u64, || pipeline(p));
     } else {
         mark(list, targets_key | 2, targets);
+    }
+}
+
+/// A captured draw or dispatch through the fallback (old-gen) pipeline `p`:
+/// counted under the mark its call goes under, the last one taken.
+#[cold]
+fn fallback_call(list: &HostList, p: &crate::pipeline::host::HostPipeline) {
+    let programs = crate::gpuprof::provenance::programs_of(p);
+    let mut m = list.zones.marks();
+    if m.capture.is_none() {
+        return;
+    }
+    if let Some(last) = m.marks.last_mut() {
+        match last.fallback.iter_mut().find(|(named, _)| *named == programs) {
+            Some((_, n)) => *n += 1,
+            None => last.fallback.push((programs, 1)),
+        }
     }
 }
 
@@ -412,7 +434,7 @@ fn marked(
         if let Some(last) = m.marks.last_mut() {
             last.calls += calls;
         }
-        m.marks.push(Mark { scope, name, calls: 0, info: info().map(Box::new) });
+        m.marks.push(Mark { scope, name, calls: 0, info: info().map(Box::new), fallback: Vec::new() });
         return;
     }
     if m.marks.len() == limit() {
@@ -423,7 +445,7 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name, calls: 0, info: None });
+    m.marks.push(Mark { scope, name, calls: 0, info: None, fallback: Vec::new() });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -879,10 +901,12 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending, what: &'static str) {
                     name: mark.name.clone().into_owned(),
                     kind: info.as_ref().map(|i| i.kind),
                     pass: info.as_ref().and_then(|i| i.pass.clone()),
+                    generation: info.as_ref().map(|i| i.generation),
                     programs: info.map(|i| i.programs).unwrap_or_default(),
                     calls: mark.calls,
                     start: captured[k],
                     end: captured[k + 1],
+                    fallback: std::mem::take(&mut mark.fallback),
                 }
             })
             .collect();

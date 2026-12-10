@@ -11911,6 +11911,10 @@ mod command_bench {
             quad_stage: false,
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            provenance: crate::gpuprof::provenance::Provenance {
+                generation: crate::gpuprof::provenance::Generation::NewGen,
+                key: Arc::from("test"),
+            },
         })
     }
 

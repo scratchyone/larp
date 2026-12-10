@@ -100,6 +100,18 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// The running translator's id: the first 8 bytes of [`build`], in hex
+/// (what a new-gen host pipeline is tagged with,
+/// `crate::gpuprof::provenance::Provenance::new_gen`).
+pub(crate) fn translator_id() -> std::sync::Arc<str> {
+    static ID: OnceLock<std::sync::Arc<str>> = OnceLock::new();
+    ID.get_or_init(|| {
+        let id: String = build()[..8].iter().map(|b| format!("{b:02x}")).collect();
+        std::sync::Arc::from(id)
+    })
+    .clone()
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 #[allow(dead_code)]
