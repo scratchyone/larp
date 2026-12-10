@@ -60,6 +60,7 @@ pub(crate) mod side;
 #[cfg(test)]
 mod tests;
 pub mod oracle;
+pub mod probe;
 pub mod png;
 pub mod ranges;
 pub mod timing;

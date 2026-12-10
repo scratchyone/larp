@@ -279,10 +279,16 @@ pub(super) fn snapshot(sink: &mut dyn Sink) -> anyhow::Result<Tally> {
         // will not either until its first use, as in the run).
         let Some((copy, twin)) = &t.made else { continue };
         let key = texture_key(t);
-        read_texture(host, sink, &mut tally, copy, key, t.placed.unwrap_or_default(), texture_flags(t, copy))?;
+        if sink.wants(&key) {
+            read_texture(host, sink, &mut tally, copy, key, t.placed.unwrap_or_default(), texture_flags(t, copy))?;
+        }
         if let Some(twin) = twin {
-            read_texture(host, sink, &mut tally, &twin.colour, Key { kind: kind::TWIN, ..key }, [0; 14], 0)?;
-            if let Some(plane) = &twin.plane {
+            if sink.wants(&Key { kind: kind::TWIN, ..key }) {
+                read_texture(host, sink, &mut tally, &twin.colour, Key { kind: kind::TWIN, ..key }, [0; 14], 0)?;
+            }
+            if let Some(plane) = &twin.plane
+                && sink.wants(&Key { kind: kind::TWIN_PLANE, ..key })
+            {
                 read_texture(host, sink, &mut tally, plane, Key { kind: kind::TWIN_PLANE, ..key }, [0; 14], 0)?;
             }
         }
@@ -310,6 +316,9 @@ fn snapshot_buffers(host: &Host, sink: &mut dyn Sink, tally: &mut Tally) -> anyh
         let key = buffer_key(start, len, c.replay_window());
         if !seen.insert(key) {
             tally.skip(key, "a second copy of one title range");
+            continue;
+        }
+        if !sink.wants(&key) {
             continue;
         }
         let bytes = c.replay_bytes();
