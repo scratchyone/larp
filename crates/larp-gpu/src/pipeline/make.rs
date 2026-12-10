@@ -1482,14 +1482,16 @@ struct ReadySlot {
     made: Option<Arc<HostPipeline>>,
 }
 
-/// Direct-mapped: a frame's alternating compute pipelines are a few dozen.
-pub(crate) const READY_SLOTS: usize = 128;
+/// Two-way set associative, least recently used out: a frame's alternating
+/// compute pipelines are a few dozen to a few hundred.
+pub(crate) const READY_SLOTS: usize = 256;
 
 impl ReadyCache {
+    /// The first slot of `key`'s pair.
     #[inline]
-    fn slot_of(key: usize) -> usize {
-        // Fibonacci hashing: heap addresses spread over every slot.
-        (key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize >> (usize::BITS - READY_SLOTS.trailing_zeros())
+    fn set_of(key: usize) -> usize {
+        // Fibonacci hashing: heap addresses spread over every pair.
+        ((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - (READY_SLOTS / 2).trailing_zeros())) as usize * 2
     }
 
     /// [`ready`] for `p`, from the cache where its entry stands. The host
@@ -1501,26 +1503,32 @@ impl ReadyCache {
             self.slots.resize_with(READY_SLOTS, ReadySlot::default);
         }
         let key = Arc::as_ptr(p) as usize;
-        let at = Self::slot_of(key);
+        let at = Self::set_of(key);
         let epoch = p.made_epoch.load(Ordering::Acquire);
-        let slot = &mut self.slots[at];
-        if slot.key == key
-            && slot.epoch == epoch
-            && let Some(made) = slot.made.take()
-        {
-            if p.rolling_stale.load(Ordering::Relaxed) {
-                p.rolling_hits.fetch_add(1, Ordering::Relaxed);
+        for way in 0..2 {
+            let slot = &mut self.slots[at + way];
+            if slot.key == key
+                && slot.epoch == epoch
+                && let Some(made) = slot.made.take()
+            {
+                if way == 1 {
+                    // The most recently used first.
+                    self.slots.swap(at, at + 1);
+                }
+                if p.rolling_stale.load(Ordering::Relaxed) {
+                    p.rolling_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                note_used(p, crate::frame::current());
+                return Some((at, made));
             }
-            note_used(p, crate::frame::current());
-            return Some((at, made));
         }
         // (The epoch read before `made` is: a change in between leaves an
         // entry that misses next time, never one that hits stale.)
         let made = ready(p)?;
-        let slot = &mut self.slots[at];
-        slot.key = key;
-        slot.epoch = epoch;
-        slot.made = None;
+        // The less recently used way goes; the new entry is the first.
+        let first = std::mem::take(&mut self.slots[at]);
+        self.slots[at + 1] = first;
+        self.slots[at] = ReadySlot { key, epoch, made: None };
         Some((at, made))
     }
 
@@ -6317,7 +6325,7 @@ mod ready_cache_tests {
     fn bench_ready_cache_10k_alternating_dispatches() {
         println!("host pipeline look-up per dispatch, 10,000 dispatches alternating over N compute pipelines (ns, best of 30, mean over threads)");
         println!("{:>4} {:>8} {:>12} {:>14} {:>12} {:>8}", "N", "threads", "before", "ready (tick)", "cache", "cut");
-        for &(n, threads) in &[(16, 1), (64, 1), (16, 4), (64, 4), (16, 8)] {
+        for &(n, threads) in &[(16, 1), (64, 1), (128, 1), (16, 4), (64, 4), (128, 4), (16, 8)] {
             let before = per_dispatch(n, threads, 0);
             let now = per_dispatch(n, threads, 1);
             let cached = per_dispatch(n, threads, 2);
