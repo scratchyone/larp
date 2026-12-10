@@ -854,27 +854,31 @@ impl Side<'_> {
                         a[j] = g.node(Key::Op(format!("{name}#{k}"), ty, vec![base]))?;
                     }
                 }
-                if short == "annotateHandle" {
-                    return a.get(1).copied().ok_or_else(|| "annotateHandle without a handle".into());
-                }
                 let class =
                     if short == "waveGetLaneIndex" || short == "waveGetLaneCount" { Effect::Pure } else { effect(func) };
+                // wave operations, and quad reads (implicit derivatives, LOD,
+                // derivative opcodes), read other lanes: they must run where
+                // every input runs, with no discard, as the same sequence in
+                // both modules; each is its own function, named by its place
+                // in that sequence (never merged on equal arguments)
+                if class == Effect::Lanes || super::smt::quad_dependent(m, *f, args) {
+                    if self.discards {
+                        return Err(format!("cross-lane {short} in a module that discards"));
+                    }
+                    if reach != T {
+                        return Err(format!("cross-lane {short} in a block not every input runs"));
+                    }
+                    let k = self.lanes.len() as u32;
+                    self.lanes.push((func.name.clone(), a.clone()));
+                    a.push(g.node(Key::Op(format!("lane op {k}"), 0, Vec::new()))?);
+                }
                 match class {
                     Effect::Pure => g.node(Key::Op(format!("call {}", func.name), ty, a))?,
                     Effect::Reads => {
                         a.push(self.count(g)?);
                         g.node(Key::Op(format!("read {}", func.name), ty, a))?
                     }
-                    Effect::Lanes => {
-                        if self.discards {
-                            return Err("wave operation in a module that discards".into());
-                        }
-                        if reach != T {
-                            return Err(format!("wave operation {short} in a block not every input runs"));
-                        }
-                        self.lanes.push((func.name.clone(), a.clone()));
-                        g.node(Key::Op(format!("lanes {}", func.name), ty, a))?
-                    }
+                    Effect::Lanes => g.node(Key::Op(format!("lanes {}", func.name), ty, a))?,
                     Effect::Writes => self.effect(g, func.name.clone(), a, args.clone(), ty, reach)?,
                 }
             }

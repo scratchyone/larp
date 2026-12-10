@@ -697,7 +697,7 @@ impl Enc<'_> {
 /// Whether call `f(args)` reads other lanes of its quad: the samples with
 /// implicit derivatives and LOD ([`super::lane_dependent`]) and the
 /// derivative opcodes of `dx.op.unary` (83-86, DerivCoarseX..DerivFineY).
-fn quad_dependent(m: &Module, f: u32, args: &[V]) -> bool {
+pub(crate) fn quad_dependent(m: &Module, f: u32, args: &[V]) -> bool {
     let name = &m.funcs[f as usize].name;
     super::lane_dependent(name)
         || (name.starts_with("dx.op.unary.")

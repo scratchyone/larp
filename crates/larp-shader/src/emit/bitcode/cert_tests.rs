@@ -8,6 +8,7 @@ use super::{Attr, Bin, Module, Term, Ty, V, pred};
 struct Kit {
     m: Module,
     f32t: Ty,
+    i32t: Ty,
     input: V,
     output: V,
     binary: V,
@@ -27,7 +28,7 @@ fn kit() -> Kit {
     let output = m.function("dx.op.storeOutput.f32", out_ty, Some(Attr::NoUnwind), false);
     let bin_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
     let binary = m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
-    Kit { m, f32t, input, output, binary }
+    Kit { m, f32t, i32t, input, output, binary }
 }
 
 impl Kit {
@@ -246,4 +247,133 @@ fn an_undef_where_the_reference_has_a_value_is_never_equal() {
         k.m.undef(t)
     });
     assert!(replay(&r, &c, 20_000).is_err());
+}
+
+// ---- HOME-3120's probes, on the replay path: each must fail closed ----
+
+#[test]
+fn wave_reads_are_not_functions_of_their_own_arguments() {
+    // select(x == y, rlf(x), rlf(y)) against rlf(y): equal per lane only if
+    // a wave read were a function of this lane's argument
+    let mk = |cand: bool| {
+        let mut k = kit();
+        let wty = k.m.func_ty(k.f32t, vec![k.i32t, k.f32t]);
+        let rlf = k.m.function("dx.op.waveReadLaneFirst.f32", wty, Some(Attr::NoUnwind), false);
+        let b = k.m.new_block();
+        let (x, y) = (k.load(b, 0), k.load(b, 1));
+        let op = k.m.i32(118);
+        let a = k.m.call(b, rlf, vec![op, x]);
+        let c = k.m.call(b, rlf, vec![op, y]);
+        let out = if cand {
+            c
+        } else {
+            let xi = k.m.cast(b, super::Cast::Bitcast, x, k.i32t);
+            let yi = k.m.cast(b, super::Cast::Bitcast, y, k.i32t);
+            let same = k.m.cmp(b, pred::EQ, xi, yi);
+            k.m.select(b, same, a, c)
+        };
+        k.store(b, 0, out);
+        k.m.terminate(b, Term::Ret);
+        k.m
+    };
+    assert!(replay(&mk(false), &mk(true), 20_000).is_err());
+    // two reads of the same argument are still two reads
+    let twice = |cand: bool| {
+        let mut k = kit();
+        let wty = k.m.func_ty(k.f32t, vec![k.i32t, k.f32t]);
+        let rlf = k.m.function("dx.op.waveReadLaneFirst.f32", wty, Some(Attr::NoUnwind), false);
+        let b = k.m.new_block();
+        let x = k.load(b, 0);
+        let op = k.m.i32(118);
+        let a = k.m.call(b, rlf, vec![op, x]);
+        let c = k.m.call(b, rlf, vec![op, x]);
+        k.store(b, 0, if cand { c } else { a });
+        k.m.terminate(b, Term::Ret);
+        k.m
+    };
+    assert!(replay(&twice(false), &twice(true), 20_000).is_err());
+    assert!(replay(&twice(false), &twice(false).clone(), 20_000).is_ok());
+}
+
+#[test]
+fn implicit_derivative_samples_never_move_under_a_branch() {
+    let mk = |cand: bool| {
+        let mut k = kit();
+        let sty = k.m.func_ty(k.f32t, vec![k.i32t, k.f32t]);
+        let sample = k.m.function("dx.op.sample.f32", sty, Some(Attr::ReadOnly), false);
+        let e = k.m.new_block();
+        let t = k.m.new_block();
+        let j = k.m.new_block();
+        let (x, y) = (k.load(e, 0), k.load(e, 1));
+        let op = k.m.i32(60);
+        let s = if cand { None } else { Some(k.m.call(e, sample, vec![op, x])) };
+        let zero = k.m.f32(0);
+        let c = k.m.cmp(e, pred::OGT, y, zero);
+        k.m.terminate(e, Term::CondBr(c, t, j));
+        let s = s.unwrap_or_else(|| k.m.call(t, sample, vec![op, x]));
+        k.store(t, 0, s);
+        k.m.terminate(t, Term::Br(j));
+        k.m.terminate(j, Term::Ret);
+        k.m
+    };
+    assert!(replay(&mk(false), &mk(true), 20_000).is_err());
+    assert!(replay(&mk(true), &mk(false), 20_000).is_err());
+    assert!(replay(&mk(false), &mk(false).clone(), 20_000).is_ok());
+}
+
+#[test]
+fn a_branch_to_one_block_keeps_both_edges() {
+    let r = straight(|_, _, x, _, _| x);
+    let mut k = kit();
+    let e = k.m.new_block();
+    let bb = k.m.new_block();
+    let x = k.load(e, 0);
+    k.store(e, 0, x);
+    let t = k.m.bool(true);
+    k.m.terminate(e, Term::CondBr(t, bb, bb));
+    k.store(bb, 1, x);
+    k.m.terminate(bb, Term::Ret);
+    assert!(replay(&r, &k.m, 20_000).is_err());
+    // and a store under br c, B, B runs whatever c is
+    let mk = |split: bool| {
+        let mut k = kit();
+        let e = k.m.new_block();
+        let bb = k.m.new_block();
+        let (x, y) = (k.load(e, 0), k.load(e, 1));
+        let zero = k.m.f32(0);
+        let c = k.m.cmp(e, pred::OLT, y, zero);
+        if split {
+            k.m.terminate(e, Term::CondBr(c, bb, bb));
+        } else {
+            k.m.terminate(e, Term::Br(bb));
+        }
+        k.store(bb, 0, x);
+        k.m.terminate(bb, Term::Ret);
+        k.m
+    };
+    assert_eq!(replay(&mk(false), &mk(true), 1).unwrap().queries, 0);
+}
+
+#[test]
+fn resource_properties_are_part_of_the_handle() {
+    // annotateHandle with another format is another handle
+    let mk = |props: u32| {
+        let mut k = kit();
+        let void = k.m.void();
+        let h = k.m.int(32);
+        let ann_ty = k.m.func_ty(h, vec![k.i32t, h, k.i32t]);
+        let ann = k.m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let st_ty = k.m.func_ty(void, vec![k.i32t, h, k.f32t]);
+        let st = k.m.function("dx.op.bufferStore.f32", st_ty, Some(Attr::NoUnwind), false);
+        let b = k.m.new_block();
+        let x = k.load(b, 0);
+        let (op, raw, p) = (k.m.i32(216), k.m.i32(7), k.m.i32(props));
+        let hd = k.m.call(b, ann, vec![op, raw, p]);
+        let op = k.m.i32(69);
+        k.m.call(b, st, vec![op, hd, x]);
+        k.m.terminate(b, Term::Ret);
+        k.m
+    };
+    assert!(replay(&mk(1), &mk(2), 20_000).is_err());
+    assert!(replay(&mk(1), &mk(1), 1).is_ok());
 }
