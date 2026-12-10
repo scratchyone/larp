@@ -4181,6 +4181,73 @@ impl State {
         }
     }
 
+    /// A stage's user data `user` into `values`, by its plan's steps `ops`
+    /// (laid out from `user`) where given, else entry by entry: the same
+    /// values either way.
+    fn fill_user(
+        &mut self,
+        compute: bool,
+        user: &[larp_shader::emit::UserData],
+        ops: Option<&[crate::pipeline::host::UserOp]>,
+        made: &[(u8, u32)],
+        memory: Option<&crate::memory::Ready>,
+        values: &mut [u32],
+    ) {
+        let Some(ops) = ops else {
+            for u in user {
+                self.user_entry(compute, u, made, memory, values);
+            }
+            return;
+        };
+        for op in ops {
+            match *op {
+                crate::pipeline::host::UserOp::Constants { index, slot, dword, len } => {
+                    let to = &mut values[index as usize..(index + len) as usize];
+                    if let Some(Root::Constants(c)) = self.roots_ref(compute).get(usize::from(slot)) {
+                        let from = c.get(dword as usize..).unwrap_or_default();
+                        let n = from.len().min(to.len());
+                        to[..n].copy_from_slice(&from[..n]);
+                        to[n..].fill(0);
+                    } else {
+                        for (k, v) in to.iter_mut().enumerate() {
+                            *v = self.user_value(compute, slot, RootType::Constants, dword + k as u32);
+                        }
+                    }
+                }
+                crate::pipeline::host::UserOp::One(u) => self.user_entry(compute, &u, made, memory, values),
+            }
+        }
+    }
+
+    /// User-data entry `u` of a stage being bound into `values`: a view's
+    /// bias, a host word, a table's place in its list (`made`) or heap, a
+    /// root constant.
+    fn user_entry(
+        &mut self,
+        compute: bool,
+        u: &larp_shader::emit::UserData,
+        made: &[(u8, u32)],
+        memory: Option<&crate::memory::Ready>,
+        values: &mut [u32],
+    ) {
+        if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
+            let roots = if compute { &self.compute } else { &self.graphics };
+            values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
+                self.memo.find(a, 1, Asker::ViewBias)
+            });
+            return;
+        }
+        if let RootType::Other(kind) = u.root {
+            values[u.index as usize] = self.host_word(compute, kind, u.slot, u.dword, memory);
+            return;
+        }
+        let listed = made.iter().find(|m| m.0 == u.slot && u.root == RootType::Table);
+        values[u.index as usize] = match listed {
+            Some(&(_, offset)) => offset,
+            None => self.user_value(compute, u.slot, u.root, u.dword),
+        };
+    }
+
     /// The user-data value of a root argument, as translated shaders read
     /// it: a table's byte offset in its heap, a constant's value.
     fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
@@ -4753,27 +4820,9 @@ impl State {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
-                for u in &t.host.user_data {
-                    if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
-                        let roots = if compute { &self.compute } else { &self.graphics };
-                        values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias)
-                        });
-                        continue;
-                    }
-                    if let RootType::Other(kind) = u.root {
-                        values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
-                        continue;
-                    }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
-                    values[u.index as usize] = match listed {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
-                    };
-                }
+                let user = &t.host.user_data;
+                let ops = (plan.user_of == (user.as_ptr() as usize, user.len())).then_some(plan.user.as_slice());
+                self.fill_user(compute, user, ops, &made, memory.as_ref(), &mut values);
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, &values) };
                 self.scratch.values = values;
@@ -9847,6 +9896,80 @@ fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
         && a.iter()
             .zip(b)
             .all(|(x, y)| x.left == y.left && x.top == y.top && x.right == y.right && x.bottom == y.bottom)
+}
+
+#[cfg(test)]
+mod user_data_tests {
+    use super::*;
+    use larp_shader::emit::UserData;
+
+    /// Every user-data layout reads the same values through the plan's runs
+    /// as entry by entry: runs across gaps, other slots, missing or short
+    /// constants, roots of another kind.
+    #[test]
+    fn runs_of_root_constants_read_what_each_entry_reads() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..2000 {
+            let mut state = State::default();
+            for slot in 0..6u32 {
+                match next(4) {
+                    0 => {}
+                    1 => state.set_view(false, slot, 0x1000 * u64::from(slot + 1), 256),
+                    _ => {
+                        let words: Vec<u32> = (0..next(12)).map(|w| (slot << 16) | w as u32).collect();
+                        state.set_constants(false, slot, &words, 0);
+                    }
+                }
+            }
+            let mut user = Vec::new();
+            let (mut index, mut dword, mut slot) = (0u32, 0u32, 0u8);
+            for _ in 0..next(24) {
+                match next(6) {
+                    0 => dword += 1 + next(3) as u32,
+                    1 => slot = next(6) as u8,
+                    2 => index += next(2) as u32,
+                    _ => {}
+                }
+                let root = if next(8) == 0 { RootType::Other(larp_shader::emit::USER_ZERO) } else { RootType::Constants };
+                user.push(UserData { index, slot, root, dword });
+                index += 1;
+                dword += 1;
+            }
+            let ops = crate::pipeline::host::user_ops(&user);
+            let len = user.iter().map(|u| u.index as usize + 1).max().unwrap_or(0);
+            let (mut by_entry, mut by_runs) = (vec![7u32; len], vec![9u32; len]);
+            state.fill_user(false, &user, None, &[], None, &mut by_entry);
+            state.fill_user(false, &user, Some(&ops), &[], None, &mut by_runs);
+            for (k, u) in user.iter().enumerate() {
+                let later = user[k + 1..].iter().any(|v| v.index == u.index);
+                if !later {
+                    assert_eq!(by_runs[u.index as usize], by_entry[u.index as usize], "{user:?} {ops:?}");
+                }
+            }
+            assert!(ops.len() <= user.len());
+        }
+    }
+
+    #[test]
+    fn consecutive_constants_of_one_slot_are_one_run() {
+        let c = |index, slot, dword| UserData { index, slot, root: RootType::Constants, dword };
+        let user = [c(0, 2, 0), c(1, 2, 1), c(2, 2, 2), c(3, 3, 0), c(4, 3, 1), c(6, 3, 2), c(7, 3, 4)];
+        assert_eq!(
+            crate::pipeline::host::user_ops(&user),
+            vec![
+                crate::pipeline::host::UserOp::Constants { index: 0, slot: 2, dword: 0, len: 3 },
+                crate::pipeline::host::UserOp::Constants { index: 3, slot: 3, dword: 0, len: 2 },
+                crate::pipeline::host::UserOp::Constants { index: 6, slot: 3, dword: 2, len: 1 },
+                crate::pipeline::host::UserOp::Constants { index: 7, slot: 3, dword: 4, len: 1 },
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
