@@ -323,6 +323,8 @@ fn main() {
             done.insert(*i);
         }
     }
+    let mut order: Vec<usize> = (0..cs.len()).collect();
+    order.sort_by_key(|&i| (i % 8, i));
     let rows_f = Mutex::new(std::fs::OpenOptions::new().append(true).open(&rows_path).expect("csv"));
     let started_f = Mutex::new(std::fs::File::create(&started_path).expect("log"));
     let next = AtomicUsize::new(0);
@@ -331,8 +333,10 @@ fn main() {
         for _ in 0..threads {
             std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(c) = cs.get(i) else { break };
+                    // Every 8th program first, then the next residue: a run cut short is
+                    // still a set of whole strided slices.
+                    let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                    let c = cs[i];
                     if done.contains(&i) {
                         continue;
                     }
