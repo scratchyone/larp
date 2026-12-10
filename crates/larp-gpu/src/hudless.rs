@@ -28,7 +28,7 @@
 //! scene ([`hdr_replay`], [`hdr_replayed`]): the frame without the
 //! interface, in the presented texture's encoding. The title's own order
 //! between the two draws orders the copy and the replay; the submissions
-//! say whether a replay read a copy of its own frame ([`submitted_hdr`]).
+//! say whether a replay read a copy of its own frame ([`submitted_hdr_scene`]).
 //!
 //! The hero composite's scissor ([`HERO_COMPOSITE`]) leaves a cinematic's
 //! bars unwritten on the texture the title presents; the scissor is kept
@@ -798,7 +798,7 @@ pub(crate) fn hdr_replay(list: &HostList, target: This, source: &ID3D12Resource)
 /// The replay of [`hdr_replay`] is recorded into `list`: the present after
 /// the list's submission takes its output as the colour without the
 /// interface, if a list submitted before it copied the scene it read
-/// ([`submitted_hdr`]).
+/// ([`submitted_hdr_scene`]).
 pub(crate) fn hdr_replayed(list: &HostList, replay: HdrReplay) {
     list.keep(&replay.output);
     list.keep(&replay.scene);
@@ -836,6 +836,51 @@ pub(crate) fn submitted_hdr_read(read: usize) {
 /// `scene` copied it; used up.
 fn take_fresh(scene: usize) -> bool {
     lock(&HDR_FRESH).take(scene)
+}
+
+/// At a present of host texture `shown`: it is one the title presents
+/// ([`SHOWN`]), and the first copy of it submitted since its last present,
+/// if any, is the frame's colour without the interface. Called for every
+/// present, frame generation or not: a copy is never left for a later
+/// frame's present to take.
+pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+    let shown_addr = shown.as_raw() as usize;
+    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
+        SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
+    }
+    let mut submitted = lock(&HUD_SUBMITTED);
+    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
+    submitted.retain(|c| c.target != shown_addr);
+    if first.is_some() {
+        HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
+    } else if wanted() {
+        HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
+    }
+    // Every ten seconds: where the copies stand.
+    static REPORT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut report = lock(&REPORT);
+    let now = std::time::Instant::now();
+    if report.is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(10)) {
+        *report = Some(now);
+        drop(report);
+        let take = |n: usize| HUD_COUNTS[n].swap(0, Ordering::Relaxed);
+        tracing::debug!(
+            copies = take(HUD_COPIES),
+            tagged = take(HUD_TAGGED),
+            missing = take(HUD_MISSING),
+            composites = take(HUD_COMPOSITES),
+            again = take(HUD_AGAIN),
+            others = take(HUD_OTHERS),
+            busy = take(HUD_BUSY),
+            bar_draws = take(HUD_BAR_DRAWS),
+            bar_frames = take(HUD_BAR_FRAMES),
+            hdr_scenes = take(HUD_HDR_SCENES),
+            hdr_replays = take(HUD_HDR_REPLAYS),
+            hdr_unpaired = take(HUD_HDR_UNPAIRED),
+            "frame generation: hudless copies, last ten seconds"
+        );
+    }
+    first.map(|c| c.texture)
 }
 
 #[cfg(test)]
