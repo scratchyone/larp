@@ -1,0 +1,45 @@
+//! The VS-split of a mesh program (`LARP_MESH_AS_VS`): a template mesh
+//! program lowered to a vertex program keyed by `SV_VertexID` and an index
+//! compute program that writes the group's triangles into an index buffer.
+//!
+//! Binding contract with the host (`larp-gpu`):
+//! - [`MeshSplit::vs`] and [`MeshSplit::index_cs`] carry the mesh program's
+//!   own binding vectors (user data, samplers, root views, tables, ...) and
+//!   declare the same resources at the same registers and spaces, so the
+//!   host binds them with the mesh program's root parameters in its order.
+//! - The index program also declares `u0` in [`SPLIT_INDEX_SPACE`], a raw
+//!   buffer bound as a root UAV: index `k` of slot `p` of group `g` is the
+//!   `u32` at byte `((g * max_prims + p) * 3 + k) * 4`, value
+//!   `g * lanes + local`. Every slot `0..max_prims` of the group is written;
+//!   an unused or culled slot is `(g * lanes, g * lanes, g * lanes)`.
+//!   `g` is `SV_GroupID.x` of `Dispatch(x, 1, 1)`.
+//! - The vertex program reads only `SV_VertexID` (no input layout):
+//!   `g = id / lanes`, `lane = id % lanes`. The host draws
+//!   `DrawIndexedInstanced(x * max_prims * 3, 1, 0, 0, 0)`, `R32_UINT`
+//!   indices, triangle lists.
+
+use super::HostShader;
+use crate::ShaderError;
+
+/// The register space of the index program's index buffer (`u0`).
+pub const SPLIT_INDEX_SPACE: u32 = 7;
+
+/// A mesh program split into a vertex program and an index program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshSplit {
+    /// The vertex program (stage vertex).
+    pub vs: HostShader,
+    /// The index program (stage compute, `numthreads(lanes, 1, 1)`).
+    pub index_cs: HostShader,
+    /// Vertices a group owns in the vertex numbering.
+    pub lanes: u32,
+    /// Triangle slots a group writes.
+    pub max_prims: u32,
+}
+
+/// The VS-split of the mesh program `container` for a pipeline with the
+/// pixel stage `pixel` (as [`super::translate_mesh_for`]). An error when the
+/// split is not provably exact: the host keeps the mesh pipeline.
+pub fn translate_mesh_split(_container: &[u8], _pixel: Option<&[u8]>) -> Result<MeshSplit, ShaderError> {
+    Err(ShaderError::Unsupported { offset: 0, what: "mesh split: not implemented" })
+}
