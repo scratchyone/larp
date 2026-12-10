@@ -4904,6 +4904,7 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        let _attr = super::attrib::role_if_core(super::attrib::Role::ExactEmulation);
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5059,6 +5060,7 @@ impl<'a> Lower<'a> {
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
     /// drivers (such as NVIDIA) do not fold `fcmp uno` away under fast-math.
     fn is_nan_f32(&mut self, f: V) -> V {
+        let _attr = super::attrib::role_if_core(super::attrib::Role::ExactEmulation);
         let c = self.cur;
         let bits = self.as_int(f);
         let mask = self.s.m.i32(0x7FFF_FFFF);
@@ -5071,6 +5073,7 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
+        let _attr = super::attrib::role_if_core(super::attrib::Role::ExactEmulation);
         let c = self.cur;
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
@@ -5092,6 +5095,7 @@ impl<'a> Lower<'a> {
     /// `below_one` prevents drivers (observed on NVIDIA) from folding
     /// `r > k ? k : r` into `minNum` (`FMNMX`) and swallowing NaN.
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
+        let _attr = super::attrib::role_if_core(super::attrib::Role::ExactEmulation);
         let c = self.cur;
         let r = self.unary(22, a);
         let limit = self.s.m.f32(threshold.to_bits());
@@ -5110,6 +5114,7 @@ impl<'a> Lower<'a> {
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
+        let _attr = super::attrib::role_if_core(super::attrib::Role::ExactEmulation);
         let c = self.cur;
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
@@ -8729,6 +8734,7 @@ impl<'a> Lower<'a> {
     // bytes or more as dword-aligned. Normalized codes of up to 16 bits give
     // the nearest float ([`Self::norm_quotient`]), not the host's quotient.
     fn format_load(&mut self, h: V, off: V, format: u8, channels: u32) -> Result<Vec<V>, Why> {
+        let _attr = super::attrib::role_if_core(super::attrib::Role::FormatDecode);
         let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
         let c = self.cur;
         let total: u32 = bits.iter().sum();
@@ -8895,6 +8901,7 @@ impl<'a> Lower<'a> {
     /// which take [`Self::exact_norm`]. The host's conversion of a larger
     /// integer is not relied on: WARP rounds those above 2^31 otherwise.
     fn norm_quotient(&mut self, a: V, w: u32) -> V {
+        let _attr = super::attrib::role_if_core(super::attrib::Role::ExactEmulation);
         if matches!(w, 11 | 12) {
             return self.exact_norm(a, w);
         }
@@ -8945,6 +8952,7 @@ impl<'a> Lower<'a> {
     /// formats near 0), then rounded to 24 bits to nearest even with the
     /// remainder as sticky bit, and assembled as float bits.
     fn exact_norm(&mut self, a: V, w: u32) -> V {
+        let _attr = super::attrib::role_if_core(super::attrib::Role::ExactEmulation);
         let c = self.cur;
         let d = (1u64 << w) - 1;
         let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
@@ -11744,6 +11752,7 @@ impl<'a> Lower<'a> {
     /// (up to 26 significant bits) would round before the rounding to an
     /// integer.
     fn cvt_norm16(&mut self, inst: &Inst, signed: bool) -> Result<V, Why> {
+        let _attr = super::attrib::role_if_core(super::attrib::Role::ExactEmulation);
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -13644,6 +13653,7 @@ impl<'a> Lower<'a> {
     // shortcut: the view is taken as a cube, not a cube array (whose face
     // operand adds 8 × the slice).
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+        let _attr = super::attrib::role_if_core(super::attrib::Role::ExactEmulation);
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));

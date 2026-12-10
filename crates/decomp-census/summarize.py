@@ -13,7 +13,7 @@ attr = list(csv.DictReader(open(os.path.join(D, 'attribution.csv'))))
 ops = list(csv.DictReader(open(os.path.join(D, 'console_ops.csv'))))
 ROLES = ["core", "exec_guard", "old_value_merge", "bitcast", "legacy_mul_guard", "f16_rounding",
          "address_check", "descriptor_handle", "table_page_read", "lane_pairing_wave64",
-         "cross_lane_emulation", "loop_limit", "join_phi", "io", "spill", "control", "other"]
+         "cross_lane_emulation", "loop_limit", "join_phi", "io", "spill", "control", "other", "exact_semantics_emulation", "format_decode"]
 
 ok = [r for r in rows if not r['error']]
 stages = sorted({r['stage'] for r in ok})

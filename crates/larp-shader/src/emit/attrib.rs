@@ -28,9 +28,11 @@ pub enum Role {
     Spill,
     Control,
     Other,
+    ExactEmulation,
+    FormatDecode,
 }
 
-pub const ROLES: [&str; 17] = [
+pub const ROLES: [&str; 19] = [
     "core",
     "exec_guard",
     "old_value_merge",
@@ -48,6 +50,8 @@ pub const ROLES: [&str; 17] = [
     "spill",
     "control",
     "other",
+    "exact_semantics_emulation",
+    "format_decode",
 ];
 
 #[cfg(feature = "attrib")]
