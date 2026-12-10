@@ -6124,13 +6124,117 @@ impl State {
     /// writes.
     #[cfg(feature = "diagnostics")]
     fn record_before(&self, list: &HostList, compute: bool, what: impl FnOnce() -> String) -> Option<crate::passrec::Token> {
-        if !crate::passrec::on() {
+        let spec = crate::speccap::recording();
+        if !spec && !crate::passrec::on() {
             return None;
         }
         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        let what = what();
+        if spec {
+            self.speccap_record(list, &p, compute, &what);
+        }
+        if !crate::passrec::on() {
+            return None;
+        }
         let (targets, depth): (&[usize], _) =
             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
-        crate::passrec::before(list, &p, what, || self.record_views(&p, compute), targets, depth)
+        crate::passrec::before(list, &p, move || what, || self.record_views(&p, compute), targets, depth)
+    }
+
+    /// For the specialisation capture (`crate::speccap`): the constant views
+    /// `p`'s stages read, as the title's records have them now (each
+    /// table's entries the stage names, picks by a root constant or reads
+    /// constants from, and its root constant views), and the root
+    /// arguments.
+    #[cfg(feature = "diagnostics")]
+    fn speccap_record(&self, list: &HostList, p: &HostPipeline, compute: bool, what: &str) {
+        let roots = self.roots_ref(compute);
+        let mut views = Vec::new();
+        for stage in &p.stages {
+            for table_plan in &stage.plan.tables {
+                let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
+                    continue;
+                };
+                let mut entries: Vec<u32> = table_plan
+                    .named
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| n.is_some())
+                    .map(|(k, _)| k as u32)
+                    .collect();
+                for index in &table_plan.indexed {
+                    let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+                    entries.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+                }
+                entries.extend(table_plan.constant_reads.iter().map(|r| r.0 / 8));
+                entries.sort_unstable();
+                entries.dedup();
+                for k in entries.into_iter().filter(|&k| k < LIST_MOST) {
+                    if let Some(View::Constant(address, size)) = crate::descriptor::view(table + u64::from(k) * 32) {
+                        let (end, computed) = table_plan
+                            .constant_reads
+                            .iter()
+                            .find(|r| r.0 / 8 == k)
+                            .map_or((0, 0), |r| (r.1, r.2));
+                        views.push(crate::speccap::View {
+                            stage: stage.shader.stage,
+                            slot: table_plan.slot,
+                            dword: k * 8,
+                            address,
+                            size,
+                            end,
+                            computed,
+                        });
+                    }
+                }
+            }
+            for &(slot, _) in &stage.root_cbvs {
+                if slot >= larp_shader::emit::sites::SLOT_RTAS {
+                    continue;
+                }
+                if let Some(&Root::View(address, size)) = roots.get(usize::from(slot)) {
+                    views.push(crate::speccap::View {
+                        stage: stage.shader.stage,
+                        slot,
+                        dword: crate::speccap::ROOT,
+                        address,
+                        size: u32::try_from(size).unwrap_or(u32::MAX),
+                        end: 0,
+                        computed: 0,
+                    });
+                }
+            }
+        }
+        let mut bytes = Vec::with_capacity(roots.len() * 10);
+        for (slot, root) in roots.iter().enumerate() {
+            let slot = slot as u8;
+            match root {
+                Root::None => {}
+                Root::Table(handle) => match self.heap_of(*handle) {
+                    Some(heap) => {
+                        bytes.extend_from_slice(&[b'T', slot]);
+                        bytes.extend_from_slice(&(handle - heap.start).to_le_bytes());
+                    }
+                    None => {
+                        bytes.extend_from_slice(&[b'!', slot]);
+                        bytes.extend_from_slice(&handle.to_le_bytes());
+                    }
+                },
+                Root::Constants(words) => {
+                    bytes.extend_from_slice(&[b'C', slot]);
+                    bytes.extend_from_slice(&(words.len() as u16).to_le_bytes());
+                    for w in words {
+                        bytes.extend_from_slice(&w.to_le_bytes());
+                    }
+                }
+                Root::View(address, size) => {
+                    bytes.extend_from_slice(&[b'V', slot]);
+                    bytes.extend_from_slice(&address.to_le_bytes());
+                    bytes.extend_from_slice(&size.to_le_bytes());
+                }
+            }
+        }
+        crate::speccap::exec(list, p, what, views, &bytes);
     }
 
     /// The views the tables of `p`'s stages name, as the title's records
