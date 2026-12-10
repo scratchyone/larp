@@ -73,6 +73,8 @@ struct Plain<'a> {
     list: &'a ID3D12GraphicsCommandList,
     list7: &'a ID3D12GraphicsCommandList7,
     real: &'a mut Real,
+    /// Upload memory for work graph launches (`crate::workgraph::level`).
+    wg: &'a crate::workgraph::level::ListArena,
 }
 
 impl LevelSink<Node, Global> for Plain<'_> {
@@ -81,6 +83,12 @@ impl LevelSink<Node, Global> for Plain<'_> {
     }
 
     fn level(&mut self, nodes: &[Node]) {
+        // `LARP_FRAMEC_WG`: the level as one work graph launch where one is
+        // compiled; it leaves the heaps, root signature and pipeline unknown.
+        if crate::workgraph::level::launch(self.list, self.wg, nodes) {
+            *self.real = Real::default();
+            return;
+        }
         let l = self.list;
         let real = &mut *self.real;
         for n in nodes {
@@ -169,6 +177,8 @@ pub(crate) struct Sched {
     list7: ID3D12GraphicsCommandList7,
     holds: AtomicBool,
     inner: Mutex<Inner>,
+    /// Upload memory the list's work graph launches took, until it is cleared.
+    wg: crate::workgraph::level::ListArena,
 }
 
 // SAFETY: as `HostList`: the list is recorded by one thread at a time, and
@@ -184,6 +194,7 @@ impl Sched {
             list7: list7.clone(),
             holds: AtomicBool::new(false),
             inner: Mutex::new(Inner { window: Window::default(), real: Real::default(), counts: Counts::default(), why: [0; 4] }),
+            wg: Default::default(),
         })
     }
 
@@ -204,6 +215,11 @@ impl Sched {
         inner.window.barrier(globals)
     }
 
+    /// The list's submissions ran: what its launches held goes.
+    pub(crate) fn cleared(&self) {
+        self.wg.clear();
+    }
+
     /// Records what is held, if anything.
     pub(crate) fn flush(&self, why: Why) {
         if !self.holds.load(Ordering::Relaxed) {
@@ -222,7 +238,7 @@ impl Sched {
         // What the list has set is not known to the windows across other
         // commands: the first dispatch sets it all.
         inner.real = Real::default();
-        schedule.emit(&mut Plain { list: &self.list, list7: &self.list7, real: &mut inner.real });
+        schedule.emit(&mut Plain { list: &self.list, list7: &self.list7, real: &mut inner.real, wg: &self.wg });
         inner.counts.add(&schedule.counts);
         inner.why[why as usize] += 1;
         publish(&mut inner.counts, &mut inner.why);
