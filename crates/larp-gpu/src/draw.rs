@@ -5535,6 +5535,7 @@ impl State {
             self.observe_rr_dispatch(p);
             #[cfg(not(feature = "diagnostics"))]
             list.note_program(|| format!("dispatch {}", p.name));
+            list.wg().dispatch(self.pipeline, [x, y, z]);
             self.sent.commit_staged(
                 list,
                 crate::host::BatchKind::Dispatch,
@@ -5543,6 +5544,7 @@ impl State {
                 &p.root,
                 [x, y, z],
             );
+            list.wg().dispatched();
             self.invalidate_vrs_image();
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -5564,6 +5566,7 @@ impl State {
         list.note_program(|| format!("dispatch {}", p.name));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        list.wg().dispatch(self.pipeline, [x, y, z]);
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -5584,6 +5587,7 @@ impl State {
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
         list.note_gpu_work();
+        list.wg().dispatched();
         self.invalidate_vrs_image();
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
