@@ -11,6 +11,15 @@
 //! execution's place in the list, as `crate::passrec` copies them) are
 //! copied back and compared with both.
 //!
+//! Views in memory the GPU owns (flags `g`/`t`: written by the card, so the
+//! bind bytes may be stale): with `LARP_SPECCAP_OWNED` (`all`, or a comma
+//! list of 16-digit program hashes) every execution of a named program also
+//! copies back the bytes the card reads for each such view, from the
+//! memory's copy on the card at the execution's place in the list
+//! (`crate::shadow`, as `HostList::card_constants_at` reads it). Such an
+//! execution counts as sampled; its card bytes are in `card.tsv` and
+//! `blobs.bin` like the fed heap's.
+//!
 //! Start (`LARP_SPECCAP`): `route` (`LARP_SPECCAP_DELAY_S` seconds, default
 //! 30, after the bench route's start, [`route_started`]), `frame:<n>`
 //! (presented frame n), `file` (once `<folder>/GO` exists; looked for every
@@ -64,6 +73,9 @@ struct Config {
     most: u32,
     card_every: u64,
     card_bytes: u64,
+    /// Programs whose GPU-owned views' card bytes are copied every execution
+    /// (`LARP_SPECCAP_OWNED`): `Some(empty)` for all.
+    owned: Option<Vec<String>>,
     folder: PathBuf,
 }
 
@@ -99,6 +111,9 @@ fn read_config() -> Option<Config> {
         most: var("LARP_SPECCAP_MAX_BYTES", 65536u32).clamp(16, 1 << 20),
         card_every: var("LARP_SPECCAP_CARD_EVERY", 16u64),
         card_bytes: var("LARP_SPECCAP_CARD_MB", 32u64).max(1) << 20,
+        owned: std::env::var("LARP_SPECCAP_OWNED").ok().map(|v| {
+            if v == "all" { Vec::new() } else { v.split(',').map(|h| h.trim().to_lowercase()).filter(|h| !h.is_empty()).collect() }
+        }),
         folder,
     };
     tracing::info!(
@@ -303,7 +318,10 @@ pub(crate) fn exec(list: &HostList, p: &HostPipeline, what: &str, views: Vec<Vie
         return;
     }
     let id = NEXT.fetch_add(1, Relaxed);
-    let sampled = c.card_every > 0 && id % c.card_every == 0;
+    let mut sampled = c.card_every > 0 && id % c.card_every == 0;
+    let owned_copies = c.owned.as_ref().is_some_and(|w| {
+        w.is_empty() || p.stages.iter().any(|s| w.iter().any(|h| format!("{}", s.shader.hash).starts_with(h.as_str())))
+    });
     let program = p.stages.iter().map(|s| format!("{}:{}", s.shader.stage, s.shader.hash)).collect::<Vec<_>>().join(",");
     let roots = keep(roots);
     let mut waited = false;
@@ -313,13 +331,6 @@ pub(crate) fn exec(list: &HostList, p: &HostPipeline, what: &str, views: Vec<Vie
         let len = want.min(c.most);
         let mut bytes = vec![0u8; len as usize];
         let bind = (len > 0 && crate::host::read_title(view.address as *const u8, &mut bytes)).then(|| keep(&bytes));
-        let card = if !sampled {
-            Err("not sampled")
-        } else if view.dword == ROOT {
-            Err("a root view")
-        } else {
-            card_copy(list, view.address, len, record_frame, id, kept.len(), &mut waited)
-        };
         let (at, n) = (view.address as usize, len.max(1) as usize);
         let flags = match (
             crate::regions::owned(at, n),
@@ -333,6 +344,26 @@ pub(crate) fn exec(list: &HostList, p: &HostPipeline, what: &str, views: Vec<Vie
             (false, false, true) => "w",
             (false, false, false) => "",
         };
+        let card = if view.dword == ROOT {
+            Err("a root view")
+        } else if owned_copies && (flags.contains('g') || flags.contains('t')) {
+            let from = crate::shadow::find(view.address, u64::from(len.max(1)))
+                .ok_or("GPU-owned, no copy on the card")
+                .and_then(|s| {
+                    let o = s.offset_in(view.address).ok_or("GPU-owned, not in its copy")?;
+                    (s.left(view.address) >= u64::from(len)).then_some(()).ok_or("GPU-owned, past its copy")?;
+                    Ok((s.buffer.clone(), o))
+                });
+            match from {
+                Ok((buffer, o)) => card_copy_from(list, &buffer, o, len, record_frame, id, kept.len(), &mut waited),
+                Err(e) => Err(e),
+            }
+        } else if !sampled {
+            Err("not sampled")
+        } else {
+            card_copy(list, view.address, len, record_frame, id, kept.len(), &mut waited)
+        };
+        sampled |= card.is_ok();
         kept.push(Kept { view, len, bind, bytes, submit: None, card, flags });
     }
     if waited {
@@ -474,14 +505,29 @@ fn card_copy(
     view: usize,
     waited: &mut bool,
 ) -> Result<(usize, u64), &'static str> {
-    let Some(c) = config() else { return Err("off") };
-    if len == 0 {
-        return Err("no bytes");
-    }
     let shadow = crate::heapfeed::holding(address, u64::from(len)).ok_or("not in the fed heap")?;
     let from = shadow.offset_in(address).ok_or("not in the fed heap's card buffer")?;
     if shadow.left(address) < u64::from(len) {
         return Err("past the fed heap's card buffer");
+    }
+    card_copy_from(list, &shadow.buffer, from, len, record_frame, exec, view, waited)
+}
+
+/// [`card_copy`] of `len` bytes at byte `from` of the card buffer `source`.
+#[allow(clippy::too_many_arguments)]
+fn card_copy_from(
+    list: &HostList,
+    source: &ID3D12Resource,
+    from: u64,
+    len: u32,
+    record_frame: u64,
+    exec: u64,
+    view: usize,
+    waited: &mut bool,
+) -> Result<(usize, u64), &'static str> {
+    let Some(c) = config() else { return Err("off") };
+    if len == 0 {
+        return Err("no bytes");
     }
     let (into, i, at) = with_cards(|cards| -> Result<_, &'static str> {
         let fits = |b: &CardBuffer| b.used.next_multiple_of(16) + u64::from(len) <= c.card_bytes;
@@ -529,7 +575,7 @@ fn card_copy(
     }
     // SAFETY: an open list; both buffers are live and the ranges inside
     // them (checked above; the destination is the copy's own).
-    unsafe { list.list.CopyBufferRegion(&into, at, &shadow.buffer, from, u64::from(len)) };
+    unsafe { list.list.CopyBufferRegion(&into, at, source, from, u64::from(len)) };
     Ok((i, at))
 }
 
