@@ -49,10 +49,11 @@ impl Fmt {
     pub const fn quiet_bit(self) -> u128 {
         1u128 << (self.m - 1)
     }
-    /// The default NaN RDNA2 writes for an invalid operation (0 × ∞, ∞ − ∞, √−1...):
-    /// positive, quiet, zero payload.
+    /// The default NaN RDNA2 writes for an invalid operation (0 × ∞, ∞ − ∞...):
+    /// negative, quiet, zero payload (0xffc00000, 0xfe00). Measured on RDNA2 for f32
+    /// and f16 add/sub/mul/fma (AnyPS5 `F32ArithmeticNan`, `F16ArithmeticNan`).
     pub const fn default_nan(self) -> u128 {
-        self.exp_mask() | self.quiet_bit()
+        self.sign_bit() | self.exp_mask() | self.quiet_bit()
     }
     pub const fn inf(self) -> u128 {
         self.exp_mask()
@@ -81,6 +82,11 @@ pub enum NanRule {
     /// guide's pseudocode for min/max/med3 and measured rows for unary ops (AnyPS5
     /// hw-oracle, gfx1030/gfx1036) support this for one NaN operand.
     FirstQuieted,
+    /// The first NaN operand in operand order, quieted only when MODE.IEEE is set
+    /// (with IEEE clear a signaling NaN passes through unchanged). Measured on RDNA2
+    /// for f32/f16/f64 add, sub, mul and fma (AnyPS5 `F32ArithmeticNan`,
+    /// `F16ArithmeticNan`, `F64ArithmeticNan`) and on gfx1010 for the legacy mad.
+    FirstQuietedIfIeee,
     /// Always [`Fmt::default_nan`].
     Default,
 }
@@ -92,6 +98,12 @@ pub enum Tiny {
     AfterRounding,
     /// The exact result is below the smallest normal.
     BeforeRounding,
+    /// The result rounded to the format's precision with an unbounded exponent is
+    /// below the smallest normal (IEEE 754 "after rounding"). Measured on RDNA2 for
+    /// f32 and f64 products: 2^-126 × (1 − 2^-24) flushes although it rounds to
+    /// 2^-126 in the format. f32 fma with a nonzero addend is [`Tiny::AfterRounding`]
+    /// instead (AnyPS5 `F32FmaDenormalMode1`).
+    Unbounded,
 }
 
 /// The policies above, in one place. [`Policy::RDNA2`] is the model's claim about
@@ -100,12 +112,16 @@ pub enum Tiny {
 pub struct Policy {
     pub nan: NanRule,
     pub tiny: Tiny,
+    /// Tininess of a product ([`mul`], and [`fma`] with a zero addend).
+    pub mul_tiny: Tiny,
 }
 
 impl Policy {
-    pub const RDNA2: Policy = Policy { nan: NanRule::FirstQuieted, tiny: Tiny::AfterRounding };
+    pub const RDNA2: Policy =
+        Policy { nan: NanRule::FirstQuietedIfIeee, tiny: Tiny::AfterRounding, mul_tiny: Tiny::Unbounded };
     /// Plain IEEE 754 with default-NaN results: what the soft-float tests compare to.
-    pub const IEEE_DEFAULT_NAN: Policy = Policy { nan: NanRule::Default, tiny: Tiny::AfterRounding };
+    pub const IEEE_DEFAULT_NAN: Policy =
+        Policy { nan: NanRule::Default, tiny: Tiny::AfterRounding, mul_tiny: Tiny::AfterRounding };
 }
 
 /// The float controls an operation reads, as 1- and 2-bit vectors (so they may be
@@ -196,14 +212,22 @@ pub fn flush_out<B: Bv>(f: Fmt, x: &B, keep: &B) -> B {
     flush_in(f, x, keep)
 }
 
+/// A NaN operand as a result: quieted per the policy (and MODE.IEEE).
+pub fn quiet_nan<B: Bv>(f: Fmt, x: &B, c: &Ctl<B>) -> B {
+    match c.policy.nan {
+        NanRule::FirstQuietedIfIeee => B::ite(&c.ieee, &quiet(f, x), x),
+        _ => quiet(f, x),
+    }
+}
+
 /// The NaN an operation with NaN operands `xs` (already input-flushed) gives, and
 /// whether any operand is a NaN.
-pub fn nan_result<B: Bv>(f: Fmt, xs: &[&B], p: Policy) -> (B, B) {
+pub fn nan_result<B: Bv>(f: Fmt, xs: &[&B], c: &Ctl<B>) -> (B, B) {
     let mut any = B::f();
     let mut r = B::lit(f.w(), f.default_nan());
-    if p.nan == NanRule::FirstQuieted {
+    if c.policy.nan != NanRule::Default {
         for x in xs.iter().rev() {
-            r = B::ite(&is_nan(f, x), &quiet(f, x), &r);
+            r = B::ite(&is_nan(f, x), &quiet_nan(f, x, c), &r);
         }
     }
     for x in xs {
@@ -320,6 +344,21 @@ pub fn round_pack<B: Bv>(f: Fmt, sign: &B, exp: &B, sig: &B, c: &Ctl<B>) -> B {
     let tiny = match c.policy.tiny {
         Tiny::AfterRounding => is_denorm(f, &out),
         Tiny::BeforeRounding => below.band(&sig.any()),
+        Tiny::Unbounded => {
+            // Round the normalized significand to m+1 bits without the exponent bound;
+            // only a carry out of all-ones can lift exp = emin − 1 to emin.
+            let t = pre;
+            let (lsb, guard, rest) = (t.bit(2), t.bit(1), t.bit(0));
+            let inexact = guard.bor(&rest);
+            let up = B::ite(
+                &r.eqi(rm::RNE),
+                &guard.band(&rest.bor(&lsb)),
+                &B::ite(&r.eqi(rm::RTP), &inexact.band(&sign.not()), &B::ite(&r.eqi(rm::RTN), &inexact.band(sign), &B::f())),
+            );
+            let carry = t.extract(f.m + 2, 2).eq(&B::ones(f.m + 1)).band(&up);
+            let e = exp.add(&carry.zext(EW));
+            e.slt(&emin).band(&sig.any())
+        }
     };
     B::ite(&tiny.band(&c.den_out.not()), &zero_of(f, sign), &out)
 }
@@ -333,7 +372,7 @@ fn cancel_sign<B: Bv>(c: &Ctl<B>) -> B {
 pub fn add<B: Bv>(f: Fmt, a: &B, b: &B, c: &Ctl<B>) -> B {
     let a = flush_in(f, a, &c.den_in);
     let b = flush_in(f, b, &c.den_in);
-    let (nan, any_nan) = nan_result(f, &[&a, &b], c.policy);
+    let (nan, any_nan) = nan_result(f, &[&a, &b], c);
     let (ia, ib) = (is_inf(f, &a), is_inf(f, &b));
     let (sa, sb) = (sign(f, &a), sign(f, &b));
     let inf_inf_opp = ia.band(&ib).band(&sa.xor(&sb));
@@ -367,17 +406,16 @@ pub fn add<B: Bv>(f: Fmt, a: &B, b: &B, c: &Ctl<B>) -> B {
 }
 
 pub fn sub<B: Bv>(f: Fmt, a: &B, b: &B, c: &Ctl<B>) -> B {
-    // Negating a NaN would change the payload's sign; the NaN rule reads the
-    // operand as given, so negate only non-NaNs.
-    let nb = B::ite(&is_nan(f, b), b, &neg(f, b));
-    add(f, a, &nb, c)
+    // The subtrahend is negated before the NaN rule reads it: a NaN `b` comes out
+    // with its sign flipped (measured, AnyPS5 `F32ArithmeticNan`/`F16ArithmeticNan`).
+    add(f, a, &neg(f, b), c)
 }
 
 /// a × b.
 pub fn mul<B: Bv>(f: Fmt, a: &B, b: &B, c: &Ctl<B>) -> B {
     let a = flush_in(f, a, &c.den_in);
     let b = flush_in(f, b, &c.den_in);
-    let (nan, any_nan) = nan_result(f, &[&a, &b], c.policy);
+    let (nan, any_nan) = nan_result(f, &[&a, &b], c);
     let s = sign(f, &a).xor(&sign(f, &b));
     let (ia, ib, za, zb) = (is_inf(f, &a), is_inf(f, &b), is_zero(f, &a), is_zero(f, &b));
     let invalid = ia.band(&zb).bor(&ib.band(&za));
@@ -387,7 +425,8 @@ pub fn mul<B: Bv>(f: Fmt, a: &B, b: &B, c: &Ctl<B>) -> B {
     let p = ua.sig.zext(w).mul(&ub.sig.zext(w));
     // sig_a × sig_b × 2^(ea − m + eb − m); top bit of a w-bit p is 2^(w−1)
     // exponent of bit w−1: ea + eb + 1
-    let r = round_pack(f, &s, &ua.exp.add(&ub.exp).addi(1), &p.zext(w + 2).shli(2), c);
+    let pc = Ctl { policy: Policy { tiny: c.policy.mul_tiny, ..c.policy }, ..c.clone() };
+    let r = round_pack(f, &s, &ua.exp.add(&ub.exp).addi(1), &p.zext(w + 2).shli(2), &pc);
     let r = B::ite(&za.bor(&zb), &zero_of(f, &s), &r);
     let r = B::ite(&ia.bor(&ib), &inf_of(f, &s), &r);
     let r = B::ite(&invalid, &B::lit(f.w(), f.default_nan()), &r);
@@ -400,7 +439,7 @@ pub fn fma<B: Bv>(f: Fmt, a: &B, b: &B, cc: &B, c: &Ctl<B>) -> B {
     let a = flush_in(f, a, &c.den_in);
     let b = flush_in(f, b, &c.den_in);
     let z = flush_in(f, cc, &c.den_in);
-    let (nan, any_nan) = nan_result(f, &[&a, &b, &z], c.policy);
+    let (nan, any_nan) = nan_result(f, &[&a, &b, &z], c);
     let ps = sign(f, &a).xor(&sign(f, &b));
     let (ia, ib, za, zb) = (is_inf(f, &a), is_inf(f, &b), is_zero(f, &a), is_zero(f, &b));
     let (iz, zz, zs) = (is_inf(f, &z), is_zero(f, &z), sign(f, &z));
@@ -439,8 +478,11 @@ pub fn fma<B: Bv>(f: Fmt, a: &B, b: &B, cc: &B, c: &Ctl<B>) -> B {
     let r = B::ite(&pzero.band(&zz), &zero_of(f, &zero_sum_sign), &B::ite(&pzero, &z, &r));
     let r = B::ite(&zz.band(&pzero.not()), &mul(f, &a, &b, &Ctl { den_in: B::t(), ..c.clone() }), &r);
     let r = B::ite(&pinf, &inf_of(f, &ps), &B::ite(&iz, &z, &r));
-    let r = B::ite(&invalid, &B::lit(f.w(), f.default_nan()), &r);
-    B::ite(&any_nan, &nan, &flush_out(f, &r, &c.den_out))
+    // An invalid product (0 × ∞) gives the default NaN even when the addend is a NaN
+    // (measured on RDNA2, AnyPS5 `F32ArithmeticNan`: ∞ × 0 + qNaN = 0xffc00000).
+    let inv_prod = ia.band(&zb).bor(&ib.band(&za));
+    let r = B::ite(&any_nan, &nan, &flush_out(f, &r, &c.den_out));
+    B::ite(&invalid.bor(&inv_prod), &B::lit(f.w(), f.default_nan()), &r)
 }
 
 /// Converts between formats (widening is exact; narrowing rounds by `c.round`).
