@@ -1,0 +1,5 @@
+#version 450
+layout(local_size_x=64) in;
+layout(push_constant) uniform P { uint k; } pc;
+shared uint s[64];
+void main(){ s[gl_LocalInvocationIndex] = pc.k; }

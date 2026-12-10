@@ -2889,3 +2889,6 @@ fn gpu_upload_type(p: &vk::PhysicalDeviceMemoryProperties) -> Option<(u32, u64)>
 fn sparse_image_info(desc: &TextureDesc) -> vk::ImageCreateInfo<'static> {
     image_info(desc).flags(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY)
 }
+
+/// Title pipelines from D3D12 stream subobjects (P2/V2).
+pub mod pipe;
