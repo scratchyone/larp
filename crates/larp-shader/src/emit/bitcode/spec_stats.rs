@@ -499,6 +499,9 @@ impl Module {
     /// The invariant slice's roots as text, each expression to `depth` levels (debugging a
     /// slice hash mismatch).
     pub(crate) fn slice_dump(&self, outs: &[u32], prims: &[u32], depth: u32) -> Vec<String> {
+        if depth == 0 {
+            return self.slice_lines(outs, prims);
+        }
         fn ex(m: &Module, v: V, d: u32) -> String {
             match v {
                 V::Const(c) => format!("{:?}", m.consts.get(c as usize).map(|x| &x.1)),
@@ -553,6 +556,83 @@ impl Module {
         }
         out.sort();
         out
+    }
+
+    /// The invariant slice as canonical lines: nodes numbered in depth-first post-order from
+    /// the roots (block order), one line per node, so two slices diff line by line.
+    fn slice_lines(&self, outs: &[u32], prims: &[u32]) -> Vec<String> {
+        let reached = self.reached();
+        let mut ids: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        let mut lines: Vec<String> = Vec::new();
+        fn node(m: &Module, i: u32, ids: &mut std::collections::HashMap<u32, usize>, lines: &mut Vec<String>) -> String {
+            if let Some(&k) = ids.get(&i) {
+                return format!("n{k}");
+            }
+            ids.insert(i, usize::MAX);
+            let inst = &m.insts[i as usize];
+            let mut arg = |v: V, ids: &mut std::collections::HashMap<u32, usize>, lines: &mut Vec<String>| match v {
+                V::Inst(j) => match ids.get(&j) {
+                    Some(&usize::MAX) => "loop".to_owned(),
+                    _ => node(m, j, ids, lines),
+                },
+                V::Const(c) => format!("{:?}", m.consts.get(c as usize).map(|x| &x.1)),
+                other => format!("{other:?}"),
+            };
+            let text = match &inst.op {
+                Op::Call(f, args) => {
+                    let a: Vec<String> = args.iter().map(|&x| arg(x, ids, lines)).collect();
+                    format!("{}({})", m.funcs.get(*f as usize).map_or("?", |f| f.name.as_str()), a.join(", "))
+                }
+                Op::Phi(inc) => {
+                    let mut a: Vec<String> = inc.iter().map(|&(x, _)| arg(x, ids, lines)).collect();
+                    a.sort();
+                    format!("phi[{}]", a.join(" | "))
+                }
+                Op::Bin(b, x, y) => format!("{b:?}({}, {})", arg(*x, ids, lines), arg(*y, ids, lines)),
+                Op::Cmp(p, x, y) => format!("cmp{p}({}, {})", arg(*x, ids, lines), arg(*y, ids, lines)),
+                Op::Select(a, b, c) => format!("sel({}, {}, {})", arg(*a, ids, lines), arg(*b, ids, lines), arg(*c, ids, lines)),
+                Op::Cast(k, x) => format!("{k:?}({})", arg(*x, ids, lines)),
+                Op::Extract(x, k) => format!("ext{k}({})", arg(*x, ids, lines)),
+                Op::Load(x) => format!("load({})", arg(*x, ids, lines)),
+                Op::Gep(t, x, idx) => {
+                    let a: Vec<String> = idx.iter().map(|&y| arg(y, ids, lines)).collect();
+                    format!("gep{}({}, {})", t.0, arg(*x, ids, lines), a.join(", "))
+                }
+                other => format!("{other:?}"),
+            };
+            let k = lines.len();
+            lines.push(format!("n{k} = {text}"));
+            ids.insert(i, k);
+            format!("n{k}")
+        }
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                let Op::Call(_, args) = &inst.op else { continue };
+                let Some(name) = self.dx_name(&inst.op) else { continue };
+                let k = |j: usize| match args.get(j) {
+                    Some(V::Const(c)) => match self.consts.get(*c as usize) {
+                        Some((_, Const::Int(x))) => Some(*x as u32),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let take = ((name.starts_with("dx.op.storeOutput") || name.starts_with("dx.op.storeVertexOutput"))
+                    && k(1).is_some_and(|x| outs.contains(&x)))
+                    || (name.starts_with("dx.op.storePrimitiveOutput") && k(1).is_some_and(|x| prims.contains(&x)))
+                    || name.starts_with("dx.op.discard")
+                    || name.starts_with("dx.op.setMeshOutputCounts")
+                    || name.starts_with("dx.op.emitIndices");
+                if take {
+                    let r = node(self, i, &mut ids, &mut lines);
+                    lines.push(format!("root {r}"));
+                }
+            }
+        }
+        lines
     }
 
     /// Counts of the reached code.
