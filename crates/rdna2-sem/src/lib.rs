@@ -11,6 +11,9 @@
 pub mod bv;
 pub mod fp;
 pub mod mode;
+pub mod ops;
+pub mod prove;
+pub mod smt;
 pub mod uf;
 
 pub use bv::{Bv, C, S};
