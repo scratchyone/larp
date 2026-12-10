@@ -9,6 +9,10 @@ publish.workspace = true
 
 [dependencies]
 larp-shader = { workspace = true, features = ["decomp"] }
+larp-midir = { path = "../larp-midir" }
+
+[dev-dependencies]
+zlib-rs.workspace = true
 
 [dev-dependencies]
 # The ISA reference interpreter the lift is tested against (synthetic programs only).

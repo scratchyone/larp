@@ -1158,7 +1158,7 @@ impl Module {
 
     /// The reached blocks in reverse postorder and each one's children in
     /// the dominator tree.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "decomp"))]
     pub(super) fn dominator_tree_for_tests(&self) -> (Vec<usize>, Vec<Vec<usize>>) {
         let t = self.dominator_tree();
         (t.order, t.children)

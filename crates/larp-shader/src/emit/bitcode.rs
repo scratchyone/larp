@@ -11,8 +11,10 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub(crate) mod compiler;
 pub mod opt;
 mod pairs;
-#[cfg(test)]
+#[cfg(any(test, feature = "decomp"))]
 pub(crate) mod interp;
+#[cfg(feature = "decomp")]
+pub mod bridge;
 #[cfg(test)]
 pub(crate) mod ll;
 #[cfg(test)]
@@ -767,6 +769,8 @@ impl Module {
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
+        #[cfg(feature = "decomp")]
+        bridge::note_origin(i);
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
