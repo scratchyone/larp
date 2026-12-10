@@ -669,7 +669,14 @@ fn levels_of(r: &Record) -> u32 {
 
 /// A handle for `range`, with a host texture of its levels being filled: the
 /// change is open until [`issued`]. Never 0.
+/// See [`hand_out_unrecorded`]; a replay capture records it.
 pub fn hand_out(range: &Range) -> u64 {
+    let got = hand_out_unrecorded(range);
+    crate::replay::side::hand_out(range, got);
+    got
+}
+
+fn hand_out_unrecorded(range: &Range) -> u64 {
     add(if range.kind == Kind::Whole { HANDED_WHOLE } else { HANDED_IN_PLACE }, 1);
     let key = crate::resource::placed_desc_key(&range.desc);
     if range.content.is_none() && !range.cpu_read {
@@ -750,6 +757,7 @@ fn free(m: &mut Mips, handle: u64) {
 /// resolve in the order they were opened. Returns the exclusive end of the
 /// mip interval to read, or `None` if the handle is invalid.
 pub fn set_levels(handle: u64, first: u32) -> Option<u32> {
+    crate::replay::side::set_levels(handle, first);
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             premise(kind, || format!("set_levels({handle:#x}, {first})"));
@@ -794,7 +802,14 @@ pub fn not_read(len: u64) {
 /// address; the bytes that land in it are this module's. Never null: for a
 /// handle not known, or with no open change, the bytes are dropped when they
 /// have landed (counted, said once).
+/// See [`read_into_unrecorded`]; a replay capture records it.
 pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+    let got = read_into_unrecorded(handle, offset, len);
+    crate::replay::side::read_into(handle, offset, len, got);
+    got
+}
+
+fn read_into_unrecorded(handle: u64, offset: u64, len: u64) -> *mut u8 {
     if len == 0 {
         return std::ptr::NonNull::<u8>::dangling().as_ptr();
     }
@@ -866,6 +881,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is resolved when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    crate::replay::side::handle(crate::replay::side::Side::MipsIssued, handle);
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -895,6 +911,7 @@ pub fn reads_pending(handle: u64) -> bool {
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
 pub fn release(handle: u64) {
+    crate::replay::side::handle(crate::replay::side::Side::MipsRelease, handle);
     with_mips(|m| {
         let pending = match mip_record(m, handle) {
             Ok(r) => r.changes.iter().any(|c| c.open > 0),
@@ -1056,6 +1073,8 @@ pub fn landed(into: Destination, ok: bool) {
     if hold.len == 0 {
         return;
     }
+    // SAFETY: the hold's bytes lie in its buffer.
+    crate::replay::side::landed(unsafe { hold.memory.at.add(hold.from) }, hold.len, ok);
     // The buffer, once all its bytes have landed, with what its change
     // needs for the detiling (or, a read for the check, the found texture).
     enum Work {
@@ -2451,7 +2470,14 @@ thread_local! {
 /// rests in the shader-read and copy-source states
 /// (`crate::texevents::Hosted::for_loaded`). Its range is noted for this
 /// thread's place ([`placed_pages`]). Never 0.
+/// See [`hand_out_loaded_unrecorded`]; a replay capture records it.
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
+    let got = hand_out_loaded_unrecorded(l);
+    crate::replay::side::hand_out_loaded(l, got);
+    got
+}
+
+fn hand_out_loaded_unrecorded(l: &Loaded) -> u64 {
     let _zone = larp_tracy::zone!("mips: a loaded texture handed out");
     add(LOADED_HANDED, 1);
     let key = crate::resource::placed_desc_key(&l.desc);

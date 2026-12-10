@@ -154,6 +154,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
     FRAMES.store(0, Ordering::Relaxed);
     let mut pending: HashMap<u32, VecDeque<(usize, usize)>> = HashMap::new();
     let mut memory_bytes = 0u64;
+    let mut side_buffers = super::side::Buffers::default();
     let (mut calls, mut count) = (0u64, 0u64);
     for r in &records {
         count += 1;
@@ -190,6 +191,18 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
                     }
                     memory_bytes += u64::from(len);
+                }
+                s if s == Ev::Side as u16 => {
+                    let blocks = pending.remove(&r.thread).unwrap_or_default();
+                    BLOCKS.with(|b| *b.borrow_mut() = blocks);
+                    if let Err(why) = super::side::play(&mut rd, &mut side_buffers) {
+                        report(|rep| {
+                            let e = rep.failed.entry((r.table, r.slot)).or_insert((0, why));
+                            e.0 += 1;
+                        });
+                    }
+                    let left = BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+                    report(|rep| rep.blocks_left += left.len() as u64);
                 }
                 s if s == Ev::End as u16 => break,
                 _ => {}

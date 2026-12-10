@@ -54,6 +54,7 @@ mod methods;
 pub(crate) mod mem;
 pub mod play;
 pub(crate) mod rec;
+pub(crate) mod side;
 #[cfg(test)]
 mod tests;
 

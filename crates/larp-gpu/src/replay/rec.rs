@@ -64,6 +64,8 @@ pub enum Ev {
     Oracle = 9,
     /// The device was made: `address: u64`, `version: u32`, `newer: u8`.
     Device = 10,
+    /// A runtime call outside the tables (`side::Side`, then its arguments).
+    Side = 11,
 }
 
 struct Out {

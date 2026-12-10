@@ -271,6 +271,7 @@ pub(crate) fn mirror_now(handle: u64) {
 /// `slot_freed`), told before the free because the pool gives the slot to
 /// the next view made on any thread.
 pub fn view_slot_freeing(handle: u64) {
+    crate::replay::side::handle(crate::replay::side::Side::SlotFreeing, handle);
     crate::texevents::slot_freed(handle);
 }
 
@@ -284,6 +285,7 @@ pub fn view_slot_freeing(handle: u64) {
 /// holding a buffer view reads (`crate::draw`'s pass over the buffer views
 /// shaders pick by index) is told the slot changed.
 pub fn view_slot_freed(handle: u64) {
+    crate::replay::side::handle(crate::replay::side::Side::SlotFreed, handle);
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
