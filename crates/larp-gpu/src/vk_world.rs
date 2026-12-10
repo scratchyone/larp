@@ -47,10 +47,10 @@ impl Targets {
         Some((parts.of(texture), w, h, read_only))
     }
 
-    /// `VkWorld::texture` (clears and resolves): one mip and layer of a host
-    /// texture, in its own format.
-    pub(crate) fn texture<'a>(&self, host: &'a Texture, mip: u32, layer: u32) -> TextureView<'a, VkDevice> {
-        TextureView::target(host, mip, layer)
+    /// `VkWorld::texture` (resolves): one mip and layer of a title
+    /// resource's host texture, in its own format.
+    pub(crate) fn texture(&self, title: This, mip: u32, layer: u32) -> Option<TextureView<'static, VkDevice>> {
+        Some(TextureView::target((self.host_texture)(title)?, mip, layer))
     }
 }
 
@@ -72,9 +72,9 @@ impl crate::draw::vk_sink::VkWorld for World {
         self.targets.as_ref()?.depth(record)
     }
 
-    // `texture` (resolves) takes the D3D12 resource; it needs the host
-    // texture handle (`HostTexture::Vk`) to answer on Vulkan: left at its
-    // default until the hook passes a `HostTexture` (asked of P3).
+    fn texture(&self, title: This, mip: u32, layer: u32) -> Option<TextureView<'_, VkDevice>> {
+        self.targets.as_ref()?.texture(title, mip, layer)
+    }
 }
 
 #[cfg(test)]
