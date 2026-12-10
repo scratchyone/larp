@@ -2,10 +2,11 @@
 //!
 //! Generates the program of `seed` (FUZZ_STAGE, FUZZ_MAX_SIZE as in
 //! fuzz-gen) and shrinks it while larp's verdict keeps the same key (or
-//! `want`, a substring of the key): each instruction other than control flow
-//! or EXEC write is replaced by `s_nop`s of the same length, so offsets and branches stay
-//! put, and the replacement is kept when the verdict is unchanged. Prints
-//! the instructions that remain, i.e. a small repro. Synthetic code only.
+//! `want`, a substring of the key): each vector, memory or export
+//! instruction (not lane masks or lane reads) is replaced by `s_nop`s of the
+//! same length, so offsets and branches stay put, and the replacement is
+//! kept when the verdict is unchanged. Prints what remains (all scalar code
+//! is kept): a small repro. Synthetic code only.
 use larp_shader::gfx10;
 use larp_shader_fuzz::check::translate_container;
 use larp_shader_fuzz::profile::Profile;
@@ -39,15 +40,15 @@ fn main() {
         return;
     }
     let same = |p: &larp_shader::NativeProgram| translate_container(p).1.key().contains(&want);
-    // Control flow and EXEC writes stay, so the reduced program keeps the
-    // original's regions (dropping an EXEC restore would make a different
-    // program: e.g. an export after a join would become conditional).
+    // Only vector, memory and export instructions are dropped. Scalar code
+    // (control flow, EXEC and lane-mask bookkeeping, loop counters), lane
+    // masks (`v_cmp*`) and lane reads stay, so the reduced program keeps the
+    // original's regions and masks: dropping an EXEC save or a mask's
+    // initial value would make a different program.
     let fixed = |i: &gfx10::Instruction| {
+        use gfx10::Encoding as E;
         let n = i.name().unwrap_or("?");
-        n.starts_with("s_cbranch") || n.starts_with("s_branch") || n == "s_endpgm" || n.starts_with("s_nop") || n.starts_with("v_cmpx") || n.contains("exec") || {
-            let t = i.text(false);
-            t.split_whitespace().nth(1).is_some_and(|d| d.starts_with("exec"))
-        }
+        matches!(i.encoding, E::Sop1 | E::Sop2 | E::Sopc | E::Sopk | E::Sopp) || n.starts_with("v_cmp") || n.starts_with("v_readfirstlane") || n.starts_with("v_readlane") || n.starts_with("s_load") || n.starts_with("s_buffer_load")
     };
     let before = gfx10::decode(&p.code).unwrap().len();
     let mut tries = 0u64;
@@ -74,7 +75,8 @@ fn main() {
     }
     let insts = gfx10::decode(&p.code).unwrap();
     let left: Vec<_> = insts.iter().filter(|i| i.name() != Some("s_nop")).collect();
-    println!("seed {seed} ({st}, wave{}): `{want}`, {before} -> {} instructions ({tries} tries)", if p.wave64 { 64 } else { 32 }, left.len());
+    let scalar = left.iter().filter(|i| fixed(i)).count();
+    println!("seed {seed} ({st}, wave{}): `{want}`, {before} -> {} instructions, {scalar} of them kept scalar/mask code ({tries} tries)", if p.wave64 { 64 } else { 32 }, left.len());
     for i in left {
         println!("{:5x}: {}", i.offset, i.text(p.wave64));
     }
