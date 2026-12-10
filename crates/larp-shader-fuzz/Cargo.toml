@@ -10,3 +10,17 @@ publish.workspace = true
 [dependencies]
 larp-shader.workspace = true
 zlib-rs.workspace = true
+
+# The executor (`diff::exec`, `fuzz-diff exec`): a Windows build that runs
+# translations on D3D12 (on Linux: Wine + vkd3d-proton + lavapipe).
+[features]
+exec = ["larp-shader/host", "dep:windows"]
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
