@@ -29,6 +29,8 @@ mod bloat_tests;
 mod native16_tests;
 #[cfg(test)]
 mod mesh_counts_tests;
+#[cfg(test)]
+mod scev_tests;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).

@@ -135,6 +135,8 @@ pub(crate) const PASSES: &[PassInfo] = &[
     opt_in("guard-regions", opt::GUARD_REGIONS, Stage::Module, "LARP_OPT_GUARD_REGIONS"),
     // Register pressure: cheap values made again or moved to their uses.
     module("live-range", opt::LIVE_RANGE),
+    // Loop induction variables merged; compares the loop count settles.
+    module("scev", opt::SCEV),
 ];
 
 const fn same(a: &str, b: &str) -> bool {

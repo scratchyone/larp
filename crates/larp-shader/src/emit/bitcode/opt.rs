@@ -80,6 +80,10 @@
 //!   was made (else that path would not pass the new place at all). Wave,
 //!   quad and derivative operations stay where they are.
 //!
+//! - [`SCEV`]: two induction variables of one loop that make the same
+//!   recurrence are one, and compares of an induction variable with a
+//!   constant that the loop's own count settles are constants.
+//!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
@@ -97,6 +101,7 @@ mod pages;
 pub(crate) use mesh_counts::MeshCounts;
 #[cfg(test)]
 pub(crate) use mesh_counts::Request;
+mod scev;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -267,6 +272,13 @@ pub const GUARD_REGIONS: u64 = 1 << 33;
 /// moved down to their first use where what they are made of is live
 /// there anyway (`live_range`). Values and effects are unchanged.
 pub const LIVE_RANGE: u64 = 1 << 34;
+/// Affine induction variables of natural loops (`opt/scev.rs`): two joins of
+/// one header that make the same recurrence are one, and a compare of an
+/// induction variable with a constant that has one outcome on every pass the
+/// loop's own count lets it make is that outcome (the lowering's iteration
+/// limit of a loop that ends first by its count). Runs in the clean-up's
+/// rounds (the pipeline's `front` step).
+pub const SCEV: u64 = 1 << 31;
 /// The passes over the module.
 pub const MODULE: u64 = DEAD
     | FOLD
@@ -294,7 +306,8 @@ pub const MODULE: u64 = DEAD
     | PAGES
     | BARRIER_FENCES
     | FINITE_SRC
-    | LIVE_RANGE;
+    | LIVE_RANGE
+    | SCEV;
 /// Every pass on by default.
 pub const ALL: u64 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT | LANE_REACH;
 /// The opt-in passes: off by default, each on with its `LARP_OPT_*` switch
@@ -799,6 +812,9 @@ impl Module {
                 if passes & PAGES != 0 && passes & FOLD != 0 {
                     changed |= self.fold_aligned_pages();
                     changed |= self.drop_repeated_fault_stores();
+                }
+                if passes & SCEV != 0 {
+                    changed |= self.scev_loops();
                 }
                 if mesh_pso_opt {
                     changed |= self.narrow_packed_i64_eq();
