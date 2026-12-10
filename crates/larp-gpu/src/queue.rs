@@ -1074,7 +1074,7 @@ pub fn on_present(hook: fn()) {
 }
 
 /// Frames presented so far ([`FRAMES`]).
-pub(crate) fn presented() -> u64 {
+pub fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
