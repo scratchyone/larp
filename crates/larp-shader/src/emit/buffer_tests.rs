@@ -397,6 +397,53 @@ mod gpu {
         }
     }
 
+    /// With list words from user data on (`lower::table_words`), the raw buffer a compute
+    /// program loads from entry 0 and entry 3 of its table at fixed places takes those
+    /// entries' words from user data (`USER_TABLE_WORD`, slot and entry), reads no list from
+    /// `t<SLOT_TABLES>` and binds none; with it off the translation is the one of before:
+    /// the same bytes as with the switch never set.
+    #[test]
+    fn fixed_table_entries_take_their_words_from_user_data() {
+        use super::super::{SLOT_TABLES, USER_TABLE_WORD};
+        let mut body = vec![vop1(0x001, 5, 128)];
+        let mut other = s_load_dwordx4(12, 4);
+        other[1] |= 3 * 32;
+        body.extend(other);
+        body.extend(mubuf(0x00, 0, 5, 12, true, 0));
+        let plain = build_valu_cs(&body);
+        let off = lower::with_table_words(false, || build_valu_cs(&body));
+        assert_eq!(off, plain);
+        assert!(off.root_srvs.contains(&SLOT_TABLES));
+        assert!(!off.user_data.iter().any(|u| u.root == RootType::Other(USER_TABLE_WORD)));
+        let on = lower::with_table_words(true, || build_valu_cs(&body));
+        let mut words: Vec<(u8, u32)> = on
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Other(USER_TABLE_WORD))
+            .map(|u| (u.slot, u.dword))
+            .collect();
+        words.sort_unstable();
+        assert_eq!(words, vec![(1, 0), (1, 3)]);
+        assert!(!on.root_srvs.contains(&SLOT_TABLES), "{:?}", on.root_srvs);
+        assert!(on.user_data_dwords() <= lower::TABLE_WORDS_USER_MOST);
+    }
+
+    /// A descriptor loaded at an offset the code computes (an SGPR offset) keeps the list
+    /// load with list words on.
+    #[test]
+    fn computed_table_entries_keep_the_list_load() {
+        use super::super::{SLOT_TABLES, USER_TABLE_WORD};
+        let mut body = vec![vop1(0x001, 5, 128), s_mov_b32(6, 0x80 + 1)];
+        body.extend(s_load_dwordx4_at(12, 4, 6));
+        body.extend(mubuf(0x00, 0, 5, 12, true, 0));
+        let on = lower::with_table_words(true, || build_valu_cs(&body));
+        assert!(on.root_srvs.contains(&SLOT_TABLES));
+        assert_eq!(
+            on.user_data.iter().filter(|u| u.root == RootType::Other(USER_TABLE_WORD)).map(|u| u.dword).collect::<Vec<_>>(),
+            vec![0]
+        );
+    }
+
     /// One GPU test at a time (several at once on WARP have hung or
     /// crashed the test process in cool_fox's runs).
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());

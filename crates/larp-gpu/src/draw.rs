@@ -10448,6 +10448,82 @@ mod user_data_tests {
         }
     }
 
+    /// A list word a stage takes from its user data (`USER_TABLE_WORD`) is the word of the
+    /// list this bind placed for that table at that entry, as the card reads it from the
+    /// stage's lists: of the stage's own lists and of a table's standing list alike; and an
+    /// entry past the placed list reads 0 (said once), never a word of another list.
+    #[test]
+    fn table_words_are_the_placed_lists_words() {
+        let mut state = State::default();
+        state.scratch.words = vec![0xdead, 0xbeef, 11, 12, 13, 14, 0xf00d];
+        let mut built = Box::<Built>::default();
+        built.words = vec![21, 0x8000_0042, 23];
+        state.persistent.insert(9, built);
+        state.scratch.starts = vec![
+            Placed { slot: 3, source: Source::Own(2), len: 4, chunk: 1, offset: 64 },
+            Placed { slot: 5, source: Source::Table(At::Persistent(9)), len: 3, chunk: 1, offset: 256 },
+        ];
+        let made = [(3u8, 64 * 8), (5u8, 256 * 8)];
+        let w = |index, slot, dword| UserData {
+            index,
+            slot,
+            root: RootType::Other(larp_shader::emit::USER_TABLE_WORD),
+            dword,
+        };
+        let user = [
+            w(0, 3, 0),
+            w(1, 3, 3),
+            w(2, 5, 1),
+            w(3, 5, 2),
+            w(4, 3, 4),
+            w(5, 7, 0),
+            UserData { index: 6, slot: 3, root: RootType::Table, dword: 0 },
+        ];
+        let ops = crate::pipeline::host::user_ops(&user);
+        for ops in [None, Some(&ops[..])] {
+            let mut values = vec![7u32; 7];
+            state.fill_user(false, &user, ops, &made, None, &mut values);
+            assert_eq!(values, vec![11, 14, 0x8000_0042, 23, 0, 0, 64 * 8]);
+        }
+    }
+
+    /// A stage that takes list words from its user data has its tables' lists placed at
+    /// every bind even when it reads no list itself (no `t<SLOT_TABLES>`), for those tables
+    /// alone, each list reaching the entries it takes.
+    #[test]
+    fn a_stage_taking_table_words_has_its_lists_placed() {
+        let w = |index, slot, dword| UserData {
+            index,
+            slot,
+            root: RootType::Other(larp_shader::emit::USER_TABLE_WORD),
+            dword,
+        };
+        let host = larp_shader::emit::HostShader {
+            stage: larp_shader::HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: vec![w(0, 4, 2), w(1, 4, 9), w(2, 6, 0)],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        let stage = crate::pipeline::bench_stage("pixel", "ps-table-words", 0, host);
+        let plan = &stage.plan;
+        assert!(plan.lists);
+        let slots: Vec<u8> = plan.tables.iter().map(|t| t.slot).collect();
+        assert_eq!(slots, vec![4, 6]);
+        assert_eq!(plan.tables[0].named.len(), 10);
+        assert_eq!(plan.tables[1].named.len(), 1);
+        assert!(plan.tables.iter().all(|t| t.named.iter().all(Option::is_none)));
+    }
+
     #[test]
     fn consecutive_constants_of_one_slot_are_one_run() {
         let c = |index, slot, dword| UserData { index, slot, root: RootType::Constants, dword };
