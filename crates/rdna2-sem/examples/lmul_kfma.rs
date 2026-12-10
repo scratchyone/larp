@@ -16,7 +16,9 @@
 //!
 //! Part 3: exhaustive concrete check, all 2^32 x for each k in argv (hex bits) and a fixed
 //! stratified set, under every consistent host model, with rdna2-sem's concrete reading.
-//! Usage: lmul_kfma [--no-smt] [--threads N] [k_hex ...]
+//! An independent native model (f64 exact products) checks every x; rdna2-sem's concrete
+//! reading checks every `stride`-th x under all 24 host models.
+//! Usage: lmul_kfma [--no-smt] [--no-exhaustive] [--threads N] [--stride S] [k_hex ...]
 use rdna2_sem::bv::{Bv, C, S};
 use rdna2_sem::fp::{self, Ctl, NanRule, Policy, Tiny, F32};
 use rdna2_sem::prove::{Verdict, equiv};
@@ -107,7 +109,7 @@ fn smt_part() -> bool {
     ok
 }
 
-fn exhaustive(ks: &[u32], threads: usize) -> bool {
+fn exhaustive(ks: &[u32], threads: usize, stride: u64) -> bool {
     let pols = policies();
     let mut all_ok = true;
     for &kb in ks {
@@ -127,7 +129,7 @@ fn exhaustive(ks: &[u32], threads: usize) -> bool {
                             })
                         })
                         .collect();
-                    let mut x = t as u64;
+                    let mut x = t as u64 * stride;
                     while x < 1u64 << 32 {
                         let xv = C::u32(x as u32);
                         for (n, c) in &ctls {
@@ -142,7 +144,7 @@ fn exhaustive(ks: &[u32], threads: usize) -> bool {
                                 }
                             }
                         }
-                        x += threads as u64;
+                        x += threads as u64 * stride;
                     }
                 });
             }
@@ -150,7 +152,7 @@ fn exhaustive(ks: &[u32], threads: usize) -> bool {
         let n = bad.load(std::sync::atomic::Ordering::Relaxed);
         all_ok &= n == 0;
         println!(
-            "k={kb:#010x} ({:e}): all 2^32 x x {} host models x 2 forms: {} mismatches {} ({:.0} s)",
+            "k={kb:#010x} ({:e}): rdna2-sem, 2^32/{stride} x x {} host models x 2 forms: {} mismatches {} ({:.0} s)",
             f32::from_bits(kb),
             pols.len() * 4,
             n,
@@ -161,10 +163,85 @@ fn exhaustive(ks: &[u32], threads: usize) -> bool {
     all_ok
 }
 
+
+/// An independent model of a consistent D3D12 host (no rdna2-sem code): f32 inputs and
+/// results flushed (`ftz`) or not, tininess before rounding, every NaN the same NaN.
+mod native {
+    const MIN: f64 = 1.1754943508222875e-38;
+    fn fl(x: f32, ftz: bool) -> f32 {
+        if ftz && x.is_subnormal() { if x.is_sign_negative() { -0.0 } else { 0.0 } } else { x }
+    }
+    /// Rounds an exact f64 value (an f32 product, or one plus +0) to f32.
+    fn round(e: f64, ftz: bool) -> f32 {
+        if e.is_nan() {
+            return f32::NAN;
+        }
+        if ftz && e != 0.0 && e.abs() < MIN {
+            return if e < 0.0 { -0.0 } else { 0.0 };
+        }
+        e as f32
+    }
+    pub fn guarded(x: f32, k: f32, ftz: bool) -> f32 {
+        if fl(x, ftz) == 0.0 || fl(k, ftz) == 0.0 { 0.0 } else { mul(x, k, ftz) }
+    }
+    fn mul(x: f32, k: f32, ftz: bool) -> f32 {
+        round(fl(x, ftz) as f64 * fl(k, ftz) as f64, ftz)
+    }
+    pub fn unfused(x: f32, k: f32, ftz: bool) -> f32 {
+        let m = mul(x, k, ftz);
+        round(fl(m, ftz) as f64 + 0.0, ftz)
+    }
+    pub fn fused(x: f32, k: f32, ftz: bool) -> f32 {
+        round(fl(x, ftz) as f64 * fl(k, ftz) as f64 + 0.0, ftz)
+    }
+    pub fn same(a: f32, b: f32) -> bool {
+        (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
+    }
+}
+
+fn native_all(ks: &[u32], threads: usize) -> bool {
+    let mut ok = true;
+    for &kb in ks {
+        let t0 = std::time::Instant::now();
+        let k = f32::from_bits(kb);
+        let bad: u64 = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..threads)
+                .map(|t| {
+                    s.spawn(move || {
+                        let mut bad = 0u64;
+                        let mut x = t as u64;
+                        while x < 1u64 << 32 {
+                            let xv = f32::from_bits(x as u32);
+                            for ftz in [true, false] {
+                                let g = native::guarded(xv, k, ftz);
+                                if !native::same(g, native::fused(xv, k, ftz)) || !native::same(g, native::unfused(xv, k, ftz)) {
+                                    bad += 1;
+                                }
+                            }
+                            x += threads as u64;
+                        }
+                        bad
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        ok &= bad == 0;
+        println!("k={kb:#010x} ({k:e}): native model, all 2^32 x, ftz and ieee, fused and unfused: {bad} mismatches ({:.0} s)", t0.elapsed().as_secs_f64());
+    }
+    // The same model must see the |k| < 1 counterexample class (unfused, flushed).
+    let k = 0.5f32;
+    let x = f32::from_bits(0x8080_0000);
+    let neg = !native::same(native::guarded(x, k, true), native::unfused(x, k, true));
+    println!("control: k=0.5, x={:#010x}: unfused differs from guarded under ftz: {neg}", x.to_bits());
+    ok && neg
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut smt = true;
     let mut threads = 1;
+    let mut stride: u64 = 1;
     let mut ks: Vec<u32> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -175,6 +252,10 @@ fn main() {
                 threads = args[i].parse().unwrap();
             }
             "--no-exhaustive" => ks.push(u32::MAX),
+            "--stride" => {
+                i += 1;
+                stride = args[i].parse().unwrap();
+            }
             h => ks.push(u32::from_str_radix(h.trim_start_matches("0x"), 16).unwrap()),
         }
         i += 1;
@@ -193,7 +274,8 @@ fn main() {
                 0x7f7f_ffff, 0xff7f_ffff, 0x4b7f_ffff, 0x7f00_0000, 0xc2a5_5555,
             ];
         }
-        ok &= exhaustive(&ks, threads);
+        ok &= native_all(&ks, threads);
+        ok &= exhaustive(&ks, threads, stride);
     }
     println!("{}", if ok { "ALL OK" } else { "FAILED" });
     std::process::exit(if ok { 0 } else { 1 });
