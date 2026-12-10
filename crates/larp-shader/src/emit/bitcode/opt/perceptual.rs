@@ -120,7 +120,10 @@ pub const SEED_TEXTURE_STORE: u32 = 3;
 pub const SEED_EFFECT: u32 = 4;
 pub const SEED_BRANCH: u32 = 5;
 pub const SEED_ADDRESS: u32 = 6;
-pub const SEEDS: usize = 7;
+/// Integer coordinates and offsets of texture reads (a different texel, not
+/// different data): split from [`SEED_ADDRESS`] for the census.
+pub const SEED_TEXEL: u32 = 7;
+pub const SEEDS: usize = 8;
 
 /// LLVM 3.7 bitcode fast-math flag bits.
 pub(crate) const FMF_NSZ: u8 = 1 << 3;
@@ -190,6 +193,9 @@ pub struct Stats {
     /// With [`CLASSIFY`]: per `SEED_*`, the guards that seed alone makes
     /// exact (a guard can count under several).
     pub guards_exact_by: [u32; SEEDS],
+    /// With [`CLASSIFY`]: per `SEED_*`, the guards that would turn tolerant
+    /// if that seed alone were dropped (what relaxing it is worth).
+    pub guards_freed_without: [u32; SEEDS],
     /// Float divides (larp makes every `v_rcp_f32` one), and those on
     /// tolerant values (what `arcp` may turn into a hardware reciprocal).
     pub fdivs: u32,
@@ -344,9 +350,14 @@ impl Module {
                             // A read: its handle, addresses, indices and
                             // integer coordinates stay exact; float
                             // coordinates (a sample's) follow the read's class.
+                            let texel = ["textureLoad", "sample", "textureGather", "calculateLOD"]
+                                .iter()
+                                .any(|p| name.starts_with(p));
                             for &a in args {
-                                if !self.is_floaty(self.type_of(a)) {
-                                    push(&mut work, SEED_ADDRESS, a);
+                                let ty = self.type_of(a);
+                                if !self.is_floaty(ty) {
+                                    let int = matches!(self.types[ty.0 as usize], TypeDef::Int(_));
+                                    push(&mut work, if texel && int { SEED_TEXEL } else { SEED_ADDRESS }, a);
                                 }
                             }
                         }
@@ -622,9 +633,13 @@ impl Module {
         }
         if bits & CLASSIFY != 0 {
             let guards: Vec<u32> = self.live_insts().into_iter().filter(|&i| self.is_legacy_guard(i)).collect();
-            for (k, n) in st.guards_exact_by.iter_mut().enumerate() {
+            let (all, _) = self.perceptual_classify();
+            for k in 0..SEEDS {
                 let (exact, _) = self.perceptual_classify_from(1 << k);
-                *n = guards.iter().filter(|&&g| exact[g as usize]).count() as u32;
+                st.guards_exact_by[k] = guards.iter().filter(|&&g| exact[g as usize]).count() as u32;
+                let (without, _) = self.perceptual_classify_from(u32::MAX & !(1 << k));
+                st.guards_freed_without[k] =
+                    guards.iter().filter(|&&g| all[g as usize] && !without[g as usize]).count() as u32;
             }
         }
         if bits & (SIGN_BLIND | ASSUME_FINITE) != 0 && passes & super::FINITE_MUL != 0 {
