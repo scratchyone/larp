@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 
-use larp_shader::emit::decomp_bridge::{BlockDef, ConstDef, InstDef, OpDef, Snapshot, TermDef, Val};
+use larp_shader::emit::decomp_bridge::{BlockDef, Bridge, ConstDef, InstDef, OpDef, Snapshot, TermDef, Val};
 
 fn operands(op: &OpDef, mut f: impl FnMut(Val)) {
     match op {
@@ -270,7 +270,11 @@ pub fn drop_noop_discards(snap: &Snapshot, blocks: &mut [BlockDef]) -> usize {
 pub fn fold_empty_arms(insts: &mut [InstDef], blocks: &mut [BlockDef]) -> usize {
     let empty = |blocks: &[BlockDef], b: usize| blocks[b].body.is_empty() && blocks[b].phis.is_empty();
     let mut n = 0;
+    let mut reached = reachable(blocks);
     for p in 0..blocks.len() {
+        if !reached[p] {
+            continue;
+        }
         let Some(TermDef::CondBr(_, a, b)) = blocks[p].term else { continue };
         let fwd = |x: usize| -> (usize, usize) {
             // (block the edge arrives at, block the join sees it from)
@@ -306,7 +310,7 @@ pub fn fold_empty_arms(insts: &mut [InstDef], blocks: &mut [BlockDef]) -> usize 
             continue;
         }
         // the empty arm blocks must have no other predecessors (else j keeps their edges)
-        let mut preds_of = |x: usize| blocks.iter().filter(|bd| targets(&bd.term).contains(&x)).count();
+        let preds_of = |x: usize| blocks.iter().enumerate().filter(|(k, _)| reached[*k]).map(|(_, bd)| bd).filter(|bd| targets(&bd.term).contains(&x)).count();
         if (fa != p && preds_of(fa) != 1) || (fb != p && preds_of(fb) != 1) {
             continue;
         }
@@ -320,6 +324,33 @@ pub fn fold_empty_arms(insts: &mut [InstDef], blocks: &mut [BlockDef]) -> usize 
             }
         }
         n += 1;
+        reached = reachable(blocks);
     }
     n
+}
+
+/// [`drop_noop_discards`], [`fold_empty_arms`] and [`fold_joins`] on `br`'s body (off with
+/// `SHRINK_NO_CFG`). Returns whether anything changed.
+pub fn cfg(br: &mut Bridge<'_>) -> bool {
+    if std::env::var_os("SHRINK_NO_CFG").is_some() {
+        return false;
+    }
+    let s = br.snapshot();
+    let mut blocks = s.blocks.clone();
+    let d = drop_noop_discards(&s, &mut blocks);
+    let mut insts = s.insts;
+    let mut n = d;
+    loop {
+        let k = fold_empty_arms(&mut insts, &mut blocks) + fold_joins(&mut insts, &mut blocks);
+        if k == 0 {
+            break;
+        }
+        n += k;
+    }
+    if n == 0 {
+        return false;
+    }
+    let blocks = drop_unreachable(&mut insts, blocks);
+    br.replace_code(insts, blocks);
+    true
 }

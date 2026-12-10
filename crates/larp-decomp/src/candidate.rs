@@ -131,18 +131,8 @@ impl EmitHook {
                     br.replace_code(snap.insts, snap.blocks);
                 }
             }
-            // T3c: merge-only join blocks folded into the join after them.
-            if std::env::var_os("SHRINK_NO_FOLD").is_none() {
-                let s = br.snapshot();
-                let mut blocks = s.blocks.clone();
-                let d = crate::shrink::drop_noop_discards(&s, &mut blocks);
-                let mut insts = s.insts;
-                let e = crate::shrink::fold_empty_arms(&mut insts, &mut blocks);
-                if d + e + crate::shrink::fold_joins(&mut insts, &mut blocks) > 0 {
-                    let blocks = crate::shrink::drop_unreachable(&mut insts, blocks);
-                    br.replace_code(insts, blocks);
-                }
-            }
+            // T3c: exact CFG clean-ups the emitter's region-by-region shape needs.
+            crate::shrink::cfg(br);
             if diff {
                 for (k, r) in seeds.clone().zip(&ref_runs) {
                     let c = br.record(k, 200_000, u64::MAX);
@@ -171,6 +161,11 @@ impl Hook for EmitHook {
     fn after_clean_up(&mut self, br: &mut Bridge<'_>) {
         if self.at == At::AfterCleanUp {
             self.run(br);
+        }
+        // T3c: again on the cleaned-up body (the clean-up folds discard conditions to
+        // constants and empties blocks).
+        if matches!(self.out.borrow().as_ref(), Some(Ok(_))) {
+            crate::shrink::cfg(br);
         }
         *self.final_insts.borrow_mut() = br.reached_insts();
         *self.kept.borrow_mut() = Some(larp_shader::emit::bitcode::check_bridge::Kept::of(br));
