@@ -190,7 +190,6 @@ pub mod storage {
     pub const INPUT: u32 = 1;
     pub const PRIVATE: u32 = 6;
     pub const WORKGROUP: u32 = 4;
-    pub const FUNCTION: u32 = 7;
     pub const PUSH_CONSTANT: u32 = 9;
     pub const PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 }
@@ -483,22 +482,12 @@ impl Builder {
 /// A function body under construction.
 #[derive(Default)]
 pub struct Body {
-    /// `OpVariable`s of the function, which must open its first block.
-    pub variables: Vec<u32>,
     pub code: Vec<u32>,
 }
 
 impl Body {
     pub fn put(&mut self, opcode: u16, operands: &[u32]) {
         put(&mut self.code, opcode, operands);
-    }
-
-    pub fn variable(&mut self, pointer: Id, id: Id) {
-        put(
-            &mut self.variables,
-            op::VARIABLE,
-            &[pointer, id, storage::FUNCTION],
-        );
     }
 }
 

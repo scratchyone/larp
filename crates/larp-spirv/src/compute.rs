@@ -23,8 +23,9 @@
 //! "reached" flag, and each natural loop is one structured `OpLoop` whose
 //! lanes leave when nothing sends them back to its header: the console's
 //! own EXEC-masked order, so lanes that run an instruction together on the
-//! console run it together here. Values that cross blocks live in function
-//! variables (an optimizer's mem2reg makes them registers again).
+//! console run it together here. Values that cross blocks, and the reached
+//! flags, are SSA values joined by `OpPhi` at each structured merge and loop
+//! header that changes them: no function variables.
 
 use std::collections::{HashMap, HashSet};
 
@@ -55,6 +56,44 @@ enum Key {
     AddrHi(Value),
 }
 
+/// A value that crosses blocks (by its key) or a block's reached flag: kept as the SSA value
+/// current at each point of the structured function, joined at merges and loop headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Var {
+    Key(KeyOrd),
+    Reach(usize),
+}
+
+/// [`Key`] with an order, for the loop headers' phis in a fixed order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct KeyOrd(u8, Value);
+
+impl From<Key> for KeyOrd {
+    fn from(k: Key) -> Self {
+        match k {
+            Key::Data(v) => KeyOrd(0, v),
+            Key::Bit(v) => KeyOrd(1, v),
+            Key::Scc(v) => KeyOrd(2, v),
+            Key::MaskPhi(v) => KeyOrd(3, v),
+            Key::AddrLo(v) => KeyOrd(4, v),
+            Key::AddrHi(v) => KeyOrd(5, v),
+        }
+    }
+}
+
+impl KeyOrd {
+    fn is_bool(self) -> bool {
+        matches!(self.0, 1..=3)
+    }
+}
+
+/// An open `if`: the block before it, its merge block, and where the SSA log stood.
+pub(super) struct Scope {
+    before: Id,
+    merge: Id,
+    mark: usize,
+}
+
 impl Key {
     fn is_bool(self) -> bool {
         matches!(self, Key::Bit(_) | Key::Scc(_) | Key::MaskPhi(_))
@@ -75,8 +114,6 @@ struct Types {
     v4u32: Id,
     /// `PhysicalStorageBuffer` pointers to 1 to 4 dwords.
     psb: [Id; 4],
-    fn_u32: Id,
-    fn_bool: Id,
     wg_u32: Id,
     push_u32: Id,
     push_u64: Id,
@@ -236,7 +273,15 @@ pub(super) struct Emit<'a> {
     body: Body,
     spill: HashSet<Key>,
     wanted: HashSet<Key>,
-    vars: HashMap<Key, Id>,
+    vars: HashSet<Key>,
+    /// The SSA value of each [`Var`] where the emission stands.
+    cur_def: HashMap<Var, Id>,
+    /// (var, value before) per change, for the merges of open `if`s and loops.
+    ssa_log: Vec<(Var, Id)>,
+    /// Per loop header: the vars changed in its loop, from the attempts so far.
+    loop_vars: HashMap<usize, Vec<Var>>,
+    /// A loop changed a var its header has no phi for: another attempt is needed.
+    loop_missing: bool,
     ids: HashMap<Key, (Id, usize)>,
     loaded: HashMap<Key, Id>,
     memo: HashMap<Bool, Id>,
@@ -260,7 +305,6 @@ pub(super) struct Emit<'a> {
     pub static_samplers: Vec<[u32; 4]>,
     /// Whether a sample takes its level from derivatives.
     derivatives: bool,
-    reach: Vec<Id>,
     cur: usize,
     entry_label: Id,
     current_label: Id,
@@ -322,8 +366,6 @@ impl<'a> Emit<'a> {
             v3u32,
             v4u32,
             psb,
-            fn_u32: m.type_pointer(storage::FUNCTION, u32_),
-            fn_bool: m.type_pointer(storage::FUNCTION, bool_),
             wg_u32: m.type_pointer(storage::WORKGROUP, u32_),
             push_u32: m.type_pointer(storage::PUSH_CONSTANT, u32_),
             push_u64: m.type_pointer(storage::PUSH_CONSTANT, u64_),
@@ -470,7 +512,11 @@ impl<'a> Emit<'a> {
             body: Body::default(),
             spill: HashSet::new(),
             wanted: HashSet::new(),
-            vars: HashMap::new(),
+            vars: HashSet::new(),
+            cur_def: HashMap::new(),
+            ssa_log: Vec::new(),
+            loop_vars: HashMap::new(),
+            loop_missing: false,
             ids: HashMap::new(),
             loaded: HashMap::new(),
             memo: HashMap::new(),
@@ -491,7 +537,6 @@ impl<'a> Emit<'a> {
             constants,
             static_samplers: Vec::new(),
             derivatives: false,
-            reach: Vec::new(),
             cur: GLOBAL,
             entry_label: 0,
             current_label: 0,
@@ -528,7 +573,7 @@ impl<'a> Emit<'a> {
             self.phi_data_read.clear();
             self.attempt(&loops)?;
             let new: Vec<Key> = self.wanted.difference(&self.spill).copied().collect();
-            let settled = self.phi_no_data.len() == no_data_before;
+            let settled = self.phi_no_data.len() == no_data_before && !self.loop_missing;
             if new.is_empty() && settled {
                 if let Some(v) = self.phi_data_read.intersection(&self.phi_no_data).next() {
                     let _ = v;
@@ -548,7 +593,6 @@ impl<'a> Emit<'a> {
         };
         put(op::FUNCTION, &[self.t.void, function, 0, fn_ty]);
         put(op::LABEL, &[self.entry_label]);
-        words.extend_from_slice(&code.variables);
         words.extend_from_slice(&code.code);
         words.push((1 << 16) | u32::from(op::RETURN));
         words.push((1 << 16) | u32::from(op::FUNCTION_END));
@@ -606,24 +650,23 @@ impl<'a> Emit<'a> {
         self.cur = GLOBAL;
         self.entry_label = self.m.id();
         self.current_label = self.entry_label;
+        self.cur_def.clear();
+        self.ssa_log.clear();
+        self.loop_missing = false;
         let spilled: Vec<Key> = self.spill.iter().copied().collect();
         for k in spilled {
-            let id = self.m.id();
-            let ty = if k.is_bool() {
-                self.t.fn_bool
+            let zero = if k.is_bool() {
+                self.c_bool(false)
             } else {
-                self.t.fn_u32
+                self.c_u32(0)
             };
-            self.body.variable(ty, id);
-            self.vars.insert(k, id);
+            self.vars.insert(k);
+            self.cur_def.insert(Var::Key(k.into()), zero);
         }
-        self.reach.clear();
         let (t, f) = (self.c_bool(true), self.c_bool(false));
         for b in 0..self.p.blocks.len() {
-            let id = self.m.id();
-            self.body.variable(self.t.fn_bool, id);
-            self.body.put(op::STORE, &[id, if b == 0 { t } else { f }]);
-            self.reach.push(id);
+            self.cur_def
+                .insert(Var::Reach(b), if b == 0 { t } else { f });
         }
         self.entry().map_err(|w| (0, w))?;
         self.region(loops, None)?;
@@ -702,33 +745,75 @@ impl<'a> Emit<'a> {
         self.body.put(op::BRANCH, &[to]);
     }
 
-    /// Opens `if c { ... }`: returns (the block before, the merge block).
-    fn begin_if(&mut self, c: Id) -> (Id, Id) {
+    /// Opens `if c { ... }`.
+    fn begin_if(&mut self, c: Id) -> Scope {
         let (then, merge) = (self.m.id(), self.m.id());
         let before = self.current_label;
         self.body.put(op::SELECTION_MERGE, &[merge, 0]);
         self.body.put(op::BRANCH_CONDITIONAL, &[c, then, merge]);
         self.label(then);
-        (before, merge)
+        Scope {
+            before,
+            merge,
+            mark: self.ssa_log.len(),
+        }
     }
 
-    /// Closes it; `values` are (made inside, otherwise) pairs merged into one each.
-    fn end_if(&mut self, (before, merge): (Id, Id), values: &[(Id, Id, Id)]) -> Vec<Id> {
+    /// Closes it; `values` are (type, made inside, otherwise) merged into one each. The vars
+    /// changed inside are joined with their values from before.
+    fn end_if(&mut self, scope: Scope, values: &[(Id, Id, Id)]) -> Vec<Id> {
+        let Scope {
+            before,
+            merge,
+            mark,
+        } = scope;
         let inside = self.current_label;
         self.branch(merge);
         self.label(merge);
-        values
+        let out = values
             .iter()
             .map(|&(ty, made, otherwise)| self.i(op::PHI, ty, &[made, inside, otherwise, before]))
-            .collect()
+            .collect();
+        let log = self.ssa_log.split_off(mark);
+        let mut seen = HashSet::new();
+        for (v, old) in log {
+            if !seen.insert(v) {
+                continue;
+            }
+            let now = self.cur_def[&v];
+            if now == old {
+                continue;
+            }
+            let ty = self.var_ty(v);
+            let phi = self.i(op::PHI, ty, &[now, inside, old, before]);
+            self.cur_def.insert(v, phi);
+            self.ssa_log.push((v, old));
+        }
+        out
+    }
+
+    fn var_ty(&self, v: Var) -> Id {
+        match v {
+            Var::Reach(_) => self.t.bool_,
+            Var::Key(k) if k.is_bool() => self.t.bool_,
+            Var::Key(_) => self.t.u32_,
+        }
+    }
+
+    fn set_var(&mut self, v: Var, x: Id) {
+        let old = self
+            .cur_def
+            .insert(v, x)
+            .expect("a var with a value from the entry");
+        self.ssa_log.push((v, old));
     }
 
     // ---- values ---------------------------------------------------------
 
     fn define(&mut self, k: Key, id: Id) {
         self.ids.insert(k, (id, self.cur));
-        if let Some(&var) = self.vars.get(&k) {
-            self.body.put(op::STORE, &[var, id]);
+        if self.vars.contains(&k) {
+            self.set_var(Var::Key(k.into()), id);
         }
     }
 
@@ -740,15 +825,8 @@ impl<'a> Emit<'a> {
             Some(&(id, b)) if b == self.cur || b == GLOBAL => return Ok(id),
             _ => {}
         }
-        if let Some(&var) = self.vars.get(&k) {
-            let ty = if k.is_bool() {
-                self.t.bool_
-            } else {
-                self.t.u32_
-            };
-            let id = self.i(op::LOAD, ty, &[var]);
-            self.loaded.insert(k, id);
-            return Ok(id);
+        if self.vars.contains(&k) {
+            return Ok(self.cur_def[&Var::Key(k.into())]);
         }
         if self.ids.contains_key(&k) {
             self.wanted.insert(k);
@@ -767,7 +845,7 @@ impl<'a> Emit<'a> {
         if self.phi_values.contains(&v) {
             self.phi_data_read.insert(v);
         }
-        if self.ids.contains_key(&k) || self.vars.contains_key(&k) || self.loaded.contains_key(&k) {
+        if self.ids.contains_key(&k) || self.vars.contains(&k) || self.loaded.contains_key(&k) {
             return self.get(k);
         }
         let Some(&b) = self.st.masks.get(&v) else {
@@ -814,7 +892,7 @@ impl<'a> Emit<'a> {
                 let r = match self.st.masks.get(&lo) {
                     Some(&b)
                         if !self.ids.contains_key(&Key::Data(lo))
-                            && !self.vars.contains_key(&Key::Data(lo)) =>
+                            && !self.vars.contains(&Key::Data(lo)) =>
                     {
                         self.eval(b)
                     }
@@ -931,8 +1009,22 @@ impl<'a> Emit<'a> {
 
     fn emit_loop(&mut self, loops: &Loops, h: usize) -> Result<(), (usize, Why)> {
         let (header, body, cont, merge) = (self.m.id(), self.m.id(), self.m.id(), self.m.id());
+        let pre = self.current_label;
         self.branch(header);
         self.label(header);
+        let mark = self.ssa_log.len();
+        let vars = self.loop_vars.get(&h).cloned().unwrap_or_default();
+        let mut back = Vec::new();
+        for &v in &vars {
+            let ty = self.var_ty(v);
+            let phi = self.m.id();
+            let at = self.body.code.len() + 5;
+            // The value round the loop is filled in at its continue block.
+            self.body
+                .put(op::PHI, &[ty, phi, self.cur_def[&v], pre, 0, cont]);
+            back.push((v, at));
+            self.set_var(v, phi);
+        }
         self.body.put(op::LOOP_MERGE, &[merge, cont, 0]);
         self.branch(body);
         self.label(body);
@@ -943,7 +1035,20 @@ impl<'a> Emit<'a> {
         self.cur = GLOBAL;
         self.loaded.clear();
         self.memo.clear();
-        let again = self.i(op::LOAD, self.t.bool_, &[self.reach[h]]);
+        let again = self.cur_def[&Var::Reach(h)];
+        for (v, at) in back {
+            self.body.code[at] = self.cur_def[&v];
+        }
+        let mut changed: Vec<Var> = self.ssa_log[mark..].iter().map(|&(v, _)| v).collect();
+        changed.sort();
+        changed.dedup();
+        if changed.iter().any(|v| !vars.contains(v)) {
+            self.loop_missing = true;
+            let all = self.loop_vars.entry(h).or_default();
+            all.extend(changed);
+            all.sort();
+            all.dedup();
+        }
         self.body
             .put(op::BRANCH_CONDITIONAL, &[again, header, merge]);
         self.label(merge);
@@ -955,10 +1060,10 @@ impl<'a> Emit<'a> {
         self.cur = b;
         self.loaded.clear();
         self.memo.clear();
-        let reached = self.i(op::LOAD, self.t.bool_, &[self.reach[b]]);
-        let f = self.c_bool(false);
-        self.body.put(op::STORE, &[self.reach[b], f]);
-        let scope = self.begin_if(reached);
+        let reached = self.cur_def[&Var::Reach(b)];
+        let (t, f) = (self.c_bool(true), self.c_bool(false));
+        self.set_var(Var::Reach(b), f);
+        let scope = (reached != t).then(|| self.begin_if(reached));
         let phis = self.p.blocks[b].phis.clone();
         for phi in &phis {
             let k = self.phi_key(phi.reg, phi.value);
@@ -970,7 +1075,9 @@ impl<'a> Emit<'a> {
                 .map_err(|w| (self.p.blocks[b].insts[i].machine.offset, w))?;
         }
         self.leave(b).map_err(at)?;
-        self.end_if(scope, &[]);
+        if let Some(scope) = scope {
+            self.end_if(scope, &[]);
+        }
         self.cur = GLOBAL;
         self.loaded.clear();
         self.memo.clear();
@@ -1038,20 +1145,25 @@ impl<'a> Emit<'a> {
                 };
                 stores.push((key, new));
             }
+            let always = self.c_bool(true);
             for (key, new) in stores {
-                let var = self.vars[&key];
-                let ty = if key.is_bool() {
-                    self.t.bool_
+                let var = Var::Key(key.into());
+                let x = if cond == always {
+                    new
                 } else {
-                    self.t.u32_
+                    let old = self.cur_def[&var];
+                    let ty = self.var_ty(var);
+                    self.sel(ty, cond, new, old)
                 };
-                let old = self.i(op::LOAD, ty, &[var]);
-                let x = self.sel(ty, cond, new, old);
-                self.body.put(op::STORE, &[var, x]);
+                self.set_var(var, x);
             }
-            let r = self.i(op::LOAD, self.t.bool_, &[self.reach[s]]);
-            let r = self.or(r, cond);
-            self.body.put(op::STORE, &[self.reach[s], r]);
+            let r = if cond == always {
+                always
+            } else {
+                let r = self.cur_def[&Var::Reach(s)];
+                self.or(r, cond)
+            };
+            self.set_var(Var::Reach(s), r);
         }
         Ok(())
     }
