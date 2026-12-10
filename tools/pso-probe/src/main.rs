@@ -35,7 +35,7 @@ use windows::core::{HSTRING, Interface, PCSTR};
 
 #[unsafe(no_mangle)]
 #[used]
-pub static D3D12SDKVersion: u32 = 620;
+pub static D3D12SDKVersion: u32 = 621;
 
 #[repr(transparent)]
 pub struct SdkPath(*const u8);

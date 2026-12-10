@@ -2822,6 +2822,50 @@ pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
     asked.is_ok().then_some(model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0)
 }
 
+/// Says once what the device offers of Shader Model 6.9 (Agility SDK 1.619)
+/// and 6.10 (1.621): the highest shader model the runtime and driver agree
+/// on, the raytracing tier (1.2 has Shader Execution Reordering), whether
+/// SER reorders (`D3D12_OPTIONS22`), the LinAlg Matrix tier, the
+/// groupshared limit and UAVs of depth. Nothing of larp uses them yet; a
+/// query the runtime does not know reads as unsupported.
+fn log_shader_model_caps(device: &ID3D12Device) {
+    fn ask<T: Default>(device: &ID3D12Device, feature: i32) -> Option<T> {
+        let mut data = T::default();
+        // SAFETY: a plain query into a struct of its size.
+        unsafe { device.CheckFeatureSupport(D3D12_FEATURE(feature), (&raw mut data).cast(), size_of::<T>() as u32) }
+            .ok()
+            .map(|()| data)
+    }
+    // `D3D_SHADER_MODEL_6_0` to `D3D_SHADER_MODEL_6_10`: the runtime refuses
+    // a model newer than it knows, so the query walks down from the newest.
+    let model = (0x60..=0x6a).rev().find_map(|asked| {
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL(asked) };
+        // SAFETY: a plain query into a struct of its size.
+        unsafe { device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32) }
+            .ok()
+            .map(|()| model.HighestShaderModel.0)
+    });
+    let raytracing = ask::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>(device, D3D12_FEATURE_D3D12_OPTIONS5.0)
+        .map(|o| o.RaytracingTier.0);
+    // `D3D12_FEATURE_D3D12_OPTIONS22` (65): BOOL ShaderExecutionReorderingActuallyReorders, ...
+    let ser_reorders = ask::<[i32; 4]>(device, 65).map(|o| o[0] != 0);
+    // `D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT` (77): `D3D12_LINEAR_ALGEBRA_TIER`, 0x10 is 1.0.
+    let linalg_tier = ask::<i32>(device, 77);
+    // `D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS` (72): the CS, AS and MS maxima in bytes.
+    let groupshared = ask::<[u32; 3]>(device, 72);
+    // `D3D12_FEATURE_UAV_OF_DEPTH_STENCIL` (81): BOOL supported, BOOL D32S8Interleaved.
+    let uav_of_depth = ask::<[i32; 2]>(device, 81).map(|o| o[0] != 0);
+    tracing::info!(
+        shader_model = ?model.map(|m| format!("{}.{}", m >> 4, m & 0xf)),
+        raytracing_tier = ?raytracing.map(|t| format!("{}.{}", t / 10, t % 10)),
+        ser_reorders = ?ser_reorders,
+        linalg_tier = ?linalg_tier.map(|t| format!("{:#x}", t)),
+        groupshared = ?groupshared,
+        uav_of_depth = ?uav_of_depth,
+        "host device: shader model 6.9/6.10 capabilities"
+    );
+}
+
 /// What a host device's non-optional D3D12 shader capabilities
 /// (`SV_Barycentrics` and mesh shaders at SM 6.6) mean for a run.
 #[derive(Debug, PartialEq, Eq)]
@@ -3389,6 +3433,7 @@ fn create() -> windows::core::Result<Host> {
         }
         let device = create_host_device()?;
         tracing::info!(runtime = %crate::pipeline::library::d3d12core_info(), "host device: D3D12Core runtime");
+        log_shader_model_caps(&device);
         // Before anything else has a static sampler (`pipeline::samplers`):
         // their places in the driver's table are then the same in every run.
         crate::pipeline::samplers::prime(&device);

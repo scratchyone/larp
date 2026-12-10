@@ -18,7 +18,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// Fallback storage when running outside `larp.exe` (e.g. unit tests).
 /// Under the `larp.exe` host stub, `D3D12SDKVersion` lives in `larp.exe`'s
 /// writable `.data` export and [`store_host_version`] updates it directly.
-static FALLBACK_SDK_VERSION: AtomicU32 = AtomicU32::new(620);
+static FALLBACK_SDK_VERSION: AtomicU32 = AtomicU32::new(AGILITY_SDK_VERSION);
+
+/// The Agility SDK larp ships (`Microsoft.Direct3D.D3D12` 1.621.0): Shader
+/// Model 6.10. `larp.exe` keeps exporting the 620 it was built with (its PE
+/// stays the same across engine updates), so [`choose`] stores this one.
+const AGILITY_SDK_VERSION: u32 = 621;
 
 /// Updates `D3D12SDKVersion` exported by the host executable (`larp.exe`),
 /// which Windows' `d3d12.dll` reads when it is delay-loaded.
@@ -51,9 +56,9 @@ fn store_host_version(version: u32) {
 ///   are then made by element (that runtime has no `ID3D12Device15`).
 /// - no `D3D12\D3D12Core.dll` beside the program: Windows' own, in place
 ///   of a loader that makes no device.
-/// - a `D3D12Core.dll` there of another version than 620: that version
-///   (asking for 620 of a 1.618 or 1.614 file makes Windows refuse
-///   Direct3D 12 altogether, 0x887E0003).
+/// - a `D3D12Core.dll` there of another version than 621 (an earlier
+///   1.620.2 folder, say): that version (asking for 621 of a 1.620 or
+///   older file makes Windows refuse Direct3D 12 altogether, 0x887E0003).
 pub fn choose() {
     let off = std::env::var("LARP_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
     let core = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
@@ -62,7 +67,7 @@ pub fn choose() {
         (true, _) => (os_runtime(), "LARP_AGILITY=0"),
         (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
         (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
-        (false, Some(Some(620))) => return,
+        (false, Some(Some(AGILITY_SDK_VERSION))) => return store_host_version(AGILITY_SDK_VERSION),
         (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
     };
     store_host_version(version);
