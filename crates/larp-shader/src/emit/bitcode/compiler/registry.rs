@@ -178,6 +178,8 @@ pub(crate) const PASSES: &[PassInfo] = &[
     ),
     // DXC's LLVM optimizer over the written DXIL, in process.
     opt_in("dxc-o3", opt::DXC_O3, Stage::Output, "LARP_OPT_DXC_O3"),
+    // Host waves of a console wave64 group numbered without a group barrier.
+    opt_in("wave-number", opt::WAVE_NUMBER, Stage::Lowering, "LARP_OPT_WAVE_NUMBER"),
 ];
 
 const fn same(a: &str, b: &str) -> bool {
