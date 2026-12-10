@@ -4339,7 +4339,7 @@ impl<'a> Lower<'a> {
             }
         }
         #[cfg(feature = "decomp")]
-        super::bitcode::bridge::set_loops(loops);
+        super::bitcode::bridge::set_loops(loops, self.rpo.iter().map(|&r| if r == usize::MAX { u32::MAX } else { r as u32 }).collect());
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
             // (every region lies behind its branch, `ir::unfit`)

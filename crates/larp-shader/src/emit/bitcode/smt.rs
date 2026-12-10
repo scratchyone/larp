@@ -697,7 +697,7 @@ impl Enc<'_> {
 /// Whether call `f(args)` reads other lanes of its quad: the samples with
 /// implicit derivatives and LOD ([`super::lane_dependent`]) and the
 /// derivative opcodes of `dx.op.unary` (83-86, DerivCoarseX..DerivFineY).
-fn quad_dependent(m: &Module, f: u32, args: &[V]) -> bool {
+pub(crate) fn quad_dependent(m: &Module, f: u32, args: &[V]) -> bool {
     let name = &m.funcs[f as usize].name;
     super::lane_dependent(name)
         || (name.starts_with("dx.op.unary.")
@@ -773,6 +773,7 @@ fn encode(e: &mut Enc) -> Result<(), String> {
     let mut reach: HashMap<usize, String> = HashMap::new();
     let discards = m.funcs.iter().any(|f| f.name.starts_with("dx.op.discard"));
     for &b in &order {
+        over_time()?;
         let r = if b == 0 {
             "true".to_string()
         } else {
@@ -796,6 +797,7 @@ fn encode(e: &mut Enc) -> Result<(), String> {
             e.vals.insert(i, Val::S(d, w));
         }
         for &i in &blk.body {
+            over_time()?;
             let n_events = e.events.len();
             let v = eval(e, i, always[b], discards).map_err(|err| {
                 let op = match &m.insts[i as usize].op {
@@ -1038,6 +1040,7 @@ pub(crate) fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, Strin
     let xp = posdef(&mut out, &xs, "x");
     ok.push(format!("(= {} {})", rp[rs.len()], xp[xs.len()]));
     for (i, p) in rs.iter().enumerate() {
+        over_time()?;
         for (j, q) in xs.iter().enumerate() {
             let meet = format!("(and {} {} (= {} {}))", p.guard, q.guard, rp[i], xp[j]);
             let same = if p.what == q.what && p.args.len() == q.args.len() {
@@ -1062,11 +1065,30 @@ pub(crate) fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, Strin
 /// Runs `query` through `z3` (the `LARP_SMT` program, else `z3` on the path)
 /// with a limit of `timeout_ms`.
 pub(crate) fn prove(r: &Module, x: &Module, den: Denorm, timeout_ms: u64) -> Smt {
-    let q = match query(r, x, den) {
+    // building the query counts against the same limit as solving it
+    BUILD_DEADLINE.set(Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms)));
+    let q = query(r, x, den);
+    BUILD_DEADLINE.set(None);
+    let q = match q {
         Ok(q) => q,
+        Err(e) if e.contains(OVER_TIME) => return Smt::Unknown(e),
         Err(e) => return Smt::Unsupported(e),
     };
     solve(&q, timeout_ms)
+}
+
+thread_local! {
+    /// When a query being built must be given up (see [`prove`]).
+    static BUILD_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+const OVER_TIME: &str = "query construction over the time limit";
+
+fn over_time() -> Result<(), String> {
+    match BUILD_DEADLINE.get() {
+        Some(d) if std::time::Instant::now() > d => Err(OVER_TIME.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Runs one SMT-LIB 2 query; `unsat` is [`Smt::Equal`].
@@ -1092,9 +1114,14 @@ pub fn solve(q: &str, timeout_ms: u64) -> Smt {
         Ok(c) => c,
         Err(e) => return Smt::Unknown(format!("no solver ({prog}): {e}")),
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(q.as_bytes());
-    }
+    // fed from its own thread: z3 works through the query as it reads it, so a
+    // blocking write would hold this thread past the limit below
+    let writer = child.stdin.take().map(|mut stdin| {
+        let q = q.to_string();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(q.as_bytes());
+        })
+    });
     // z3's own limit is soft: past it (and a grace second) the solver is
     // killed, and a killed or crashed solver is no answer, never a proof
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms + 1000);
@@ -1114,11 +1141,17 @@ pub fn solve(q: &str, timeout_ms: u64) -> Smt {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
+                if let Some(w) = writer {
+                    let _ = w.join();
+                }
                 return Smt::Unknown("solver killed at the time limit".into());
             }
         }
     }
     let text = reader.join().unwrap_or_default();
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
     let out = std::process::Output { status: child.wait().unwrap_or_else(|_| std::process::ExitStatus::default()), stdout: text.into_bytes(), stderr: Vec::new() };
     let text = String::from_utf8_lossy(&out.stdout);
     let ok = out.status.success();
@@ -1307,18 +1340,52 @@ pub(crate) fn region_query(r: &Module, x: &Module, regions: &[Region], den: Deno
     let map = same_outside(r, x, &out_r, &out_x, &all_roots)?;
     for g in regions {
         for &(p, q) in &g.leaves {
-            if !out_r.contains(&p) && map.iter().find(|m| m.0 == p).map(|m| m.1) != Some(q) {
+            // a leaf inside another region stands for its partner only as
+            // that region's root, proven there
+            let ok = if out_r.contains(&p) || out_x.contains(&q) {
+                all_roots.contains(&(p, q))
+            } else {
+                map.iter().find(|m| m.0 == p).map(|m| m.1) == Some(q)
+            };
+            if !ok {
                 return Err(format!("leaf %{p} does not correspond to %{q}"));
             }
         }
     }
+    region_formula(r, x, regions, &sets, den)
+}
+
+/// The closures of each region's roots down to its leaves, reference then
+/// candidate.
+fn region_sets(r: &Module, x: &Module, regions: &[Region]) -> Result<Vec<(Vec<u32>, Vec<u32>)>, String> {
+    let mut sets = Vec::new();
+    for g in regions {
+        let lr: Vec<u32> = g.leaves.iter().map(|l| l.0).collect();
+        let lx: Vec<u32> = g.leaves.iter().map(|l| l.1).collect();
+        let sr = closure(r, &g.roots.iter().map(|p| p.0).collect::<Vec<_>>(), &lr)?;
+        let sx = closure(x, &g.roots.iter().map(|p| p.1).collect::<Vec<_>>(), &lx)?;
+        sets.push((sr, sx));
+    }
+    Ok(sets)
+}
+
+/// [`region_query`] for a caller that has itself shown the two modules
+/// alike outside the regions, with each leaf pair standing for one value
+/// (`cert`'s replay): only that each region's roots are equal for all
+/// values of its leaves.
+pub(crate) fn region_query_aligned(r: &Module, x: &Module, regions: &[Region], den: Denorm) -> Result<String, String> {
+    let sets = region_sets(r, x, regions)?;
+    region_formula(r, x, regions, &sets, den)
+}
+
+fn region_formula(r: &Module, x: &Module, regions: &[Region], sets: &[(Vec<u32>, Vec<u32>)], den: Denorm) -> Result<String, String> {
     let mut out = String::from("(set-logic QF_FPBV)\n");
     let mut ufs = HashMap::new();
     let mut fresh = 0;
     let mut undefs = Vec::new();
     let mut memo = HashMap::new();
     let mut ok = Vec::new();
-    for (g, (sr, sx)) in regions.iter().zip(&sets) {
+    for (gi, (g, (sr, sx))) in regions.iter().zip(sets).enumerate() {
         let mut leaves = Vec::new();
         for &(p, q) in &g.leaves {
             let (tp, tq) = (r.insts[p as usize].ty, x.insts[q as usize].ty);
@@ -1349,7 +1416,7 @@ pub(crate) fn region_query(r: &Module, x: &Module, regions: &[Region], den: Deno
                 let mut n = 0;
                 let v = e.shape(t, &mut |_, w| {
                     n += 1;
-                    format!("leaf{k}x{n}w{w}")
+                    format!("leaf{gi}r{k}x{n}w{w}")
                 })?;
                 e.vals.insert(if side == 0 { p } else { q }, v);
             }
@@ -1359,7 +1426,7 @@ pub(crate) fn region_query(r: &Module, x: &Module, regions: &[Region], den: Deno
                     let mut n = 0;
                     e.shape(t, &mut |e, w| {
                         n += 1;
-                        let _ = writeln!(e.out, "(declare-const leaf{k}x{n}w{w} (_ BitVec {w}))");
+                        let _ = writeln!(e.out, "(declare-const leaf{gi}r{k}x{n}w{w} (_ BitVec {w}))");
                         String::new()
                     })?;
                 }

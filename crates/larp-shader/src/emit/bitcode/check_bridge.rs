@@ -120,6 +120,9 @@ impl Kept {
     pub fn instructions(&self) -> usize {
         instructions(&self.0)
     }
+    pub(crate) fn module(&self) -> &Module {
+        &self.0
+    }
 }
 
 /// The SMT proof of `candidate` against `reference` in every f32 denormal

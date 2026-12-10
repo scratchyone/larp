@@ -46,8 +46,9 @@ pub struct SpliceEnv {
     mask_of: HashMap<u32, V>,
     /// Entry-block reference inst → its copy in the new body.
     copied: HashMap<u32, Val>,
-    /// The machine program's loops as the lowering limited them.
-    pub loops: Vec<RefLoop>,
+    /// The machine program's loops as the lowering limited them, and each machine block's
+    /// place in the lowering's order.
+    pub loops: (Vec<RefLoop>, Vec<u32>),
     /// Reference instructions copied, DIR instructions spliced.
     pub copied_insts: usize,
     pub spliced: usize,
@@ -80,7 +81,7 @@ impl SpliceEnv {
             masks: sorted(&f.map.masks).map(|(ir, v)| (v.0, ir)).collect(),
             mask_of: f.map.masks.iter().map(|(&ir, v)| (ir, *v)).collect(),
             copied: HashMap::new(),
-            loops: Vec::new(),
+            loops: (Vec::new(), Vec::new()),
             copied_insts: 0,
             spliced: 0,
         }
@@ -294,13 +295,15 @@ impl Env for SpliceEnv {
         Ok(())
     }
 
-    /// The loop whose header is the earliest (in the lowering's order) of the machine
-    /// loop headers among `blocks`: the DIR loop's own header (nested loops' come later).
+    /// The DIR loop's machine header: the earliest of `blocks` in the lowering's order (a
+    /// loop's header comes before its body there). It must be a loop header the lowering
+    /// saw; anything else (the header's code moved out of the region) falls back.
     fn loop_limit(&mut self, blocks: &std::collections::BTreeSet<u32>) -> Result<Option<(u32, bool)>> {
-        let own = self.loops.iter().filter(|l| blocks.contains(&l.header)).min_by_key(|l| l.rpo);
-        match own {
+        let (loops, order) = &self.loops;
+        let first = blocks.iter().filter_map(|&b| order.get(b as usize).filter(|&&r| r != u32::MAX).map(|&r| (r, b))).min();
+        match first.and_then(|(_, b)| loops.iter().find(|l| l.header == b)) {
             Some(l) => Ok(l.limit.map(|n| (n, l.discards))),
-            None => Err(EmitError::Unsupported("a loop whose machine header the reference did not see".into())),
+            None => Err(EmitError::Unsupported("a loop whose machine header is not its first block".into())),
         }
     }
 
