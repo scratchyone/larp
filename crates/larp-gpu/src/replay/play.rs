@@ -293,6 +293,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
             continue;
         }
         calls += 1;
+        *PLAYING.lock().unwrap_or_else(|e| e.into_inner()) = (r.seq, r.table, r.slot);
         let blocks = pending.remove(&r.thread).unwrap_or_default();
         BLOCKS.with(|b| *b.borrow_mut() = blocks);
         let mut rd = Rd::new(r.payload);
@@ -456,6 +457,9 @@ fn commit_on_touch() {
         let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a query of our own address space.
         if unsafe { VirtualQuery(at as *const _, &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 || m.State != MEM_RESERVE {
+            // SAFETY: the system's live context record.
+            let rip = unsafe { (*(*info).ContextRecord).Rip };
+            fault_report(at, rip as usize);
             return CONTINUE_SEARCH;
         }
         let page = at & !0xfff;
@@ -474,3 +478,41 @@ fn commit_on_touch() {
 }
 
 static COMMITTED_ON_TOUCH: AtomicU64 = AtomicU64::new(0);
+
+/// The record being played: (seq, table, slot), for a fault's report.
+static PLAYING: Mutex<(u64, u8, u16)> = Mutex::new((0, 0, 0));
+
+/// A fault the player cannot handle: which record was playing and the
+/// stack as offsets in this module (symbolised offline with its PDB).
+fn fault_report(at: usize, rip: usize) {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let base = module_base();
+    let (seq, table, slot) = PLAYING.try_lock().map_or((0, 0, 0), |p| *p);
+    let mut frames = [std::ptr::null_mut(); 48];
+    // SAFETY: room for 48 frames.
+    let n = unsafe { RtlCaptureStackBackTrace(0, 48, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    let offsets: Vec<String> = std::iter::once(rip)
+        .chain(frames[..n].iter().map(|&f| f as usize))
+        .map(|f| if f >= base && f - base < 0x1000_0000 { format!("+{:#x}", f - base) } else { format!("{f:#x}") })
+        .collect();
+    eprintln!(
+        "replay: fault reading/writing {at:#x} while playing record seq {seq} ({}); stack (larp_engine offsets): {}",
+        name(table, slot),
+        offsets.join(" ")
+    );
+    tracing::error!(at = format_args!("{at:#x}"), seq, record = %name(table, slot), stack = %offsets.join(" "), "replay: fault");
+}
+
+fn module_base() -> usize {
+    use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW};
+    let mut module = std::ptr::null_mut();
+    // SAFETY: an address inside this module.
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            module_base as *const u16,
+            &mut module,
+        )
+    };
+    module as usize
+}
