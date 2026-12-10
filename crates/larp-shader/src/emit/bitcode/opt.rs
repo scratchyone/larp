@@ -13933,9 +13933,9 @@ mod cfg_tests {
                 if m.funcs[*f as usize].name == "dx.op.tertiary.f32"
                     && args.first().and_then(|&a| m.int_k(a)).is_some_and(|(_, k)| k == 46))
         }).count();
-        let fmuls = m.insts.iter().filter(|inst| matches!(inst.op, Op::Bin(Bin::Mul, ..)) && inst.ty == f32t).count();
+        let fadds = m.insts.iter().filter(|inst| matches!(inst.op, Op::Bin(Bin::Add, ..)) && inst.ty == f32t).count();
         assert_eq!(fmads, 1, "only the attribute's fmul + fadd fuses");
-        assert_eq!(fmuls, 1, "the position's fmul stays");
+        assert_eq!(fadds, 1, "the position's fadd stays");
         m.write();
     }
 
