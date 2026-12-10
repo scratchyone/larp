@@ -84,7 +84,7 @@ impl EmitHook {
         let env: &mut dyn Env = match self.env.as_mut() {
             Some(e) => e.as_mut(),
             None => {
-                splice = SpliceEnv::new(br.snapshot(), br.reference_values(), &f);
+                splice = SpliceEnv::new(br.snapshot(), br.reference_values(), br.reference_origins(), &f);
                 &mut splice
             }
         };

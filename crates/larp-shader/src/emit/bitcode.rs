@@ -769,6 +769,8 @@ impl Module {
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
+        #[cfg(feature = "decomp")]
+        bridge::note_origin(i);
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)

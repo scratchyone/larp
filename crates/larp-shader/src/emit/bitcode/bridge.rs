@@ -317,6 +317,14 @@ impl Bridge<'_> {
         VALUES.with(|x| std::mem::take(&mut *x.borrow_mut())).into_iter().map(|(i, v, b)| (i, val(v), b)).collect()
     }
 
+    /// The machine instruction (`ir` block, index) each instruction of the lowered module
+    /// was made for (`u32::MAX` for none), valid in `before_clean_up`. Taken once.
+    pub fn reference_origins(&self) -> Vec<(u32, u32)> {
+        let mut o = ORIGINS.with(|x| std::mem::take(&mut *x.borrow_mut()));
+        o.resize(self.m.insts.len(), (u32::MAX, u32::MAX));
+        o
+    }
+
     /// The module behind the bridge (for the checker's copies, `check_bridge`).
     #[allow(dead_code)]
     pub(crate) fn module(&self) -> &Module {
@@ -462,6 +470,33 @@ pub trait Hook {
 thread_local! {
     static HOOK: RefCell<Option<Box<dyn Hook>>> = const { RefCell::new(None) };
     static VALUES: RefCell<Vec<(u32, V, bool)>> = const { RefCell::new(Vec::new()) };
+    static ORIGIN: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((u32::MAX, u32::MAX)) };
+    static ORIGINS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The machine instruction (`ir` block, index) the lowering is on; `u32::MAX` between.
+pub(crate) fn set_origin(block: u32, inst: u32) {
+    if installed() {
+        ORIGIN.with(|o| o.set((block, inst)));
+    }
+}
+
+/// Records the current origin for instruction `i` of the module being made.
+pub(crate) fn note_origin(i: u32) {
+    let (b, k) = ORIGIN.with(|o| o.get());
+    if b == u32::MAX && i != 0 {
+        return;
+    }
+    ORIGINS.with(|o| {
+        let mut o = o.borrow_mut();
+        if i == 0 {
+            o.clear();
+        }
+        if o.len() <= i as usize {
+            o.resize(i as usize + 1, (u32::MAX, u32::MAX));
+        }
+        o[i as usize] = (b, k);
+    });
 }
 
 /// Whether a hook is installed on this thread.

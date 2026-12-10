@@ -265,6 +265,15 @@ impl<'b, 'm> Emitter<'b, 'm> {
         Ok(Val::Inst(id))
     }
 
+    /// Pushes into the entry block (for values that must dominate the whole body; their
+    /// operands must be constants or entry-block values themselves).
+    pub fn push_entry(&mut self, ty: u32, op: OpDef) -> Val {
+        self.insts.push(InstDef { ty, op });
+        let id = self.insts.len() as u32 - 1;
+        self.blocks[0].body.push(id);
+        Val::Inst(id)
+    }
+
     fn new_block(&mut self) -> usize {
         self.blocks.push(BlockDef::default());
         self.blocks.len() - 1
@@ -349,6 +358,11 @@ impl<'b, 'm> Emitter<'b, 'm> {
     fn binary_op(&mut self, s: Scalar, opcode: u32, a: Val, b: Val) -> Result<Val> {
         let t = self.scalar_ty(s);
         self.dx_op(&format!("binary.{}", Self::overload(s)), 1, t, opcode, &[a, b])
+    }
+
+    /// The elements already emitted for DIR value `v`.
+    pub fn emitted(&self, v: V) -> Option<&Vec<Val>> {
+        self.vals.get(v.0 as usize).and_then(|x| x.as_ref())
     }
 
     fn val(&self, v: V) -> Result<&Vec<Val>> {

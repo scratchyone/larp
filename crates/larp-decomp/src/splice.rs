@@ -1,104 +1,219 @@
-//! An [`Env`] that takes machine-model values from the reference itself: for a DIR
-//! value the lift tied to machine SSA values (the correspondence map), the DXIL value
-//! today's lowering gave those machine values is copied, with its whole computation,
-//! from the reference module's entry block. Those are the program's inputs (user data,
-//! system values) and everything the reference computes from them up front (descriptor
-//! table reads, uniform loads it placed there).
+//! An [`Env`] that emits machine-model ops (inputs, memory, descriptors, exports, and
+//! [`Op::Machine`] instructions the lift kept 1:1) with **the reference's own lowering of
+//! that instruction**, re-rooted on the candidate's values.
 //!
-//! Exact by construction: the copied instructions are the reference's own, on the same
-//! operands. Only entry-block values qualify (they dominate every use the body can make);
-//! anything else is refused and the shader falls back.
+//! Today's lowering records, before the clean-up, which DXIL value it gave each machine
+//! SSA value and which machine instruction each DXIL instruction was made for (bridge:
+//! `reference_values`, `reference_origins`). For a DIR instruction:
+//! - with a result: the reference's DXIL for the machine value(s) the lift tied to it
+//!   (correspondence map) is copied with its backward slice;
+//! - without one (a store, an export, a barrier): the reference's calls with side effects
+//!   made for the same machine instruction (its [`Origin`](crate::ir::Origin)) are copied,
+//!   in order, with their slices.
+//!
+//! A slice stops at any reference value that is the DXIL of a machine value the DIR has
+//! already computed: there the candidate's own value goes in (bit-reinterpreted to the
+//! reference's i32 / lane-bit form). Entry-block values (inputs, user data, handles made up
+//! front) are copied as they are. Copying refuses phis, memory writes inside a slice and
+//! slices past [`MAX_SLICE`] instructions; the shader then falls back.
+//!
+//! Exact by construction where it applies: the instructions are the reference's, on
+//! operands that equal the reference's operands whenever the DIR values equal the machine
+//! values they stand for (T4 checks that correspondence).
 
 use std::collections::HashMap;
 
 use larp_shader::emit::decomp_bridge::{InstDef, OpDef, Snapshot, TyDef, Val};
 
 use crate::emit_dxil::{EmitError, Emitter, Env, Result};
-use crate::ir::{Function, Inst, Op, Scalar};
+use crate::ir::{Function, Inst, Op, Scalar, V};
+
+/// The most reference instructions one DIR instruction may copy.
+pub const MAX_SLICE: usize = 400;
 
 pub struct SpliceEnv {
     snap: Snapshot,
-    /// Reference insts of the entry block.
     in_entry: Vec<bool>,
+    origins: Vec<(u32, u32)>,
     /// Machine SSA value → (reference DXIL value, lane bit?).
     reference: HashMap<u32, (Val, bool)>,
-    /// (DIR value, element) → machine SSA value.
+    /// Reference DXIL inst → machine SSA values it holds.
+    holds: HashMap<u32, Vec<(u32, bool)>>,
+    /// (DIR value, element) → machine SSA value; and back.
     pieces: HashMap<(u32, u8), u32>,
-    /// DIR value → machine SSA value of its lane bit (masks).
+    piece_of: HashMap<u32, (V, u8)>,
     masks: HashMap<u32, u32>,
-    /// Reference inst → its copy in the new body.
+    mask_of: HashMap<u32, V>,
+    /// Entry-block reference inst → its copy in the new body.
     copied: HashMap<u32, Val>,
-    /// Whether a reference value was used (statistics).
+    /// Reference instructions copied, DIR instructions spliced.
+    pub copied_insts: usize,
     pub spliced: usize,
 }
 
 impl SpliceEnv {
-    pub fn new(snap: Snapshot, reference: Vec<(u32, Val, bool)>, f: &Function) -> SpliceEnv {
+    pub fn new(snap: Snapshot, values: Vec<(u32, Val, bool)>, origins: Vec<(u32, u32)>, f: &Function) -> SpliceEnv {
         let mut in_entry = vec![false; snap.insts.len()];
         if let Some(b) = snap.blocks.first() {
             for &i in &b.body {
                 in_entry[i as usize] = true;
             }
         }
+        let mut holds: HashMap<u32, Vec<(u32, bool)>> = HashMap::new();
+        for &(m, v, bit) in &values {
+            if let Val::Inst(i) = v {
+                holds.entry(i).or_default().push((m, bit));
+            }
+        }
         SpliceEnv {
             snap,
             in_entry,
-            reference: reference.into_iter().map(|(k, v, b)| (k, (v, b))).collect(),
+            origins,
+            reference: values.into_iter().map(|(k, v, b)| (k, (v, b))).collect(),
+            holds,
             pieces: f.map.values.iter().map(|(&ir, p)| ((p.value.0, p.elem), ir)).collect(),
+            piece_of: f.map.values.iter().map(|(&ir, p)| (ir, (p.value, p.elem))).collect(),
             masks: f.map.masks.iter().map(|(&ir, v)| (v.0, ir)).collect(),
+            mask_of: f.map.masks.iter().map(|(&ir, v)| (ir, *v)).collect(),
             copied: HashMap::new(),
+            copied_insts: 0,
             spliced: 0,
         }
     }
 
-    /// `v` (a reference value) in the new body: constants, globals and functions as they
-    /// are; entry-block instructions copied with their operands.
-    fn copy(&mut self, e: &mut Emitter<'_, '_>, v: Val) -> Result<Val> {
+    /// The candidate's own value for reference instruction `i`, when `i` holds a machine
+    /// value the DIR already computed.
+    fn substitute(&self, e: &mut Emitter<'_, '_>, i: u32) -> Result<Option<Val>> {
+        let Some(ms) = self.holds.get(&i) else { return Ok(None) };
+        let want = self.snap.insts[i as usize].ty;
+        for &(m, bit) in ms {
+            let found = if bit {
+                self.mask_of.get(&m).and_then(|v| e.emitted(*v)).map(|x| x[0])
+            } else {
+                self.piece_of.get(&m).and_then(|&(v, k)| e.emitted(v).and_then(|x| x.get(usize::from(k)).copied()))
+            };
+            let Some(mine) = found else { continue };
+            let have = e.type_of_val(mine);
+            if have == want {
+                return Ok(Some(mine));
+            }
+            // f32 ↔ i32 (the lowering keeps every dword an i32).
+            let f32t = e.scalar_ty(Scalar::F32);
+            let i32t = e.scalar_ty(Scalar::I32);
+            if (have == f32t && want == i32t) || (have == i32t && want == f32t) {
+                return Ok(Some(e.cast(11, mine, want)?));
+            }
+        }
+        Ok(None)
+    }
+
+    fn copy(&mut self, e: &mut Emitter<'_, '_>, v: Val, budget: &mut usize, local: &mut HashMap<u32, Val>) -> Result<Val> {
         let Val::Inst(i) = v else { return Ok(v) };
+        if let Some(&c) = self.copied.get(&i).or(local.get(&i)) {
+            return Ok(c);
+        }
+        if self.in_entry.get(i as usize).copied().unwrap_or(false) {
+            return self.copy_entry(e, i);
+        }
+        if let Some(mine) = self.substitute(e, i)? {
+            local.insert(i, mine);
+            return Ok(mine);
+        }
+        if *budget == 0 {
+            return Err(EmitError::Env("reference slice too long".into()));
+        }
+        *budget -= 1;
+        let InstDef { ty, op } = self.snap.insts[i as usize].clone();
+        let mut args = |me: &mut Self, xs: Vec<Val>| -> Result<Vec<Val>> {
+            let mut out = Vec::with_capacity(xs.len());
+            for a in xs {
+                out.push(me.copy(e, a, budget, local)?);
+            }
+            Ok(out)
+        };
+        let op = match op {
+            OpDef::Bin(c, a, b) => {
+                let x = args(self, vec![a, b])?;
+                OpDef::Bin(c, x[0], x[1])
+            }
+            OpDef::Cast(c, a) => OpDef::Cast(c, args(self, vec![a])?[0]),
+            OpDef::Cmp(c, a, b) => {
+                let x = args(self, vec![a, b])?;
+                OpDef::Cmp(c, x[0], x[1])
+            }
+            OpDef::Select(c, a, b) => {
+                let x = args(self, vec![c, a, b])?;
+                OpDef::Select(x[0], x[1], x[2])
+            }
+            OpDef::Extract(a, k) => OpDef::Extract(args(self, vec![a])?[0], k),
+            OpDef::Call(f, xs) => OpDef::Call(f, args(self, xs)?),
+            OpDef::Gep(t, p, xs) => {
+                let mut all = vec![p];
+                all.extend(xs);
+                let x = args(self, all)?;
+                OpDef::Gep(t, x[0], x[1..].to_vec())
+            }
+            OpDef::Load(p) => OpDef::Load(args(self, vec![p])?[0]),
+            OpDef::Phi(_) => return Err(EmitError::Env("reference slice through a phi".into())),
+            OpDef::Store(..) | OpDef::AtomicRmw(..) | OpDef::CmpXchg(..) => {
+                return Err(EmitError::Env("reference slice through a memory write".into()));
+            }
+        };
+        let c = e.push(ty, op)?;
+        self.copied_insts += 1;
+        local.insert(i, c);
+        Ok(c)
+    }
+
+    /// An entry-block reference instruction, copied once into the candidate's entry block
+    /// with its (entry-block) operands.
+    fn copy_entry(&mut self, e: &mut Emitter<'_, '_>, i: u32) -> Result<Val> {
         if let Some(&c) = self.copied.get(&i) {
             return Ok(c);
         }
-        if !self.in_entry.get(i as usize).copied().unwrap_or(false) {
-            return Err(EmitError::Env("reference value outside the entry block".into()));
-        }
         let InstDef { ty, op } = self.snap.insts[i as usize].clone();
+        let mut a = |me: &mut Self, v: Val| -> Result<Val> {
+            match v {
+                Val::Inst(j) if me.in_entry.get(j as usize).copied().unwrap_or(false) => me.copy_entry(e, j),
+                Val::Inst(_) => Err(EmitError::Env("entry value from outside the entry".into())),
+                other => Ok(other),
+            }
+        };
         let op = match op {
-            OpDef::Bin(c, a, b) => OpDef::Bin(c, self.copy(e, a)?, self.copy(e, b)?),
-            OpDef::Cast(c, a) => OpDef::Cast(c, self.copy(e, a)?),
-            OpDef::Cmp(c, a, b) => OpDef::Cmp(c, self.copy(e, a)?, self.copy(e, b)?),
-            OpDef::Select(c, a, b) => OpDef::Select(self.copy(e, c)?, self.copy(e, a)?, self.copy(e, b)?),
-            OpDef::Extract(a, k) => OpDef::Extract(self.copy(e, a)?, k),
-            OpDef::Call(f, args) => {
-                let mut out = Vec::with_capacity(args.len());
-                for a in args {
-                    out.push(self.copy(e, a)?);
+            OpDef::Bin(c, x, y) => OpDef::Bin(c, a(self, x)?, a(self, y)?),
+            OpDef::Cast(c, x) => OpDef::Cast(c, a(self, x)?),
+            OpDef::Cmp(c, x, y) => OpDef::Cmp(c, a(self, x)?, a(self, y)?),
+            OpDef::Select(c, x, y) => OpDef::Select(a(self, c)?, a(self, x)?, a(self, y)?),
+            OpDef::Extract(x, k) => OpDef::Extract(a(self, x)?, k),
+            OpDef::Call(f, xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(a(self, x)?);
                 }
                 OpDef::Call(f, out)
             }
-            OpDef::Gep(t, p, args) => {
-                let p = self.copy(e, p)?;
-                let mut out = Vec::with_capacity(args.len());
-                for a in args {
-                    out.push(self.copy(e, a)?);
+            OpDef::Gep(t, p, xs) => {
+                let p = a(self, p)?;
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(a(self, x)?);
                 }
                 OpDef::Gep(t, p, out)
             }
-            OpDef::Load(p) => OpDef::Load(self.copy(e, p)?),
-            other => return Err(EmitError::Env(format!("reference entry op {other:?}").chars().take(60).collect())),
+            OpDef::Load(p) => OpDef::Load(a(self, p)?),
+            other => return Err(EmitError::Env(format!("entry op {other:?}").chars().take(50).collect())),
         };
-        let c = e.push(ty, op)?;
+        let c = e.push_entry(ty, op);
+        self.copied_insts += 1;
         self.copied.insert(i, c);
         Ok(c)
     }
 
-    /// The reference's value of machine value `ir` as DIR scalar `s` (bit-reinterpreted
-    /// from the lowering's i32, or its lane bit).
-    fn value(&mut self, e: &mut Emitter<'_, '_>, ir: u32, s: Scalar) -> Result<Val> {
-        let &(v, bit) = self.reference.get(&ir).ok_or_else(|| {
-            EmitError::Env(format!("no reference value (table {}, %{ir})", if self.reference.is_empty() { "empty" } else { "has others" }))
-        })?;
-        let v = self.copy(e, v)?;
-        self.spliced += 1;
+    fn value(&mut self, e: &mut Emitter<'_, '_>, m: u32, s: Scalar) -> Result<Val> {
+        let &(v, bit) = self.reference.get(&m).ok_or_else(|| EmitError::Env("no reference value".into()))?;
+        let mut budget = MAX_SLICE;
+        let mut local = HashMap::new();
+        let v = self.copy(e, v, &mut budget, &mut local)?;
         match (s, bit) {
             (Scalar::I1, true) | (Scalar::I32, false) => Ok(v),
             (Scalar::F32, false) => {
@@ -108,18 +223,66 @@ impl SpliceEnv {
             _ => Err(EmitError::Env(format!("reference value as {s:?}"))),
         }
     }
+
+    /// The reference's calls with side effects made for machine instruction `origin`.
+    fn effects_of(&self, origin: (u32, u32)) -> Vec<u32> {
+        let void = self.snap.types.iter().position(|t| *t == TyDef::Void).map(|t| t as u32);
+        let mut out = Vec::new();
+        for b in &self.snap.blocks {
+            for &i in &b.body {
+                if self.origins.get(i as usize) != Some(&origin) {
+                    continue;
+                }
+                let d = &self.snap.insts[i as usize];
+                let effect = matches!(d.op, OpDef::Store(..) | OpDef::AtomicRmw(..) | OpDef::CmpXchg(..))
+                    || matches!(d.op, OpDef::Call(f, _) if Some(d.ty) == void && self.snap.funcs[f as usize].attr != Some(1));
+                if effect {
+                    out.push(i);
+                }
+            }
+        }
+        out
+    }
 }
 
 impl Env for SpliceEnv {
     fn emit(&mut self, e: &mut Emitter<'_, '_>, inst: &Inst, _: &[Vec<Val>]) -> Result<Vec<Val>> {
+        self.spliced += 1;
         let Some(d) = inst.dst else {
-            return Err(EmitError::Env(format!("effect {}", op_name(&inst.op))));
+            if inst.origin.is_none() {
+                return Err(EmitError::Env(format!("{} without an origin", op_name(&inst.op))));
+            }
+            let calls = self.effects_of((inst.origin.block, inst.origin.inst));
+            if calls.is_empty() {
+                return Err(EmitError::Env(format!("{}: no reference effect", op_name(&inst.op))));
+            }
+            for c in calls {
+                let InstDef { ty, op } = self.snap.insts[c as usize].clone();
+                let mut budget = MAX_SLICE;
+                let mut local = HashMap::new();
+                let op = match op {
+                    OpDef::Call(f, xs) => {
+                        let mut out = Vec::new();
+                        for a in xs {
+                            out.push(self.copy(e, a, &mut budget, &mut local)?);
+                        }
+                        OpDef::Call(f, out)
+                    }
+                    OpDef::Store(p, x) => {
+                        OpDef::Store(self.copy(e, p, &mut budget, &mut local)?, self.copy(e, x, &mut budget, &mut local)?)
+                    }
+                    _ => return Err(EmitError::Env("reference atomic as an effect".into())),
+                };
+                e.push(ty, op)?;
+                self.copied_insts += 1;
+            }
+            return Ok(Vec::new());
         };
         let s = inst.ty.scalar;
         if s == Scalar::I1
-            && let Some(&ir) = self.masks.get(&d.0)
+            && let Some(&m) = self.masks.get(&d.0)
         {
-            return Ok(vec![self.value(e, ir, s)?]);
+            return Ok(vec![self.value(e, m, s)?]);
         }
         let lanes = inst.ty.lanes.max(1);
         let mut out = Vec::with_capacity(usize::from(lanes));
@@ -144,8 +307,8 @@ impl Env for SpliceEnv {
             }
             Scalar::I32 | Scalar::F32 | Scalar::I1 => {
                 for k in 0..lanes {
-                    let ir = *self.pieces.get(&(d.0, k)).ok_or_else(|| missing(inst))?;
-                    out.push(self.value(e, ir, s)?);
+                    let m = *self.pieces.get(&(d.0, k)).ok_or_else(|| missing(inst))?;
+                    out.push(self.value(e, m, s)?);
                 }
             }
             _ => return Err(EmitError::Env(format!("{} of {s:?}", op_name(&inst.op)))),
