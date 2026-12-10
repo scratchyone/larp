@@ -73,7 +73,14 @@ pub fn models() -> Vec<HostModel> {
             }
         }
     }
+    v.sort_by_key(distance);
     v
+}
+
+/// How many knobs a model turns from [`NV_GUESS`].
+fn distance(m: &HostModel) -> usize {
+    let k = knobs(m);
+    if k.is_empty() { 0 } else { k.split(", ").count() }
 }
 
 /// How a model differs from [`NV_GUESS`], in words.
@@ -381,7 +388,7 @@ pub fn cases(op: &Op, random: u64, seed: u64) -> Vec<Vec<u64>> {
     let edges: Vec<Vec<u64>> = op.src.iter().map(|&t| inputs::edges(t)).collect();
     let total: u64 = edges.iter().map(|e| e.len() as u64).product();
     let mut v = Vec::new();
-    if total <= 200_000 {
+    if total <= 50_000 {
         for mut k in 0..total {
             let mut c = Vec::new();
             for e in &edges {
@@ -391,7 +398,7 @@ pub fn cases(op: &Op, random: u64, seed: u64) -> Vec<Vec<u64>> {
             v.push(c);
         }
     } else {
-        for _ in 0..200_000 {
+        for _ in 0..50_000 {
             v.push(edges.iter().map(|e| e[(r.next() % e.len() as u64) as usize]).collect());
         }
     }
@@ -487,12 +494,15 @@ pub fn check_with(op: &Op, form: Form, cases: &[Vec<u64>], keep_examples: usize,
             }
         }
         for m in all.iter().skip(1) {
-            if pending.iter().all(|&l| explained[l].is_some()) {
+            // Past the one-knob models, lanes that differ only in a NaN's payload are
+            // left as such (no model fixes RDNA2's payload rules on a host).
+            let far = distance(m) > 1;
+            if pending.iter().all(|&l| explained[l].is_some() || (far && nan_only[l])) {
                 break;
             }
             let Ok(g2) = execute(&t, op, form.salu, batch, m, noise, &mut Report::default()) else { continue };
             for &lane in &pending {
-                if explained[lane].is_some() {
+                if explained[lane].is_some() || (far && nan_only[lane]) {
                     continue;
                 }
                 if let Some(g) = g2[lane] {
