@@ -34,8 +34,10 @@ pub(crate) struct PassInfo {
     pub bit: u64,
     pub stage: Stage,
     /// For an opt-in pass (off by default, not in [`opt::ALL`]): the
-    /// environment variable that turns it on (`1`, `on` or `true`).
+    /// environment variable that turns it on.
     pub opt_in: Option<&'static str>,
+    /// Which of that variable's values turn the pass on.
+    pub on: fn(&str) -> bool,
 }
 
 const fn module(name: &'static str, bit: u64) -> PassInfo {
@@ -44,6 +46,7 @@ const fn module(name: &'static str, bit: u64) -> PassInfo {
         bit,
         stage: Stage::Module,
         opt_in: None,
+        on: switch_on,
     }
 }
 
@@ -53,16 +56,34 @@ const fn lowering(name: &'static str, bit: u64) -> PassInfo {
         bit,
         stage: Stage::Lowering,
         opt_in: None,
+        on: switch_on,
     }
 }
 
+/// An opt-in pass, on when `switch` is `1`, `on` or `true`.
 const fn opt_in(name: &'static str, bit: u64, stage: Stage, switch: &'static str) -> PassInfo {
+    opt_in_when(name, bit, stage, switch, switch_on)
+}
+
+const fn opt_in_when(
+    name: &'static str,
+    bit: u64,
+    stage: Stage,
+    switch: &'static str,
+    on: fn(&str) -> bool,
+) -> PassInfo {
     PassInfo {
         name,
         bit,
         stage,
         opt_in: Some(switch),
+        on,
     }
+}
+
+/// `LARP_OPT_CS_COARSEN`: a switch value, or the groups to merge (`2`, `4`).
+fn coarsen_on(value: &str) -> bool {
+    switch_on(value) || matches!(value.trim(), "2" | "4")
 }
 
 /// Every switch, in bit order.
@@ -137,6 +158,8 @@ pub(crate) const PASSES: &[PassInfo] = &[
     module("live-range", opt::LIVE_RANGE),
     // Loop induction variables merged; compares the loop count settles.
     module("scev", opt::SCEV),
+    // Compute groups of 32 threads run two (or four) to a host group.
+    opt_in_when("cs-coarsen", opt::CS_COARSEN, Stage::Lowering, "LARP_OPT_CS_COARSEN", coarsen_on),
 ];
 
 const fn same(a: &str, b: &str) -> bool {
@@ -232,13 +255,14 @@ const _: () = assert!(
 );
 
 /// The opt-in passes whose switch `value` (the environment, by variable
-/// name) turns on: `1`, `on` or `true`, trimmed.
+/// name) turns on (`1`, `on` or `true`, trimmed, unless the entry says
+/// otherwise).
 pub(crate) fn opt_ins(value: impl Fn(&str) -> Option<String>) -> u64 {
     PASSES
         .iter()
-        .filter_map(|p| Some((p.bit, value(p.opt_in?)?)))
-        .filter(|(_, v)| switch_on(v))
-        .fold(0, |bits, (bit, _)| bits | bit)
+        .filter_map(|p| Some((p, value(p.opt_in?)?)))
+        .filter(|(p, v)| (p.on)(v))
+        .fold(0, |bits, (p, _)| bits | p.bit)
 }
 
 /// Whether a `LARP_OPT_*` switch's value turns its pass on.

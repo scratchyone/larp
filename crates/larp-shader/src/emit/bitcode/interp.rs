@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use super::opt::{Effect, effect};
 use super::{Bin, Cast, Const, Module, Op, Term, Ty, TypeDef, V};
-use crate::emit::shader::{CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_TABLES};
+use crate::emit::shader::{CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_TABLES, USER_DATA_SPACE};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Val {
@@ -172,8 +172,26 @@ pub(crate) struct Record {
     pub zero_divisions: Vec<u32>,
 }
 
+/// One compute thread's ids and the user-data dwords the host sets for it ([`run_thread`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Thread {
+    /// `SV_GroupID`.
+    pub group: [u32; 3],
+    /// `SV_GroupIndex`; the thread's lane is its low 5 bits (host waves of 32).
+    pub flat: u32,
+    /// The group's size as the program declares it (`numthreads`).
+    pub threads: [u32; 3],
+    /// User-data dwords by index: what a read of them gives.
+    pub user: Vec<(u32, u32)>,
+}
+
+/// The handle of the user-data buffer while a [`Thread`] runs.
+const USER_TABLE: u64 = 0x05e7_0000_0000_0000;
+
 struct Machine<'a> {
     m: &'a Module,
+    /// The compute thread [`run_thread`] runs as.
+    coarse_thread: Option<Thread>,
     seed: u64,
     vals: Vec<Option<Val>>,
     mem: HashMap<(u64, u64), u64>,
@@ -638,6 +656,51 @@ impl Machine<'_> {
     }
 
     fn call(&mut self, f: u32, args: &[V], ty: Ty) -> Val {
+        let Some(t) = self.coarse_thread.clone() else {
+            return self.call_any(f, args, ty);
+        };
+        let name = self.m.funcs[f as usize].name.clone();
+        let short = name.strip_prefix("dx.op.").unwrap_or(&name);
+        let arg = |s: &mut Self, k: usize| s.get(args[k]).s();
+        let [x, y, _] = t.threads;
+        match short {
+            "groupId.i32" => return Val::S(u64::from(t.group[arg(self, 1) as usize])),
+            "flattenedThreadIdInGroup.i32" => return Val::S(u64::from(t.flat)),
+            "waveGetLaneIndex" => return Val::S(u64::from(t.flat & 31)),
+            "threadIdInGroup.i32" => {
+                let id = [t.flat % x, t.flat / x % y, t.flat / (x * y)];
+                return Val::S(u64::from(id[arg(self, 1) as usize]));
+            }
+            "threadId.i32" => {
+                let c = arg(self, 1) as usize;
+                let id = [t.flat % x, t.flat / x % y, t.flat / (x * y)];
+                return Val::S(u64::from(t.group[c].wrapping_mul(t.threads[c]).wrapping_add(id[c])));
+            }
+            "createHandleFromBinding" => {
+                let mut a = Vec::new();
+                self.get(args[1]).flat(&mut a);
+                if a == [0, 0, u64::from(USER_DATA_SPACE), 2] {
+                    return Val::S(USER_TABLE);
+                }
+            }
+            _ => {}
+        }
+        let v = self.call_any(f, args, ty);
+        if short.starts_with("cbufferLoadLegacy") && arg(self, 1) == USER_TABLE {
+            let row = arg(self, 2) as u32;
+            if let Val::A(mut cols) = v {
+                for &(index, value) in &t.user {
+                    if index / 4 == row {
+                        cols[(index % 4) as usize] = Val::S(u64::from(value));
+                    }
+                }
+                return Val::A(cols);
+            }
+        }
+        v
+    }
+
+    fn call_any(&mut self, f: u32, args: &[V], ty: Ty) -> Val {
         let func = &self.m.funcs[f as usize];
         let name = func.name.clone();
         let short = name.strip_prefix("dx.op.").unwrap_or(&name).to_string();
@@ -920,7 +983,17 @@ pub(crate) fn run(m: &Module, seed: u64, limit: usize) -> Record {
 /// `narrow`: small values take the branches that compare them with small
 /// constants (a lane index, a count, a flag) both ways.
 pub(crate) fn run_narrow(m: &Module, seed: u64, limit: usize, narrow: u64) -> Record {
+    run_with(m, seed, limit, narrow, None)
+}
+
+/// [`run`] as compute thread `thread`: its ids and user-data dwords are what `thread` says.
+pub(crate) fn run_thread(m: &Module, seed: u64, limit: usize, thread: Thread) -> Record {
+    run_with(m, seed, limit, !0, Some(thread))
+}
+
+fn run_with(m: &Module, seed: u64, limit: usize, narrow: u64, thread: Option<Thread>) -> Record {
     let mut mach = Machine::new(m, seed, narrow, None);
+    mach.coarse_thread = thread;
     mach.run(limit);
     let mem = std::mem::take(&mut mach.mem);
     finish(mach.rec, mem)
@@ -996,6 +1069,7 @@ impl<'a> Machine<'a> {
             at: 0,
             effects: m.funcs.iter().map(effect).collect(),
             thread,
+            coarse_thread: None,
             b: 0,
             from: usize::MAX,
             k: 0,
