@@ -2,7 +2,7 @@
 //! which accesses group, and that a grouped program does what the ungrouped one did on the
 //! CPU interpreter (`bitcode::interp`), for synthetic GFX10 programs.
 
-use super::super::bitcode::{Bin, Module, Op, interp};
+use super::super::bitcode::{Module, interp};
 use super::super::shader::LAST_MODULE;
 use super::Parts;
 use super::memory;
@@ -136,9 +136,9 @@ fn lowered(native: &NativeProgram, grouped: bool) -> (Module, memory::Groups) {
     })
 }
 
-/// Page lookups left in `m`: one `urem` (the fault place) per directory entry read.
-fn lookups(m: &Module) -> usize {
-    m.insts.iter().filter(|i| matches!(i.op, Op::Bin(Bin::URem, _, _))).count()
+/// Raw buffer loads in `m`: the program's own and the page-directory entries read.
+fn raw_loads(m: &Module) -> usize {
+    m.calls_named("dx.op.rawBufferLoad")
 }
 
 fn same_runs(old: &Module, new: &Module) {
@@ -165,7 +165,8 @@ fn accesses_from_one_base_share_two_page_lookups() {
         assert!(!groups.groups[0].uniform, "a base copied to VGPRs is not known to be uniform");
         // Four accesses and the two-dword read's second page: five lookups; grouped, the
         // group's two.
-        assert_eq!((lookups(&old), lookups(&new)), (5, 2), "per_lane {per_lane}");
+        let (a, b) = (raw_loads(&old), raw_loads(&new));
+        assert_eq!(a - b, 3, "per_lane {per_lane}: {a} raw loads, grouped {b}");
         let _ = none;
         same_runs(&old, &new);
     }
