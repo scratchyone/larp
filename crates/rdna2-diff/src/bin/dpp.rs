@@ -32,7 +32,46 @@ pub fn program(ctrl: u16, bc: bool, fi: bool, exec: u32) -> Vec<u32> {
     w
 }
 
+/// DPP8 (`sel`: eight 3-bit lane selects) of the same program.
+pub fn program8(sel: u32, fi: bool, exec: u32) -> Vec<u32> {
+    let mut w = program(0x112, false, false, exec);
+    let at = w.iter().position(|&x| x & 0xFF == 0xFA && x >> 25 == u32::from(op("v_add_nc_u32"))).expect("dpp word");
+    w[at] = (w[at] & !0xFF) | if fi { 0xEA } else { 0xE9 };
+    w[at + 1] = 1 | sel << 8;
+    w
+}
+
 fn main() {
+    let strict = std::env::args().any(|a| a == "--strict");
+    let mut differ = 0usize;
+    let host = run::NV_GUESS;
+    for sel in [0o01234567u32, 0o76543210, 0o00000000, 0o35172604] {
+        for fi in [false, true] {
+            for exec in [0xffff_fffdu32, 0xffff_ffff, 0x5555_5555, 0xffff_00f0] {
+                let code = program8(sel, fi, exec);
+                let init = vec![[0u32; prog::RECORD_DWORDS]; 32];
+                match run::run_both(&code, false, &init, &host) {
+                    Ok((got, want)) => {
+                        let n = (0..32).filter(|&l| got[l][8] != want[l][8] || got[l][11] != want[l][11]).count();
+                        differ += usize::from(n > 0);
+                        println!("dpp8 sel={sel:o} fi={} exec={exec:#010x}: {}", u8::from(fi), if n == 0 { "MATCH".to_string() } else { format!("{n} lanes differ") });
+                    }
+                    Err(e) => {
+                        differ += 1;
+                        println!("dpp8 sel={sel:o} fi={} exec={exec:#010x}: error {e}", u8::from(fi));
+                    }
+                }
+            }
+        }
+    }
+    main16(&mut differ);
+    if strict && differ > 0 {
+        eprintln!("{differ} cases differ");
+        std::process::exit(1);
+    }
+}
+
+fn main16(differ: &mut usize) {
     let host = run::NV_GUESS;
     let _: HostModel = host;
     for (ctrl, what) in [(0x112u16, "row_shr:2"), (0x114, "row_shr:4"), (0x118, "row_shr:8"), (0x111, "row_shr:1"), (0x140, "row_mirror"), (0x1b, "quad_perm:[3,2,1,0]"), (0x4e, "quad_perm:[2,3,0,1]"), (0xb1, "quad_perm:[1,0,3,2]")] {
@@ -42,10 +81,11 @@ fn main() {
                 let init = vec![[0u32; prog::RECORD_DWORDS]; 32];
                 match run::run_both(&code, false, &init, &host) {
                     Ok((got, want)) => {
-                        let diff: Vec<String> = (0..32)
+                        let diff: Vec<String> = (0..32usize)
                             .filter(|&l| got[l][8] != want[l][8] || got[l][11] != want[l][11])
                             .map(|l| format!("lane {l}: larp {:#x} ref {:#x}", got[l][8], want[l][8]))
                             .collect();
+                        *differ += usize::from(!diff.is_empty());
                         println!(
                             "{what} bc={} fi={} exec={exec:#010x}: {}{}",
                             u8::from(bc),
@@ -54,7 +94,10 @@ fn main() {
                             diff.iter().take(6).cloned().collect::<Vec<_>>().join("; ")
                         );
                     }
-                    Err(e) => println!("{what} bc={} fi={} exec={exec:#010x}: error {e}", u8::from(bc), u8::from(fi)),
+                    Err(e) => {
+                        *differ += 1;
+                        println!("{what} bc={} fi={} exec={exec:#010x}: error {e}", u8::from(bc), u8::from(fi))
+                    }
                 }
             }
         }
