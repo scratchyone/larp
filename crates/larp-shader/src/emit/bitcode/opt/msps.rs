@@ -59,7 +59,7 @@ impl Bits {
 impl Module {
     /// Whether instruction `id` is cheap integer arithmetic that may be made
     /// again anywhere its operands are: no effect, no fault, one ALU op.
-    fn is_cheap_remat(&self, id: u32, wide: bool) -> bool {
+    pub(super) fn is_cheap_remat(&self, id: u32, wide: bool) -> bool {
         if wide && self.is_cheap_live_range(id) {
             return true;
         }

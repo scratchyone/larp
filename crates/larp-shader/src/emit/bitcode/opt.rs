@@ -88,6 +88,7 @@ use std::hash::{Hash, Hasher};
 
 mod guarded_facts;
 mod live_range;
+mod loop_pressure;
 mod mesh_counts;
 mod mesh_pso;
 mod msps;

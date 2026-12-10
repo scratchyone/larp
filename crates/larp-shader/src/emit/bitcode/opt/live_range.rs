@@ -58,6 +58,7 @@ impl Module {
         if self.register_peak() > peak {
             (self.insts, self.blocks) = saved;
         }
+        self.crush_loop_pressure();
     }
 
     /// The most values (by [`Module::value_weight`]) live at once.
