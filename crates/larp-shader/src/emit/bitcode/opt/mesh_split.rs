@@ -378,12 +378,51 @@ impl Module {
                 first_of.insert(i, x);
                 continue;
             }
-            // Every thread of a run comes to the read together: each branch
-            // it depends on goes the same way in the run.
+            // The run's first thread comes to the read whenever any of its
+            // threads does: each branch the read depends on goes the same way
+            // in the run, or takes the way to it in a thread whenever it does
+            // in a later one of the run (a bound on the index).
             let b = block_of[i as usize];
-            let together = deps[b].iter().all(|&a| match self.blocks[a].term {
-                Some(Term::CondBr(c, ..)) => {
-                    self.group_uniform(&[c])[0] || self.alike_in_waves(c, &roles, lanes, wave).is_some_and(|l| l.is_empty())
+            // (and so on, up each branch's own)
+            let mut chain: Vec<(usize, usize)> = deps[b].iter().map(|&a| (a, b)).collect();
+            let mut k = 0;
+            while k < chain.len() {
+                let (a, _) = chain[k];
+                for &d in &deps[a] {
+                    if d != a && !chain.iter().any(|x| x.0 == d) {
+                        chain.push((d, a));
+                    }
+                }
+                k += 1;
+            }
+            let together = chain.iter().all(|&(a, b)| match self.blocks[a].term {
+                Some(Term::CondBr(c, t, f)) => {
+                    let alike = self.group_uniform(&[c])[0]
+                        || self.alike_in_waves(c, &roles, lanes, wave).is_some_and(|l| l.is_empty());
+                    // the way from `a` toward `b`
+                    let toward = |s: usize| {
+                        let mut y = Some(s);
+                        while let Some(z) = y {
+                            if z == b {
+                                return true;
+                            }
+                            if Some(z) == ipdom[a] {
+                                return false;
+                            }
+                            y = ipdom[z];
+                        }
+                        false
+                    };
+                    let way = match (toward(t), toward(f)) {
+                        (true, false) => Some(true),
+                        (false, true) => Some(false),
+                        _ => None,
+                    };
+                    let ok = alike || way.is_some_and(|w| self.first_comes(c, w, &roles, lanes, wave));
+                    if !ok {
+                        debug_split(|| format!("first-lane read {i}: branch {a} on {}", self.expr(c, 5)));
+                    }
+                    ok
                 }
                 _ => true,
             });
@@ -713,11 +752,8 @@ impl Module {
                 let mut walk = vec![b];
                 while let Some(y) = walk.pop() {
                     for &p in &preds[y] {
-                        if p == b {
-                            debug_split(|| format!("join {i} in a loop (block {b})"));
-                            return None;
-                        }
-                        if region.insert(p) && p != top {
+                        // (a loop through `b`: its branches are in the region)
+                        if p != b && region.insert(p) && p != top {
                             walk.push(p);
                         }
                     }
@@ -743,9 +779,8 @@ impl Module {
                     || s == "createHandleFromBinding"
                     || s == "createHandleFromHeap"
                     || s == "annotateHandle";
-                let read = (s.starts_with("rawBufferLoad") || s.starts_with("bufferLoad"))
-                    && args.get(1).is_some_and(|&h| self.is_readonly_srv(h))
-                    && !self.has_aliasing_memory_write();
+                // (nothing in the program writes memory: a read is a function of its place)
+                let read = effect(&self.funcs[*f as usize]) == Effect::Reads && !self.has_aliasing_memory_write();
                 if first {
                     stack.push(args[1]);
                     continue;
@@ -995,16 +1030,71 @@ impl Module {
         Some(*h.finalize().as_bytes())
     }
 
+    /// Whether, in every run of `wave` threads of the group, the run's first
+    /// thread finds `c` to be `way` whenever a thread of the run does: `c`
+    /// compares a value of the index alone that is least at the run's first
+    /// thread (checked for every index below `lanes`) with a value alike in
+    /// the run, the way that keeps the lesser indices.
+    fn first_comes(&self, c: V, way: bool, roles: &[Role], lanes: u32, wave: u32) -> bool {
+        let V::Inst(i) = c else { return false };
+        let Op::Cmp(p, x, y) = self.insts[i as usize].op else { return false };
+        // as `lhs < rhs` or `lhs <= rhs` holding where `c` is `way`
+        let (lhs, rhs) = match (p, way) {
+            (pred::IULT | pred::IULE, true) | (pred::IUGE | pred::IUGT, false) => (x, y),
+            (pred::IUGT | pred::IUGE, true) | (pred::IULE | pred::IULT, false) => (y, x),
+            _ => return false,
+        };
+        let alike = |v: V| {
+            matches!(v, V::Const(_))
+                || self.group_uniform(&[v])[0]
+                || self.alike_in_waves(v, roles, lanes, wave).is_some_and(|l| l.is_empty())
+        };
+        if !alike(rhs) {
+            return false;
+        }
+        // least at the run's first thread
+        (0..lanes).all(|t| match (self.eval_at(lhs, t & !(wave - 1), roles), self.eval_at(lhs, t, roles)) {
+            (Some(a), Some(b)) => a <= b,
+            _ => false,
+        })
+    }
+
+    /// `v` written out to depth `d` (for `LARP_SPLIT_DEBUG`).
+    fn expr(&self, v: V, d: u32) -> String {
+        match v {
+            V::Const(_) => self.int_value(v).map_or("k".into(), |k| k.to_string()),
+            V::Inst(i) if d > 0 => {
+                let op = &self.insts[i as usize].op;
+                let name = match op {
+                    Op::Call(f, _) => self.funcs[*f as usize].name.trim_start_matches("dx.op.").to_string(),
+                    Op::Bin(b, ..) => format!("{b:?}"),
+                    Op::Cmp(p, ..) => format!("cmp{p}"),
+                    Op::Cast(c, _) => format!("{c:?}"),
+                    Op::Phi(_) => "phi".into(),
+                    o => format!("{:?}", std::mem::discriminant(o)),
+                };
+                let mut args = Vec::new();
+                for_each_operand(op, |o| args.push(self.expr(o, d - 1)));
+                format!("{name}#{i}({})", args.join(","))
+            }
+            V::Inst(i) => format!("#{i}"),
+            _ => "g".into(),
+        }
+    }
+
     /// Whether instruction `i` reads nothing but its operands (no memory, no
     /// other lane, no join of branches).
     fn lane_free_op(&self, i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Select(..) | Op::Extract(..) => true,
+            // a function of its arguments alone, but the thread's ids
             Op::Call(f, _) => {
-                let name = self.funcs[*f as usize].name.as_str();
-                let s = name.strip_prefix("dx.op.").unwrap_or(name);
-                self.funcs[*f as usize].attr == Some(Attr::ReadNone)
-                    && ["unary.", "unaryBits.", "binary.", "tertiary.", "quaternary."].iter().any(|p| s.starts_with(p))
+                effect(&self.funcs[*f as usize]) == Effect::Pure
+                    && !matches!(
+                        role(&self.funcs[*f as usize].name),
+                        Role::Flat | Role::ThreadInGroup | Role::Group | Role::Thread
+                    )
+                    && !self.funcs[*f as usize].name.contains("waveGetLane")
             }
             _ => false,
         }

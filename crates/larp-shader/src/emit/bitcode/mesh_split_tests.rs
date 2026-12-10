@@ -232,6 +232,18 @@ fn template(s: Shape) -> Module {
         m.call(vend, f_vf, vec![k171, z, z, c, x, vtx]);
     }
     let gx = m.bin(vend, Bin::Xor, w[3], g);
+    // (lane_first) a first-lane read of the lane where only the lanes below
+    // the vertex count come: the run's first thread is one of them
+    let gx = if s.lane_first {
+        let k31 = m.i32(31);
+        let part = m.bin(vend, Bin::And, flat, k31);
+        let x = m.bin(vend, Bin::Add, nv, part);
+        let k118 = m.i32(118);
+        let q = m.call(vend, f_wave_i, vec![k118, x]);
+        m.bin(vend, Bin::Xor, gx, q)
+    } else {
+        gx
+    };
     let c0 = m.i8(0);
     m.call(vend, f_vi, vec![k171, k1, z, c0, gx, vtx]);
     if s.uav {
