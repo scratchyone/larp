@@ -1257,6 +1257,9 @@ impl Module {
             }
         }
 
+        // With `pressure`, a read-only view's loads move too where the
+        // program writes no buffer (nothing between can change them).
+        let loads_move = pressure && !self.stores_to_buffers();
         let live_in = if pressure {
             self.liveness(&order, &placed).0
         } else {
@@ -1297,6 +1300,7 @@ impl Module {
                         Op::Call(cf, args) => {
                             effects[*cf as usize] == Effect::Pure
                                 || (write_free && self.is_safe_readonly_call(*cf, args))
+                                || self.is_loop_remat_load(id, loads_move)
                         }
                         _ => false,
                     };
@@ -1340,7 +1344,21 @@ impl Module {
                             cost += m.value_weight(u);
                         }
                     });
-                    cost > m.value_weight(id)
+                    // A load is as many values as the components read.
+                    let mut weight = m.value_weight(id);
+                    if weight == 0 && matches!(m.insts[id as usize].op, Op::Call(..)) {
+                        let mut seen: Vec<u32> = Vec::new();
+                        for site in &uses[id as usize] {
+                            if let UseSite::Inst(uid) = *site
+                                && let Op::Extract(_, i) = m.insts[uid as usize].op
+                                && !seen.contains(&i)
+                            {
+                                seen.push(i);
+                            }
+                        }
+                        weight = seen.len() as u32;
+                    }
+                    cost > weight
                 };
                 if dest != cur
                     && dest != usize::MAX

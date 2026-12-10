@@ -76,8 +76,9 @@ impl Module {
     }
 
     /// Every component of a call's result read once, just after the call,
-    /// in the place of each read of it (for measuring only).
-    fn read_components_at_calls(&mut self) {
+    /// in the place of each read of it: the values are as they were, and a
+    /// component is one value from the call on, as it is in registers.
+    pub(super) fn read_components_at_calls(&mut self) {
         let n = self.blocks.len();
         let mut first: std::collections::HashMap<(u32, u32), u32> = Default::default();
         let mut repl: Vec<Option<u32>> = vec![None; self.insts.len()];

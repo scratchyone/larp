@@ -71,6 +71,9 @@ impl Module {
         }
         let readonly_ok = !self.stores_to_buffers();
         let saved = (self.insts.clone(), self.blocks.clone());
+        // A load's components are read where it is made, so a component
+        // live through a loop is a value live into it.
+        self.read_components_at_calls();
         let mut peak = start;
         // The loops first; then, where they leave the peak, the regions
         // above it in the loop's step too.
@@ -132,7 +135,7 @@ impl Module {
     /// Whether `id` is a read of a buffer nothing in the program writes,
     /// through a read-only view (`readonly_ok`: the program writes no
     /// buffer): made again, it reads the same bits.
-    fn is_loop_remat_load(&self, id: u32, readonly_ok: bool) -> bool {
+    pub(super) fn is_loop_remat_load(&self, id: u32, readonly_ok: bool) -> bool {
         if !readonly_ok {
             return false;
         }
@@ -251,6 +254,28 @@ impl Module {
                 regions.push((h, sub));
             }
             h = idom[h];
+        }
+        // And the blocks below the peak's: values made in its block (or
+        // above) and read only further down.
+        if regions_too {
+            let mut below: Vec<usize> = children[peak_block].clone();
+            let mut k = 0;
+            while k < below.len() && regions.len() < loops.len() + 2 * MAX_REGIONS {
+                let top = below[k];
+                k += 1;
+                below.extend(children[top].iter().copied());
+                let mut sub = vec![top];
+                let mut j = 0;
+                while j < sub.len() {
+                    let b = sub[j];
+                    j += 1;
+                    sub.extend(children[b].iter().copied());
+                }
+                sub.sort_unstable();
+                if !regions.iter().any(|r| r.1 == sub) {
+                    regions.push((top, sub));
+                }
+            }
         }
         let mut best_plan: Option<(u32, Vec<u32>, HashMap<u32, Candidate>)> = None;
         for (hdr, members) in &regions {
