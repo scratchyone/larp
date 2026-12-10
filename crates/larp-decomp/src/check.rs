@@ -356,9 +356,15 @@ impl Pipeline for LiftEmit {
             resources: None,
         })
         .map_err(|e| format!("lift: {e}"))?;
+        // T2: facts + idioms on the lifted program (value-equal rewrites to plain DIR ops; the
+        // INVARIANT slice is left as it is).
+        let mut function = lifted.function;
+        let rw = crate::idiom::rewrite_function(&mut function);
+        let t2_rules: Vec<String> =
+            rw.log.iter().map(|(r, v)| format!("T2:{}@{}", crate::idiom::rule(*r).name, v.0)).collect();
         let ms_lift = t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
-        let c = crate::candidate::candidate_spliced(container, lifted.function, Some(larp_midir::Mode::Auto))
+        let c = crate::candidate::candidate_spliced(container, function, Some(larp_midir::Mode::Auto))
             .map_err(|e| format!("emit: {}", format!("{e:?}").chars().take(120).collect::<String>()))?;
         let ms_opt_emit = t.elapsed().as_secs_f64() * 1e3;
         if let Err(v) = &c.verified {
@@ -369,7 +375,7 @@ impl Pipeline for LiftEmit {
             shader: c.shader,
             reference_module: reference.reference_module,
             candidate_module: module,
-            rules: c.emit.rules.iter().map(|r| format!("{r:?}")).collect(),
+            rules: t2_rules.into_iter().chain(c.emit.rules.iter().map(|r| format!("{r:?}"))).collect(),
             regions: Vec::new(),
             ms_lift,
             ms_opt_emit,
