@@ -75,6 +75,7 @@ pub const NV_GUESS: HostModel = HostModel {
     f32_to_f16: Rounding::TowardZero,
     f32_tiny_before_rounding: false,
     fp_to_int_saturates: true,
+    saturate_zero_positive: false,
 };
 
 /// Every model the host-defined search tries.
@@ -88,7 +89,9 @@ pub fn models() -> Vec<HostModel> {
                     for zero_order in [ZeroOrder::Signed, ZeroOrder::First, ZeroOrder::Second] {
                         for f32_to_f16 in [Rounding::TowardZero, Rounding::NearestEven] {
                             for f32_tiny_before_rounding in [false, true] {
-                                v.push(HostModel { f32_denorm, f16_denorm, f64_denorm: f16_denorm, nan, fmad_fused, zero_order, f32_to_f16, f32_tiny_before_rounding, fp_to_int_saturates: true });
+                                for saturate_zero_positive in [false, true] {
+                                    v.push(HostModel { f32_denorm, f16_denorm, f64_denorm: f16_denorm, nan, fmad_fused, zero_order, f32_to_f16, f32_tiny_before_rounding, fp_to_int_saturates: true, saturate_zero_positive });
+                                }
                             }
                         }
                     }
@@ -127,6 +130,9 @@ pub fn knobs(m: &HostModel) -> String {
     }
     if m.f32_to_f16 != g.f32_to_f16 {
         v.push("f32→f16 to nearest");
+    }
+    if m.saturate_zero_positive != g.saturate_zero_positive {
+        v.push("Saturate(-0) = +0");
     }
     if m.f32_tiny_before_rounding != g.f32_tiny_before_rounding {
         v.push("f32 flush on tininess before rounding");
@@ -392,13 +398,16 @@ fn result_of(r: &[u32]) -> Option<(u64, u64)> {
     (r[11] == MARKER).then(|| (u64::from(r[8]) | u64::from(r[9]) << 32, u64::from(r[10])))
 }
 
+/// The reference's answer for a lane that stored no marker (it was off in EXEC at the stores).
+pub const NO_RESULT: (Option<u64>, Option<u64>) = (Some(u64::MAX), Some(u64::MAX));
+
 /// rdna2-sem's whole-wave interpreter over the same program and records.
 fn wave_reference(code: &[u32], op: &Op, form: Form, cases: &[Vec<u64>], rng_hi: u64) -> Result<Vec<(Option<u64>, Option<u64>)>, String> {
     let data = records(op, cases, rng_hi);
     let mut rec: Vec<[u32; RECORD_DWORDS]> = data.chunks(RECORD_DWORDS).map(|c| c.try_into().expect("record")).collect();
     let shape = |r: &[u32]| match result_of(r) {
         Some((d, sd)) => (op.dst.map(|t| d & wmask(t.width())), op.sd.then_some(sd & 1)),
-        None => (None, None),
+        None => NO_RESULT,
     };
     if form.salu {
         let mut out = Vec::new();
@@ -568,6 +577,7 @@ pub fn check_with(op: &Op, form: Form, cases: &[Vec<u64>], keep_examples: usize,
         for (lane, g) in got.iter().enumerate().take(real) {
             rep.cases += 1;
             match g {
+                None if want[lane] == NO_RESULT => *rep.counts.entry(Class::Match).or_default() += 1,
                 None => {
                     *rep.counts.entry(Class::Unexplained).or_default() += 1;
                     if rep.examples.len() < keep_examples {
