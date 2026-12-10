@@ -875,7 +875,8 @@ mod resolved_check {
 /// between binds is never read.
 #[derive(Default)]
 struct Scratch {
-    /// A stage's user-data dwords ([`State::bind`]).
+    /// A stage's user-data dwords past the 64 a bind keeps on its stack
+    /// ([`State::bind`]).
     values: Vec<u32>,
     /// The tables' user-data dwords of a stage that reads its tables
     /// through lists, by root parameter ([`State::table_lists`]).
@@ -4817,15 +4818,23 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
-                let mut values = std::mem::take(&mut self.scratch.values);
-                values.clear();
-                values.resize(dwords as usize, 0);
                 let user = &t.host.user_data;
                 let ops = (plan.user_of == (user.as_ptr() as usize, user.len())).then_some(plan.user.as_slice());
-                self.fill_user(compute, user, ops, &made, memory.as_ref(), &mut values);
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe { self.sent.constants(list, compute, param, &values) };
-                self.scratch.values = values;
+                // On the stack: a root signature holds 64 dwords at most.
+                let mut stack = [0u32; 64];
+                if let Some(values) = stack.get_mut(..dwords as usize) {
+                    self.fill_user(compute, user, ops, &made, memory.as_ref(), values);
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe { self.sent.constants(list, compute, param, values) };
+                } else {
+                    let mut values = std::mem::take(&mut self.scratch.values);
+                    values.clear();
+                    values.resize(dwords as usize, 0);
+                    self.fill_user(compute, user, ops, &made, memory.as_ref(), &mut values);
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe { self.sent.constants(list, compute, param, &values) };
+                    self.scratch.values = values;
+                }
             }
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
