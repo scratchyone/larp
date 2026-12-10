@@ -9,10 +9,14 @@
 
 pub mod bv;
 pub mod fp;
+pub mod mem;
+pub mod memext;
 pub mod mode;
 pub mod ops;
 pub mod prove;
 pub mod smt;
 pub mod uf;
+pub mod valu;
+pub mod wave;
 
 pub use bv::{Bv, C, S};
