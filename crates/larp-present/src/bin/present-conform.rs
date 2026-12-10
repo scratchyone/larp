@@ -77,21 +77,18 @@ fn run(backend: &str, dir: &Path, filter: Option<&str>) -> i32 {
 
 fn compare(a: &Path, b: &Path) -> i32 {
     let mut bad = 0;
-    for case in cases() {
-        let read = |d: &Path| std::fs::read(d.join(format!("{}.raw", case.name)));
+    for (name, out) in conform::outputs() {
+        let read = |d: &Path| std::fs::read(d.join(format!("{name}.raw")));
         match (read(a), read(b)) {
-            (Ok(x), Ok(y)) if x == y => println!("{:<28} identical", case.name),
+            (Ok(x), Ok(y)) if x == y => println!("{name:<28} identical"),
             (Ok(x), Ok(y)) => {
                 bad += 1;
-                let d = diff(case.out, &x, &y);
-                println!(
-                    "{:<28} DIFFER {}/{} texels, max channel delta {}",
-                    case.name, d.texels_differing, d.texels, d.max_code_delta
-                );
+                let d = diff(out, &x, &y);
+                println!("{name:<28} DIFFER {}/{} texels, max channel delta {}", d.texels_differing, d.texels, d.max_code_delta);
             }
             _ => {
                 bad += 1;
-                println!("{:<28} MISSING", case.name);
+                println!("{name:<28} MISSING");
             }
         }
     }

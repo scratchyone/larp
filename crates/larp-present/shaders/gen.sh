@@ -1,32 +1,42 @@
 #!/bin/sh
-# Regenerates the plane composite's binaries beside this script from the HLSL
-# in crates/larp-gpu/src/planes.rs (the one source):
-#   planes_{vs,ps}.dxbc   Microsoft d3dcompiler_47 D3DCompile, flags 0, as
-#                         larp-gpu's host::compile does at run time
-#   planes_{vs,ps}.spv    vkd3d-shader translation of that DXBC on larp-rhi's
-#                         Vulkan layout (dxbc2spv.c)
-#   planes_ps_muladd.spv  the same with Fma split into FMul + FAdd (unfma.py)
-#   planes.source.blake3  hash of the HLSL, checked by a unit test
+# Regenerates larp's own pass shaders beside this script from the HLSL in
+# larp-gpu (the one source), per row of PASSES below:
+#   <name>.dxbc          Microsoft d3dcompiler_47 D3DCompile, flags 0, exactly
+#                        as larp-gpu's host::compile does at run time
+#   <name>.spv           vkd3d-shader translation of that DXBC on larp-rhi's
+#                        bindless Vulkan layout (dxbc2spv.c; register k = slot k)
+#   planes_ps_muladd.spv the composite's pixel stage with Fma split (unfma.py)
+#   sources.blake3       hash of each HLSL text, checked by a unit test
 # Needs: wine, FXCRUN (fxcrun.exe, a D3DCompile driver), D3DCOMPILER (Microsoft's
 # d3dcompiler_47.dll), DXBC2SPV (dxbc2spv built against vkd3d-shader >= 1.20),
-# spirv-val, b3sum or python3 with blake3.
+# spirv-val, python3 with blake3.
 set -e
 cd "$(dirname "$0")"
 : "${FXCRUN:?fxcrun.exe}" "${D3DCOMPILER:?d3dcompiler_47.dll}" "${DXBC2SPV:?dxbc2spv}"
-tmp=$(mktemp -d)
-python3 - "$tmp/planes.hlsl" <<'EOF'
-import re, sys
-s = open("../../larp-gpu/src/planes.rs").read()
-open(sys.argv[1], "w", newline="").write(re.search(r'const SOURCE: &str = r#"(.*?)"#;', s, re.S).group(1))
-EOF
 export WINEDEBUG=-all
-wine "$FXCRUN" "$D3DCOMPILER" "$tmp/planes.hlsl" corner vs_5_1 planes_vs.dxbc 2>/dev/null
-wine "$FXCRUN" "$D3DCOMPILER" "$tmp/planes.hlsl" texel ps_5_1 planes_ps.dxbc 2>/dev/null
-"$DXBC2SPV" planes_vs.dxbc planes_vs.spv
-"$DXBC2SPV" planes_ps.dxbc planes_ps.spv
+tmp=$(mktemp -d)
+# name            file         const          entry   target srvs uavs samplers push-bytes
+PASSES="
+planes_vs         planes.rs    SOURCE         corner  vs_5_1 0    0    0        96
+planes_ps         planes.rs    SOURCE         texel   ps_5_1 2    0    1        96
+uicolour_cs       uicolour.rs  SOURCE         main    cs_5_1 3    1    0        16
+"
+: > sources.blake3
+echo "$PASSES" | while read -r name file const entry target srvs uavs samplers push; do
+  [ -n "$name" ] || continue
+  python3 - "../../larp-gpu/src/$file" "$const" "$tmp/$name.hlsl" <<'EOF'
+import re, sys
+s = open(sys.argv[1]).read()
+m = re.search(r'const ' + sys.argv[2] + r': &str = r(#*)"(.*?)"\1;', s, re.S)
+open(sys.argv[3], "w", newline="").write(m.group(2))
+EOF
+  wine "$FXCRUN" "$D3DCOMPILER" "$tmp/$name.hlsl" "$entry" "$target" "$name.dxbc" 2>/dev/null
+  "$DXBC2SPV" "$name.dxbc" "$name.spv" "$srvs" "$uavs" "$samplers" "$push"
+  spirv-val --target-env vulkan1.3 "$name.spv"
+  printf '%s %s %s\n' "$file" "$const" "$(python3 -c "import blake3,sys; print(blake3.blake3(open(sys.argv[1],'rb').read()).hexdigest())" "$tmp/$name.hlsl")" >> sources.blake3
+done
+sort -u sources.blake3 -o sources.blake3
 python3 unfma.py planes_ps.spv planes_ps_muladd.spv
-for f in planes_vs.spv planes_ps.spv planes_ps_muladd.spv; do spirv-val --target-env vulkan1.3 $f; done
-python3 -c "import blake3,sys; print(blake3.blake3(open(sys.argv[1],'rb').read()).hexdigest())" "$tmp/planes.hlsl" > planes.source.blake3 2>/dev/null \
-  || b3sum --no-names "$tmp/planes.hlsl" > planes.source.blake3
+spirv-val --target-env vulkan1.3 planes_ps_muladd.spv
 rm -rf "$tmp"
-sha256sum planes_*.dxbc planes_*.spv
+sha256sum ./*.dxbc ./*.spv
