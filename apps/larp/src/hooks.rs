@@ -2633,6 +2633,88 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
     }
 }
 
+/// What `LARP_TIME_STEP` asks for: the measured frame time as the title's
+/// step (`measured`, the default) or the title's own, floored at one frame
+/// of its frame-rate cap (`stock`).
+fn time_step_measured(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::word_in("LARP_TIME_STEP", value, &["measured", "stock"]) != Some("stock")
+}
+
+/// Steps the title's world by the measured frame time at any frame rate
+/// (`larp_game::hooks::TimeStep`): its timer's two floors read the timer's
+/// minimum step in place of one frame at the frame-rate cap, so a frame
+/// shorter than the cap's period (a frame clock catching up on a late tick,
+/// any cap above what the card holds, 40, 60 or uncapped) no longer steps
+/// the cap's whole period, and the world, its animations and its physics
+/// keep to real time and to their dialogue audio (larpcity/larp#1992). The
+/// title's 1/15 s cap on a step stays. `LARP_TIME_STEP=stock` keeps the
+/// title's step. Both loads, or neither: one alone leaves the camera and
+/// the world on different clocks. Call before the title runs.
+pub fn time_step(blake3_hex: &str, base: usize) {
+    if !time_step_measured(std::env::var_os("LARP_TIME_STEP").as_deref()) {
+        tracing::info!("hook: time step: the title's own, at least one frame of its frame-rate cap (LARP_TIME_STEP=stock)");
+        return;
+    }
+    let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.time_step) else {
+        tracing::warn!("hook: none for this build (time step): the title steps at least one frame of its cap");
+        return;
+    };
+    let Some(patches) = t.patches() else {
+        tracing::warn!("hook: time step: a floor load cannot be encoded; the title's step is kept");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; a 4-byte read of its .data, before any title code runs.
+    let min_step = unsafe { std::ptr::read_unaligned((base + t.min_step) as *const [u8; 4]) };
+    if min_step != t.min_step_stock() {
+        tracing::warn!(
+            "hook: time step: the timer's minimum step at title+{:#x} is not the file's 1/30 s; the title's step is kept",
+            t.min_step
+        );
+        return;
+    }
+    let mut done: Vec<(usize, [u8; 8], [u8; 8])> = Vec::with_capacity(patches.len());
+    for (rva, stock, new) in patches {
+        // SAFETY: as above; each write checks the load's exact stock bytes
+        // and replaces one whole instruction with one of the same length.
+        match unsafe { larp_loader::patch(base + rva, &stock, &new) } {
+            Ok(()) => done.push((rva, stock, new)),
+            Err(e) => {
+                for (rva, stock, new) in done.into_iter().rev() {
+                    // SAFETY: puts back the bytes written just above.
+                    if let Err(e) = unsafe { larp_loader::patch(base + rva, &new, &stock) } {
+                        panic!("time step: the floor load at title+{rva:#x} could not be put back: {e}");
+                    }
+                }
+                tracing::warn!("hook: time step: the floor load at title+{rva:#x} not patched: {e}; the title's step is kept");
+                return;
+            }
+        }
+    }
+    tracing::info!(
+        "hook: time step: the measured frame time from 1/3000 s to 1/15 s, real time at any frame rate from 15 up \
+         (LARP_TIME_STEP=stock: the title's, at least one frame of its cap)"
+    );
+}
+
+#[cfg(test)]
+mod time_step_tests {
+    use super::time_step_measured;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_measured_step_is_the_default_and_stock_keeps_the_titles() {
+        assert!(time_step_measured(None));
+        assert!(time_step_measured(Some(OsStr::new(""))));
+        assert!(time_step_measured(Some(OsStr::new("measured"))));
+        assert!(time_step_measured(Some(OsStr::new("Measured "))));
+        assert!(!time_step_measured(Some(OsStr::new("stock"))));
+        assert!(!time_step_measured(Some(OsStr::new("STOCK"))));
+        // Anything else: a warning, and the default.
+        assert!(time_step_measured(Some(OsStr::new("fast"))));
+    }
+}
+
 #[cfg(test)]
 mod lod_scale_tests {
     use super::RETAIL_BUILD;
