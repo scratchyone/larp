@@ -129,6 +129,10 @@ pub(crate) const PASSES: &[PassInfo] = &[
     module("barrier-fences", opt::BARRIER_FENCES),
     // Float facts of depth compares and signed-zero max fixups.
     module("finite-src", opt::FINITE_SRC),
+    // Lane conditions written for the lanes that reach them.
+    lowering("lane-reach", opt::LANE_REACH),
+    // Guarded runs of selects as branches.
+    opt_in("guard-regions", opt::GUARD_REGIONS, Stage::Module, "LARP_OPT_GUARD_REGIONS"),
 ];
 
 const fn same(a: &str, b: &str) -> bool {
@@ -197,6 +201,20 @@ const _: () = {
     assert!(
         module_bits == opt::MODULE,
         "opt::MODULE is the default module-stage entries"
+    );
+};
+const _: () = {
+    let mut module_bits = 0;
+    let mut i = 0;
+    while i < PASSES.len() {
+        if matches!(PASSES[i].stage, Stage::Module) && PASSES[i].opt_in.is_some() {
+            module_bits |= PASSES[i].bit;
+        }
+        i += 1;
+    }
+    assert!(
+        module_bits == opt::OPT_IN_MODULE,
+        "opt::OPT_IN_MODULE is the opt-in module-stage entries"
     );
 };
 // The bits `LARP_SHADER_OPT` has always given these two.

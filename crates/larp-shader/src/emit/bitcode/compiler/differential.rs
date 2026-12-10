@@ -65,7 +65,7 @@ impl Verdict {
 }
 
 /// The switches `spec` names (registry names: `"dead"`, `"cs-hot,wave-barriers"`).
-fn switches(spec: &str) -> u32 {
+fn switches(spec: &str) -> u64 {
     let (passes, unknown) = registry::apply(0, spec);
     assert!(
         unknown.is_empty(),

@@ -13,7 +13,7 @@
 
 use super::super::Module;
 use super::super::opt::{
-    BARRIER_FENCES, CS_HOT, DEAD, GUARDED_FUSE, HOIST, MESH_PSO_OPT, MODULE, MS_PS_HOT, MS_PS_REMAT,
+    BARRIER_FENCES, CS_HOT, DEAD, GUARDED_FUSE, GUARD_REGIONS, HOIST, MESH_PSO_OPT, MODULE, MS_PS_HOT, MS_PS_REMAT,
     WAVE_BARRIERS,
 };
 use super::analysis::{AnalysisCache, Preserved, Stats};
@@ -56,8 +56,8 @@ pub(crate) struct Step {
     /// The switches it answers to (it runs when [`Step::enabled`] says so).
     pub switches: u64,
     /// Whether the step runs for this module under these switches.
-    pub enabled: fn(&Module, u32) -> bool,
-    pub run: fn(&mut Module, &mut AnalysisCache, u32) -> Outcome,
+    pub enabled: fn(&Module, u64) -> bool,
+    pub run: fn(&mut Module, &mut AnalysisCache, u64) -> Outcome,
 }
 
 /// Every module pass before the barrier clean-up, as the clean-up ran
@@ -71,7 +71,7 @@ fn front(m: &mut Module, _: &mut AnalysisCache, passes: u64) -> Outcome {
 
 /// [`BARRIER_FENCES`]: group barriers keep their UAV fence only where it
 /// orders a UAV access before them against one after them.
-fn barrier_fences(m: &mut Module, _: &mut AnalysisCache, _: u32) -> Outcome {
+fn barrier_fences(m: &mut Module, _: &mut AnalysisCache, _: u64) -> Outcome {
     Outcome {
         changed: m.narrow_barrier_fences(),
         kept: Preserved::Nothing,
@@ -93,7 +93,7 @@ fn wave_barriers(m: &mut Module, cache: &mut AnalysisCache, passes: u64) -> Outc
 
 /// [`DEAD`]: what nothing with an effect reads leaves the module, and
 /// unreached blocks are emptied; the blocks' edges stay.
-fn dead(m: &mut Module, cache: &mut AnalysisCache, _: u32) -> Outcome {
+fn dead(m: &mut Module, cache: &mut AnalysisCache, _: u64) -> Outcome {
     let cfg = cache.cfg(m);
     m.drop_dead_in(&cfg.reached);
     // Which instructions are left is not tracked: report a change.
@@ -109,7 +109,7 @@ fn mesh_pso_tail(m: &mut Module, _: &mut AnalysisCache, passes: u64) -> Outcome 
 
 /// [`CS_HOT`] without [`MESH_PSO_OPT`]: pure values only one side of a
 /// branch reads move into that side.
-fn cs_sink(m: &mut Module, cache: &mut AnalysisCache, _: u32) -> Outcome {
+fn cs_sink(m: &mut Module, cache: &mut AnalysisCache, _: u64) -> Outcome {
     if m.blocks.len() < 2 {
         return Outcome::kept_cfg(false);
     }
@@ -121,9 +121,18 @@ fn cs_sink(m: &mut Module, cache: &mut AnalysisCache, _: u32) -> Outcome {
 
 /// [`MS_PS_REMAT`]: cheap values made again at their uses in mesh and
 /// pixel programs.
-fn remat(m: &mut Module, _: &mut AnalysisCache, _: u32) -> Outcome {
+fn remat(m: &mut Module, _: &mut AnalysisCache, _: u64) -> Outcome {
     m.remat_and_drop_dead();
     Outcome::LEGACY
+}
+
+/// [`GUARD_REGIONS`] (opt-in): a block's guarded run of selects as a
+/// branch and a join. Adds blocks.
+fn guard_regions(m: &mut Module, _: &mut AnalysisCache, _: u64) -> Outcome {
+    Outcome {
+        changed: m.guard_regions(),
+        kept: Preserved::Nothing,
+    }
 }
 
 /// The clean-up, in order.
@@ -169,6 +178,12 @@ pub(crate) const STANDARD: &[Step] = &[
         switches: MS_PS_REMAT,
         enabled: |m, p| m.is_mesh_or_pixel && p & MS_PS_REMAT != 0,
         run: remat,
+    },
+    Step {
+        name: "guard-regions",
+        switches: GUARD_REGIONS,
+        enabled: |_, p| p & GUARD_REGIONS != 0,
+        run: guard_regions,
     },
 ];
 

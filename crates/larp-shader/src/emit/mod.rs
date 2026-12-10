@@ -98,6 +98,8 @@
 
 mod alike;
 mod bitcode;
+#[cfg(test)]
+mod lane_reach_tests;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
@@ -245,6 +247,19 @@ pub fn loop_report() -> bool {
 ///   1073741824 sound float facts for 512 beyond arithmetic (a `sampleCmp*`
 ///   result is in [0, 1] and never NaN; `max(x, +0.0)` with its signed-zero
 ///   fixup reads NaN, -0.0 and +0.0 alike).
+///   4294967296 (bit 32) lane conditions (branches, guards, mask joins)
+///   written for the lanes that reach them: a branch on EXEC where every lane
+///   has it is a branch on its compare alone.
+///
+/// Opt-in passes, off by default and outside `ALL`: each is on with its
+/// switch (`1`, `on` or `true`), or when `LARP_SHADER_OPT` or
+/// `LARP_SHADER_PASSES` names it.
+///   268435456 (bit 28, `LARP_OPT_ROOT_CBV`) tables' constants read through
+///   root constant buffer views.
+///   8589934592 (bit 33, `LARP_OPT_GUARD_REGIONS`) a block's selects on one
+///   lane condition, with the work only they read, as a branch that only the
+///   lanes where it holds take and a join (the `if` a console compiler left
+///   out).
 ///
 /// `LARP_SHADER_PASSES` then edits that set by name (`+name`, `-name`,
 /// `all`, `module`, `none`; the names are `bitcode::compiler::registry`'s:
@@ -255,11 +270,33 @@ pub fn loop_report() -> bool {
 /// does).
 pub fn shader_opt() -> u64 {
     static PASSES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| {
-        let bits = parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref())
-            | bitcode::compiler::registry::opt_ins(|name| std::env::var(name).ok());
-        apply_shader_passes(bits, std::env::var("LARP_SHADER_PASSES").ok().as_deref())
+    SHADER_OPT.get().unwrap_or_else(|| {
+        *PASSES.get_or_init(|| {
+            let bits = parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref())
+                | bitcode::compiler::registry::opt_ins(|name| std::env::var(name).ok());
+            apply_shader_passes(bits, std::env::var("LARP_SHADER_PASSES").ok().as_deref())
+        })
     })
+}
+
+thread_local! {
+    /// [`with_shader_opt`]'s passes, over `LARP_SHADER_OPT`'s.
+    static SHADER_OPT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`shader_opt`] giving `passes` on this thread, for comparing translations
+/// with and without a pass in one process.
+pub fn with_shader_opt<T>(passes: u64, f: impl FnOnce() -> T) -> T {
+    let was = SHADER_OPT.replace(Some(passes & bitcode::opt::KNOWN));
+    let r = f();
+    SHADER_OPT.set(was);
+    r
+}
+
+/// Whether lane conditions are written for the lanes that reach them
+/// ([`bitcode::opt::LANE_REACH`]).
+pub(crate) fn lane_reach() -> bool {
+    shader_opt() & bitcode::opt::LANE_REACH != 0
 }
 
 /// `bits` edited by `LARP_SHADER_PASSES`'s value.

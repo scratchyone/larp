@@ -910,7 +910,9 @@ impl Shader {
     }
 
     pub fn finish(self) -> Vec<u8> {
-        self.finish_with_passes(super::shader_opt() & super::bitcode::opt::MODULE)
+        self.finish_with_passes(
+            super::shader_opt() & (super::bitcode::opt::MODULE | super::bitcode::opt::OPT_IN_MODULE),
+        )
     }
 
     /// What the clean-up reads of the program ([`Self::finish`]).
@@ -1289,6 +1291,8 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
+        #[cfg(test)]
+        super::lane_reach_tests::note_runs(&self.m);
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());

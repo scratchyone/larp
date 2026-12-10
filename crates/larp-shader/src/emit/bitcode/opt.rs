@@ -86,6 +86,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
+mod guard_regions;
 mod guarded_facts;
 mod mesh_counts;
 mod mesh_pso;
@@ -244,6 +245,19 @@ pub const BARRIER_FENCES: u64 = 536_870_912;
 /// `max(x, +0.0)` with its signed-zero fixup maps NaN, `-0.0` and `+0.0` in
 /// `x` to `+0.0`.
 pub const FINITE_SRC: u64 = 1_073_741_824;
+/// Not a pass over the module: the structurisation (`structure.rs`) writes each lane
+/// condition (a branch's, an instruction's guard, what a mask join brings on an edge) as a
+/// function equal to it wherever the block's path condition holds, which every lane that
+/// gets there has, instead of one that only drops the atoms the path condition decides
+/// (`Bools::within`). A branch on EXEC under a block whose lanes all have EXEC set is then
+/// a branch on the compare alone, with no chain of selects for the path that led there.
+pub const LANE_REACH: u64 = 1 << 32;
+/// A block's selects on one condition, with the pure work only they read (on the side the
+/// condition picks), as a branch only the lanes where the condition holds take, and a join
+/// whose phis stand for the selects ([`Module::guard_regions`], `opt/guard_regions.rs`).
+/// Opt-in, not in [`ALL`]: on with `LARP_OPT_GUARD_REGIONS=1` (`emit::shader_opt`), until a
+/// GPU measurement says whether the branches cost less than the selects did.
+pub const GUARD_REGIONS: u64 = 1 << 33;
 /// The passes over the module.
 pub const MODULE: u64 = DEAD
     | FOLD
@@ -272,10 +286,12 @@ pub const MODULE: u64 = DEAD
     | BARRIER_FENCES
     | FINITE_SRC;
 /// Every pass on by default.
-pub const ALL: u64 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
+pub const ALL: u64 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT | LANE_REACH;
 /// The opt-in passes: off by default, each on with its `LARP_OPT_*` switch
 /// (`compiler::registry`), `LARP_SHADER_PASSES` or `LARP_SHADER_OPT`.
-pub const OPT_IN: u64 = ROOT_CBV;
+pub const OPT_IN: u64 = ROOT_CBV | GUARD_REGIONS;
+/// The opt-in passes over the module ([`Module::optimise`] runs them with [`MODULE`]).
+pub const OPT_IN_MODULE: u64 = GUARD_REGIONS;
 /// Every pass `LARP_SHADER_OPT` can name.
 pub const KNOWN: u64 = ALL | OPT_IN;
 

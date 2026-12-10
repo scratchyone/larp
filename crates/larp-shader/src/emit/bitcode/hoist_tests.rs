@@ -472,12 +472,12 @@ fn translations_compute_the_same() {
         .unwrap_or(8);
     let only = std::env::var("LARP_LL_ONLY").ok();
     // the passes of the module compared with the original (`LARP_LL_PASSES`, default MODULE)
-    let passes: u32 = std::env::var("LARP_LL_PASSES")
+    let passes: u64 = std::env::var("LARP_LL_PASSES")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(MODULE);
     // the passes the base leaves out (`LARP_LL_BASE_OFF`, default HOIST)
-    let base_off: u32 = std::env::var("LARP_LL_BASE_OFF")
+    let base_off: u64 = std::env::var("LARP_LL_BASE_OFF")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(HOIST);
