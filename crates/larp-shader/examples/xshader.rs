@@ -60,8 +60,13 @@ fn program_of(c: &Container) -> Option<NativeProgram> {
         .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))
 }
 
+/// Wave-level state of a value. For lane masks (EXEC and compare results): `Full` is
+/// every lane the wave launched with; `MaskU` all of them or none, by a wave-uniform
+/// condition; `Var` per lane. For data: `Uni` same in every lane, `Var` per lane (`Full`
+/// counts as uniform data).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum U {
+    Full,
     Uni,
     MaskU,
     Var,
@@ -125,7 +130,10 @@ enum Def {
 struct Ana<'a> {
     p: &'a Program,
     defs: HashMap<Value, Def>,
-    entry_exec: HashSet<Value>,
+    u: HashMap<Value, U>,
+    /// DCE only: ignore every read of a written VGPR's old value (an upper bound on what
+    /// is dead; the default keeps them unless EXEC is full).
+    ignore_old: bool,
 }
 
 impl<'a> Ana<'a> {
@@ -144,51 +152,55 @@ impl<'a> Ana<'a> {
                 }
             }
         }
-        let entry_exec = p.inputs.iter().filter(|(r, _)| is_exec(*r)).map(|&(_, v)| v).collect();
-        Ana { p, defs, entry_exec }
+        let mut u = HashMap::new();
+        for &(r, v) in &p.inputs {
+            u.insert(v, if is_exec(r) { U::Full } else if matches!(r, Reg::V(_)) { U::Var } else { U::Uni });
+        }
+        Ana { p, defs, u, ignore_old: false }
+    }
+
+    fn get(&self, v: &Value) -> U {
+        *self.u.get(v).unwrap_or(&U::Full)
     }
 
     fn full_exec(&self, i: &ir::Inst) -> bool {
-        i.reads.iter().filter(|(r, _)| is_exec(*r)).all(|(_, v)| self.entry_exec.contains(v))
+        i.reads.iter().filter(|(r, _)| is_exec(*r)).all(|(_, v)| self.get(v) == U::Full)
     }
 
     /// Reads that matter for dataflow: under full EXEC, a VGPR write's read of its old value
     /// does not (every lane is written).
     fn data_reads<'b>(&self, i: &'b ir::Inst) -> impl Iterator<Item = &'b (Reg, Value)> + 'b {
-        let full = self.full_exec(i);
+        let full = self.ignore_old || self.full_exec(i);
         let writes: Vec<Reg> = i.writes.iter().map(|w| w.0).collect();
         i.reads.iter().filter(move |(r, _)| !(full && matches!(r, Reg::V(_)) && writes.contains(r)))
     }
 
-    fn uniformity(&self, nonconst_sgprs: &HashSet<Value>) -> (HashMap<Value, U>, HashMap<Value, bool>) {
-        let mut u: HashMap<Value, U> = HashMap::new();
+    fn uniformity(&mut self, nonconst_sgprs: &HashSet<Value>) -> HashMap<Value, bool> {
         let mut cd: HashMap<Value, bool> = HashMap::new();
         for &(r, v) in &self.p.inputs {
-            let (uu, c) = match r {
-                Reg::V(_) => (U::Var, false),
-                Reg::S(c) if c == EXEC || c == EXEC + 1 => (U::MaskU, true),
-                _ => (U::Uni, !nonconst_sgprs.contains(&v)),
+            let c = match r {
+                Reg::V(_) => false,
+                _ => !nonconst_sgprs.contains(&v),
             };
-            u.insert(v, uu);
             cd.insert(v, c);
         }
-        let get = |u: &HashMap<Value, U>, v: &Value| *u.get(v).unwrap_or(&U::Uni);
         let getc = |cd: &HashMap<Value, bool>, v: &Value| *cd.get(v).unwrap_or(&true);
+        let p = self.p;
         for _round in 0..64 {
             let mut changed = false;
-            for bl in &self.p.blocks {
+            for bl in &p.blocks {
                 for ph in &bl.phis {
-                    let mut m = U::Uni;
+                    let mut m = U::Full;
                     let mut c = true;
                     for a in &ph.args {
-                        m = m.max(get(&u, a));
+                        m = m.max(self.get(a));
                         c &= getc(&cd, a);
                     }
-                    if matches!(ph.reg, Reg::V(_)) && m == U::MaskU {
+                    if matches!(ph.reg, Reg::V(_)) && m < U::Var {
                         m = U::Uni;
                     }
-                    if get(&u, &ph.value) < m {
-                        u.insert(ph.value, m);
+                    if self.get(&ph.value) < m {
+                        self.u.insert(ph.value, m);
                         changed = true;
                     }
                     if getc(&cd, &ph.value) && !c {
@@ -204,22 +216,41 @@ impl<'a> Ana<'a> {
                     let n = i.name();
                     let valu = matches!(enc, Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p | Encoding::Vintrp);
                     let salu = matches!(enc, Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopk | Encoding::Sopc);
-                    let mut worst = U::Uni;
+                    let reads: Vec<(Reg, Value)> = self.data_reads(i).copied().collect();
+                    let mut worst = U::Full;
                     let mut c = true;
-                    for (_, v) in self.data_reads(i) {
-                        worst = worst.max(get(&u, v));
+                    for (_, v) in &reads {
+                        worst = worst.max(self.get(v));
                         c &= getc(&cd, v);
                     }
+                    let exec_in = reads.iter().filter(|r| is_exec(r.0)).map(|r| self.get(&r.1)).max().unwrap_or(U::Full);
+                    let others = reads.iter().filter(|r| !is_exec(r.0) && r.0 != Reg::Scc).map(|r| self.get(&r.1)).max().unwrap_or(U::Uni);
                     let src = lane_source(i);
                     let mem = matches!(enc, Encoding::Mubuf | Encoding::Mtbuf | Encoding::Mimg | Encoding::Flat | Encoding::Global | Encoding::Scratch | Encoding::Ds);
                     if src || mem {
                         c = false;
                     }
+                    let writes_exec = i.writes.iter().any(|w| is_exec(w.0));
                     for &(r, v) in &i.writes {
                         let nu = match r {
                             Reg::Scc => U::Uni,
                             Reg::S(_) if salu => {
-                                if mask_salu(n) || n.contains("saveexec") { worst } else { U::Uni }
+                                if n.contains("saveexec") {
+                                    if is_exec(r) {
+                                        if others == U::Full && exec_in == U::Full { U::Full } else { exec_in.max(others).max(U::MaskU) }
+                                    } else {
+                                        exec_in
+                                    }
+                                } else if writes_exec && n.starts_with("s_or_") && reads.iter().any(|x| is_exec(x.0)) {
+                                    // Restoring a saved mask: the current EXEC is a subset of it.
+                                    others.max(U::Full)
+                                } else if n.starts_with("s_mov_") || n.starts_with("s_wqm_") || n.starts_with("s_or_") || n.starts_with("s_cselect_") || n.starts_with("s_cmov_") {
+                                    if reads.is_empty() { U::Uni } else { worst }
+                                } else if mask_salu(n) {
+                                    if worst == U::Full && n.starts_with("s_and_") { U::Full } else { worst.max(U::Uni) }
+                                } else {
+                                    U::Uni
+                                }
                             }
                             Reg::S(_) if valu => {
                                 if n.starts_with("v_readlane") || n.starts_with("v_readfirstlane") {
@@ -235,8 +266,8 @@ impl<'a> Ana<'a> {
                                 if src || worst == U::Var { U::Var } else { U::Uni }
                             }
                         };
-                        if get(&u, &v) < nu {
-                            u.insert(v, nu);
+                        if self.get(&v) < nu {
+                            self.u.insert(v, nu);
                             changed = true;
                         }
                         if getc(&cd, &v) && !c {
@@ -250,7 +281,7 @@ impl<'a> Ana<'a> {
                 break;
             }
         }
-        (u, cd)
+        cd
     }
 
     /// Instructions live from the roots (`dead_exports`: export sites whose channels
@@ -410,6 +441,7 @@ struct Row {
     spec_guarded: usize,
     spec_keys: usize,
     live_all: usize,
+    live_all_hi: usize,
     exports_param_channels: usize,
     dup_exact_of: Option<usize>,
     win_shared: usize,
@@ -419,6 +451,7 @@ struct Row {
     depth_only_pairs: usize,
     dead_channels_union: usize,
     dead_ins_union: usize,
+    dead_ins_union_hi: usize,
     dead_ins_pairs_sum: usize,
 }
 
@@ -477,7 +510,7 @@ fn analyse(i: usize, c: &[u8]) -> (Row, Option<Vec<u64>>, Option<Vec<u64>>) {
     let p = &pr.p;
     row.stage = stage_name(pr.native.stage);
     row.wave64 = p.wave64;
-    let ana = Ana::new(p);
+    let mut ana = Ana::new(p);
     let sysvals: HashSet<Value> = pr
         .io
         .inputs
@@ -485,8 +518,9 @@ fn analyse(i: usize, c: &[u8]) -> (Row, Option<Vec<u64>>, Option<Vec<u64>>) {
         .filter(|(_, inp)| matches!(inp, io::Input::GroupId(_) | io::Input::GroupInfo | io::Input::MergedWaveInfo | io::Input::MeshGroup))
         .map(|(v, _)| *v)
         .collect();
-    let (u, cd) = ana.uniformity(&sysvals);
-    let get = |v: &Value| *u.get(v).unwrap_or(&U::Uni);
+    let cd = ana.uniformity(&sysvals);
+    let ana = ana;
+    let get = |v: &Value| ana.get(v);
     let getc = |v: &Value| *cd.get(v).unwrap_or(&true);
 
     let mut ins_hash = Vec::new();
@@ -505,7 +539,7 @@ fn analyse(i: usize, c: &[u8]) -> (Row, Option<Vec<u64>>, Option<Vec<u64>>) {
             let writes_v = ins.writes.iter().any(|w| matches!(w.0, Reg::V(_)));
             if valu && writes_v {
                 row.valu += 1;
-                if ins.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).all(|w| get(&w.1) == U::Uni) {
+                if ins.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).all(|w| get(&w.1) <= U::Uni) {
                     row.valu_uniform += 1;
                     if !ins.name().starts_with("v_mov") {
                         row.valu_uniform_arith += 1;
@@ -587,7 +621,7 @@ fn analyse(i: usize, c: &[u8]) -> (Row, Option<Vec<u64>>, Option<Vec<u64>>) {
             }
         }
         row.loops += 1;
-        let mut worst = U::Uni;
+        let mut worst = U::Full;
         let mut scalar = true;
         for &b in &body {
             if succs(p, b).iter().any(|s| !body.contains(s)) {
@@ -688,8 +722,10 @@ fn analyse(i: usize, c: &[u8]) -> (Row, Option<Vec<u64>>, Option<Vec<u64>>) {
         row.spec_branches += 1;
         spec_keys.extend(cv.iter().copied());
         let stop = ipd[b];
-        let a = region(p, taken, stop);
-        let c = region(p, not_taken, stop);
+        let ra = region(p, taken, stop);
+        let rc = region(p, not_taken, stop);
+        let a: HashSet<usize> = ra.difference(&rc).copied().collect();
+        let c: HashSet<usize> = rc.difference(&ra).copied().collect();
         let (ia, ic) = (block_ins(&a), block_ins(&c));
         if ia <= ic {
             min_blocks.extend(a.iter().copied());
@@ -706,6 +742,9 @@ fn analyse(i: usize, c: &[u8]) -> (Row, Option<Vec<u64>>, Option<Vec<u64>>) {
     let exports: HashMap<(usize, usize), [Option<Value>; 4]> = param_exports(&pr).into_iter().map(|(s, _, v, _)| (s, v)).collect();
     row.exports_param_channels = exports.values().map(|v| v.iter().filter(|x| x.is_some()).count()).sum();
     row.live_all = ana.live(&HashMap::new(), &exports);
+    let mut hi = Ana::new(p);
+    hi.ignore_old = true;
+    row.live_all_hi = hi.live(&HashMap::new(), &exports);
     (row, Some(ins_hash), Some(op_hash))
 }
 
@@ -723,8 +762,10 @@ fn ps_reads(pr: &Prog) -> HashMap<(String, u32), u8> {
     out
 }
 
-fn dead_for(pr: &Prog, read: &HashMap<(String, u32), u8>) -> (usize, usize) {
-    let ana = Ana::new(&pr.p);
+fn dead_for(pr: &Prog, read: &HashMap<(String, u32), u8>, ignore_old: bool) -> (usize, usize) {
+    let mut ana = Ana::new(&pr.p);
+    ana.uniformity(&HashSet::new());
+    ana.ignore_old = ignore_old;
     let ex = param_exports(pr);
     let mut dead = HashMap::new();
     let mut vals = HashMap::new();
@@ -945,12 +986,13 @@ fn main() {
                         for (k, b) in rd {
                             *union.entry(k.clone()).or_default() |= b;
                         }
-                        let (_, live) = dead_for(&pr, rd);
+                        let (_, live) = dead_for(&pr, rd, false);
                         let mult = pss.iter().filter(|x| *x == ps).count();
                         sum += live * mult;
                     }
-                    let (dch, live_u) = dead_for(&pr, &union);
-                    Some((pss.len(), pss.iter().filter(|x| x.is_none()).count(), dch, live_u, sum))
+                    let (dch, live_u) = dead_for(&pr, &union, false);
+                    let (_, live_hi) = dead_for(&pr, &union, true);
+                    Some((pss.len(), pss.iter().filter(|x| x.is_none()).count(), dch, live_u, sum, live_hi))
                 })
                 .ok()
                 .flatten();
@@ -962,7 +1004,8 @@ fn main() {
     });
     let results = results.into_inner().unwrap();
     for (r, _, _) in rows.iter_mut() {
-        if let Some(&(pairs, depth, dch, live_u, sum)) = results.get(&r.i) {
+        if let Some(&(pairs, depth, dch, live_u, sum, live_hi)) = results.get(&r.i) {
+            r.dead_ins_union_hi = r.live_all_hi.saturating_sub(live_hi);
             r.pairs = pairs;
             r.depth_only_pairs = depth;
             r.dead_channels_union = dch;
@@ -973,16 +1016,16 @@ fn main() {
     eprintln!("interface {:.1} s ({} first stages paired)", t0.elapsed().as_secs_f64(), results.len());
 
     let mut f = std::fs::File::create(out.join("shaders.csv")).unwrap();
-    writeln!(f, "i,stage,wave64,ins,valu,valu_uniform,valu_uniform_arith,guarded_uniform,guarded_divergent,loops,loops_scalar_exit,loops_uniform_mask_exit,loops_divergent,loops_const_trip,ins_in_loops,ins_in_uniform_loops,cond_branches,spec_branches,spec_min,spec_max,spec_guarded,spec_keys,live_all,param_channels,dup_exact_of,win_shared,win_shared_opcode,in_pipelines,pairs,depth_only_pairs,dead_channels_union,dead_ins_union,dead_ins_pairs_sum,err").unwrap();
+    writeln!(f, "i,stage,wave64,ins,valu,valu_uniform,valu_uniform_arith,guarded_uniform,guarded_divergent,loops,loops_scalar_exit,loops_uniform_mask_exit,loops_divergent,loops_const_trip,ins_in_loops,ins_in_uniform_loops,cond_branches,spec_branches,spec_min,spec_max,spec_guarded,spec_keys,live_all,param_channels,dup_exact_of,win_shared,win_shared_opcode,in_pipelines,pairs,depth_only_pairs,dead_channels_union,dead_ins_union,dead_ins_pairs_sum,live_all_hi,dead_ins_union_hi,err").unwrap();
     for (r, _, _) in &rows {
         writeln!(
             f,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.i, r.stage, u8::from(r.wave64), r.ins, r.valu, r.valu_uniform, r.valu_uniform_arith, r.guarded_uniform, r.guarded_divergent,
             r.loops, r.loops_scalar_exit, r.loops_uniform_mask_exit, r.loops_divergent, r.loops_const_trip, r.ins_in_loops, r.ins_in_uniform_loops,
             r.cond_branches, r.spec_branches, r.spec_min, r.spec_max, r.spec_guarded, r.spec_keys, r.live_all, r.exports_param_channels,
             r.dup_exact_of.map_or(String::new(), |x| x.to_string()), r.win_shared, r.win_shared_opcode,
-            u8::from(paired_any.contains(&r.i)), r.pairs, r.depth_only_pairs, r.dead_channels_union, r.dead_ins_union, r.dead_ins_pairs_sum, r.err
+            u8::from(paired_any.contains(&r.i)), r.pairs, r.depth_only_pairs, r.dead_channels_union, r.dead_ins_union, r.dead_ins_pairs_sum, r.live_all_hi, r.dead_ins_union_hi, r.err
         )
         .unwrap();
     }
