@@ -40,7 +40,10 @@ fn main() {
     println!("|---|---|---|---|---|---|---|---|---|---|---|");
     let mut details = String::new();
     for op in &ops {
-        let forms = run::forms(op);
+        let mut forms = run::forms(op);
+        if reference == run::Reference::Wave {
+            forms.extend(run::mod_forms(op));
+        }
         if forms.is_empty() {
             println!("| {} | - | 0 | | | | | | | | {} |", op.name, run::body(op, run::Form { salu: false, e64: true, wave64: false, mods: Default::default() }).err().unwrap_or_default());
             continue;
