@@ -39,7 +39,9 @@ understood and reported (`ref`, then the classification).
 The instruction *forms* of the first two tables were chosen from forms a game's shader listings use; every operand
 word is synthetic (per the source), and no game data is recorded here.
 
-## AnyPS5 (`anyps5.tsv`)
+## AnyPS5 (`anyps5.tsv`, kept outside the crate)
+
+Because AnyPS5 is GPL-2.0-only, its table is not in this repository: `tests/hw.rs` reads `$RDNA2_SEM_HW_DATA/anyps5.tsv` when the variable is set and skips those rows otherwise. The description below documents that file.
 
 - Project: AnyPS5, a PS5 compatibility layer with an RDNA (gfx1013) → SPIR-V shader recompiler.
 - Repository: `https://github.com/boykopovar/AnyPS5` at `59176bb9c9b724da1e66a92259916b329080367f` (2026-12-10).
@@ -78,6 +80,16 @@ word is synthetic (per the source), and no game data is recorded here.
 | RcpHardware | #9305 (sweep from #7671) | gfx1031 | not stated; only the 256 measured 1.m rows (exponent 127) are recorded | 256 |
 | RcpDenormalResult | #22309 | gfx1036 (Ryzen 7 9700X iGPU) | 0x3C0 and 0x3F0 (same words) | 192 |
 | F32MadDenormalModes | #28446 | **gfx1010 (RX 5700 XT, RDNA1)** | denorm32 1 and 2, IEEE 0 and 1 (0x1D0, 0x3D0, 0x1E0, 0x3E0) | 864 |
+| Vop3IntegerClamp | #507 | gfx1035 | not stated | 512 |
+| Float16ResultModifiers | #323 | gfx1035 (Radeon 660M) | not stated | 512 |
+| PackedMinMaxShiftClamp | #19190 | gfx1031 (RX 6750 XT) | not stated | 672 |
+| F32OutputModifier (`Expected`, `ExpectedKept`, `ExpectedIeee`) | #567, #1851 | gfx1035 | 0x1C0, 0x1F0, 0x3C0 = 0x3F0 | 1,792 |
+| F32ArithmeticNan (`ExpectedNoIeee`, `ExpectedIeee`) | #2083 | gfx1035 | 0x1C0, 0x3C0 | 1,024 (minus dropped rows) |
+| F32FmaDenormalMode1 | #16440 | gfx1036 | 0x1D0 = 0x3D0 | 520 |
+| F32FmaDenormalMode2 | #12253 | gfx1036 | 0x1E0 = 0x3E0 | 512 |
+| SdwaCvtF32Ubyte | #10708 | gfx1036 (Ryzen 7 9800X3D iGPU) | 0x1C0 | 896 (the test's measured select table; results are f32 of byte N, 896 of 896 per the PR) |
+
+Rows of gfx10.1-only opcodes (`v_mad_legacy_f32`, `v_mac_f32`, `v_mad_f32`, `v_madak_f32`, `v_madmk_f32`, `v_mac_legacy_f32`, `v_mul_lo_i32`) measured on a gfx103x GPU are dropped: there the encoding runs a different instruction (VOP3 0x140 is `v_fma_legacy_f32`).
 
 `F32MadDenormalModes` is RDNA1: `v_mad_f32`, `v_mac_f32`, `v_madak_f32` and `v_madmk_f32` exist on gfx10.1
 (and on the Xbox Series GPU and gfx1013) but not on gfx103x, where VOP3 opcode 320 is `v_fma_legacy_f32` instead of

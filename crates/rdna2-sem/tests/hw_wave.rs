@@ -45,6 +45,26 @@ impl Ext<C> for Mem {
         f: &Fields,
     ) -> Option<Result<(), Unsupported>> {
         let name = inst.name()?;
+        // s_load_dword{,x2,x4,x8}: SDATA = memory at SBASE (64-bit) + offset + soffset.
+        if let Fields::Smem { data: Some(Operand::Scalar { code: dc, .. }), base: Operand::Scalar { code: bc, .. }, offset, soffset, .. } = f {
+            let n = match name {
+                "s_load_dword" => 1,
+                "s_load_dwordx2" => 2,
+                "s_load_dwordx4" => 4,
+                "s_load_dwordx8" => 8,
+                _ => return Some(Err(Unsupported(name.into()))),
+            };
+            let base = (w.su(*bc) as u64) | ((w.su(bc + 1) as u64 & 0xffff) << 32);
+            let so = match soffset {
+                Operand::Scalar { code, .. } if *code != 125 => w.su(*code) as u64,
+                _ => 0,
+            };
+            let a = (base + so).wrapping_add(*offset as i64 as u64) & !3;
+            for i in 0..n {
+                w.sgpr[*dc as usize + i] = C::u32(self.rd(a + 4 * i as u64));
+            }
+            return Some(Ok(()));
+        }
         let Fields::Buffer {
             data,
             addr,
@@ -118,11 +138,25 @@ fn hex(s: &str) -> Vec<u32> {
 
 #[test]
 fn anyps5_wave_vectors() {
+    run_file("anyps5_wave.txt");
+}
+
+/// More whole programs (tools/anyps5_programs.py): EXEC/VCC branches, s_getpc/s_setpc, relative indexing.
+#[test]
+fn anyps5_program_vectors() {
+    run_file("anyps5_programs.txt");
+}
+
+fn run_file(name: &str) {
     let Ok(dir) = std::env::var("RDNA2_SEM_HW_DATA") else {
         eprintln!("RDNA2_SEM_HW_DATA unset: skipped");
         return;
     };
-    let path = std::path::Path::new(&dir).join("anyps5_wave.txt");
+    let path = std::path::Path::new(&dir).join(name);
+    if !path.exists() {
+        eprintln!("{}: missing, skipped", path.display());
+        return;
+    }
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let mut total = (0usize, 0usize);
     let mut skipped = 0;
@@ -175,6 +209,9 @@ fn anyps5_wave_vectors() {
             w.set_v(0, l, C::u32(l)).unwrap();
         }
         let bytes: Vec<u8> = code.iter().flat_map(|x| x.to_le_bytes()).collect();
+        for (i, x) in code.iter().enumerate() {
+            mem.wr(0x4000 + 4 * i as u64, *x);
+        }
         w.pc = 0x4000;
         match wave::run_ext(&mut w, &bytes, 0x4000, 100_000, &mut mem) {
             Ok(_) => {}
