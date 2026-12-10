@@ -235,9 +235,51 @@ fn new_pool() -> Option<Pool> {
 /// tables): the overdraw by pass, and the pixels shaded by draws whose
 /// pixel program runs before the depth test. One query is open at a time on
 /// a list, from one mark to the next, so nothing nests. Off, nothing.
+/// `LARP_GPU_PROFILE_STATS_CAPTURES=N` keeps them to the boot's first `N`
+/// captures, so later captures time the frame without the queries.
+/// Decided once per capture, at its start ([`stats_latch`]).
 pub(crate) fn stats_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_GPU_PROFILE_STATS").is_some_and(|v| v != "0"))
+    STATS_NOW.load(Relaxed)
+}
+
+/// This capture takes statistics.
+static STATS_NOW: AtomicBool = AtomicBool::new(false);
+/// Captures that took statistics so far.
+static STATS_TAKEN: AtomicU32 = AtomicU32::new(0);
+
+/// How many captures take statistics: `None` off, else at most that many.
+fn stats_captures() -> Option<u32> {
+    static ON: OnceLock<Option<u32>> = OnceLock::new();
+    *ON.get_or_init(|| {
+        stats_captures_from(
+            std::env::var("LARP_GPU_PROFILE_STATS").ok().as_deref(),
+            std::env::var("LARP_GPU_PROFILE_STATS_CAPTURES").ok().as_deref(),
+        )
+    })
+}
+
+fn stats_captures_from(on: Option<&str>, captures: Option<&str>) -> Option<u32> {
+    on.filter(|v| *v != "0")?;
+    Some(captures.and_then(|n| n.trim().parse().ok()).unwrap_or(u32::MAX))
+}
+
+/// At a capture's start: whether it takes statistics.
+fn stats_latch() {
+    let take = stats_captures().is_some_and(|n| STATS_TAKEN.load(Relaxed) < n);
+    if take {
+        STATS_TAKEN.fetch_add(1, Relaxed);
+    }
+    STATS_NOW.store(take, Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+fn stats_captures_parse() {
+    assert_eq!(stats_captures_from(None, Some("3")), None);
+    assert_eq!(stats_captures_from(Some("0"), None), None);
+    assert_eq!(stats_captures_from(Some("1"), None), Some(u32::MAX));
+    assert_eq!(stats_captures_from(Some("1"), Some(" 3 ")), Some(3));
+    assert_eq!(stats_captures_from(Some("1"), Some("x")), Some(u32::MAX));
 }
 
 /// A stretch's pipeline statistics, D3D12's `PIPELINE_STATISTICS1` order
@@ -870,6 +912,7 @@ fn turn(frame: u64) {
             let now = crate::host::now_us();
             state.recorded_us = (now, now);
             state.taken = Some(export::Taken::start(state.trigger.take()));
+            stats_latch();
             ACTIVE.store(true, Relaxed);
             RECORDING.store(true, Relaxed);
         }
