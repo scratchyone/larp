@@ -6,7 +6,8 @@
 //! instruction (not lane masks or lane reads) is replaced by `s_nop`s of the
 //! same length, so offsets and branches stay put, and the replacement is
 //! kept when the verdict is unchanged. Prints what remains (all scalar code
-//! is kept): a small repro. Synthetic code only.
+//! is kept): a small repro. Synthetic code only. FUZZ_REDUCE_OUT=<file>
+//! writes the reduced program as a console container.
 use larp_shader::gfx10;
 use larp_shader_fuzz::check::translate_container;
 use larp_shader_fuzz::profile::Profile;
@@ -80,7 +81,13 @@ fn main() {
     for i in left {
         println!("{:5x}: {}", i.offset, i.text(p.wave64));
     }
-    println!("verdict: {}", match translate_container(&p).1 {
+    let (bytes, verdict) = translate_container(&p);
+    // FUZZ_REDUCE_OUT=<file>: the reduced program as a console container.
+    if let Ok(path) = std::env::var("FUZZ_REDUCE_OUT") {
+        std::fs::write(&path, &bytes).expect("write");
+        println!("wrote {path} ({} bytes)", bytes.len());
+    }
+    println!("verdict: {}", match verdict {
         larp_shader_fuzz::check::Verdict::Refused(s, e) => format!("{s}: {e}"),
         v => v.key(),
     });
