@@ -139,6 +139,9 @@ pub enum Rule {
     /// A value whose operands the emitter could not resolve (no machine value for them),
     /// taken whole as the reference's DXIL for the machine value the lift tied to it.
     SpliceByValue,
+    /// A loop's iteration limit as the reference's (`LOOP_LIMIT`): counter, compare,
+    /// leave (a pixel discards).
+    LoopLimit,
 }
 
 /// Resolves the machine-model ops (memory, descriptors, inputs, exports, system values)
@@ -151,6 +154,11 @@ pub trait Env {
     /// Code the body starts with (the reference's prologue effects); none by default.
     fn prologue(&mut self, _: &mut Emitter<'_, '_>) -> Result<()> {
         Ok(())
+    }
+    /// The iteration limit the reference puts on the loop whose body comes from machine
+    /// blocks `blocks`, and whether a lane it stops discards; `None`: no limit.
+    fn loop_limit(&mut self, _blocks: &BTreeSet<u32>) -> Result<Option<(u32, bool)>> {
+        Ok(None)
     }
 }
 
@@ -189,6 +197,8 @@ struct LoopCtx {
     header_phis: BTreeMap<u32, Vec<u32>>,
     continues: Vec<(usize, Defs)>,
     breaks: Vec<(usize, Defs)>,
+    /// The reference's iteration limit on this loop: (counter phi, limit).
+    counter: Option<(u32, u32)>,
 }
 
 type Defs = BTreeMap<u32, Vec<Val>>;
@@ -208,6 +218,8 @@ pub struct Emitter<'b, 'm> {
     tys: BTreeMap<TyDefKey, u32>,
     /// DIR values the environment could not give, with why.
     poisoned: BTreeMap<u32, EmitError>,
+    /// The block a lane stopped by a loop's iteration limit leaves through.
+    abort: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -283,6 +295,27 @@ impl<'b, 'm> Emitter<'b, 'm> {
 
     pub fn undef_of(&mut self, ty: u32) -> Val {
         Val::Const(self.br.intern_const(ty, &ConstDef::Undef))
+    }
+
+    /// Ends the current block with the back edge to the innermost loop's `header`,
+    /// counting the iteration where the reference limits the loop.
+    fn back_edge(&mut self, header: usize) -> Result<()> {
+        let counter = self.loops.last().and_then(|c| c.counter);
+        let Some((phi, limit)) = counter else {
+            self.terminate(TermDef::Br(header));
+            return Ok(());
+        };
+        let b = self.block()?;
+        let one = self.i32k(1);
+        let next = self.bin(0, Val::Inst(phi), one)?;
+        let lim = self.i32k(limit);
+        let ok = self.cmp(36, next, lim)?;
+        if let OpDef::Phi(inc) = &mut self.insts[phi as usize].op {
+            inc.push((next, b));
+        }
+        let abort = self.abort.ok_or_else(|| EmitError::Malformed("no abort block".into()))?;
+        self.terminate(TermDef::CondBr(ok, header, abort));
+        Ok(())
     }
 
     // ---- instructions ----
@@ -528,13 +561,38 @@ impl<'b, 'm> Emitter<'b, 'm> {
                     self.defs.insert(k, ids.iter().map(|&i| Val::Inst(i)).collect());
                     header_phis.insert(k, ids);
                 }
-                self.loops.push(LoopCtx { header, exit, header_phis, continues: Vec::new(), breaks: Vec::new() });
+                // The reference's iteration limit (LOOP_LIMIT): a counter phi, checked on
+                // every back edge, past it the lane leaves (a pixel discards).
+                let mut blocks = BTreeSet::new();
+                origin_blocks(body, &mut blocks);
+                let counter = match env.loop_limit(&blocks)? {
+                    Some((limit, discards)) => {
+                        self.rule(Rule::LoopLimit);
+                        let t32 = self.int_ty(32);
+                        let zero = self.i32k(0);
+                        if self.abort.is_none() {
+                            let a = self.new_block();
+                            let back = self.cur.replace(a);
+                            if discards {
+                                let t = self.konst(Scalar::I1, 1);
+                                let void = self.void_ty();
+                                self.dx_op("discard", 2, void, 82, &[t])?;
+                            }
+                            self.terminate(TermDef::Ret);
+                            self.cur = back;
+                            self.abort = Some(a);
+                        }
+                        Some((self.phi(header, t32, vec![(zero, pre)]), limit))
+                    }
+                    None => None,
+                };
+                self.loops.push(LoopCtx { header, exit, header_phis, continues: Vec::new(), breaks: Vec::new(), counter });
                 self.cur = Some(header);
                 self.regions(body, env)?;
                 if let Some(end) = self.cur {
                     let d = self.defs.clone();
                     self.loops.last_mut().unwrap().continues.push((end, d));
-                    self.terminate(TermDef::Br(header));
+                    self.back_edge(header)?;
                 }
                 let ctx = self.loops.pop().unwrap();
                 for (k, ids) in &ctx.header_phis {
@@ -566,7 +624,8 @@ impl<'b, 'm> Emitter<'b, 'm> {
                     ctx.exit
                 } else {
                     ctx.continues.push((b, d));
-                    ctx.header
+                    let h = ctx.header;
+                    return self.back_edge(h);
                 };
                 self.terminate(TermDef::Br(target));
             }
@@ -1582,6 +1641,21 @@ fn int_of(bits: u32) -> Scalar {
     }
 }
 
+/// The machine blocks the instructions of `rs` come from.
+fn origin_blocks(rs: &[Region], out: &mut BTreeSet<u32>) {
+    for r in rs {
+        match r {
+            Region::Block(is) => out.extend(is.iter().filter(|i| !i.origin.is_none()).map(|i| i.origin.block)),
+            Region::If { then, els, .. } => {
+                origin_blocks(then, out);
+                origin_blocks(els, out);
+            }
+            Region::Loop(b) => origin_blocks(b, out),
+            _ => {}
+        }
+    }
+}
+
 fn vars_set(rs: &[Region], out: &mut BTreeSet<u32>) {
     for r in rs {
         match r {
@@ -1656,6 +1730,7 @@ pub fn emit(f: &Function, br: &mut Bridge<'_>, env: &mut dyn Env) -> Result<Emit
         stats: EmitStats::default(),
         tys: BTreeMap::new(),
         poisoned: BTreeMap::new(),
+        abort: None,
     };
     env.prologue(&mut e)?;
     e.regions(&f.body, env)?;

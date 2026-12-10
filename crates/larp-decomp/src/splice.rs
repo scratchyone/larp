@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 
-use larp_shader::emit::decomp_bridge::{InstDef, OpDef, Snapshot, TyDef, Val};
+use larp_shader::emit::decomp_bridge::{InstDef, OpDef, RefLoop, Snapshot, TyDef, Val};
 
 use crate::emit_dxil::{EmitError, Emitter, Env, Result};
 use crate::ir::{Function, Inst, Op, Scalar, V};
@@ -46,6 +46,8 @@ pub struct SpliceEnv {
     mask_of: HashMap<u32, V>,
     /// Entry-block reference inst → its copy in the new body.
     copied: HashMap<u32, Val>,
+    /// The machine program's loops as the lowering limited them.
+    pub loops: Vec<RefLoop>,
     /// Reference instructions copied, DIR instructions spliced.
     pub copied_insts: usize,
     pub spliced: usize,
@@ -76,6 +78,7 @@ impl SpliceEnv {
             masks: f.map.masks.iter().map(|(&ir, v)| (v.0, ir)).collect(),
             mask_of: f.map.masks.iter().map(|(&ir, v)| (ir, *v)).collect(),
             copied: HashMap::new(),
+            loops: Vec::new(),
             copied_insts: 0,
             spliced: 0,
         }
@@ -268,6 +271,16 @@ impl Env for SpliceEnv {
             }
         }
         Ok(())
+    }
+
+    /// The loop whose header is the earliest (in the lowering's order) of the machine
+    /// loop headers among `blocks`: the DIR loop's own header (nested loops' come later).
+    fn loop_limit(&mut self, blocks: &std::collections::BTreeSet<u32>) -> Result<Option<(u32, bool)>> {
+        let own = self.loops.iter().filter(|l| blocks.contains(&l.header)).min_by_key(|l| l.rpo);
+        match own {
+            Some(l) => Ok(l.limit.map(|n| (n, l.discards))),
+            None => Err(EmitError::Unsupported("a loop whose machine header the reference did not see".into())),
+        }
     }
 
     fn emit(&mut self, e: &mut Emitter<'_, '_>, inst: &Inst, args: &[Vec<Val>]) -> Result<Vec<Val>> {

@@ -317,6 +317,12 @@ impl Bridge<'_> {
         VALUES.with(|x| std::mem::take(&mut *x.borrow_mut())).into_iter().map(|(i, v, b)| (i, val(v), b)).collect()
     }
 
+    /// The machine program's loops and the iteration limits the lowering put on them
+    /// ([`RefLoop`]). Taken once.
+    pub fn reference_loops(&self) -> Vec<RefLoop> {
+        LOOPS.with(|x| std::mem::take(&mut *x.borrow_mut()))
+    }
+
     /// The machine instruction (`ir` block, index) each instruction of the lowered module
     /// was made for (`u32::MAX` for none), valid in `before_clean_up`. Taken once.
     pub fn reference_origins(&self) -> Vec<(u32, u32)> {
@@ -472,6 +478,26 @@ thread_local! {
     static VALUES: RefCell<Vec<(u32, V, bool)>> = const { RefCell::new(Vec::new()) };
     static ORIGIN: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((u32::MAX, u32::MAX)) };
     static ORIGINS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+    static LOOPS: RefCell<Vec<RefLoop>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A loop of the machine program as the lowering treated it: its header (`ir` block), the
+/// header's place in the lowering's block order, and the iteration limit it put on the
+/// loop (`None`: a loop that counts to a literal, left to end by its own count).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefLoop {
+    pub header: u32,
+    pub rpo: u32,
+    pub limit: Option<u32>,
+    /// Whether a lane stopped by the limit discards (a pixel program).
+    pub discards: bool,
+}
+
+/// Records the lowering's loops (see [`RefLoop`]), for the hook.
+pub(crate) fn set_loops(l: Vec<RefLoop>) {
+    if installed() {
+        LOOPS.with(|x| *x.borrow_mut() = l);
+    }
 }
 
 /// The machine instruction (`ir` block, index) the lowering is on; `u32::MAX` between.

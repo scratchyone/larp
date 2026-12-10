@@ -115,6 +115,7 @@ impl EmitHook {
             Some(e) => e.as_mut(),
             None => {
                 splice = SpliceEnv::new(br.snapshot(), br.reference_values(), origins.clone(), &f);
+                splice.loops = br.reference_loops();
                 &mut splice
             }
         };
