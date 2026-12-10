@@ -19,7 +19,9 @@ use crate::bv::{self, Bv};
 use crate::fp::{self, Fmt, Policy};
 use crate::mode;
 use crate::ops::{LaneIn, Ty};
-use crate::wave::{self, LitKind, Reading, Unsupported, Wave, code, find_op, inline_const, kind_of, unsupported};
+use crate::wave::{
+    self, LitKind, Reading, Unsupported, Wave, code, find_op, inline_const, kind_of, unsupported,
+};
 
 /// What a DPP16 source lane that EXEC masks off reads when FI is 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +53,11 @@ fn fmt_of(t: Ty) -> Option<Fmt> {
 fn dpp_on_src1(name: &str) -> bool {
     matches!(
         name,
-        "v_subrev_nc_u32" | "v_subrev_co_ci_u32" | "v_lshlrev_b32" | "v_lshrrev_b32" | "v_ashrrev_i32"
+        "v_subrev_nc_u32"
+            | "v_subrev_co_ci_u32"
+            | "v_lshlrev_b32"
+            | "v_lshrrev_b32"
+            | "v_ashrrev_i32"
     )
 }
 
@@ -126,16 +132,30 @@ fn dpp_lanes<B: Bv>(d: &Dpp, exec: &B, lanes: u32) -> Result<Vec<DppLane<B>>, Un
             Dpp::Lanes { sel, fi } => {
                 let from = (l & !7) + (sel >> (3 * (l & 7)) & 7);
                 let valid = if fi { B::t() } else { exec.bit(from) };
-                DppLane { from: Some(from), valid, write: B::t() }
+                DppLane {
+                    from: Some(from),
+                    valid,
+                    write: B::t(),
+                }
             }
-            Dpp::Row { ctrl, row_mask, bank_mask, bound_ctrl, fi } => {
+            Dpp::Row {
+                ctrl,
+                row_mask,
+                bank_mask,
+                bound_ctrl,
+                fi,
+            } => {
                 let from = dpp16_lane(ctrl, l)?;
                 let masked = row_mask >> (l / 16) & 1 == 0 || bank_mask >> ((l >> 2) & 3) & 1 == 0;
                 match from {
                     None => DppLane {
                         from: None,
                         valid: B::f(),
-                        write: if masked || !bound_ctrl { B::f() } else { B::t() },
+                        write: if masked || !bound_ctrl {
+                            B::f()
+                        } else {
+                            B::t()
+                        },
                     },
                     Some(s) => {
                         let active = if fi { B::t() } else { exec.bit(s) };
@@ -144,7 +164,11 @@ fn dpp_lanes<B: Bv>(d: &Dpp, exec: &B, lanes: u32) -> Result<Vec<DppLane<B>>, Un
                             (false, DppInactive::Invalid, false) => active.clone(),
                             _ => B::t(),
                         };
-                        DppLane { from: Some(s), valid: active, write }
+                        DppLane {
+                            from: Some(s),
+                            valid: active,
+                            write,
+                        }
                     }
                 }
             }
@@ -171,7 +195,14 @@ impl Inst<'_> {
 
 /// Raw bits of `o` for lane `l` at the fetch width of `t` (32 for 16-bit and
 /// packed types; their half is chosen later), VGPRs offset by `roff`.
-fn raw<B: Reading>(w: &Wave<B>, it: &Inst, o: &Operand, t: Ty, l: u32, roff: usize) -> Result<B, Unsupported> {
+fn raw<B: Reading>(
+    w: &Wave<B>,
+    it: &Inst,
+    o: &Operand,
+    t: Ty,
+    l: u32,
+    roff: usize,
+) -> Result<B, Unsupported> {
     let fw = match t {
         Ty::F64 | Ty::B64 => 64,
         _ => 32,
@@ -190,7 +221,11 @@ fn raw<B: Reading>(w: &Wave<B>, it: &Inst, o: &Operand, t: Ty, l: u32, roff: usi
         }
         Operand::Literal(x) if matches!(t, Ty::F16 | Ty::B16) => B::lit(fw, x as u128 & 0xffff),
         _ => {
-            let k = if t == Ty::F64 { LitKind::Float } else { it.kind(0) };
+            let k = if t == Ty::F64 {
+                LitKind::Float
+            } else {
+                it.kind(0)
+            };
             wave::scalar_src(w, o, fw, k)?
         }
     })
@@ -208,7 +243,11 @@ fn sdwa_sel<B: Bv>(x: &B, sel: u8, sext: bool) -> Result<B, Unsupported> {
 }
 
 fn half<B: Bv>(x: &B, hi: bool) -> B {
-    if hi { x.extract(31, 16) } else { x.extract(15, 0) }
+    if hi {
+        x.extract(31, 16)
+    } else {
+        x.extract(15, 0)
+    }
 }
 
 /// The value op source `i` of type `t` reads in lane `l`, after every input modifier.
@@ -250,7 +289,10 @@ fn source<B: Reading>(
         let hi = half(&x, v.opsel_hi >> i & 1 == 1);
         let (lo, hi) = if t == Ty::Pk16 && float_mods {
             let nh = v.neg_hi >> i & 1 == 1;
-            (if neg { fp::neg(fp::F16, &lo) } else { lo }, if nh { fp::neg(fp::F16, &hi) } else { hi })
+            (
+                if neg { fp::neg(fp::F16, &lo) } else { lo },
+                if nh { fp::neg(fp::F16, &hi) } else { hi },
+            )
         } else if neg || v.neg_hi >> i & 1 == 1 {
             return unsupported(format!("{}: VOP3P neg on a non-float source", it.name));
         } else {
@@ -268,7 +310,11 @@ fn source<B: Reading>(
     // only (no quieting or flushing): measured for integer DPP/SDWA sources.
     let sb = sgn_bit(&x);
     let _ = float_mods;
-    let x = if abs { x.andi(!sb & bv::mask(x.width())) } else { x };
+    let x = if abs {
+        x.andi(!sb & bv::mask(x.width()))
+    } else {
+        x
+    };
     let x = if neg { x.xor(&x.k(sb)) } else { x };
     Ok(x)
 }
@@ -293,9 +339,14 @@ fn out_mods<B: Bv>(mode: &B, name: &str, f: Fmt, x: B, omod: u8, clamp: bool) ->
         cc.den_in = B::t();
         cc.den_out = B::f();
         let y = fp::mul(f, &x, &B::lit(f.w(), k), &cc);
-        // a zero or flushed result is +0
-        let y = B::ite(&fp::is_zero(f, &y), &B::zero(f.w()), &y);
-        let on = if f == fp::F32 && omod_any_denorm(name) { c.ieee.not() } else { c.ieee.not().band(&c.den_out.not()) };
+        // A zero result scales to +0; a result the scaling makes denormal flushes
+        // to a zero of its sign (AnyPS5 F32OutputModifier, gfx1036).
+        let y = B::ite(&fp::is_zero(f, &x), &B::zero(f.w()), &y);
+        let on = if f == fp::F32 && omod_any_denorm(name) {
+            c.ieee.not()
+        } else {
+            c.ieee.not().band(&c.den_out.not())
+        };
         x = B::ite(&on, &y, &x);
     }
     if clamp {
@@ -306,7 +357,11 @@ fn out_mods<B: Bv>(mode: &B, name: &str, f: Fmt, x: B, omod: u8, clamp: bool) ->
         };
         let neg = fp::sign(f, &x);
         let big = x.ugt(&B::lit(f.w(), one)).band(&neg.not());
-        let y = B::ite(&neg, &B::zero(f.w()), &B::ite(&big, &B::lit(f.w(), one), &x));
+        let y = B::ite(
+            &neg,
+            &B::zero(f.w()),
+            &B::ite(&big, &B::lit(f.w(), one), &x),
+        );
         let nan = fp::is_nan(f, &x);
         let y = B::ite(&nan, &B::ite(&c.dx10_clamp, &B::zero(f.w()), &x), &y);
         x = y;
@@ -346,11 +401,20 @@ pub fn mask_of<B: Bv>(bits: &[B]) -> B {
 
 /// Writes `new[l]` (32-bit dwords, lowest first) to VGPRs from `r` in every lane
 /// where `en[l]`.
-fn write_lanes<B: Reading>(w: &mut Wave<B>, r: usize, new: &[Vec<B>], en: &[B]) -> Result<(), Unsupported> {
+fn write_lanes<B: Reading>(
+    w: &mut Wave<B>,
+    r: usize,
+    new: &[Vec<B>],
+    en: &[B],
+) -> Result<(), Unsupported> {
     for (l, dw) in new.iter().enumerate() {
         for (k, x) in dw.iter().enumerate() {
             let old = w.v(r + k, l as u32)?;
-            let y = if bv::truth(&en[l]) == Some(true) { x.clone() } else { B::ite(&en[l], x, &old) };
+            let y = if bv::truth(&en[l]) == Some(true) {
+                x.clone()
+            } else {
+                B::ite(&en[l], x, &old)
+            };
             w.set_v(r + k, l as u32, y)?;
         }
     }
@@ -358,21 +422,35 @@ fn write_lanes<B: Reading>(w: &mut Wave<B>, r: usize, new: &[Vec<B>], en: &[B]) 
 }
 
 fn dwords<B: Bv>(x: &B) -> Vec<B> {
-    (0..x.width().div_ceil(32)).map(|k| x.extract(32 * k + 31, 32 * k)).collect()
+    (0..x.width().div_ceil(32))
+        .map(|k| x.extract(32 * k + 31, 32 * k))
+        .collect()
 }
 
-pub(crate) fn valu<B: Reading>(w: &mut Wave<B>, inst: &Instruction, name: &str, f: &Fields) -> Result<(), Unsupported> {
+pub(crate) fn valu<B: Reading>(
+    w: &mut Wave<B>,
+    inst: &Instruction,
+    name: &str,
+    f: &Fields,
+) -> Result<(), Unsupported> {
     if matches!(name, "v_nop" | "v_pipeflush" | "v_clrexcp") {
         return Ok(());
     }
     let v = valu_fields(f)?;
-    let it = Inst { name, v, vop3: inst.encoding == Encoding::Vop3, vop3p: inst.encoding == Encoding::Vop3p };
+    let it = Inst {
+        name,
+        v,
+        vop3: inst.encoding == Encoding::Vop3,
+        vop3p: inst.encoding == Encoding::Vop3p,
+    };
     let lanes = w.lanes;
     let exec = w.exec();
     match name {
         "v_readlane_b32" | "v_readfirstlane_b32" => {
             let src = &v.src[0];
-            let vals: Vec<B> = (0..lanes).map(|l| raw(w, &it, src, Ty::B32, l, 0)).collect::<Result<_, _>>()?;
+            let vals: Vec<B> = (0..lanes)
+                .map(|l| raw(w, &it, src, Ty::B32, l, 0))
+                .collect::<Result<_, _>>()?;
             let lane = if name == "v_readlane_b32" {
                 wave::scalar_src(w, &v.src[1], 32, LitKind::Unsigned)?.andi(lanes as u128 - 1)
             } else {
@@ -385,7 +463,8 @@ pub(crate) fn valu<B: Reading>(w: &mut Wave<B>, inst: &Instruction, name: &str, 
         }
         "v_writelane_b32" => {
             let s0 = wave::scalar_src(w, &v.src[0], 32, LitKind::Unsigned)?;
-            let lane = wave::scalar_src(w, &v.src[1], 32, LitKind::Unsigned)?.andi(lanes as u128 - 1);
+            let lane =
+                wave::scalar_src(w, &v.src[1], 32, LitKind::Unsigned)?.andi(lanes as u128 - 1);
             let (r, _) = vreg(&v.dst)?;
             for l in 0..lanes {
                 let old = w.v(r, l)?;
@@ -401,14 +480,22 @@ pub(crate) fn valu<B: Reading>(w: &mut Wave<B>, inst: &Instruction, name: &str, 
             let bc = v.opsel & 2 == 2;
             let sel = wave::scalar_src(w, &v.src[2], 32, LitKind::Unsigned)?
                 .concat(&wave::scalar_src(w, &v.src[1], 32, LitKind::Unsigned)?);
-            let vals: Vec<B> = (0..lanes).map(|l| raw(w, &it, &v.src[0], Ty::B32, l, 0)).collect::<Result<_, _>>()?;
+            let vals: Vec<B> = (0..lanes)
+                .map(|l| raw(w, &it, &v.src[0], Ty::B32, l, 0))
+                .collect::<Result<_, _>>()?;
             let (r, _) = vreg(&v.dst)?;
             let mut new = Vec::new();
             for l in 0..lanes {
                 let i = l & 15;
-                let row = if name == "v_permlanex16_b32" { (l / 16) ^ 1 } else { l / 16 };
+                let row = if name == "v_permlanex16_b32" {
+                    (l / 16) ^ 1
+                } else {
+                    l / 16
+                };
                 let s = sel.extract(4 * i + 3, 4 * i);
-                let cand: Vec<B> = (0..16).map(|k| vals[(row * 16 + k) as usize].clone()).collect();
+                let cand: Vec<B> = (0..16)
+                    .map(|k| vals[(row * 16 + k) as usize].clone())
+                    .collect();
                 let act: Vec<B> = (0..16).map(|k| exec.bit(row * 16 + k)).collect();
                 let x = mux(&s, &cand);
                 let valid = if fi { B::t() } else { mux(&s, &act) };
@@ -426,13 +513,18 @@ pub(crate) fn valu<B: Reading>(w: &mut Wave<B>, inst: &Instruction, name: &str, 
                 let s0 = source(w, &it, &v.src[0], 0, Ty::B32, l, false, None)?;
                 let s1 = source(w, &it, &v.src[1], 1, Ty::B32, l, false, None)?;
                 let tm: u64 = (1u64 << l) - 1;
-                let m = if name.ends_with("lo_u32_b32") { tm as u32 } else { (tm >> 32) as u32 };
+                let m = if name.ends_with("lo_u32_b32") {
+                    tm as u32
+                } else {
+                    (tm >> 32) as u32
+                };
                 new.push(vec![s1.add(&s0.andi(m as u128).popcount())]);
             }
             let en: Vec<B> = (0..lanes).map(|l| exec.bit(l)).collect();
             return write_lanes(w, r, &new, &en);
         }
-        "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32" => {
+        "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32"
+        | "v_swaprel_b32" => {
             return movrel(w, &it, name);
         }
         "v_swap_b32" => {
@@ -456,7 +548,9 @@ fn movrel<B: Reading>(w: &mut Wave<B>, it: &Inst, name: &str) -> Result<(), Unsu
     let lanes = w.lanes;
     let exec = w.exec();
     let m0 = w.m0();
-    let Some(m0) = m0.konst() else { return unsupported(format!("{name} with a symbolic M0")) };
+    let Some(m0) = m0.konst() else {
+        return unsupported(format!("{name} with a symbolic M0"));
+    };
     let (soff, doff) = match name {
         "v_movrels_b32" => (m0 as usize, 0),
         "v_movreld_b32" => (0, m0 as usize),
@@ -482,7 +576,11 @@ fn movrel<B: Reading>(w: &mut Wave<B>, it: &Inst, name: &str) -> Result<(), Unsu
     let mut new = Vec::new();
     let mut en = Vec::new();
     for l in 0..lanes {
-        let off = if matches!(src, Operand::Vector { .. }) { soff } else { 0 };
+        let off = if matches!(src, Operand::Vector { .. }) {
+            soff
+        } else {
+            0
+        };
         let d = dpp.as_ref().map(|d| &d[l as usize]);
         let from = d.map_or(Some(l), |d| d.from);
         let x = match from {
@@ -494,7 +592,11 @@ fn movrel<B: Reading>(w: &mut Wave<B>, it: &Inst, name: &str) -> Result<(), Unsu
             None => x,
         };
         let sb = 1u128 << 31;
-        let x = if v.abs & 1 == 1 { x.andi(!sb & 0xffff_ffff) } else { x };
+        let x = if v.abs & 1 == 1 {
+            x.andi(!sb & 0xffff_ffff)
+        } else {
+            x
+        };
         let x = if v.neg & 1 == 1 { x.xor(&x.k(sb)) } else { x };
         new.push(vec![x]);
         en.push(match d {
@@ -508,19 +610,32 @@ fn movrel<B: Reading>(w: &mut Wave<B>, it: &Inst, name: &str) -> Result<(), Unsu
 fn generic<B: Reading>(w: &mut Wave<B>, it: &Inst, exec: &B) -> Result<(), Unsupported> {
     let (name, v) = (it.name, it.v);
     let lanes = w.lanes;
-    let Some(op) = find_op(name) else { return unsupported(name) };
+    let Some(op) = find_op(name) else {
+        return unsupported(name);
+    };
     if name.starts_with("v_fma_mix") {
         return fma_mix(w, it, op, exec);
     }
     let mut srcs: Vec<Operand> = v.src.clone();
     // v_mac/v_fmac read their destination as the addend.
     if srcs.len() + 1 == op.src.len() && name.contains("mac_") {
-        srcs.push(v.dst.ok_or_else(|| Unsupported(format!("{name} without a destination")))?);
+        srcs.push(
+            v.dst
+                .ok_or_else(|| Unsupported(format!("{name} without a destination")))?,
+        );
     }
     if srcs.len() != op.src.len() {
-        return unsupported(format!("{name}: {} operands for {} sources", srcs.len(), op.src.len()));
+        return unsupported(format!(
+            "{name}: {} operands for {} sources",
+            srcs.len(),
+            op.src.len()
+        ));
     }
-    let dpp_src = if v.dpp.is_some() && dpp_on_src1(name) { 1 } else { 0 };
+    let dpp_src = if v.dpp.is_some() && dpp_on_src1(name) {
+        1
+    } else {
+        0
+    };
     let dpp = match &v.dpp {
         Some(d) => Some(dpp_lanes::<B>(d, exec, lanes)?),
         None => None,
@@ -536,7 +651,10 @@ fn generic<B: Reading>(w: &mut Wave<B>, it: &Inst, exec: &B) -> Result<(), Unsup
             let dd = if i == dpp_src { d } else { None };
             vals.push(source(w, it, o, i, t, l, op.float_mods, dd)?);
         }
-        outs.push((B::lane_fn(op))(&LaneIn { mode: w.mode.clone(), src: vals }));
+        outs.push((B::lane_fn(op))(&LaneIn {
+            mode: w.mode.clone(),
+            src: vals,
+        }));
         en.push(match d {
             Some(d) => exec.bit(l).band(&d.write),
             None => exec.bit(l),
@@ -544,7 +662,11 @@ fn generic<B: Reading>(w: &mut Wave<B>, it: &Inst, exec: &B) -> Result<(), Unsup
     }
     // Lane-mask results: compare bits, or carry-out.
     if op.sd {
-        let bits: Vec<B> = outs.iter().zip(&en).map(|(o, e)| o.sd.clone().unwrap().band(e)).collect();
+        let bits: Vec<B> = outs
+            .iter()
+            .zip(&en)
+            .map(|(o, e)| o.sd.clone().unwrap().band(e))
+            .collect();
         let m = mask_of(&bits);
         if compare {
             if cmpx {
@@ -602,7 +724,12 @@ fn generic<B: Reading>(w: &mut Wave<B>, it: &Inst, exec: &B) -> Result<(), Unsup
 /// `v_fma_mix*` (HOME-3026's shape): three raw source dwords, the modifier bits
 /// as one 16-bit control word, and for the f16 forms the old destination; the op
 /// applies op_sel/op_sel_hi/neg/abs(neg_hi)/clamp itself.
-fn fma_mix<B: Reading>(w: &mut Wave<B>, it: &Inst, op: &crate::ops::Op, exec: &B) -> Result<(), Unsupported> {
+fn fma_mix<B: Reading>(
+    w: &mut Wave<B>,
+    it: &Inst,
+    op: &crate::ops::Op,
+    exec: &B,
+) -> Result<(), Unsupported> {
     let v = it.v;
     if v.src.len() != 3 || v.omod != 0 {
         return unsupported(format!("{}: operands", it.name));
@@ -624,9 +751,17 @@ fn fma_mix<B: Reading>(w: &mut Wave<B>, it: &Inst, op: &crate::ops::Op, exec: &B
             vals.push(w.v(r, l)?);
         }
         if vals.len() != op.src.len() {
-            return unsupported(format!("{}: {} sources for {}", it.name, vals.len(), op.src.len()));
+            return unsupported(format!(
+                "{}: {} sources for {}",
+                it.name,
+                vals.len(),
+                op.src.len()
+            ));
         }
-        let out = (B::lane_fn(op))(&LaneIn { mode: w.mode.clone(), src: vals });
+        let out = (B::lane_fn(op))(&LaneIn {
+            mode: w.mode.clone(),
+            src: vals,
+        });
         new.push(dwords(&out.d.unwrap().resize(32)));
     }
     let en: Vec<B> = (0..w.lanes).map(|l| exec.bit(l)).collect();
@@ -655,7 +790,10 @@ fn sdwa_dst<B: Bv>(x: &B, old: &B, s: &Sdwa) -> Result<B, Unsupported> {
     let (above, below) = match s.dst_unused {
         0 => (above(false), (lo > 0).then(|| B::zero(lo))),
         1 => (above(true), (lo > 0).then(|| B::zero(lo))),
-        2 => ((hi_w > 0).then(|| old.extract(31, lo + n)), (lo > 0).then(|| old.extract(lo - 1, 0))),
+        2 => (
+            (hi_w > 0).then(|| old.extract(31, lo + n)),
+            (lo > 0).then(|| old.extract(lo - 1, 0)),
+        ),
         u => return unsupported(format!("SDWA dst_unused {u}")),
     };
     let mut r = field;
@@ -681,7 +819,9 @@ pub(crate) fn interp<B: Reading>(
     f: &Fields,
     ext: &mut dyn wave::Ext<B>,
 ) -> Result<(), Unsupported> {
-    let Some(op) = find_op(name) else { return unsupported(name) };
+    let Some(op) = find_op(name) else {
+        return unsupported(name);
+    };
     let lanes = w.lanes;
     let exec = w.exec();
     let (dst, attr, v) = match f {
@@ -689,7 +829,9 @@ pub(crate) fn interp<B: Reading>(
         Fields::Valu(v) => (v.dst, v.src[0], Some(v)),
         _ => return unsupported(format!("{name} fields")),
     };
-    let Operand::Attr { index, chan, high } = attr else { return unsupported(format!("{name}: attribute operand")) };
+    let Operand::Attr { index, chan, high } = attr else {
+        return unsupported(format!("{name}: attribute operand"));
+    };
     if let Some(v) = v
         && (v.neg != 0 || v.abs != 0 || v.omod != 0)
     {
@@ -698,7 +840,9 @@ pub(crate) fn interp<B: Reading>(
     let (r, _) = vreg(&dst)?;
     let mut new = Vec::new();
     for l in 0..lanes {
-        let Some(p) = ext.attr(w, index, chan, l) else { return unsupported(format!("{name}: no attribute data")) };
+        let Some(p) = ext.attr(w, index, chan, l) else {
+            return unsupported(format!("{name}: no attribute data"));
+        };
         let h = |x: &B| half(x, high);
         let vreg_at = |o: &Operand| -> Result<B, Unsupported> {
             match o {
@@ -707,22 +851,43 @@ pub(crate) fn interp<B: Reading>(
             }
         };
         let src: Vec<B> = match (f, name) {
-            (Fields::Vintrp { src, .. }, "v_interp_p1_f32") => vec![vreg_at(src)?, p[0].clone(), p[1].clone()],
-            (Fields::Vintrp { src, .. }, "v_interp_p2_f32") => vec![vreg_at(src)?, w.v(r, l)?, p[2].clone()],
-            (Fields::Vintrp { src: Operand::Const(k), .. }, "v_interp_mov_f32") => match k {
+            (Fields::Vintrp { src, .. }, "v_interp_p1_f32") => {
+                vec![vreg_at(src)?, p[0].clone(), p[1].clone()]
+            }
+            (Fields::Vintrp { src, .. }, "v_interp_p2_f32") => {
+                vec![vreg_at(src)?, w.v(r, l)?, p[2].clone()]
+            }
+            (
+                Fields::Vintrp {
+                    src: Operand::Const(k),
+                    ..
+                },
+                "v_interp_mov_f32",
+            ) => match k {
                 0 => vec![p[1].clone()],
                 1 => vec![p[2].clone()],
                 2 => vec![p[0].clone()],
                 _ => return unsupported(format!("{name} parameter {k}")),
             },
             (Fields::Valu(v), "v_interp_p1ll_f16") => vec![vreg_at(&v.src[1])?, h(&p[0]), h(&p[1])],
-            (Fields::Valu(v), "v_interp_p2_f16") => vec![vreg_at(&v.src[1])?, h(&p[2]), vreg_at(&v.src[2])?],
+            (Fields::Valu(v), "v_interp_p2_f16") => {
+                vec![vreg_at(&v.src[1])?, h(&p[2]), vreg_at(&v.src[2])?]
+            }
             _ => return unsupported(name),
         };
         if src.len() != op.src.len() {
-            return unsupported(format!("{name}: {} sources for {}", src.len(), op.src.len()));
+            return unsupported(format!(
+                "{name}: {} sources for {}",
+                src.len(),
+                op.src.len()
+            ));
         }
-        let mut x = (B::lane_fn(op))(&LaneIn { mode: w.mode.clone(), src }).d.unwrap();
+        let mut x = (B::lane_fn(op))(&LaneIn {
+            mode: w.mode.clone(),
+            src,
+        })
+        .d
+        .unwrap();
         if let Some(v) = v
             && v.clamp
             && let Some(fm) = op.dst.and_then(fmt_of)
@@ -773,8 +938,22 @@ pub fn swizzle_lane(offset: u16, i: u32) -> u32 {
 /// `ds_swizzle_b32`, `ds_bpermute_b32` and `ds_permute_b32`: lane exchanges that
 /// touch no LDS memory. A lane reading an EXEC-masked lane gets 0; masked-off
 /// lanes keep their destination.
-pub(crate) fn ds_lanes<B: Reading>(w: &mut Wave<B>, name: &str, f: &Fields) -> Result<(), Unsupported> {
-    let Fields::Ds { dst, addr, data, offset0, offset1, gds } = f else { return unsupported("DS fields") };
+pub(crate) fn ds_lanes<B: Reading>(
+    w: &mut Wave<B>,
+    name: &str,
+    f: &Fields,
+) -> Result<(), Unsupported> {
+    let Fields::Ds {
+        dst,
+        addr,
+        data,
+        offset0,
+        offset1,
+        gds,
+    } = f
+    else {
+        return unsupported("DS fields");
+    };
     if *gds {
         return unsupported(format!("{name} gds"));
     }
@@ -789,7 +968,11 @@ pub(crate) fn ds_lanes<B: Reading>(w: &mut Wave<B>, name: &str, f: &Fields) -> R
             let off = (*offset1 as u16) << 8 | *offset0 as u16;
             for l in 0..lanes {
                 let j = swizzle_lane(off, l);
-                let x = if j < lanes { B::ite(&exec.bit(j), &w.v(a, j)?, &B::zero(32)) } else { B::zero(32) };
+                let x = if j < lanes {
+                    B::ite(&exec.bit(j), &w.v(a, j)?, &B::zero(32))
+                } else {
+                    B::zero(32)
+                };
                 new.push(vec![x]);
             }
         }
@@ -798,7 +981,9 @@ pub(crate) fn ds_lanes<B: Reading>(w: &mut Wave<B>, name: &str, f: &Fields) -> R
             let (a, _) = vreg(addr)?;
             let (d0, _) = vreg(&data.first().cloned())?;
             let off = ((*offset1 as u32) << 8 | *offset0 as u32) as u128;
-            let vals: Vec<B> = (0..lanes).map(|l| B::ite(&exec.bit(l), &w.v(d0, l).unwrap(), &B::zero(32))).collect();
+            let vals: Vec<B> = (0..lanes)
+                .map(|l| B::ite(&exec.bit(l), &w.v(d0, l).unwrap(), &B::zero(32)))
+                .collect();
             let bits = lanes.trailing_zeros();
             for l in 0..lanes {
                 let idx = w.v(a, l)?.addi(off).lshri(2).extract(bits - 1, 0);
@@ -812,7 +997,9 @@ pub(crate) fn ds_lanes<B: Reading>(w: &mut Wave<B>, name: &str, f: &Fields) -> R
             let (d0, _) = vreg(&data.first().cloned())?;
             let off = ((*offset1 as u32) << 8 | *offset0 as u32) as u128;
             let bits = lanes.trailing_zeros();
-            let to: Vec<B> = (0..lanes).map(|l| w.v(a, l).unwrap().addi(off).lshri(2).extract(bits - 1, 0)).collect();
+            let to: Vec<B> = (0..lanes)
+                .map(|l| w.v(a, l).unwrap().addi(off).lshri(2).extract(bits - 1, 0))
+                .collect();
             for t in 0..lanes {
                 let mut x = B::zero(32);
                 for s in 0..lanes {

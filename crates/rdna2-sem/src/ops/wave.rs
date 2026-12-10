@@ -22,14 +22,47 @@ pub fn v_cmpx_ne_u16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     LaneOut::bit(i.src[0].ne(&i.src[1]))
 }
 
-fn cmp(name: &'static str, src: &'static [Ty], float: bool, c: super::LaneFn<crate::bv::C>, s: super::LaneFn<crate::bv::S>) -> Op {
-    Op { name, src, dst: None, sd: true, def: Def::Exact, float_mods: float, c, s }
+fn cmp(
+    name: &'static str,
+    src: &'static [Ty],
+    float: bool,
+    c: super::LaneFn<crate::bv::C>,
+    s: super::LaneFn<crate::bv::S>,
+) -> Op {
+    Op {
+        name,
+        src,
+        dst: None,
+        sd: true,
+        def: Def::Exact,
+        float_mods: float,
+        c,
+        s,
+    }
 }
 
 pub fn ops() -> Vec<Op> {
     vec![
-        cmp("v_cmpx_ge_f16", &[Ty::F16, Ty::F16], true, v_cmpx_ge_f16, v_cmpx_ge_f16),
-        cmp("v_cmpx_lt_u64", &[Ty::B64, Ty::B64], false, v_cmpx_lt_u64, v_cmpx_lt_u64),
-        cmp("v_cmpx_ne_u16", &[Ty::B16, Ty::B16], false, v_cmpx_ne_u16, v_cmpx_ne_u16),
+        cmp(
+            "v_cmpx_ge_f16",
+            &[Ty::F16, Ty::F16],
+            true,
+            v_cmpx_ge_f16,
+            v_cmpx_ge_f16,
+        ),
+        cmp(
+            "v_cmpx_lt_u64",
+            &[Ty::B64, Ty::B64],
+            false,
+            v_cmpx_lt_u64,
+            v_cmpx_lt_u64,
+        ),
+        cmp(
+            "v_cmpx_ne_u16",
+            &[Ty::B16, Ty::B16],
+            false,
+            v_cmpx_ne_u16,
+            v_cmpx_ne_u16,
+        ),
     ]
 }
