@@ -126,6 +126,9 @@ static LMB_MELEE: AtomicBool = AtomicBool::new(false);
 /// `ads_sensitivity` / `LARP_ADS_SENS` (1.0 by default: no change): the look
 /// sensitivity multiplier while aiming a weapon on foot (stick and direct camera).
 static ADS_SENS_BITS: AtomicU32 = AtomicU32::new(0);
+/// `mouse_targeting` / `LARP_MOUSE_TARGETING`: the targeting mode while the
+/// keyboard and mouse are the device in use (`crate::targeting`).
+static MOUSE_TARGETING: AtomicU8 = AtomicU8::new(0);
 /// Aiming a weapon on foot now (set by `mnk_pad`).
 static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
 /// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
@@ -1634,6 +1637,13 @@ fn store() -> &'static Mutex<LiveStore> {
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
+        let mouse_targeting = custom
+            .get("mouse_targeting")
+            .map(|v| crate::targeting::MouseTargeting::parse(v))
+            .unwrap_or_else(|| {
+                crate::targeting::MouseTargeting::parse(&std::env::var("LARP_MOUSE_TARGETING").unwrap_or_default())
+            });
+        MOUSE_TARGETING.store(mouse_targeting as u8, Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
 
         let bindings = Arc::new(build_bindings(&custom));
@@ -2568,6 +2578,18 @@ pub fn keyboard_driving_wanted() -> bool {
 /// `crate::vehicle` then reads where the player sits.
 pub fn flight_keys_wanted() -> bool {
     mnk_enabled() && load_config().flight.any()
+}
+
+/// The targeting mode while the keyboard and mouse are in use
+/// (`mouse_targeting`; Free Aim by default).
+pub fn mouse_targeting() -> crate::targeting::MouseTargeting {
+    let _ = load_config();
+    crate::targeting::MouseTargeting::from_u8(MOUSE_TARGETING.load(Ordering::Relaxed))
+}
+
+/// Whether a weapon is aimed now (for the look diagnostics).
+pub fn armed_aiming() -> bool {
+    ARMED_AIMING.load(Ordering::Relaxed)
 }
 
 /// Whether the mouse's vertical look is inverted (`invert_y`).
@@ -3596,7 +3618,7 @@ pub fn handle_window_message(
                 }
                 // Gyro/trackpad aim through a virtual mouse is the pad's input, not the mouse's.
                 if !is_virtual && (dx != 0 || dy != 0) && deliberate_packet(dx, dy, super::now()) {
-                    super::device::note_kbm(super::device::Kbm::Activity, super::now());
+                    super::device::note_kbm(super::device::Kbm::Motion, super::now());
                 }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
                 if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
