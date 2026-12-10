@@ -78,6 +78,9 @@ pub enum Target {
     /// The frame rate auto quality holds, before frame generation: 0 the
     /// frame-rate cap's.
     AutoQualityTarget,
+    /// A graphics preset (`crate::presets`): 0 custom, else the preset's
+    /// number from 1. Choosing one sets every quality row.
+    Preset,
 }
 
 impl Target {
@@ -105,6 +108,7 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::AutoQuality => Some("off"),
             Target::AutoQualityTarget => Some("frame cap"),
+            Target::Preset => Some("custom"),
         }
     }
 
@@ -130,6 +134,7 @@ impl Target {
             | Target::FirstPerson
             | Target::AutoQuality
             | Target::AutoQualityTarget
+            | Target::Preset
             | Target::Language => false,
         }
     }
@@ -363,6 +368,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("LARP_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "graphics_preset",
+        page: Page::Picture,
+        label: "Graphics preset",
+        about: "Sets every quality row at once. Series X: the console's own settings. Current: Rachel's settings as played. Rows the title takes only at its frame reset change at once through the title's own reset (a short stall, no loading screen); changing any row afterwards shows custom.",
+        target: Target::Preset,
+        choices: &[c("custom", 0.0), c("series x", 1.0), c("current", 2.0)],
+        when: When::Now,
+        env: Some("LARP_GRAPHICS_PRESET"),
     },
     Setting {
         key: "auto_quality",

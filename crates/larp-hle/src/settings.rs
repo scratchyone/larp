@@ -239,6 +239,31 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// A preset's value of a row as the row's pick: the title's own, or the
+/// choice of that text.
+fn preset_pick(def: &Setting, v: larp_game::presets::Value) -> Pick {
+    match v {
+        larp_game::presets::Value::Title => None,
+        larp_game::presets::Value::Text(t) => def.choices.iter().position(|c| c.text == t),
+    }
+}
+
+/// The preset the rows now match (its choice in the preset row), the one
+/// `prefer` names first if it does; none if they match none.
+fn matching_preset(s: &State, prefer: Option<f64>) -> Option<f64> {
+    let matches = |p: &larp_game::presets::Preset| {
+        s.opts.iter().all(|o| {
+            larp_game::presets::value_of(p, o.def.key).is_none_or(|v| o.env.is_some() || o.wanted == preset_pick(o.def, v))
+        })
+    };
+    let presets = larp_game::presets::PRESETS;
+    prefer
+        .and_then(larp_game::presets::by_value)
+        .filter(|p| matches(p))
+        .map(|_| prefer.unwrap_or_default())
+        .or_else(|| presets.iter().position(matches).map(|i| (i + 1) as f64))
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -331,6 +356,15 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // A preset by its text, or its number (0 custom).
+        Target::Preset => {
+            let t = text.trim();
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value)
+                .or_else(|| t.parse::<f64>().ok().filter(|v| s.choices.iter().any(|c| c.value == *v)))
+        }
         Target::AutoQuality => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -394,6 +428,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::AutoQuality => crate::autoq::set_on(value == Some(1.0)),
         Target::AutoQualityTarget => crate::autoq::set_target(value.unwrap_or(0.0)),
+        Target::Preset => {}
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -450,6 +485,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::AutoQuality | Target::AutoQualityTarget => crate::autoq::status(),
+        Target::Preset => String::new(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -814,6 +850,21 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    // `LARP_GRAPHICS_PRESET`: the preset's rows for this run (the file
+    // keeps its own), each but those a variable of their own fixes.
+    if let Some(p) = opts
+        .iter()
+        .find(|o| o.def.target == Target::Preset)
+        .and_then(|o| o.env.as_ref())
+        .and_then(|(_, v)| larp_game::presets::by_value(*v))
+    {
+        for o in opts.iter_mut().filter(|o| o.env.is_none()) {
+            if let Some(v) = larp_game::presets::value_of(p, o.def.key) {
+                o.wanted = preset_pick(o.def, v);
+            }
+        }
+        println!("settings       LARP_GRAPHICS_PRESET: the {} preset's rows for this run", p.label);
+    }
     for o in &mut opts {
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
@@ -1128,6 +1179,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FirstPerson
             | Target::AutoQuality
             | Target::AutoQualityTarget
+            | Target::Preset
             | Target::Language => None,
         }
     }
@@ -1179,6 +1231,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FirstPerson
             | Target::AutoQuality
             | Target::AutoQualityTarget
+            | Target::Preset
             | Target::Language => {}
         }
     }
