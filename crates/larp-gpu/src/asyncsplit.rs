@@ -589,6 +589,7 @@ mod tests {
 
     #[test]
     fn the_split_flag_wins_over_its_async_compute_alias() {
+        use std::ffi::OsStr;
         let (one, zero) = (Some(OsStr::new("1")), Some(OsStr::new("0")));
         assert_eq!(parse_mode(requested(None, one)), Mode::Split);
         assert_eq!(parse_mode(requested(None, Some(OsStr::new("census")))), Mode::Census);

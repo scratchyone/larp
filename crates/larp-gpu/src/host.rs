@@ -22330,6 +22330,7 @@ pub(crate) mod pix_test_support {
             list7,
             allocator_kind: crate::allocators::DIRECT,
             direct_deferred: Mutex::default(),
+            joins: std::sync::atomic::AtomicBool::new(false),
             had_barriers: std::sync::atomic::AtomicBool::new(false),
             last_globals: Mutex::default(),
             hdr_scene: std::sync::atomic::AtomicUsize::new(0),

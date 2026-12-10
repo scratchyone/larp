@@ -3369,6 +3369,7 @@ mod pix_table_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            split: crate::asyncsplit::Splitter::default(),
         })
     }
 
