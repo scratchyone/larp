@@ -2065,7 +2065,7 @@ extern "system" fn resolve(
             let same = (a.Width, a.Height) == (b.Width, b.Height);
             let clip = RECT { left: 0, top: 0, right: a.Width.min(b.Width) as i32, bottom: a.Height.min(b.Height) as i32 };
             let _ = (&sub, &clip);
-            if crate::draw::vk!(crate::draw::vk_sink::resolve(list, to, sub(dst_sub, a.MipLevels), from, sub(src_sub, b.MipLevels), larp_rhi::ResolveMode::Average, (!same).then_some(clip))) {
+            if crate::draw::vk!(crate::draw::vk_sink::resolve(list, dst, sub(dst_sub, a.MipLevels), src, sub(src_sub, b.MipLevels), larp_rhi::ResolveMode::Average, (!same).then_some(clip))) {
             } else if same {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);

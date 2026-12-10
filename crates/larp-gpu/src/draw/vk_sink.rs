@@ -218,8 +218,8 @@ pub(crate) trait VkWorld: Send + Sync {
     fn depth(&self, _record: &crate::descriptor::RtvRecord) -> Option<(larp_rhi::TextureView<'_, Dev>, u32, u32, bool)> {
         None
     }
-    /// P6: a host texture as a view of `mip`/`layer` (clears and resolves).
-    fn texture(&self, _host: &ID3D12Resource, _mip: u32, _layer: u32) -> Option<larp_rhi::TextureView<'_, Dev>> {
+    /// P6: a title texture (`This`) as a view of `mip`/`layer` (resolves).
+    fn texture(&self, _title: crate::object::This, _mip: u32, _layer: u32) -> Option<larp_rhi::TextureView<'_, Dev>> {
         None
     }
     /// P2/V2: a host pipeline as a Vulkan one.
@@ -648,9 +648,9 @@ pub(crate) fn clear_depth(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve(
     list: &HostList,
-    dst: &ID3D12Resource,
+    dst: crate::object::This,
     dst_sub: (u32, u32),
-    src: &ID3D12Resource,
+    src: crate::object::This,
     src_sub: (u32, u32),
     mode: larp_rhi::ResolveMode,
     rect: Option<windows::Win32::Foundation::RECT>,
