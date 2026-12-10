@@ -9320,6 +9320,30 @@ impl<'a> Lower<'a> {
         if self.x.native.wave64 { 64 } else { 32 }
     }
 
+    /// The lane a `v_readlane_b32` or `v_writelane_b32` selects with its second operand: RDNA2
+    /// ISA 12.12, "Lane is S1 % (32 if wave32, 64 if wave64)". A computed lane is left as it is.
+    fn lane_select(&mut self, inst: &Inst) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let known = match v.src.get(1) {
+            Some(&Operand::Const(c)) => crate::resource::inline(c),
+            Some(&Operand::Literal(x)) => Some(x),
+            _ => None,
+        };
+        let k = match known {
+            Some(k) if (v.abs | v.neg) >> 1 & 1 == 0 => k,
+            _ => {
+                let lane = self.src(inst, 1)?;
+                match self.s.m.int_value(lane) {
+                    Some(k) => k as u32,
+                    None => return Ok(lane),
+                }
+            }
+        };
+        Ok(self.s.m.i32(k % self.wave()))
+    }
+
     fn lane_index(&mut self) -> V {
         if self.s.mesh.is_some() {
             // The console's lane: mesh code reads no other lanes, so host
@@ -14158,7 +14182,7 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             "v_readlane_b32" => {
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                let (a, lane) = (s(self, 0)?, self.lane_select(inst)?);
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
                 if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
@@ -14211,7 +14235,7 @@ impl<'a> Lower<'a> {
             }
             "v_writelane_b32" => {
                 // The lane given takes the scalar; the others keep their value.
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                let (a, lane) = (s(self, 0)?, self.lane_select(inst)?);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a lane write");
                 };
@@ -19030,6 +19054,15 @@ mod int_image_load_tests {
     }
 
     fn lower_image_cs_with(prelude: &[u32], image: [u32; 2], body: &[u32]) -> super::Lowered {
+        lower_image_cs_wave(false, prelude, image, body)
+    }
+
+    fn lower_image_cs_wave(
+        wave64: bool,
+        prelude: &[u32],
+        image: [u32; 2],
+        body: &[u32],
+    ) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -19047,7 +19080,7 @@ mod int_image_load_tests {
 
         let native = NativeProgram {
             stage: HwStage::Cs,
-            wave64: false,
+            wave64,
             vgprs: 8,
             layout: vec![
                 RootParam {
@@ -19553,6 +19586,49 @@ mod int_image_load_tests {
         // `and` more for the two of them.
         let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
         assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
+    }
+
+    /// `v_readlane_b32 s2, v5, lane` (`lane` an operand code); `v_cvt_f32_u32 v0, s2`.
+    fn readlane_cs(wave64: bool, lane: u16) -> Vec<u8> {
+        let mut body = vop3(0x360, 2, 256 + 5, lane, 0).to_vec();
+        body.push(vop1(0x006, 0, 2));
+        lower_image_cs_wave(wave64, &[], image_load_2d(5, 1, 16, 1), &body).dxil
+    }
+
+    /// `v_writelane_b32 v0, s2, lane` (`lane` an operand code).
+    fn writelane_cs(wave64: bool, lane: u16) -> Vec<u8> {
+        let body = vop3(0x361, 0, 2, lane, 0);
+        lower_image_cs_wave(wave64, &[], image_load_2d(5, 1, 16, 1), &body).dxil
+    }
+
+    /// RDNA2 ISA 12.12, V_READLANE_B32: "Lane is S1 % (32 if wave32, 64 if wave64)", so in a
+    /// wave32 program lane 33 is lane 1, 64 is lane 0 and -1 is lane 31. (`WaveReadLaneAt` of a
+    /// lane past the host's wave has no defined value.)
+    #[test]
+    fn wave32_readlane_takes_its_lane_modulo_32() {
+        assert_eq!(readlane_cs(false, 128 + 33), readlane_cs(false, 128 + 1));
+        assert_eq!(readlane_cs(false, 192), readlane_cs(false, 128));
+        assert_eq!(readlane_cs(false, 193), readlane_cs(false, 128 + 31));
+    }
+
+    /// The same for V_WRITELANE_B32, which compared the console lane with 33 and wrote no lane.
+    #[test]
+    fn wave32_writelane_takes_its_lane_modulo_32() {
+        assert_eq!(writelane_cs(false, 128 + 33), writelane_cs(false, 128 + 1));
+        assert_eq!(writelane_cs(false, 192), writelane_cs(false, 128));
+        assert_eq!(writelane_cs(false, 193), writelane_cs(false, 128 + 31));
+    }
+
+    /// In a wave64 program the lane is taken modulo 64: 64 is lane 0, -1 is lane 63, and
+    /// lane 33 stays lane 33.
+    #[test]
+    fn wave64_readlane_and_writelane_take_their_lane_modulo_64() {
+        for op in [readlane_cs, writelane_cs] {
+            assert_eq!(op(true, 192), op(true, 128));
+            assert_eq!(op(true, 193), op(true, 128 + 63));
+            let ks = dxil_int_constants(&op(true, 128 + 33));
+            assert!(ks.contains(&33), "{ks:?}");
+        }
     }
 
     /// A pixel program that interpolates a 16-bit input (attribute 0's x, at the
