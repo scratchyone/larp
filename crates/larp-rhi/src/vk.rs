@@ -46,6 +46,8 @@ pub(crate) struct Inner {
     device: ash::Device,
     db: ash::ext::descriptor_buffer::Device,
     debug: Option<ash::ext::debug_utils::Device>,
+    /// VK_EXT_mesh_shader, enabled when the card has it.
+    mesh: Option<ash::ext::mesh_shader::Device>,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     queues: [Arc<QueueSlot>; 3],
     set_layouts: [vk::DescriptorSetLayout; 4],
@@ -237,6 +239,9 @@ pub struct Pipeline {
     inner: Arc<Inner>,
     raw: vk::Pipeline,
     point: vk::PipelineBindPoint,
+    /// The topology a graphics pipeline was made for: set on bind while the
+    /// list has had no `set_primitive` (the topology is dynamic state).
+    topology: vk::PrimitiveTopology,
 }
 
 impl Drop for Pipeline {
@@ -271,6 +276,8 @@ pub struct List {
     cmd: vk::CommandBuffer,
     graphics: bool,
     point: vk::PipelineBindPoint,
+    /// `set_primitive` was called since `begin`.
+    primitive_set: bool,
 }
 unsafe impl Send for List {}
 
@@ -577,6 +584,12 @@ impl VkDevice {
             .push_next(&mut fr2);
         unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
         let core = f2.features;
+        let mut fms = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+        if mesh {
+            let mut f = vk::PhysicalDeviceFeatures2::default().push_next(&mut fms);
+            unsafe { instance.get_physical_device_features2(pdev, &mut f) };
+        }
+        let mesh = mesh && fms.mesh_shader == vk::TRUE;
         let need = |ok: vk::Bool32, what: &str| if ok == vk::TRUE { Ok(()) } else { Err(anyhow!("{what} missing")) };
         need(f12.buffer_device_address, "bufferDeviceAddress")?;
         need(f12.timeline_semaphore, "timelineSemaphore")?;
@@ -625,6 +638,7 @@ impl VkDevice {
             .multi_draw_indirect(core.multi_draw_indirect == vk::TRUE)
             .independent_blend(core.independent_blend == vk::TRUE)
             .depth_clamp(core.depth_clamp == vk::TRUE)
+            .depth_bounds(core.depth_bounds == vk::TRUE)
             .image_cube_array(core.image_cube_array == vk::TRUE);
 
         // Queues: graphics; a compute family of its own if there is one; a
@@ -672,9 +686,13 @@ impl VkDevice {
             .collect();
 
         let mut want_exts: Vec<CString> = vec![ash::ext::descriptor_buffer::NAME.to_owned(), ash::ext::robustness2::NAME.to_owned()];
+        if mesh {
+            want_exts.push(ash::ext::mesh_shader::NAME.to_owned());
+        }
         for e in &options.device_extensions {
             want_exts.push(e.clone());
         }
+        let mut ems = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true).task_shader(fms.task_shader == vk::TRUE);
         let dev_ext_ptrs: Vec<*const c_char> = want_exts.iter().map(|e| e.as_ptr()).collect();
         let dinfo = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
@@ -684,7 +702,9 @@ impl VkDevice {
             .push_next(&mut e13)
             .push_next(&mut edb)
             .push_next(&mut er2);
+        let dinfo = if mesh { dinfo.push_next(&mut ems) } else { dinfo };
         let device = unsafe { instance.create_device(pdev, &dinfo, None) }.context("vkCreateDevice")?;
+        let mesh_fns = mesh.then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
         let db = ash::ext::descriptor_buffer::Device::new(&instance, &device);
         let debug = debug_utils.then(|| ash::ext::debug_utils::Device::new(&instance, &device));
 
@@ -851,6 +871,7 @@ impl VkDevice {
             slots: [rs, ss],
             binding_offsets,
             shader_stages,
+            mesh: mesh_fns,
             buffer_type_bits,
             texture_type_bits,
             samplers: Mutex::new(HashMap::new()),
@@ -1142,7 +1163,7 @@ impl Device for VkDevice {
         let r = unsafe { i.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) };
         unsafe { i.device.destroy_shader_module(module, None) };
         let raw = r.map_err(|(_, e)| anyhow!("vkCreateComputePipelines({}): {e:?}", desc.label))?[0];
-        Ok(Pipeline { inner: i.clone(), raw, point: vk::PipelineBindPoint::COMPUTE })
+        Ok(Pipeline { inner: i.clone(), raw, point: vk::PipelineBindPoint::COMPUTE, topology: vk::PrimitiveTopology::TRIANGLE_LIST })
     }
 
     fn create_graphics_pipeline(&self, desc: &GraphicsDesc<'_>) -> Result<Pipeline> {
@@ -1201,7 +1222,15 @@ impl Device for VkDevice {
             })
             .collect();
         let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        // The per-draw state of a D3D12 list, set on the list (`CommandList::set_*`).
+        let dyn_states = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::BLEND_CONSTANTS,
+            vk::DynamicState::DEPTH_BOUNDS,
+            vk::DynamicState::PRIMITIVE_TOPOLOGY,
+        ];
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
         let formats: Vec<vk::Format> = desc.targets.iter().map(|t| format(t.format)).collect();
         let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
@@ -1232,7 +1261,7 @@ impl Device for VkDevice {
             }
         }
         let raw = r.map_err(|(_, e)| anyhow!("vkCreateGraphicsPipelines({}): {e:?}", desc.label))?[0];
-        Ok(Pipeline { inner: i.clone(), raw, point: vk::PipelineBindPoint::GRAPHICS })
+        Ok(Pipeline { inner: i.clone(), raw, point: vk::PipelineBindPoint::GRAPHICS, topology: topo })
     }
 
     fn create_timeline(&self, initial: u64) -> Result<Timeline> {
@@ -1289,6 +1318,7 @@ impl Device for VkDevice {
             cmd,
             graphics: slot.flags.contains(vk::QueueFlags::GRAPHICS),
             point: vk::PipelineBindPoint::COMPUTE,
+            primitive_set: false,
         })
     }
 
@@ -1459,7 +1489,16 @@ impl CommandList<VkDevice> for List {
                 self.cmd,
                 &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+            // A reset D3D12 list's state (as vkd3d-proton's reset): stencil
+            // reference 0, blend factor D3D12_DEFAULT_BLEND_FACTOR_* (1.0),
+            // depth bounds 0..1.
+            if self.graphics {
+                d.cmd_set_stencil_reference(self.cmd, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
+                d.cmd_set_blend_constants(self.cmd, &[1.0; 4]);
+                d.cmd_set_depth_bounds(self.cmd, 0.0, 1.0);
+            }
         }
+        self.primitive_set = false;
         Ok(())
     }
 
@@ -1592,6 +1631,9 @@ impl CommandList<VkDevice> for List {
     fn set_pipeline(&mut self, p: &Pipeline) {
         self.point = p.point;
         unsafe { self.inner.device.cmd_bind_pipeline(self.cmd, p.point, p.raw) };
+        if p.point == vk::PipelineBindPoint::GRAPHICS && !self.primitive_set {
+            unsafe { self.inner.device.cmd_set_primitive_topology(self.cmd, p.topology) };
+        }
     }
 
     fn push(&mut self, offset: u32, data: &[u32]) {
@@ -1700,6 +1742,91 @@ impl CommandList<VkDevice> for List {
 
     fn draw_indexed_indirect(&mut self, args: &Buffer, offset: u64, count: u32) {
         unsafe { self.inner.device.cmd_draw_indexed_indirect(self.cmd, args.raw, offset, count, 20) };
+    }
+
+    fn draw_indirect_count(&mut self, args: &Buffer, offset: u64, max: u32, stride: u32, count: Option<IndirectCount<'_, VkDevice>>) {
+        let d = &self.inner.device;
+        unsafe {
+            match count {
+                None => d.cmd_draw_indirect(self.cmd, args.raw, offset, max, stride),
+                Some(c) => d.cmd_draw_indirect_count(self.cmd, args.raw, offset, c.buffer.raw, c.offset, max, stride),
+            }
+        }
+    }
+
+    fn draw_indexed_indirect_count(
+        &mut self,
+        args: &Buffer,
+        offset: u64,
+        max: u32,
+        stride: u32,
+        count: Option<IndirectCount<'_, VkDevice>>,
+    ) {
+        let d = &self.inner.device;
+        unsafe {
+            match count {
+                None => d.cmd_draw_indexed_indirect(self.cmd, args.raw, offset, max, stride),
+                Some(c) => d.cmd_draw_indexed_indirect_count(self.cmd, args.raw, offset, c.buffer.raw, c.offset, max, stride),
+            }
+        }
+    }
+
+    fn draw_mesh(&mut self, x: u32, y: u32, z: u32) {
+        let m = self.inner.mesh.as_ref().expect("a mesh draw without VK_EXT_mesh_shader");
+        unsafe { m.cmd_draw_mesh_tasks(self.cmd, x, y, z) };
+    }
+
+    fn draw_mesh_indirect_count(
+        &mut self,
+        args: &Buffer,
+        offset: u64,
+        max: u32,
+        stride: u32,
+        count: Option<IndirectCount<'_, VkDevice>>,
+    ) {
+        let m = self.inner.mesh.as_ref().expect("a mesh draw without VK_EXT_mesh_shader");
+        unsafe {
+            match count {
+                None => m.cmd_draw_mesh_tasks_indirect(self.cmd, args.raw, offset, max, stride),
+                Some(c) => m.cmd_draw_mesh_tasks_indirect_count(self.cmd, args.raw, offset, c.buffer.raw, c.offset, max, stride),
+            }
+        }
+    }
+
+    fn set_vertex_buffers(&mut self, first: u32, views: &[VertexBuffer<'_, VkDevice>]) {
+        let buffers: Vec<vk::Buffer> = views.iter().map(|v| v.buffer.raw).collect();
+        let offsets: Vec<u64> = views.iter().map(|v| v.offset).collect();
+        let sizes: Vec<u64> = views.iter().map(|v| v.size).collect();
+        let strides: Vec<u64> = views.iter().map(|v| u64::from(v.stride)).collect();
+        unsafe { self.inner.device.cmd_bind_vertex_buffers2(self.cmd, first, &buffers, &offsets, Some(&sizes), Some(&strides)) };
+    }
+
+    fn set_primitive(&mut self, p: Primitive) {
+        let t = match p {
+            Primitive::PointList => vk::PrimitiveTopology::POINT_LIST,
+            Primitive::LineList => vk::PrimitiveTopology::LINE_LIST,
+            Primitive::LineStrip => vk::PrimitiveTopology::LINE_STRIP,
+            Primitive::TriangleList => vk::PrimitiveTopology::TRIANGLE_LIST,
+            Primitive::TriangleStrip => vk::PrimitiveTopology::TRIANGLE_STRIP,
+            Primitive::LineListAdj => vk::PrimitiveTopology::LINE_LIST_WITH_ADJACENCY,
+            Primitive::LineStripAdj => vk::PrimitiveTopology::LINE_STRIP_WITH_ADJACENCY,
+            Primitive::TriangleListAdj => vk::PrimitiveTopology::TRIANGLE_LIST_WITH_ADJACENCY,
+            Primitive::TriangleStripAdj => vk::PrimitiveTopology::TRIANGLE_STRIP_WITH_ADJACENCY,
+        };
+        self.primitive_set = true;
+        unsafe { self.inner.device.cmd_set_primitive_topology(self.cmd, t) };
+    }
+
+    fn set_stencil_ref(&mut self, reference: u32) {
+        unsafe { self.inner.device.cmd_set_stencil_reference(self.cmd, vk::StencilFaceFlags::FRONT_AND_BACK, reference) };
+    }
+
+    fn set_blend_factor(&mut self, factor: [f32; 4]) {
+        unsafe { self.inner.device.cmd_set_blend_constants(self.cmd, &factor) };
+    }
+
+    fn set_depth_bounds(&mut self, min: f32, max: f32) {
+        unsafe { self.inner.device.cmd_set_depth_bounds(self.cmd, min, max) };
     }
 
     fn reset_queries(&mut self, pool: &QueryPool, first: u32, count: u32) {

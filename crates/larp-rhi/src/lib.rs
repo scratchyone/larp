@@ -565,6 +565,55 @@ pub enum IndexFormat {
     U32,
 }
 
+/// Primitive topologies set per draw (`IASetPrimitiveTopology`), beside the
+/// pipeline's [`Topology`] class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Primitive {
+    PointList,
+    LineList,
+    LineStrip,
+    TriangleList,
+    TriangleStrip,
+    LineListAdj,
+    LineStripAdj,
+    TriangleListAdj,
+    TriangleStripAdj,
+}
+
+impl Primitive {
+    /// From a `D3D_PRIMITIVE_TOPOLOGY` (patch lists are not here).
+    pub const fn from_d3d(v: u32) -> Option<Self> {
+        Some(match v {
+            1 => Primitive::PointList,
+            2 => Primitive::LineList,
+            3 => Primitive::LineStrip,
+            4 => Primitive::TriangleList,
+            5 => Primitive::TriangleStrip,
+            10 => Primitive::LineListAdj,
+            11 => Primitive::LineStripAdj,
+            12 => Primitive::TriangleListAdj,
+            13 => Primitive::TriangleStripAdj,
+            _ => return None,
+        })
+    }
+}
+
+/// One vertex buffer binding: `size` bytes from `offset`, `stride` bytes a
+/// record (`D3D12_VERTEX_BUFFER_VIEW`; Vulkan's stride is dynamic).
+pub struct VertexBuffer<'a, D: Device> {
+    pub buffer: &'a D::Buffer,
+    pub offset: u64,
+    pub size: u64,
+    pub stride: u32,
+}
+
+/// An indirect count: the dword at `offset` of `buffer` bounds the records
+/// run to `min(max, count)` (D3D12's `pCountBuffer`, Vulkan's `*IndirectCount`).
+pub struct IndirectCount<'a, D: Device> {
+    pub buffer: &'a D::Buffer,
+    pub offset: u64,
+}
+
 /// One range of a reserved buffer: bound to heap memory, or unbound.
 pub struct SparseBind<'a, H> {
     pub offset: u64,
@@ -691,6 +740,23 @@ pub trait CommandList<D: Device>: Send {
     fn draw_indexed(&mut self, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32);
     fn draw_indirect(&mut self, args: &D::Buffer, offset: u64, count: u32);
     fn draw_indexed_indirect(&mut self, args: &D::Buffer, offset: u64, count: u32);
+    /// Up to `max` draw records of `stride` bytes from `offset`, bounded by `count` when given.
+    fn draw_indirect_count(&mut self, args: &D::Buffer, offset: u64, max: u32, stride: u32, count: Option<IndirectCount<'_, D>>);
+    fn draw_indexed_indirect_count(&mut self, args: &D::Buffer, offset: u64, max: u32, stride: u32, count: Option<IndirectCount<'_, D>>);
+    /// `DispatchMesh` (needs [`Caps::mesh_shaders`]).
+    fn draw_mesh(&mut self, x: u32, y: u32, z: u32);
+    /// Mesh dispatch records (3 dwords each) as [`CommandList::draw_indirect_count`].
+    fn draw_mesh_indirect_count(&mut self, args: &D::Buffer, offset: u64, max: u32, stride: u32, count: Option<IndirectCount<'_, D>>);
+    /// `IASetVertexBuffers(first, views)`.
+    fn set_vertex_buffers(&mut self, first: u32, views: &[VertexBuffer<'_, D>]);
+    /// `IASetPrimitiveTopology` (within the pipeline's topology class).
+    fn set_primitive(&mut self, primitive: Primitive);
+    /// `OMSetStencilRef`.
+    fn set_stencil_ref(&mut self, reference: u32);
+    /// `OMSetBlendFactor`.
+    fn set_blend_factor(&mut self, factor: [f32; 4]);
+    /// `OMSetDepthBounds`.
+    fn set_depth_bounds(&mut self, min: f32, max: f32);
 
     fn reset_queries(&mut self, pool: &D::QueryPool, first: u32, count: u32);
     fn timestamp(&mut self, pool: &D::QueryPool, index: u32);
