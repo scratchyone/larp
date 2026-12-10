@@ -215,8 +215,14 @@ impl Texture {
 pub struct Heap {
     inner: Arc<Inner>,
     memory: vk::DeviceMemory,
+    /// The whole heap, mapped once for its life (mapped kinds): a
+    /// VkDeviceMemory may be mapped only once at a time, so the buffers
+    /// placed in it point into this mapping.
+    mapped: *mut u8,
     pub desc: HeapDesc,
 }
+unsafe impl Send for Heap {}
+unsafe impl std::marker::Sync for Heap {}
 
 impl Drop for Heap {
     fn drop(&mut self) {
@@ -459,9 +465,15 @@ impl Inner {
         let wants: &[M] = match mem {
             MemKind::Device => &[M::DEVICE_LOCAL],
             MemKind::Upload => &[M::HOST_VISIBLE | M::HOST_COHERENT],
-            MemKind::Readback => &[M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED, M::HOST_VISIBLE | M::HOST_COHERENT],
+            MemKind::Readback | MemKind::Shared => {
+                &[M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED, M::HOST_VISIBLE | M::HOST_COHERENT]
+            }
+            MemKind::GpuUpload => {
+                let big = gpu_upload_type(&self.mem_props).map(|(t, _)| t).filter(|t| bits & (1 << t) != 0);
+                return big.ok_or_else(|| anyhow!("no large-BAR memory type in {bits:#x}"));
+            }
         };
-        let avoid = if mem == MemKind::Upload { M::DEVICE_LOCAL } else { M::empty() };
+        let avoid = if matches!(mem, MemKind::Upload | MemKind::Shared) { M::DEVICE_LOCAL } else { M::empty() };
         for pass in 0..2 {
             for want in wants {
                 for i in 0..self.mem_props.memory_type_count {
@@ -645,6 +657,8 @@ impl VkDevice {
             .shader_int16(core.shader_int16 == vk::TRUE)
             .sparse_binding(core.sparse_binding == vk::TRUE)
             .sparse_residency_buffer(core.sparse_residency_buffer == vk::TRUE)
+            .sparse_residency_image2_d(core.sparse_residency_image2_d == vk::TRUE)
+            .sparse_residency_image3_d(core.sparse_residency_image3_d == vk::TRUE)
             .shader_storage_image_write_without_format(core.shader_storage_image_write_without_format == vk::TRUE)
             .shader_storage_image_read_without_format(core.shader_storage_image_read_without_format == vk::TRUE)
             .fragment_stores_and_atomics(core.fragment_stores_and_atomics == vk::TRUE)
@@ -889,6 +903,12 @@ impl VkDevice {
             subgroup_sizes: (sg_props.min_subgroup_size, sg_props.max_subgroup_size),
             timestamp_hz: [ts(0), ts(1), ts(2)],
             queues: [true, compute.is_some(), copy.is_some()],
+            gpu_upload: gpu_upload_type(&mem_props).is_some(),
+            gpu_upload_bytes: gpu_upload_type(&mem_props).map_or(0, |(_, b)| b),
+            sparse_textures: (
+                sparse_buffers && core.sparse_residency_image2_d == vk::TRUE,
+                sparse_buffers && core.sparse_residency_image3_d == vk::TRUE,
+            ),
         };
         let inner = Arc::new(Inner {
             _entry: entry,
@@ -987,7 +1007,18 @@ impl Device for VkDevice {
         };
         let req = vk::MemoryRequirements { size: desc.size, alignment: 65536, memory_type_bits: bits };
         let memory = self.inner.allocate(req, desc.mem, desc.usage == HeapUse::Buffers)?;
-        Ok(Heap { inner: self.inner.clone(), memory, desc: *desc })
+        let mapped = if desc.mem.mapped() {
+            match unsafe { self.inner.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
+                Ok(p) => p as *mut u8,
+                Err(e) => {
+                    unsafe { self.inner.device.free_memory(memory, None) };
+                    return Err(e).context("vkMapMemory");
+                }
+            }
+        } else {
+            std::ptr::null_mut()
+        };
+        Ok(Heap { inner: self.inner.clone(), memory, mapped, desc: *desc })
     }
 
     fn buffer_footprint(&self, desc: &BufferDesc) -> (u64, u64) {
@@ -1025,8 +1056,9 @@ impl Device for VkDevice {
         if let Some(m) = memory {
             unsafe { d.bind_buffer_memory(raw, m, offset) }.context("vkBindBufferMemory")?;
         }
-        let mapped = match (mem_kind, memory) {
-            (MemKind::Upload | MemKind::Readback, Some(m)) => unsafe {
+        let mapped = match (&at, memory) {
+            (Placement::Placed(h, off), _) if !h.mapped.is_null() => unsafe { h.mapped.add(*off as usize) },
+            (Placement::Committed, Some(m)) if mem_kind.mapped() => unsafe {
                 d.map_memory(m, offset, desc.size, vk::MemoryMapFlags::empty()).context("vkMapMemory")? as *mut u8
             },
             _ => std::ptr::null_mut(),
@@ -1037,7 +1069,18 @@ impl Device for VkDevice {
 
     fn create_texture(&self, desc: &TextureDesc, at: Placement<'_, Heap>) -> Result<Texture> {
         let d = &self.inner.device;
-        let raw = unsafe { d.create_image(&image_info(desc), None) }.context("vkCreateImage")?;
+        let reserved = matches!(at, Placement::Reserved);
+        if reserved {
+            let ok = match desc.dim {
+                TextureDim::D2 => self.caps.sparse_textures.0,
+                TextureDim::D3 => self.caps.sparse_textures.1,
+            };
+            if !ok {
+                bail!("no reserved {:?} textures on this device", desc.dim);
+            }
+        }
+        let info = if reserved { sparse_image_info(desc) } else { image_info(desc) };
+        let raw = unsafe { d.create_image(&info, None) }.context("vkCreateImage")?;
         let req = unsafe { d.get_image_memory_requirements(raw) };
         let own = match at {
             Placement::Committed => {
@@ -1049,7 +1092,7 @@ impl Device for VkDevice {
                 unsafe { d.bind_image_memory(raw, h.memory, off) }?;
                 None
             }
-            Placement::Reserved => bail!("reserved textures are not supported yet"),
+            Placement::Reserved => None,
         };
         Ok(Texture { inner: self.inner.clone(), raw, own, desc: *desc, views: Mutex::new(HashMap::new()) })
     }
@@ -1416,6 +1459,105 @@ impl Device for VkDevice {
             .signal_semaphores(&ssem)
             .buffer_binds(&buf_binds)
             .push_next(&mut tl);
+        let _g = slot.lock.lock().unwrap();
+        unsafe { self.inner.device.queue_bind_sparse(slot.queue, &[info], vk::Fence::null()) }.context("vkQueueBindSparse")?;
+        Ok(())
+    }
+
+    fn texture_tiles(&self, desc: &TextureDesc) -> Option<TileShape> {
+        let ok = match desc.dim {
+            TextureDim::D2 => self.caps.sparse_textures.0,
+            TextureDim::D3 => self.caps.sparse_textures.1,
+        };
+        if !ok {
+            return None;
+        }
+        let d = &self.inner.device;
+        let raw = unsafe { d.create_image(&sparse_image_info(desc), None) }.ok()?;
+        let reqs = unsafe { d.get_image_sparse_memory_requirements(raw) };
+        let alignment = unsafe { d.get_image_memory_requirements(raw) }.alignment;
+        unsafe { d.destroy_image(raw, None) };
+        let r = reqs.iter().find(|r| r.format_properties.aspect_mask.intersects(
+            vk::ImageAspectFlags::COLOR | vk::ImageAspectFlags::DEPTH,
+        ))?;
+        let g = r.format_properties.image_granularity;
+        let single = r.format_properties.flags.contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL);
+        Some(TileShape {
+            tile: [g.width, g.height, g.depth],
+            tile_bytes: alignment,
+            standard_mips: r.image_mip_tail_first_lod.min(desc.mips),
+            tail_offset: r.image_mip_tail_offset,
+            tail_bytes: r.image_mip_tail_size,
+            tail_per_layer: !single && r.image_mip_tail_size > 0,
+            tail_stride: r.image_mip_tail_stride,
+        })
+    }
+
+    fn bind_sparse_texture(
+        &self,
+        queue: QueueKind,
+        texture: &Texture,
+        binds: &[TextureSparseBind<'_, Heap>],
+        tail: &[TailBind<'_, Heap>],
+        waits: &[(&Timeline, u64)],
+        signals: &[(&Timeline, u64)],
+    ) -> Result<()> {
+        let mut slot = &self.inner.queues[queue as usize];
+        if !slot.flags.contains(vk::QueueFlags::SPARSE_BINDING) {
+            slot = &self.inner.queues[QueueKind::Graphics as usize];
+            if !slot.flags.contains(vk::QueueFlags::SPARSE_BINDING) {
+                bail!("no sparse binding queue");
+            }
+        }
+        let shape = self.texture_tiles(&texture.desc).ok_or_else(|| anyhow!("texture is not reservable"))?;
+        let aspect = texture.aspect();
+        let mut image = Vec::with_capacity(binds.len());
+        for b in binds {
+            let (memory, memory_offset) = b.memory.map_or((vk::DeviceMemory::null(), 0), |(h, o)| (h.memory, o));
+            let [tw, th, td] = shape.tile;
+            let (mw, mh, md) = (
+                (texture.desc.width >> b.mip).max(1),
+                (texture.desc.height >> b.mip).max(1),
+                if texture.desc.dim == TextureDim::D3 { (texture.desc.depth_or_layers >> b.mip).max(1) } else { 1 },
+            );
+            let offset = vk::Offset3D { x: (b.at[0] * tw) as i32, y: (b.at[1] * th) as i32, z: (b.at[2] * td) as i32 };
+            // Whole tiles, but clipped to the mip's edge (Vulkan wants the
+            // extent to end at the edge where a tile passes it).
+            let extent = vk::Extent3D {
+                width: (b.size[0] * tw).min(mw - offset.x as u32),
+                height: (b.size[1] * th).min(mh - offset.y as u32),
+                depth: (b.size[2] * td).min(md - offset.z as u32),
+            };
+            image.push(vk::SparseImageMemoryBind {
+                subresource: vk::ImageSubresource { aspect_mask: aspect, mip_level: b.mip, array_layer: b.layer },
+                offset,
+                extent,
+                memory,
+                memory_offset,
+                flags: vk::SparseMemoryBindFlags::empty(),
+            });
+        }
+        let opaque: Vec<vk::SparseMemoryBind> = tail
+            .iter()
+            .map(|t| {
+                let (memory, memory_offset) = t.memory.map_or((vk::DeviceMemory::null(), 0), |(h, o)| (h.memory, o));
+                vk::SparseMemoryBind { resource_offset: t.offset, size: t.size, memory, memory_offset, flags: Default::default() }
+            })
+            .collect();
+        let image_binds = [vk::SparseImageMemoryBindInfo::default().image(texture.raw).binds(&image)];
+        let opaque_binds = [vk::SparseImageOpaqueMemoryBindInfo::default().image(texture.raw).binds(&opaque)];
+        let wsem: Vec<vk::Semaphore> = waits.iter().map(|(t, _)| t.raw).collect();
+        let wval: Vec<u64> = waits.iter().map(|(_, v)| *v).collect();
+        let ssem: Vec<vk::Semaphore> = signals.iter().map(|(t, _)| t.raw).collect();
+        let sval: Vec<u64> = signals.iter().map(|(_, v)| *v).collect();
+        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wval).signal_semaphore_values(&sval);
+        let mut info = vk::BindSparseInfo::default().wait_semaphores(&wsem).signal_semaphores(&ssem).push_next(&mut tl);
+        if !image.is_empty() {
+            info = info.image_binds(&image_binds);
+        }
+        if !opaque.is_empty() {
+            info = info.image_opaque_binds(&opaque_binds);
+        }
         let _g = slot.lock.lock().unwrap();
         unsafe { self.inner.device.queue_bind_sparse(slot.queue, &[info], vk::Fence::null()) }.context("vkQueueBindSparse")?;
         Ok(())
@@ -1915,3 +2057,20 @@ impl CommandList<VkDevice> for List {
     }
 }
 
+
+/// The DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT memory type on the
+/// largest heap, if that heap is past 256 MiB (a resizable BAR, not the
+/// legacy 256 MiB window): the type and its heap's bytes.
+fn gpu_upload_type(p: &vk::PhysicalDeviceMemoryProperties) -> Option<(u32, u64)> {
+    use vk::MemoryPropertyFlags as M;
+    let want = M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT;
+    (0..p.memory_type_count)
+        .filter(|&i| p.memory_types[i as usize].property_flags.contains(want))
+        .map(|i| (i, p.memory_heaps[p.memory_types[i as usize].heap_index as usize].size))
+        .filter(|&(_, bytes)| bytes > 256 << 20)
+        .max_by_key(|&(_, bytes)| bytes)
+}
+
+fn sparse_image_info(desc: &TextureDesc) -> vk::ImageCreateInfo<'static> {
+    image_info(desc).flags(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY)
+}
