@@ -117,6 +117,40 @@ pub fn lift(input: &LiftInput<'_>) -> Result<Lifted, LiftError> {
             .collect(),
     };
     let fixes = divergent_loops(p, st).map_err(|b| LiftError::Lanes(format!("b{b}: a scalar value out of a divergent loop")))?;
+    l.pixel = input.native.is_some_and(|n| n.stage == larp_shader::HwStage::Ps);
+    if l.pixel {
+        // which blocks every way into has already made its final (done) export, in reverse
+        // postorder as today's path decides it: a lane that ends elsewhere was killed
+        let done = |b: usize| p.blocks[b].insts.iter().any(|i| matches!(i.fields, Fields::Exp { done: true, .. }));
+        let mut post = Vec::new();
+        let mut seen = vec![false; n];
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(&mut (b, ref mut k)) = stack.last_mut() {
+            let ss: Vec<usize> = match st.exits[b] {
+                LaneExit::Jump(t) => vec![t],
+                LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+                _ => vec![],
+            };
+            if *k < ss.len() {
+                let x = ss[*k];
+                *k += 1;
+                if !seen[x] {
+                    seen[x] = true;
+                    stack.push((x, 0));
+                }
+            } else {
+                post.push(b);
+                stack.pop();
+            }
+        }
+        let mut exported = vec![false; n];
+        for &b in post.iter().rev() {
+            let preds: Vec<usize> = p.blocks[b].preds.iter().copied().filter(|&q| reached[q]).collect();
+            exported[b] = !preds.is_empty() && preds.iter().all(|&q| exported[q] || done(q));
+        }
+        l.exported = (0..n).map(|b| exported[b] || done(b)).collect();
+    }
     l.classify_wave_phis();
     for fx in fixes {
         let cnt = l.f.new_var(Ty::I32, VarKind::Flag);
@@ -183,6 +217,17 @@ struct L<'a> {
     loop_exit: HashMap<usize, (Var, Vec<Value>)>,
     /// Scalar phis at divergent joins: the variable each edge sets to its way's rank.
     wave_phis: HashMap<Value, Var>,
+    /// A pixel program (kills follow today's path's whole-quad rule).
+    pixel: bool,
+    /// Pixel: per block, every way through it has made the final (done) export.
+    exported: Vec<bool>,
+    /// The index of the instruction being lifted in its block.
+    cur_inst: usize,
+    /// Per block, whether a quad's lanes are in it together.
+    quad_whole: Option<Vec<bool>>,
+    /// The block each value is written in, and the block being lifted.
+    def_block: HashMap<Value, usize>,
+    cur_block: usize,
     /// The guard of the instruction being lifted.
     cur_guard: Option<V>,
     /// The DPP permutation of the VALU instruction being lifted (its src0).
@@ -233,6 +278,19 @@ impl<'a> L<'a> {
             in_mask: HashSet::new(),
             dpp: None,
             cur_guard: None,
+            pixel: false,
+            exported: Vec::new(),
+            cur_inst: 0,
+            quad_whole: larp_shader::emit::decomp_quad_blocks(st),
+            def_block: p
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(b, blk)| {
+                    blk.phis.iter().map(|ph| ph.value).chain(blk.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1))).map(move |v| (v, b))
+                })
+                .collect(),
+            cur_block: 0,
             wave_phis: HashMap::new(),
             loop_count: HashMap::new(),
             loop_exit: HashMap::new(),
@@ -252,7 +310,7 @@ impl<'a> L<'a> {
             Op::ReadFirstLane | Op::ReadLane | Op::Ballot | Op::WaveAny | Op::WaveAll | Op::WaveMax | Op::ReadFirstWhere | Op::Const(_) => {
                 Uniformity::Uniform
             }
-            Op::LaneId | Op::Lanes(_) | Op::DppWrites(_) | Op::Derivative { .. } | Op::Interp { .. } | Op::Undef | Op::Machine(_) => {
+            Op::LaneId | Op::IsHelper | Op::Lanes(_) | Op::DppWrites(_) | Op::Derivative { .. } | Op::Interp { .. } | Op::Undef | Op::Machine(_) => {
                 Uniformity::Varying
             }
             Op::VarGet(_) => Uniformity::Varying,
@@ -473,9 +531,30 @@ impl<'a> L<'a> {
                 let m = self.k64(c);
                 Ok(self.lane_bit_of(m))
             }
-            Atom::Quad(v) | Atom::QuadLive(v) => {
+            Atom::Quad(v) => {
                 let b = self.mask_bit(v)?;
                 Ok(self.emit(Op::QuadAny, Ty::I1, vec![b]))
+            }
+            // A kill's way on, as today's path has it: asked of the quad (some lane live,
+            // helpers not) only in the block that kills, where the quad is together; true
+            // everywhere else (a lane that got past the kill went on, and killed lanes of a
+            // quad with a live lane run on as helpers until their export discards them).
+            Atom::QuadLive(v) => {
+                let at_kill = self.pixel
+                    && self.def_block.get(&v) == Some(&self.cur_block)
+                    && self.quad_whole.as_ref().is_some_and(|w| w.get(self.cur_block).copied().unwrap_or(false));
+                let Some(&live) = self.st.masks.get(&v).filter(|_| at_kill) else {
+                    return Ok(self.k1(true));
+                };
+                if !self.in_mask.insert(v) {
+                    return Ok(self.k1(true));
+                }
+                let own = self.boolean(live);
+                self.in_mask.remove(&v);
+                let own = own?;
+                let helper = self.emit(Op::IsHelper, Ty::I1, vec![]);
+                let own = self.emit(Op::AndNot, Ty::I1, vec![own, helper]);
+                Ok(self.emit(Op::QuadAny, Ty::I1, vec![own]))
             }
         }
     }
@@ -932,6 +1011,7 @@ impl<'a> L<'a> {
     // ---------------------------------------------------------------- instructions
 
     fn lift_block(&mut self, b: usize) -> Result<Option<V>, String> {
+        self.cur_block = b;
         self.casts.clear();
         self.vectors.clear();
         self.halves.clear();
@@ -1014,6 +1094,7 @@ impl<'a> L<'a> {
         }
         for (k, inst) in block.insts.iter().enumerate() {
             self.origin = Origin::new(b, k);
+            self.cur_inst = k;
             let guard = self.st.guards.get(b).and_then(|g| g.get(k)).copied().flatten();
             let mark = self.code.len();
             let outs = self.out.len();
@@ -1049,6 +1130,12 @@ impl<'a> L<'a> {
             }
         }
         self.origin = Origin::new(b, block.insts.len());
+        if self.pixel && self.st.exits[b] == LaneExit::End && !self.exported.get(b).copied().unwrap_or(false) {
+            // a pixel lane that leaves without its final export was killed (today's path
+            // discards it here)
+            let t = self.k1(true);
+            self.effect(Op::Kill, vec![t]);
+        }
         let cond = match self.st.exits[b] {
             LaneExit::Branch { when, .. } => {
                 let w = self.boolean(when).map_err(|e| format!("lanes: b{b}: branch: {e}"))?;
@@ -1341,6 +1428,22 @@ impl<'a> L<'a> {
                     }
                 }
                 let op = Op::Export { target: ExpTarget(*target), en, compr: *compr, done: *done, vm: *vm };
+                if self.pixel
+                    && let Some(g) = guard
+                {
+                    // the lanes outside a pixel's final export's EXEC are discarded (also at
+                    // an export before it under the same EXEC), as today's path does
+                    let (b, k) = (self.cur_block, self.cur_inst);
+                    let blk = &self.p.blocks[b];
+                    let same = self.st.guards[b][k];
+                    let later_done = (k + 1..blk.insts.len()).any(|j| {
+                        matches!(blk.insts[j].fields, Fields::Exp { done: true, .. }) && self.st.guards[b][j] == same
+                    });
+                    if *done || later_done {
+                        let off = self.emit(Op::Not, Ty::I1, vec![g]);
+                        self.effect(Op::Kill, vec![off]);
+                    }
+                }
                 self.effectful(inst, op, args, None, guard)
             }
             Fields::Vintrp { dst, src, attr } => {

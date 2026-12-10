@@ -498,6 +498,9 @@ pub enum Op {
     /// Whole-quad: is the I1 set in any of the quad's four lanes, inactive (helper or
     /// killed) lanes included (`s_wqm` on a mask, a pixel program's live mask).
     QuadAny,
+    /// I1: this lane is a helper lane (it runs only so its quad has derivatives; it was
+    /// never covered, so the console's live mask does not have it).
+    IsHelper,
 
     // ---- memory / resources ----
     /// Load `ty` from `space`. Args: the descriptor (`<4 x i32>`) or 64-bit base address
@@ -528,7 +531,10 @@ pub enum Op {
     Barrier,
     /// `s_waitcnt`-free memory fence by ISA name (buffer_gl0_inv etc.): ordering only.
     Fence(&'static str),
-    /// Discard the lane (the lane leaves the program; pixel shaders).
+    /// Pixel discard (`dx.op.discard`): in lanes where the I1 arg holds (no arg: every
+    /// running lane), the pixel's outputs are dropped; the lane runs on as a helper (its
+    /// quad's derivatives still see it). The lift places it where today's path discards: a
+    /// lane outside a final export's EXEC, and a lane leaving without its final export.
     Kill,
     /// `s_sendmsg` and friends that have effects (GS emit/cut, done), and `s_setreg*`
     /// (a hardware register such as MODE set: args are the source values), by ISA name and
