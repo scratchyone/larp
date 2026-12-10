@@ -101,6 +101,8 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+#[cfg(test)]
+mod finite_proven_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -196,7 +198,8 @@ pub fn loop_report() -> bool {
 ///   256 carries of adds that cannot wrap, and clamped shifted buffer
 ///   offsets as one clamp and an add.
 ///   512 eliminates or narrows provably redundant `v_mul_legacy_f32`
-///   zero-guards.
+///   zero-guards (constant-table, exponent-bit and half sources proven
+///   finite included).
 ///   1024 one instruction for a value several blocks compute, in the
 ///   block above them all.
 ///   2048 control-flow simplification and guarded facts.
@@ -234,8 +237,19 @@ pub fn loop_report() -> bool {
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = TEST_SHADER_OPT.get() {
+        return passes;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`shader_opt`] as these passes, whatever
+    /// `LARP_SHADER_OPT` says.
+    pub(crate) static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or

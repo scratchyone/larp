@@ -178,7 +178,21 @@ struct Machine<'a> {
     effects: Vec<Effect>,
     /// Kept bits of the values made up for calls and memory ([`run_narrow`]).
     narrow: u64,
+    /// Made-up 16- and 32-bit values are often a float's edge cases
+    /// ([`run_special`]).
+    special: bool,
 }
+
+/// Float edge cases as 32-bit patterns: ±0, ±Inf, quiet and signalling
+/// NaNs, denormals, the extremes of the normal range, ±1.
+const SPECIAL_32: [u32; 14] = [
+    0, 0x8000_0000, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0xffc0_0000, 0x7fa0_0000, 1,
+    0x8000_0001, 0x0080_0000, 0x7f7f_ffff, 0xff7f_ffff, 0x3f80_0000, 0xbf80_0000,
+];
+/// [`SPECIAL_32`] as half patterns.
+const SPECIAL_16: [u16; 12] = [
+    0, 0x8000, 0x7c00, 0xfc00, 0x7e00, 0xfe00, 0x7d00, 1, 0x8001, 0x0400, 0x7bff, 0x3c00,
+];
 
 impl Machine<'_> {
     fn bits(&self, t: Ty) -> Option<u32> {
@@ -210,10 +224,31 @@ impl Machine<'_> {
                     .map(|k| self.shaped(*e, mix(h, u64::from(k))))
                     .collect(),
             ),
+            TypeDef::Int(32) | TypeDef::Float if self.special && mix(h, 0x5bec) % 8 < 3 => {
+                Val::S(u64::from(SPECIAL_32[(mix(h, 0x5bed) % SPECIAL_32.len() as u64) as usize]))
+            }
+            TypeDef::Int(16) | TypeDef::Half if self.special && mix(h, 0x5bec) % 8 < 3 => {
+                Val::S(u64::from(SPECIAL_16[(mix(h, 0x5bed) % SPECIAL_16.len() as u64) as usize]))
+            }
             TypeDef::Int(b) => Val::S(h & self.narrow & Self::mask(*b)),
             TypeDef::Half => Val::S(h & self.narrow & 0xffff),
             TypeDef::Float => Val::S(h & self.narrow & 0xffff_ffff),
             _ => Val::S(h),
+        }
+    }
+    /// The word at `at` of an internal constant table (`@code`): addresses
+    /// of global `g` are `(g + 1) << 40` plus the element index.
+    fn table_word(&self, at: u64) -> Option<u64> {
+        let g = usize::try_from((at >> 40).checked_sub(1)?).ok()?;
+        let init = self.m.globals.get(g)?.init?;
+        let Const::Aggregate(elems) = &self.m.consts[init as usize].1 else {
+            return None;
+        };
+        let k = usize::try_from(at & 0xff_ffff_ffff).ok()?;
+        match self.m.consts[*elems.get(k)? as usize].1 {
+            Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+            Const::Float(b) => Some(u64::from(b)),
+            _ => None,
         }
     }
     fn constant(&self, i: u32) -> Val {
@@ -796,12 +831,17 @@ impl Machine<'_> {
                     }
                     Op::Load(p) => {
                         let at = self.get(*p).s();
-                        let x = self
-                            .mem
-                            .get(&(0, at))
-                            .copied()
-                            .unwrap_or_else(|| hash_all(self.seed ^ 2, &[at]));
-                        Some(self.shaped(ty, x))
+                        match self.table_word(at) {
+                            Some(x) => Some(Val::S(x)),
+                            None => {
+                                let x = self
+                                    .mem
+                                    .get(&(0, at))
+                                    .copied()
+                                    .unwrap_or_else(|| hash_all(self.seed ^ 2, &[at]));
+                                Some(self.shaped(ty, x))
+                            }
+                        }
                     }
                     Op::Store(p, v) => {
                         let at = self.get(*p).s();
@@ -881,8 +921,21 @@ pub(crate) fn run(m: &Module, seed: u64, limit: usize) -> Record {
 /// `narrow`: small values take the branches that compare them with small
 /// constants (a lane index, a count, a flag) both ways.
 pub(crate) fn run_narrow(m: &Module, seed: u64, limit: usize, narrow: u64) -> Record {
+    run_with(m, seed, limit, narrow, false)
+}
+
+/// [`run_narrow`] with three in eight of the 16- and 32-bit values made up
+/// for calls and memory a float edge case (±0, ±Inf, NaN, a denormal, an
+/// extreme): the inputs where a dropped `v_mul_legacy_f32` zero guard
+/// (`0 × Inf`, `0 × NaN`, `-0.0`) would show.
+pub(crate) fn run_special(m: &Module, seed: u64, limit: usize, narrow: u64) -> Record {
+    run_with(m, seed, limit, narrow, true)
+}
+
+fn run_with(m: &Module, seed: u64, limit: usize, narrow: u64, special: bool) -> Record {
     let mut mach = Machine {
         narrow,
+        special,
         m,
         seed,
         vals: vec![None; m.insts.len()],

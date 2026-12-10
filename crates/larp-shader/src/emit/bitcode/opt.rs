@@ -54,7 +54,11 @@
 //! - [`FINITE_MUL`]: eliminates or narrows `v_mul_legacy_f32` zero-guards
 //!   (`select(a == 0 || b == 0, +0.0, a * b)`) whenever sound float interval
 //!   analysis proves `0 * Inf` / `0 * NaN` cannot occur and `-0.0` is either
-//!   impossible or unobservable at every use.
+//!   impossible or unobservable at every use. Its sources include values
+//!   finite by where their bits come from (`finite_mul_proven`): reads of the
+//!   program's constant table, bit patterns whose exponent cannot be all
+//!   ones, and halves likewise; and compares that read NaN as they read
+//!   `±0.0` count as sinks.
 //!
 //! - [`HOIST`]: one instruction for the values several blocks compute
 //!   that none of them runs before the others (the two sides of a branch,
@@ -218,6 +222,42 @@ pub const MODULE: u32 = DEAD
     | MS_PS_UNIFORM;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
+
+/// `k pred x` as `x swapped k`, for float predicates.
+fn swap_fpred(p: u8) -> u8 {
+    match p {
+        pred::OGT => pred::OLT,
+        pred::OLT => pred::OGT,
+        pred::OGE => pred::OLE,
+        pred::OLE => pred::OGE,
+        pred::UGT => pred::ULT,
+        pred::ULT => pred::UGT,
+        pred::UGE => pred::ULE,
+        pred::ULE => pred::UGE,
+        p => p,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: whether [`finite_mul_proven`] holds.
+    pub(crate) static TEST_FINITE_MUL_PROVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether [`FINITE_MUL`] also takes the finite sources it can prove from
+/// where a value's bits come from (constant tables, exponent bits known
+/// zero, halves) and comparisons that read NaN as they read `±0.0`:
+/// `FINITE_MUL_PROVEN`. Always on outside tests.
+fn finite_mul_proven() -> bool {
+    #[cfg(test)]
+    {
+        TEST_FINITE_MUL_PROVEN.get()
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -9051,6 +9091,100 @@ impl Module {
                 && a.no_neg_zero == b.no_neg_zero
         };
 
+        // Proven finite sources (`finite_mul_proven`): bounds a value has by
+        // where its bits come from, whatever the title's memory holds.
+        let proven = finite_mul_proven();
+        // A 32-bit read of an internal constant table (`@code`, the
+        // program's own literals): the hull of its elements. A denormal
+        // element may be flushed, so it brings its signed zero in too.
+        let table_bounds: Vec<Option<FBound>> = if proven {
+            self.globals
+                .iter()
+                .map(|g| {
+                    let init = g.init?;
+                    let TypeDef::Array(_, elem) = self.types[g.ty.0 as usize] else {
+                        return None;
+                    };
+                    if !matches!(self.types[elem.0 as usize], TypeDef::Int(32) | TypeDef::Float) {
+                        return None;
+                    }
+                    let Const::Aggregate(elems) = &self.consts[init as usize].1 else {
+                        return None;
+                    };
+                    let mut acc: Option<FBound> = None;
+                    for &e in elems {
+                        let bits = match self.consts[e as usize].1 {
+                            Const::Int(x) => x as u32,
+                            Const::Float(b) => b,
+                            _ => return None,
+                        };
+                        let x = f32::from_bits(bits);
+                        let mut fb = FBound::exact_bits(bits);
+                        if x != 0.0 && x.abs() < f32::MIN_POSITIVE {
+                            fb = fb.join(FBound::exact_bits(if x < 0.0 { 0x8000_0000 } else { 0 }));
+                        }
+                        acc = Some(acc.map_or(fb, |a| a.join(fb)));
+                    }
+                    acc
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let table_bound = |m: &Self, p: V| -> Option<FBound> {
+            let V::Inst(pi) = p else { return None };
+            let Op::Gep(_, V::Global(g), idx) = &m.insts[pi as usize].op else {
+                return None;
+            };
+            if idx.len() != 2 || m.int_k(idx[0]).is_none_or(|k| k.1 != 0) {
+                return None;
+            }
+            *table_bounds.get(*g as usize)?
+        };
+        // The float bits of `x` with exponent bits known zero: never Inf or
+        // NaN, and no larger than the largest exponent left; the sign bit
+        // known zero rules out negatives and `-0.0`.
+        let known_bits_bound = |m: &Self, x: V| -> Option<FBound> {
+            let kz = m.known_zeros(x, 32, 4) as u32;
+            let exp_kz = (kz >> 23) & 0xff;
+            if exp_kz == 0 {
+                return None;
+            }
+            let emax = 0xff & !exp_kz;
+            let mag = f32::from_bits((emax << 23) | (0x7f_ffff & !kz));
+            let pos = kz & 0x8000_0000 != 0;
+            Some(FBound {
+                lo: if pos { 0.0 } else { -mag },
+                hi: mag,
+                no_nan: true,
+                no_neg_zero: pos,
+            })
+        };
+        // `legacyF16ToF32` of a half whose exponent bits are known zero in
+        // part: never Inf or NaN.
+        let half_bits_bound = |m: &Self, x: V| -> Option<FBound> {
+            let kz = m.known_zeros(x, 32, 4) as u32;
+            let exp_kz = (kz >> 10) & 0x1f;
+            if exp_kz == 0 {
+                return None;
+            }
+            let emax = 0x1f & !exp_kz;
+            let frac = f64::from(0x3ff & !kz);
+            let mag = if emax == 0 {
+                frac * 2f64.powi(-24)
+            } else {
+                (1.0 + frac / 1024.0) * 2f64.powi(emax as i32 - 15)
+            };
+            let mag = f64_to_f32_up(mag);
+            let pos = kz & 0x8000 != 0;
+            Some(FBound {
+                lo: if pos { 0.0 } else { -mag },
+                hi: mag,
+                no_nan: true,
+                no_neg_zero: pos,
+            })
+        };
+
         // Pass 1: propagate sound float intervals in RPO (with monotone
         // loop-Phi fixpoint + widening under `MS_PS_HOT`).
         let max_fb_rounds = if ms_ps_hot { 8 } else { 1 };
@@ -9144,6 +9278,21 @@ impl Module {
                 let ty = self.insts[i as usize].ty;
                 if is_float_ty(self, ty) {
                     let bnd = match &self.insts[i as usize].op {
+                        Op::Cast(Cast::Bitcast, x)
+                            if proven
+                                && self.int_bits(self.type_of(*x)) == Some(32)
+                                && let Some(fb) = match *x {
+                                    V::Inst(xi) => match self.insts[xi as usize].op {
+                                        Op::Load(p) => table_bound(self, p),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                }
+                                .or_else(|| known_bits_bound(self, *x)) =>
+                        {
+                            fb
+                        }
+                        Op::Load(p) if proven && let Some(fb) = table_bound(self, *p) => fb,
                         Op::Cast(Cast::Bitcast, x) if ms_ps_hot => {
                             if self.int_bits(self.type_of(*x)) == Some(32)
                                 && (self.known_zeros(*x, 32, 4) & 0x8000_0000) != 0
@@ -9385,6 +9534,13 @@ impl Module {
                             let name = self.funcs[*f as usize].name.as_str();
                             let op = args.first().and_then(|&v| self.int_k(v)).map(|k| k.1);
                             match (name, op) {
+                                ("dx.op.legacyF16ToF32", Some(131))
+                                    if proven
+                                        && args.len() == 2
+                                        && let Some(fb) = half_bits_bound(self, args[1]) =>
+                                {
+                                    fb
+                                }
                                 // Saturate: always in [+0.0, 1.0], absorbs NaN/Inf.
                                 ("dx.op.unary.f32", Some(7)) => FBound {
                                     lo: 0.0,
@@ -9722,8 +9878,36 @@ impl Module {
             let op = &m.insts[user as usize].op;
             match op {
                 Op::Phi(_) => (false, bit_alg && nz[user as usize]),
-                // Float comparisons treat -0.0 and +0.0 identically.
-                Op::Cmp(p, _, _) if *p <= pred::TRUE => (false, true),
+                // Float comparisons treat -0.0 and +0.0 identically. Against a
+                // bound that puts `±0.0 pred k` on the side NaN takes (false
+                // when ordered, true when not), NaN is no different either.
+                Op::Cmp(p, x, y) if *p <= pred::TRUE => {
+                    let sink = proven
+                        && *x != *y
+                        && (*x == V::Inst(target) || *y == V::Inst(target))
+                        && {
+                            let (p, k) = if *x == V::Inst(target) {
+                                (*p, get_bound(m, &bounds, *y))
+                            } else {
+                                (swap_fpred(*p), get_bound(m, &bounds, *x))
+                            };
+                            // A denormal `k` may compare as `±0.0` (host FTZ) or not.
+                            let tiny = f32::MIN_POSITIVE;
+                            let may_zero = k.lo < tiny && k.hi > -tiny;
+                            let only_zero = k.lo == 0.0 && k.hi == 0.0;
+                            match p {
+                                pred::FALSE | pred::TRUE => true,
+                                pred::OEQ | pred::UNE => !may_zero,
+                                pred::ONE | pred::UEQ => only_zero,
+                                pred::OGT | pred::ULE => k.lo >= 0.0,
+                                pred::OGE | pred::ULT => k.lo >= tiny,
+                                pred::OLT | pred::UGE => k.hi <= 0.0,
+                                pred::OLE | pred::UGT => k.hi <= -tiny,
+                                _ => false,
+                            }
+                        };
+                    (sink, true)
+                }
                 // Integer truncation conversions treat -0.0 and +0.0 both as 0.
                 Op::Cast(Cast::FpToSi | Cast::FpToUi, _) if bit_alg => (false, true),
                 // Select preserves `-0.0` vs `+0.0` in its chosen arm.
@@ -16252,5 +16436,345 @@ mod cfg_tests {
             consts_before,
             "failed select-bitcast fold must not leak first-arm f32 constant"
         );
+    }
+}
+
+#[cfg(test)]
+mod finite_proven_tests {
+    use super::*;
+
+    /// A module whose `main` is one block, ending in a return.
+    fn mk() -> (Module, usize, Ty, Ty) {
+        let mut m = Module::default();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        m.blocks[b].term = Some(Term::Ret);
+        (m, b, f32t, i32t)
+    }
+
+    fn legacy_mul(m: &mut Module, b: usize, a: V, bb: V) -> V {
+        let mul = m.bin(b, Bin::Mul, a, bb);
+        let zero = m.f32(0);
+        let az = m.cmp(b, pred::OEQ, a, zero);
+        let bz = m.cmp(b, pred::OEQ, bb, zero);
+        let z = m.bin(b, Bin::Or, az, bz);
+        m.select(b, z, zero, mul)
+    }
+
+    fn unknown(m: &mut Module, b: usize, ty: Ty, name: &str) -> V {
+        let ft = m.func_ty(ty, vec![]);
+        let fid = m.function(name, ft, Some(Attr::ReadOnly), false);
+        m.call(b, fid, vec![])
+    }
+
+    fn sink(m: &mut Module, b: usize, f32t: Ty, v: V) {
+        let void = m.void();
+        let ft = m.func_ty(void, vec![f32t]);
+        let fid = m.function("sink", ft, None, false);
+        m.call(b, fid, vec![v]);
+    }
+
+    fn selects(m: &Module) -> usize {
+        m.blocks
+            .iter()
+            .flat_map(|blk| &blk.body)
+            .filter(|&&i| {
+                matches!(m.insts[i as usize].op, Op::Select(..))
+                    && matches!(m.types[m.insts[i as usize].ty.0 as usize], TypeDef::Float)
+            })
+            .count()
+    }
+
+    /// `bitcast(load(@table[min(i, last)]))` for an unknown index `i`, as
+    /// the lowering clamps it.
+    fn table_read(m: &mut Module, b: usize, f32t: Ty, i32t: Ty, table: V, name: &str) -> V {
+        let i = unknown(m, b, i32t, name);
+        let V::Global(g) = table else { unreachable!() };
+        let TypeDef::Array(n, _) = m.types[m.globals[g as usize].ty.0 as usize] else {
+            unreachable!()
+        };
+        let last = m.i32(n - 1);
+        let over = m.cmp(b, pred::IUGT, i, last);
+        let i = m.select(b, over, last, i);
+        let p = m.element(b, table, i);
+        let x = m.load(b, p);
+        m.cast(b, Cast::Bitcast, x, f32t)
+    }
+
+    fn table(m: &mut Module, i32t: Ty, elems: &[f32]) -> V {
+        let arr = m.array(elems.len() as u32, i32t);
+        let fields: Vec<V> = elems.iter().map(|x| m.i32(x.to_bits())).collect();
+        let init = m.aggregate(arr, &fields);
+        m.constant_global("code", init)
+    }
+
+    /// `bitcast(and(u, mask))` for an unknown `u`.
+    fn masked(m: &mut Module, b: usize, f32t: Ty, i32t: Ty, mask: u32, name: &str) -> V {
+        let u = unknown(m, b, i32t, name);
+        let k = m.i32(mask);
+        let x = m.bin(b, Bin::And, u, k);
+        m.cast(b, Cast::Bitcast, x, f32t)
+    }
+
+    /// `legacyF16ToF32(and(u, mask))` for an unknown `u`.
+    fn half(m: &mut Module, b: usize, f32t: Ty, i32t: Ty, mask: u32, name: &str) -> V {
+        let u = unknown(m, b, i32t, name);
+        let k = m.i32(mask);
+        let x = m.bin(b, Bin::And, u, k);
+        let ft = m.func_ty(f32t, vec![i32t, i32t]);
+        let fid = m.function("dx.op.legacyF16ToF32", ft, Some(Attr::ReadNone), false);
+        let op = m.i32(131);
+        m.call(b, fid, vec![op, x])
+    }
+
+    /// Builds the module twice, optimises it with and without the proven
+    /// facts, checks the guards each keeps, and that both leave the same
+    /// effects in 2,048 runs whose made-up values are mostly float edge cases.
+    fn check(build: impl Fn(&mut Module, usize, Ty, Ty), with: usize, without: usize) {
+        let mut out = Vec::new();
+        for proven in [false, true] {
+            TEST_FINITE_MUL_PROVEN.set(proven);
+            let (mut m, b, f32t, i32t) = mk();
+            build(&mut m, b, f32t, i32t);
+            m.optimise(DEAD | FOLD | FINITE_MUL);
+            TEST_FINITE_MUL_PROVEN.set(true);
+            assert_eq!(
+                selects(&m),
+                if proven { with } else { without },
+                "guards kept with proven = {proven}"
+            );
+            let runs: Vec<_> = (0..2048)
+                .map(|seed| super::super::interp::run_special(&m, seed, 1_000, !0).effects)
+                .collect();
+            out.push(runs);
+        }
+        let differ = out[0].iter().zip(&out[1]).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "runs that differ with the proven facts");
+    }
+
+    #[test]
+    fn table_reads_of_finite_nonneg_literals_drop_the_guard() {
+        check(
+            |m, b, f32t, i32t| {
+                let t = table(m, i32t, &[0.0, 0.5, 1.0, 2.0, 1.0e-40]);
+                let a = table_read(m, b, f32t, i32t, t, "i0");
+                let c = table_read(m, b, f32t, i32t, t, "i1");
+                let r = legacy_mul(m, b, a, c);
+                sink(m, b, f32t, r);
+            },
+            0,
+            1,
+        );
+    }
+
+    #[test]
+    fn table_read_times_unknown_keeps_the_guard() {
+        check(
+            |m, b, f32t, i32t| {
+                let t = table(m, i32t, &[0.0, 0.5, 1.0, 2.0]);
+                let a = table_read(m, b, f32t, i32t, t, "i0");
+                let c = unknown(m, b, f32t, "u");
+                let r = legacy_mul(m, b, a, c);
+                sink(m, b, f32t, r);
+            },
+            1,
+            1,
+        );
+    }
+
+    #[test]
+    fn table_with_an_infinity_keeps_the_guard() {
+        check(
+            |m, b, f32t, i32t| {
+                let t = table(m, i32t, &[0.0, 1.0, f32::INFINITY]);
+                let a = table_read(m, b, f32t, i32t, t, "i0");
+                let c = table_read(m, b, f32t, i32t, t, "i1");
+                let r = legacy_mul(m, b, a, c);
+                sink(m, b, f32t, r);
+            },
+            1,
+            1,
+        );
+    }
+
+    #[test]
+    fn negative_table_literals_keep_the_guard_for_the_sign_of_zero() {
+        check(
+            |m, b, f32t, i32t| {
+                let t = table(m, i32t, &[0.0, -1.0, 2.0]);
+                let a = table_read(m, b, f32t, i32t, t, "i0");
+                let c = table_read(m, b, f32t, i32t, t, "i1");
+                let r = legacy_mul(m, b, a, c);
+                sink(m, b, f32t, r);
+            },
+            1,
+            1,
+        );
+    }
+
+    #[test]
+    fn exponent_bits_known_zero_drop_the_guard() {
+        check(
+            |m, b, f32t, i32t| {
+                let a = masked(m, b, f32t, i32t, 0x3fff_ffff, "u0");
+                let c = masked(m, b, f32t, i32t, 0x3f7f_ffff, "u1");
+                let r = legacy_mul(m, b, a, c);
+                sink(m, b, f32t, r);
+            },
+            0,
+            1,
+        );
+    }
+
+    #[test]
+    fn a_full_exponent_keeps_the_guard() {
+        check(
+            |m, b, f32t, i32t| {
+                let a = masked(m, b, f32t, i32t, 0x7fff_ffff, "u0");
+                let c = masked(m, b, f32t, i32t, 0x7fff_ffff, "u1");
+                let r = legacy_mul(m, b, a, c);
+                sink(m, b, f32t, r);
+            },
+            1,
+            1,
+        );
+    }
+
+    #[test]
+    fn halves_without_a_full_exponent_drop_the_guard() {
+        check(
+            |m, b, f32t, i32t| {
+                let a = half(m, b, f32t, i32t, 0x3bff, "u0");
+                let c = half(m, b, f32t, i32t, 0x7bff, "u1");
+                let r = legacy_mul(m, b, a, c);
+                sink(m, b, f32t, r);
+            },
+            0,
+            1,
+        );
+    }
+
+    #[test]
+    fn halves_with_a_full_exponent_keep_the_guard() {
+        check(
+            |m, b, f32t, i32t| {
+                let a = half(m, b, f32t, i32t, 0x7fff, "u0");
+                let c = half(m, b, f32t, i32t, 0x7fff, "u1");
+                let r = legacy_mul(m, b, a, c);
+                sink(m, b, f32t, r);
+            },
+            1,
+            1,
+        );
+    }
+
+    /// `legacy_mul(u0, u1) pred k`, the compare picking 1.0 or 2.0.
+    fn compared(pred_: u8, k: f32, swap: bool) -> impl Fn(&mut Module, usize, Ty, Ty) {
+        move |m, b, f32t, _| {
+            let a = unknown(m, b, f32t, "u0");
+            let c = unknown(m, b, f32t, "u1");
+            let r = legacy_mul(m, b, a, c);
+            let kv = m.f32(k.to_bits());
+            let cmp = if swap { m.cmp(b, pred_, kv, r) } else { m.cmp(b, pred_, r, kv) };
+            let one = m.f32(1.0f32.to_bits());
+            let two = m.f32(2.0f32.to_bits());
+            let s = m.select(b, cmp, one, two);
+            sink(m, b, f32t, s);
+        }
+    }
+
+    #[test]
+    fn compares_that_read_nan_as_zero_drop_the_guard() {
+        for (p, k, swap) in [
+            (pred::OGT, 0.0, false),
+            (pred::OGT, 0.5, false),
+            (pred::OLT, -0.5, false),
+            (pred::OGE, 0.25, false),
+            (pred::OLE, -0.25, false),
+            (pred::OEQ, 3.0, false),
+            (pred::UNE, -3.0, false),
+            (pred::ULT, 0.5, false),
+            (pred::UGT, -0.5, false),
+            (pred::ULE, 0.0, false),
+            (pred::UGE, 0.0, false),
+            (pred::OLT, 0.0, true),
+            (pred::UGT, 1.0, true),
+        ] {
+            check(compared(p, k, swap), 1, 2);
+        }
+    }
+
+    #[test]
+    fn compares_that_tell_nan_from_zero_keep_the_guard() {
+        for (p, k, swap) in [
+            (pred::OGE, 0.0, false),
+            (pred::OLE, 0.0, false),
+            (pred::OEQ, 0.0, false),
+            (pred::UNE, 0.0, false),
+            (pred::ULT, 0.0, false),
+            (pred::UGT, 0.0, false),
+            (pred::OGT, -1.0, false),
+            (pred::OLT, 1.0, false),
+            (pred::ORD, 1.0, false),
+            (pred::UNO, 1.0, false),
+            (pred::OGE, 1.0e-40, false),
+            (pred::OGE, 0.0, true),
+        ] {
+            check(compared(p, k, swap), 2, 2);
+        }
+    }
+
+    /// `r = g == 0 ? +0.0 : FMax(+0.0, g)` over `g = legacy_mul(u, FMax(+0.0, v))`
+    /// (CS `5b38ed0c`): the guard may go because the fixup maps `-0.0` to
+    /// `+0.0`, or the fixup because the guard rules `-0.0` out, never both in
+    /// one round. Checked against the module without `FINITE_MUL`.
+    #[test]
+    fn a_guard_and_the_fixup_reading_it_never_go_in_one_round() {
+        let passes = DEAD | FOLD | FINITE_MUL | BIT_ALG | MINCUT_RETYPE | CS_HOT | GUARDED_FUSE | MS_PS_HOT;
+        let run = |passes: u32| {
+            let (mut m, b, f32t, i32t) = mk();
+            let u = unknown(&mut m, b, f32t, "u0");
+            let v = unknown(&mut m, b, f32t, "u1");
+            let zero = m.f32(0);
+            let ft = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+            let fmax = m.function("dx.op.binary.f32", ft, Some(Attr::ReadNone), false);
+            let op = m.i32(35);
+            let bv = m.call(b, fmax, vec![op, zero, v]);
+            let g = legacy_mul(&mut m, b, u, bv);
+            let mx = m.call(b, fmax, vec![op, zero, g]);
+            let gz = m.cmp(b, pred::OEQ, g, zero);
+            let r = m.select(b, gz, zero, mx);
+            sink(&mut m, b, f32t, r);
+            m.optimise(passes);
+            (0..2048)
+                .map(|seed| super::super::interp::run_special(&m, seed, 1_000, !0).effects)
+                .collect::<Vec<_>>()
+        };
+        let reference = run(passes & !FINITE_MUL);
+        let got = run(passes);
+        let differ = reference.iter().zip(&got).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "runs that differ from the guarded module");
+    }
+
+    /// A control for [`check`]: a guard dropped by hand changes runs.
+    #[test]
+    fn special_runs_catch_a_guard_dropped_by_hand() {
+        let run = |drop: bool| {
+            let (mut m, b, f32t, _) = mk();
+            let a = unknown(&mut m, b, f32t, "u0");
+            let c = unknown(&mut m, b, f32t, "u1");
+            let r = if drop { m.bin(b, Bin::Mul, a, c) } else { legacy_mul(&mut m, b, a, c) };
+            sink(&mut m, b, f32t, r);
+            (0..2048)
+                .map(|seed| super::super::interp::run_special(&m, seed, 1_000, !0).effects)
+                .collect::<Vec<_>>()
+        };
+        let (a, b) = (run(false), run(true));
+        let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        assert!(differ > 20, "only {differ} of 2048 runs tell them apart");
     }
 }
