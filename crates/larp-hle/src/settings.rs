@@ -1630,7 +1630,7 @@ mod tests {
 
         // Verify persisted on disk and reloads to the same value (writes go
         // through the background saver on this base).
-        assert!(saves::flush(std::time::Duration::from_secs(5)));
+        crate::settings::flush_saves();
         let disk = std::fs::read_to_string(&path).expect("settings.ini written");
         let parsed = file::File::parse(&disk);
         let val = parsed
@@ -1642,7 +1642,7 @@ mod tests {
         // Reset back to default (0) and confirm persistence updates.
         assert!(super::set_setting_choice("motion_blur", 0));
         assert_eq!(super::get_setting_choice("motion_blur"), Some(0));
-        assert!(saves::flush(std::time::Duration::from_secs(5)));
+        crate::settings::flush_saves();
         let disk2 = std::fs::read_to_string(&path).expect("settings.ini rewritten");
         let parsed2 = file::File::parse(&disk2);
         let val2 = parsed2
@@ -1688,7 +1688,7 @@ mod tests {
         assert!(!super::set_setting_choice("frame_rate", 1));
         assert!(!super::set_setting_choice("frame_rate", 0));
         assert_eq!(super::get_setting_choice("frame_rate"), Some(sixty + 1));
-        assert!(saves::flush(std::time::Duration::from_secs(5)));
+        crate::settings::flush_saves();
         assert!(!path.exists(), "a refused change wrote settings.ini");
         assert_eq!(state().as_ref().map(|s| s.opts[0].wanted), Some(Some(0)));
         assert!(!super::setting_locked("no_such_setting"));
