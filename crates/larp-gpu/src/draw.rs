@@ -385,7 +385,7 @@ pub(crate) struct State {
     run: Option<Run>,
     /// Compiled binds by host pipeline (`None`: not pure), kept across
     /// recordings of the list.
-    compiled: std::collections::HashMap<usize, (std::sync::Arc<HostPipeline>, Option<std::sync::Arc<Compiled>>)>,
+    compiled: Binds,
     hud_radar_group: u8,
     pipeline: usize,
     /// View heap, sampler heap.
@@ -9552,6 +9552,18 @@ pub(crate) fn compile_bind(p: &HostPipeline) -> Result<Compiled, u32> {
     if why != 0 { Err(why) } else { Ok(Compiled { stages }) }
 }
 
+/// Compiled binds by host pipeline (`None`: not pure), with the pipelines
+/// they were compiled from.
+#[derive(Default)]
+struct Binds(std::collections::HashMap<usize, (std::sync::Arc<HostPipeline>, Option<std::sync::Arc<Compiled>>)>);
+
+// SAFETY: host pipelines are shared between recording threads as they are
+// everywhere in the layer (`crate::pipeline`'s `Made`): their D3D12 objects
+// are free-threaded, and a State is used by one thread at a time.
+unsafe impl Send for Binds {}
+// SAFETY: as above.
+unsafe impl Send for Run {}
+
 /// Draws recorded with a compiled bind ([`State::draw_fast`]).
 static FAST_DRAWS: AtomicU64 = AtomicU64::new(0);
 
@@ -9599,11 +9611,12 @@ impl State {
             return;
         }
         let key = std::sync::Arc::as_ptr(p) as usize;
-        if self.compiled.len() >= 512 && !self.compiled.contains_key(&key) {
-            self.compiled.clear();
+        if self.compiled.0.len() >= 512 && !self.compiled.0.contains_key(&key) {
+            self.compiled.0.clear();
         }
         let c = self
             .compiled
+            .0
             .entry(key)
             .or_insert_with(|| (p.clone(), compile_bind(p).ok().map(std::sync::Arc::new)))
             .1

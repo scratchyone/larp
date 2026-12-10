@@ -38,7 +38,7 @@ MAGIC = b"LARPCS01"
 OPS = {
     1: "pipeline", 2: "constants", 3: "view", 4: "table", 5: "heaps", 6: "vertex_buffers",
     7: "index_buffer", 8: "targets", 9: "viewports", 10: "scissors", 11: "topology", 12: "fixed",
-    13: "draw", 14: "draw_indexed", 15: "dispatch", 16: "dispatch_mesh", 17: "execute_indirect", 18: "break",
+    13: "draw", 14: "draw_indexed", 15: "dispatch", 16: "dispatch_mesh", 17: "execute_indirect", 18: "break", 19: "pipeline_info",
 }
 WORK = {13, 14, 15, 16, 17}
 CUTS = {18, 8, 5}
@@ -63,7 +63,7 @@ def take(buf, i, n):
     return a, i
 
 
-FIXED_ARGS = {1: 1, 3: 4, 4: 3, 11: 1, 13: 4, 14: 5, 15: 3, 16: 1, 17: 5, 18: 1}
+FIXED_ARGS = {1: 1, 3: 4, 4: 3, 11: 1, 13: 4, 14: 5, 15: 3, 16: 1, 17: 5, 18: 1, 19: 2}
 
 
 def decode_ops(buf):
@@ -119,7 +119,9 @@ def read_capture(path):
     lists = []
     while i < len(data):
         (frame, lst, thread, n), i = take(data, i, 4)
-        lists.append({"frame": frame, "list": lst, "thread": thread, "ops": decode_ops(data[i : i + n])})
+        ops = decode_ops(data[i : i + n])
+        info = {a[0]: a[1] for op, a in ops if op == 19}
+        lists.append({"frame": frame, "list": lst, "thread": thread, "ops": [o for o in ops if o[0] != 19], "info": info})
         i += n
     return lists
 
@@ -344,6 +346,30 @@ def main():
         f"{lo}-{hi}: {sum(v for k, v in seg_work.items() if lo <= k <= hi) / allw:.1%}"
         for lo, hi in ((1, 1), (2, 7), (8, 31), (32, 127), (128, 1 << 30))
     ))
+
+    # Draws whose pipeline's bind compiles (LARP_OPT_CMD_JIT), by what
+    # keeps the others out (crates/larp-gpu draw::impure bits).
+    bits = {1: "table lists", 2: "title memory", 4: "structures", 8: "sampler tables", 16: "root CBVs", 32: "root SRVs",
+            64: "root UAVs", 128: "host user words", 256: "structure walks", 512: "rectangles", 1024: "mesh", 2048: "compute", 4096: "quad"}
+    pure = described = 0
+    why = collections.Counter()
+    for l in lists:
+        info = l["info"]
+        pipe = None
+        for op, a in l["ops"]:
+            if op == 1:
+                pipe = a[0]
+            elif op in (13, 14) and pipe in info:
+                described += 1
+                if info[pipe] == 0:
+                    pure += 1
+                for b, name in bits.items():
+                    if info[pipe] & b:
+                        why[name] += 1
+    if described:
+        print(f"\ndraws whose pipeline was described: {described}; compiled bind possible: {pure / described:.1%}")
+        for name, n in why.most_common():
+            print(f"  blocked by {name:<16} {n / described:6.1%}")
 
     if args.csv:
         os.makedirs(args.csv, exist_ok=True)
