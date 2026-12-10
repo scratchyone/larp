@@ -323,16 +323,12 @@ pub(super) fn pre_present(_: This, _: u32, _: *const u8, _: *const u8) {
 }
 
 /// After a present: the frame's end.
-pub(super) fn post_present(_: &mut Rec, _: i32, _: This, planes: u32, plane_parameters: *const u8, _: *const u8) {
-    // Ahead of the frame's record: the last frame's closes the stream.
-    let frame = super::FRAME.load(std::sync::atomic::Ordering::Relaxed) + 1;
-    super::card::oracle_after_present(frame, planes, plane_parameters);
+pub(super) fn post_present(_: &mut Rec, _: i32, _: This, _: u32, _: *const u8, _: *const u8) {
     super::frame_presented();
 }
 
-pub(super) fn play_post_present(_: &mut Rd<'_>, _: i32, _: This, planes: u32, plane_parameters: *const u8, _: *const u8) {
+pub(super) fn play_post_present(_: &mut Rd<'_>, _: i32, _: This, _: u32, _: *const u8, _: *const u8) {
     super::play::frame_presented();
-    super::card::oracle_after_present(super::play::frames(), planes, plane_parameters);
 }
 
 /// An upload block a list handed out: its content goes with the list's

@@ -11,7 +11,8 @@
 //!   and title memory is restored (and the write watch reset), before the
 //!   window plays. Puts each piece back so the layer's next use of it is as
 //!   the run's would have been.
-//! - The oracle is [`snapshot`] into a [`HashSink`]; [`DumpSink`] writes
+//! - The oracle is [`snapshot`] into a hashing sink (HOME-3059's
+//!   `replay::bench`, or [`HashSink`]); [`DumpSink`] writes
 //!   chosen pieces as raw files beside it; [`Pack`] is the capture's
 //!   `card/` file, a sink while capturing and a source while playing.
 //!
@@ -50,7 +51,7 @@
 //! | 10 | [`kind::READBACK_BUFFER`]: `crate::copyback::buffers` readback buffers the title reads by address or Map | `copyback::buffers::KEPT` | card writes, copied behind each submission | readback heap | (a) (the title reads last frame's copy); their addresses are host allocations the title sees: they need address forcing (HOME-3048) | census only |
 //! | 11 | [`kind::QUERY_ANSWERS`]: occlusion answers per title query heap (`crate::query::Answers`) | CPU memory | written when lists land; resolved into title buffers by `ResolveQueryData` | none | (a) for answers the window resolves but frames before it began | census only (key: the heap's run object address) |
 //! | 12 | [`kind::RT_STRUCTURE`]: ray-tracing structures (`crate::rt`, `crate::bvh`) | layer buffers whose *host card addresses* the title is given as its structure memory | built by the title's (translated) build calls in lists | structure state | title-visible: the title holds their card addresses in its memory. (a) in principle, but opaque bytes: needs serialize/deserialize with relocation, and the card addresses cannot be forced (host GPU VAs). Not in the oracle (exactness tier: ray tracing may differ, Rachel 2026-12-10) | census only, open question to HOME-3048 |
-//! | 13 | [`kind::PRESENTED`]: the presented picture | the swap chain's back buffer / the present copy | card only | n/a | oracle only | H2 helper's (hashed through [`Sink::put`] with this kind) |
+//! | 13 | [`kind::PRESENTED`]: the presented picture | the present's copy | card only | n/a | oracle only | HOME-3059's `replay::bench` (a screenshot's pixels, kind 0xffff) |
 //!
 //! Not title state, so not here: `crate::texheap` and `crate::heaps`
 //! (allocators; their contents are the rows above), `crate::poolheap` (the
@@ -121,8 +122,14 @@ pub mod kind {
     pub const QUERY_ANSWERS: u16 = 12;
     /// A ray-tracing structure.
     pub const RT_STRUCTURE: u16 = 13;
-    /// The presented picture.
-    pub const PRESENTED: u16 = 14;
+    /// The presented picture (`super::oracle::PRESENT_KIND`'s value).
+    pub const PRESENTED: u16 = 0xffff;
+
+    /// Every kind.
+    pub const ALL: [u16; 14] = [
+        TEXTURE, TWIN, TWIN_PLANE, PLACED, VIEW_ENTRY, MIP_HANDLE, KEPT, BUFFER, WINDOW, PIECES, READBACK_BUFFER,
+        QUERY_ANSWERS, RT_STRUCTURE, PRESENTED,
+    ];
 
     /// A short name for file names and lines.
     pub fn name(kind: u16) -> &'static str {
@@ -147,7 +154,7 @@ pub mod kind {
 
     /// The kind a [`name`] names.
     pub fn parse(name: &str) -> Option<u16> {
-        (1..=PRESENTED).find(|&k| self::name(k) == name)
+        ALL.into_iter().find(|&k| self::name(k) == name)
     }
 }
 
@@ -191,8 +198,8 @@ impl Tally {
     /// One line: pieces and MiB by kind, then skips by reason.
     pub fn line(&self) -> String {
         let mut out = String::new();
-        for k in 1..=kind::PRESENTED {
-            let i = usize::from(k);
+        for k in kind::ALL {
+            let i = usize::from(k).min(15);
             if self.pieces[i] != 0 {
                 out += &format!("{} {} ({:.1} MiB) ", kind::name(k), self.pieces[i], self.bytes[i] as f64 / 1048576.0);
             }
@@ -675,7 +682,12 @@ impl Source for Pack {
 /// Every queue must be idle and the submit thread drained (the caller's
 /// word); nothing the title can see changes. What the census lists as not
 /// done yet is counted in the tally's skips, not read.
-pub fn snapshot(sink: &mut dyn Sink) -> anyhow::Result<Tally> {
+pub fn snapshot(sink: &mut dyn Sink) -> anyhow::Result<()> {
+    snapshot_counted(sink).map(drop)
+}
+
+/// [`snapshot`], with what it read and skipped.
+pub fn snapshot_counted(sink: &mut dyn Sink) -> anyhow::Result<Tally> {
     #[cfg(windows)]
     {
         gpu::snapshot(sink)
@@ -690,7 +702,12 @@ pub fn snapshot(sink: &mut dyn Sink) -> anyhow::Result<Tally> {
 /// Puts every piece of `source` back, in [`seed_order`]. Call it once the
 /// creation stream has played, title memory is restored and the write
 /// watch reset, and before the window's first call.
-pub fn seed(source: &dyn Source) -> anyhow::Result<Tally> {
+pub fn seed(source: &dyn Source) -> anyhow::Result<()> {
+    seed_counted(source).map(drop)
+}
+
+/// [`seed`], with what it put back and skipped.
+pub fn seed_counted(source: &dyn Source) -> anyhow::Result<Tally> {
     #[cfg(windows)]
     {
         gpu::seed(source)
@@ -699,126 +716,6 @@ pub fn seed(source: &dyn Source) -> anyhow::Result<Tally> {
     {
         let _ = source;
         anyhow::bail!("replay::card::seed: the card is a D3D12 device's")
-    }
-}
-
-/// `LARP_REPLAY_ORACLE`: what [`oracle_after_present`] hashes after each
-/// present. 0 (unset): nothing. `1`: the presented planes. `full`: those
-/// and every title resource's card state ([`snapshot`]). It drains the
-/// card at every present, so it is off unless asked for.
-pub fn oracle_level() -> u8 {
-    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| match std::env::var("LARP_REPLAY_ORACLE").as_deref() {
-        Ok("full") | Ok("2") => 2,
-        Ok("") | Ok("0") | Err(_) => 0,
-        Ok(_) => 1,
-    })
-}
-
-static ORACLE_OUT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Where a play writes `oracle.tsv` (the player sets it; else
-/// `LARP_REPLAY_OUT`, else the working folder).
-pub fn set_oracle_out(folder: &Path) {
-    *ORACLE_OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(folder.to_owned());
-}
-
-fn oracle_out() -> PathBuf {
-    ORACLE_OUT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .or_else(|| std::env::var_os("LARP_REPLAY_OUT").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-/// The `Ev::Oracle` payload: `frame: u64`, then per key `kind: u16,
-/// address: u64, sub: u32, variant: u64, blake3: [u8; 32]` (the bytes'
-/// hash), little-endian, in key order.
-pub fn oracle_payload(frame: u64, hashes: &HashSink) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + hashes.hashes.len() * 54);
-    out.extend_from_slice(&frame.to_le_bytes());
-    for (k, (_, data, _)) in &hashes.hashes {
-        out.extend_from_slice(&k.kind.to_le_bytes());
-        out.extend_from_slice(&k.address.to_le_bytes());
-        out.extend_from_slice(&k.sub.to_le_bytes());
-        out.extend_from_slice(&k.variant.to_le_bytes());
-        out.extend_from_slice(data);
-    }
-    out
-}
-
-/// Reads what [`oracle_payload`] wrote.
-pub fn oracle_items(payload: &[u8]) -> anyhow::Result<(u64, Vec<(Key, [u8; 32])>)> {
-    let mut r = Reader(payload);
-    let frame = u64::from_le_bytes(r.array()?);
-    let mut items = Vec::new();
-    while !r.0.is_empty() {
-        let key = Key {
-            kind: u16::from_le_bytes(r.array()?),
-            address: u64::from_le_bytes(r.array()?),
-            sub: u32::from_le_bytes(r.array()?),
-            variant: u64::from_le_bytes(r.array()?),
-        };
-        items.push((key, r.array()?));
-    }
-    Ok((frame, items))
-}
-
-/// `oracle.tsv` lines of one frame: `frame kind address sub variant bytes
-/// blake3`, tab-separated, in key order.
-pub fn oracle_tsv(frame: u64, hashes: &HashSink) -> String {
-    let mut out = String::new();
-    for (k, (len, data, _)) in &hashes.hashes {
-        out += &format!(
-            "{frame}\t{}\t{:#x}\t{}\t{:016x}\t{len}\t{}\n",
-            kind::name(k.kind),
-            k.address,
-            k.sub,
-            k.variant,
-            hex(data)
-        );
-    }
-    out
-}
-
-/// After a present returned (capture and play alike, frame `frame`, the
-/// present's `planes` and parameters as the title passed them): with
-/// [`oracle_level`] on, drains the card, hashes the presented planes
-/// ([`kind::PRESENTED`], address = plane index) and, at `full`, every
-/// title resource's state, and writes them: an `Ev::Oracle` record while
-/// capturing, `oracle.tsv` lines while playing.
-pub(crate) fn oracle_after_present(frame: u64, planes: u32, parameters: *const u8) {
-    let level = oracle_level();
-    if level == 0 || !(super::capturing() || super::replaying()) {
-        return;
-    }
-    let mut hashes = HashSink::default();
-    #[cfg(windows)]
-    let done = gpu::oracle(&mut hashes, planes, parameters, level >= 2);
-    #[cfg(not(windows))]
-    let done: anyhow::Result<()> = {
-        let _ = (planes, parameters);
-        Err(anyhow::anyhow!("no card"))
-    };
-    if let Err(e) = done {
-        tracing::error!(%e, frame, "replay oracle: not taken");
-        return;
-    }
-    if super::capturing() {
-        let mut r = super::rec::Rec::event(super::rec::Ev::Oracle);
-        r.raw(&oracle_payload(frame, &hashes));
-        r.finish();
-    } else if super::replaying() {
-        let path = oracle_out().join("oracle.tsv");
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| f.write_all(oracle_tsv(frame, &hashes).as_bytes()));
-        if let Err(e) = written {
-            tracing::error!(%e, path = %path.display(), "replay oracle: not written");
-        }
     }
 }
 
@@ -1028,31 +925,9 @@ mod tests {
 
     #[test]
     fn kind_names_round_trip() {
-        for k in 1..=kind::PRESENTED {
+        for k in kind::ALL {
             assert_eq!(kind::parse(kind::name(k)), Some(k));
         }
         assert_eq!(kind::name(99), "unknown");
-    }
-
-    #[test]
-    fn oracle_payload_round_trips_and_tsv_lines() {
-        let mut h = HashSink::default();
-        let p = key(kind::PRESENTED, 0, 0, 0);
-        let t = key(kind::TEXTURE, 0x20_0000_0000, 3, 9);
-        h.put(&t, b"m", b"tex").unwrap();
-        h.put(&p, b"m", b"picture").unwrap();
-        let payload = oracle_payload(42, &h);
-        assert_eq!(payload.len(), 8 + 2 * (2 + 8 + 4 + 8 + 32));
-        let (frame, items) = oracle_items(&payload).unwrap();
-        assert_eq!(frame, 42);
-        assert_eq!(items, vec![(t, *blake3::hash(b"tex").as_bytes()), (p, *blake3::hash(b"picture").as_bytes())]);
-        assert!(oracle_items(&payload[..payload.len() - 1]).is_err());
-        let tsv = oracle_tsv(42, &h);
-        let lines: Vec<&str> = tsv.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(
-            lines[1],
-            format!("42\tpresented\t0x0\t0\t0000000000000000\t7\t{}", hex(blake3::hash(b"picture").as_bytes()))
-        );
     }
 }

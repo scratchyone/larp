@@ -945,15 +945,6 @@ fn present_plane(parameters: *const Plane, index: usize) -> Option<(This, crate:
     Some((resource, crate::host::PresentPlane { texture, placement, color_space: Some(plane.colour_space), rest: plane._rest }))
 }
 
-/// The replay lab's oracle (`crate::replay::oracle_frame`): the host
-/// copies of a present's planes, by plane index, read from its parameters
-/// as [`present`] reads them.
-pub(crate) fn replay_planes(parameters: *const u8, planes: u32) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
-    (0..planes as usize)
-        .filter_map(|index| present_plane(parameters.cast(), index).map(|(_, plane)| (index, plane.texture)))
-        .collect()
-}
-
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -1514,8 +1505,8 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
     f
 }
 
-pub(crate) static FUNCTIONS: Table<38> = Table::new(queue_table(false));
-pub(crate) static NEWER_FUNCTIONS: Table<38> = Table::new(queue_table(true));
+static FUNCTIONS: Table<38> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {

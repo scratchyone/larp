@@ -269,6 +269,8 @@ fn texture_flags(t: &ReplayTexture, copy: &HostTexture) -> u32 {
 
 pub(super) fn snapshot(sink: &mut dyn Sink) -> anyhow::Result<Tally> {
     let host = crate::host::host().ok_or_else(|| anyhow::anyhow!("card snapshot: no host device"))?;
+    // The caller drained; this makes sure of it (a no-op when idle).
+    host.replay_drain();
     let mut tally = Tally::default();
     let mut textures = crate::resource::replay_textures(false);
     textures.sort_by_key(texture_key);
@@ -603,20 +605,3 @@ fn seed_buffers(host: &Host, source: &dyn Source, keys: &[Key], tally: &mut Tall
     Ok(())
 }
 
-/// The oracle's card side ([`super::oracle_after_present`]): drains the
-/// card, hashes each presented plane's host texture into `sink` under
-/// [`kind::PRESENTED`] (address: the plane's index), and with `full`
-/// every title resource's state ([`snapshot`]).
-pub(super) fn oracle(sink: &mut dyn Sink, planes: u32, parameters: *const u8, full: bool) -> anyhow::Result<()> {
-    let host = crate::host::host().ok_or_else(|| anyhow::anyhow!("replay oracle: no host device"))?;
-    host.replay_drain();
-    let mut tally = Tally::default();
-    for (index, texture) in crate::queue::replay_planes(parameters, planes) {
-        let key = Key { kind: kind::PRESENTED, address: index as u64, sub: 0, variant: 0 };
-        read_texture(host, sink, &mut tally, &texture, key, [0; 14], 0)?;
-    }
-    if full {
-        snapshot(sink)?;
-    }
-    Ok(())
-}
