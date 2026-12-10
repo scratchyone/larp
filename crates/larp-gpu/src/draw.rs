@@ -12185,6 +12185,7 @@ mod command_bench {
             sample_mask: u32::MAX,
             quad_stage: false,
             card_name: std::sync::OnceLock::new(),
+            pointwise: std::sync::OnceLock::new(),
             group_base: None,
         })
     }

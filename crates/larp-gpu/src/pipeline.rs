@@ -925,6 +925,7 @@ pub(crate) fn bench_stage(stage: &'static str, hash: &str, param: u32, host: lar
         hash: hash.to_owned(),
         container: Vec::new(),
         builder_spilled: OnceLock::new(),
+        table_reach: OnceLock::new(),
         translated: OnceLock::from(Some(translated)),
         quad: OnceLock::new(),
         cuts: Mutex::new(HashMap::new()),
