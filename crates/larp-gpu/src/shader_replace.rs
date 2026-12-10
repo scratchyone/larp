@@ -175,14 +175,6 @@ struct File {
     od: Option<Box<File>>,
 }
 
-<<<<<<< HEAD
-/// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(ReplacementHash, &'static str), File>, String>> =
-    OnceLock::new();
-||||||| eae4837
-/// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
-=======
 /// A replacement's program and stage.
 type Key = (ReplacementHash, &'static str);
 
@@ -259,7 +251,6 @@ pub(crate) fn generation() -> u64 {
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
 }
->>>>>>> origin/stage2-v20
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -345,21 +336,6 @@ struct Interface {
     group_base: Option<u32>,
     strides: bool,
     samplers: Vec<([u32; 4], bool)>,
-<<<<<<< HEAD
-}
-
-fn entry(hash: &str, stage: &str) -> Option<&'static File> {
-    let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    let hash = ReplacementHash::parse(hash)?;
-    files().get(&(hash, stage))
-||||||| eae4837
-}
-
-fn entry(hash: &str, stage: &str) -> Option<&'static File> {
-    let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
-=======
->>>>>>> origin/stage2-v20
 }
 
 fn pick_heap_variant(file: &File) -> Option<&File> {
@@ -379,19 +355,6 @@ pub fn open() -> Result<(), String> {
                 tracing::info!(
                     "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
                 );
-<<<<<<< HEAD
-                return Ok(HashMap::new());
-            }
-            folder().and_then(|dir| {
-                // Before the files load: an edit while reading changes this, so it fails closed.
-                let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir).map(compact)
-            })
-||||||| eae4837
-                return Ok(HashMap::new());
-            }
-            folder().and_then(|dir| read(&dir))
-=======
                 (None, HashMap::new())
             } else {
                 let dir = folder()?;
@@ -408,7 +371,6 @@ pub fn open() -> Result<(), String> {
             *LIVE.write().unwrap_or_else(|e| e.into_inner()) =
                 Some(Arc::new(Snapshot { files, changed: HashMap::new() }));
             Ok(dir)
->>>>>>> origin/stage2-v20
         })
         .as_ref()
         .map(|_| ())
@@ -442,15 +404,6 @@ fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
     }
 }
 
-<<<<<<< HEAD
-/// The usable files, read by [`open`] at the start.
-fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
-    FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
-||||||| eae4837
-/// The usable files, read by [`open`] at the start.
-fn files() -> &'static HashMap<(String, &'static str), File> {
-    FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
-=======
 /// Content fingerprint of the active shader replacements and the heap limit
 /// they were selected under. Never panics if [`open`] was never called.
 pub(crate) fn fingerprint() -> [u8; 32] {
@@ -522,7 +475,6 @@ pub(crate) fn fingerprint() -> [u8; 32] {
         }
         *h.finalize().as_bytes()
     })
->>>>>>> origin/stage2-v20
 }
 
 
@@ -734,19 +686,6 @@ fn load_variant(
             None
         }
     }
-}
-
-fn compact(
-    files: HashMap<(String, &'static str), File>,
-) -> HashMap<(ReplacementHash, &'static str), File> {
-    files
-        .into_iter()
-        .map(|((hash, stage), file)| {
-            let hash =
-                ReplacementHash::parse(&hash).expect("key() validated the replacement hash");
-            ((hash, stage), file)
-        })
-        .collect()
 }
 
 fn compact(
@@ -1561,15 +1500,6 @@ pub(crate) fn without_translation_in(
 /// Whether the replacement in use for program `hash` picks structures from
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
-<<<<<<< HEAD
-    ReplacementHash::parse(hash).is_some_and(|hash| {
-        HEAP.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&hash)
-    })
-||||||| eae4837
-    HEAP.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
-=======
     ReplacementHash::parse(hash).is_some_and(|hash| {
         HEAP.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1786,7 +1716,6 @@ fn stamp_of(dir: &Path) -> u64 {
         }
     }
     u64::from_le_bytes(hash.finalize().as_bytes()[..8].try_into().expect("8 bytes"))
->>>>>>> origin/stage2-v20
 }
 
 /// Programs replaced, files refused and files for programs that do not
@@ -1917,24 +1846,6 @@ mod tests {
     }
 
     #[test]
-    fn replacement_hash_uses_inline_u64_and_preserves_filename_format() {
-        assert_eq!(
-            std::mem::size_of::<super::ReplacementHash>(),
-            std::mem::size_of::<u64>()
-        );
-        let hash = super::ReplacementHash::parse("191ecaed66eea3b1").unwrap();
-        assert_eq!(hash.0, 0x191ecaed66eea3b1);
-
-        assert!(super::ReplacementHash::parse("191ECAED66EEA3B1").is_none());
-        assert!(super::ReplacementHash::parse("191ecaed66eea3").is_none());
-        assert!(super::ReplacementHash::parse("191ecaed66eea3bZ").is_none());
-        let (parsed, stage, _) = super::key("191ecaed66eea3b1.compute.dxil", ".dxil").unwrap();
-        assert_eq!(super::ReplacementHash::parse(&parsed), Some(hash));
-        assert_eq!(stage, "compute");
-        assert!(super::key("191ECAED66EEA3B1.compute.dxil", ".dxil").is_none());
-    }
-
-    #[test]
     fn nvidia_shadow_policy_scopes_oom_workaround_to_blackwell_and_selects_od() {
         const H: &str = "191ecaed66eea3b1";
         assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61742), false, true), NvidiaShadowPolicy::UseO3);
@@ -1959,69 +1870,6 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
-<<<<<<< HEAD
-    }
-
-    #[test]
-    fn nvidia_shadow_info_skips_uninitialized_host_without_creating_device() {
-        use std::sync::OnceLock;
-        const H: &str = "191ecaed66eea3b1";
-
-        let uninitialized: OnceLock<Option<(Option<u32>, bool)>> = OnceLock::new();
-        let mut called = false;
-        let (ver, blackwell) = super::initialized_nvidia_shadow_info(&uninitialized, |&(v, b)| {
-            called = true;
-            (v, b)
-        });
-        assert!(!called);
-        assert!(uninitialized.get().is_none());
-        assert_eq!((ver, blackwell), (None, false));
-        assert_eq!(
-            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true),
-            NvidiaShadowPolicy::UseO3
-        );
-        assert_eq!(
-            nvidia_shadow_policy(H, "compute", Some("od"), ver, blackwell, true),
-            NvidiaShadowPolicy::UseOd
-        );
-
-        let initialized: OnceLock<Option<(Option<u32>, bool)>> = OnceLock::new();
-        let _ = initialized.set(Some((Some(61714), true)));
-        let (ver, blackwell) = super::initialized_nvidia_shadow_info(&initialized, |&(v, b)| (v, b));
-        assert_eq!((ver, blackwell), (Some(61714), true));
-        assert_eq!(
-            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true),
-            NvidiaShadowPolicy::UseOd
-        );
-    }
-}
-
-#[cfg(test)]
-mod env_tests {
-    use super::{named_folder, off_value};
-    use std::ffi::OsStr;
-    use std::path::PathBuf;
-
-    #[test]
-    fn the_off_values_are_read_whatever_their_case_and_spaces() {
-        for v in ["0", "off", "none", "OFF", "Off", " None ", "0 "] {
-            assert!(off_value(v), "{v:?} turns the replacements off");
-        }
-        for v in ["1", r"D:\shaders", "offline"] {
-            assert!(!off_value(v), "{v:?} is not an off value");
-        }
-    }
-
-    #[test]
-    fn a_named_folder_is_taken_without_the_spaces_around_it() {
-        // `set LARP_SHADER_REPLACE=D:\x && larp ...` in cmd keeps the space
-        // before `&&`; Windows names never end in a space.
-        assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace ")), Some(PathBuf::from(r"D:\larp\shader-replace")));
-        assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace")), Some(PathBuf::from(r"D:\larp\shader-replace")));
-        // Only spaces: as if unset, the default folders are looked for.
-        assert_eq!(named_folder(OsStr::new("  ")), None);
-||||||| eae4837
-=======
     }
 
     /// A container [`super::load`] takes: a DXIL part of program kind `kind`
@@ -2318,6 +2166,65 @@ mod env_tests {
         // Non-matching shaders and stages are unaffected.
         assert_eq!(b8f3f797_replace_policy("07c93bfb77fecebb", "compute", None, false, false), B8f3f797ReplacePolicy::Use);
         assert_eq!(b8f3f797_replace_policy(H, "pixel", None, false, false), B8f3f797ReplacePolicy::Use);
->>>>>>> origin/stage2-v20
+    }
+
+    #[test]
+    fn nvidia_shadow_info_skips_uninitialized_host_without_creating_device() {
+        use std::sync::OnceLock;
+        const H: &str = "191ecaed66eea3b1";
+
+        let uninitialized: OnceLock<Option<(Option<u32>, bool)>> = OnceLock::new();
+        let mut called = false;
+        let (ver, blackwell) = super::initialized_nvidia_shadow_info(&uninitialized, |&(v, b)| {
+            called = true;
+            (v, b)
+        });
+        assert!(!called);
+        assert!(uninitialized.get().is_none());
+        assert_eq!((ver, blackwell), (None, false));
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true),
+            NvidiaShadowPolicy::UseO3
+        );
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", Some("od"), ver, blackwell, true),
+            NvidiaShadowPolicy::UseOd
+        );
+
+        let initialized: OnceLock<Option<(Option<u32>, bool)>> = OnceLock::new();
+        let _ = initialized.set(Some((Some(61714), true)));
+        let (ver, blackwell) = super::initialized_nvidia_shadow_info(&initialized, |&(v, b)| (v, b));
+        assert_eq!((ver, blackwell), (Some(61714), true));
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true),
+            NvidiaShadowPolicy::UseOd
+        );
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::{named_folder, off_value};
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    #[test]
+    fn the_off_values_are_read_whatever_their_case_and_spaces() {
+        for v in ["0", "off", "none", "OFF", "Off", " None ", "0 "] {
+            assert!(off_value(v), "{v:?} turns the replacements off");
+        }
+        for v in ["1", r"D:\shaders", "offline"] {
+            assert!(!off_value(v), "{v:?} is not an off value");
+        }
+    }
+
+    #[test]
+    fn a_named_folder_is_taken_without_the_spaces_around_it() {
+        // `set LARP_SHADER_REPLACE=D:\x && larp ...` in cmd keeps the space
+        // before `&&`; Windows names never end in a space.
+        assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace ")), Some(PathBuf::from(r"D:\larp\shader-replace")));
+        assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace")), Some(PathBuf::from(r"D:\larp\shader-replace")));
+        // Only spaces: as if unset, the default folders are looked for.
+        assert_eq!(named_folder(OsStr::new("  ")), None);
     }
 }

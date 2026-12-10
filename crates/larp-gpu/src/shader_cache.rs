@@ -75,13 +75,7 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-<<<<<<< HEAD
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
-        // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
-        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-||||||| eae4837
-=======
         // And whether RTZ f32-to-f16 conversions use hardware `legacyF32ToF16`.
         hash.update(&[u8::from(larp_shader::emit::host_uses_hw_f16_rtz())]);
         // And whether the host supports SM 6.2+ native 16-bit shader ops.
@@ -89,8 +83,6 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
->>>>>>> origin/stage2-v20
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -646,82 +638,6 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
-<<<<<<< HEAD
-}
-
-#[cfg(test)]
-#[test]
-fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
-    use std::sync::atomic::AtomicUsize;
-
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("larp-shader-scoped-{}-{unique}", std::process::id()));
-    let cache = Cache::open(&dir).expect("open scoped cache");
-
-    let stub = |tag: u8| -> HostShader {
-        HostShader {
-            stage: HwStage::Cs,
-            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
-            user_data: Vec::new(),
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            half_accesses: 0,
-            lds_meetings: [0, 0],
-            constant_reads: Vec::new(),
-            slot_views: Vec::new(),
-        }
-    };
-
-    let build_digest = [0xAAu8; 32];
-    let containers: [&[u8]; 4] = [
-        b"bucket-rayquery",
-        b"bucket-alike",
-        b"bucket-own-bits",
-        b"bucket-plain",
-    ];
-    let base_rules: [[u8; 32]; 4] = [[1u8; 32], [2u8; 32], [3u8; 32], [0u8; 32]];
-
-    let run_pass = |rules: &[[u8; 32]; 4]| -> usize {
-        let misses = AtomicUsize::new(0);
-        for (i, &c) in containers.iter().enumerate() {
-            let tag = i as u8;
-            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
-                misses.fetch_add(1, Ordering::Relaxed);
-                Ok(stub(tag))
-            })
-            .expect("cached lookup");
-            assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
-        }
-        misses.load(Ordering::Relaxed)
-    };
-
-    // Cold pass: all 4 entries miss.
-    assert_eq!(run_pass(&base_rules), 4);
-    // Warm pass: all 4 hit on disk.
-    assert_eq!(run_pass(&base_rules), 0);
-
-    // Independent change in each scoped bucket invalidates only that 1 entry; 3 remain warm.
-    for bucket in 0..3 {
-        let mut mutated = base_rules;
-        mutated[bucket][0] ^= 0xFF;
-        assert_eq!(run_pass(&mutated), 1, "bucket {bucket} flip must miss exactly 1 entry");
-        // Immediate replay with the mutated rules is 100% warm again.
-        assert_eq!(run_pass(&mutated), 0);
-    }
-
-    // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
-    assert_eq!(run_pass(&base_rules), 0);
-    std::fs::remove_dir_all(dir).expect("remove test scoped cache");
-||||||| eae4837
-=======
 }
 
 #[cfg(test)]
@@ -795,5 +711,4 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
->>>>>>> origin/stage2-v20
 }

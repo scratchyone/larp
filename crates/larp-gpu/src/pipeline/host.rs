@@ -5,21 +5,10 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
-<<<<<<< HEAD
-use std::collections::HashMap;
-||||||| eae4837
-=======
 use std::borrow::Cow;
 use std::collections::HashMap;
->>>>>>> origin/stage2-v20
 use std::ffi::{CStr, CString};
-<<<<<<< HEAD
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
-||||||| eae4837
-use std::sync::Arc;
-=======
-use std::sync::{Arc, OnceLock, RwLock};
->>>>>>> origin/stage2-v20
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -176,7 +165,6 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
-<<<<<<< HEAD
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
     /// depth format 20, triangles, one sample. Every quad mask variant seen
@@ -186,8 +174,6 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
     }
 
-||||||| eae4837
-=======
     /// Whether `mask` (from `State::set_quad_mask`) leaves out some — but not
     /// all — pixels of the 2x2 quad relative to this pipeline's sample count
     /// and sample mask, matching `draw::State::quad_class_of` before the host
@@ -202,7 +188,6 @@ impl GraphicsState {
         fields.iter().any(|&f| f != 0)
     }
 
->>>>>>> origin/stage2-v20
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -1106,7 +1091,9 @@ fn try_serve_old_gen_without_new_translation(
     // Build old-gen root signature (O(1) cached in-memory) and compute exact old-gen `.plib` key.
     let mut param_keys: Vec<RootParamKey> = Vec::new();
     let mut sampler_keys: Vec<StaticSamplerKey> = Vec::new();
+    let mut places = Vec::new();
     for (h, &(_, vis, _)) in old_hosts.iter().zip(stages.iter()) {
+        places.extend(super::samplers::places(&host.device, &h.static_samplers));
         super::samplers::know(&host.device, &h.static_samplers);
         root_keys_for_stage(h, vis, &mut param_keys, &mut sampler_keys);
     }
@@ -1122,7 +1109,15 @@ fn try_serve_old_gen_without_new_translation(
         return OldGenFastResult::Miss;
     };
     let root = cached_root.root.clone();
-    let root_blob = &cached_root.blob;
+    // Named as `HostPipeline::new_with_mode_once` names them: with the static
+    // samplers' places.
+    let named_root: Vec<u8>;
+    let root_blob: &[u8] = if places.is_empty() {
+        &cached_root.blob
+    } else {
+        named_root = [&cached_root.blob[..], &places[..]].concat();
+        &named_root
+    };
 
     if is_compute {
         let cs_bytes = old_hosts[0].dxil.as_slice();
@@ -1832,12 +1827,8 @@ impl HostPipeline {
                     }
                 }
             }
-<<<<<<< HEAD
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
-||||||| eae4837
-=======
             super::samplers::know(&host.device, &t.static_samplers);
->>>>>>> origin/stage2-v20
             for (n, s) in t.static_samplers.iter().enumerate() {
                 sampler_keys.push(StaticSamplerKey {
                     filter: s.filter as i32,
@@ -1855,11 +1846,6 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-<<<<<<< HEAD
-        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
-||||||| eae4837
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
-=======
         let new_translations: Vec<&super::Translated> = stages
             .iter()
             .map(|&(s, _, stage_quad)| translation(s, stage_quad))
@@ -1900,21 +1886,23 @@ impl HostPipeline {
                 samplers: sampler_keys,
             },
         ) {
->>>>>>> origin/stage2-v20
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
         };
-<<<<<<< HEAD
-        // Only names the cached blobs from here on.
-        root_blob.extend(places);
-||||||| eae4837
-=======
         let root = cached_root.root.clone();
-        let root_blob = &cached_root.blob;
-        super::probe::root(root_blob);
+        super::probe::root(&cached_root.blob);
+        // Only names the cached blobs from here on: the static samplers'
+        // places (`super::samplers::places`) follow the root signature.
+        let named_root: Vec<u8>;
+        let root_blob: &[u8] = if places.is_empty() {
+            &cached_root.blob
+        } else {
+            named_root = [&cached_root.blob[..], &places[..]].concat();
+            &named_root
+        };
         let rolling_allowed =
             mode == BuildMode::Normal && super::rolling::enabled() && pending_key.is_some();
         // A mesh program over D3D12's output limit, cut to what this
@@ -1922,7 +1910,6 @@ impl HostPipeline {
         let mesh_code = mesh.and_then(|ms| {
             ms.mesh_code_for(stages.get(1).and_then(|&(s, _, quad)| translation(s, quad)).map(|t| t.host.dxil.as_slice()))
         });
->>>>>>> origin/stage2-v20
         let code = |i: usize| {
             if i == 0
                 && let Some(c) = &mesh_code
@@ -1937,9 +1924,6 @@ impl HostPipeline {
                 },
             )
         };
-        // The same code as bytes for the pipeline's name on disk, borrowed
-        // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
         if compute.is_some() {
             let cs = code(0);
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -1948,11 +1932,6 @@ impl HostPipeline {
                 CS: cs,
                 ..Default::default()
             };
-<<<<<<< HEAD
-            let name = super::blobs::name("compute", &root_blob, &[dxil(0)], "");
-||||||| eae4837
-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
-=======
             // SAFETY: `cs` points into `Shader`'s `OnceLock`-cached DXIL bytes alive for this scope.
             let name = super::rolling::content_pso_name("compute", root_blob, &[unsafe { code_slice(&cs) }], "");
             let abi_hash = super::rolling::compute_pipeline_abi_hash(
@@ -2066,7 +2045,6 @@ impl HostPipeline {
                     });
                 }
             }
->>>>>>> origin/stage2-v20
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -2090,7 +2068,9 @@ impl HostPipeline {
                 let shader_hash = shaders.first().map_or("<none>", |s| s.hash.as_str());
                 let started = std::time::Instant::now();
                 // SAFETY: `cs` points into `Shader`'s `OnceLock`-cached DXIL bytes alive for this scope.
-                match compile_compute_isolated(shader_hash, &name, &root_blob, unsafe { code_slice(&cs) }) {
+                // The child makes the root signature from its serialized
+                // bytes: the blob without the places that only name it.
+                match compile_compute_isolated(shader_hash, &name, &cached_root.blob, unsafe { code_slice(&cs) }) {
                     Ok(Some(blob)) => {
                         super::blobs::record_compiled(&name, "compute", Arc::from(blob), started.elapsed());
                         if let Some(keys) = new_stage_shader_keys {
@@ -2215,16 +2195,6 @@ impl HostPipeline {
             let ms = code(0);
             let ps = code(1);
             // "triangles": the stream names its topology (`mesh_pipeline`).
-<<<<<<< HEAD
-            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
-||||||| eae4837
-            let name = super::blobs::name(
-                "mesh triangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            );
-=======
             // SAFETY: `ms` and `ps` point into `Shader`'s `OnceLock`-cached DXIL bytes alive for this scope.
             let name = super::rolling::content_pso_name(
                 "mesh triangles",
@@ -2240,7 +2210,6 @@ impl HostPipeline {
                 false,
                 &new_stage_abis,
             );
->>>>>>> origin/stage2-v20
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -2455,26 +2424,8 @@ impl HostPipeline {
         // SAFETY: see above.
         let ps_slice = unsafe { code_slice(&desc.PS) };
         let name = |gs: Option<&Vec<u8>>| match gs {
-<<<<<<< HEAD
-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
-            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
-||||||| eae4837
-            Some(gs) => super::blobs::name(
-                "graphics rectangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
-                &state,
-            ),
-            None => super::blobs::name(
-                "graphics",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            ),
-=======
             Some(gs) => super::rolling::content_pso_name("graphics rectangles", root_blob, &[vs_slice, ps_slice, &gs[..]], &state),
             None => super::rolling::content_pso_name("graphics", root_blob, &[vs_slice, ps_slice], &state),
->>>>>>> origin/stage2-v20
         };
         let gfx_kind = if rect_gs.is_some() { "graphics rectangles" } else { "graphics" };
         let gfx_name = name(rect_gs.as_ref());
@@ -2627,14 +2578,24 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-<<<<<<< HEAD
+        let mut final_name = gfx_name;
+        let mut final_abi_hash = gfx_abi_hash;
         let made = with_rect_fallback(
             rect_gs.is_some(),
             |with_gs| {
                 if !with_gs {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
+                    final_name = name(None);
+                    final_abi_hash = super::rolling::compute_pipeline_abi_hash(
+                        "graphics",
+                        root_blob,
+                        &state,
+                        quad_stage.is_some(),
+                        false,
+                        &new_stage_abis,
+                    );
                 }
-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
+                make(&desc, &final_name)
             },
             super::blobs::passed_over,
             || {
@@ -2642,55 +2603,6 @@ impl HostPipeline {
                 host.log_messages();
             },
         );
-||||||| eae4837
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && super::blobs::passed_over() {
-            // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-            return None;
-        }
-        if made.is_err() && rect_gs.is_some() {
-            // The host refused the geometry stage: once more without it.
-            tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
-            host.log_messages();
-            desc.GS = D3D12_SHADER_BYTECODE::default();
-            rect_gs = None;
-            made = make(&desc, &name(None));
-        }
-=======
-        let mut final_name = gfx_name;
-        let mut final_abi_hash = gfx_abi_hash;
-        let mut made = make(&desc, &final_name);
-        if made.is_err() && super::blobs::passed_over() {
-            // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-            if let Some(keys) = new_stage_shader_keys {
-                super::rolling::record_compiled_or_loaded(
-                    pending_key,
-                    &final_name,
-                    final_abi_hash,
-                    super::rolling::DOMAIN_GRAPHICS,
-                    keys,
-                );
-            }
-            return None;
-        }
-        if made.is_err() && rect_gs.is_some() {
-            // The host refused the geometry stage: once more without it.
-            tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
-            host.log_messages();
-            desc.GS = D3D12_SHADER_BYTECODE::default();
-            rect_gs = None;
-            final_name = name(None);
-            final_abi_hash = super::rolling::compute_pipeline_abi_hash(
-                "graphics",
-                root_blob,
-                &state,
-                quad_stage.is_some(),
-                false,
-                &new_stage_abis,
-            );
-            made = make(&desc, &final_name);
-        }
->>>>>>> origin/stage2-v20
         let pso = match made {
             Fallback::Made(pso, with_gs) => {
                 if !with_gs {
@@ -2699,7 +2611,18 @@ impl HostPipeline {
                 pso
             }
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-            Fallback::PassedOver => return None,
+            Fallback::PassedOver => {
+                if let Some(keys) = new_stage_shader_keys {
+                    super::rolling::record_compiled_or_loaded(
+                        pending_key,
+                        &final_name,
+                        final_abi_hash,
+                        super::rolling::DOMAIN_GRAPHICS,
+                        keys,
+                    );
+                }
+                return None;
+            }
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
@@ -2826,20 +2749,6 @@ fn stream_pipeline<S>(
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
-<<<<<<< HEAD
-    let cast;
-    let device = match device2(device) {
-        Some(device) => device,
-        None => {
-            cast = device.cast::<ID3D12Device2>()?;
-            &cast
-        }
-    };
-    super::blobs::pipeline(
-||||||| eae4837
-    let device = device.cast::<ID3D12Device2>()?;
-    super::blobs::pipeline(
-=======
     let device_base = device;
     let cast;
     let device = match device2(device) {
@@ -2850,7 +2759,6 @@ fn stream_pipeline<S>(
         }
     };
     super::blobs::pipeline_with_library(
->>>>>>> origin/stage2-v20
         name,
         kind,
         super::blobs::LibraryLoad::Stream(device_base, desc),
@@ -3035,21 +2943,6 @@ fn mesh_pipeline(
     }
 }
 
-<<<<<<< HEAD
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
-||||||| eae4837
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
-=======
 fn stream_pipeline_cached_only<S>(
     device: &ID3D12Device,
     stream: &mut S,
@@ -4110,7 +4003,6 @@ pub fn run_blob_compiler() {
             break;
         }
     }
->>>>>>> origin/stage2-v20
 }
 
 fn root_signature(
@@ -4156,8 +4048,7 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-<<<<<<< HEAD
-        Ok((cached_root(device, bytes)?, bytes.to_vec()))
+        Ok((cached_root(device, bytes)?, Arc::from(bytes)))
     }
 }
 
@@ -4245,7 +4136,8 @@ mod cache_tests {
                 super::super::blobs::name(kind, &root, &copies_gs, state),
             );
         }
-        assert!(code_slice(None).is_empty());
+        // SAFETY: an absent stage: a null pointer, never read.
+        assert!(unsafe { code_slice(&D3D12_SHADER_BYTECODE::default()) }.is_empty());
     }
 
     /// A serialized root signature with `constants` root constants.
@@ -4369,15 +4261,11 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
-||||||| eae4837
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
-=======
-        Ok((device.CreateRootSignature(0, bytes)?, Arc::from(bytes)))
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod fork_tests {
     use super::*;
 
     #[test]
@@ -4534,6 +4422,5 @@ mod tests {
         assert_eq!(custom.describe(), custom.describe_legacy());
         // Cached pointer stays stable across repeated calls.
         assert_eq!(custom.describe().as_ptr(), custom.describe().as_ptr());
->>>>>>> origin/stage2-v20
     }
 }

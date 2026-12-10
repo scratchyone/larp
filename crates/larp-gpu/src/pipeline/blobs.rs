@@ -40,13 +40,7 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-<<<<<<< HEAD
-use std::collections::{BTreeMap, HashMap, VecDeque};
-||||||| eae4837
-use std::collections::{BTreeMap, HashMap};
-=======
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
->>>>>>> origin/stage2-v20
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
@@ -100,9 +94,6 @@ pub(super) enum Scope<'a> {
 pub(super) fn native_windows_dir(root: &Path, identity: WindowsIdentity) -> PathBuf {
     let adapter = blake3::Hash::from_bytes(identity.adapter);
     let mode = if identity.pix { "pix" } else { "plain" };
-    // Blobs made with static samplers in a fixed order
-    // (`super::samplers`) apart from those of a random one.
-    let mode = if super::samplers::on() { format!("{mode}-so1") } else { mode.to_owned() };
     root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver))
 }
 
@@ -133,70 +124,6 @@ pub(super) struct Store {
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
-<<<<<<< HEAD
-    /// What `pending` retains for this process, with no `entries`
-    /// ([`retain`]): untouched while there is a writer. Always locked after
-    /// `pending`.
-    retained: Mutex<Retained>,
-    /// The most bytes `retained` holds ([`retain`]): [`retained_cap_now`]
-    /// for the run's store, given outright by tests so that none of them
-    /// depends on `LARP_PIPELINE_BLOBS_MEMORY_MB` in the environment.
-    retained_cap: u64,
-}
-
-/// The blobs retained in process with no folder for them ([`retain`]):
-/// their names oldest first with their sizes, and the sum of those.
-#[derive(Default)]
-struct Retained {
-    order: VecDeque<(String, usize)>,
-    bytes: u64,
-}
-
-/// What [`retain`] holds at most when `LARP_PIPELINE_BLOBS_MEMORY_MB` is not set.
-const RETAINED_MB_DEFAULT: u64 = 1024;
-
-/// What the blobs retained in process may take, in bytes
-/// (`LARP_PIPELINE_BLOBS_MEMORY_MB`, [`RETAINED_MB_DEFAULT`] if unset or
-/// not a number; 0 retains none). Unbounded, a run of 94,000 pipelines
-/// kept 4.9 GB of blobs it would mostly never read again.
-fn retained_cap(value: Option<&str>) -> u64 {
-    value
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(RETAINED_MB_DEFAULT)
-        .saturating_mul(1 << 20)
-}
-
-fn retained_cap_now() -> u64 {
-    static CAP: OnceLock<u64> = OnceLock::new();
-    *CAP.get_or_init(|| retained_cap(std::env::var("LARP_PIPELINE_BLOBS_MEMORY_MB").ok().as_deref()))
-}
-
-/// Retains `blob` under `name` in `map` for this process, the oldest
-/// evicted first to keep at most `cap` bytes of blobs; one already under
-/// `name` (a refused blob replaced) leaves first, so each name is counted
-/// once. A blob larger than `cap` is not retained (and with `cap` 0 none
-/// is): it is made again when asked for.
-fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &str, blob: Arc<[u8]>, cap: u64) {
-    if map.remove(name).is_some()
-        && let Some(at) = retained.order.iter().position(|(n, _)| n == name)
-        && let Some((_, len)) = retained.order.remove(at)
-    {
-        retained.bytes -= len as u64;
-    }
-    let len = blob.len();
-    if cap == 0 || len as u64 > cap {
-        return;
-    }
-    map.insert(name.to_owned(), blob);
-    retained.order.push_back((name.to_owned(), len));
-    retained.bytes += len as u64;
-    while retained.bytes > cap {
-        let Some((oldest, len)) = retained.order.pop_front() else { break };
-        map.remove(&oldest);
-        retained.bytes -= len as u64;
-    }
-||||||| eae4837
-=======
     /// Fast atomic count of `pending` entries so `on_disk` / `read` skip the
     /// global `pending` mutex completely whenever the queue is empty.
     pending_len: Arc<AtomicUsize>,
@@ -334,17 +261,10 @@ fn scan_known_on_disk(dir: &Path) -> HashSet<[u8; 16]> {
         }
     }
     known
->>>>>>> origin/stage2-v20
 }
 
 impl Store {
-<<<<<<< HEAD
-    fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
-||||||| eae4837
-    fn new(root: &Path, scope: Scope<'_>) -> Self {
-=======
     pub(super) fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
->>>>>>> origin/stage2-v20
         let entries = match scope {
             Scope::NativeWindows(Some(identity)) => Some(native_windows_dir(root, identity)),
             Scope::NativeWindows(None) => None,
@@ -352,11 +272,6 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-<<<<<<< HEAD
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
-||||||| eae4837
-        Self { entries, pending: Arc::default() }
-=======
         let known_on_disk = entries.as_deref().map(scan_known_on_disk).unwrap_or_default();
         Self {
             entries,
@@ -366,7 +281,6 @@ impl Store {
             retained: Mutex::default(),
             retained_cap,
         }
->>>>>>> origin/stage2-v20
     }
 
     fn known_has(&self, name: &str) -> bool {
@@ -685,9 +599,14 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
 
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
-<<<<<<< HEAD
-    /// and whether [`pipeline`] passed one over because it had one.
-    static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// whether [`pipeline`] passed one over because it had one, and the
+    /// optional 16-byte key identifying the title pipeline (`Pending::key`).
+    static WARMING: std::cell::Cell<(bool, bool, Option<[u8; 16]>)> =
+        const { std::cell::Cell::new((false, false, None)) };
+    /// Whether the most recent `unless_on_disk` pass-over happened via an
+    /// ABI-compatible old-gen rolling fallback (meaning the pipeline still
+    /// needs a low-priority background upgrade to the new translator's DXIL).
+    static PASSED_OVER_BY_ROLLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// This thread is making a pipeline a title thread waited for
     /// ([`in_play`]).
     static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -713,41 +632,6 @@ pub(crate) fn entries_dir() -> Option<&'static Path> {
 /// ([`Store::on_disk`]): what [`unless_on_disk`] passes a pipeline over for.
 pub(crate) fn on_disk(name: &str) -> bool {
     store().is_some_and(|store| store.on_disk(name))
-||||||| eae4837
-    /// and whether [`pipeline`] passed one over because it had one.
-    static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-=======
-    /// whether [`pipeline`] passed one over because it had one, and the
-    /// optional 16-byte key identifying the title pipeline (`Pending::key`).
-    static WARMING: std::cell::Cell<(bool, bool, Option<[u8; 16]>)> =
-        const { std::cell::Cell::new((false, false, None)) };
-    /// Whether the most recent `unless_on_disk` pass-over happened via an
-    /// ABI-compatible old-gen rolling fallback (meaning the pipeline still
-    /// needs a low-priority background upgrade to the new translator's DXIL).
-    static PASSED_OVER_BY_ROLLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The name of the pipeline [`pipeline`] was last asked for on this
-    /// thread ([`take_last_name`]).
-    static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The name on disk of the pipeline [`pipeline`] was last asked for on this
-/// thread, made, loaded or passed over, taken (so `None` until it is asked
-/// for another): what `super::manifest` keeps against a title pipeline's key.
-pub(crate) fn take_last_name() -> Option<String> {
-    LAST_NAME.with(|name| name.borrow_mut().take())
-}
-
-/// The folder this run's blobs are kept in: `None` with the blobs off
-/// ([`blobs_on`]), without a cache folder, or with blobs kept in process.
-pub(crate) fn entries_dir() -> Option<&'static Path> {
-    store()?.entries.as_deref()
-}
-
-/// Whether the blob named `name` is queued for the writer or on disk
-/// ([`Store::on_disk`]): what [`unless_on_disk`] passes a pipeline over for.
-pub(crate) fn on_disk(name: &str) -> bool {
-    store().is_some_and(|store| store.on_disk(name))
->>>>>>> origin/stage2-v20
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -1257,22 +1141,12 @@ pub(super) fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
-<<<<<<< HEAD
-    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
-||||||| eae4837
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
-        PASSED_OVER.fetch_add(1, Relaxed);
-=======
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0
         && (super::ram_fix_enabled() || kind != "compute")
         && store.is_some_and(|store| store.on_disk(name))
     {
         mark_passed_over();
->>>>>>> origin/stage2-v20
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -1298,16 +1172,10 @@ pub(super) fn pipeline_in<T>(
             };
             match made {
                 Ok(pso) => {
-<<<<<<< HEAD
                     let driver = created.elapsed();
+                    HOW.set("blob");
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
-||||||| eae4837
-                    COUNTS.with_blob[kind].add(created.elapsed());
-=======
-                    HOW.set("blob");
-                    COUNTS.with_blob[kind].add(created.elapsed());
->>>>>>> origin/stage2-v20
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -1407,19 +1275,12 @@ enum Job {
     Created,
 }
 
-<<<<<<< HEAD
-/// Publishes the blob for this process and, when scoped, for later runs;
-/// with no folder for them, retained in process within a cap ([`retain`]).
-||||||| eae4837
-/// Publishes the blob for this process and, when scoped, for later runs.
-=======
 static QUEUE_DRAINED: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
 const QUEUE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const QUEUE_RESUME_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
->>>>>>> origin/stage2-v20
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     if super::ram_fix_enabled() && store.entries.is_some() && COUNTS.queue_bytes.load(Relaxed) > QUEUE_MAX_BYTES {
         let (lock, cvar) = &QUEUE_DRAINED;
@@ -1434,19 +1295,6 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     }
     let bytes = blob.len() as u64;
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
-<<<<<<< HEAD
-    let Some(dir) = &store.entries else {
-        let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
-        retain(&mut pending, &mut retained, name, blob, store.retained_cap);
-        return;
-    };
-    pending.insert(name.to_owned(), blob.clone());
-    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-||||||| eae4837
-    pending.insert(name.to_owned(), blob.clone());
-    let Some(dir) = &store.entries else { return };
-    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-=======
     let Some(dir) = &store.entries else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
@@ -1463,7 +1311,6 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     }
     COUNTS.queue_bytes.fetch_add(bytes, Relaxed);
->>>>>>> origin/stage2-v20
     if !send(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
@@ -1481,12 +1328,6 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
 /// The entries given to the writer and not written yet.
 pub(crate) fn queued_writes() -> u64 {
     COUNTS.queue.load(Relaxed)
-}
-
-/// The most entries given to the writer and not written yet at once, since
-/// the start.
-pub(crate) fn queue_peak() -> u64 {
-    COUNTS.queue_peak.load(Relaxed)
 }
 
 /// The most entries given to the writer and not written yet at once, since
