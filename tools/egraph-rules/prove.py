@@ -73,13 +73,36 @@ def check_one(rule, ty, denorm, nan, timeout_ms):
         return is_float(n.ty) or any(has_float(a) for a in n.args)
     flt = any(has_float(x) for x in [lhs, rhs] + conds)
     mk = (lambda: z3.SolverFor("QF_BVFP")) if flt else (lambda: z3.SolverFor("QF_BV"))
-    s = mk()
-    s.set("timeout", timeout_ms)
-    s.add(pre, z3.Not(lp), z3.Or(rp, lb != rb))
-    smt = s.to_smt2()
-    qhash = hashlib.sha256(smt.encode()).hexdigest()
+    goal = z3.And(pre, z3.Not(lp), z3.Or(rp, lb != rb))
+    # case-split i1 variables: after substitution z3's simplifier usually makes the two
+    # sides syntactically equal (select hoisting over fp ops is otherwise slow)
+    bools = [vb[v] for v, t in vt.items() if t == "i1"][:4]
+    goals = []
+    for bits in range(1 << len(bools)):
+        g = goal
+        if bools:
+            g = z3.substitute(goal, *[(bv, z3.BitVecVal((bits >> i) & 1, 1)) for i, bv in enumerate(bools)])
+        g = z3.simplify(g)
+        if not z3.is_false(g):
+            goals.append(g)
     t0 = time.time()
-    r = s.check()
+    r = z3.unsat
+    s = None
+    hashes = []
+    for g in goals:
+        s = mk()
+        s.set("timeout", timeout_ms)
+        s.add(g)
+        hashes.append(hashlib.sha256(s.to_smt2().encode()).hexdigest())
+        rr = s.check()
+        if rr == z3.sat:
+            r = rr
+            break
+        if rr == z3.unknown:
+            r = rr
+    if s is None:
+        s = mk()
+    qhash = hashlib.sha256("".join(hashes).encode()).hexdigest()
     dt = time.time() - t0
     out = {"env": "%s/nan-%s" % (denorm, nan), "secs": round(dt, 3), "query_sha256": qhash,
            "types": vt, "root": lhs.ty}
@@ -109,7 +132,7 @@ def check_one(rule, ty, denorm, nan, timeout_ms):
             out["env_choice"] = envc
     else:
         out["result"] = "unknown"
-        out["reason"] = s.reason_unknown()
+        out["reason"] = s.reason_unknown() if r == z3.unknown else "?"
     return out
 
 
@@ -155,6 +178,20 @@ def prove_rule(rule, envs, timeout_ms):
     return res
 
 
+def _job(args):
+    r, envs, timeout, exh = args
+    t0 = time.time()
+    res = prove_rule(r, envs, timeout)
+    if exh and res["verdict"] != "error":
+        import exhaust
+        try:
+            res["exhaustive"] = exhaust.check_rule(r, exh)
+        except Exception as e:  # noqa
+            res["exhaustive"] = {"error": str(e)}
+    res["secs"] = round(time.time() - t0, 2)
+    return res
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("rules")
@@ -165,6 +202,7 @@ def main():
     ap.add_argument("--exhaustive", type=int, default=0,
                     help="also check exhaustively (numpy) when total input bits <= N")
     ap.add_argument("-q", action="store_true")
+    ap.add_argument("-j", type=int, default=1, help="parallel worker processes")
     a = ap.parse_args()
     envs = ENVS
     if a.envs:
@@ -175,13 +213,13 @@ def main():
         rules = [r for r in rules if r.get("id") in keep]
     outf = open(a.out, "w") if a.out else None
     summary = {}
-    for r in rules:
-        t0 = time.time()
-        res = prove_rule(r, envs, a.timeout)
-        if a.exhaustive and res["verdict"] != "error":
-            import exhaust
-            res["exhaustive"] = exhaust.check_rule(r, a.exhaustive)
-        res["secs"] = round(time.time() - t0, 2)
+    work = [(r, envs, a.timeout, a.exhaustive) for r in rules]
+    if a.j > 1:
+        import multiprocessing as mp
+        it = mp.Pool(a.j).imap(_job, work)
+    else:
+        it = map(_job, work)
+    for res in it:
         summary[res["verdict"]] = summary.get(res["verdict"], 0) + 1
         line = json.dumps(res)
         if outf:
