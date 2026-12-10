@@ -35,6 +35,9 @@ mod halves;
 mod perm;
 #[path = "lower/fp16.rs"]
 mod fp16;
+#[cfg(test)]
+#[path = "lower/coarsen_tests.rs"]
+mod coarsen_tests;
 
 type Why = &'static str;
 
@@ -593,6 +596,9 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// A coarsened compute program ([`cs_coarsen`]): whether this thread's console group is
+    /// past the dispatch's, and the console group's number in x (`coarse_ids`).
+    coarse_ids: Option<(V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
@@ -2599,6 +2605,39 @@ pub fn ieee_mul() -> bool {
 
 #[cfg(test)]
 thread_local! {
+    static TEST_CS_COARSEN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_cs_coarsen(k: Option<u32>) -> Option<u32> {
+    TEST_CS_COARSEN.replace(k)
+}
+
+/// How many console thread groups of 32 threads one host group of a compute program runs
+/// (`LARP_OPT_CS_COARSEN`: `1`, `on` or `2` for two, `4` for four; off, 1, by default).
+/// A host thread group of one wave caps the SM at its group slots (24 on GeForce
+/// Blackwell: half its 48 warps) whatever the program's registers; a group of two console
+/// groups doubles that. Only programs where the merge cannot change a result take it
+/// (`Lower::new`): a group of 32 threads with no group-shared memory and no barrier, on an
+/// NVIDIA host (waves of 32, so each host wave is one console group, as before). Read by
+/// every translation, so it is one of [`crate::SWITCHES`].
+pub fn cs_coarsen() -> u32 {
+    #[cfg(test)]
+    if let Some(k) = TEST_CS_COARSEN.get() {
+        return k;
+    }
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_OPT_CS_COARSEN").map_or(1, |v| match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "2" => 2,
+            "4" => 4,
+            _ => 1,
+        })
+    })
+}
+
+#[cfg(test)]
+thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -2633,6 +2672,16 @@ pub fn set_host_nvidia(nvidia: bool) {
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
 pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host runs every compute wave in 32 lanes, as [`cs_coarsen`] needs: NVIDIA's
+/// (whose widest wave is 32).
+fn coarsen_host() -> bool {
+    #[cfg(test)]
+    if let Some(nvidia) = TEST_HOST_NVIDIA.get() {
+        return nvidia && host_uses_wave32();
+    }
+    host_nvidia() && host_uses_wave32()
 }
 
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
@@ -3106,6 +3155,14 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     partners
 }
 
+/// Whether a compute program leaves room for a dword of the host's among its user data (the
+/// host's root signature holds 64 dwords, views included) and keeps its user data unspilled.
+fn host_word_room(native: &NativeProgram) -> bool {
+    const MOST: u32 = 20;
+    let words = native.layout.iter().map(|e| u32::from(e.user_data) + e.sgprs).max().unwrap_or(0);
+    words <= MOST && !crate::spill::is_spilled(native)
+}
+
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
@@ -3354,6 +3411,19 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+            let k = cs_coarsen();
+            if k > 1
+                && group == 32
+                && s.lds_dwords == 0
+                && coarsen_host()
+                && halves.is_none()
+                && exchange.is_none()
+                && !insts().any(|i| i.name() == "s_barrier")
+                && p.blocks.first().is_some_and(|b| b.preds.is_empty())
+                && host_word_room(x.native)
+            {
+                s.coarse = k;
+            }
         }
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
@@ -3498,6 +3568,7 @@ impl<'a> Lower<'a> {
             halves,
             wave_base: None,
             flat: None,
+            coarse_ids: None,
             no_barrier,
             half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
@@ -4174,6 +4245,15 @@ impl<'a> Lower<'a> {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
+        if self.s.coarse > 1 {
+            // a console group past the dispatch's runs nothing
+            let (idle, _) = self.coarse_ids();
+            let (end, body) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(end, Term::Ret);
+            self.s.m.terminate(self.cur, Term::CondBr(idle, end, body));
+            self.cur = body;
+            self.block[order[0]] = Some(body);
+        }
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
@@ -4414,6 +4494,7 @@ impl<'a> Lower<'a> {
             // host's value can be.
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
+            Input::GroupId(0) if self.s.coarse > 1 => return Val::I32(self.coarse_ids().1),
             Input::GroupId(c) => {
                 let id = self.compute_id("groupId.i32", 94, c);
                 if !self.one_dimensional() {
@@ -4492,10 +4573,57 @@ impl<'a> Lower<'a> {
     /// number in x alone, with room for a dword of the host's among its user data
     /// (the host's root signature holds 64 dwords, views included).
     fn one_dimensional(&self) -> bool {
-        const MOST: u32 = 20;
         let reads = |c| self.x.io.inputs.iter().any(|i| i.1 == Input::GroupId(c));
-        let words = self.x.native.layout.iter().map(|e| u32::from(e.user_data) + e.sgprs).max().unwrap_or(0);
-        matches!(self.x.native.io, StageIo::Cs(_)) && reads(0) && !reads(1) && !reads(2) && words <= MOST && !crate::spill::is_spilled(self.x.native)
+        matches!(self.x.native.io, StageIo::Cs(_)) && reads(0) && !reads(1) && !reads(2) && host_word_room(self.x.native)
+    }
+
+    /// A coarsened compute program ([`cs_coarsen`]), in the entry block: whether this
+    /// thread's console group runs nothing (past the dispatch's groups, or not the first of
+    /// its host group in a dispatch of the title's own count), and that group's number in x
+    /// (`super::shader::USER_GROUP_COARSE`).
+    fn coarse_ids(&mut self) -> (V, V) {
+        if let Some(ids) = self.coarse_ids {
+            return ids;
+        }
+        let k = self.s.coarse;
+        let (e, i32t) = (self.s.entry, self.s.t.i32);
+        let word = self.host_word(RootType::Other(super::shader::USER_GROUP_COARSE), k as u8, 0);
+        let Val::I32(host) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
+        let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let five = self.s.m.i32(5);
+        let sub = self.s.m.bin(e, Bin::LShr, flat, five);
+        let kk = self.s.m.i32(k);
+        let first = self.s.m.bin(e, Bin::Mul, host, kk);
+        let local = self.s.m.bin(e, Bin::Add, first, sub);
+        let count_bits = super::shader::GROUP_COARSE_COUNT_BITS;
+        let mask = self.s.m.i32((1 << count_bits) - 1);
+        let count = self.s.m.bin(e, Bin::And, word, mask);
+        let bits = self.s.m.i32(count_bits);
+        let part = self.s.m.bin(e, Bin::LShr, word, bits);
+        let span = self.s.m.i32(65_535 * k);
+        let base = self.s.m.bin(e, Bin::Mul, part, span);
+        let parted = self.s.m.bin(e, Bin::Add, local, base);
+        let past = self.s.m.cmp(e, pred::IUGE, local, count);
+        let as_made = self.s.m.i32(super::shader::GROUP_COARSE_AS_MADE);
+        let made = self.s.m.cmp(e, pred::EQ, word, as_made);
+        let zero = self.s.m.i32(0);
+        let later = self.s.m.cmp(e, pred::NE, sub, zero);
+        let idle = self.s.m.select(e, made, later, past);
+        let id = self.s.m.select(e, made, host, parted);
+        self.coarse_ids = Some((idle, id));
+        (idle, id)
+    }
+
+    /// `flattenedThreadIdInGroup`: the thread's index in its console group (in a coarsened
+    /// program, [`cs_coarsen`], its index in the host group's run of 32 threads).
+    fn flat_thread(&mut self) -> V {
+        let (e, i32t) = (self.s.entry, self.s.t.i32);
+        let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        if self.s.coarse <= 1 {
+            return flat;
+        }
+        let lanes = self.s.m.i32(31);
+        self.s.m.bin(e, Bin::And, flat, lanes)
     }
 
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
@@ -6264,7 +6392,7 @@ impl<'a> Lower<'a> {
         if let Some(base) = self.wave_base() {
             return self.s.m.bin(e, Bin::Add, base, lane);
         }
-        let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let flat = self.flat_thread();
         let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
         let wave = self.s.wave_size.unwrap_or(32);
         let mask = self.s.m.i32(!(wave - 1));
@@ -7157,7 +7285,7 @@ impl<'a> Lower<'a> {
         if !self.console_lanes {
             // The group is declared as one row (`Shader::host_threads`): the
             // thread's place in the console's group is its flat index's.
-            let f = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let f = self.flat_thread();
             let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
             return Val::I32(match c {
                 0 => self.s.m.bin(e, Bin::URem, f, xk),
@@ -7181,14 +7309,7 @@ impl<'a> Lower<'a> {
                 _ => self.s.m.bin(e, Bin::UDiv, f, xy),
             });
         }
-        let flat = self.s.op(
-            e,
-            "flattenedThreadIdInGroup.i32",
-            Attr::ReadNone,
-            i32t,
-            96,
-            &[],
-        );
+        let flat = self.flat_thread();
         let first = self.s.op(
             e,
             "waveReadLaneFirst.i32",
@@ -7764,8 +7885,7 @@ impl<'a> Lower<'a> {
             self.s.flags |= flags::WAVE_OPS;
             self.console_thread()
         } else {
-            let (e, i32t) = (self.s.entry, self.s.t.i32);
-            self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
+            self.flat_thread()
         };
         let (c, zero) = (self.cur, self.s.m.i32(0));
         Some((self.s.m.cmp(c, pred::EQ, flat, zero), out))

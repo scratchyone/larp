@@ -736,6 +736,21 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// `(root_param, dword_index, console groups per host group)` for
+    /// `USER_GROUP_COARSE` on compute pipelines whose program is coarsened
+    /// (`larp_shader::emit::cs_coarsen`).
+    pub(crate) group_coarse: Option<(u32, u32, u32)>,
+}
+
+/// [`HostPipeline::group_coarse`] of a compute pipeline of `stages`: the
+/// user-data word its program takes its console group numbering from, and how
+/// many console groups a host group runs (the word's `slot`).
+pub(crate) fn group_coarse_of(stages: &[Stage]) -> Option<(u32, u32, u32)> {
+    let stage = stages.first()?;
+    let (param, _) = stage.user_data?;
+    let coarse = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_COARSE);
+    let word = stage.translated().host.user_data.iter().find(|u| u.root == coarse)?;
+    (word.slot > 1).then_some((param, word.index, u32::from(word.slot)))
 }
 
 static HOST_PIPELINES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1270,6 +1285,7 @@ fn try_serve_old_gen_without_new_translation(
             let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
             Some((param, word.index))
         });
+        let group_coarse = group_coarse_of(&bound);
         return OldGenFastResult::Served(BuiltPipeline {
             host: HostPipeline {
                 compute: true,
@@ -1290,6 +1306,7 @@ fn try_serve_old_gen_without_new_translation(
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+                group_coarse,
             },
             used_old_gen: true,
         });
@@ -1392,6 +1409,7 @@ fn try_serve_old_gen_without_new_translation(
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                group_coarse: None,
             },
             used_old_gen: true,
         });
@@ -1540,6 +1558,7 @@ fn try_serve_old_gen_without_new_translation(
             split_signature: std::sync::OnceLock::new(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            group_coarse: None,
             state: String::new(),
         },
         used_old_gen: true,
@@ -2103,6 +2122,7 @@ impl HostPipeline {
                         let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                         Some((param, word.index))
                     });
+                    let group_coarse = group_coarse_of(&bound);
                     return Some(BuiltPipeline {
                         host: HostPipeline {
                             compute: true,
@@ -2123,6 +2143,7 @@ impl HostPipeline {
                             split_signature: std::sync::OnceLock::new(),
                             card_name: std::sync::OnceLock::new(),
                             group_base,
+                            group_coarse,
                         },
                         used_old_gen: true,
                     });
@@ -2224,6 +2245,7 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
+            let group_coarse = group_coarse_of(&bound);
             return Some(BuiltPipeline {
                 host: HostPipeline {
                     compute: true,
@@ -2244,6 +2266,7 @@ impl HostPipeline {
                     split_signature: std::sync::OnceLock::new(),
                     card_name: std::sync::OnceLock::new(),
                     group_base,
+                    group_coarse,
                 },
                 used_old_gen: false,
             });
@@ -2392,6 +2415,7 @@ impl HostPipeline {
                             split_signature: std::sync::OnceLock::new(),
                             card_name: std::sync::OnceLock::new(),
                             group_base: None,
+                            group_coarse: None,
                         },
                         used_old_gen: true,
                     });
@@ -2450,6 +2474,7 @@ impl HostPipeline {
                     split_signature: std::sync::OnceLock::new(),
                     card_name: std::sync::OnceLock::new(),
                     group_base: None,
+                    group_coarse: None,
                 },
                 used_old_gen: false,
             });
@@ -2636,6 +2661,7 @@ impl HostPipeline {
                         split_signature: std::sync::OnceLock::new(),
                         card_name: std::sync::OnceLock::new(),
                         group_base: None,
+                        group_coarse: None,
                         state: String::new(),
                     },
                     used_old_gen: true,
@@ -2753,6 +2779,7 @@ impl HostPipeline {
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                group_coarse: None,
                 state: {
                     let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                     let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

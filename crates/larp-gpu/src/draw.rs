@@ -4160,12 +4160,17 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use larp_shader::emit::{
-            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-            USER_ZERO,
+            GROUP_COARSE_AS_MADE, USER_GROUP_BASE, USER_GROUP_COARSE, USER_MEMORY_BASE, USER_QUAD_MASK,
+            USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
             return 0;
+        }
+        // Set for each dispatch of a coarsened program (`group_coarse`); until
+        // then, the title's own group count.
+        if kind == USER_GROUP_COARSE {
+            return GROUP_COARSE_AS_MADE;
         }
         // Added to the row of every other user-data read (`USER_ZERO`).
         if kind == USER_ZERO {
@@ -5524,6 +5529,7 @@ impl State {
         let can_batch = !cfg!(feature = "diagnostics")
             && crate::perf_flags::opt_draw_batch()
             && !split_large
+            && p.group_coarse.is_none()
             && !list.queries().open();
         if can_batch {
             self.sent.begin_capture();
@@ -5564,6 +5570,36 @@ impl State {
         list.note_program(|| format!("dispatch {}", p.name));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        if let Some((param, dword, k)) = p.group_coarse {
+            // A host group runs `k` console groups: each part numbers the
+            // console groups it runs (`larp_shader::emit::USER_GROUP_COARSE`).
+            let span = crate::indirect::PART * k;
+            let parts = x.div_ceil(span);
+            if parts >= 1 << (32 - larp_shader::emit::GROUP_COARSE_COUNT_BITS) {
+                once!(groups = x, "dispatch: more groups than a coarsened program numbers; the rest are dropped");
+            }
+            let parts = parts.min((1 << (32 - larp_shader::emit::GROUP_COARSE_COUNT_BITS)) - 1);
+            // SAFETY: an open list with everything set; the parameter and
+            // dword are the pipeline's.
+            unsafe {
+                for part in 0..parts {
+                    let count = (x - part * span).min(span);
+                    let word = (part << larp_shader::emit::GROUP_COARSE_COUNT_BITS) | count;
+                    list.list.SetComputeRoot32BitConstant(param, word, dword);
+                    list.list.Dispatch(count.div_ceil(k), y, z);
+                }
+                list.list.SetComputeRoot32BitConstant(param, larp_shader::emit::GROUP_COARSE_AS_MADE, dword);
+            }
+            self.sent.forget(true, param);
+            list.note_gpu_work();
+            self.invalidate_vrs_image();
+            #[cfg(feature = "diagnostics")]
+            crate::passrec::after(list, recorded);
+            #[cfg(feature = "diagnostics")]
+            self.note_views(list, true, None);
+            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -8884,7 +8920,18 @@ impl State {
         let exempt = based
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based.filter(|_| exempt.is_none());
+        // A coarsened program (`group_coarse`): its one record is clamped
+        // into records that number the console groups each part runs. Any
+        // other execution runs the title's records as made, and each host
+        // group its first console group alone (`GROUP_COARSE_AS_MADE`, the
+        // word's value from the bind on).
+        let coarse = p
+            .group_coarse
+            .filter(|_| kind == DISPATCH && max == 1 && count.is_none());
+        if p.group_coarse.is_some() && kind == DISPATCH && coarse.is_none() {
+            once!(max, counted = count.is_some(), "indirect dispatch of a coarsened program: executed as made, one console group a host group");
+        }
+        let parts = based.filter(|_| exempt.is_none()).or(coarse.map(|(param, dword, _)| (param, dword)));
         let split_signature = parts.and_then(|part| {
             p.split_signature
                 .get_or_init(|| {
@@ -8904,6 +8951,8 @@ impl State {
                 })
                 .as_ref()
         });
+        // Without the signature, a coarsened program's record runs as made.
+        let parts = parts.filter(|_| coarse.is_none() || split_signature.is_some());
         let fallback_signature = if parts.is_some() && split_signature.is_none() {
             let Some(signature) = host_signature(DISPATCH, 12) else {
                 why("no host split dispatch signature");
@@ -8932,7 +8981,7 @@ impl State {
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
             let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+                crate::indirect::bound_split(list, (&args.buffer, offset), coarse.map_or(1, |c| c.2))
             } else {
                 Some((args.buffer.clone(), offset))
             };

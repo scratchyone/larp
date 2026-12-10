@@ -132,6 +132,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/native16_tests.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
+        include_str!("emit/lower/coarsen_tests.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),
@@ -146,6 +147,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_IEEE_MUL",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_OPT_CS_COARSEN",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];

@@ -220,6 +220,19 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// programs of mesh-shader pipelines (objects drawn black or flashing). The
 /// same rows read at an unknown row are always right.
 pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword the host sets: how a compute program whose
+/// host group runs several console groups of 32 threads (`slot` of them, side by side in x;
+/// [`super::lower::cs_coarsen`]) numbers its groups. [`GROUP_COARSE_AS_MADE`]: the host
+/// dispatched the title's own group count, and each host group runs its first console group
+/// alone (the program's groups are the console's). Otherwise bits 0 to 17 hold the console
+/// groups this dispatch (or part of one) runs, and bits 18 up the part: the part's first
+/// console group is the part times 65,535 times `slot`. A console group past the count runs
+/// nothing.
+pub const USER_GROUP_COARSE: u32 = 0x10b;
+/// [`USER_GROUP_COARSE`]'s value for a dispatch of the title's own group count.
+pub const GROUP_COARSE_AS_MADE: u32 = u32::MAX;
+/// Bits of [`USER_GROUP_COARSE`]'s console group count.
+pub const GROUP_COARSE_COUNT_BITS: u32 = 18;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -305,6 +318,12 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the module the last [`Shader::finish`] wrote.
+    pub(crate) static LAST_MODULE: std::cell::RefCell<Option<Module>> = const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -336,6 +355,9 @@ pub(crate) struct Shader {
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
+    /// Console thread groups of 32 threads a host group of this compute shader runs, side by
+    /// side in x ([`super::lower::cs_coarsen`]); 1 for every other shader.
+    pub coarse: u32,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
@@ -347,6 +369,9 @@ impl Shader {
     /// Whether a compute shader's thread group is declared as one row (see
     /// [`Shader::host_threads`]).
     pub fn flat_group(&self) -> bool {
+        if self.coarse > 1 {
+            return true;
+        }
         match (self.threads, self.wave_size, self.mesh) {
             (Some(t), Some(wave), None) => {
                 wave != 0 && t[0] % wave != 0 && t.iter().product::<u32>() % wave == 0
@@ -374,7 +399,7 @@ impl Shader {
     /// the card until the title's watchdog ended the run).
     pub fn host_threads(&self) -> Option<[u32; 3]> {
         let t = self.threads?;
-        Some(if self.flat_group() { [t.iter().product(), 1, 1] } else { t })
+        Some(if self.flat_group() { [t.iter().product::<u32>() * self.coarse, 1, 1] } else { t })
     }
 
     pub fn new(pixel: bool) -> Self {
@@ -423,6 +448,7 @@ impl Shader {
             ordered_views: false,
             threads: None,
             wave_size: None,
+            coarse: 1,
             lds_dwords: 0,
             lds: None,
             main,
@@ -1254,6 +1280,8 @@ impl Shader {
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
         let bitcode = self.m.write();
+        #[cfg(test)]
+        LAST_MODULE.with(|last| *last.borrow_mut() = Some(std::mem::take(&mut self.m)));
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
