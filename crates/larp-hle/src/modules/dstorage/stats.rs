@@ -374,15 +374,14 @@ pub(super) mod tape {
     pub(crate) const PHASE_US: usize = 11;
     pub(crate) const ROOM_WAIT_US: usize = 16;
     pub(crate) const STATUSES: usize = 17;
-    pub(crate) const QUEUED_US: usize = 18;
-    pub(crate) const STATUS_US: usize = 19;
-    const N: usize = 20;
+    pub(crate) const STATUS_US: usize = 18;
+    const N: usize = 19;
     pub(crate) static COUNTERS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
     const NAMES: [&str; N] = [
         "submitted", "submitted_bytes", "done", "destination_bytes", "source_bytes",
         "plain", "decoded", "stored", "failed", "into_mips", "busy_us",
         "read_us", "inflate_us", "unpack_us", "write_us", "store_us",
-        "room_wait_us", "statuses", "queued_us", "status_us",
+        "room_wait_us", "statuses", "status_us",
     ];
 
     pub(crate) fn add(i: usize, n: u64) {
