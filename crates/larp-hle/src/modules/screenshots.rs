@@ -262,12 +262,12 @@ fn wait_until(timeout: Duration, done: impl Fn() -> bool) -> bool {
 /// (not the one that presents) for that long.
 fn supersample_begin(mode: i32, ratio: &str) {
     let started = Instant::now();
-    let resets = larp_gpu::dlss::resets();
+    let resets = larp_gpu::dlss::frame_resets();
     let given = crate::settings::photo_scalings_given();
     crate::settings::photo_scaling(Some(mode));
     let taken = wait_until(Duration::from_secs(2), || crate::settings::photo_scalings_given() != given);
     larp_gpu::dlss::photo_own(true);
-    let reset = taken && wait_until(Duration::from_secs(5), || larp_gpu::dlss::resets() != resets);
+    let reset = taken && wait_until(Duration::from_secs(5), || larp_gpu::dlss::frame_resets() != resets);
     let from = larp_gpu::frame::current();
     let settled = wait_until(Duration::from_secs(5), || larp_gpu::frame::current() >= from + SETTLE_FRAMES);
     tracing::info!(

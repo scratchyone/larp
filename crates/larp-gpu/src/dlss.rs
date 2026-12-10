@@ -183,7 +183,7 @@ fn asked_for() -> u64 {
 static PHOTO_OWN: AtomicBool = AtomicBool::new(false);
 
 /// Frame resets the title has run (from [`resetting`]).
-static RESETS: AtomicU64 = AtomicU64::new(0);
+static FRAME_RESETS: AtomicU64 = AtomicU64::new(0);
 
 /// While `on`, the title's own upscaler is asked for whatever the settings
 /// ask (a supersampled photo); taken at the title's next frame reset.
@@ -192,8 +192,8 @@ pub fn photo_own(on: bool) {
 }
 
 /// The number of frame resets the title has run so far.
-pub fn resets() -> u64 {
-    RESETS.load(Relaxed)
+pub fn frame_resets() -> u64 {
+    FRAME_RESETS.load(Relaxed)
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
@@ -328,7 +328,7 @@ pub(crate) fn on() -> bool {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
-    RESETS.fetch_add(1, Relaxed);
+    FRAME_RESETS.fetch_add(1, Relaxed);
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
