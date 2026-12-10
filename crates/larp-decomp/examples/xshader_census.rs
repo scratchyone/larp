@@ -71,7 +71,7 @@ fn build(c: &[u8]) -> Result<Lifted, String> {
     let (native, p) = larp_shader::emit::decomp_input(c).map_err(|e| format!("input: {e}"))?;
     let st = larp_shader::structure::structure(&p).map_err(|e| format!("structure: {e}"))?;
     let io = io::raise(&p, &native).ok();
-    let l = lift(&LiftInput { program: &p, structured: &st, native: Some(&native), io: io.as_ref(), resources: None }).map_err(|e| e.to_string())?;
+    let l = lift(&LiftInput { program: &p, structured: &st, native: Some(&native), io: None, resources: None }).map_err(|e| e.to_string())?;
     let sig = |f| cont.part(f).map(|x| signature(x.data)).unwrap_or_default();
     let (isg, osg, psg) = (sig(FourCC::ISG1), sig(FourCC::OSG1), sig(FourCC::PSG1));
     let mut reads: HashMap<Sem, u8> = HashMap::new();
