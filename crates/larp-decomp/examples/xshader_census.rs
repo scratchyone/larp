@@ -234,36 +234,61 @@ fn main() {
             }
         }
     }
-    // Pixel reads.
-    let ps_needed: Vec<usize> = pix_of.values().flatten().flatten().copied().collect::<HashSet<_>>().into_iter().collect();
-    let ps_reads: Mutex<HashMap<usize, HashMap<Sem, u8>>> = Mutex::new(HashMap::new());
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || {
-                loop {
-                    let k = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&i) = ps_needed.get(k) else { break };
-                    if let Ok(Ok(l)) = std::panic::catch_unwind(|| build(cs[i], false)) {
-                        ps_reads.lock().expect("m").insert(i, l.reads);
+    // Pixel reads, unioned per first stage; cached in the out dir for resumed runs.
+    let cache = out.join("unions.txt");
+    let unions: HashMap<usize, HashMap<Sem, u8>> = if let Ok(t) = std::fs::read_to_string(&cache) {
+        t.lines()
+            .filter_map(|l| {
+                let (f, rest) = l.split_once('|')?;
+                let mut u = HashMap::new();
+                for e in rest.split(';').filter(|e| !e.is_empty()) {
+                    let mut x = e.split(',');
+                    let (n, i, b) = (x.next()?, x.next()?.parse().ok()?, x.next()?.parse().ok()?);
+                    u.insert((n.to_string(), i), b);
+                }
+                Some((f.parse().ok()?, u))
+            })
+            .collect()
+    } else {
+        let u: HashMap<usize, HashMap<Sem, u8>> = {
+            // Pixel reads.
+            let ps_needed: Vec<usize> = pix_of.values().flatten().flatten().copied().collect::<HashSet<_>>().into_iter().collect();
+            let ps_reads: Mutex<HashMap<usize, HashMap<Sem, u8>>> = Mutex::new(HashMap::new());
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || {
+                        loop {
+                            let k = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&i) = ps_needed.get(k) else { break };
+                            if let Ok(Ok(l)) = std::panic::catch_unwind(|| build(cs[i], false)) {
+                                ps_reads.lock().expect("m").insert(i, l.reads);
+                            }
+                        }
+                    }).expect("thread");
+                }
+            });
+            let ps_reads = ps_reads.into_inner().expect("m");
+            pix_of
+                .iter()
+                .filter_map(|(f, pss)| {
+                    let mut u: HashMap<Sem, u8> = HashMap::new();
+                    for p in pss.iter().flatten() {
+                        for (k, b) in ps_reads.get(p)? {
+                            *u.entry(k.clone()).or_default() |= b;
+                        }
                     }
-                }
-            }).expect("thread");
+                    Some((*f, u))
+                })
+                .collect()
+        };
+        let mut f = std::fs::File::create(&cache).expect("cache");
+        for (k, m) in &u {
+            let e: Vec<String> = m.iter().map(|((n, i), b)| format!("{n},{i},{b}")).collect();
+            writeln!(f, "{k}|{}", e.join(";")).expect("w");
         }
-    });
-    let ps_reads = ps_reads.into_inner().expect("m");
-    let unions: HashMap<usize, HashMap<Sem, u8>> = pix_of
-        .iter()
-        .filter_map(|(f, pss)| {
-            let mut u: HashMap<Sem, u8> = HashMap::new();
-            for p in pss.iter().flatten() {
-                for (k, b) in ps_reads.get(p)? {
-                    *u.entry(k.clone()).or_default() |= b;
-                }
-            }
-            Some((*f, u))
-        })
-        .collect();
+        u
+    };
     // Rows are appended as they finish, with a started log, so a run that dies (a stack
     // overflow in the lift cannot be caught) is resumed: done rows are kept, and the
     // programs that were started but not done are recorded as crashed and skipped.
