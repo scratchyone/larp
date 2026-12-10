@@ -9,6 +9,7 @@
 
 pub mod bv;
 pub mod fp;
+pub mod mem;
 pub mod mode;
 pub mod ops;
 pub mod smt;
