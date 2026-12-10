@@ -5,7 +5,7 @@
 //! (`LARP_LL_DIR`, ignored by default).
 
 use super::interp::{check_dominance, run};
-use super::opt::{CFG, HOIST, MODULE};
+use super::opt::{CFG, HOIST, MODULE, MS_PS_REMAT, MS_PS_UNIFORM};
 use super::{Attr, Bin, Module, Term, Ty, V, pred};
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_TABLES};
 
@@ -587,4 +587,35 @@ fn splice(c: &[u8], bitcode: &[u8]) -> Vec<u8> {
     }
     let refs: Vec<(&[u8; 4], &[u8])> = parts.iter().map(|(f, d)| (f, &d[..])).collect();
     crate::emit::container::build(&refs)
+}
+
+/// [`MS_PS_REMAT`]: a mesh or pixel program with the cheap values made again
+/// at their uses computes what it computed, and no point of it holds more
+/// values than before.
+#[test]
+fn rematerialized_programs_compute_the_same_and_hold_no_more_values() {
+    let mut fewer = 0;
+    let mut changed = 0;
+    for seed in 0..400u64 {
+        let original = Gen::program(seed);
+        let mut without = Gen::program(seed);
+        without.is_mesh_or_pixel = true;
+        without.optimise(MODULE & !MS_PS_REMAT & !MS_PS_UNIFORM);
+        let mut with = Gen::program(seed);
+        with.is_mesh_or_pixel = true;
+        with.optimise(MODULE & !MS_PS_UNIFORM);
+        check_dominance(&with).unwrap_or_else(|e| panic!("program {seed}: {e}"));
+        for s in 0..24 {
+            super::cfg_tests::same_effects(&run(&original, s, 4000), &run(&with, s, 4000))
+                .unwrap_or_else(|e| panic!("program {seed}: seed {s}: {e}"));
+        }
+        same_runs(&without, &with, 24, 4000).unwrap_or_else(|e| panic!("program {seed}: {e}"));
+        let (a, b) = (without.max_live_for_tests(), with.max_live_for_tests());
+        assert!(b <= a, "program {seed}: {a} values live at once became {b}");
+        fewer += usize::from(b < a);
+        changed += usize::from(count(&with).0 != count(&without).0);
+        let _ = with.write();
+    }
+    eprintln!("rematerialized in {changed} of 400 programs; fewer values live at once in {fewer}");
+    assert!(changed > 20);
 }

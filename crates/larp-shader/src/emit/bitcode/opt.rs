@@ -15186,6 +15186,112 @@ mod cfg_tests {
         m.write();
     }
 
+    /// [`MS_PS_UNIFORM`]: in a pixel program, lane reads of a value every
+    /// lane computes the same (a constant buffer's, a texture read at such a
+    /// place when nothing is written) are that value; reads of a pixel input
+    /// or of a loop's join stay.
+    #[test]
+    fn ms_ps_uniform_folds_only_values_every_lane_computes_the_same() {
+        let build = |stores: bool| {
+            let mut m = Module::default();
+            m.is_mesh_or_pixel = true;
+            let voidt = m.void();
+            let i1t = m.int(1);
+            let i8t = m.int(8);
+            let i32t = m.int(32);
+            let f32t = m.float();
+            let i8p = m.ptr(i8t);
+            let handle_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+            let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+            let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let cbuf_ret = m.named_struct("dx.types.CBufRet.f32", vec![f32t, f32t, f32t, f32t]);
+            let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+            let input_ty = m.ty(TypeDef::Func(f32t, vec![i32t, i32t, i32t, i8t, i32t]));
+            let input = m.function("dx.op.loadInput.f32", input_ty, Some(Attr::ReadNone), false);
+            let bind_fn_ty = m.ty(TypeDef::Func(handle_ty, vec![i32t, bind_ty, i32t, i1t]));
+            let bind_fn = m.function("dx.op.createHandleFromBinding", bind_fn_ty, Some(Attr::ReadNone), false);
+            let ann_ty = m.ty(TypeDef::Func(handle_ty, vec![i32t, handle_ty, props_ty]));
+            let ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+            let cb_ty = m.ty(TypeDef::Func(cbuf_ret, vec![i32t, handle_ty, i32t]));
+            let cb_load = m.function("dx.op.cbufferLoadLegacy.f32", cb_ty, Some(Attr::ReadOnly), false);
+            let tl_ty = m.ty(TypeDef::Func(res_ret, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i32t]));
+            let tex_load = m.function("dx.op.textureLoad.f32", tl_ty, Some(Attr::ReadOnly), false);
+            let wrlf_ty = m.ty(TypeDef::Func(f32t, vec![i32t, f32t]));
+            let wrlf = m.function("dx.op.waveReadLaneFirst.f32", wrlf_ty, Some(Attr::NoUnwind), false);
+            let quad_ty = m.ty(TypeDef::Func(f32t, vec![i32t, f32t, i8t]));
+            let quad = m.function("dx.op.quadOp.f32", quad_ty, Some(Attr::NoUnwind), false);
+            let st_ty = m.ty(TypeDef::Func(voidt, vec![i32t, handle_ty, i32t, i32t, f32t, f32t, f32t, f32t, i8t, i32t]));
+            let store = m.function("dx.op.rawBufferStore.f32", st_ty, None, false);
+            let sink_ty = m.ty(TypeDef::Func(voidt, vec![f32t, f32t, f32t, f32t, f32t]));
+            let sink = m.function("dx.op.testSink", sink_ty, None, false);
+            let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+            m.function("main", main_ty, None, true);
+
+            let entry = m.new_block();
+            let hdr = m.new_block();
+            let exit = m.new_block();
+            let (k0, k1, k2, k4, k13, k32, k59, k66, k118, k123, k216, k217) = (
+                m.i32(0), m.i32(1), m.i32(2), m.i32(4), m.i32(13), m.i32(32), m.i32(59), m.i32(66),
+                m.i32(118), m.i32(123), m.i32(216), m.i32(217),
+            );
+            let (k0_8, k1_8, k2_8, k15_8) = (m.i8(0), m.i8(1), m.i8(2), m.i8(15));
+            let kfalse = m.bool(false);
+            let iu = m.undef(i32t);
+            let cb_bind = m.aggregate(bind_ty, &[k0, k0, k0, k2_8]);
+            let h0 = m.call(entry, bind_fn, vec![k217, cb_bind, k0, kfalse]);
+            let cb_props = m.aggregate(props_ty, &[k13, k32]);
+            let h_cb = m.call(entry, ann, vec![k216, h0, cb_props]);
+            let tex_bind = m.aggregate(bind_ty, &[k0, k0, k0, k0_8]);
+            let h1 = m.call(entry, bind_fn, vec![k217, tex_bind, k0, kfalse]);
+            let tex_props = m.aggregate(props_ty, &[k2, k1]);
+            let h_tex = m.call(entry, ann, vec![k216, h1, tex_props]);
+            let row = m.call(entry, cb_load, vec![k59, h_cb, k0]);
+            let c0 = m.extract(entry, row, 0);
+            let texel = m.call(entry, tex_load, vec![k66, h_tex, k0, k1, k0, iu, iu, iu, iu]);
+            let t0 = m.extract(entry, texel, 2);
+            let uni = m.bin(entry, Bin::Mul, c0, t0);
+            let px = m.call(entry, input, vec![k4, k0, k0, k0_8, iu]);
+            m.terminate(entry, Term::Br(hdr));
+
+            let p = m.phi(hdr, f32t);
+            let u_first = m.call(hdr, wrlf, vec![k118, uni]);
+            let u_quad = m.call(hdr, quad, vec![k123, uni, k1_8]);
+            let v_first = m.call(hdr, wrlf, vec![k118, px]);
+            let v_quad = m.call(hdr, quad, vec![k123, px, k0_8]);
+            let p_first = m.call(hdr, wrlf, vec![k118, p]);
+            let next = m.bin(hdr, Bin::Add, p, c0);
+            m.set_phi(p, vec![(px, entry), (next, hdr)]);
+            let keep = m.cmp(hdr, pred::OLT, next, t0);
+            m.terminate(hdr, Term::CondBr(keep, hdr, exit));
+            if stores {
+                let uav_bind = m.aggregate(bind_ty, &[k0, k0, k0, k1_8]);
+                let h2 = m.call(exit, bind_fn, vec![k217, uav_bind, k0, kfalse]);
+                let uav_tag = m.i32(4096 | 11);
+                let uav_props = m.aggregate(props_ty, &[uav_tag, k0]);
+                let h_uav = m.call(exit, ann, vec![k216, h2, uav_props]);
+                let k140 = m.i32(140);
+                m.call(exit, store, vec![k140, h_uav, k0, iu, px, px, px, px, k15_8, k4]);
+            }
+            m.call(exit, sink, vec![u_first, u_quad, v_first, v_quad, p_first]);
+            m.terminate(exit, Term::Ret);
+            m.optimise(DEAD | FOLD | REUSE | MS_PS_UNIFORM);
+            let lane_reads = m
+                .blocks
+                .iter()
+                .flat_map(|b| &b.body)
+                .filter(|&&id| {
+                    matches!(m.insts[id as usize].op, Op::Call(f, _)
+                        if m.funcs[f as usize].name.starts_with("dx.op.waveReadLaneFirst")
+                            || m.funcs[f as usize].name.starts_with("dx.op.quadOp"))
+                })
+                .count();
+            m.write();
+            lane_reads
+        };
+        assert_eq!(build(false), 3, "the constant buffer times texel reads fold; input and join reads stay");
+        assert_eq!(build(true), 5, "with a store in the program the texel is not known fixed");
+    }
+
     #[test]
     fn cs_hot_finite_mul_semi_bounded_rsqrt_div_square_and_fmax_zero() {
         let mut m = Module::default();
