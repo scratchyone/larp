@@ -133,7 +133,7 @@ fn exact0(f: &FFact) -> bool {
     f.nzero || f.pzero
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Rewrite {
     pub node: NodeId,
     pub rule: RuleId,
@@ -866,6 +866,9 @@ mod tests {
 /// sign-sink rewrites applied (`dag`; same node ids) and its fact table.
 pub struct DirRewrites {
     pub log: Vec<(RuleId, crate::ir::V)>,
+    /// Per `log` entry: the rewrite rests on a spec axiom (`LARP_T2_AXIOMS`); without the
+    /// axioms the facts would not allow it.
+    pub spec_axiom: Vec<bool>,
     pub dag: ExprDag,
     pub facts: FactTable,
 }
@@ -881,6 +884,12 @@ pub fn rewrite_function(f: &mut crate::ir::Function) -> DirRewrites {
     let dd = crate::dir_dag::build(f);
     let facts = crate::facts::solve(&dd.dag);
     let (rws, cert_dag, cert) = find_composed(&dd.dag, &facts);
+    let plain: Option<std::collections::HashSet<Rewrite>> = (crate::facts::axioms() != Default::default()).then(|| {
+        crate::facts::without_axioms(|| {
+            let t = crate::facts::solve(&dd.dag);
+            find(&dd.dag, &t).into_iter().collect()
+        })
+    });
     let mut by_node: std::collections::HashMap<NodeId, RuleId> = Default::default();
     for r in &rws {
         by_node.insert(r.node, r.rule);
@@ -999,5 +1008,9 @@ pub fn rewrite_function(f: &mut crate::ir::Function) -> DirRewrites {
     let mut body = std::mem::take(&mut f.body);
     walk(&mut body, f, &want, &mut log);
     f.body = body;
-    DirRewrites { log, dag: cert_dag, facts: cert }
+    let spec_axiom = log
+        .iter()
+        .map(|(r, v)| plain.as_ref().is_some_and(|p| !p.contains(&Rewrite { node: dd.map[v], rule: *r })))
+        .collect();
+    DirRewrites { log, spec_axiom, dag: cert_dag, facts: cert }
 }

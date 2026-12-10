@@ -13,7 +13,7 @@ use larp_decomp::lift::{LiftInput, lift};
 
 const COLS: &[&str] = &[
     "dir_insts", "machine_ops", "invariant", "cert_ok", "lm_occ", "mad_occ", "mm_occ", "med3_occ", "mul24_occ", "lm_native",
-    "lm_sink", "lmad_native", "lm_drop", "mm_nofix", "mm_sink", "med3_nonan", "mul24_native", "facts_ms_cpu", "us_build", "us_solve", "us_find", "nodes", "lm_nonneg", "lm_dropsink",
+    "lm_sink", "lmad_native", "lm_drop", "mm_nofix", "mm_sink", "med3_nonan", "mul24_native", "facts_ms_cpu", "us_build", "us_solve", "us_find", "nodes", "lm_nonneg", "lm_dropsink", "spec_axiom",
 ];
 
 #[repr(C)]
@@ -86,6 +86,7 @@ fn row(c: &[u8]) -> Result<(String, Vec<u64>), String> {
         nodes,
         c(idiom::LM_NONNEG) + c(idiom::LMAD_NONNEG),
         c(idiom::LM_DROP_SINK_A) + c(idiom::LM_DROP_SINK_B),
+        rw.spec_axiom.iter().filter(|&&x| x).count() as u64,
     ];
     Ok((format!("{:?}", native.stage), v))
 }

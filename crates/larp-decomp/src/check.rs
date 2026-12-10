@@ -375,7 +375,11 @@ impl Pipeline for LiftEmit {
         let mut function = lifted.function;
         let rw = crate::idiom::rewrite_function(&mut function);
         let t2_rules: Vec<String> =
-            rw.log.iter().map(|(r, v)| format!("T2:{}@{}", crate::idiom::rule(*r).name, v.0)).collect();
+            rw.log
+                .iter()
+                .zip(&rw.spec_axiom)
+                .map(|((r, v), &ax)| format!("T2:{}@{}{}", crate::idiom::rule(*r).name, v.0, if ax { ":spec-axiom" } else { "" }))
+                .collect();
         let ms_lift = t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
         let c = crate::candidate::candidate_spliced(container, function, Some(larp_midir::Mode::Auto))

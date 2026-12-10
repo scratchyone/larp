@@ -718,8 +718,24 @@ pub struct Axioms {
     pub zpair: bool,
 }
 
+thread_local! {
+    static NO_AXIOMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether spec axiom `name` is on (`LARP_T2_AXIOMS`) and not suspended by [`without_axioms`].
+pub fn axiom(name: &str) -> bool {
+    !NO_AXIOMS.with(|c| c.get()) && larp_shader::emit::bitcode::smt::axiom(name)
+}
+
+/// Runs `f` with every spec axiom off on this thread (to tell which rewrites rest on one).
+pub fn without_axioms<R>(f: impl FnOnce() -> R) -> R {
+    let old = NO_AXIOMS.with(|c| c.replace(true));
+    let r = f();
+    NO_AXIOMS.with(|c| c.set(old));
+    r
+}
+
 pub fn axioms() -> Axioms {
-    use larp_shader::emit::bitcode::smt::axiom;
     Axioms { uf: ["sqrt", "rsq", "exp", "trig", "frc", "fmad"].iter().any(|a| axiom(a)), zpair: axiom("zpair") }
 }
 
@@ -732,7 +748,6 @@ pub fn uf_op(op: &Op, ty: Scalar) -> bool {
 /// Facts of a driver-defined op's result from the class axioms alone (the `uf` axioms the
 /// checker asserts; DXIL.rst's special-value tables): no magnitude or ulp bounds.
 fn uf_class(op: &Op, a: FFact, dag: &ExprDag, node: &crate::dag::Node, f: &dyn Fn(NodeId) -> Fact) -> FFact {
-    use larp_shader::emit::bitcode::smt::axiom;
     let nonneg = !a.nan && a.numeric() && a.lo >= 0.0 && !a.nzero;
     let pos_range = |pzero: bool| FFact { nan: false, lo: 0.0, hi: f64::INFINITY, nzero: false, pzero, mag: 0.0 };
     let _ = dag;
