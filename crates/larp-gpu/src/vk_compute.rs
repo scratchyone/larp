@@ -64,7 +64,7 @@ pub(crate) fn route(id: ProgramId) {
     // No dispatch knows the title ranges it reaches yet (see the module docs).
     let _ = live.bridge.route(id, None);
     static SEEN: AtomicU64 = AtomicU64::new(0);
-    if SEEN.fetch_add(1, Ordering::Relaxed) % (1 << 16) == 0 {
+    if SEEN.fetch_add(1, Ordering::Relaxed).is_multiple_of(1 << 16) {
         let c = live.bridge.counters();
         let (made, refused) = c.programs();
         tracing::info!(

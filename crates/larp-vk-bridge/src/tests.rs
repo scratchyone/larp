@@ -576,13 +576,7 @@ mod interop {
         let h2 = live.run(&queue, &[]).expect("second hand-off");
         assert_eq!(h2.d3d12_signal, h.vk_signal + 1);
         match live.share_heap(&device, Range::new(TITLE, 4 * G)) {
-            Ok(_) => assert_eq!(
-                live.bridge
-                    .va_base()
-                    .map(|b| TITLE.wrapping_add(b))
-                    .is_some(),
-                true
-            ),
+            Ok(_) => assert!(live.bridge.va_base().is_some()),
             Err(e) => eprintln!("no shared heap in the window here: {e}"),
         }
     }

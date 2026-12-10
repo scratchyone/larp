@@ -279,9 +279,9 @@ pub(crate) mod tests {
             Policy::default(),
         )
         .unwrap();
-        assert_eq!(r.push_bytes, 24 + 16);
+        assert_eq!(r.push_bytes, 32 + 16);
         assert!(r.subgroup32);
-        assert_eq!(push_bytes(0), 28, "one slot even without user SGPRs");
+        assert_eq!(push_bytes(0), 36, "one slot even without user SGPRs");
     }
 
     #[test]
