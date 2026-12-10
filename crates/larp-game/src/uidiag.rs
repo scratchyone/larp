@@ -251,6 +251,83 @@ mod imp {
         watched: &[0x1008 + 0x218, 0x1008 + 0x228],
     };
 
+    /// The trial page, `LARP_UIDIAG_INJECT=1`: one more category in the
+    /// settings app, built by the title's own functions (Series 1.0.2.1):
+    /// its category list builder gets one more category after its own, and
+    /// its item source, asked for that category, gets one group with two
+    /// button rows. Labels reuse the title's own text (the Display tab's
+    /// name for the tab), since our own text is not wired yet.
+    mod inject {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// `joaat("larp")`; the rows' actions are `joaat("larp_trial_1")` and `_2`.
+        pub const CATEGORY: u32 = 0x7A20_EF7B;
+        pub const BUILD_CATEGORIES: usize = 0x23a_5590;
+        pub const BUILD_CATEGORIES_ENTRY: &[u8] = &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x58];
+        pub const SET_CATEGORY: usize = 0x239_d470;
+        pub const SET_CATEGORY_ENTRY: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+        const ADD_CATEGORY: usize = 0x23a_5790;
+        const ADD_GROUP: usize = 0x239_e120;
+        const ADD_BUTTON: usize = 0x239_e2f0;
+        const LAYOUT_DEFAULT: u32 = 0xE4DF_46D5;
+        /// The Display category's label and its key, as the builder passes them.
+        const DISPLAY_LABEL: u32 = 0xC399_A717;
+        const DISPLAY_KEY: u32 = 0x17D8_2A47;
+
+        pub static BASE: AtomicUsize = AtomicUsize::new(0);
+        pub static BUILD_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+        pub static SET_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+        type AddCategory = unsafe extern "system" fn(usize, *const u32, u32, u32, u32);
+        type AddGroup = unsafe extern "system" fn(usize, *const [u32; 2]) -> usize;
+        type AddButton = unsafe extern "system" fn(usize, u8, u32, u32, u32);
+
+        fn at(rva: usize) -> usize {
+            BASE.load(Ordering::Relaxed) + rva
+        }
+
+        pub extern "system" fn build_categories(provider: usize) {
+            // SAFETY: the builder as it was.
+            let original: extern "system" fn(usize) =
+                unsafe { std::mem::transmute(BUILD_ORIGINAL.load(Ordering::Acquire)) };
+            original(provider);
+            let id = CATEGORY;
+            // SAFETY: the title's own category adder on the provider its
+            // builder was given, with the arguments its builder passes.
+            unsafe {
+                let add: AddCategory = std::mem::transmute(at(ADD_CATEGORY));
+                add(provider, &id, DISPLAY_KEY, DISPLAY_LABEL, LAYOUT_DEFAULT);
+            }
+            tracing::info!(provider = format_args!("{provider:#x}"), "uidiag: trial category added");
+        }
+
+        pub extern "system" fn set_category(items: usize, category: *const u32) {
+            // SAFETY: the item source's category setter as it was.
+            let original: extern "system" fn(usize, *const u32) =
+                unsafe { std::mem::transmute(SET_ORIGINAL.load(Ordering::Acquire)) };
+            original(items, category);
+            // SAFETY: the caller's category id.
+            let asked = if category.is_null() { 0 } else { unsafe { category.read() } };
+            tracing::info!(category = format_args!("{asked:#010x}"), "uidiag: item source set to category");
+            if asked != CATEGORY {
+                return;
+            }
+            let group_name = [CATEGORY, 0];
+            // SAFETY: the title's own group and button adders on the item
+            // source it has just filled, as its setter calls them.
+            unsafe {
+                let add_group: AddGroup = std::mem::transmute(at(ADD_GROUP));
+                let add_button: AddButton = std::mem::transmute(at(ADD_BUTTON));
+                let group = add_group(items, &group_name);
+                if group != 0 {
+                    add_button(group, 0, 0xA928_6A0C, DISPLAY_LABEL, DISPLAY_LABEL);
+                    add_button(group, 0, 0x3C70_909A, DISPLAY_LABEL, DISPLAY_LABEL);
+                }
+                tracing::info!(group = format_args!("{group:#x}"), "uidiag: trial rows added");
+            }
+        }
+    }
+
     /// Places the provider hook and starts the watcher.
     ///
     /// # Safety
@@ -277,6 +354,22 @@ mod imp {
                 std::thread::spawn(move || watch(size, watched));
             }
             Err(error) => tracing::warn!(%error, "uidiag: provider hook not placed"),
+        }
+        if std::env::var_os("LARP_UIDIAG_INJECT").is_some_and(|v| v == "1") {
+            inject::BASE.store(base, Ordering::Relaxed);
+            let hooks = [
+                ("category builder", inject::BUILD_CATEGORIES, inject::BUILD_CATEGORIES_ENTRY,
+                    inject::build_categories as *const () as usize, &inject::BUILD_ORIGINAL),
+                ("item source setter", inject::SET_CATEGORY, inject::SET_CATEGORY_ENTRY,
+                    inject::set_category as *const () as usize, &inject::SET_ORIGINAL),
+            ];
+            for (name, rva, entry, hook, original) in hooks {
+                // SAFETY: per the caller; the detour compares the entry first.
+                match unsafe { larp_loader::detour(base + rva, entry, &[], hook, original) } {
+                    Ok(()) => tracing::info!("uidiag: {name} hook placed"),
+                    Err(error) => tracing::warn!(%error, "uidiag: {name} hook not placed"),
+                }
+            }
         }
     }
 }
