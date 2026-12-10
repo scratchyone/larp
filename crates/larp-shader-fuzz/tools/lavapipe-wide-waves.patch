@@ -1,0 +1,124 @@
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_jit_types.c b/src/gallium/auxiliary/gallivm/lp_bld_jit_types.c
+index 6a45320..c089214 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_jit_types.c
++++ b/src/gallium/auxiliary/gallivm/lp_bld_jit_types.c
+@@ -807,7 +807,7 @@ lp_build_sample_function_type(struct gallivm_state *gallivm, uint32_t sample_key
+    type.sign = true;          /* values are signed */
+    type.norm = false;         /* values are not limited to [0,1] or [-1,1] */
+    type.width = 32;           /* 32-bit float */
+-   type.length = MIN2(lp_native_vector_width / 32, 16); /* n*4 elements per vector */
++   type.length = MIN2(lp_native_vector_width / 32, 64); /* n*4 elements per vector */
+ 
+    enum lp_sampler_op_type op_type = (sample_key & LP_SAMPLER_OP_TYPE_MASK) >> LP_SAMPLER_OP_TYPE_SHIFT;
+    enum lp_sampler_lod_control lod_control = (sample_key & LP_SAMPLER_LOD_CONTROL_MASK) >> LP_SAMPLER_LOD_CONTROL_SHIFT;
+@@ -861,7 +861,7 @@ lp_build_size_function_type(struct gallivm_state *gallivm,
+    type.sign = true;          /* values are signed */
+    type.norm = false;         /* values are not limited to [0,1] or [-1,1] */
+    type.width = 32;           /* 32-bit float */
+-   type.length = MIN2(lp_native_vector_width / 32, 16); /* n*4 elements per vector */
++   type.length = MIN2(lp_native_vector_width / 32, 64); /* n*4 elements per vector */
+ 
+    LLVMTypeRef arg_types[LP_MAX_TEX_FUNC_ARGS];
+    LLVMTypeRef ret_type;
+@@ -888,7 +888,7 @@ lp_build_image_function_type(struct gallivm_state *gallivm,
+    type.sign = true;          /* values are signed */
+    type.norm = false;         /* values are not limited to [0,1] or [-1,1] */
+    type.width = 32;           /* 32-bit float */
+-   type.length = MIN2(lp_native_vector_width / 32, 16); /* n*4 elements per vector */
++   type.length = MIN2(lp_native_vector_width / 32, 64); /* n*4 elements per vector */
+ 
+    LLVMTypeRef arg_types[LP_MAX_TEX_FUNC_ARGS];
+    LLVMTypeRef ret_type;
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_type.h b/src/gallium/auxiliary/gallivm/lp_bld_type.h
+index 813306b..1d17b72 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_type.h
++++ b/src/gallium/auxiliary/gallivm/lp_bld_type.h
+@@ -59,7 +59,7 @@ extern unsigned lp_native_vector_width;
+  * Should only be used when lp_native_vector_width isn't available,
+  * i.e. sizing/alignment of non-malloced variables.
+  */
+-#define LP_MAX_VECTOR_WIDTH 512
++#define LP_MAX_VECTOR_WIDTH 2048
+ 
+ /**
+  * Minimum vector alignment for static variable alignment
+@@ -67,7 +67,7 @@ extern unsigned lp_native_vector_width;
+  * It should always be a constant equal to LP_MAX_VECTOR_WIDTH/8.  An
+  * expression is non-portable.
+  */
+-#define LP_MIN_VECTOR_ALIGN 64
++#define LP_MIN_VECTOR_ALIGN 256
+ 
+ /**
+  * Several functions can only cope with vectors of length up to this value.
+diff --git a/src/gallium/drivers/llvmpipe/lp_state_cs.c b/src/gallium/drivers/llvmpipe/lp_state_cs.c
+index 2f9ef5b..c33dcf3 100644
+--- a/src/gallium/drivers/llvmpipe/lp_state_cs.c
++++ b/src/gallium/drivers/llvmpipe/lp_state_cs.c
+@@ -354,7 +354,7 @@ generate_compute(struct llvmpipe_context *lp,
+    cs_type.sign = true;          /* values are signed */
+    cs_type.norm = false;         /* values are not limited to [0,1] or [-1,1] */
+    cs_type.width = 32;           /* 32-bit float */
+-   cs_type.length = MIN2(lp_native_vector_width / 32, 16); /* n*4 elements per vector */
++   cs_type.length = MIN2(lp_native_vector_width / 32, 64); /* n*4 elements per vector */
+    snprintf(func_name, sizeof(func_name), "cs_variant");
+ 
+    snprintf(func_name_coro, sizeof(func_name), "cs_co_variant");
+diff --git a/src/gallium/drivers/llvmpipe/lp_texture_handle.c b/src/gallium/drivers/llvmpipe/lp_texture_handle.c
+index 1f3083c..88ab4ff 100644
+--- a/src/gallium/drivers/llvmpipe/lp_texture_handle.c
++++ b/src/gallium/drivers/llvmpipe/lp_texture_handle.c
+@@ -384,7 +384,7 @@ compile_image_function(struct llvmpipe_context *ctx, struct lp_static_texture_st
+    type.sign = true;          /* values are signed */
+    type.norm = false;         /* values are not limited to [0,1] or [-1,1] */
+    type.width = 32;           /* 32-bit float */
+-   type.length = MIN2(lp_native_vector_width / 32, 16); /* n*4 elements per vector */
++   type.length = MIN2(lp_native_vector_width / 32, 64); /* n*4 elements per vector */
+ 
+    struct lp_compute_shader_variant cs = { .gallivm = gallivm };
+    lp_jit_init_cs_types(&cs);
+@@ -542,7 +542,7 @@ compile_sample_function(struct llvmpipe_context *ctx, struct lp_texture_handle_s
+    type.sign = true;          /* values are signed */
+    type.norm = false;         /* values are not limited to [0,1] or [-1,1] */
+    type.width = 32;           /* 32-bit float */
+-   type.length = MIN2(lp_native_vector_width / 32, 16); /* n*4 elements per vector */
++   type.length = MIN2(lp_native_vector_width / 32, 64); /* n*4 elements per vector */
+ 
+    struct lp_compute_shader_variant cs = { .gallivm = gallivm };
+    lp_jit_init_cs_types(&cs);
+@@ -642,7 +642,7 @@ compile_size_function(struct llvmpipe_context *ctx, struct lp_texture_handle_sta
+    type.sign = true;          /* values are signed */
+    type.norm = false;         /* values are not limited to [0,1] or [-1,1] */
+    type.width = 32;           /* 32-bit float */
+-   type.length = MIN2(lp_native_vector_width / 32, 16); /* n*4 elements per vector */
++   type.length = MIN2(lp_native_vector_width / 32, 64); /* n*4 elements per vector */
+ 
+    struct lp_compute_shader_variant cs = { .gallivm = gallivm };
+    lp_jit_init_cs_types(&cs);
+@@ -863,7 +863,7 @@ compile_jit_sample_function(struct llvmpipe_context *ctx, uint32_t sample_key)
+    type.sign = true;          /* values are signed */
+    type.norm = false;         /* values are not limited to [0,1] or [-1,1] */
+    type.width = 32;           /* 32-bit float */
+-   type.length = MIN2(lp_native_vector_width / 32, 16); /* n*4 elements per vector */
++   type.length = MIN2(lp_native_vector_width / 32, 64); /* n*4 elements per vector */
+ 
+    struct lp_compute_shader_variant cs = { .gallivm = gallivm };
+    lp_jit_init_cs_types(&cs);
+@@ -984,7 +984,7 @@ compile_jit_fetch_function(struct llvmpipe_context *ctx, uint32_t sample_key)
+    type.sign = true;          /* values are signed */
+    type.norm = false;         /* values are not limited to [0,1] or [-1,1] */
+    type.width = 32;           /* 32-bit float */
+-   type.length = MIN2(lp_native_vector_width / 32, 16); /* n*4 elements per vector */
++   type.length = MIN2(lp_native_vector_width / 32, 64); /* n*4 elements per vector */
+ 
+    struct lp_compute_shader_variant cs = { .gallivm = gallivm };
+    lp_jit_init_cs_types(&cs);
+@@ -1103,7 +1103,7 @@ compile_jit_size_function(struct llvmpipe_context *ctx, bool samples)
+    type.sign = true;          /* values are signed */
+    type.norm = false;         /* values are not limited to [0,1] or [-1,1] */
+    type.width = 32;           /* 32-bit float */
+-   type.length = MIN2(lp_native_vector_width / 32, 16); /* n*4 elements per vector */
++   type.length = MIN2(lp_native_vector_width / 32, 64); /* n*4 elements per vector */
+ 
+    struct lp_compute_shader_variant cs = { .gallivm = gallivm };
+    lp_jit_init_cs_types(&cs);

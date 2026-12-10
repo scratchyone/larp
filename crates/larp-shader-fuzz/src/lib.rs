@@ -5,7 +5,10 @@
 //! profile, or a built-in generic one, to make random but valid programs;
 //! the differential harness runs two translators on them and compares.
 
+pub mod check;
 pub mod container;
 pub mod corpus;
+pub mod diff;
 pub mod encode;
 pub mod profile;
+pub mod synth;

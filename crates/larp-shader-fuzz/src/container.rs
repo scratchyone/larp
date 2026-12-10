@@ -392,6 +392,25 @@ fn ps_inputs(inputs: &[PsInput], input_addr: u32) -> Vec<SigRow> {
     for r in &mut out {
         r.rw_mask = r.mask;
     }
+    // System values the hardware loads into VGPRs (SPI_PS_INPUT_ADDR):
+    // the position (bits 8-11) and front face (bit 12).
+    let taken: Vec<u32> = out.iter().filter_map(|o| o.register).collect();
+    let mut free = (0u32..).filter(move |r| !taken.contains(r));
+    let pos = (input_addr >> 8 & 0xF) as u8;
+    if pos != 0 {
+        let reg = free.next().expect("a free row");
+        let mut r = SigRow::new("SV_Position", 0, 1, 3, Some(reg), 0xf);
+        r.rw_mask = pos;
+        r.interp = 4;
+        out.push(r);
+    }
+    if input_addr >> 12 & 1 != 0 {
+        let reg = free.next().expect("a free row");
+        let mut r = SigRow::new("SV_IsFrontFace", 0, 9, 1, Some(reg), 0x1);
+        r.rw_mask = 1;
+        r.interp = 1;
+        out.push(r);
+    }
     out
 }
 

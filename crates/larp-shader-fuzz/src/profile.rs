@@ -242,7 +242,7 @@ fn measure_fields(name: &str, enc: Encoding, f: &Fields, p: &mut Profile) {
             }
             if let Some(d) = &v.dst {
                 if matches!(d, Operand::Scalar { code: 0..=105, .. }) && name.starts_with("v_cmp") {
-                    p.add("wave/ballot_to_sgpr", 1);
+                    p.add("waveop/ballot_to_sgpr", 1);
                 }
                 if matches!(d, Operand::Scalar { code: 126 | 127, .. }) {
                     p.add(format!("exec_write/{name}"), 1);

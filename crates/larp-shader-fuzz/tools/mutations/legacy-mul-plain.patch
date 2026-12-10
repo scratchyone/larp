@@ -1,0 +1,13 @@
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 764f4935..9f62a1d0 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -6293,7 +6293,7 @@ impl<'a> Lower<'a> {
+         }
+         let m = self.s.m.bin(c, Bin::Mul, a, b);
+         // Asked for plain products ([`ieee_mul`]): no zero guard.
+-        if ieee_mul() {
++        if true {
+             return m;
+         }
+         let zero = self.s.m.f32(0);

@@ -1,0 +1,13 @@
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 764f4935..5cf0bf3e 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -5748,7 +5748,7 @@ impl<'a> Lower<'a> {
+         let zero = self.s.m.i32(0);
+         let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
+         // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
+-        let op = if max { Bin::And } else { Bin::Or };
++        let op = if max { Bin::Or } else { Bin::And };
+         let sign = self.s.m.bin(c, op, ia, ib);
+         let signed = self.as_float(sign);
+         self.s.m.select(c, zeros, signed, r)

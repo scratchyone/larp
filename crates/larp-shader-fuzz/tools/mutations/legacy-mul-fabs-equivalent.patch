@@ -1,0 +1,16 @@
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 764f4935..26b2352c 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -6315,8 +6315,9 @@ impl<'a> Lower<'a> {
+                 return self.s.m.select(c, z, zero, m);
+             }
+         }
+-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
++        let (fa, fb) = (self.unary(6, a), self.unary(6, b));
++        let az = self.s.m.cmp(c, pred::OEQ, fa, zero);
++        let bz = self.s.m.cmp(c, pred::OEQ, fb, zero);
+         let z = self.s.m.bin(c, Bin::Or, az, bz);
+         self.s.m.select(c, z, zero, m)
+     }
