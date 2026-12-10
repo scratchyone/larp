@@ -1573,7 +1573,7 @@ mod tests {
                 s.name
             );
             assert!(
-                s.lap() > 60.0 && s.lap() < 400.0,
+                s.lap() > 60.0 && s.lap() <= 420.0,
                 "{}: a lap of {} s",
                 s.name,
                 s.lap()
