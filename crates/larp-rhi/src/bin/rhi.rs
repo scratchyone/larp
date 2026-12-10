@@ -34,7 +34,7 @@ fn main() {
     };
     let filter = args.get(3).map(String::as_str);
     let code = match (cmd, backend) {
-        ("conform", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&Default::default()) {
+        ("conform", BackendKind::Vulkan) => match larp_rhi::vk::VkDevice::new(&larp_rhi::vk::Options { resource_slots: 4096, sampler_slots: 64, ..Default::default() }) {
             Ok(d) => conform(d, filter),
             Err(e) => { println!("device FAIL {e:#}"); 2 }
         },

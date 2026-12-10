@@ -15,9 +15,6 @@ use ash::vk;
 
 use crate::*;
 
-/// Slots of each binding in the set layouts: the most any heap may have.
-const MAX_SLOTS: u32 = 1 << 20;
-const MAX_SAMPLERS: u32 = 2048;
 
 /// Options for making the device. The extension lists are what Streamline
 /// (`slGetFeatureRequirements`) or another layer asks for on top.
@@ -28,6 +25,11 @@ pub struct Options {
     pub validation: bool,
     pub instance_extensions: Vec<CString>,
     pub device_extensions: Vec<CString>,
+    /// Slots of every resource heap and sampler heap (0: 65,536 and 2,048).
+    /// The set layouts are made with exactly these counts, and every heap
+    /// covers them all: drivers may read the whole binding range.
+    pub resource_slots: u32,
+    pub sampler_slots: u32,
 }
 
 struct QueueSlot {
@@ -51,6 +53,8 @@ pub(crate) struct Inner {
     /// Bytes of a sampled image, storage image, storage buffer and sampler descriptor.
     desc_sizes: [usize; 4],
     desc_align: u64,
+    /// Slots per binding of the set layouts (resource, sampler).
+    slots: [u32; 2],
     buffer_type_bits: u32,
     texture_type_bits: u32,
     samplers: Mutex<HashMap<SamplerDesc, vk::Sampler>>,
@@ -687,13 +691,20 @@ impl VkDevice {
 
         // The bindless sets: one binding each, so each heap region starts at
         // the binding's offset 0.
-        let limit = |l: u32| l.min(MAX_SLOTS);
-        let counts = [
-            limit(props.limits.max_per_stage_descriptor_sampled_images),
-            limit(props.limits.max_per_stage_descriptor_storage_images),
-            limit(props.limits.max_per_stage_descriptor_storage_buffers),
-            props.limits.max_per_stage_descriptor_samplers.min(MAX_SAMPLERS),
-        ];
+        let rs = if options.resource_slots == 0 { 1 << 16 } else { options.resource_slots };
+        let ss = if options.sampler_slots == 0 { 2048 } else { options.sampler_slots };
+        let l = &props.limits;
+        for (have, want, what) in [
+            (l.max_per_stage_descriptor_sampled_images, rs, "sampled images"),
+            (l.max_per_stage_descriptor_storage_images, rs, "storage images"),
+            (l.max_per_stage_descriptor_storage_buffers, rs, "storage buffers"),
+            (l.max_per_stage_descriptor_samplers, ss, "samplers"),
+        ] {
+            if have < want {
+                bail!("{want} {what} asked, the device allows {have}");
+            }
+        }
+        let counts = [rs, rs, rs, ss];
         let types = [
             vk::DescriptorType::SAMPLED_IMAGE,
             vk::DescriptorType::STORAGE_IMAGE,
@@ -809,6 +820,7 @@ impl VkDevice {
             layout,
             desc_sizes,
             desc_align: db_props.descriptor_buffer_offset_alignment,
+            slots: [rs, ss],
             buffer_type_bits,
             texture_type_bits,
             samplers: Mutex::new(HashMap::new()),
@@ -943,6 +955,11 @@ impl Device for VkDevice {
 
     fn create_descriptor_heap(&self, kind: DescriptorHeapKind, slots: u32) -> Result<DescriptorHeap> {
         let i = &self.inner;
+        let cap = i.slots[if kind == DescriptorHeapKind::Resource { 0 } else { 1 }];
+        if slots > cap {
+            bail!("{slots} {kind:?} slots asked, the device was made with {cap}");
+        }
+        let slots = cap;
         let align = |x: u64| x.div_ceil(i.desc_align) * i.desc_align;
         let (regions, size, usage) = match kind {
             DescriptorHeapKind::Resource => {
@@ -953,9 +970,6 @@ impl Device for VkDevice {
                 ([r0, r1, r2], end, vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT)
             }
             DescriptorHeapKind::Sampler => {
-                if slots > MAX_SAMPLERS {
-                    bail!("{slots} sampler slots (most {MAX_SAMPLERS})");
-                }
                 ([0; 3], align(slots as u64 * i.desc_sizes[3] as u64), vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT)
             }
         };
