@@ -48,6 +48,9 @@ struct Args {
     dxil_spirv: Option<PathBuf>,
     /// Compile every `.spv` module of this directory instead of the corpus (statistics only).
     spv_dir: Option<PathBuf>,
+    /// larp-spirv's scaffolding model (`larp_spirv::set_scaffold_model`): the DXIL path's
+    /// lookups put back, to measure on this compiler what the direct path removes.
+    model: bool,
 }
 
 fn args() -> Result<Args, String> {
@@ -61,6 +64,7 @@ fn args() -> Result<Args, String> {
         ir: false,
         dxil_spirv: None,
         spv_dir: None,
+        model: false,
     };
     // Beside the probe, as the handoff ships it.
     if let Some(dir) = std::env::current_exe()
@@ -96,9 +100,10 @@ fn args() -> Result<Args, String> {
             "--dxil-spirv" => a.dxil_spirv = Some(PathBuf::from(val()?)),
             "--no-dxil" => a.dxil_spirv = None,
             "--spv-dir" => a.spv_dir = Some(PathBuf::from(val()?)),
+            "--model" => a.model = true,
             "-h" | "--help" => {
                 println!(
-                    "vk-blackwell-probe [--corpus <created-shaders.bin>] [--out <dir>] [--device <n>] [--limit <n>] [--only <i,j,..>] [--caps-only] [--ir] [--dxil-spirv <dxil-spirv.exe> | --no-dxil] [--spv-dir <dir>]"
+                    "vk-blackwell-probe [--corpus <created-shaders.bin>] [--out <dir>] [--device <n>] [--limit <n>] [--only <i,j,..>] [--caps-only] [--ir] [--dxil-spirv <dxil-spirv.exe> | --no-dxil] [--spv-dir <dir>] [--model]"
                 );
                 std::process::exit(0);
             }
@@ -163,6 +168,7 @@ fn run(a: &Args) -> Result<(), String> {
     // A Vulkan host runs console waves of 32 in subgroups of 32. The DXIL translation beside
     // it uses windy's D3D12 host settings (NVIDIA, wave32, native 16-bit, f16 RTZ in hardware).
     larp_shader::emit::set_host_max_wave(32);
+    larp_spirv::set_scaffold_model(a.model);
     larp_shader::emit::set_host_nvidia(probe.nvidia);
     larp_shader::emit::set_host_hw_f16_rtz(true);
     larp_shader::emit::set_host_native16(true);
@@ -244,7 +250,11 @@ fn run(a: &Args) -> Result<(), String> {
             (Some(_), None) => Some(Err("no DXIL translation".into())),
             _ => None,
         };
-        let push = 32 + 4 * u32::from(s.user_sgprs.max(1));
+        let push = if a.model {
+            larp_spirv::MODEL_PUSH_OFFSET + 48
+        } else {
+            32 + 4 * u32::from(s.user_sgprs.max(1))
+        };
         let result = if push > probe.max_push_constants {
             Err(format!("{push} bytes of push constants"))
         } else {

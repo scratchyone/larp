@@ -210,7 +210,8 @@ impl Emit<'_> {
         let d = self.i(op::I_SUB, self.t.u64_, &[a, heap]);
         let sh = self.c_u64(u64::from(shift));
         let d = self.i(op::SHIFT_RIGHT_LOGICAL, self.t.u64_, &[d, sh]);
-        Ok(self.i(op::U_CONVERT, self.t.u32_, &[d]))
+        let slot = self.i(op::U_CONVERT, self.t.u32_, &[d]);
+        Ok(if self.model && member == 1 { self.model_slot(slot) } else { slot })
     }
 
     fn image_of(&mut self, class: Class, slot: Id) -> Id {

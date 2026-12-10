@@ -119,6 +119,7 @@ impl Emit<'_> {
         let p = self.i(op::SHIFT_RIGHT_LOGICAL, self.t.u64_, &[p, k3]);
         let p = self.i(op::SHIFT_LEFT_LOGICAL, self.t.u64_, &[p, k6]);
         let node = self.add64(base, p);
+        let node = if self.model { self.model_page(node) } else { node };
 
         let c7 = self.c_u32(7);
         let c6 = self.c_u32(6);

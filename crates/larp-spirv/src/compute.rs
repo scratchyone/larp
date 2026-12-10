@@ -298,6 +298,8 @@ fn loops(st: &Structured, n: usize) -> Result<Loops, Why> {
 }
 
 pub(super) struct Emit<'a> {
+    /// [`crate::set_scaffold_model`]: the DXIL path's lookups put back (a measurement model).
+    model: bool,
     m: Builder,
     t: Types,
     p: &'a Program,
@@ -479,10 +481,21 @@ impl<'a> Emit<'a> {
         m.decorate(user, decoration::ARRAY_STRIDE, &[4]);
         // va_base, the view heap's and the sampler heap's title addresses, the program's code
         // address (`s_getpc_b64`), the user SGPRs.
-        let block = m.type_struct(&[u64_, u64_, u64_, u64_, user]);
+        let model = crate::scaffold_model();
+        let block = if model {
+            let six = m.constant(u32_, 6);
+            let bases = m.type_array(u64_, six);
+            m.decorate(bases, decoration::ARRAY_STRIDE, &[8]);
+            m.type_struct(&[u64_, u64_, u64_, u64_, user, bases])
+        } else {
+            m.type_struct(&[u64_, u64_, u64_, u64_, user])
+        };
         m.decorate(block, decoration::BLOCK, &[]);
         for (k, off) in [0, 8, 16, 24, 32].into_iter().enumerate() {
             m.member_decorate(block, k as u32, decoration::OFFSET, &[off]);
+        }
+        if model {
+            m.member_decorate(block, 5, decoration::OFFSET, &[crate::MODEL_PUSH_OFFSET]);
         }
         m.name(block, "Title");
         let pb = m.type_pointer(storage::PUSH_CONSTANT, block);
@@ -652,6 +665,7 @@ impl<'a> Emit<'a> {
             }
         }
         Ok(Emit {
+            model,
             m,
             t,
             p,
@@ -2039,6 +2053,8 @@ fn self_offset(p: &Program, b: usize) -> usize {
 // The instruction lowering is in a file of its own.
 #[path = "bvh.rs"]
 mod bvh;
+#[path = "model.rs"]
+mod model;
 #[path = "image.rs"]
 mod image;
 #[path = "inst.rs"]
