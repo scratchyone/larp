@@ -1045,12 +1045,7 @@ pub(crate) fn before_present(
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
-<<<<<<< HEAD
-        switch(functions, state, false, wanted, size);
-||||||| eae4837
-=======
         switch(functions, state, false, wanted, size, false);
->>>>>>> origin/stage2-v20
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1058,94 +1053,6 @@ pub(crate) fn before_present(
     let has_hudless = hudless.is_some();
     let has_ui = ui_color.is_some();
     let tag_bb = tag_backbuffer_enabled();
-<<<<<<< HEAD
-    let tagged = inputs.as_ref().is_some_and(|f| {
-        let constants = f.constants(previous_sizes != sizes);
-        // SAFETY: constants for this frame and viewport.
-        let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-        if code != 0 {
-            once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
-            return false;
-        }
-        let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
-        let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-        let tags = [
-            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-        ];
-        // SAFETY: tags of live textures of ours in their state of rest;
-        // the lists that wrote them were submitted before this present.
-        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-        if code != 0 {
-            once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
-            return false;
-        }
-        once!(
-            info,
-            render = ?f.render,
-            motion_vectors = ?f.vectors_size,
-            back_buffer = ?size,
-            camera = f.has_camera(),
-            near = constants.camera_near,
-            far = constants.camera_far,
-            fov = constants.camera_fov,
-            depth_inverted = constants.depth_inverted,
-            jitter = ?constants.jitter_offset,
-            mvec_scale = ?constants.mvec_scale,
-            "Streamline: the first frame with depth and motion vectors tagged"
-        );
-        true
-    });
-||||||| eae4837
-    let tagged = match &inputs {
-        Some(f) => {
-            let constants = f.constants();
-            // SAFETY: constants for this frame and viewport.
-            let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-            if code != 0 {
-                once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
-            }
-            let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
-            let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-            let tags = [
-                abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-                abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-            ];
-            // SAFETY: tags of live textures of ours in their state of rest;
-            // the lists that wrote them were submitted before this present.
-            let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-            if code != 0 {
-                once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
-            }
-            once!(
-                info,
-                render = ?f.render,
-                motion_vectors = ?f.vectors_size,
-                back_buffer = ?size,
-                camera = f.camera,
-                near = constants.camera_near,
-                far = constants.camera_far,
-                fov = constants.camera_fov,
-                depth_inverted = constants.depth_inverted,
-                jitter = ?constants.jitter_offset,
-                mvec_scale = ?constants.mvec_scale,
-                "Streamline: the first frame with depth and motion vectors tagged"
-            );
-            code == 0
-        }
-        None => {
-            if state.on {
-                // No upscaling this frame (a menu, a load): what was tagged
-                // may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
-                    .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-                // SAFETY: null tags.
-                unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-            }
-            false
-        }
-    };
-=======
     let tagged = inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
@@ -1202,17 +1109,6 @@ pub(crate) fn before_present(
         }
         true
     });
->>>>>>> origin/stage2-v20
-<<<<<<< HEAD
-    if !tagged && state.on {
-        // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
-            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-        // SAFETY: null tags.
-        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-    }
-||||||| eae4837
-=======
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
         let tags = [
@@ -1226,7 +1122,6 @@ pub(crate) fn before_present(
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tag_count, std::ptr::null_mut()) };
     }
->>>>>>> origin/stage2-v20
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         state.kept.push(Box::new((f.keep, hudless, ui_color)));
@@ -1447,16 +1342,11 @@ pub(crate) fn resizing() {
         unsafe { set_options(&viewport, &options) };
         s.on = false;
         s.generated = 0;
-<<<<<<< HEAD
-        s.previous_sizes = None;
-||||||| eae4837
-=======
         s.dynamic = false;
         s.target = 0;
         s.ui_recomp = false;
         s.color_size = [0, 0];
         s.previous_sizes = None;
->>>>>>> origin/stage2-v20
         FG_PER.store(1, Relaxed);
     }
 }

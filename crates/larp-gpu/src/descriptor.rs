@@ -986,13 +986,6 @@ impl Views {
                 self.asked_again[word] &= !bit;
                 self.ownerless.push_back((i, generation));
             } else {
-<<<<<<< HEAD
-                tell_once(1, || format!("views' table: entries without a resource reached their cap ({cap})"));
-                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
-||||||| eae4837
-                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
-=======
->>>>>>> origin/stage2-v20
                 self.free_ownerless(i, generation);
             }
             FILL[1].store(self.ownerless.len() as u64, std::sync::atomic::Ordering::Relaxed);

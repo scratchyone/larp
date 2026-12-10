@@ -204,7 +204,6 @@ impl Fence {
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
-<<<<<<< HEAD
     if event.is_null() {
         return fence.wait_null_event_with(value, || {
             // With submissions sent to the card and not waited for
@@ -215,12 +214,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             }
         });
     }
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-||||||| eae4837
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-=======
     // Lock-free fast path when the fence has already reached `value`.
->>>>>>> origin/stage2-v20
     if fence.value.load(Ordering::Acquire) >= value {
         set_event(event as usize);
         return S_OK;
@@ -244,28 +238,6 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
-<<<<<<< HEAD
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
-    wake_address((&raw const fence.value).cast());
-    crate::framewaits::reached(this as usize, value);
-    waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
-        if reached {
-            set_event(event);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::fence_set(event);
-||||||| eae4837
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
-    crate::framewaits::reached(this as usize, value);
-    waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
-        if reached {
-            set_event(event);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::fence_set(event);
-=======
     let mut inline = [0usize; 8];
     let mut inline_len = 0usize;
     let mut overflow: Vec<usize> = Vec::new();
@@ -275,6 +247,7 @@ pub(crate) fn set(this: This, value: u64) {
         // concurrent D3D12 fence rewind can never let an older signal wake a
         // waiter registered after the rewind.
         fence.value.store(value, Ordering::Release);
+        wake_address((&raw const fence.value).cast());
         if !waiters.is_empty() {
             waiters.retain(|&(wanted, event)| {
                 let reached = wanted <= value;
@@ -288,25 +261,15 @@ pub(crate) fn set(this: This, value: u64) {
                 }
                 !reached
             });
->>>>>>> origin/stage2-v20
         }
-<<<<<<< HEAD
-        !reached
-    });
-    drop(waiters);
-    fence.changed.notify_all();
-||||||| eae4837
-        !reached
-    });
-=======
     }
+    fence.changed.notify_all();
     crate::framewaits::reached(this as usize, value);
     for &event in inline[..inline_len].iter().chain(overflow.iter()) {
         set_event(event);
         #[cfg(feature = "diagnostics")]
         crate::copystat::fence_set(event);
     }
->>>>>>> origin/stage2-v20
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);
@@ -338,7 +301,6 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-<<<<<<< HEAD
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,15 +512,9 @@ mod tests {
             CloseHandle(ev_later);
         }
     }
-}
-||||||| eae4837
-=======
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
-    fn fast_path_signals_immediately_and_null_event_contract_preserved() {
+    fn fast_path_signals_immediately_and_reached_null_event_returns() {
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
         use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
@@ -571,9 +527,8 @@ mod tests {
         assert_eq!(set_event_on_completion(out, 10, event), S_OK);
         let waited = unsafe { WaitForSingleObject(event, 0) };
         assert_eq!(waited, WAIT_OBJECT_0);
-        // Already-reached null event returns S_OK; unreached null event preserves E_NOTIMPL.
+        // An already-reached null event returns S_OK without blocking.
         assert_eq!(set_event_on_completion(out, 5, std::ptr::null_mut()), S_OK);
-        assert_eq!(set_event_on_completion(out, 99, std::ptr::null_mut()), E_NOTIMPL);
         assert!(fence(out).waiters.lock().unwrap().is_empty());
 
         unsafe { CloseHandle(event) };
@@ -660,4 +615,3 @@ mod tests {
         release(out);
     }
 }
->>>>>>> origin/stage2-v20

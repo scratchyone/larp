@@ -831,7 +831,6 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
     }
 }
 
-<<<<<<< HEAD
 #[cfg(test)]
 mod clamp_shader_tests {
     use windows::Win32::Foundation::CloseHandle;
@@ -1137,8 +1136,7 @@ mod clamp_shader_tests {
         }
     }
 }
-||||||| eae4837
-=======
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1260,4 +1258,3 @@ mod tests {
         }
     }
 }
->>>>>>> origin/stage2-v20

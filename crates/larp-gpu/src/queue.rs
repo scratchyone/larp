@@ -42,8 +42,7 @@ struct Queue {
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
-<<<<<<< HEAD
-    held: std::sync::Mutex<Vec<Held>>,
+    held: std::sync::Mutex<std::collections::VecDeque<Held>>,
     /// Unique ID of this title queue so shared host queues can unwind and
     /// re-open scopes safely across interleaved `BeginEvent` / `EndEvent`
     /// and queue drops.
@@ -51,11 +50,6 @@ struct Queue {
     /// Set once [`crate::pix::QueueEventStack`] holds tracked scope or
     /// rejected-overflow state for this queue on its host queue.
     pix_active: AtomicBool,
-||||||| eae4837
-    held: std::sync::Mutex<Vec<Held>>,
-=======
-    held: std::sync::Mutex<std::collections::VecDeque<Held>>,
->>>>>>> origin/stage2-v20
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -526,7 +520,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                                 can_merge = true;
                                                 break;
                                             }
-                                            Held::Signal(..) => break,
+                                            Held::Signal(..) | Held::Pix(..) => break,
                                         }
                                     }
                                     if !can_merge {
@@ -1008,7 +1002,7 @@ fn apply_pix_marker_with(
     let op = pix_op_from(marker);
     let mut held = lock(&q.held);
     if !held.is_empty() {
-        held.push(Held::Pix(op));
+        held.push_back(Held::Pix(op));
         return;
     }
     drop(held);
@@ -1113,13 +1107,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind {
-<<<<<<< HEAD
-                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
-||||||| eae4837
-                held.push(Held::Wait(fence as usize, value));
-=======
                 held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
->>>>>>> origin/stage2-v20
             }
             behind
         };
@@ -1572,8 +1560,14 @@ mod tests {
 
     #[test]
     fn no_plane_gives_the_first() {
-<<<<<<< HEAD
-        assert_eq!(base_plane(&[]), 0);
+        assert_eq!(base_plane([]), 0);
+    }
+
+    #[test]
+    fn scrgb_scenes_follow_the_same_base_selection() {
+        assert_eq!(base_plane([Some(SRGB), Some(SCRGB_COLOUR_SPACE)]), 1);
+        assert_eq!(base_plane([Some(SCRGB_COLOUR_SPACE), Some(SRGB)]), 0);
+        assert_eq!(base_plane([Some(SCRGB_COLOUR_SPACE), Some(HDR10_COLOUR_SPACE)]), 0);
     }
 
     /// Suspend and resume answer where the title calls them in newer
@@ -2046,99 +2040,5 @@ mod tests {
         let asked = Instant::now();
         assert_eq!(suspend(std::ptr::null_mut()), S_OK);
         assert!(asked.elapsed() < Duration::from_secs(2));
-||||||| eae4837
-        assert_eq!(base_plane(&[]), 0);
-=======
-        assert_eq!(base_plane([]), 0);
-    }
-
-    #[test]
-    fn scrgb_scenes_follow_the_same_base_selection() {
-        assert_eq!(base_plane([Some(SRGB), Some(SCRGB_COLOUR_SPACE)]), 1);
-        assert_eq!(base_plane([Some(SCRGB_COLOUR_SPACE), Some(SRGB)]), 0);
-        assert_eq!(base_plane([Some(SCRGB_COLOUR_SPACE), Some(HDR10_COLOUR_SPACE)]), 0);
-    }
-
-    /// Suspend and resume answer where the title calls them in newer
-    /// queues (0xb8, 0xc0), and are a success.
-    #[test]
-    fn suspend_and_resume_are_in_the_newer_table() {
-        let newer = queue_table(true);
-        assert_eq!(newer[0xb8 / 8], suspend as *const ());
-        assert_eq!(newer[0xc0 / 8], resume as *const ());
-        assert_eq!(resume(std::ptr::null_mut()), S_OK);
-    }
-
-    #[test]
-    fn queued_wait_and_signal_retain_fence_until_drained_or_queue_released() {
-        let make_fence = |initial: u64| -> This {
-            let mut out: This = std::ptr::null();
-            assert_eq!(
-                crate::fence::create(
-                    std::ptr::null(),
-                    initial,
-                    0,
-                    &crate::fence::FENCE_IIDS[0],
-                    &mut out,
-                ),
-                S_OK
-            );
-            out
-        };
-        let make_queue = || -> This {
-            let desc = QueueDesc {
-                kind: 0,
-                priority: 0,
-                flags: 0,
-                nodes: 0,
-            };
-            let mut q: This = std::ptr::null();
-            assert_eq!(
-                create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q),
-                S_OK
-            );
-            q
-        };
-        let release_com = |obj: This| -> u32 {
-            let rel: extern "system" fn(This) -> u32 =
-                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
-            rel(obj)
-        };
-        let refs = |obj: This| -> u32 {
-            object::add_ref(obj);
-            release_com(obj)
-        };
-
-        let (q, gate, signalled) = (make_queue(), make_fence(0), make_fence(0));
-        assert_eq!(refs(gate), 1);
-        assert_eq!(wait(q, gate, 1), S_OK);
-        assert_eq!(refs(gate), 2, "held wait must retain its fence");
-        assert_eq!(signal(q, signalled, 3), S_OK);
-        assert_eq!(refs(signalled), 2, "held signal must retain its fence");
-
-        // Title releases its own reference while the wait is still queued:
-        // the fence stays alive until the wait is drained.
-        assert_eq!(release_com(gate), 1);
-        assert_eq!(crate::fence::value(gate), 0);
-
-        crate::fence::set(gate, 1);
-        {
-            let _guard = releasing(Releaser::Fence);
-            drain_held(false);
-        }
-        assert_eq!(crate::fence::value(signalled), 3);
-        assert_eq!(refs(signalled), 1, "drained signal must drop its fence reference");
-        assert!(lock(&queue(q).held).is_empty());
-        assert_eq!(release_com(signalled), 0);
-        assert_eq!(release_com(q), 0);
-
-        // Releasing a queue that still holds a pending wait drops its fence reference.
-        let (q, gate) = (make_queue(), make_fence(0));
-        assert_eq!(wait(q, gate, 1), S_OK);
-        assert_eq!(refs(gate), 2);
-        assert_eq!(release_com(q), 0);
-        assert_eq!(refs(gate), 1, "releasing the queue must drop held fence references");
-        assert_eq!(release_com(gate), 0);
->>>>>>> origin/stage2-v20
     }
 }

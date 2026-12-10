@@ -361,17 +361,11 @@ fn fresh_list(title_kind: u32) -> Option<crate::host::HostList> {
             list.open();
             Some(list)
         }
-<<<<<<< HEAD
         None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list().ok()?;
+            let mut list = h.new_list_for(title_kind).ok()?;
             list.mark_title();
             Some(list)
         }),
-||||||| eae4837
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
-=======
-        None => crate::host::host().and_then(|h| h.new_list_for(title_kind).ok()),
->>>>>>> origin/stage2-v20
     }
 }
 
@@ -379,22 +373,14 @@ fn fresh_list(title_kind: u32) -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-<<<<<<< HEAD
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
+fn spare_list(title_kind: u32) -> Option<crate::host::HostList> {
+    idle_list(title_kind).or_else(|| {
         crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list().ok()?;
+            let mut list = h.new_closed_list_for(title_kind).ok()?;
             list.mark_title();
             Some(list)
         })
     })
-||||||| eae4837
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok()))
-=======
-fn spare_list(title_kind: u32) -> Option<crate::host::HostList> {
-    idle_list(title_kind).or_else(|| crate::host::host().and_then(|h| h.new_closed_list_for(title_kind).ok()))
->>>>>>> origin/stage2-v20
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -525,7 +511,7 @@ fn cut_with(
     this: This,
     wait: ValueWait,
     forward_pix: bool,
-    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+    make_fresh: impl FnOnce(u32) -> Option<crate::host::HostList>,
 ) {
     waited_at(&wait);
     if this.is_null() {
@@ -545,13 +531,7 @@ fn cut_with(
         list.gate.push(wait);
         return;
     }
-<<<<<<< HEAD
-    let Some(fresh) = make_fresh() else {
-||||||| eae4837
-    let Some(fresh) = fresh_list() else {
-=======
-    let Some(fresh) = fresh_list(list.kind) else {
->>>>>>> origin/stage2-v20
+    let Some(fresh) = make_fresh(list.kind) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -646,7 +626,7 @@ fn end_at_write_with(
     what: Written,
     bytes: usize,
     forward_pix: bool,
-    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+    make_fresh: impl FnOnce(u32) -> Option<crate::host::HostList>,
 ) {
     use crate::queues::{WRITE_ENDED, WRITE_JOINED, WRITE_NO_LIST, write};
     // SAFETY: the title passes one of our lists; a list is recorded by one
@@ -669,13 +649,7 @@ fn end_at_write_with(
         return;
     }
     defer_write_on(current, address, what, bytes);
-<<<<<<< HEAD
-    let Some(fresh) = make_fresh() else {
-||||||| eae4837
-    let Some(fresh) = fresh_list() else {
-=======
-    let Some(fresh) = fresh_list(list.kind) else {
->>>>>>> origin/stage2-v20
+    let Some(fresh) = make_fresh(list.kind) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -980,19 +954,11 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-<<<<<<< HEAD
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().and_then(|h| match h.new_list_for(kind) {
             Ok(mut list) => {
                 list.mark_title();
                 Some(list)
             }
-||||||| eae4837
-        host: crate::host::host().and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-=======
-        host: crate::host::host().and_then(|h| match h.new_list_for(kind) {
-            Ok(list) => Some(list),
->>>>>>> origin/stage2-v20
             Err(e) => {
                 tracing::warn!(error = %e, kind, "command lists: no host command list");
                 None
@@ -1038,14 +1004,10 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
-<<<<<<< HEAD
-        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-||||||| eae4837
-=======
         // SAFETY: the title passes one of our lists.
         let state = unsafe { &(*this.cast::<List>()).state };
         state.lock().unwrap_or_else(|e| e.into_inner()).flush_kept(host);
->>>>>>> origin/stage2-v20
+        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
     S_OK
@@ -1238,68 +1200,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-<<<<<<< HEAD
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-        }
-        if !host.is_empty() {
-            list.noted_barrier();
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::other_barrier(list);
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
-        }
-||||||| eae4837
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-        }
-        if !host.is_empty() {
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::other_barrier(list);
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
-        }
-=======
         SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             let (ref mut transitions, ref mut host) = *scratch;
@@ -1336,6 +1236,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             }
             if !host.is_empty() {
+                list.noted_barrier();
                 #[cfg(feature = "diagnostics")]
                 crate::barriers::other_barrier(list);
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -1352,7 +1253,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 unsafe { list.list.ResourceBarrier(host_slice) };
             }
         });
->>>>>>> origin/stage2-v20
     }
     0
 }
@@ -3152,13 +3052,7 @@ extern "system" fn insert_timing_marker(_this: This, opcode: u8) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-<<<<<<< HEAD
-const METHODS: [(usize, *const ()); 55] = [
-||||||| eae4837
-const METHODS: [(usize, *const ()); 52] = [
-=======
-const METHODS: [(usize, *const ()); 54] = [
->>>>>>> origin/stage2-v20
+const METHODS: [(usize, *const ()); 57] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -3292,7 +3186,6 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
-<<<<<<< HEAD
 
 #[cfg(test)]
 mod pix_table_tests {
@@ -3378,7 +3271,7 @@ mod pix_table_tests {
             reference: 0,
             mask: None,
         };
-        cut_with(this, zero_wait, true, || Some(part1));
+        cut_with(this, zero_wait, true, |_| Some(part1));
 
         // Part 0 closed with 2 balanced EndEvents; Part 1 immediately replayed
         // both open BeginEvent scopes in stack order.
@@ -3408,7 +3301,7 @@ mod pix_table_tests {
         apply_pix_marker_if(this, DecodedMarker::end_event(), true);
         apply_pix_marker_if(this, marker(EventKind::BeginEvent, "Lighting"), true);
         let (part2, log2) = mock_host_list();
-        end_at_write_with(this, scratch_addr, Written::Value(2), 4, true, || {
+        end_at_write_with(this, scratch_addr, Written::Value(2), 4, true, |_| {
             Some(part2)
         });
 
@@ -3554,9 +3447,7 @@ mod pix_table_tests {
     }
 }
 
-||||||| eae4837
 
-=======
 
 #[cfg(test)]
 mod vrs_slot_tests {
@@ -3735,5 +3626,3 @@ mod legacy_barrier_tests {
         assert!(held_owned.is_empty());
     }
 }
-
->>>>>>> origin/stage2-v20

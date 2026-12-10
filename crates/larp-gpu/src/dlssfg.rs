@@ -748,16 +748,10 @@ fn dlssg_version() -> String {
 
 #[cfg(test)]
 mod dlssg_version_tests {
-<<<<<<< HEAD
-    use super::{NO_UPSCALER, count_note, dlssg_version, dlssg_version_said, file_version, models_place, no_upscaler};
-||||||| eae4837
-    use super::{count_note, dlssg_version, dlssg_version_said, file_version, models_place};
-=======
     use super::{
         LoadedDll, NO_UPSCALER, count_note, dlssg_version, dlssg_version_said, file_version, format_version,
         models_place, no_upscaler, version_mismatch, version_mismatch_warning,
     };
->>>>>>> origin/stage2-v20
 
     /// A `VS_FIXEDFILEINFO` up to its file version.
     fn fixed(structure: u32, version: [u16; 4]) -> Vec<u8> {
@@ -1409,8 +1403,8 @@ struct OwnList {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     sent: u64,
-<<<<<<< HEAD
     zones: crate::cardzones::OwnerLanded,
+    composer: Option<crate::planes::Composer>,
 }
 
 /// What the card's time goes under (`crate::cardzones`) in the list that
@@ -1429,10 +1423,6 @@ fn ran_in_order(sent: impl Iterator<Item = u64>, finished: u64) -> Vec<usize> {
         .collect();
     ran.sort_unstable();
     ran.into_iter().map(|(_, place)| place).collect()
-||||||| eae4837
-=======
-    composer: Option<crate::planes::Composer>,
->>>>>>> origin/stage2-v20
 }
 
 /// The pictures of ours a frame goes through: the title's own, kept until
@@ -1639,26 +1629,18 @@ impl Presenting {
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
-<<<<<<< HEAD
     /// not run. The card's time in the list goes under `name` up to where
     /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
     fn run(
         &mut self,
         host: &Host,
         name: &'static str,
-        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+        record: impl FnOnce(
+            &ID3D12GraphicsCommandList,
+            &crate::cardzones::OwnerLanded,
+            &mut Option<crate::planes::Composer>,
+        ) -> bool,
     ) -> bool {
-||||||| eae4837
-    /// not run.
-    fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
-=======
-    /// not run.
-    fn run(
-        &mut self,
-        host: &Host,
-        record: impl FnOnce(&ID3D12GraphicsCommandList, &mut Option<crate::planes::Composer>) -> bool,
-    ) -> bool {
->>>>>>> origin/stage2-v20
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
@@ -1674,18 +1656,13 @@ impl Presenting {
                         let list: ID3D12GraphicsCommandList =
                             host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                         list.Close()?;
-<<<<<<< HEAD
                         Ok(OwnList {
                             allocator,
                             list,
                             sent: 0,
                             zones: Default::default(),
+                            composer: None,
                         })
-||||||| eae4837
-                        Ok(OwnList { allocator, list, sent: 0 })
-=======
-                        Ok(OwnList { allocator, list, sent: 0, composer: None })
->>>>>>> origin/stage2-v20
                     })()
                 };
                 match made {
@@ -1707,15 +1684,9 @@ impl Presenting {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
-<<<<<<< HEAD
                 own.zones.begin(&own.list, name);
-                record(&own.list, &own.zones);
+                let recorded = record(&own.list, &own.zones, &mut own.composer);
                 own.zones.close(host, &own.list);
-||||||| eae4837
-                record(&own.list);
-=======
-                let recorded = record(&own.list, &mut own.composer);
->>>>>>> origin/stage2-v20
                 own.list.Close()?;
                 if !recorded {
                     return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
@@ -1781,12 +1752,7 @@ impl Presenting {
         let color_space = self.color_space;
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-<<<<<<< HEAD
-        let ran = self.run(host, CARD_SHOWN, |list, _| {
-||||||| eae4837
-        let ran = self.run(host, |list| {
-=======
-        let ran = self.run(host, |list, composer| {
+        let ran = self.run(host, CARD_SHOWN, |list, _, composer| {
             if !whole && composer.is_none() {
                 match crate::planes::Composer::new(&host.device) {
                     Ok(made) => *composer = Some(made),
@@ -1796,7 +1762,6 @@ impl Presenting {
                     }
                 }
             }
->>>>>>> origin/stage2-v20
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -2576,13 +2541,7 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-<<<<<<< HEAD
-    let ran = p.run(host, CARD_KEPT, |list, zones| {
-||||||| eae4837
-    let ran = p.run(host, |list| {
-=======
-    let ran = p.run(host, |list, _| {
->>>>>>> origin/stage2-v20
+    let ran = p.run(host, CARD_KEPT, |list, zones, _| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -3033,7 +2992,6 @@ struct StreamlineCamera {
     earlier: Option<View>,
 }
 
-<<<<<<< HEAD
 /// The camera of the last frame given to Streamline: `None` when the present
 /// before had no usable frame, `Some(None)` when its frame had no camera.
 static SL_EARLIER: Mutex<Option<Option<View>>> = Mutex::new(None);
@@ -3047,34 +3005,6 @@ fn streamline_without_camera() -> bool {
         let on = larp_core::switch::on("LARP_SLFG_NO_CAMERA");
         if on {
             tracing::info!("Streamline: the title's camera is not given to frame generation (LARP_SLFG_NO_CAMERA)");
-||||||| eae4837
-impl View {
-    /// No camera record: the camera at the origin looking down its negative
-    /// third axis, with the dispatch's planes, field of view and the render
-    /// size's aspect.
-    fn projection_only(inputs: &Inputs) -> Option<View> {
-        let (near, far) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
-        let fov = f64::from(inputs.fov);
-        let aspect = f64::from(inputs.render[0].max(1)) / f64::from(inputs.render[1].max(1));
-        if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1) {
-            return None;
-=======
-/// The camera of the last frame given to Streamline: `None` when the present
-/// before had no usable frame, `Some(None)` when its frame had no camera.
-static SL_EARLIER: Mutex<Option<Option<View>>> = Mutex::new(None);
-
-/// `LARP_SLFG_NO_CAMERA=1`: Streamline's frame generation is given identity
-/// clip-to-clip transforms and a camera at the origin, as from #590 to
-/// v1.3.0-rc.1, whatever the title's camera is.
-fn streamline_without_camera() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_SLFG_NO_CAMERA").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-        });
-        if on {
-            tracing::info!("Streamline: the title's camera is not given to frame generation (LARP_SLFG_NO_CAMERA)");
->>>>>>> origin/stage2-v20
         }
         on
     })
@@ -3152,89 +3082,6 @@ impl StreamlineCameraConstants {
     }
 }
 
-<<<<<<< HEAD
-struct StreamlineProjection {
-    to_clip: [[f32; 4]; 4],
-    from_clip: [[f32; 4]; 4],
-    near: f32,
-    far: f32,
-    fov: f32,
-    aspect: f32,
-}
-
-impl StreamlineProjection {
-    fn new(planes: [f32; 2], fov: f32, render: [u32; 2], depth_inverted: bool) -> Option<Self> {
-        const FAR_LIMIT: f32 = 1e30;
-        // The title can list the two planes in reverse order. Keep the
-        // far-plane constant finite when the projection extends to infinity.
-        let near = planes[0].min(planes[1]);
-        let far = planes[0].max(planes[1]);
-        if planes.iter().any(|plane| plane.is_nan())
-            || !(0.0 < near && near < far.min(FAR_LIMIT) && 0.01 < fov && fov < 3.1)
-            || render.contains(&0)
-        {
-            return None;
-        }
-        // Left-handed perspective in Streamline's row-vector layout.
-        // Keep intermediate calculations in f64 for close or large planes.
-        let aspect = f64::from(render[0]) / f64::from(render[1]);
-        let y = 1.0 / (f64::from(fov) * 0.5).tan();
-        let x = y / aspect;
-        let (n, f) = (f64::from(near), f64::from(far));
-        let (a, b) = match (far >= FAR_LIMIT, depth_inverted) {
-            (false, false) => (f / (f - n), -n * f / (f - n)),
-            (false, true) => (-n / (f - n), n * f / (f - n)),
-            (true, false) => (1.0, -n),
-            (true, true) => (0.0, n),
-        };
-        let to_clip = single(&[[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]]);
-        let from_clip = single(&[[1.0 / x, 0.0, 0.0, 0.0], [0.0, 1.0 / y, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, 1.0, -a / b]]);
-        if !to_clip.iter().chain(&from_clip).flatten().all(|v| v.is_finite()) {
-            return None;
-        }
-        Some(Self { to_clip, from_clip, near, far: far.min(FAR_LIMIT), fov, aspect: aspect as f32 })
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn streamline_projection_maps_depth_and_inverts_clip_space() {
-    let near = 0.2;
-    for far in [900.0, f32::INFINITY, f32::MAX] {
-        for inverted in [false, true] {
-            let planes = if inverted { [far, near] } else { [near, far] };
-            let projection = StreamlineProjection::new(planes, 1.0, [2560, 1080], inverted).unwrap();
-            let m = projection.to_clip;
-            let depth = |z: f32| m[2][2] + m[3][2] / z;
-            let near_depth = if inverted { 1.0 } else { 0.0 };
-            assert!((depth(near) - near_depth).abs() < 1e-6);
-            assert!((depth(far) - (1.0 - near_depth)).abs() < 1e-6);
-            assert!((m[1][1] / m[0][0] - 2560.0 / 1080.0).abs() < 1e-6);
-            assert!(projection.far.is_finite());
-
-            let to_double = |m: [[f32; 4]; 4]| m.map(|row| row.map(f64::from));
-            let round_trip = mul(&to_double(m), &to_double(projection.from_clip));
-            for (i, row) in round_trip.iter().enumerate() {
-                for (j, value) in row.iter().enumerate() {
-                    assert!((value - f64::from(i == j)).abs() < 1e-6);
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn streamline_projection_rejects_invalid_inputs() {
-    for planes in [[f32::NAN, 20.0], [1.0, f32::NAN], [1.0, 1.0], [0.0, 20.0], [f32::INFINITY; 2]] {
-        assert!(StreamlineProjection::new(planes, 1.0, [1280, 720], true).is_none());
-    }
-    assert!(StreamlineProjection::new([1.0, 20.0], f32::INFINITY, [1280, 720], true).is_none());
-    assert!(StreamlineProjection::new([1.0, 20.0], 1.0, [0, 720], true).is_none());
-}
-
-||||||| eae4837
-=======
 struct StreamlineProjection {
     to_clip: [[f32; 4]; 4],
     from_clip: [[f32; 4]; 4],
@@ -3345,7 +3192,6 @@ pub(crate) fn clear_streamline_history() {
     let _ = held(&SUBMITTED).take();
 }
 
->>>>>>> origin/stage2-v20
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
@@ -3353,28 +3199,6 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     if frame.is_none() {
         // No frame given: the next one has no earlier camera.
         *held(&SL_EARLIER) = None;
-<<<<<<< HEAD
-    }
-    frame
-}
-
-fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
-    let inputs = held(&SUBMITTED).take()?;
-    if !enabled {
-        return None;
-    }
-    for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
-        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
-            return None;
-        }
-    }
-    if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
-        return None;
-    }
-    let Some(projection) = StreamlineProjection::new(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted) else {
-        NO_CAMERA.fetch_add(1, Relaxed);
-||||||| eae4837
-=======
     }
     frame
 }
@@ -3397,7 +3221,6 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     // tagged depth/MV buffer geometry.
     let Some(projection) = StreamlineProjection::new(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted) else {
         NO_CAMERA.fetch_add(1, Relaxed);
->>>>>>> origin/stage2-v20
         return None;
     };
     let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
@@ -3431,18 +3254,8 @@ impl ForStreamline {
     /// itself is the title's when there is one ([`StreamlineCameraConstants::of`]).
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
-<<<<<<< HEAD
-        let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
         let camera = StreamlineCameraConstants::of(self.camera.as_ref(), &self.projection);
         let [right, up, forward, at] = camera.axes;
-||||||| eae4837
-        let [right, up, forward, at] = self.view.axes();
-        let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-=======
-        let camera = StreamlineCameraConstants::of(self.camera.as_ref(), &self.projection);
-        let [right, up, forward, at] = camera.axes;
->>>>>>> origin/stage2-v20
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
             camera_view_to_clip: camera.to_clip,
@@ -3451,13 +3264,7 @@ impl ForStreamline {
             clip_to_prev_clip: camera.clip_to_prev_clip,
             prev_clip_to_clip: camera.prev_clip_to_clip,
             jitter_offset: self.jitter,
-<<<<<<< HEAD
-            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
-||||||| eae4837
-            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i].max(1) as f32),
-=======
             mvec_scale: normalized_motion_scale(self.vectors_scale, self.vectors_size),
->>>>>>> origin/stage2-v20
             camera_pinhole_offset: [0.0, 0.0],
             camera_pos: at,
             camera_up: up,
@@ -3477,121 +3284,6 @@ impl ForStreamline {
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
         }
-<<<<<<< HEAD
-    }
-}
-
-#[cfg(test)]
-mod streamline_camera_tests {
-    use super::{Camera, IDENTITY, StreamlineCameraConstants, StreamlineProjection, View, streamline_camera};
-
-    const NEAR: f32 = 0.2;
-    const FAR: f32 = 900.0;
-    const FOV_DEGREES: f32 = 60.0;
-
-    /// A camera at `at`, turned by `yaw` radians about its up axis; the
-    /// dispatch's depth inverted (its two planes swapped), as the title's.
-    fn view(at: [f32; 3], yaw: f32) -> View {
-        let (s, c) = yaw.sin_cos();
-        let camera = Camera {
-            matrix: [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [at[0], at[1], at[2], 1.0]],
-            near: NEAR,
-            far: FAR,
-            fov_degrees: FOV_DEGREES,
-            aspect: 16.0 / 9.0,
-        };
-        View::of_dispatch(&camera, [FAR, NEAR], FOV_DEGREES.to_radians(), true).expect("a camera")
-    }
-
-    fn projection() -> StreamlineProjection {
-        StreamlineProjection::new([FAR, NEAR], FOV_DEGREES.to_radians(), [1280, 720], true).unwrap()
-    }
-
-    /// A point of the world in a view's clip space, divided.
-    fn seen(view: &View, point: [f64; 3]) -> [f64; 3] {
-        let p = [point[0], point[1], point[2], 1.0];
-        let through = |m: &[[f64; 4]; 4], v: [f64; 4]| [0, 1, 2, 3].map(|j| (0..4).map(|k| v[k] * m[k][j]).sum::<f64>());
-        let clip = through(&view.to_clip, through(&view.from_world, p));
-        [clip[0] / clip[3], clip[1] / clip[3], clip[2] / clip[3]]
-    }
-
-    fn through(m: &[[f32; 4]; 4], v: [f64; 3]) -> [f64; 3] {
-        let p = [v[0], v[1], v[2], 1.0];
-        let out = [0, 1, 2, 3].map(|j| (0..4).map(|k| p[k] * f64::from(m[k][j])).sum::<f64>());
-        [out[0] / out[3], out[1] / out[3], out[2] / out[3]]
-    }
-
-    #[test]
-    fn a_moving_camera_gives_streamline_the_transform_between_its_two_frames() {
-        // #3838: a point at rest in the world, seen by a camera that moved
-        // and turned between two frames.
-        let (earlier, now) = (view([10.0, 2.0, 5.0], 0.10), view([10.6, 2.0, 4.1], 0.14));
-        let (camera, anew) = streamline_camera(Some(Some(earlier)), Some(now));
-        assert!(!anew);
-        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
-        assert_ne!(constants.clip_to_prev_clip, IDENTITY);
-        let point = [12.0, 3.0, -20.0];
-        let (was, is) = (seen(&earlier, point), seen(&now, point));
-        assert!(is[0].abs() < 1.0 && is[1].abs() < 1.0 && (0.0..1.0).contains(&is[2]), "the point is in view: {is:?}");
-        assert!((was[0] - is[0]).abs() > 0.01, "the point moved on screen");
-        for (got, want) in through(&constants.clip_to_prev_clip, is).into_iter().zip(was) {
-            assert!((got - want).abs() < 1e-3, "clip to earlier clip: {got} for {want}");
-        }
-        for (got, want) in through(&constants.prev_clip_to_clip, was).into_iter().zip(is) {
-            assert!((got - want).abs() < 1e-3, "earlier clip to clip: {got} for {want}");
-        }
-        // The camera in the world, looking down its negative third axis.
-        let [right, up, forward, at] = constants.axes;
-        assert_eq!(at, [10.6, 2.0, 4.1]);
-        assert_eq!(up, [0.0, 1.0, 0.0]);
-        assert!((right[0] - 0.14f32.cos()).abs() < 1e-6 && (forward[2] + 0.14f32.cos()).abs() < 1e-6);
-        assert_eq!(constants.to_clip[2][3], -1.0);
-        assert_eq!((constants.near, constants.far), (NEAR, FAR));
-    }
-
-    #[test]
-    fn a_camera_at_rest_gives_streamline_identities() {
-        let now = view([1.0, 2.0, 3.0], 0.5);
-        let (camera, anew) = streamline_camera(Some(Some(now)), Some(now));
-        assert!(!anew);
-        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
-        for (row, identity) in constants.clip_to_prev_clip.iter().zip(IDENTITY) {
-            for (got, want) in row.iter().zip(identity) {
-                assert!((got - want).abs() < 1e-4, "{:?}", constants.clip_to_prev_clip);
-            }
-        }
-    }
-
-    #[test]
-    fn streamline_history_starts_anew_when_the_camera_comes_or_goes() {
-        let now = view([0.0, 0.0, 0.0], 0.0);
-        // The first frame after none: no earlier camera, identities, anew.
-        let (camera, anew) = streamline_camera(None, Some(now));
-        assert!(anew && camera.is_some_and(|c| c.earlier.is_none()));
-        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
-        assert_eq!(constants.clip_to_prev_clip, IDENTITY);
-        assert_eq!(constants.prev_clip_to_clip, IDENTITY);
-        // The camera comes, and goes.
-        let (camera, anew) = streamline_camera(Some(None), Some(now));
-        assert!(anew && camera.is_some_and(|c| c.earlier.is_none()));
-        let (camera, anew) = streamline_camera(Some(Some(now)), None);
-        assert!(anew && camera.is_none());
-        // No camera on either frame: as before, nothing anew.
-        let (camera, anew) = streamline_camera(Some(None), None);
-        assert!(!anew && camera.is_none());
-    }
-
-    #[test]
-    fn streamline_without_a_camera_gets_the_dispatch_projection_and_identities() {
-        let projection = projection();
-        let constants = StreamlineCameraConstants::of(None, &projection);
-        assert_eq!(constants.clip_to_prev_clip, IDENTITY);
-        assert_eq!(constants.prev_clip_to_clip, IDENTITY);
-        assert_eq!(constants.to_clip, projection.to_clip);
-        assert_eq!(constants.from_clip, projection.from_clip);
-        assert_eq!(constants.axes, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]);
-||||||| eae4837
-=======
     }
 }
 
@@ -3721,7 +3413,6 @@ mod streamline_camera_tests {
         assert_eq!(constants.to_clip, projection.to_clip);
         assert_eq!(constants.from_clip, projection.from_clip);
         assert_eq!(constants.axes, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]);
->>>>>>> origin/stage2-v20
     }
 }
 

@@ -1468,12 +1468,8 @@ impl Wait {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
-<<<<<<< HEAD
     list.noted_barrier();
-||||||| eae4837
-=======
     let g = wait.global();
->>>>>>> origin/stage2-v20
     #[cfg(feature = "diagnostics")]
     {
         let line = || format!("wait (ours, {}): global {}", wait.name(), g.text());
@@ -1571,36 +1567,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }
-<<<<<<< HEAD
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
-        }
-        if !(read.kept.is_empty() && read.textures.is_empty()) {
-            if !read.kept.is_empty() {
-                list.noted_barrier();
-            }
-            #[cfg(feature = "diagnostics")]
-            crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
-            #[cfg(feature = "diagnostics")]
-            recorded(list, stats::SITE_TITLE);
-        }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-            list.twin_in(&read.copies[*at], twin, *sub);
-||||||| eae4837
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
-        }
-        if !(read.kept.is_empty() && read.textures.is_empty()) {
-            #[cfg(feature = "diagnostics")]
-            crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
-            #[cfg(feature = "diagnostics")]
-            recorded(list, stats::SITE_TITLE);
-        }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-            list.twin_in(&read.copies[*at], twin, *sub);
-=======
         let is_compute = list.is_compute();
         if is_compute {
             for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
@@ -1632,6 +1598,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 }
             }
             if !(globals.is_empty() && compute_textures.is_empty()) {
+                if !globals.is_empty() {
+                    list.noted_barrier();
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::passes::by(stats::SITE_TITLE);
                 record(&list.list7, &globals, &compute_textures);
@@ -1657,6 +1626,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.filter_redundant_globals(&mut read.kept);
             }
             if !(read.kept.is_empty() && read.textures.is_empty()) {
+                if !read.kept.is_empty() {
+                    list.noted_barrier();
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::passes::by(stats::SITE_TITLE);
                 if read.zeroed.is_empty() {
@@ -1679,7 +1651,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if twin_in_ran {
                 list.note_gpu_work();
             }
->>>>>>> origin/stage2-v20
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
@@ -2435,49 +2406,6 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
-<<<<<<< HEAD
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sync_none_is_kept_only_with_no_access() {
-        let cases = [
-            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, false),
-            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, true),
-            (LAYOUT_COPY_DEST, ACCESS_COPY_DEST, false),
-            (LAYOUT_RENDER_TARGET, ACCESS_COMMON, false),
-        ];
-        for (layout, access, depth_unordered) in cases {
-            let (_, actual_access, sync) = side(layout, access, SYNC_NONE, depth_unordered);
-            assert_ne!(actual_access, ACCESS_NO_ACCESS);
-            assert_eq!(sync, SYNC_ALL);
-        }
-
-        assert_eq!(
-            side(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false),
-            (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE),
-        );
-        assert_eq!(
-            side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
-            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
-        );
-    }
-
-    #[test]
-    fn sync_all_is_never_combined_with_other_scopes() {
-        let (_, _, sync) = side(
-            LAYOUT_SHADER_RESOURCE,
-            ACCESS_SHADER_RESOURCE,
-            SYNC_ALL | SYNC_COPY,
-            false,
-        );
-        assert_eq!(sync, SYNC_ALL);
-||||||| eae4837
-=======
     }
 }
 
@@ -2797,6 +2725,5 @@ mod tests {
         assert!(!FULL.subsumes(split));
         assert!(!split.subsumes(narrow));
         assert!(split.try_merge_same_sync(split).is_none());
->>>>>>> origin/stage2-v20
     }
 }

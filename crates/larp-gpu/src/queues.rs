@@ -497,22 +497,6 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
-<<<<<<< HEAD
-#[cfg(test)]
-mod tests {
-    use super::parse_one_queue;
-
-    #[test]
-    fn one_queue_flag_trims_environment_whitespace() {
-        assert!(parse_one_queue(Some("1")));
-        assert!(parse_one_queue(Some(" 1 \r\n")));
-        assert!(!parse_one_queue(None));
-        assert!(!parse_one_queue(Some("0 ")));
-        assert!(!parse_one_queue(Some("true")));
-    }
-}
-||||||| eae4837
-=======
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,5 +522,13 @@ mod tests {
             assert_eq!(allocator_kind_for_title(2), crate::allocators::DIRECT);
         }
     }
+
+    #[test]
+    fn one_queue_flag_trims_environment_whitespace() {
+        assert!(parse_one_queue(Some("1")));
+        assert!(parse_one_queue(Some(" 1 \r\n")));
+        assert!(!parse_one_queue(None));
+        assert!(!parse_one_queue(Some("0 ")));
+        assert!(!parse_one_queue(Some("true")));
+    }
 }
->>>>>>> origin/stage2-v20

@@ -16,15 +16,10 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
-<<<<<<< HEAD
 mod stripes;
 use stripes::Stripes;
-||||||| eae4837
-const MADE_STRIPES: usize = 64;
-=======
-const MADE_STRIPES: usize = 64;
+
 const KEPT_STRIPES: usize = 64;
->>>>>>> origin/stage2-v20
 
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
@@ -34,8 +29,8 @@ struct KeptStripe<T>(Mutex<crate::host::FastMap<u32, T>>);
 
 /// Sparse striped storage for host resources held by descriptor slots.
 ///
-/// Dynamic slots mirror membership in `dynamic_kept` so [`release_range`] can
-/// skip unkept words, while every bitmap mutation happens strictly under the
+/// Dynamic slots mirror membership in `dynamic_kept` so [`KeptStore::take_dynamic`]
+/// (and the tests' `release_range`) can skip unkept slots, while every bitmap mutation happens strictly under the
 /// matching stripe lock to stay serialized with [`keep`] and [`keep_if_different`].
 struct KeptStore<T> {
     stripes: Box<[KeptStripe<T>]>,
@@ -107,6 +102,17 @@ impl<T> KeptStore<T> {
         }
     }
 
+    /// Takes what dynamic slot `index` keeps, if anything: its `dynamic_kept`
+    /// bit is read first, so a slot that keeps nothing takes no lock.
+    fn take_dynamic(&self, index: u32) -> Option<T> {
+        let at = index.checked_sub(self.dynamic_base).filter(|&at| at < self.dynamic)?;
+        let word = self.dynamic_kept.get((at as usize) >> 6)?;
+        if word.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (at & 63)) == 0 {
+            return None;
+        }
+        self.keep(index, None)
+    }
+
     fn keep_if_different(&self, index: u32, same: impl FnOnce(&T) -> bool, make: impl FnOnce() -> T) -> Option<T> {
         let stripe = self.stripe(index)?;
         let mut map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -118,6 +124,7 @@ impl<T> KeptStore<T> {
         map.insert(index, res)
     }
 
+    #[cfg(test)]
     fn release_range(&self, at: u32, end: u32) -> Vec<T> {
         let from = at as usize;
         let to = (end as usize).min(self.dynamic as usize);
@@ -799,7 +806,8 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
-            made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            made_locks: (0..Stripes::new(count as usize, 0).len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            stripes: Stripes::new(count as usize, 0),
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -1673,52 +1681,13 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-<<<<<<< HEAD
-        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
-||||||| eae4837
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-=======
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = at.saturating_add(n).min(self.dynamic) as usize;
-        // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written. It is taken while the slots still read taken and
-        // `next` is held: once they read free, another taker may get them and
-        // keep its own resources there, which a later take would retire.
-        let old = self.kept.release_range(at, end as u32);
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
->>>>>>> origin/stage2-v20
+        let kept = &self.kept;
+        let old = give_back(&self.next, |index| kept.take_dynamic(index), self.dynamic_base, self.dynamic, at, n, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-<<<<<<< HEAD
         });
         for old in old {
             crate::host::retire(old);
-||||||| eae4837
-            slots.fill(false);
-        }
-        drop(guard);
-        // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written.
-        let from = (self.dynamic_base + at) as usize;
-        let to = from + end.saturating_sub(at as usize);
-        for slot in self.kept.get(from..to).into_iter().flatten() {
-            let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(old) = old {
-                crate::host::retire(old);
-            }
-=======
-            slots.fill(false);
-        }
-        drop(guard);
-        for old in old {
-            crate::host::retire(old);
->>>>>>> origin/stage2-v20
         }
     }
 
@@ -1810,7 +1779,7 @@ impl HostHeap {
             if !is_stale_table_made(made, generations) {
                 continue;
             }
-            let _guard = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            let _guard = self.made_locks[self.stripes.at(index)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -4739,8 +4708,7 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
-<<<<<<< HEAD
-/// Marks the dynamic slots `at..at + n` (from `base` on in `kept`) free
+/// Marks the dynamic slots `at..at + n` (from `base` on, by `take_kept`) free
 /// and returns what they kept, for the caller to retire; `given` is told,
 /// under `next`'s lock, how many of them were taken.
 ///
@@ -4752,7 +4720,7 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 /// Only slots that were taken are emptied.
 fn give_back<T>(
     next: &Mutex<(u32, Vec<bool>)>,
-    kept: &[Mutex<Option<T>>],
+    mut take_kept: impl FnMut(u32) -> Option<T>,
     base: u32,
     dynamic: u32,
     at: u32,
@@ -4770,9 +4738,7 @@ fn give_back<T>(
             }
             count += 1;
             let index = (base as usize).saturating_add(at as usize + i);
-            if let Some(slot) = kept.get(index)
-                && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-            {
+            if let Some(resource) = u32::try_from(index).ok().and_then(&mut take_kept) {
                 old.push(resource);
             }
             *taken = false;
@@ -4783,8 +4749,6 @@ fn give_back<T>(
     old
 }
 
-||||||| eae4837
-=======
 fn remove_gpu_range(gpu: u64) {
     GPU_RANGES
         .lock()
@@ -4800,30 +4764,9 @@ impl Drop for HostHeap {
     }
 }
 
->>>>>>> origin/stage2-v20
 #[cfg(test)]
 mod tests {
     use super::*;
-<<<<<<< HEAD
-
-    #[test]
-    fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {
-        // The world-entry view of our logs and #2297: raw, 0 elements, well
-        // inside its 182452224-byte host copy.
-        let (first, count) = (10891968, 0);
-        assert_eq!(raw_window(0, first, count, 4), Some((first, 0, 0)));
-        assert_eq!(elements_inside(first, count, 4, 182452224), 0);
-        assert_eq!(
-            refusal(DXGI_FORMAT_R32_TYPELESS, first, count, true, 4, 182452224),
-            buffer_null::NO_ELEMENTS
-        );
-        // Clipping to the copy never makes a view empty: one past the end
-        // keeps the title's count (and is refused as past the end).
-        assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
-        assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
-    }
-||||||| eae4837
-=======
 
     #[test]
     fn stale_table_made_matches_only_forgotten_table_entries() {
@@ -4907,7 +4850,6 @@ mod tests {
         assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
         assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
     }
->>>>>>> origin/stage2-v20
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
@@ -5795,7 +5737,7 @@ mod tests {
                     next.lock().unwrap().1[0] = true;
                     barrier.wait();
                     let mut count = 0;
-                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
+                    retired.extend(give_back(&next, |i| kept.get(i as usize).and_then(|s| s.lock().unwrap().take()), 0, 1, 0, 1, |given| count = given));
                     assert_eq!(count, 1);
                     barrier.wait();
                     // The taker looks at the slot before the next round.
@@ -5840,13 +5782,13 @@ mod tests {
         let next = Mutex::new((0u32, vec![true, false, true, true]));
         let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
         let mut count = 0;
-        let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
+        let old = give_back(&next, |i| kept.get(i as usize).and_then(|s| s.lock().unwrap().take()), 2, 4, 0, 3, |given| count = given);
         assert_eq!((count, old), (2, vec![2, 4]));
         assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
         assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
-        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
+        let old = give_back(&next, |i| kept.get(i as usize).and_then(|s| s.lock().unwrap().take()), 2, 4, 3, u32::MAX, |given| count = given);
         assert_eq!((count, old), (1, vec![5]));
-        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
+        let old = give_back(&next, |i| kept.get(i as usize).and_then(|s| s.lock().unwrap().take()), 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
     }
 

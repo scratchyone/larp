@@ -1031,54 +1031,27 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-<<<<<<< HEAD
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-/// Read once, at NGX's start: a value it does not know is said once.
-||||||| eae4837
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-=======
-/// Parses `LARP_DLSS_PRESET` (a letter `A..=O` or numeric preset `0..=15`),
-/// returning `(preset, rejected_value)` when an invalid value falls back to
-/// [`PRESET_BY_MODE`].
-fn parse_preset(value: Option<&str>) -> (u32, Option<&str>) {
-    let Some(raw) = value else {
-        return (PRESET_BY_MODE, None);
-    };
-    let v = raw.trim();
-    if v.is_empty() {
-        return (PRESET_BY_MODE, None);
-    }
-    match v.parse::<u32>() {
-        Ok(n @ 0..=15) => (n, None),
-        Ok(_) => (PRESET_BY_MODE, Some(v)),
-        Err(_) => match v.to_ascii_uppercase().as_bytes() {
-            [c @ b'A'..=b'O'] => (u32::from(c - b'A') + 1, None),
-            _ => (PRESET_BY_MODE, Some(v)),
-        },
-    }
-}
-
 /// The preset asked for every mode (`LARP_DLSS_PRESET`: a letter or the
 /// number), else [`PRESET_BY_MODE`]: [`mode_preset`].
->>>>>>> origin/stage2-v20
+/// Read once, at NGX's start: a value it does not know is said once.
 fn preset() -> u32 {
-<<<<<<< HEAD
     let value = std::env::var("LARP_DLSS_PRESET").ok();
     parse_preset(value.as_deref()).unwrap_or_else(|v| {
         tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
+            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): each mode's own preset is asked (K; M for Performance, L for Ultra Performance)"
         );
-        PRESET_M
+        PRESET_BY_MODE
     })
 }
 
 /// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
 /// and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank is M; anything else is the trimmed value, refused.
+/// Unset or blank is [`PRESET_BY_MODE`]; anything else is the trimmed value,
+/// refused.
 fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
-        return Ok(PRESET_M);
+        return Ok(PRESET_BY_MODE);
     }
     match v.parse::<u32>() {
         Ok(n @ 0..=15) => Ok(n),
@@ -1087,29 +1060,7 @@ fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
             [c @ b'A'..=b'O'] => Ok(u32::from(c - b'A') + 1),
             _ => Err(v),
         },
-||||||| eae4837
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
-        }
-        Err(_) => PRESET_M,
-=======
-    let raw = std::env::var("LARP_DLSS_PRESET").ok();
-    let (picked, rejected) = parse_preset(raw.as_deref());
-    if let Some(bad) = rejected {
-        tracing::warn!(
-            value = bad,
-            "DLSS: LARP_DLSS_PRESET must be A..O or 0..15; falling back to per-mode preset (K/L/M)"
-        );
     }
-    picked
 }
 
 /// The newest model NVIDIA gives a mode (DLSS 310.5+ programming guide,
@@ -1135,7 +1086,6 @@ fn hint_of(quality: i32) -> &'static std::ffi::CStr {
         3 => c"DLSS.Hint.Render.Preset.UltraPerformance",
         4 => c"DLSS.Hint.Render.Preset.UltraQuality",
         _ => c"DLSS.Hint.Render.Preset.DLAA",
->>>>>>> origin/stage2-v20
     }
 }
 
@@ -1969,13 +1919,10 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     crate::resource::host_resource(resource)
 }
 
-<<<<<<< HEAD
 /// What the card's time in the feature's making and evaluation goes under
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
 
-||||||| eae4837
-=======
 fn bias_mask_on_from(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
 }
@@ -2034,7 +1981,6 @@ fn plan_reactive_transition(enabled: bool, has_host_side: bool, state: u32) -> O
     Some(legacy)
 }
 
->>>>>>> origin/stage2-v20
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
@@ -2147,58 +2093,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
         let raw = list.list.as_raw();
-<<<<<<< HEAD
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
-        // The feature for these sizes, made on this list if it is not yet.
-        // NGX's creation records into the list (`make_feature`), failed or
-        // not: the list's state is NGX's from then on.
-        let mut made_here = false;
-        let (feature, old) = {
-            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-            // With no exposure texture the feature finds the exposure.
-            let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
-            let fits = slot.as_ref().is_some_and(|f| {
-                f.output == upscale
-                    && render[0] <= f.render[0]
-                    && render[1] <= f.render[1]
-                    && (f.auto_exposure || !auto_exposure)
-            });
-            let asked = (wanted_render, upscale, auto_exposure);
-            let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
-            if fits {
-                (slot.clone(), None)
-            } else if *refused == Some(asked) {
-                (None, slot.take())
-            } else {
-                made_here = true;
-                crate::cardzones::own(list, CARD_UPSCALING);
-                let made = {
-||||||| eae4837
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
-        // The feature for these sizes, made on this list if it is not yet.
-        // NGX's creation records into the list (`make_feature`), failed or
-        // not: the list's state is NGX's from then on.
-        let mut made_here = false;
-        let (feature, old) = {
-            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-            // With no exposure texture the feature finds the exposure.
-            let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
-            let fits = slot.as_ref().is_some_and(|f| {
-                f.output == upscale
-                    && render[0] <= f.render[0]
-                    && render[1] <= f.render[1]
-                    && (f.auto_exposure || !auto_exposure)
-            });
-            let asked = (wanted_render, upscale, auto_exposure);
-            let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
-            if fits {
-                (slot.clone(), None)
-            } else if *refused == Some(asked) {
-                (None, slot.take())
-            } else {
-                made_here = true;
-                let made = {
-=======
         let eval_render = if crop_padding_on() {
             crop_grid_padding(render, upscale)
         } else {
@@ -2238,15 +2132,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         if let Some(guides) = crate::rr::gather(list, render, ctx.flags, live_view) {
             rr_converted = guides.converted;
+            crate::cardzones::own(list, "layer: upscaler (DLSS-RR)");
             let (rr_feature, made_rr) = ensure_rr_feature(ngx, ctx, raw, eval_render, wanted_render, upscale, auto_exposure, guides.packed);
             if let Some(rr_feature) = rr_feature {
-                crate::cardzones::own(list, "layer: upscaler (DLSS-RR)");
                 let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
                 let rr_reset = reset || crate::rr::switching(true);
                 let wtv = live_view.map(|v| v.world_to_view);
                 let vtc = view_to_clip(planes, fov, eval_aspect, depth_inverted);
                 let (result, rr_reset) = {
->>>>>>> origin/stage2-v20
                     let _held = lock();
                     if rr_feature.history.skipped(dispatch) && !rr_reset {
                         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -2273,41 +2166,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     (result, rr_reset)
                 };
                 state.after_foreign(list);
-<<<<<<< HEAD
-                crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
-            }
-            return;
-        };
-        crate::cardzones::own(list, "layer: upscaler (DLSS)");
-        let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-        crate::cardzones::own(list, CARD_UPSCALING);
-        let (result, reset) = {
-            let _held = lock();
-            if feature.history.skipped(dispatch) && !reset {
-                // Said for the first few: a release build counts resets nowhere else.
-                static SAID: AtomicU64 = AtomicU64::new(0);
-                if SAID.fetch_add(1, Relaxed) < 3 {
-                    tracing::info!(
-                        dispatch,
-                        "DLSS: history restarted, the upscaler did not get the dispatch before this one (said 3 times at most)"
-                    );
-||||||| eae4837
-            }
-            return;
-        };
-        crate::cardzones::own(list, "layer: upscaler (DLSS)");
-        let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-        let (result, reset) = {
-            let _held = lock();
-            if feature.history.skipped(dispatch) && !reset {
-                // Said for the first few: a release build counts resets nowhere else.
-                static SAID: AtomicU64 = AtomicU64::new(0);
-                if SAID.fetch_add(1, Relaxed) < 3 {
-                    tracing::info!(
-                        dispatch,
-                        "DLSS: history restarted, the upscaler did not get the dispatch before this one (said 3 times at most)"
-                    );
-=======
                 let hit_present = guides.hit.is_some();
                 let hit_src = guides.hit_source_size;
                 let spec_mv_present = guides.specular_mv.is_some();
@@ -2355,7 +2213,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 list.hold(Box::new(guides));
                 if made_rr {
                     state.after_foreign(list);
->>>>>>> origin/stage2-v20
+                    crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
                 }
             }
         }
@@ -2365,14 +2223,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let idle_rr = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take();
                 drop(idle_rr);
             }
+            crate::cardzones::own(list, CARD_UPSCALING);
             let (feature, made_here) = ensure_sr_feature(ngx, ctx, raw, eval_render, wanted_render, upscale, auto_exposure);
             let Some(feature) = feature else {
                 if made_here || rr_converted {
+                    // A failed creation may have set heaps, a root signature or
+                    // a pipeline of NGX's: the title's next draw sets its own.
                     state.after_foreign(list);
+                    crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
                 }
                 return;
             };
-            crate::cardzones::own(list, "layer: upscaler (DLSS)");
             let reactive_on = bias_mask_on();
             let bias_move = plan_reactive_transition(
                 reactive_on,
@@ -2466,21 +2327,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-<<<<<<< HEAD
-    use super::{History, parse_negate_jitter, parse_preset};
-||||||| eae4837
-    use super::History;
-=======
     use super::{
         ExactAspect, History, PRESET_BY_MODE, PRESET_K, PRESET_M, bias_mask_on_from, crop_grid_padding,
-        crop_padding_on_from, jitter_phase_count, parse_exact_aspect, parse_preset, perf_quality,
+        crop_padding_on_from, jitter_phase_count, parse_exact_aspect, parse_negate_jitter, parse_preset, perf_quality,
         plan_reactive_transition, render_size_for, sanitize_jitter, sanitize_mv_scale, sanitize_scalars, view_to_clip,
     };
->>>>>>> origin/stage2-v20
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
-<<<<<<< HEAD
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {
@@ -2497,8 +2351,6 @@ mod tests {
         assert!(parse_negate_jitter(Some("NEGATE")));
         assert!(parse_negate_jitter(Some(" Negate\r")));
     }
-||||||| eae4837
-=======
 
     #[test]
     fn view_to_clip_maps_rh_near_and_far_planes_to_ndc() {
@@ -2519,7 +2371,6 @@ mod tests {
         assert!(view_to_clip([0.0, 100.0], 1.0, 1.77, true).is_none());
         assert!(view_to_clip([10.0, 10.0], 1.0, 1.77, true).is_none());
     }
->>>>>>> origin/stage2-v20
 
     #[test]
     fn a_missed_dispatch_resets_history_once() {
@@ -2561,16 +2412,16 @@ mod tests {
 
     #[test]
     fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
-        // Unset or blank: M, nothing to say.
+        // Unset or blank: each mode's own preset, nothing to say.
         for value in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(value), Ok(13), "{value:?}");
+            assert_eq!(parse_preset(value), Ok(PRESET_BY_MODE), "{value:?}");
         }
         assert_eq!(parse_preset(Some("L")), Ok(12));
         assert_eq!(parse_preset(Some(" k ")), Ok(11));
         assert_eq!(parse_preset(Some("13")), Ok(13));
         assert_eq!(parse_preset(Some("0")), Ok(0));
         assert_eq!(parse_preset(Some("15")), Ok(15));
-        // Refused, with the trimmed value for the warning: the caller asks M.
+        // Refused, with the trimmed value for the warning: the caller asks each mode's own.
         assert_eq!(parse_preset(Some("Z")), Err("Z"));
         assert_eq!(parse_preset(Some(" z ")), Err("z"));
         assert_eq!(parse_preset(Some("KL")), Err("KL"));
@@ -2602,13 +2453,13 @@ mod tests {
 
     #[test]
     fn validates_dlss_preset_bounds_and_perf_quality_1008p() {
-        assert_eq!(parse_preset(None), (PRESET_BY_MODE, None));
-        assert_eq!(parse_preset(Some("M")), (PRESET_M, None));
-        assert_eq!(parse_preset(Some("k")), (PRESET_K, None));
-        assert_eq!(parse_preset(Some("0")), (0, None));
-        assert_eq!(parse_preset(Some("15")), (15, None));
-        assert_eq!(parse_preset(Some("16")), (PRESET_BY_MODE, Some("16")));
-        assert_eq!(parse_preset(Some("Z")), (PRESET_BY_MODE, Some("Z")));
+        assert_eq!(parse_preset(None), Ok(PRESET_BY_MODE));
+        assert_eq!(parse_preset(Some("M")), Ok(PRESET_M));
+        assert_eq!(parse_preset(Some("k")), Ok(PRESET_K));
+        assert_eq!(parse_preset(Some("0")), Ok(0));
+        assert_eq!(parse_preset(Some("15")), Ok(15));
+        assert_eq!(parse_preset(Some("16")), Err("16"));
+        assert_eq!(parse_preset(Some("Z")), Err("Z"));
 
         assert_eq!(perf_quality(1280.0 / 3840.0), 3); // UltraPerformance
         assert_eq!(perf_quality(1792.0 / 3840.0), 0); // MaxPerf (exact 16:9 1008p)

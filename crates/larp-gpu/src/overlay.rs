@@ -144,13 +144,12 @@ impl Panel {
     }
 }
 
-/// How the corner's panel is drawn: against the output's right edge or its
-/// left, and closer set (the performance panel's compact strip). Its
-/// backdrop is see-through (`BACKDROP_ALPHA`) where the back buffer's
-/// format can be blended over, and opaque where it cannot.
+/// How the corner's panel is drawn: closer set or not (a compact strip).
+/// Its corner is the settings menu's (`panels::place`). Its backdrop is
+/// see-through (`BACKDROP_ALPHA`) where the back buffer's format can be
+/// blended over, and opaque where it cannot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct CornerStyle {
-    pub(crate) right: bool,
     pub(crate) compact: bool,
 }
 
@@ -1222,8 +1221,6 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
-        /// Against the output's right edge (the corner's panel).
-        right: bool,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -1245,13 +1242,12 @@ mod copy {
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
 
     /// A panel made ready for the present by [`prepare`]: its number, the
-    /// upload buffer holding it as [`Drawn::buffer`] does, its inset, its
-    /// side, and whether it is blended (RGBA) or copied.
+    /// upload buffer holding it as [`Drawn::buffer`] does, its inset, and
+    /// whether it is blended (RGBA) or copied.
     struct Prepared {
         number: u64,
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         inset: u32,
-        right: bool,
         blend: bool,
     }
 
@@ -1382,7 +1378,7 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        let (number, picture, inset, style) = picture(place, 0, (width, height), (fx, fy), draw)?;
+        let (number, picture, inset, _) = picture(place, 0, (width, height), (fx, fy), draw)?;
         if blend && let Some(rgba) = picture.rgba.as_ref() {
             let pitch = u64::from(picture.width) * 4;
             let (resource, data) = crate::host::upload_buffer_on(device, crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1398,7 +1394,7 @@ mod copy {
                     RowPitch: pitch as u32,
                 },
             };
-            return Some(Prepared { number, buffer: Some((resource, footprint)), inset, right: style.right, blend: true });
+            return Some(Prepared { number, buffer: Some((resource, footprint)), inset, blend: true });
         }
         let picture = if place == Place::Corner { super::flattened(picture) } else { picture };
         let pitch = (picture.width as u64 * texel.bytes() as u64).next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
@@ -1416,7 +1412,7 @@ mod copy {
         // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
         // picture's rows, and nothing reads it yet.
         unsafe { encode(&picture, texel, data, pitch as usize, hdr) };
-        Some(Prepared { number, buffer: Some((resource, footprint)), inset, right: style.right, blend: false })
+        Some(Prepared { number, buffer: Some((resource, footprint)), inset, blend: false })
     }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
@@ -1473,130 +1469,7 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-<<<<<<< HEAD
         let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
-        let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
-        let draw = |panel: &Panel| {
-            let (picture, inset) = match place {
-                Place::Middle => {
-                    let s = scale(panel, width, height);
-                    (s > 0).then_some(())?;
-                    (raster(panel, Look::menu(s)), 0)
-                }
-                Place::Corner | Place::Top => {
-                    let look = Look::corner(corner_scale(height));
-                    let (w, h) = size(panel, &look);
-                    (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
-                    (raster(panel, look), look.px(CORNER_INSET))
-                }
-            };
-            Some((squeeze(picture, fx, fy), inset))
-        };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
-            if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
-                let pitch = u64::from(picture.width) * 4;
-                let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-                // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
-                unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
-                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                        Width: picture.width,
-                        Height: picture.height,
-                        Depth: 1,
-                        RowPitch: pitch as u32,
-                    },
-                };
-                d.buffer = Some((resource, footprint));
-                d.number = number;
-                d.inset = 0;
-                d.blend = true;
-                return blended(host, list, back, format, width, height, d, place);
-            }
-            d.blend = false;
-            let pitch = (picture.width as u64 * texel.bytes() as u64)
-                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: 0,
-                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: format,
-                    Width: picture.width,
-                    Height: picture.height,
-                    Depth: 1,
-                    RowPitch: pitch as u32,
-                },
-            };
-            // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
-            // picture's rows, and nothing reads it yet.
-            unsafe { encode(&picture, texel, data, pitch as usize) };
-            d.buffer = Some((resource, footprint));
-            d.number = number;
-            d.inset = inset;
-||||||| eae4837
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
-        let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
-        let draw = |panel: &Panel| {
-            let (picture, inset) = match place {
-                Place::Middle => {
-                    let s = scale(panel, width, height);
-                    (s > 0).then_some(())?;
-                    (raster(panel, Look::menu(s)), 0)
-                }
-                Place::Corner | Place::Top => {
-                    let look = Look::corner(corner_scale(height));
-                    let (w, h) = size(panel, &look);
-                    (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
-                    (raster(panel, look), look.px(CORNER_INSET))
-                }
-            };
-            Some((squeeze(picture, fx, fy), inset))
-        };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
-            if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
-                let pitch = u64::from(picture.width) * 4;
-                let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-                // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
-                unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
-                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                        Width: picture.width,
-                        Height: picture.height,
-                        Depth: 1,
-                        RowPitch: pitch as u32,
-                    },
-                };
-                d.buffer = Some((resource, footprint));
-                d.number = number;
-                d.inset = 0;
-                d.blend = true;
-                return blended(host, list, back, format, width, height, d);
-            }
-            d.blend = false;
-            let pitch = (picture.width as u64 * texel.bytes() as u64)
-                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: 0,
-                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: format,
-                    Width: picture.width,
-                    Height: picture.height,
-                    Depth: 1,
-                    RowPitch: pitch as u32,
-                },
-            };
-            // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
-            // picture's rows, and nothing reads it yet.
-            unsafe { encode(&picture, texel, data, pitch as usize) };
-            d.buffer = Some((resource, footprint));
-            d.number = number;
-            d.inset = inset;
-=======
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false, right: false });
         let blend = super::blend::ready(host, format);
         let device = host.device.clone();
         let make = move || prepare(place, &device, output, texel, blend, hdr);
@@ -1604,21 +1477,13 @@ mod copy {
             d.buffer = made.buffer;
             d.number = made.number;
             d.inset = made.inset;
-            d.right = made.right;
             d.blend = made.blend;
         }
         if !current(d.number, SLOTS[place as usize].since.load(std::sync::atomic::Ordering::Acquire)) {
             return None;
->>>>>>> origin/stage2-v20
         }
         if d.blend {
-<<<<<<< HEAD
-            return blended(host, list, back, format, width, height, d, place);
-||||||| eae4837
-            return blended(host, list, back, format, width, height, d);
-=======
             return blended(host, list, back, format, width, height, place, d);
->>>>>>> origin/stage2-v20
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -1626,21 +1491,7 @@ mod copy {
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
-<<<<<<< HEAD
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
-            Place::Top => ((width - f.Width) / 2, inset),
-        };
-||||||| eae4837
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
-        };
-=======
         let (x, y) = at(place, d, (width, height), (f.Width, f.Height));
->>>>>>> origin/stage2-v20
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -1666,8 +1517,12 @@ mod copy {
     fn at(place: Place, d: &Drawn, (width, height): (u32, u32), (w, h): (u32, u32)) -> (u32, u32) {
         match place {
             Place::Middle => ((width - w) / 2, (height - h) / 2),
-            Place::Corner if d.right => (width.saturating_sub(w + d.inset), d.inset),
-            Place::Corner => (d.inset, d.inset),
+            // The corner the settings menu picks (`panels::place`); a painted
+            // picture has no inset of its own and takes the small panel's.
+            Place::Corner => {
+                let margin = if d.inset > 0 { d.inset } else { (14 * height).div_ceil(941) };
+                super::panels::place((w, h), (width, height), margin)
+            }
             Place::Top => ((width - w) / 2, d.inset),
         }
     }
@@ -1684,25 +1539,12 @@ mod copy {
         height: u32,
         place: Place,
         d: &Drawn,
-        place: Place,
     ) -> Option<Vec<ID3D12Resource>> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         if f.Width + d.inset > width || f.Height + d.inset > height {
             return None;
         }
-<<<<<<< HEAD
-        let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
-        };
-        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| buffer.clone())
-||||||| eae4837
-        let at = ((width - f.Width) / 2, (height - f.Height) / 2);
-        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| buffer.clone())
-=======
         let at = at(place, d, (width, height), (f.Width, f.Height));
         // The menu's painted picture is blended in linear light under HDR10
         // (the frame under it read back); the corner's panel, on every
@@ -1712,7 +1554,6 @@ mod copy {
         let under =
             super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height), exact)?;
         Some(std::iter::once(buffer.clone()).chain(under).collect())
->>>>>>> origin/stage2-v20
     }
 
     #[cfg(test)]
@@ -1732,7 +1573,7 @@ mod copy {
             let output = (1920, 1080, 28, (4096, 4096), None);
             let slow = move || {
                 std::thread::sleep(Duration::from_millis(300));
-                Some(Prepared { number, buffer: None, inset: 0, right: false, blend: true })
+                Some(Prepared { number, buffer: None, inset: 0, blend: true })
             };
             let asked = Instant::now();
             let first = behind::made(Place::Middle, 0, output, slow);
@@ -1891,7 +1732,7 @@ mod tests {
             columns: 6,
             rows: vec![Row { band: Band::Plain, spans: vec![Span { column: 0, text: "WWWWWW".into(), tone: Tone::Heading }] }],
         };
-        let look = Look::corner_styled(1.0, CornerStyle { right: true, compact: true });
+        let look = Look::corner_styled(1.0, CornerStyle { compact: true });
         let picture = raster(&panel, look);
         let rgba = picture.rgba.as_ref().expect("see-through");
         let (w, h) = (picture.width as usize, picture.height as usize);
