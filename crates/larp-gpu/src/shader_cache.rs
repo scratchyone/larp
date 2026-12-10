@@ -60,6 +60,17 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
+        // DXC's optimizer (opt-in): which library made the translations,
+        // so that those made without one are not served once it loads.
+        if larp_shader::emit::dxc_o3() {
+            match larp_shader::emit::dxc::library_status() {
+                Ok(path) => {
+                    tracing::info!(path, "LARP_OPT_DXC_O3: DXC's optimizer runs over translated shaders");
+                    hash.update(path.as_bytes());
+                }
+                Err(why) => tracing::warn!("LARP_OPT_DXC_O3: {why}; shaders stay as translated"),
+            }
+        }
         for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
@@ -490,8 +501,22 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    // Only with root constant buffer views of tables' constants (opt-in, a key of their own):
+    // every other entry ends as before.
+    if !s.table_cbvs.is_empty() {
+        out.extend(TABLE_CBVS_TAG);
+        word(&mut out, s.table_cbvs.len() as u32);
+        for &(slot, dword) in &s.table_cbvs {
+            word(&mut out, u32::from(slot));
+            word(&mut out, dword);
+        }
+    }
     out
 }
+
+/// What begins the optional last section of an entry: the table places read
+/// through root constant buffer views (`HostShader::table_cbvs`).
+const TABLE_CBVS_TAG: &[u8; 4] = b"TCBV";
 
 fn decode(bytes: &[u8]) -> Option<HostShader> {
     struct Reader<'a>(&'a [u8]);
@@ -575,6 +600,19 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let mut table_cbvs = Vec::new();
+    if !r.0.is_empty() {
+        if r.take(4)? != TABLE_CBVS_TAG {
+            return None;
+        }
+        let n = r.word()? as usize;
+        if n == 0 || n > usize::from(larp_shader::emit::TABLE_CBVS_MOST) {
+            return None;
+        }
+        for _ in 0..n {
+            table_cbvs.push((u8::try_from(r.word()?).ok()?, r.word()?));
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -590,6 +628,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        table_cbvs,
     })
 }
 
@@ -668,6 +707,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            table_cbvs: Vec::new(),
         }
     };
 
@@ -711,4 +751,44 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}
+
+#[cfg(test)]
+#[test]
+fn table_cbvs_round_trip_and_leave_other_entries_as_they_were() {
+    let shader = |table_cbvs: Vec<(u8, u32)>| HostShader {
+        stage: HwStage::Ps,
+        dxil: vec![0x44, 0x58, 0x42, 0x43, 7],
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: vec![3, larp_shader::emit::SLOT_TABLE_CBVS],
+        root_srvs: vec![larp_shader::emit::SLOT_TABLES],
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: vec![(1, 1520, 64, 0)],
+        slot_views: Vec::new(),
+        table_cbvs,
+    };
+    // Without root constant buffer views of tables' constants an entry's bytes end where
+    // they always did (the last word: no slot views).
+    let plain = encode(&shader(Vec::new()));
+    assert_eq!(&plain[plain.len() - 4..], &0u32.to_le_bytes());
+    assert_eq!(decode(&plain), Some(shader(Vec::new())));
+    // With them, a tagged last section that reads back.
+    let with = shader(vec![(1, 1520), (2, 0)]);
+    let bytes = encode(&with);
+    assert!(bytes.starts_with(&plain));
+    assert_eq!(&bytes[plain.len()..plain.len() + 4], TABLE_CBVS_TAG);
+    assert_eq!(decode(&bytes), Some(with));
+    // A damaged section is no entry.
+    let mut bad = bytes.clone();
+    bad[plain.len()] ^= 1;
+    assert_eq!(decode(&bad), None);
+    let mut long = bytes;
+    long.push(0);
+    assert_eq!(decode(&long), None);
 }

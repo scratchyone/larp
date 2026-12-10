@@ -517,6 +517,9 @@ pub(crate) struct State {
     scratch: Scratch,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
+    /// Root constant buffer views of tables' constants bound while the list
+    /// stands ([`TableCbvs`]).
+    table_cbvs: TableCbvs,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -938,6 +941,7 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.memo.clear();
+        self.table_cbvs.clear();
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
@@ -1933,6 +1937,86 @@ impl<T> Picked<T> {
 }
 
 #[cfg(test)]
+mod table_cbv_tests {
+    #[test]
+    fn only_the_table_cbv_slots_name_entries() {
+        use larp_shader::emit::{SLOT_TABLE_CBVS, TABLE_CBVS_MOST};
+        assert_eq!(super::table_cbv_index(SLOT_TABLE_CBVS), Some(0));
+        assert_eq!(super::table_cbv_index(SLOT_TABLE_CBVS + TABLE_CBVS_MOST - 1), Some(usize::from(TABLE_CBVS_MOST) - 1));
+        assert_eq!(super::table_cbv_index(SLOT_TABLE_CBVS + TABLE_CBVS_MOST), None);
+        assert_eq!(super::table_cbv_index(SLOT_TABLE_CBVS - 1), None);
+        // The title's root parameters and the layer's own root view slots are none of them.
+        for slot in (0..64).chain([larp_shader::emit::SLOT_TABLES, larp_shader::emit::SLOT_SHIFTS, larp_shader::emit::SLOT_MEMORY, larp_shader::emit::SLOT_STRIDES]) {
+            assert_eq!(super::table_cbv_index(slot), None, "{slot}");
+        }
+        assert!(SLOT_TABLE_CBVS + TABLE_CBVS_MOST <= larp_shader::emit::sites::SLOT_RTAS);
+    }
+
+    #[test]
+    fn table_cbvs_are_kept_while_the_list_stands_and_the_record_is_the_same() {
+        let mut kept = super::TableCbvs::default();
+        let stands = (7, 0, 3, 0x1000);
+        let record = [1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(kept.find(stands, false, 2, 16, 0xa000, &record), None);
+        kept.keep(false, 2, 16, 0xa000, record, Some(0x4_0000));
+        // The next draw of the standing list: the same answer, nothing found anew.
+        assert_eq!(kept.find(stands, false, 2, 16, 0xa000, &record), Some(Some(0x4_0000)));
+        // Zeros are kept too.
+        kept.keep(false, 2, 24, 0xa000, record, None);
+        assert_eq!(kept.find(stands, false, 2, 24, 0xa000, &record), Some(None));
+        // Another record, table, slot, dword or pipeline kind: found anew.
+        let other = [1, 2, 3, 4, 5, 6, 7, 9];
+        assert_eq!(kept.find(stands, false, 2, 16, 0xa000, &other), None);
+        assert_eq!(kept.find(stands, false, 2, 16, 0xb000, &record), None);
+        assert_eq!(kept.find(stands, false, 3, 16, 0xa000, &record), None);
+        assert_eq!(kept.find(stands, false, 2, 8, 0xa000, &record), None);
+        assert_eq!(kept.find(stands, true, 2, 16, 0xa000, &record), None);
+        // A table at the same slot does not push out the other's answer.
+        kept.keep(false, 2, 16, 0xb000, record, Some(0x5_0000));
+        assert_eq!(kept.find(stands, false, 2, 16, 0xa000, &record), Some(Some(0x4_0000)));
+        // A changed record replaces its table's answer.
+        kept.keep(false, 2, 16, 0xa000, other, Some(0x6_0000));
+        assert_eq!(kept.find(stands, false, 2, 16, 0xa000, &record), None);
+        assert_eq!(kept.find(stands, false, 2, 16, 0xa000, &other), Some(Some(0x6_0000)));
+        // Another host list, part, live serial or view heap: every answer goes.
+        for moved in [(8, 0, 3, 0x1000), (7, 1, 3, 0x1000), (7, 0, 4, 0x1000), (7, 0, 3, 0x2000)] {
+            kept.keep(false, 2, 16, 0xa000, record, Some(0x4_0000));
+            assert_eq!(kept.find(moved, false, 2, 16, 0xa000, &record), None);
+            assert_eq!(kept.find(moved, false, 2, 16, 0xb000, &record), None);
+            kept.clear();
+        }
+        // Bounded.
+        for dword in 0..(super::TABLE_CBVS_KEPT_MOST as u32 + 10) {
+            kept.keep(true, 1, dword, 0xc000, record, Some(u64::from(dword) * 256));
+        }
+        assert_eq!(kept.kept.len(), super::TABLE_CBVS_KEPT_MOST);
+        let last = super::TABLE_CBVS_KEPT_MOST as u32 + 9;
+        assert_eq!(kept.find((0, 0, 0, 0), true, 1, last, 0xc000, &record), Some(Some(u64::from(last) * 256)));
+    }
+}
+
+#[cfg(test)]
+mod coarse_parts_tests {
+    use super::coarse_parts;
+
+    #[test]
+    fn parts_number_every_console_group_once() {
+        for k in [2, 4] {
+            for x in [0, 1, 2, 3, 5, 64, 65_535, 65_536, 131_070, 131_071, 262_140, 262_141, 1_000_000] {
+                let mut next = 0u64;
+                for (word, groups) in coarse_parts(x, k) {
+                    let (part, count) = (word >> 18, word & ((1 << 18) - 1));
+                    assert_eq!(u64::from(part) * 65_535 * u64::from(k), next, "x {x} k {k}");
+                    assert!(groups <= 65_535 && count > 0 && groups == count.div_ceil(k));
+                    next += u64::from(count);
+                }
+                assert_eq!(next, u64::from(x), "x {x} k {k}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod picked_same_tests {
     use super::Picked;
 
@@ -2261,14 +2345,98 @@ pub(crate) fn dispatched() -> u64 {
 /// (cut at their buffer's end).
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
+/// The root constant buffer views of tables' constants bound
+/// (`State::table_cbv`), by where their bytes were: in the heap view on 256
+/// bytes, placed by `table_constants` on 256 bytes, copied (the view's own
+/// bytes) for not lying on 256 bytes, zeros (no table, no constant view or
+/// an empty one), and kept from an earlier draw while the list stood
+/// ([`TableCbvs`]). Logged a frame at info level (`crate::host`).
+pub(crate) static TABLE_CBVS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const TABLE_CBV_IN_PLACE: usize = 0;
+const TABLE_CBV_PLACED: usize = 1;
+const TABLE_CBV_COPIED: usize = 2;
+const TABLE_CBV_ZEROS: usize = 3;
+const TABLE_CBV_KEPT: usize = 4;
+
+/// The root constant buffer views of tables' constants a list's draws bound
+/// (`State::table_cbv`), kept while the list stands as a table's list keeps
+/// the places of its constants (`Built`): the same host list, part of the
+/// title's list, place in the order of lists and view heap. Each answer is
+/// for the table entry whose 32-byte record was read then, and is found
+/// again only while that record is the same. Without them every draw found
+/// the bytes anew: a copy of them, and a bind that changes, a draw.
+#[derive(Default)]
+struct TableCbvs {
+    stands: (u64, u64, u64, usize),
+    kept: Vec<TableCbvKept>,
+}
+
+struct TableCbvKept {
+    compute: bool,
+    slot: u8,
+    dword: u32,
+    table: u64,
+    record: [u32; 8],
+    gpu: Option<u64>,
+}
+
+/// A list keeps at most this many answers; past it, the oldest go.
+const TABLE_CBVS_KEPT_MOST: usize = 64;
+
+impl TableCbvs {
+    fn clear(&mut self) {
+        self.stands = (0, 0, 0, 0);
+        self.kept.clear();
+    }
+
+    /// The answer kept for the entry at `dword` of the table `table` at root
+    /// slot `slot`, if the list stands as when it was given and the entry's
+    /// record is still `record`; else none, and every answer goes when the
+    /// list stands no more.
+    fn find(&mut self, stands: (u64, u64, u64, usize), compute: bool, slot: u8, dword: u32, table: u64, record: &[u32; 8]) -> Option<Option<u64>> {
+        if self.stands != stands {
+            self.stands = stands;
+            self.kept.clear();
+            return None;
+        }
+        self.kept
+            .iter()
+            .find(|k| k.compute == compute && k.slot == slot && k.dword == dword && k.table == table && k.record == *record)
+            .map(|k| k.gpu)
+    }
+
+    fn keep(&mut self, compute: bool, slot: u8, dword: u32, table: u64, record: [u32; 8], gpu: Option<u64>) {
+        self.kept.retain(|k| !(k.compute == compute && k.slot == slot && k.dword == dword && k.table == table));
+        if self.kept.len() >= TABLE_CBVS_KEPT_MOST {
+            self.kept.remove(0);
+        }
+        self.kept.push(TableCbvKept { compute, slot, dword, table, record, gpu });
+    }
+}
+
+/// Which entry of `HostShader::table_cbvs` root CBV slot `slot` reads, if it
+/// is one of `larp_shader::emit::SLOT_TABLE_CBVS`'s.
+fn table_cbv_index(slot: u8) -> Option<usize> {
+    let k = slot.checked_sub(larp_shader::emit::SLOT_TABLE_CBVS)?;
+    (k < larp_shader::emit::TABLE_CBVS_MOST).then_some(usize::from(k))
+}
+
 fn root_view(list: &HostList, memo: &mut Memo, sent: &mut Sent, address: u64, size: u64) -> Option<u64> {
+    root_view_within(list, memo, sent, address, size, 1 << 16)
+}
+
+/// [`root_view`], with at most `most` bytes from `address` on copied where
+/// they are not on 256 bytes: a root view has no size, so a title's root
+/// view copies the 64 KiB a constant buffer view can read, while a table's
+/// constant view (`State::table_cbv`) has its size.
+fn root_view_within(list: &HostList, memo: &mut Memo, sent: &mut Sent, address: u64, size: u64, most: u64) -> Option<u64> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
         return crate::shadow::zeros();
     }
     let shadow = memo.find(address, 1, Asker::RootCbv)?;
-    let len = shadow.left(address).min(1 << 16);
+    let len = shadow.left(address).min(most.clamp(1, 1 << 16));
     let gpu = shadow.gpu(address);
     // Who asks: with the engine's size, it is what the reader may read.
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
@@ -3306,6 +3474,7 @@ impl State {
             part,
             scratch,
             memo,
+            table_cbvs,
             input_vertex,
             input_index,
             input_copies,
@@ -3386,6 +3555,7 @@ impl State {
         *part = 0;
         scratch.clear();
         memo.clear();
+        table_cbvs.clear();
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
@@ -4160,12 +4330,17 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use larp_shader::emit::{
-            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-            USER_ZERO,
+            GROUP_COARSE_AS_MADE, USER_GROUP_BASE, USER_GROUP_COARSE, USER_MEMORY_BASE, USER_QUAD_MASK,
+            USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
             return 0;
+        }
+        // Set for each dispatch of a coarsened program (`group_coarse`); until
+        // then, the title's own group count.
+        if kind == USER_GROUP_COARSE {
+            return GROUP_COARSE_AS_MADE;
         }
         // Added to the row of every other user-data read (`USER_ZERO`).
         if kind == USER_ZERO {
@@ -4741,6 +4916,19 @@ impl State {
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
                             None => once!("view heap: a shader reads buffers through one that is not set"),
                         }
+                        continue;
+                    }
+                    if !srv && let Some(k) = table_cbv_index(slot) {
+                        // Ours: the constants of a table's constant view the shader reads
+                        // through a root constant buffer view (`larp_shader::emit::SLOT_TABLE_CBVS`).
+                        let place = t.host.table_cbvs.get(k).copied();
+                        let gpu = place.and_then(|(table_slot, dword)| self.table_cbv(list, compute, table_slot, dword));
+                        let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
+                            once!("draw: dropped, its shader reads a table's constants through a root view no memory backs");
+                            return false;
+                        };
+                        // SAFETY: an open list; the address is in live memory on 256 bytes.
+                        unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                         continue;
                     }
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
@@ -5524,6 +5712,7 @@ impl State {
         let can_batch = !cfg!(feature = "diagnostics")
             && crate::perf_flags::opt_draw_batch()
             && !split_large
+            && p.group_coarse.is_none()
             && !list.queries().open();
         if can_batch {
             self.sent.begin_capture();
@@ -5564,6 +5753,28 @@ impl State {
         list.note_program(|| format!("dispatch {}", p.name));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        if let Some((param, dword, k)) = p.group_coarse {
+            // A host group runs `k` console groups: each part numbers the
+            // console groups it runs (`larp_shader::emit::USER_GROUP_COARSE`).
+            // SAFETY: an open list with everything set; the parameter and
+            // dword are the pipeline's.
+            unsafe {
+                for (word, groups) in coarse_parts(x, k) {
+                    list.list.SetComputeRoot32BitConstant(param, word, dword);
+                    list.list.Dispatch(groups, y, z);
+                }
+                list.list.SetComputeRoot32BitConstant(param, larp_shader::emit::GROUP_COARSE_AS_MADE, dword);
+            }
+            self.sent.forget(true, param);
+            list.note_gpu_work();
+            self.invalidate_vrs_image();
+            #[cfg(feature = "diagnostics")]
+            crate::passrec::after(list, recorded);
+            #[cfg(feature = "diagnostics")]
+            self.note_views(list, true, None);
+            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -5753,7 +5964,7 @@ impl State {
         let mut base: Vec<(String, u64, Option<u64>, Host)> = Vec::new();
         for (views, what) in [(&stage.root_cbvs, "cbv"), (&stage.root_srvs, "srv"), (&stage.root_uavs, "uav")] {
             for &(slot, _) in views {
-                if slot >= larp_shader::emit::sites::SLOT_RTAS {
+                if slot >= larp_shader::emit::sites::SLOT_RTAS || table_cbv_index(slot).is_some() {
                     continue;
                 }
                 let name = format!("root{slot} {what}");
@@ -6222,7 +6433,7 @@ impl State {
             }
             for (views, what) in [(&stage.root_cbvs, "cbv"), (&stage.root_srvs, "srv"), (&stage.root_uavs, "uav (written)")] {
                 for &(slot, _) in views {
-                    if slot >= larp_shader::emit::sites::SLOT_RTAS {
+                    if slot >= larp_shader::emit::sites::SLOT_RTAS || table_cbv_index(slot).is_some() {
                         continue;
                     }
                     match self.roots_ref(compute).get(usize::from(slot)) {
@@ -6465,6 +6676,84 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// The card address of the constants of the constant view at dword
+    /// `dword` of the table of root parameter `slot`, for a root constant
+    /// buffer view of them (`larp_shader::emit::SLOT_TABLE_CBVS`): the bytes
+    /// the raw view of that entry's list word shows (`table_constants`), on
+    /// 256 bytes. In the fed heap on 256 bytes, the heap view's bytes where
+    /// they are; elsewhere where `table_constants` puts them, or a copy on
+    /// 256 bytes as a root view's (`root_view`). None (the caller binds
+    /// zeros, what the null slot shows) for no table, no constant view, or
+    /// an empty one.
+    fn table_cbv(&mut self, list: &HostList, compute: bool, slot: u8, dword: u32) -> Option<u64> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            TABLE_CBVS[TABLE_CBV_ZEROS].fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let handle = table + u64::from(dword / 8) * 32;
+        let record = crate::descriptor::read_record::<8>(handle);
+        let stands = (list.id(), self.part, self.live.serial(), self.heaps[0]);
+        if let Some(gpu) = self.table_cbvs.find(stands, compute, slot, dword, table, &record) {
+            TABLE_CBVS[TABLE_CBV_KEPT].fetch_add(1, Ordering::Relaxed);
+            return gpu;
+        }
+        let gpu = self.table_cbv_found(list, handle);
+        self.table_cbvs.keep(compute, slot, dword, table, record, gpu);
+        gpu
+    }
+
+    /// [`Self::table_cbv`] for the constant view at `handle`, found now.
+    fn table_cbv_found(&mut self, list: &HostList, handle: u64) -> Option<u64> {
+        let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else {
+            TABLE_CBVS[TABLE_CBV_ZEROS].fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        if address == 0 || size == 0 {
+            TABLE_CBVS[TABLE_CBV_ZEROS].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let host = heap.and_then(|h| h.host())?;
+        // In the fed heap, read in the heap view where it is, its refresh asked as
+        // `table_constants` asks it (the stage may read the view through this root
+        // view alone, so no list word of it asks).
+        if crate::heapfeed::holds(address, u64::from(size))
+            && let Some(units) = host.heap_view(address, size)
+            && let Some((buffer, _, _)) = crate::heapfeed::card_buffer()
+        {
+            // SAFETY: a live buffer the feed holds for the run.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() } + u64::from(units) * 16;
+            if gpu.is_multiple_of(256) {
+                if let Some(fed) = crate::heapfeed::copy_holding(address, u64::from(size)) {
+                    fed.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+                }
+                TABLE_CBVS[TABLE_CBV_IN_PLACE].fetch_add(1, Ordering::Relaxed);
+                return Some(gpu);
+            }
+        }
+        let gpu = match table_constants(list, host, &mut self.memo, &mut self.sent, address, size)? {
+            Constants::InHeap(units) => {
+                let (buffer, _, _) = crate::heapfeed::card_buffer()?;
+                // SAFETY: a live buffer the feed holds for the run.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() } + u64::from(units) * 16;
+                if gpu.is_multiple_of(256) {
+                    gpu
+                } else {
+                    // The view's own bytes, not the 64 KiB a title's root view copies.
+                    TABLE_CBVS[TABLE_CBV_COPIED].fetch_add(1, Ordering::Relaxed);
+                    return root_view_within(list, &mut self.memo, &mut self.sent, address, u64::from(size), u64::from(size));
+                }
+            }
+            // SAFETY: a live buffer the list holds.
+            Constants::At(buffer, offset) => (unsafe { buffer.GetGPUVirtualAddress() }) + offset,
+        };
+        TABLE_CBVS[TABLE_CBV_PLACED].fetch_add(1, Ordering::Relaxed);
+        Some(gpu)
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -8884,7 +9173,18 @@ impl State {
         let exempt = based
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based.filter(|_| exempt.is_none());
+        // A coarsened program (`group_coarse`): its one record is clamped
+        // into records that number the console groups each part runs. Any
+        // other execution runs the title's records as made, and each host
+        // group its first console group alone (`GROUP_COARSE_AS_MADE`, the
+        // word's value from the bind on).
+        let coarse = p
+            .group_coarse
+            .filter(|_| kind == DISPATCH && max == 1 && count.is_none());
+        if p.group_coarse.is_some() && kind == DISPATCH && coarse.is_none() {
+            once!(max, counted = count.is_some(), "indirect dispatch of a coarsened program: executed as made, one console group a host group");
+        }
+        let parts = based.filter(|_| exempt.is_none()).or(coarse.map(|(param, dword, _)| (param, dword)));
         let split_signature = parts.and_then(|part| {
             p.split_signature
                 .get_or_init(|| {
@@ -8904,6 +9204,8 @@ impl State {
                 })
                 .as_ref()
         });
+        // Without the signature, a coarsened program's record runs as made.
+        let parts = parts.filter(|_| coarse.is_none() || split_signature.is_some());
         let fallback_signature = if parts.is_some() && split_signature.is_none() {
             let Some(signature) = host_signature(DISPATCH, 12) else {
                 why("no host split dispatch signature");
@@ -8932,7 +9234,7 @@ impl State {
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
             let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+                crate::indirect::bound_split(list, (&args.buffer, offset), coarse.map_or(1, |c| c.2))
             } else {
                 Some((args.buffer.clone(), offset))
             };
@@ -9062,6 +9364,25 @@ impl State {
         }
         Prepare::Ready
     }
+}
+
+/// The parts a direct dispatch of `x` console groups in x runs in when a host
+/// group of its program runs `k` of them: each part's
+/// `larp_shader::emit::USER_GROUP_COARSE` word and its host groups in x.
+/// Parts past those the word numbers (over a billion console groups) are
+/// left out.
+fn coarse_parts(x: u32, k: u32) -> impl Iterator<Item = (u32, u32)> {
+    use larp_shader::emit::GROUP_COARSE_COUNT_BITS;
+    let span = crate::indirect::PART * k;
+    let most = (1u32 << (32 - GROUP_COARSE_COUNT_BITS)) - 1;
+    let parts = x.div_ceil(span);
+    if parts > most {
+        once!(groups = x, "dispatch: more groups than a coarsened program numbers; the rest are dropped");
+    }
+    (0..parts.min(most)).map(move |part| {
+        let count = (x - part * span).min(span);
+        ((part << GROUP_COARSE_COUNT_BITS) | count, count.div_ceil(k))
+    })
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a

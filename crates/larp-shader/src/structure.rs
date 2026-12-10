@@ -9,7 +9,12 @@
 //! every lane, so either way each lane can decide alone. A path-sensitive
 //! pass then proves, for each vector instruction, that EXEC holds in every
 //! lane that reaches it; what it cannot prove stays as the instruction's
-//! guard, a per-lane `if` around it.
+//! guard, a per-lane `if` around it. A branch's condition and a guard need
+//! only be right in the lanes that get there, all of which have the block's
+//! path condition: with `opt::LANE_REACH` each is written as the smallest
+//! function the pass finds that agrees with it there ([`Bools::within`]), so
+//! the `s_and_saveexec` of an `if` nested in others is a branch on its
+//! compare alone rather than on every condition of the path to it.
 //!
 //! The control-flow graph keeps its shape and must be reducible (DXIL's
 //! only requirement). Helper lanes of a pixel shader count as live: on PC
@@ -30,6 +35,12 @@ use std::hash::{BuildHasherDefault, Hasher};
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
+
+/// Whether lane conditions are narrowed with all of their block's path condition
+/// ([`Bools::within`]) rather than only the atoms it decides ([`Bools::given`]).
+fn within_reach() -> bool {
+    crate::emit::lane_reach()
+}
 
 /// A per-lane boolean: a node of [`Bools`]. Equal functions are equal nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -601,6 +612,70 @@ impl Bools {
         go(self, b, gone, &mut Map::default())
     }
 
+    /// A function equal to `b` wherever `known` holds, most often with fewer nodes
+    /// (Coudert and Madre's restrict, a generalised cofactor): where `known` does not
+    /// depend on the top atom of `b`, both cases of that atom are kept; where it does and
+    /// rules one case out, the other one stands for both; an atom of `known` above
+    /// everything in `b` is quantified out of it. Unlike [`Self::given`], which only drops
+    /// the atoms `known` decides, it uses all of `known`: a lane condition `e ∧ c` under a
+    /// block every lane of which has `e`, `e` a disjunction of paths, is `c`.
+    fn within(&mut self, b: Bool, known: Bool, memo: &mut Map<(Bool, Bool), Bool>) -> Bool {
+        if known == Bool::TRUE || b == Bool::TRUE || b == Bool::FALSE {
+            return b;
+        }
+        if known == Bool::FALSE || b == known {
+            return if known == Bool::FALSE { b } else { Bool::TRUE };
+        }
+        // (`b` itself is equal to `b` everywhere: the answer when the table is filling up)
+        if self.nodes.len() >= MAX_NODES / 2 {
+            return b;
+        }
+        if let Some(&r) = memo.get(&(b, known)) {
+            return r;
+        }
+        let (bv, blo, bhi) = self.nodes[b.0 as usize];
+        let (kv, klo, khi) = self.nodes[known.0 as usize];
+        let r = if kv < bv {
+            let k = self.or(klo, khi);
+            self.within(b, k, memo)
+        } else if bv < kv {
+            let lo = self.within(blo, known, memo);
+            let hi = self.within(bhi, known, memo);
+            self.mk(bv, lo, hi)
+        } else if klo == Bool::FALSE {
+            self.within(bhi, khi, memo)
+        } else if khi == Bool::FALSE {
+            self.within(blo, klo, memo)
+        } else {
+            let lo = self.within(blo, klo, memo);
+            let hi = self.within(bhi, khi, memo);
+            self.mk(bv, lo, hi)
+        };
+        memo.insert((b, known), r);
+        r
+    }
+
+    /// Of [`Self::given`] and [`Self::within`] (both equal to `b` wherever `known` holds),
+    /// the one of fewer nodes: restricting can, now and then, make a larger function.
+    fn narrowed(&mut self, b: Bool, known: Bool, memo: &mut Map<(Bool, Bool), Bool>) -> Bool {
+        let g = self.given(b, known);
+        let w = self.within(b, known, memo);
+        if self.size(w) <= self.size(g) { w } else { g }
+    }
+
+    /// The nodes of `b` but the constants.
+    fn size(&self, b: Bool) -> usize {
+        let mut seen: Set<Bool> = Set::default();
+        let mut stack = vec![b];
+        while let Some(b) = stack.pop() {
+            let (v, lo, hi) = self.nodes[b.0 as usize];
+            if v != TERMINAL && seen.insert(b) {
+                stack.extend([lo, hi]);
+            }
+        }
+        seen.len()
+    }
+
     /// `b` with each atom that `known` decides replaced by its value.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
         let mut memo: Map<Bool, Bool> = Map::default();
@@ -1132,6 +1207,19 @@ impl<'a> Lanes<'a> {
         // (per joined mask: its block, and what each edge brings where the edge is taken;
         // only where a stripped form left a branch out)
         let sites = crate::ir::left(self.p);
+        // Where every lane that gets somewhere has that block's path condition, a lane
+        // condition there need only be right where the path condition holds
+        // ([`Bools::within`]). Not in the region behind a branch a stripped form left out:
+        // an inert wave walks it by ways the path conditions do not describe.
+        let mut narrow_all = vec![within_reach(); self.p.blocks.len()];
+        for site in &sites {
+            for (x, r) in site.region.iter().enumerate() {
+                if *r {
+                    narrow_all[x] = false;
+                }
+            }
+        }
+        let mut within_memo: Map<(Bool, Bool), Bool> = Map::default();
         let mut joined: Vec<(Value, usize, Vec<Bool>)> = Vec::new();
         for pj in phi_joins {
             let mut brought = Vec::new();
@@ -1146,7 +1234,11 @@ impl<'a> Lanes<'a> {
                     if !sites.is_empty() {
                         brought.push(self.b.and(m, e));
                     }
-                    self.b.given(m, e)
+                    if narrow_all[q] && narrow_all[pj.block] {
+                        self.b.narrowed(m, e, &mut within_memo)
+                    } else {
+                        self.b.given(m, e)
+                    }
                 })
                 .collect();
             if !sites.is_empty() {
@@ -1156,12 +1248,13 @@ impl<'a> Lanes<'a> {
         }
         let blocks = &self.p.blocks;
         let b = &mut self.b;
-        let mut gcache: Map<(Bool, Bool), Option<Bool>> = Map::default();
+        let mut gcache: Map<(Bool, Bool, bool), Option<Bool>> = Map::default();
         let guards = blocks
             .iter()
             .enumerate()
             .map(|(n, block)| {
                 let cn = cond[n];
+                let narrow = narrow_all[n];
                 block
                     .insts
                     .iter()
@@ -1171,9 +1264,11 @@ impl<'a> Lanes<'a> {
                         | (_, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) => {
                             None
                         }
-                        (&Some(e), _) => *gcache.entry((e, cn)).or_insert_with(|| {
+                        (&Some(e), _) => *gcache.entry((e, cn, narrow)).or_insert_with(|| {
                             if b.implies(cn, e) {
                                 None
+                            } else if narrow {
+                                Some(b.narrowed(e, cn, &mut within_memo))
                             } else {
                                 Some(b.given(e, cn))
                             }
@@ -1182,7 +1277,7 @@ impl<'a> Lanes<'a> {
                     .collect()
             })
             .collect();
-        let mut when_cache: Map<(Bool, Bool), Bool> = Map::default();
+        let mut when_cache: Map<(Bool, Bool, bool), Bool> = Map::default();
         let exits = blocks
             .iter()
             .enumerate()
@@ -1193,7 +1288,14 @@ impl<'a> Lanes<'a> {
                 Exit::Branch { taken, not_taken } => {
                     let w = self.when[n].unwrap_or(Bool::FALSE);
                     let cn = cond[n];
-                    let when = *when_cache.entry((w, cn)).or_insert_with(|| b.given(w, cn));
+                    let narrow = narrow_all[n];
+                    let when = *when_cache.entry((w, cn, narrow)).or_insert_with(|| {
+                        if narrow {
+                            b.narrowed(w, cn, &mut within_memo)
+                        } else {
+                            b.given(w, cn)
+                        }
+                    });
                     LaneExit::Branch {
                         when,
                         taken,
@@ -2037,6 +2139,55 @@ mod tests {
         assert!(held[2..].iter().all(|&h| h), "a node not held");
         let (used, slots) = (count - 2, b.unique.len());
         assert!(2 * used <= slots, "{used} nodes in {slots} slots");
+    }
+
+    /// `within(f, c)` is `f` wherever `c` holds and depends on no atom `f` does not; on the
+    /// guards and branches structurisation makes (a path condition and one more atom) it is
+    /// that one atom when `c` does not depend on it, and `narrowed` is never larger than
+    /// `given`.
+    #[test]
+    fn within_is_the_same_where_known_holds() {
+        let mut b = Bools::new();
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let atoms: Vec<Bool> = (0..10).map(|a| b.atom(Atom::Lane(Value(a)), a as usize)).collect();
+        let mut pool: Vec<Bool> = atoms.clone();
+        for _ in 0..400 {
+            let x = pool[next(&mut state) as usize % pool.len()];
+            let y = pool[next(&mut state) as usize % pool.len()];
+            let z = match next(&mut state) % 3 {
+                0 => b.and(x, y),
+                1 => b.or(x, y),
+                _ => b.xor(x, y),
+            };
+            pool.push(z);
+        }
+        let mut memo = Map::default();
+        for _ in 0..2000 {
+            let f = pool[next(&mut state) as usize % pool.len()];
+            let c = pool[next(&mut state) as usize % pool.len()];
+            let r = b.within(f, c, &mut memo);
+            let (rc, fc) = (b.and(r, c), b.and(f, c));
+            assert_eq!(rc, fc, "not the same where known holds");
+            let (have, from) = (b.vars(r), b.vars(f));
+            assert!(have.iter().all(|v| from.contains(v)), "a new atom");
+            // a lane's EXEC under its path condition, and one more compare
+            let a = atoms[next(&mut state) as usize % atoms.len()];
+            let e = b.and(c, a);
+            let r = b.within(e, c, &mut memo);
+            if c != Bool::FALSE {
+                let g = b.given(e, c);
+                let n = b.narrowed(e, c, &mut memo);
+                assert!(b.size(n) <= b.size(g), "larger than given");
+                assert_eq!(b.and(n, c), b.and(e, c));
+                let a_or_none = b.and(c, a);
+                assert_eq!(b.and(r, c), a_or_none);
+                let v = b.vars(a)[0];
+                if !b.vars(c).contains(&v) {
+                    assert_eq!(r, a, "not the one atom");
+                }
+            }
+        }
+        assert!(!b.overflowed());
     }
 
     #[test]

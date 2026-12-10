@@ -51,6 +51,12 @@
 //!   and a `shifted(off, shift)` clamped to `k < 2^31` with `shift <= k`
 //!   is `umin(off, k - shift) + shift`, the same value for every `off`
 //!   (see [`Module::unwrap_shifted`]).
+//! - [`WIDEN_LOADS`]: with [`CS_HOT`], a read of a place within 16 bytes
+//!   past a read above it (same view, base and shift, in a block every path
+//!   to it has run, of memory nothing in the program changes) is that read's
+//!   lane, the read's mask grown to cover it. Clamped places whose sum
+//!   passes the clamp read zeros either way (`Shader::op`: past every host
+//!   view), so only the sum must not wrap.
 //! - [`FINITE_MUL`]: eliminates or narrows `v_mul_legacy_f32` zero-guards
 //!   (`select(a == 0 || b == 0, +0.0, a * b)`) whenever sound float interval
 //!   analysis proves `0 * Inf` / `0 * NaN` cannot occur and `-0.0` is either
@@ -74,15 +80,29 @@
 //!   was made (else that path would not pass the new place at all). Wave,
 //!   quad and derivative operations stay where they are.
 //!
+//! - [`SCEV`]: two induction variables of one loop that make the same
+//!   recurrence are one, and compares of an induction variable with a
+//!   constant that the loop's own count settles are constants.
+//!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
+mod guard_regions;
 mod guarded_facts;
+mod live_range;
+mod loop_pressure;
+mod mesh_counts;
 mod mesh_pso;
 mod msps;
+mod pages;
+
+pub(crate) use mesh_counts::MeshCounts;
+#[cfg(test)]
+pub(crate) use mesh_counts::Request;
+mod scev;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -93,109 +113,185 @@ use crate::emit::shader::{
 };
 
 /// Dead-code elimination.
-pub const DEAD: u32 = 1;
+pub const DEAD: u64 = 1;
 /// Constants folded, identities removed.
-pub const FOLD: u32 = 2;
+pub const FOLD: u64 = 2;
 /// One instruction for one value.
-pub const REUSE: u32 = 4;
+pub const REUSE: u64 = 4;
 /// What a branch taken says about its condition.
-pub const FACTS: u32 = 8;
+pub const FACTS: u64 = 8;
 /// One read for one place within a block, while nothing is stored.
-pub const LOADS: u32 = 16;
+pub const LOADS: u64 = 16;
 /// One read for one place of a buffer the program cannot change, over the
 /// blocks above it.
-pub const FIXED: u32 = 64;
+pub const FIXED: u64 = 64;
 /// Merges contiguous intra-block scalar `rawBufferLoad.f32` calls into wide loads.
-pub const COALESCE: u32 = 128;
+pub const COALESCE: u64 = 128;
 /// Carries of adds that cannot wrap, and clamped shifted offsets as one
 /// clamp and an add (after [`COALESCE`], whose patterns they are).
-pub const WRAP: u32 = 256;
+pub const WRAP: u64 = 256;
 
 /// How deep [`WRAP`] follows operands for an upper bound.
 const WRAP_DEPTH: u32 = 8;
 /// Eliminates or narrows provably redundant `v_mul_legacy_f32` zero-guards.
-pub const FINITE_MUL: u32 = 512;
+pub const FINITE_MUL: u64 = 512;
 /// One instruction for a value several blocks compute, in the block above
 /// them all.
-pub const HOIST: u32 = 1024;
+pub const HOIST: u64 = 1024;
 /// With [`FOLD`]: comparisons keyed in one canonical operand order (for
 /// [`REUSE`] and [`FACTS`]), `i32` loop joins of float bits retyped to
 /// `f32`, guards a value's every reader already implies unwrapped
 /// (`guarded_facts`), and empty or one-way blocks folded into their
 /// neighbours ([`Module::simplify_cfg`]); larp#781.
-pub const CFG: u32 = 2048;
+pub const CFG: u64 = 2048;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
-pub const FIRST: u32 = 32;
+pub const FIRST: u64 = 32;
 /// Wave64-to-Wave32 barrier reduction: skips split-wave LDS barriers where
 /// neither a prior read nor a conflicting write occurred since the last kept
 /// barrier, batches independent intra-block half-wave exchanges into a single
 /// barrier with ping-pong double-buffered LDS slots, and merges adjacent
 /// barriers with no intervening memory operations.
-pub const WAVE_BARRIERS: u32 = 4096;
+pub const WAVE_BARRIERS: u64 = 4096;
 /// Lowers RNE `f16_bits_nearest` via `dx.op.legacyF32ToF16` after exact f32
 /// RNE rounding (`(|f| + c) - c`), with exact overflow and NaN-payload selects.
-pub const F16_HW_NEAREST: u32 = 8192;
+pub const F16_HW_NEAREST: u64 = 8192;
 /// Bitwise/fcmp algebraic identities in `FOLD` and transitive `-0.0`-sink
 /// propagation in `FINITE_MUL`.
-pub const BIT_ALG: u32 = 16384;
+pub const BIT_ALG: u64 = 16384;
 /// Lowers `v_bfe_u32`/`v_bfe_i32` and `s_bfe_u32`/`s_bfe_i32` directly to
 /// native DXIL `dx.op.tertiary.i32` `Ubfe` (52) / `Ibfe` (51).
-pub const NATIVE_BFE: u32 = 32768;
+pub const NATIVE_BFE: u64 = 32768;
 /// Lowers hot scalar and packed FP16 & I16 shader operations to native SM 6.2+
 /// `half` and `i16` DXIL (`Native16BitOps`) when supported by the host GPU.
-pub const NATIVE_16BIT: u32 = 65536;
+pub const NATIVE_16BIT: u64 = 65536;
 /// Unified bitcast-carrier (`Phi` + `Select`) retyping in both directions
 /// (`i32 <-> f32`, `i16 <-> f16`), `rawBufferLoad.f32` -> `.i32` retyping when
 /// all extracted lanes are integer-bitcast, `Select` boolean/negated-condition
 /// canonicalization, and single-use `lshr + and` -> `Ubfe` fusion.
-pub const BITCAST_CARRIERS: u32 = 131072;
+pub const BITCAST_CARRIERS: u64 = 131072;
 /// Exact min-cut bitcast-carrier (`Phi` + `Select` + `WaveReadLane*`) retyping,
 /// cost-based `rawBufferLoad.f32` -> `.i32` retyping, and float bit-pattern
 /// folding (`isnan`/`ord`/`FAbs`/`|x|==0`).
-pub const MINCUT_RETYPE: u32 = 262144;
+pub const MINCUT_RETYPE: u64 = 262144;
 /// Deep guarded-demand (`i1` select/or/xor + `Phi` branch edges), native DXIL
 /// fusion (`FMad`/`IMad`/`IMin`/`IMax`/`UMin`/`UMax`/`Ubfe`/`Ibfe`/`Bfi`),
 /// shared-condition nested-select merging, exact `fneg`/`icmp(select)` folds,
 /// pure `waveGetLaneIndex`, and `-0.0` sink refinements.
-pub const GUARDED_FUSE: u32 = 524288;
+pub const GUARDED_FUSE: u64 = 524288;
 /// Hot Mesh + Pixel shader optimizations: `quadReadLaneAt`/`quadOp` min-cut
 /// bitcast-carrier retyping, constant-index `createHandleFromHeap` & pure float
 /// DXIL op hoisting, pure `isHelperLane`, `FAbs`-aware & loop-`Phi` fixpoint
 /// `FMax`/`FMin` signed-zero fixup elimination, `fcmp(select)` & integer
 /// `add(add(x,c1),c2)` folding, and `rawBufferLoad.i32` coalescing.
-pub const MS_PS_HOT: u32 = 1_048_576;
+pub const MS_PS_HOT: u64 = 1_048_576;
 /// Hot Compute shader optimizations: `SLOT_MEMORY` page-table `fixed_read` GVN
 /// & `SLOT_SHIFTS`/`SLOT_MEMORY` hoisting, exact `lshr(or/xor/and/add)` &
 /// 64-bit zero-extended shift narrowing, `urem`/`udiv` power-of-two & `UMin`
 /// range folds, `Saturate(FMax/FMin(x, x))` & non-NaN `FMax/FMin(x, x)` folds,
 /// and cold-branch sinking of single-target-only pure instructions.
-pub const CS_HOT: u32 = 2_097_152;
+pub const CS_HOT: u64 = 2_097_152;
 /// Structural Mega-Mesh + Pixel PSO optimizations: 64-bit packed equality
 /// narrowing, zombie waterfall-loop elimination, loop-invariant code motion,
 /// phi-aware CFG simplification & tiny pure-ALU if-conversion, non-speculative
 /// anticipable read-only SRV load hoisting, `select` branch fact learning,
 /// `legacy_mul` constant-factor guard narrowing, and dominator-tree late
-/// sinking.
-pub const MESH_PSO_OPT: u32 = 4_194_304;
+/// sinking (undone where it raises the program's peak register count).
+pub const MESH_PSO_OPT: u64 = 4_194_304;
 /// Mesh + Pixel register pressure: after every other pass, cheap integer
 /// values (adds, shifts, masks, clamps), pixel inputs and thread indices a
 /// dominating block made for uses in later blocks are made again at those
 /// uses when at most one of the leaves they are made of is not already live
 /// there, so no program point holds more values than before
 /// (`msps::remat_cheap_values`).
-pub const MS_PS_REMAT: u32 = 8_388_608;
+pub const MS_PS_REMAT: u64 = 8_388_608;
 /// Mesh + Pixel lane reads of uniform values: `waveReadLaneFirst`,
 /// `waveReadLaneAt`, `quadReadLaneAt` and `quadOp` of a value every lane
 /// (helper lanes included) computes the same (constants, constant buffers,
 /// the group, and reads of views nothing in the draw writes at such places)
 /// are that value ([`Module::eliminate_uniform_wave_reads`] in its graphics
 /// form).
-pub const MS_PS_UNIFORM: u32 = 16_777_216;
+pub const MS_PS_UNIFORM: u64 = 16_777_216;
+/// With [`CS_HOT`]: a dominated `rawBufferLoad` of a place a dominating read
+/// of the same `(handle, base, shift)` stops just short of (at most 16 bytes
+/// from that read's first dword) is answered by widening the dominating
+/// read's mask, where [`CS_HOT`]'s forwarding needs it to cover the place
+/// already ([`Module::forward_overlapping_raw_loads`]).
+pub const WIDEN_LOADS: u64 = 33_554_432;
+/// Mesh output counts: a mesh program declares the vertex and primitive
+/// counts its allocation request asks for (`s_sendmsg` GS_ALLOC_REQ) instead
+/// of its maxima, where every thread of the group computes that request the
+/// same, or else as the threads that send it leave it in groupshared memory
+/// (read after a group barrier); output writes past the counts are skipped
+/// and the prologue culls only the primitives declared (`mesh_counts`). Runs on the module as the
+/// lowering made it, before the other passes.
+pub const MESH_COUNTS: u64 = 67_108_864;
+/// Title memory read field by field (`pages`): with low bits of an address
+/// known zero (an aligned node), the page numbers and carries of its fields'
+/// addresses are those of one address, so their directory lookups and
+/// handles are one value, reads that cannot cross a page skip the crossing
+/// paths, and a page fault noted again under the same condition is noted
+/// once.
+pub const PAGES: u64 = 134_217_728;
+/// Not a pass over the module, and in neither [`MODULE`] nor [`ALL`]: the
+/// lowering reads a table's constant view at offsets its code fixes through
+/// a root constant buffer view (`b<SLOT_TABLE_CBVS + k>`, the view of
+/// [`crate::emit::HostShader::table_cbvs`] entry k) in place of raw loads of
+/// its bytes, so the host's driver can give them as constant operands. Opt-in
+/// (`LARP_OPT_ROOT_CBV=1`, [`crate::emit::shader_opt`]): the host binds the
+/// same bytes the raw loads read.
+pub const ROOT_CBV: u64 = 268_435_456;
+/// Group barriers keep their UAV fence only where it orders a UAV access
+/// before them against one after them ([`Module::narrow_barrier_fences`]):
+/// elsewhere the barrier is the sync with the group-memory fence alone.
+pub const BARRIER_FENCES: u64 = 536_870_912;
+/// [`FINITE_MUL`] facts beyond arithmetic: a depth comparison's result
+/// (`sampleCmp*`, channel 0) is in `[0.0, 1.0]` and never NaN, and
+/// `max(x, +0.0)` with its signed-zero fixup maps NaN, `-0.0` and `+0.0` in
+/// `x` to `+0.0`.
+pub const FINITE_SRC: u64 = 1_073_741_824;
+/// Not a pass over the module: the structurisation (`structure.rs`) writes each lane
+/// condition (a branch's, an instruction's guard, what a mask join brings on an edge) as a
+/// function equal to it wherever the block's path condition holds, which every lane that
+/// gets there has, instead of one that only drops the atoms the path condition decides
+/// (`Bools::within`). A branch on EXEC under a block whose lanes all have EXEC set is then
+/// a branch on the compare alone, with no chain of selects for the path that led there.
+pub const LANE_REACH: u64 = 1 << 32;
+/// A block's selects on one condition, with the pure work only they read (on the side the
+/// condition picks), as a branch only the lanes where the condition holds take, and a join
+/// whose phis stand for the selects ([`Module::guard_regions`], `opt/guard_regions.rs`).
+/// Opt-in, not in [`ALL`]: on with `LARP_OPT_GUARD_REGIONS=1` (`emit::shader_opt`), until a
+/// GPU measurement says whether the branches cost less than the selects did.
+pub const GUARD_REGIONS: u64 = 1 << 33;
+/// Register pressure of every stage, after every other pass: the cheap
+/// values `MS_PS_REMAT` makes again, in compute and vertex programs too,
+/// and with halves widened to floats (`legacyF16ToF32`, so a packed dword
+/// stays live in place of its two floats), integer casts, integers
+/// converted to floats and selects; then, within a block, such values
+/// moved down to their first use where what they are made of is live
+/// there anyway (`live_range`). Values and effects are unchanged.
+pub const LIVE_RANGE: u64 = 1 << 34;
+/// Affine induction variables of natural loops (`opt/scev.rs`): two joins of
+/// one header that make the same recurrence are one, and a compare of an
+/// induction variable with a constant that has one outcome on every pass the
+/// loop's own count lets it make is that outcome (the lowering's iteration
+/// limit of a loop that ends first by its count). Runs in the clean-up's
+/// rounds (the pipeline's `front` step).
+pub const SCEV: u64 = 1 << 31;
+/// Not a pass over the module: a compute program of one 32-thread group
+/// with no group-shared memory and no barrier runs two (or, with
+/// `LARP_OPT_CS_COARSEN=4`, four) console groups side by side per host group
+/// on an NVIDIA host (`lower::cs_coarsen`). Opt-in, not in [`ALL`]:
+/// `LARP_OPT_CS_COARSEN=1`.
+pub const CS_COARSEN: u64 = 1 << 35;
+/// DXC's LLVM optimizer over the written module (`emit::dxc`), opt-in
+/// (`LARP_OPT_DXC_O3=1`, [`crate::emit::shader_opt`]): not a pass of
+/// [`MODULE`]; it runs over the DXIL the clean-up wrote.
+pub const DXC_O3: u64 = 1 << 36;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD
+pub const MODULE: u64 = DEAD
     | FOLD
     | REUSE
     | FACTS
@@ -215,9 +311,23 @@ pub const MODULE: u32 = DEAD
     | CS_HOT
     | MESH_PSO_OPT
     | MS_PS_REMAT
-    | MS_PS_UNIFORM;
-/// Every pass.
-pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
+    | MS_PS_UNIFORM
+    | WIDEN_LOADS
+    | MESH_COUNTS
+    | PAGES
+    | BARRIER_FENCES
+    | FINITE_SRC
+    | LIVE_RANGE
+    | SCEV;
+/// Every pass on by default.
+pub const ALL: u64 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT | LANE_REACH;
+/// The opt-in passes: off by default, each on with its `LARP_OPT_*` switch
+/// (`compiler::registry`), `LARP_SHADER_PASSES` or `LARP_SHADER_OPT`.
+pub const OPT_IN: u64 = ROOT_CBV | GUARD_REGIONS | CS_COARSEN | DXC_O3;
+/// The opt-in passes over the module ([`Module::optimise`] runs them with [`MODULE`]).
+pub const OPT_IN_MODULE: u64 = GUARD_REGIONS;
+/// Every pass `LARP_SHADER_OPT` can name.
+pub const KNOWN: u64 = ALL | OPT_IN;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -684,12 +794,12 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one),
     /// through the pass pipeline (`compiler::manager::STANDARD`).
-    pub(crate) fn optimise(&mut self, passes: u32) {
+    pub(crate) fn optimise(&mut self, passes: u64) {
         super::compiler::PassManager::new(passes).run(self);
     }
 
     /// The pipeline's first step: every pass before the barrier clean-up.
-    pub(super) fn optimise_front(&mut self, passes: u32) {
+    pub(super) fn optimise_front(&mut self, passes: u64) {
         let guarded_fuse = passes & GUARDED_FUSE != 0;
         let ms_ps_hot = passes & MS_PS_HOT != 0;
         let cs_hot = passes & CS_HOT != 0;
@@ -710,6 +820,13 @@ impl Module {
             let cfg = passes & CFG != 0 && passes & FOLD != 0;
             for _ in 0..if cfg { 6 } else { 4 } {
                 let mut changed = self.merge(passes & !WRAP);
+                if passes & PAGES != 0 && passes & FOLD != 0 {
+                    changed |= self.fold_aligned_pages();
+                    changed |= self.drop_repeated_fault_stores();
+                }
+                if passes & SCEV != 0 {
+                    changed |= self.scev_loops();
+                }
                 if mesh_pso_opt {
                     changed |= self.narrow_packed_i64_eq();
                     changed |= self.eliminate_zombie_waterfall_loops();
@@ -800,6 +917,7 @@ impl Module {
                     ms_ps_hot,
                     cs_hot,
                     mesh_pso_opt,
+                    passes & FINITE_SRC != 0,
                 ) {
                     break;
                 }
@@ -841,6 +959,7 @@ impl Module {
                     true,
                     cs_hot,
                     mesh_pso_opt,
+                    passes & FINITE_SRC != 0,
                 )
             {
                 if passes & DEAD != 0 {
@@ -941,7 +1060,7 @@ impl Module {
 
     /// [`MS_PS_REMAT`] and the clean-up after it (`compiler::manager`).
     pub(super) fn remat_and_drop_dead(&mut self) {
-        if self.remat_cheap_values() {
+        if self.remat_cheap_values(false) {
             self.drop_dead_insts();
         }
     }
@@ -949,7 +1068,52 @@ impl Module {
     /// [`MESH_PSO_OPT`]'s last passes (`compiler::manager`).
     pub(super) fn narrow_raw_load_masks_and_sink(&mut self, guarded_fuse: bool, ms_ps_hot: bool) {
         self.narrow_raw_load_masks();
-        self.sink_dominator_tree(guarded_fuse, ms_ps_hot);
+        self.sink_unless_the_peak_rises(guarded_fuse, ms_ps_hot, false);
+    }
+
+    /// `sink_dominator_tree` (with `pressure`, only where a move keeps no
+    /// more values live). A value moved down to its uses can keep the
+    /// values it is made of live in its place, more of them than it was:
+    /// the move is undone where the program's peak rises.
+    fn sink_unless_the_peak_rises(&mut self, guarded_fuse: bool, ms_ps_hot: bool, pressure: bool) {
+        let bodies: Vec<Vec<u32>> = self.blocks.iter().map(|b| b.body.clone()).collect();
+        let peak = self.peak_registers();
+        if self.sink_dominator_tree(guarded_fuse, ms_ps_hot, pressure) && self.peak_registers() > peak {
+            for (b, body) in self.blocks.iter_mut().zip(bodies) {
+                b.body = body;
+            }
+        }
+    }
+
+    /// [`MESH_PSO_OPT`]'s last passes with [`LIVE_RANGE`] on, and the steps
+    /// after them ([`MS_PS_REMAT`], [`GUARD_REGIONS`], [`LIVE_RANGE`]) run
+    /// twice: once sinking as far as the uses go, once sinking only where
+    /// a move keeps no more values live. The run that leaves the lower
+    /// register peak is kept, the far one on a tie (`compiler::manager`).
+    pub(super) fn pressure_tail(&mut self, passes: u64, guarded_fuse: bool, ms_ps_hot: bool) {
+        self.narrow_raw_load_masks();
+        let saved = (self.insts.clone(), self.blocks.clone());
+        self.sink_and_tail(passes, guarded_fuse, ms_ps_hot, false);
+        let far = self.register_peak();
+        let far_module = (
+            std::mem::replace(&mut self.insts, saved.0),
+            std::mem::replace(&mut self.blocks, saved.1),
+        );
+        self.sink_and_tail(passes, guarded_fuse, ms_ps_hot, true);
+        if self.register_peak() >= far {
+            (self.insts, self.blocks) = far_module;
+        }
+    }
+
+    fn sink_and_tail(&mut self, passes: u64, guarded_fuse: bool, ms_ps_hot: bool, pressure: bool) {
+        self.sink_unless_the_peak_rises(guarded_fuse, ms_ps_hot, pressure);
+        if self.is_mesh_or_pixel && passes & MS_PS_REMAT != 0 {
+            self.remat_and_drop_dead();
+        }
+        if passes & GUARD_REGIONS != 0 {
+            self.guard_regions();
+        }
+        self.shorten_live_ranges();
     }
 
     /// Per function: what a call of it does.
@@ -3269,7 +3433,7 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    fn merge(&mut self, passes: u64) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -7186,11 +7350,12 @@ impl Module {
             .enumerate()
             .map(|(i, f)| (f.name.clone(), i as u32))
             .collect();
-        // Instructions that left their block keep a stale number: nothing
-        // reads them again.
+        // Instructions that left their block keep a stale number, which may
+        // lie past the end of an earlier, longer table: nothing reads them
+        // again.
         for inst in &mut self.insts {
             if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
+                && used.get(*f as usize) == Some(&true)
             {
                 *f = new[*f as usize];
             }
@@ -7664,7 +7829,7 @@ impl Module {
     /// same `(handle, base, shift, clamped)` with no intervening aliasing write.
     /// Eliminates redundant narrower loads (e.g. a `mask=3` load at `+20` after a
     /// dominating `mask=15` load at `+16`) and restores downstream GVN.
-    fn forward_overlapping_raw_loads(&mut self, passes: u32) -> bool {
+    fn forward_overlapping_raw_loads(&mut self, passes: u64) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -7912,6 +8077,9 @@ impl Module {
         let mut undo: Vec<Key> = Vec::new();
         // Per forwarded extract user: (extract_inst, dom_inst, use_is_f32, dom_is_f32, dom_lane)
         let mut lane_forwards: Vec<(u32, u32, bool, bool, u32)> = Vec::new();
+        // Dominating reads [`WIDEN_LOADS`] grows: lanes each must read.
+        let widen = passes & WIDEN_LOADS != 0;
+        let mut widened: HashMap<u32, u32> = HashMap::new();
 
         enum Step {
             Enter(usize),
@@ -7957,18 +8125,32 @@ impl Module {
                             && let Some(users) = extract_users.get(&id)
                             && !users.is_empty()
                         {
-                            let find_lane = |target_off: u32, list: &[Entry]| -> Option<(u32, bool, u32)> {
+                            // `(dom_inst, dom_f32, dom_lane, lanes the dominating read
+                            // must grow to, or 0 when it covers the place already)`.
+                            let find_lane = |target_off: u32, list: &[Entry]| -> Option<(u32, bool, u32, u32)> {
                                 let cs_hot = passes & CS_HOT != 0;
+                                let mut grown = None;
                                 for &(dom_inst, dom_f32, dom_off, dom_lanes) in list {
                                     if target_off < dom_off || (target_off - dom_off) % 4 != 0 {
                                         continue;
                                     }
                                     let dom_lane = (target_off - dom_off) / 4;
-                                    if dom_lane >= dom_lanes {
+                                    let covered = dom_lane < dom_lanes;
+                                    if !covered
+                                        && (!widen
+                                            || dom_lane >= 4
+                                            || grown.is_some()
+                                            || bad_use[dom_inst as usize])
+                                    {
                                         continue;
                                     }
+                                    let need = if covered { 0 } else { dom_lane + 1 };
                                     if dom_off == info.offset {
-                                        return Some((dom_inst, dom_f32, dom_lane));
+                                        if covered {
+                                            return Some((dom_inst, dom_f32, dom_lane, 0));
+                                        }
+                                        grown = Some((dom_inst, dom_f32, dom_lane, need));
+                                        continue;
                                     }
                                     let bmax = info.base.map_or(0u64, |bv| {
                                         u64::from(self.max_u32_bound_with(bv, 4, cs_hot))
@@ -7976,8 +8158,18 @@ impl Module {
                                     let smax = info.shift.map_or(0u64, |sv| {
                                         u64::from(self.max_u32_bound_with(sv, 4, cs_hot))
                                     });
+                                    // Clamped, a place whose sum passes `0x7fff_ffc0` is read
+                                    // at `0x7fff_ffc0`, past every host view (`shader.rs`,
+                                    // `Shader::op`): zeros, as the dominating read's lane
+                                    // there is (at most 12 bytes further, below 2^31). So
+                                    // under [`WIDEN_LOADS`] only the sum must not wrap
+                                    // (base, offset and shift), nor the clamp's limit.
                                     let non_wrap = if info.clamped {
                                         bmax + u64::from(target_off) + smax <= 0x7fff_ffc0
+                                            || (widen
+                                                && smax <= 0x7fff_ffc0
+                                                && bmax + u64::from(target_off) + 3 + smax
+                                                    <= u64::from(u32::MAX))
                                     } else if info.shift.is_some() {
                                         bmax + u64::from(target_off) + 3 + smax
                                             <= u64::from(u32::MAX)
@@ -7997,13 +8189,17 @@ impl Module {
                                         }
                                     };
                                     if non_wrap {
-                                        return Some((dom_inst, dom_f32, dom_lane));
+                                        if covered {
+                                            return Some((dom_inst, dom_f32, dom_lane, 0));
+                                        }
+                                        grown = Some((dom_inst, dom_f32, dom_lane, need));
                                     }
                                 }
-                                None
+                                grown
                             };
 
                             let mut resolved = Vec::with_capacity(users.len());
+                            let mut grows: Vec<(u32, u32)> = Vec::new();
                             let mut ok = true;
                             for &(u, lane) in users {
                                 let Some(target_off) = info.offset.checked_add(4 * lane) else {
@@ -8016,17 +8212,22 @@ impl Module {
                                 {
                                     hit = find_lane(target_off, list);
                                 }
-                                if hit.is_none()
+                                if hit.is_none_or(|h| h.3 != 0)
                                     && passes & LOADS != 0
                                     && let Some(list) = blk_map.get(&key)
+                                    && let Some(h) = find_lane(target_off, list)
+                                    && (hit.is_none() || h.3 == 0)
                                 {
-                                    hit = find_lane(target_off, list);
+                                    hit = Some(h);
                                 }
-                                if let Some((dom_inst, dom_f32, dom_lane)) = hit
+                                if let Some((dom_inst, dom_f32, dom_lane, need)) = hit
                                     && (dom_f32 == info.is_f32
                                         || (f32_ty.is_some() && i32_ty.is_some()))
                                 {
                                     resolved.push((u, dom_inst, info.is_f32, dom_f32, dom_lane));
+                                    if need != 0 {
+                                        grows.push((dom_inst, need));
+                                    }
                                 } else {
                                     ok = false;
                                     break;
@@ -8034,6 +8235,18 @@ impl Module {
                             }
                             if ok {
                                 all_lanes_hit = Some(resolved);
+                                for (dom_inst, need) in grows {
+                                    for list in [dom_map.get_mut(&key), blk_map.get_mut(&key)]
+                                        .into_iter()
+                                        .flatten()
+                                    {
+                                        for e in list.iter_mut().filter(|e| e.0 == dom_inst) {
+                                            e.3 = e.3.max(need);
+                                            let lanes = widened.entry(dom_inst).or_insert(0);
+                                            *lanes = (*lanes).max(e.3);
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -8060,6 +8273,13 @@ impl Module {
 
         if lane_forwards.is_empty() {
             return false;
+        }
+
+        for (dom_inst, lanes) in widened {
+            let mask = self.i8(((1u32 << lanes) - 1) as u8);
+            if let Op::Call(_, ref mut args) = self.insts[dom_inst as usize].op {
+                args[4] = mask;
+            }
         }
 
         let mut insert_before: HashMap<u32, u32> = HashMap::new();
@@ -8436,6 +8656,7 @@ impl Module {
         ms_ps_hot: bool,
         cs_hot: bool,
         mesh_pso_opt: bool,
+        finite_src: bool,
     ) -> bool {
         if self.blocks.is_empty() {
             return false;
@@ -9076,6 +9297,23 @@ impl Module {
                 let ty = self.insts[i as usize].ty;
                 if is_float_ty(self, ty) {
                     let bnd = match &self.insts[i as usize].op {
+                        // A depth comparison's result: each texel compares to 0.0 or
+                        // 1.0 and filtering weighs them, so `[0.0, 1.0]` and never NaN
+                        // (whatever the texels, the reference or the view hold). Only
+                        // the first channel is the comparison's.
+                        Op::Extract(agg, 0)
+                            if finite_src
+                                && let V::Inst(ci) = *agg
+                                && let Op::Call(cf, _) = self.insts[ci as usize].op
+                                && self.funcs[cf as usize].name.starts_with("dx.op.sampleCmp") =>
+                        {
+                            FBound {
+                                lo: 0.0,
+                                hi: 1.0,
+                                no_nan: true,
+                                no_neg_zero: false,
+                            }
+                        }
                         Op::Cast(Cast::Bitcast, x) if ms_ps_hot => {
                             if self.int_bits(self.type_of(*x)) == Some(32)
                                 && (self.known_zeros(*x, 32, 4) & 0x8000_0000) != 0
@@ -9650,8 +9888,64 @@ impl Module {
             }
             false
         };
+        // With `finite_src`, `max(x, +0.0)` with its signed-zero fixup,
+        // `select(x == 0.0, +0.0, FMax(x, +0.0))`, is `+0.0` for `x` NaN (`FMax`
+        // gives the other operand), `-0.0` and `+0.0` alike. The comparison and
+        // the `FMax` of such a pair, when that select is all that reads them,
+        // map NaN, `-0.0` and `+0.0` in `x` identically.
+        let mut zero_clamp_only = vec![false; if finite_src { n_insts } else { 0 }];
+        if finite_src {
+            let fmax_pos_zero_of = |m: &Self, v: V| -> Option<V> {
+                let V::Inst(fi) = v else { return None };
+                let Op::Call(f, ref args) = m.insts[fi as usize].op else { return None };
+                if args.len() != 3
+                    || m.funcs[f as usize].name != "dx.op.binary.f32"
+                    || m.int_k(args[0]) != Some((32, 35))
+                {
+                    return None;
+                }
+                if m.float_bits_k(args[2]) == Some(0) {
+                    Some(args[1])
+                } else if m.float_bits_k(args[1]) == Some(0) {
+                    Some(args[2])
+                } else {
+                    None
+                }
+            };
+            let mut uses = vec![0u32; n_insts];
+            let mut clamp_uses = vec![0u32; n_insts];
+            for b in 0..self.blocks.len() {
+                for &j in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                    for_each_operand(&self.insts[j as usize].op, |v| {
+                        if let V::Inst(x) = v {
+                            uses[x as usize] += 1;
+                        }
+                    });
+                    if let Op::Select(c, t, f) = self.insts[j as usize].op
+                        && self.float_bits_k(t) == Some(0)
+                        && let Some(x) = fmax_pos_zero_of(self, f)
+                        && oeq_zero_of(self, c) == Some(x)
+                        && let (V::Inst(ci), V::Inst(fi)) = (c, f)
+                        && c != f
+                    {
+                        clamp_uses[ci as usize] += 1;
+                        clamp_uses[fi as usize] += 1;
+                    }
+                }
+                if let Some(Term::CondBr(V::Inst(x), _, _)) = self.blocks[b].term {
+                    uses[x as usize] += 1;
+                }
+            }
+            for x in 0..n_insts {
+                zero_clamp_only[x] = clamp_uses[x] > 0 && clamp_uses[x] == uses[x];
+            }
+        }
+        let zero_clamp_only = &zero_clamp_only;
         let use_is_nz_insensitive = |m: &Self, target: u32, user: u32, nz: &[bool], users_map: &[Vec<u32>]| -> (bool, bool) {
             let op = &m.insts[user as usize].op;
+            if finite_src && zero_clamp_only[user as usize] {
+                return (true, true);
+            }
             match op {
                 Op::Phi(_) => (false, bit_alg && nz[user as usize]),
                 // Float comparisons treat -0.0 and +0.0 identically.
@@ -9861,10 +10155,9 @@ impl Module {
             }
         };
 
-        let empty_nz: &[bool] = &[];
         let empty_users: &[Vec<u32>] = &[];
         let init_nz = vec![false; n_insts];
-        let base_nz = if bit_alg { &init_nz[..] } else { empty_nz };
+        let base_nz = &init_nz[..];
 
         for b in 0..self.blocks.len() {
             for &p in &self.blocks[b].phis {
@@ -10600,6 +10893,177 @@ impl Module {
             self.blocks[b].body = out;
         }
         changed
+    }
+
+    /// [`BARRIER_FENCES`]: drops the UAV fence (`UAVFenceGlobal`, bit 2) of a
+    /// group barrier that orders no pair of UAV accesses, keeping its sync and
+    /// its group-memory fence. The lowering gives every `s_barrier` of a
+    /// program that writes a view the UAV fence (`AllMemoryBarrierWithGroupSync`),
+    /// which waits for the thread's outstanding view stores to reach the
+    /// device; most such barriers only order group memory.
+    ///
+    /// A UAV access is a store, an atomic or any call with an effect (but the
+    /// barrier itself and mesh outputs), or a read whose handle is not a
+    /// read-only view ([`Self::is_readonly_srv`]); group memory and constant
+    /// tables are not. With `K` the barriers that have the fence:
+    /// 1. A barrier is entry-dirty when some path from the entry reaches it
+    ///    through a UAV access with no other barrier of `K` after the access.
+    /// 2. Of the entry-dirty barriers (`K'`), one is exit-dirty when some path
+    ///    from it reaches a UAV access with no barrier of `K'` before it.
+    /// 3. The fence stays only on barriers both entry- and exit-dirty (`K''`).
+    ///
+    /// Every path from a UAV access `a` to a UAV access `b` that crossed a
+    /// barrier of `K` still crosses one of `K''`: the first barrier of `K`
+    /// after `a` is entry-dirty, so in `K'`, and the last of `K'` before `b`
+    /// is exit-dirty. Barriers run uniformly over the group, so the pairs
+    /// split between two threads at one barrier are such paths too.
+    pub(super) fn narrow_barrier_fences(&mut self) -> bool {
+        const SYNC: u32 = 1;
+        const UAV_GLOBAL: u32 = 2;
+        const UAV_GROUP: u32 = 4;
+        const TGSM: u32 = 8;
+        let Some(bar_fn) = self.funcs.iter().position(|f| f.name == "dx.op.barrier") else {
+            return false;
+        };
+        let n = self.blocks.len();
+        if n == 0 {
+            return false;
+        }
+        let effects = self.effects();
+        let not_view = |name: &str| {
+            matches!(
+                name,
+                "dx.op.storeVertexOutput.f32"
+                    | "dx.op.storeVertexOutput.i32"
+                    | "dx.op.storeVertexOutput.f16"
+                    | "dx.op.storeVertexOutput.i16"
+                    | "dx.op.storePrimitiveOutput.f32"
+                    | "dx.op.storePrimitiveOutput.i32"
+                    | "dx.op.storePrimitiveOutput.f16"
+                    | "dx.op.storePrimitiveOutput.i16"
+                    | "dx.op.emitIndices"
+                    | "dx.op.setMeshOutputCounts"
+            )
+        };
+        // Per block, in order: `Some(i)` for a barrier with the UAV fence (an
+        // index into `bars`), `None` for a UAV access.
+        let mut bars: Vec<(usize, usize, u32)> = Vec::new();
+        let reached = self.reached();
+        let mut events: Vec<Vec<Option<usize>>> = vec![Vec::new(); n];
+        for b in 0..n {
+            if !reached[b] {
+                continue;
+            }
+            for (pos, &id) in self.blocks[b].body.iter().enumerate() {
+                let Op::Call(f, ref args) = self.insts[id as usize].op else {
+                    continue;
+                };
+                if f as usize == bar_fn {
+                    let mode = args.get(1).and_then(|&a| self.int_k(a)).map(|(_, k)| k as u32);
+                    match mode {
+                        Some(mode) if mode & UAV_GLOBAL != 0 && mode & SYNC != 0 => {
+                            events[b].push(Some(bars.len()));
+                            bars.push((b, pos, mode));
+                        }
+                        Some(_) => {}
+                        None => events[b].push(None),
+                    }
+                    continue;
+                }
+                let view = match effects[f as usize] {
+                    Effect::Pure | Effect::Lanes => false,
+                    Effect::Reads => !args.get(1).is_some_and(|&h| self.is_readonly_srv(h)),
+                    Effect::Writes => !not_view(self.funcs[f as usize].name.as_str()),
+                };
+                if view {
+                    events[b].push(None);
+                }
+            }
+        }
+        if bars.is_empty() {
+            return false;
+        }
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in 0..n {
+            if reached[b] {
+                for &s in successors(self.blocks[b].term).iter() {
+                    preds[s].push(b);
+                }
+            }
+        }
+
+        // 1. Forward: whether a UAV access lies behind, since the last barrier of `K`.
+        let mut entry_dirty = vec![false; bars.len()];
+        let mut out = vec![false; n];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in 0..n {
+                if !reached[b] {
+                    continue;
+                }
+                let mut dirty = preds[b].iter().any(|&p| out[p]);
+                for e in &events[b] {
+                    match *e {
+                        None => dirty = true,
+                        Some(k) => {
+                            entry_dirty[k] |= dirty;
+                            dirty = false;
+                        }
+                    }
+                }
+                if dirty && !out[b] {
+                    out[b] = true;
+                    changed = true;
+                }
+            }
+        }
+
+        // 2. Backward over `K'`: whether a UAV access lies ahead, before the next barrier of `K'`.
+        let mut exit_dirty = vec![false; bars.len()];
+        let mut ins = vec![false; n];
+        changed = true;
+        while changed {
+            changed = false;
+            for b in (0..n).rev() {
+                if !reached[b] {
+                    continue;
+                }
+                let mut dirty = successors(self.blocks[b].term).iter().any(|&s| ins[s]);
+                for e in events[b].iter().rev() {
+                    match *e {
+                        None => dirty = true,
+                        Some(k) if entry_dirty[k] => {
+                            exit_dirty[k] |= dirty;
+                            dirty = false;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if dirty && !ins[b] {
+                    ins[b] = true;
+                    changed = true;
+                }
+            }
+        }
+
+        // 3. The fence goes where it orders nothing; the sync and the group-memory fence stay
+        // (a barrier that syncs needs a fence to be valid). Barriers without the sync (fences
+        // alone) are left as they are and order nothing here.
+        let mut any = false;
+        for (k, &(b, pos, mode)) in bars.iter().enumerate() {
+            if entry_dirty[k] && exit_dirty[k] {
+                continue;
+            }
+            let narrowed = (mode & !(UAV_GLOBAL | UAV_GROUP)) | TGSM;
+            let id = self.blocks[b].body[pos];
+            let new_mode = self.i32(narrowed);
+            if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                args[1] = new_mode;
+                any = true;
+            }
+        }
+        any
     }
 
     /// [`CS_HOT`]: sinks pure, non-trapping instructions (including `urem`/`udiv`
@@ -11900,6 +12364,39 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn pass_bits_are_single_distinct_bits() {
+        let passes = [
+            DEAD, FOLD, REUSE, FACTS, LOADS, FIRST, FIXED, COALESCE, WRAP, FINITE_MUL, HOIST, CFG,
+            WAVE_BARRIERS, F16_HW_NEAREST, BIT_ALG, NATIVE_BFE, NATIVE_16BIT, BITCAST_CARRIERS,
+            MINCUT_RETYPE, GUARDED_FUSE, MS_PS_HOT, CS_HOT, MESH_PSO_OPT, MS_PS_REMAT, MS_PS_UNIFORM,
+            WIDEN_LOADS, MESH_COUNTS, PAGES, BARRIER_FENCES, FINITE_SRC, SCEV, LANE_REACH, LIVE_RANGE,
+        ];
+        let opt_in = [ROOT_CBV, GUARD_REGIONS, CS_COARSEN, DXC_O3];
+        let mut seen = 0u64;
+        for bit in passes.into_iter().chain(opt_in) {
+            assert_eq!(bit.count_ones(), 1, "{bit:#x} is not one bit");
+            assert_eq!(seen & bit, 0, "{bit:#x} is taken twice");
+            seen |= bit;
+        }
+        assert_eq!(seen, KNOWN);
+        assert_eq!(opt_in.iter().fold(0, |a, b| a | b), OPT_IN);
+        assert_eq!(ALL & OPT_IN, 0);
+        assert_eq!((CS_HOT, MESH_PSO_OPT), (1 << 21, 1 << 22));
+        assert_eq!(
+            (WIDEN_LOADS, MESH_COUNTS, PAGES, ROOT_CBV, BARRIER_FENCES, FINITE_SRC),
+            (1 << 25, 1 << 26, 1 << 27, 1 << 28, 1 << 29, 1 << 30)
+        );
+        assert_eq!(
+            (SCEV, LANE_REACH, GUARD_REGIONS, LIVE_RANGE, CS_COARSEN, DXC_O3),
+            (1 << 31, 1 << 32, 1 << 33, 1 << 34, 1 << 35, 1 << 36)
+        );
+        // stage2-v21.1's and stage2-v21.2-shaders' default sets, as numbers.
+        assert_eq!(ALL & ((1 << 25) - 1), 0x01FF_FFFF);
+        assert_eq!(ALL & ((1 << 31) - 1), 0x6FFF_FFFF);
+        assert_eq!(ALL, 0x5_EFFF_FFFF);
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum RefKey {
         Bin(u8, V, V),
@@ -12614,6 +13111,196 @@ mod finite_mul_tests {
         // `subnorm` is finite so `u1 == 0` guard can drop, but `subnorm` is
         // subnormal (< f32::MIN_POSITIVE) so `oeq(subnorm, 0)` MUST stay.
         assert_eq!(count_selects(&m), 1);
+    }
+
+    /// Channel `ch` of a `sampleCmpLevelZero` (opcode 65) of a view made up
+    /// by `tag`.
+    fn emit_sample_cmp(m: &mut Module, b: usize, f32t: Ty, i32t: Ty, tag: u32, ch: u32) -> V {
+        let ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let ft = m.func_ty(ret, vec![i32t, i32t, f32t, f32t, f32t]);
+        let fid = m.function("dx.op.sampleCmpLevelZero.f32", ft, Some(Attr::ReadOnly), false);
+        let op = m.i32(65);
+        let view = m.i32(tag);
+        let u = emit_unknown_f32(m, b, f32t, "coord");
+        let r = emit_unknown_f32(m, b, f32t, "reference");
+        let call = m.call(b, fid, vec![op, view, u, u, r]);
+        m.extract(b, call, ch)
+    }
+
+    /// One of ±0.0, 1.0, -2.0, ±Inf, NaN and the least denormal, picked by a
+    /// made-up read `name`: to the analysis as unknown as any read.
+    fn emit_special_f32(m: &mut Module, b: usize, i32t: Ty, name: &str) -> V {
+        const SPECIAL: [u32; 8] = [
+            0x0000_0000,
+            0x8000_0000,
+            0x3F80_0000,
+            0xC000_0000,
+            0x7F80_0000,
+            0xFF80_0000,
+            0x7FC0_0000,
+            0x0000_0001,
+        ];
+        let ft = m.func_ty(i32t, vec![]);
+        let fid = m.function(name, ft, Some(Attr::ReadOnly), false);
+        let r = m.call(b, fid, vec![]);
+        let seven = m.i32(7);
+        let k = m.bin(b, Bin::And, r, seven);
+        let mut v = m.f32(SPECIAL[0]);
+        for (j, &bits) in SPECIAL.iter().enumerate().skip(1) {
+            let kj = m.i32(j as u32);
+            let c = m.cmp(b, pred::EQ, k, kj);
+            let x = m.f32(bits);
+            v = m.select(b, c, x, v);
+        }
+        v
+    }
+
+    fn emit_fmax(m: &mut Module, b: usize, f32t: Ty, i32t: Ty, x: V, y: V) -> V {
+        let ft = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let fid = m.function("dx.op.binary.f32", ft, Some(Attr::ReadNone), false);
+        let op = m.i32(35);
+        m.call(b, fid, vec![op, x, y])
+    }
+
+    fn count_ors(m: &Module) -> usize {
+        m.blocks
+            .iter()
+            .flat_map(|blk| &blk.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Or, ..)))
+            .count()
+    }
+
+    /// `legacy(x, y)` read only by `max(·, +0.0)` with `lower.rs`'s signed-zero
+    /// fixup (`select(v == 0, +0.0, FMax(v, +0.0))`); `escape` also hands the
+    /// `FMax` to a sink.
+    fn max_zero_idiom(escape: bool, k_bits: u32) -> Module {
+        let (mut m, b, f32t, i32t) = mk_module();
+        let u0 = emit_special_f32(&mut m, b, i32t, "u0");
+        let u1 = emit_special_f32(&mut m, b, i32t, "u1");
+        let x = emit_legacy_mul(&mut m, b, u0, u1);
+        let k = m.f32(k_bits);
+        let zero = m.f32(0);
+        let mx = emit_fmax(&mut m, b, f32t, i32t, x, k);
+        let z = m.cmp(b, pred::OEQ, x, zero);
+        let r = m.select(b, z, zero, mx);
+        emit_sink(&mut m, b, f32t, r);
+        if escape {
+            emit_sink(&mut m, b, f32t, mx);
+        }
+        m
+    }
+
+    /// Runs `m` before and after `passes` over 512 made-up inputs (with
+    /// [`emit_special_f32`] operands every pair of specials comes up) and
+    /// asserts every run has the same effects.
+    fn assert_bit_exact(m: &mut Module, passes: u64) {
+        let before: Vec<_> = (0..512).map(|s| super::super::interp::run(m, s, 10_000)).collect();
+        m.optimise(passes);
+        for (seed, exp) in before.iter().enumerate() {
+            let got = super::super::interp::run(m, seed as u64, 10_000);
+            assert!(got.finished && exp.effects == got.effects, "not bit-exact for seed {seed}");
+        }
+    }
+
+    #[test]
+    fn special_operands_catch_a_dropped_guard() {
+        // The operands `assert_bit_exact` draws do hit `0 * Inf`, `0 * NaN`
+        // and `-0.0`: dropping a needed guard by hand shows up.
+        let (mut m, b, f32t, i32t) = mk_module();
+        let u0 = emit_special_f32(&mut m, b, i32t, "u0");
+        let u1 = emit_special_f32(&mut m, b, i32t, "u1");
+        let x = emit_legacy_mul(&mut m, b, u0, u1);
+        emit_sink(&mut m, b, f32t, x);
+        let runs = |m: &Module| -> Vec<_> {
+            (0..512).map(|s| super::super::interp::run(m, s, 10_000).effects).collect()
+        };
+        let before = runs(&m);
+        let V::Inst(sel) = x else { unreachable!() };
+        let Op::Select(_, _, mul) = m.insts[sel as usize].op else { unreachable!() };
+        let f = m.bool(false);
+        m.insts[sel as usize].op = Op::Select(f, mul, mul);
+        let after = runs(&m);
+        let differ = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+        assert!(differ > 0, "no run tells the plain product from the legacy one");
+    }
+
+    #[test]
+    fn finite_src_drops_guard_for_two_depth_comparisons() {
+        for (passes, guards) in [(DEAD | FOLD | FINITE_MUL, 1), (DEAD | FOLD | FINITE_MUL | FINITE_SRC, 0)] {
+            let (mut m, b, f32t, i32t) = mk_module();
+            let a = emit_sample_cmp(&mut m, b, f32t, i32t, 1, 0);
+            let c = emit_sample_cmp(&mut m, b, f32t, i32t, 2, 0);
+            let prod = emit_legacy_mul(&mut m, b, a, c);
+            let one = m.f32(1.0f32.to_bits());
+            let sum = m.bin(b, Bin::Add, prod, one); // -0.0 + 1.0 == +0.0 + 1.0
+            emit_sink(&mut m, b, f32t, sum);
+            m.optimise(passes);
+            assert_eq!(count_selects(&m), guards, "passes {passes:#x}: two results in [0, 1], never NaN");
+        }
+    }
+
+    #[test]
+    fn finite_src_keeps_guard_for_other_channels_of_a_depth_comparison() {
+        // Only channel 0 is the comparison's: the others are not bounded.
+        let (mut m, b, f32t, i32t) = mk_module();
+        let a = emit_sample_cmp(&mut m, b, f32t, i32t, 1, 1);
+        let c = emit_sample_cmp(&mut m, b, f32t, i32t, 2, 2);
+        let prod = emit_legacy_mul(&mut m, b, a, c);
+        let one = m.f32(1.0f32.to_bits());
+        let sum = m.bin(b, Bin::Add, prod, one);
+        emit_sink(&mut m, b, f32t, sum);
+        m.optimise(DEAD | FOLD | FINITE_MUL | FINITE_SRC);
+        assert_eq!(count_selects(&m), 1);
+        assert_eq!(count_ors(&m), 1, "both channels may be Inf or NaN: the full guard stays");
+    }
+
+    #[test]
+    fn finite_src_keeps_guard_on_a_depth_comparison_times_a_possible_inf() {
+        // `cmp == 0` with `u == Inf` is `+0.0` under the legacy rule and NaN
+        // as a plain product: that side's guard must stay.
+        let (mut m, b, f32t, i32t) = mk_module();
+        let a = emit_sample_cmp(&mut m, b, f32t, i32t, 1, 0);
+        let u = emit_unknown_f32(&mut m, b, f32t, "u");
+        let prod = emit_legacy_mul(&mut m, b, a, u);
+        let one = m.f32(1.0f32.to_bits());
+        let sum = m.bin(b, Bin::Add, prod, one);
+        emit_sink(&mut m, b, f32t, sum);
+        m.optimise(DEAD | FOLD | FINITE_MUL | FINITE_SRC);
+        assert_eq!(count_selects(&m), 1);
+        assert_eq!(count_ors(&m), 0, "narrowed to `cmp == 0` only (the comparison is finite)");
+        let keeps_cmp_check = m.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
+            matches!(m.insts[i as usize].op, Op::Cmp(pred::OEQ, x, _) if x == a)
+        });
+        assert!(keeps_cmp_check, "the guard on the comparison's side must stay");
+    }
+
+    #[test]
+    fn finite_src_drops_guard_read_only_by_max_zero_with_fixup() {
+        let mut m = max_zero_idiom(false, 0);
+        assert_bit_exact(&mut m, DEAD | FOLD | FINITE_MUL | FINITE_SRC);
+        assert_eq!(count_ors(&m), 0, "NaN, -0.0 and +0.0 all give +0.0 through max(x, +0.0) + fixup");
+        let guards = m.blocks.iter().flat_map(|blk| &blk.body).filter(|&&i| {
+            matches!(m.insts[i as usize].op, Op::Select(_, _, V::Inst(f))
+                if matches!(m.insts[f as usize].op, Op::Bin(Bin::Mul, ..)))
+        });
+        assert_eq!(guards.count(), 0, "the product is read as it is");
+
+        let mut m = max_zero_idiom(false, 0);
+        m.optimise(DEAD | FOLD | FINITE_MUL);
+        assert_eq!(count_ors(&m), 1, "without FINITE_SRC the guard stays");
+    }
+
+    #[test]
+    fn finite_src_keeps_guard_when_max_zero_escapes_or_bound_is_neg_zero() {
+        // The FMax itself is read elsewhere: a NaN product would reach it as
+        // `+0.0`, fine, but `-0.0` vs `+0.0` is not; the guard stays.
+        let mut m = max_zero_idiom(true, 0);
+        assert_bit_exact(&mut m, DEAD | FOLD | FINITE_MUL | FINITE_SRC);
+        assert_eq!(count_ors(&m), 1);
+        // `max(x, -0.0)` gives -0.0 for a NaN product where the guard gave +0.0.
+        let mut m = max_zero_idiom(false, 0x8000_0000);
+        assert_bit_exact(&mut m, DEAD | FOLD | FINITE_MUL | FINITE_SRC);
+        assert_eq!(count_ors(&m), 1);
     }
 }
 
@@ -13543,7 +14230,7 @@ mod cfg_tests {
         m.call(b, sink, vec![res]);
         m.terminate(b, Term::Ret);
 
-        assert!(m.simplify_legacy_mul(true, true, false, false, false, false));
+        assert!(m.simplify_legacy_mul(true, true, false, false, false, false, false));
         m.drop_dead_insts();
         let sel_count = m.blocks[0]
             .body
@@ -15024,6 +15711,152 @@ mod cfg_tests {
         m.write();
     }
 
+    /// One module for the [`WIDEN_LOADS`] tests: the entry block reads
+    /// `[base + 0]` (one dword) and branches on bit 0 of the thread index;
+    /// `then` reads `[base + 4]` and `[base + 8..16)`, `else` reads
+    /// `[base + 16]` (outside a 16-byte window of the entry read). Every
+    /// place is clamped as `Shader::op` clamps it (`umin(x, 0x7fff_ffc0)`).
+    /// `near_top`: the base is `(tid >> 1) | 0x7fff_ff00`, so the sums cross
+    /// the clamp for some threads; otherwise it is the thread index itself
+    /// (no bound at all).
+    fn widen_module(near_top: bool) -> (Module, [usize; 3]) {
+        let mut m = Module::default();
+        let voidt = m.void();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let i8p = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let resret_f = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let tid_ty = m.ty(TypeDef::Func(i32t, vec![i32t, i32t]));
+        let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let heap_ty = m.ty(TypeDef::Func(handle_ty, vec![i32t, i32t, i1t, i1t]));
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let ann_ty = m.ty(TypeDef::Func(handle_ty, vec![i32t, handle_ty, props_ty]));
+        let ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let raw_ty = m.ty(TypeDef::Func(resret_f, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]));
+        let raw_load = m.function("dx.op.rawBufferLoad.f32", raw_ty, Some(Attr::ReadOnly), false);
+        let umin_ty = m.ty(TypeDef::Func(i32t, vec![i32t, i32t, i32t]));
+        let umin = m.function("dx.op.binary.i32", umin_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.ty(TypeDef::Func(voidt, vec![f32t, f32t, f32t]));
+        let sink = m.function("dx.op.testSink.f32", sink_ty, None, false);
+        let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+        m.function("main", main_ty, None, true);
+
+        let entry = m.new_block();
+        let then = m.new_block();
+        let other = m.new_block();
+        let exit = m.new_block();
+        let (k0, k1, k4, k8, k11, k16, k40, k93, k139, k216, k218) = (
+            m.i32(0),
+            m.i32(1),
+            m.i32(4),
+            m.i32(8),
+            m.i32(11),
+            m.i32(16),
+            m.i32(40),
+            m.i32(93),
+            m.i32(139),
+            m.i32(216),
+            m.i32(218),
+        );
+        let clamp = m.i32(0x7fff_ffc0);
+        let top = m.i32(0x7fff_ff00);
+        let mask1 = m.i8(1);
+        let mask3 = m.i8(3);
+        let kfalse = m.bool(false);
+        let undef_i32 = m.undef(i32t);
+
+        let t = m.call(entry, tid, vec![k93, k0]);
+        let h_raw = m.call(entry, heap, vec![k218, k0, kfalse, kfalse]);
+        let srv_props = m.aggregate(props_ty, &[k11, k0]);
+        let h = m.call(entry, ann, vec![k216, h_raw, srv_props]);
+        let base = if near_top {
+            let half = m.bin(entry, Bin::LShr, t, k1);
+            m.bin(entry, Bin::Or, half, top)
+        } else {
+            t
+        };
+        let read = |m: &mut Module, b: usize, off: V, mask: V| {
+            let sum = m.bin(b, Bin::Add, base, off);
+            let at = m.call(b, umin, vec![k40, sum, clamp]);
+            m.call(b, raw_load, vec![k139, h, at, undef_i32, mask, k4])
+        };
+        let l0 = read(&mut m, entry, k0, mask1);
+        let e0 = m.extract(entry, l0, 0);
+        let bit = m.bin(entry, Bin::And, t, k1);
+        let c = m.cmp(entry, pred::EQ, bit, k0);
+        m.terminate(entry, Term::CondBr(c, then, other));
+
+        let l4 = read(&mut m, then, k4, mask1);
+        let e4 = m.extract(then, l4, 0);
+        let l8 = read(&mut m, then, k8, mask3);
+        let e12 = m.extract(then, l8, 1);
+        m.call(then, sink, vec![e0, e4, e12]);
+        m.terminate(then, Term::Br(exit));
+
+        let l16 = read(&mut m, other, k16, mask1);
+        let e16 = m.extract(other, l16, 0);
+        m.call(other, sink, vec![e0, e16, e16]);
+        m.terminate(other, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+        (m, [entry, then, other])
+    }
+
+    fn raw_masks(m: &Module, b: usize) -> Vec<u64> {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&id| match &m.insts[id as usize].op {
+                Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32" => {
+                    m.int_k(args[4]).map(|(_, k)| k)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn widen_loads_grows_a_dominating_read_across_blocks_bit_exact() {
+        let passes = DEAD | FOLD | REUSE | LOADS | FIXED | CS_HOT;
+        for widen in [false, true] {
+            let (mut m, [entry, then, other]) = widen_module(true);
+            let before: Vec<_> = (0..64).map(|s| super::super::interp::run(&m, s, 10_000)).collect();
+            m.optimise(passes | if widen { WIDEN_LOADS } else { 0 });
+            if widen {
+                assert_eq!(raw_masks(&m, entry), vec![15], "the entry read grows to cover +4 and +12");
+                assert!(raw_masks(&m, then).is_empty(), "then's reads are the entry read's lanes");
+            } else {
+                assert_eq!(raw_masks(&m, entry), vec![1]);
+                assert_eq!(raw_masks(&m, then).len(), 2);
+            }
+            assert_eq!(raw_masks(&m, other), vec![1], "+16 lies outside the entry read's 16 bytes");
+            for (seed, exp) in before.iter().enumerate() {
+                let got = super::super::interp::run(&m, seed as u64, 10_000);
+                assert!(
+                    got.finished && exp.effects == got.effects,
+                    "widen={widen}: mismatch for seed {seed}"
+                );
+            }
+            m.write();
+        }
+    }
+
+    #[test]
+    fn widen_loads_keeps_reads_whose_sum_may_wrap() {
+        let (mut m, [entry, then, _]) = widen_module(false);
+        let before: Vec<_> = (0..64).map(|s| super::super::interp::run(&m, s, 10_000)).collect();
+        m.optimise(DEAD | FOLD | REUSE | LOADS | FIXED | CS_HOT | WIDEN_LOADS);
+        assert_eq!(raw_masks(&m, entry), vec![1], "an unbounded base may wrap past 2^32 between +0 and +12");
+        assert_eq!(raw_masks(&m, then).len(), 2);
+        for (seed, exp) in before.iter().enumerate() {
+            let got = super::super::interp::run(&m, seed as u64, 10_000);
+            assert!(got.finished && exp.effects == got.effects, "mismatch for seed {seed}");
+        }
+    }
+
     #[test]
     fn cs_hot_eliminate_uniform_wave_reads_respects_loops_and_divergence() {
         let mut m = Module::default();
@@ -15381,6 +16214,166 @@ mod cfg_tests {
         assert_eq!(cb_cnt, 0, "Countbits(a)==0 and Countbits(a)+Countbits(b)!=0 must fold away");
         assert_eq!(bar_cnt, 3, "B1 must be eliminated while B0, B2, and overlapping B3 stay");
         m.write();
+    }
+
+    /// A compute module with a read-only view, a writable one and group memory, for
+    /// [`BARRIER_FENCES`].
+    struct FenceKit {
+        m: Module,
+        bar: V,
+        raw_load: V,
+        raw_store: V,
+        h_srv: V,
+        h_uav: V,
+        lds: V,
+    }
+
+    fn fence_kit() -> (FenceKit, usize) {
+        let mut m = Module::default();
+        let i1t = m.ty(TypeDef::Int(1));
+        let i8t = m.ty(TypeDef::Int(8));
+        let i32t = m.ty(TypeDef::Int(32));
+        let voidt = m.ty(TypeDef::Void);
+        let i8ptr = m.ty(TypeDef::Ptr(i8t, 0));
+        let handle_ty = m.ty(TypeDef::Struct(Some("dx.types.Handle".into()), vec![i8ptr]));
+        let resret_i = m.ty(TypeDef::Struct(
+            Some("dx.types.ResRet.i32".into()),
+            vec![i32t, i32t, i32t, i32t, i32t],
+        ));
+        let props_ty = m.ty(TypeDef::Struct(
+            Some("dx.types.ResourceProperties".into()),
+            vec![i32t, i32t],
+        ));
+        let arr_ty = m.ty(TypeDef::Array(64, i32t));
+        let lds = m.global("lds", arr_ty, 3);
+        let heap_ty = m.ty(TypeDef::Func(handle_ty, vec![i32t, i32t, i1t, i1t]));
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let ann_ty = m.ty(TypeDef::Func(handle_ty, vec![i32t, handle_ty, props_ty]));
+        let ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let raw_ty = m.ty(TypeDef::Func(resret_i, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]));
+        let raw_load = m.function("dx.op.rawBufferLoad.i32", raw_ty, Some(Attr::ReadOnly), false);
+        let store_ty = m.ty(TypeDef::Func(
+            voidt,
+            vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t],
+        ));
+        let raw_store = m.function("dx.op.rawBufferStore.i32", store_ty, Some(Attr::NoUnwind), false);
+        let bar_ty = m.ty(TypeDef::Func(voidt, vec![i32t, i32t]));
+        let bar = m.function("dx.op.barrier", bar_ty, Some(Attr::NoDuplicate), false);
+        let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+        m.function("main", main_ty, None, true);
+        let entry = m.new_block();
+        let (k0, k1, k11, k216, k218) = (m.i32(0), m.i32(1), m.i32(11), m.i32(216), m.i32(218));
+        let k_uav = m.i32(11 | 0x1000);
+        let no = m.bool(false);
+        let h0 = m.call(entry, heap, vec![k218, k0, no, no]);
+        let h1 = m.call(entry, heap, vec![k218, k1, no, no]);
+        let srv_props = m.aggregate(props_ty, &[k11, k0]);
+        let uav_props = m.aggregate(props_ty, &[k_uav, k0]);
+        let h_srv = m.call(entry, ann, vec![k216, h0, srv_props]);
+        let h_uav = m.call(entry, ann, vec![k216, h1, uav_props]);
+        (FenceKit { m, bar, raw_load, raw_store, h_srv, h_uav, lds }, entry)
+    }
+
+    impl FenceKit {
+        fn barrier(&mut self, b: usize, mode: u32) {
+            let (k80, mode) = (self.m.i32(80), self.m.i32(mode));
+            self.m.call(b, self.bar, vec![k80, mode]);
+        }
+        fn load(&mut self, b: usize, h: V, at: u32) -> V {
+            let i32t = self.m.int(32);
+            let (k139, at, k4) = (self.m.i32(139), self.m.i32(at), self.m.i32(4));
+            let (undef, mask) = (self.m.undef(i32t), self.m.i8(1));
+            let r = self.m.call(b, self.raw_load, vec![k139, h, at, undef, mask, k4]);
+            self.m.extract(b, r, 0)
+        }
+        fn store(&mut self, b: usize, at: u32, v: V) {
+            let i32t = self.m.int(32);
+            let (k140, at, k4) = (self.m.i32(140), self.m.i32(at), self.m.i32(4));
+            let (undef, mask) = (self.m.undef(i32t), self.m.i8(1));
+            let h = self.h_uav;
+            let args = vec![k140, h, at, undef, v, undef, undef, undef, mask, k4];
+            self.m.call(b, self.raw_store, args);
+        }
+        fn lds_at(&mut self, b: usize, at: u32) -> V {
+            let at = self.m.i32(at);
+            self.m.element(b, self.lds, at)
+        }
+        fn modes(&self) -> Vec<i64> {
+            let reached = self.m.reached();
+            let mut out = Vec::new();
+            for (b, blk) in self.m.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for &id in &blk.body {
+                    if let Op::Call(f, ref args) = self.m.insts[id as usize].op
+                        && V::Func(f) == self.bar
+                    {
+                        out.push(self.m.int_value(args[1]).unwrap());
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn barrier_fences_drop_the_uav_fence_where_it_orders_no_uav_pair() {
+        let build = |passes: u64| {
+            let (mut k, e) = fence_kit();
+            let (h_srv, h_uav) = (k.h_srv, k.h_uav);
+            // B0: only a read-only view and group memory behind it: no UAV fence.
+            let x = k.load(e, h_srv, 0);
+            let p0 = k.lds_at(e, 0);
+            k.m.store(e, p0, x);
+            k.barrier(e, 11);
+            // B1: a view store behind, a view read ahead: kept.
+            let y = k.m.load(e, p0);
+            k.store(e, 0, y);
+            k.barrier(e, 11);
+            // B2: a view read behind, only group memory ahead: no UAV fence.
+            let z = k.load(e, h_uav, 4);
+            k.barrier(e, 11);
+            let p1 = k.lds_at(e, 1);
+            k.m.store(e, p1, z);
+            // B3: the sync and the UAV fence alone: it keeps a (group-memory) fence to stay valid.
+            k.barrier(e, 3);
+            k.m.terminate(e, Term::Ret);
+            k.m.optimise(passes);
+            k.m.write();
+            k.modes()
+        };
+        assert_eq!(build(BARRIER_FENCES), [9, 11, 9, 9]);
+        assert_eq!(build(MODULE & !BARRIER_FENCES), [11, 11, 11, 3], "without the pass the fences stay");
+    }
+
+    #[test]
+    fn barrier_fences_keep_the_fence_a_loop_back_edge_needs() {
+        let (mut k, e) = fence_kit();
+        let hdr = k.m.new_block();
+        let exit = k.m.new_block();
+        let i32t = k.m.int(32);
+        k.m.terminate(e, Term::Br(hdr));
+        // hdr: barrier, a group-memory read, then a view store: the store comes round to the
+        // barrier on the back edge and the next round's store follows it.
+        let iv = k.m.phi(hdr, i32t);
+        k.barrier(hdr, 11);
+        let p0 = k.lds_at(hdr, 0);
+        let v = k.m.load(hdr, p0);
+        k.store(hdr, 0, v);
+        let one = k.m.i32(1);
+        let next = k.m.bin(hdr, Bin::Add, iv, one);
+        let four = k.m.i32(4);
+        let cont = k.m.cmp(hdr, pred::IULT, next, four);
+        let zero = k.m.i32(0);
+        k.m.set_phi(iv, vec![(zero, e), (next, hdr)]);
+        k.m.terminate(hdr, Term::CondBr(cont, hdr, exit));
+        // exit: a barrier with only stores behind it and nothing ahead.
+        k.barrier(exit, 11);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(BARRIER_FENCES);
+        assert_eq!(k.modes(), [11, 9]);
+        k.m.write();
     }
 
     // Upstream #3758 / #3883 tests (larpcity/larp), on the merged passes (here

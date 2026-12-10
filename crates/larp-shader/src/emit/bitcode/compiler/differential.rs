@@ -47,7 +47,7 @@ const NARROW: [u64; 3] = [!0, 0xff, 0x3];
 #[derive(Debug, Clone)]
 pub(crate) struct Verdict {
     /// The switches the spec named.
-    pub passes: u32,
+    pub passes: u64,
     /// The pipeline's steps that ran, and whether each changed the module.
     pub ran: Vec<(&'static str, bool)>,
     /// Interpreter runs compared, and how many reached `ret`.
@@ -65,7 +65,7 @@ impl Verdict {
 }
 
 /// The switches `spec` names (registry names: `"dead"`, `"cs-hot,wave-barriers"`).
-fn switches(spec: &str) -> u32 {
+fn switches(spec: &str) -> u64 {
     let (passes, unknown) = registry::apply(0, spec);
     assert!(
         unknown.is_empty(),

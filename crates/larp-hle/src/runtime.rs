@@ -92,6 +92,9 @@ pub struct Title {
     /// Game saves live beside it ([`Title::saves`]).
     pub storage: PathBuf,
     pub storage_bytes: u64,
+    /// The name the shell shows (`ShellVisuals`' `DefaultDisplayName`;
+    /// empty if it has none or names a localised resource).
+    pub name: String,
 }
 
 impl Title {
@@ -122,6 +125,7 @@ impl Title {
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             storage: PathBuf::new(),
             storage_bytes: storage_mb.unwrap_or(0) << 20,
+            name: display_name(text).unwrap_or_default(),
         }
     }
 
@@ -160,6 +164,18 @@ mod tests {
         // A body that is not hex at all still leaves the id 0.
         let junk = Title::from_manifest("<Game><TitleId>not hex</TitleId></Game>");
         assert_eq!(junk.id, 0);
+    }
+
+    #[test]
+    fn the_display_name_is_read_when_it_is_plain() {
+        let named = Title::from_manifest(
+            "<Game><ShellVisuals Square150x150Logo=\"a.png\" DefaultDisplayName = \"Tom &amp; Jerry\" \
+             PublisherDisplayName=\"P\"/></Game>",
+        );
+        assert_eq!(named.name, "Tom & Jerry");
+        let resource = Title::from_manifest("<Game><ShellVisuals DefaultDisplayName=\"ms-resource:Name\"/></Game>");
+        assert_eq!(resource.name, "");
+        assert_eq!(Title::from_manifest("<Game><TitleId>1</TitleId></Game>").name, "");
     }
 }
 
@@ -209,6 +225,30 @@ fn elements(text: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// `DefaultDisplayName="..."` of the manifest's `<ShellVisuals>`, if it
+/// is a plain name.
+fn display_name(text: &str) -> Option<String> {
+    let at = text.find("<ShellVisuals")?;
+    let tag = &text[at..at + text[at..].find('>')?];
+    let key = "DefaultDisplayName";
+    let mut rest = tag;
+    let value = loop {
+        let k = rest.find(key)?;
+        let after = rest[k + key.len()..].trim_start();
+        rest = &rest[k + key.len()..];
+        if let Some(after) = after.strip_prefix('=') {
+            let after = after.trim_start();
+            let quote = after.chars().next().filter(|q| matches!(q, '"' | '\''))?;
+            let body = &after[1..];
+            break &body[..body.find(quote)?];
+        }
+    };
+    let value = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")]
+        .iter()
+        .fold(value.trim().to_owned(), |v, (entity, c)| v.replace(entity, c));
+    (!value.is_empty() && !value.starts_with("ms-resource:")).then_some(value)
 }
 
 static TITLE: Mutex<Option<Title>> = Mutex::new(None);

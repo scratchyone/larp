@@ -6179,6 +6179,7 @@ mod ready_cache_tests {
             quad_stage: false,
             card_name: OnceLock::new(),
             group_base: None,
+            group_coarse: None,
         })
     }
 

@@ -53,7 +53,9 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
+    // the check below. Bit 4: the record charges no budget. Bits 16 to 23:
+    // with bit 2, the console groups a host group of the program runs
+    // (a coarsened program; 0 or 1: one).
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -153,7 +155,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
             g = uint3(0, 0, 0);
         }
-        cost = g.x * g.y * g.z * 64u;
+        cost = ((has_count & 16u) != 0) ? 0u : g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
@@ -290,6 +292,25 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else {
         if (over) {
             groups = uint3(0, 0, 0);
+        }
+        uint coarse = (has_count >> 16) & 0xFFu;
+        if (split && coarse > 1u) {
+            // A coarsened program: each part's root constant holds the part
+            // (bits 18 up) and the console groups it runs (bits 0 to 17),
+            // and its host groups run `coarse` of them each.
+            uint span = 65535u * coarse;
+            for (uint part = 0; part < SPLIT; part++) {
+                uint before = part * span;
+                uint n = groups.x > before ? min(groups.x - before, span) : 0u;
+                uint at = dst_at + part * 4u;
+                dst_args[at] = (part << 18) | n;
+                dst_args[at + 1u] = (n + coarse - 1u) / coarse;
+                dst_args[at + 2u] = groups.y;
+                dst_args[at + 3u] = groups.z;
+            }
+            dst_args[dst_at + SPLIT * 4u] = (groups.y == 0u || groups.z == 0u)
+                ? 0u : (groups.x + span - 1u) / span;
+            return;
         }
         if (split) {
             // Root constant followed by D3D12_DISPATCH_ARGUMENTS. The count
@@ -502,16 +523,25 @@ pub(crate) fn split_signature(
 /// exceed one D3D12 dispatch at native render sizes. Dropping groups leaves
 /// the affected lighting tiles stale. The GPU writes the nonempty command
 /// count after the records. Returns the scratch buffer and offset.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+///
+/// With `coarse` over 1, the program is coarsened
+/// (`larp_shader::emit::USER_GROUP_COARSE`): each record's root constant
+/// numbers the console groups of its part, its x counts host groups of
+/// `coarse` console groups, and the record charges no budget (as the title's
+/// record executed as made does not).
+pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64), coarse: u32) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
     let (dst, at) = list.indirect_slot(SPLIT_BYTES)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    let how = if coarse > 1 { IN_PARTS | NO_CHARGE | (coarse.min(0xff) << 16) } else { IN_PARTS };
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, how).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
+/// The record charges no budget ([`bound_split`] of a coarsened program).
+const NO_CHARGE: u32 = 16;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
@@ -842,6 +872,12 @@ mod clamp_shader_tests {
     use windows::core::{Interface, PCSTR, s};
 
     use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
+
+    #[test]
+    fn coarse_split_packs_the_word_as_the_program_reads_it() {
+        assert_eq!(larp_shader::emit::GROUP_COARSE_COUNT_BITS, 18);
+        assert!(SOURCE.contains("dst_args[at] = (part << 18) | n;"));
+    }
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -1199,7 +1235,7 @@ mod tests {
                 std::ptr::copy_nonoverlapping(given.as_ptr().cast::<u8>(), mapped, 12);
                 source.Unmap(0, None);
             }
-            let (scratch, offset) = bound_split(&list, (&source, 0)).expect("split clamp");
+            let (scratch, offset) = bound_split(&list, (&source, 0), 1).expect("split clamp");
             if given[0] == PROBE_GROUPS {
                 // SAFETY: the clamp's barrier made the commands and count
                 // visible. The probe root agrees with the execution signature.

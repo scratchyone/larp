@@ -781,19 +781,92 @@ fn index(frame: u64) -> u32 {
 // Reflex through Streamline, for `crate::reflex` (same frame numbers, same
 // marker kinds: SL's PCL markers are NVAPI's).
 
-/// `slReflexSetOptions`: 0 off, 1 low latency, 2 with boost. The SL result.
+/// Reflex's frame limit (`sl::ReflexOptions::frameLimitUs`), in
+/// microseconds between frames shown: 0 none. Given with every
+/// `slReflexSetOptions`, which takes it anew each call.
+static REFLEX_LIMIT_US: AtomicU32 = AtomicU32::new(0);
+
+/// The Reflex mode last given to Streamline (none before the first), under
+/// the lock every `slReflexSetOptions` of ours is made with.
+static REFLEX_GIVEN: Mutex<Option<u32>> = Mutex::new(None);
+
+/// `slReflexSetOptions`: 0 off, 1 low latency, 2 with boost, with the frame
+/// limit [`hold_reflex_limit`] last kept. The SL result.
 pub(crate) fn reflex_set(mode: u32) -> i32 {
+    let mut given = REFLEX_GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    let code = reflex_options(mode, REFLEX_LIMIT_US.load(Relaxed));
+    if code == 0 {
+        *given = Some(mode);
+    }
+    code
+}
+
+fn reflex_options(mode: u32, frame_limit_us: u32) -> i32 {
     let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else { return -1 };
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode,
-        frame_limit_us: 0,
+        frame_limit_us,
         use_markers_to_optimize: false,
         virtual_key: 0,
         id_thread: 0,
     };
     // SAFETY: filled options.
     unsafe { set(&options) }
+}
+
+/// `LARP_FG_REFLEX_LIMIT=1`: Dynamic Multi Frame Generation is given
+/// Reflex's frame limit at its target ([`dynamic_frame_limit_us`]). Off by
+/// default until measured on hardware: the limit counts frames shown, so
+/// where DLSS-G steps up its multiplier on a dip the title renders fewer
+/// frames (an output cap of 60 at 3x renders 20 a second).
+fn reflex_limit_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FG_REFLEX_LIMIT");
+        if on {
+            tracing::info!("Streamline: Reflex's frame limit holds Dynamic Multi Frame Generation at its target (LARP_FG_REFLEX_LIMIT=1)");
+        }
+        on
+    })
+}
+
+/// The frame limit Reflex is given while DLSS-G generates: with Dynamic
+/// Multi Frame Generation on, one frame shown per period of the frame rate
+/// it aims at (`target`, else the display's refresh rate where known), as
+/// Streamline's guide has it ("Dynamic MFG is designed to work with the
+/// Reflex frame rate limiter"; other limiters "may not work"). Reflex's
+/// limit counts the frames shown, generated ones among them, so it is the
+/// output's period, not the title's. 0 (no limit) otherwise: the fixed
+/// count, frame generation off, or no rate known.
+fn dynamic_frame_limit_us(dynamic_on: bool, target: f32, display_hz: u32) -> u32 {
+    if !dynamic_on {
+        return 0;
+    }
+    let fps = if target > 0.0 { target } else { display_hz as f32 };
+    if !fps.is_finite() || fps < 1.0 {
+        return 0;
+    }
+    (1_000_000.0 / f64::from(fps)).round() as u32
+}
+
+/// Keeps Reflex's frame limit at `limit` microseconds: given to Streamline
+/// at once where a Reflex mode was given already, else with the first.
+fn hold_reflex_limit(limit: u32) {
+    if REFLEX_LIMIT_US.load(Relaxed) == limit {
+        return;
+    }
+    let given = REFLEX_GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    if REFLEX_LIMIT_US.swap(limit, Relaxed) == limit {
+        return;
+    }
+    let code = (*given).map(|mode| reflex_options(mode, limit));
+    tracing::info!(
+        frame_limit_us = limit,
+        shown_fps = if limit == 0 { "-".to_owned() } else { format!("{:.1}", 1e6 / f64::from(limit)) },
+        code = code.map_or_else(|| "with the first Reflex mode".to_owned(), |c| c.to_string()),
+        "Streamline: Reflex frame limit for Dynamic Multi Frame Generation (0: none)"
+    );
 }
 
 /// `slReflexSleep` for frame `frame`.
@@ -834,9 +907,6 @@ struct State {
     dynamic_offered: bool,
     /// Whether `enable_user_interface_recomposition` was set on the last options call.
     ui_recomp: bool,
-    /// Presents in a row without both the colour without the interface and
-    /// the interface tagged, while recomposition is on ([`keep_recomposing`]).
-    ui_missing: u32,
     /// Back-buffer size given on the last `slDLSSGSetOptions` call.
     color_size: [u32; 2],
     /// The input copies tagged last: kept until a later present.
@@ -931,6 +1001,11 @@ pub(crate) struct Hudless {
     output: Option<([u32; 2], DXGI_FORMAT, ID3D12Resource)>,
     /// The interface's colour and alpha ([`Hudless::interface`]).
     interface: Option<([u32; 2], ID3D12Resource)>,
+    /// The back buffer's rectangles under the layer's panels, copied for
+    /// the panels' pass to read ([`Hudless::interface`]): the back buffer's
+    /// size and format, resting in NON_PIXEL_SHADER_RESOURCE; made at the
+    /// first present with a panel shown.
+    panels_shown: Option<([u32; 2], DXGI_FORMAT, ID3D12Resource)>,
 }
 
 impl Hudless {
@@ -1009,7 +1084,12 @@ impl Hudless {
     /// from `shown` (the frame as shown, which is the back buffer, in a
     /// layout a shader reads), `bare` (this slot's output of
     /// [`Hudless::record`]) and `under` (what the interface composite left
-    /// of what lies under the interface, `crate::hudless::Taken::under`).
+    /// of what lies under the interface, `crate::hudless::Taken::under`;
+    /// `None`: the frame drew no interface composite, and the interface is
+    /// nothing). `panels`: the back buffer with the layer's own panels on
+    /// it, and where they stand (`crate::overlay::Placed`), put into the
+    /// interface over the title's (`crate::uicolour::merge`); the back
+    /// buffer in the copy-source state, its panels' rectangles copied.
     /// Recorded on `list`; the output rests in NON_PIXEL_SHADER_RESOURCE
     /// after it. None where it is not made.
     pub(crate) fn interface(
@@ -1019,7 +1099,8 @@ impl Hudless {
         size: [u32; 2],
         shown: &ID3D12Resource,
         bare: &ID3D12Resource,
-        under: &ID3D12Resource,
+        under: Option<&ID3D12Resource>,
+        panels: Option<(&ID3D12Resource, &[crate::overlay::Placed])>,
     ) -> Option<ID3D12Resource> {
         if self.interface.as_ref().is_none_or(|(made, _)| *made != size) {
             let mut texture = None;
@@ -1051,7 +1132,7 @@ impl Hudless {
             crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &texture);
             self.interface = Some((size, texture));
         }
-        let (_, output) = self.interface.as_ref()?;
+        let output = &self.interface.as_ref()?.1.clone();
         // SAFETY: an open list; the output rests in NON_PIXEL_SHADER_RESOURCE
         // (as made, or as its previous recording left it).
         unsafe {
@@ -1062,6 +1143,26 @@ impl Hudless {
             )]);
         }
         let recorded = crate::uicolour::record(list, size, shown, bare, under, output);
+        let panels = panels.filter(|_| recorded).and_then(|(back, placed)| {
+            self.panels_shown(host, list, size, back, placed).map(|copy| (copy, placed))
+        });
+        if let Some((back, placed)) = panels {
+            // SAFETY: an open list; the interface's writes before the
+            // panels' pass reads and writes it.
+            unsafe {
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            // SAFETY: borrowed for the call, never released.
+                            pResource: std::mem::transmute_copy(output),
+                        }),
+                    },
+                }]);
+            }
+            crate::uicolour::merge(list, size, &back, bare, output, placed);
+        }
         // SAFETY: as above; back to its resting state either way.
         unsafe {
             list.ResourceBarrier(&[crate::host::transition(
@@ -1071,6 +1172,85 @@ impl Hudless {
             )]);
         }
         recorded.then(|| output.clone())
+    }
+
+    /// The back buffer's rectangles under `placed` (the layer's panels on
+    /// it, `back` in the copy-source state, of `size`) copied into this
+    /// slot's texture of its size and format, which is left in
+    /// NON_PIXEL_SHADER_RESOURCE for the panels' pass and returned. Only
+    /// the panels' rectangles are copied. None where it cannot be made.
+    fn panels_shown(
+        &mut self,
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        size: [u32; 2],
+        back: &ID3D12Resource,
+        placed: &[crate::overlay::Placed],
+    ) -> Option<ID3D12Resource> {
+        // SAFETY: a live texture.
+        let format = unsafe { back.GetDesc() }.Format;
+        if self.panels_shown.as_ref().is_none_or(|(made, f, _)| *made != size || *f != format) {
+            let mut texture = None;
+            // SAFETY: a new texture owned by this completed list slot.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: u64::from(size[0]),
+                        Height: size[1],
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: format,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    None,
+                    &mut texture,
+                )
+            }
+            .inspect_err(|error| once!(warn, %error, "Streamline: could not allocate the copy of the layer's panels"))
+            .ok()?;
+            let texture = texture?;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &texture);
+            self.panels_shown = Some((size, format, texture));
+        }
+        let (_, _, copy) = self.panels_shown.as_ref()?;
+        let location = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let (to, from) = (location(copy), location(back));
+        // SAFETY: an open list; ours goes to a copy's destination and back;
+        // `back` is a copy source of the same size and format; each box is
+        // inside both.
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(
+                copy,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            for p in placed {
+                let right = (p.at.0 + p.size.0).min(size[0]);
+                let bottom = (p.at.1 + p.size.1).min(size[1]);
+                if p.at.0 >= right || p.at.1 >= bottom {
+                    continue;
+                }
+                let area = D3D12_BOX { left: p.at.0, top: p.at.1, front: 0, right, bottom, back: 1 };
+                list.CopyTextureRegion(&to, p.at.0, p.at.1, 0, &from, Some(&area));
+            }
+            list.ResourceBarrier(&[crate::host::transition(
+                copy,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+        }
+        Some(copy.clone())
     }
 }
 
@@ -1203,26 +1383,24 @@ pub(crate) fn before_present(
             state.kept.remove(0);
         }
     }
-    let both = has_hudless && has_ui;
-    state.ui_missing = if both || !state.ui_recomp { 0 } else { state.ui_missing.saturating_add(1) };
-    let recompose = keep_recomposing(both, state.ui_recomp, state.ui_missing);
+    let recompose = keep_recomposing(has_hudless && has_ui, state.ui_recomp);
     switch(functions, state, tagged, wanted, size, recompose);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
 }
 
-/// Presents in a row without the interface tagged after which user
-/// interface recomposition is turned off again: a frame now and then
-/// without it (its copy not paired, a menu) does not set DLSS-G's options
-/// back and forth.
-const UI_RECOMP_GRACE: u32 = 120;
-
 /// Whether DLSS-G recomposes the interface for this present: `both` the
 /// colour without the interface and the interface are tagged; `on` it
-/// recomposes now; `missing` presents in a row without them since.
-fn keep_recomposing(both: bool, on: bool, missing: u32) -> bool {
-    both || (on && missing < UI_RECOMP_GRACE)
+/// recomposes now. Once on, it stays on as long as frame generation does
+/// (until it is switched off, or the swap chain is resized): every change
+/// of it is a `slDLSSGSetOptions` call, and DLSS-G can stall the presents
+/// around one (in play: two calls 327 ms apart with frame generation's mode
+/// and count unchanged, next to a 363 ms and a 773 ms frame). A present
+/// without them tags none (null tags), which DLSS-G takes as that frame
+/// having none, as it did through the runs of such presents before.
+fn keep_recomposing(both: bool, on: bool) -> bool {
+    both || on
 }
 
 fn switch(
@@ -1268,6 +1446,8 @@ fn switch(
     let dynamic = on && state.dynamic_offered && crate::dlssfg::dynamic_asked();
     let target = if dynamic { dynamic_target().to_bits() } else { 0 };
     let ui_recomp = on && ui_recomp;
+    let limit = if reflex_limit_wanted() { dynamic_frame_limit_us(dynamic, f32::from_bits(target), DISPLAY_HZ.load(Relaxed)) } else { 0 };
+    hold_reflex_limit(limit);
     if on && !state.dynamic_offered && crate::dlssfg::dynamic_asked() {
         once!(
             warn,
@@ -1314,6 +1494,8 @@ fn switch(
         dynamic,
         target_fps = if dynamic { format!("{}", f32::from_bits(target)) } else { "-".to_owned() },
         times = if on { generated + 1 } else { 1 },
+        recompose = ui_recomp,
+        back_buffer = ?size,
         code,
         result = abi::result_name(code),
         "Streamline: DLSS Frame Generation switched (times: the fixed count, or the fallback while dynamic)"
@@ -1565,12 +1747,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_dynamic_mode_is_limited_at_the_period_of_its_target() {
+        // A 40 fps title at 3x and 4x: 120 and 160 shown, a rendered frame
+        // every 25 ms, the title's own interval at a cap of 40.
+        assert_eq!(dynamic_frame_limit_us(true, 120.0, 0), 8_333);
+        assert_eq!(dynamic_frame_limit_us(true, 160.0, 0), 6_250);
+        assert_eq!(dynamic_frame_limit_us(true, 160.0, 0) * 4, 25_000);
+        // 60 fps at 2x.
+        assert_eq!(dynamic_frame_limit_us(true, 120.0, 144), 8_333);
+        // No target: the display's refresh rate, where it is known.
+        assert_eq!(dynamic_frame_limit_us(true, 0.0, 144), 6_944);
+        assert_eq!(dynamic_frame_limit_us(true, 0.0, 165), 6_061);
+        assert_eq!(dynamic_frame_limit_us(true, 0.0, 0), 0);
+        // The fixed count, or frame generation off: no limit of ours.
+        assert_eq!(dynamic_frame_limit_us(false, 160.0, 144), 0);
+        assert_eq!(dynamic_frame_limit_us(false, 0.0, 0), 0);
+        assert_eq!(dynamic_frame_limit_us(true, f32::NAN, 0), 0);
+        assert_eq!(dynamic_frame_limit_us(true, -60.0, 0), 0);
+    }
+
+    #[test]
+    fn the_reflex_limit_waits_for_a_mode_and_follows_every_change() {
+        hold_reflex_limit(6_250);
+        assert_eq!(REFLEX_LIMIT_US.load(Relaxed), 6_250);
+        // Without Streamline's functions the call fails, and no mode stands given.
+        assert_eq!(reflex_set(1), -1);
+        assert_eq!(*REFLEX_GIVEN.lock().unwrap(), None);
+        hold_reflex_limit(8_333);
+        assert_eq!(REFLEX_LIMIT_US.load(Relaxed), 8_333);
+        hold_reflex_limit(0);
+        assert_eq!(REFLEX_LIMIT_US.load(Relaxed), 0);
+    }
+
+    #[test]
     fn recomposition_outlasts_a_few_frames_without_the_interface() {
-        assert!(keep_recomposing(true, false, 0));
-        assert!(!keep_recomposing(false, false, 0));
-        assert!(keep_recomposing(false, true, 1));
-        assert!(keep_recomposing(false, true, UI_RECOMP_GRACE - 1));
-        assert!(!keep_recomposing(false, true, UI_RECOMP_GRACE));
+        assert!(keep_recomposing(true, false));
+        assert!(!keep_recomposing(false, false));
+        assert!(keep_recomposing(false, true));
+        assert!(keep_recomposing(true, true));
+    }
+
+    /// Presents as in play: a third of them without the interface tagged,
+    /// spread out, then a long run without it (a cut, a menu over the
+    /// frame), then with it again. Recomposition changes once, when it
+    /// first can: DLSS-G's options are set once, not on every run.
+    #[test]
+    fn recomposition_changes_once_through_runs_of_frames_without_the_interface() {
+        let mut tagged: Vec<bool> = (0..3000).map(|i| (i * 7919) % 100 >= 31).collect();
+        tagged.splice(1000..1000, std::iter::repeat_n(false, 600));
+        tagged.extend(std::iter::repeat_n(true, 50));
+        let mut on = false;
+        let mut changes = 0;
+        for both in tagged {
+            let next = keep_recomposing(both, on);
+            changes += u32::from(next != on);
+            on = next;
+        }
+        assert!(on);
+        assert_eq!(changes, 1);
     }
 
     #[test]

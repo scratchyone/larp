@@ -736,6 +736,21 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// `(root_param, dword_index, console groups per host group)` for
+    /// `USER_GROUP_COARSE` on compute pipelines whose program is coarsened
+    /// (`larp_shader::emit::cs_coarsen`).
+    pub(crate) group_coarse: Option<(u32, u32, u32)>,
+}
+
+/// [`HostPipeline::group_coarse`] of a compute pipeline of `stages`: the
+/// user-data word its program takes its console group numbering from, and how
+/// many console groups a host group runs (the word's `slot`).
+pub(crate) fn group_coarse_of(stages: &[Stage]) -> Option<(u32, u32, u32)> {
+    let stage = stages.first()?;
+    let (param, _) = stage.user_data?;
+    let coarse = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_COARSE);
+    let word = stage.translated().host.user_data.iter().find(|u| u.root == coarse)?;
+    (word.slot > 1).then_some((param, word.index, u32::from(word.slot)))
 }
 
 static HOST_PIPELINES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -913,6 +928,7 @@ fn resolve_old_gen_fallback(
                 half_views: &h.half_views,
                 half_accesses: h.half_accesses,
                 slot_views: &h.slot_views,
+                table_cbvs: &h.table_cbvs,
                 threads: t.threads,
                 stores: t.stores,
                 stores_by_address: t.stores_by_address,
@@ -948,6 +964,7 @@ fn resolve_old_gen_fallback(
                         else if o.half_views != nh.half_views { Some((i, "half_views")) }
                         else if o.half_accesses != nh.half_accesses { Some((i, "half_accesses")) }
                         else if o.slot_views != nh.slot_views { Some((i, "slot_views")) }
+                        else if o.table_cbvs != nh.table_cbvs { Some((i, "table_cbvs")) }
                         else { None }
                     });
                 tracing::info!(
@@ -1270,6 +1287,7 @@ fn try_serve_old_gen_without_new_translation(
             let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
             Some((param, word.index))
         });
+        let group_coarse = group_coarse_of(&bound);
         return OldGenFastResult::Served(BuiltPipeline {
             host: HostPipeline {
                 compute: true,
@@ -1290,6 +1308,7 @@ fn try_serve_old_gen_without_new_translation(
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+                group_coarse,
             },
             used_old_gen: true,
         });
@@ -1392,6 +1411,7 @@ fn try_serve_old_gen_without_new_translation(
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                group_coarse: None,
             },
             used_old_gen: true,
         });
@@ -1540,6 +1560,7 @@ fn try_serve_old_gen_without_new_translation(
             split_signature: std::sync::OnceLock::new(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            group_coarse: None,
             state: String::new(),
         },
         used_old_gen: true,
@@ -1633,6 +1654,7 @@ fn compute_old_abi_hash(
             half_views: &tr.host.half_views,
             half_accesses: tr.host.half_accesses,
             slot_views: &tr.host.slot_views,
+            table_cbvs: &tr.host.table_cbvs,
             threads: tr.threads,
             stores: tr.stores,
             stores_by_address: tr.stores_by_address,
@@ -1946,6 +1968,7 @@ impl HostPipeline {
                 half_views: &tr.host.half_views,
                 half_accesses: tr.host.half_accesses,
                 slot_views: &tr.host.slot_views,
+                table_cbvs: &tr.host.table_cbvs,
                 threads: tr.threads,
                 stores: tr.stores,
                 stores_by_address: tr.stores_by_address,
@@ -2103,6 +2126,7 @@ impl HostPipeline {
                         let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                         Some((param, word.index))
                     });
+                    let group_coarse = group_coarse_of(&bound);
                     return Some(BuiltPipeline {
                         host: HostPipeline {
                             compute: true,
@@ -2123,6 +2147,7 @@ impl HostPipeline {
                             split_signature: std::sync::OnceLock::new(),
                             card_name: std::sync::OnceLock::new(),
                             group_base,
+                            group_coarse,
                         },
                         used_old_gen: true,
                     });
@@ -2224,6 +2249,7 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
+            let group_coarse = group_coarse_of(&bound);
             return Some(BuiltPipeline {
                 host: HostPipeline {
                     compute: true,
@@ -2244,6 +2270,7 @@ impl HostPipeline {
                     split_signature: std::sync::OnceLock::new(),
                     card_name: std::sync::OnceLock::new(),
                     group_base,
+                    group_coarse,
                 },
                 used_old_gen: false,
             });
@@ -2392,6 +2419,7 @@ impl HostPipeline {
                             split_signature: std::sync::OnceLock::new(),
                             card_name: std::sync::OnceLock::new(),
                             group_base: None,
+                            group_coarse: None,
                         },
                         used_old_gen: true,
                     });
@@ -2450,6 +2478,7 @@ impl HostPipeline {
                     split_signature: std::sync::OnceLock::new(),
                     card_name: std::sync::OnceLock::new(),
                     group_base: None,
+                    group_coarse: None,
                 },
                 used_old_gen: false,
             });
@@ -2636,6 +2665,7 @@ impl HostPipeline {
                         split_signature: std::sync::OnceLock::new(),
                         card_name: std::sync::OnceLock::new(),
                         group_base: None,
+                        group_coarse: None,
                         state: String::new(),
                     },
                     used_old_gen: true,
@@ -2753,6 +2783,7 @@ impl HostPipeline {
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                group_coarse: None,
                 state: {
                     let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                     let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -3267,6 +3298,22 @@ unsafe impl Sync for CachedRootSignature {}
 
 /// Returns a cached `(ID3D12RootSignature, serialized blob)` for `key`, creating
 /// and inserting it on a miss outside the cache write lock.
+/// The dwords D3D12 allows a root signature's parameters.
+const ROOT_SIGNATURE_DWORDS: u32 = 64;
+
+/// The dwords of a root signature's parameters: a constant each of root
+/// constants, one a table, two a root view.
+fn root_param_dwords(params: &[RootParamKey]) -> u32 {
+    params
+        .iter()
+        .map(|p| match *p {
+            RootParamKey::Constants { num_32bit_values, .. } => num_32bit_values,
+            RootParamKey::Table { .. } => 1,
+            RootParamKey::Descriptor { .. } => 2,
+        })
+        .sum()
+}
+
 fn cached_root_signature(device: &ID3D12Device, key: RootSignatureKey) -> windows::core::Result<Arc<CachedRootSignature>> {
     static CACHE: OnceLock<RwLock<HashMap<RootSignatureKey, Arc<CachedRootSignature>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
@@ -3274,6 +3321,19 @@ fn cached_root_signature(device: &ID3D12Device, key: RootSignatureKey) -> window
         return Ok(Arc::clone(hit));
     }
 
+    let dwords = root_param_dwords(&key.params);
+    if dwords > ROOT_SIGNATURE_DWORDS {
+        // (Root constant buffer views of tables' constants, `LARP_OPT_ROOT_CBV`, are kept to a
+        // share of the root signature per stage; this says when a pipeline's stages together
+        // still outgrow it.)
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                dwords,
+                "root signature: the stages' parameters take more than D3D12's 64 dwords; its pipeline cannot be made"
+            );
+        });
+    }
     let table_count = key.params.iter().filter(|p| matches!(p, RootParamKey::Table { .. })).count();
     let mut ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::with_capacity(table_count);
     for p in &key.params {

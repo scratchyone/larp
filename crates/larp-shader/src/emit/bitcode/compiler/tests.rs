@@ -73,21 +73,58 @@ fn diamond(k: &mut Kit) -> (usize, usize, usize) {
 
 #[test]
 fn every_switch_has_one_bit_and_one_name() {
-    let mut seen = 0u32;
+    let mut seen = 0u64;
+    let mut opt_in = 0u64;
     for p in PASSES {
         assert_eq!(p.bit.count_ones(), 1, "{}", p.name);
         assert_eq!(seen & p.bit, 0, "{} shares a bit", p.name);
         seen |= p.bit;
+        if p.opt_in.is_some() {
+            opt_in |= p.bit;
+        }
         assert_eq!(registry::find(p.name).map(|q| q.bit), Some(p.bit));
     }
-    assert_eq!(seen, ALL);
-    assert_eq!(REGISTERED, ALL);
+    assert_eq!(seen, opt::KNOWN);
+    assert_eq!(REGISTERED, opt::KNOWN);
+    assert_eq!(opt_in, opt::OPT_IN);
+    assert_eq!(seen & !opt_in, ALL);
     // The bits as `LARP_SHADER_OPT` has always numbered them.
     assert_eq!(registry::find("cs-hot").unwrap().bit, 1 << 21);
     assert_eq!(registry::find("mesh-pso-opt").unwrap().bit, 1 << 22);
     assert_eq!(registry::find("ms-ps-uniform").unwrap().bit, 1 << 24);
-    assert_eq!(FREE_BIT, 1 << 25);
+    assert_eq!(FREE_BIT, 1 << 37);
     assert_eq!(registry::names(DEAD | CS_HOT), ["dead", "cs-hot"]);
+}
+
+#[test]
+fn opt_in_passes_are_on_by_their_switch_alone() {
+    let env = |on: &'static [&'static str]| {
+        move |name: &str| on.contains(&name).then(|| " on ".to_string())
+    };
+    assert_eq!(registry::opt_ins(env(&[])), 0);
+    assert_eq!(
+        registry::opt_ins(env(&["LARP_OPT_ROOT_CBV"])),
+        opt::ROOT_CBV
+    );
+    assert_eq!(registry::opt_ins(|_| Some("0".to_string())), 0);
+    assert_eq!(
+        registry::opt_ins(|n| (n == "LARP_OPT_CS_COARSEN").then(|| "4".into())),
+        opt::CS_COARSEN
+    );
+    assert_eq!(
+        registry::opt_ins(|n| (n == "LARP_OPT_ROOT_CBV").then(|| "4".into())),
+        0
+    );
+    let every: Vec<&str> = PASSES.iter().filter_map(|p| p.opt_in).collect();
+    assert_eq!(
+        registry::opt_ins(|name| every.contains(&name).then(|| "1".to_string())),
+        opt::OPT_IN
+    );
+    assert_eq!(registry::apply(ALL, "+root-cbv").0, ALL | opt::ROOT_CBV);
+    assert_eq!(
+        registry::apply(ALL | opt::OPT_IN, "all").0,
+        ALL | opt::OPT_IN
+    );
 }
 
 #[test]
@@ -113,7 +150,7 @@ fn larp_shader_passes_edits_the_set_by_name() {
 #[test]
 fn the_pipeline_steps_answer_to_registered_switches() {
     for step in STANDARD {
-        assert_eq!(step.switches & !MODULE, 0, "{}", step.name);
+        assert_eq!(step.switches & !(MODULE | opt::OPT_IN_MODULE), 0, "{}", step.name);
         assert_ne!(step.switches, 0, "{}", step.name);
     }
 }
@@ -560,5 +597,8 @@ fn the_standard_pipeline_verifies_on_the_bundled_modules() {
     let mut m = k.m.clone();
     let report = PassManager::new(ALL & MODULE).verify_each(true).run(&mut m);
     let names: Vec<_> = report.ran.iter().map(|r| r.0).collect();
-    assert_eq!(names, ["front", "wave-barriers", "dead", "mesh-pso-tail"]);
+    assert_eq!(
+        names,
+        ["front", "barrier-fences", "wave-barriers", "dead", "pressure-tail"]
+    );
 }

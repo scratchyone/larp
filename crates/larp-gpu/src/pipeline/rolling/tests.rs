@@ -63,6 +63,7 @@ fn sample_host_shader(stage: HwStage, dxil: &[u8], uav_slots: &[u8]) -> HostShad
         lds_meetings: [0, 0],
         constant_reads: Vec::new(),
         slot_views: vec![(3, 0)],
+        table_cbvs: Vec::new(),
     }
 }
 
@@ -77,6 +78,7 @@ fn stage_abi_of(shader: &HostShader, threads: Option<[u32; 3]>) -> StageAbi<'_> 
         half_views: &shader.half_views,
         half_accesses: shader.half_accesses,
         slot_views: &shader.slot_views,
+        table_cbvs: &shader.table_cbvs,
         threads,
         stores: !shader.root_uavs.is_empty(),
         stores_by_address: false,
@@ -317,6 +319,23 @@ impl RollingHarness {
         self.live_map.insert(pending_key, Arc::clone(&new_arc));
         new_arc
     }
+}
+
+#[test]
+fn table_cbvs_change_only_the_abi_of_pipelines_that_have_them() {
+    let shader = sample_host_shader(HwStage::Ps, b"ps", &[]);
+    let hash = |s: &HostShader| compute_pipeline_abi_hash("graphics", b"root", "state", false, false, &[stage_abi_of(s, None)]);
+    let plain = hash(&shader);
+    // An empty list hashes nothing: every pipeline without the views keeps its hash.
+    let mut same = shader.clone();
+    same.table_cbvs = Vec::new();
+    assert_eq!(hash(&same), plain);
+    let mut with = shader.clone();
+    with.table_cbvs = vec![(3, 8)];
+    let a = hash(&with);
+    assert_ne!(a, plain);
+    with.table_cbvs = vec![(3, 16)];
+    assert_ne!(hash(&with), a, "another place is another binding contract");
 }
 
 #[test]

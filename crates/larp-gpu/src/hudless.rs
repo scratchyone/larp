@@ -28,7 +28,9 @@
 //! scene ([`hdr_replay`], [`hdr_replayed`]): the frame without the
 //! interface, in the presented texture's encoding. The title's own order
 //! between the two draws orders the copy and the replay; the submissions
-//! say whether a replay read a copy of its own frame ([`submitted_hdr_scene`]).
+//! say whether a replay read a copy of its own frame ([`submitted_hdr_scene`]),
+//! and whether its frame drew no interface composite at all: then the
+//! frame as shown is its own colour without the interface ([`Taken::shown`]).
 //!
 //! For DLSS-G's `UIColorAndAlpha` (`crate::uicolour`), either composite,
 //! after the copy in front of it, is drawn once more by `crate::draw` with
@@ -130,6 +132,10 @@ struct Copied {
     /// composite is replayed after a plain copy in its list, and at
     /// submission for an HDR replay.
     under: Option<ID3D12Resource>,
+    /// For an HDR replay: its frame drew no interface composite, so the
+    /// frame as shown is its own colour without the interface
+    /// ([`Taken::shown`]); set at submission.
+    shown: bool,
 }
 
 /// A frame's colour without the interface, as a present takes it
@@ -143,6 +149,11 @@ pub(crate) struct Taken {
     /// channel of a texture of [`crate::uicolour::UNDER_FORMAT`] of the
     /// composite's target's size, resting in [`INTERFACE_REST`].
     pub(crate) under: Option<ID3D12Resource>,
+    /// The frame drew no interface composite (with HDR10 output): the frame
+    /// as shown is its own colour without the interface, with nothing of an
+    /// interface over it, and `texture` (a replay that read an older
+    /// frame's copy) is not it.
+    pub(crate) shown: bool,
 }
 
 /// The state our replays of the interface composite rest in.
@@ -240,7 +251,7 @@ static BARS: Mutex<Vec<(usize, RECT)>> = Mutex::new(Vec::new());
 // pipelines into a presented texture, copies with no free texture; the
 // hero composite's draws whose scissor was kept, and the presents that
 // repaint bars on generated frames.
-static HUD_COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+static HUD_COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 const HUD_COPIES: usize = 0;
 const HUD_TAGGED: usize = 1;
 const HUD_MISSING: usize = 2;
@@ -255,6 +266,12 @@ const HUD_HDR_REPLAYS: usize = 10;
 const HUD_HDR_UNPAIRED: usize = 11;
 /// Interface composites replayed for what they leave under the interface.
 const HUD_UNDERS: usize = 12;
+/// HDR interface composite draws seen, those with no copy in front of them
+/// ([`composite_uncopied`]), and HDR display outputs whose frame drew no
+/// interface composite at all (the frame is its own colour without one).
+const HUD_HDR_COMPOSITES: usize = 13;
+const HUD_HDR_UNCOPIED: usize = 14;
+const HUD_HDR_BARE: usize = 15;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -361,7 +378,7 @@ pub(crate) fn before_target_draw(
     list.hold(Box::new(host_texture));
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy, scene: 0, under: None });
+    pending.push(Copied { id, target: shown, texture: copy, scene: 0, under: None, shown: false });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -622,14 +639,24 @@ pub(crate) fn submitted(id: u64, submission_fence: u64) {
         }
         let mut copied = copied;
         if copied.scene != 0 {
-            let Some(replayed) = take_fresh(copied.scene) else {
-                // The replay read a copy no list submitted before it made for
-                // this frame (its interface composite was not drawn, or not
-                // copied): it is no frame without the interface of this one.
-                HUD_COUNTS[HUD_HDR_UNPAIRED].fetch_add(1, Ordering::Relaxed);
-                return;
-            };
-            copied.under = replayed.then(|| under_of(copied.scene)).flatten();
+            match take_fresh(copied.scene) {
+                Pairing::Copied { interface } => {
+                    copied.under = interface.then(|| under_of(copied.scene)).flatten();
+                }
+                Pairing::Uncopied => {
+                    // The frame's interface composite was drawn with no copy
+                    // in front of it: the replay read an older frame's copy,
+                    // no frame without the interface of this one.
+                    HUD_COUNTS[HUD_HDR_UNPAIRED].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Pairing::None => {
+                    // The frame drew no interface composite: it has no
+                    // interface, and is its own colour without one.
+                    HUD_COUNTS[HUD_HDR_BARE].fetch_add(1, Ordering::Relaxed);
+                    copied.shown = true;
+                }
+            }
         }
         let mut submitted = lock(&HUD_SUBMITTED);
         if submitted.len() >= 8 {
@@ -655,32 +682,59 @@ static HDR_SCENES: Mutex<Vec<HdrScene>> = Mutex::new(Vec::new());
 /// submitted display output that read them ([`submitted_hdr_scene`]).
 static HDR_FRESH: Mutex<Fresh> = Mutex::new(Fresh(Vec::new()));
 
-/// Scene textures (by address) copied by a list submitted since the last
-/// submitted display output that read them, in submission order: a replay
-/// pairs with a copy of its own frame exactly when its scene is here at
-/// its list's submission, whatever order the lists were recorded in.
-struct Fresh(Vec<(usize, bool)>);
+/// Scene textures (by address) the interface composite drew into in a list
+/// submitted since the last submitted display output that read them, in
+/// submission order, with whether a copy was made in front of it: a replay
+/// pairs with a copy of its own frame exactly when its scene was copied
+/// here at its list's submission, whatever order the lists were recorded
+/// in; a scene not here drew no interface composite for its frame.
+struct Fresh(Vec<(usize, Pairing)>);
+
+/// What a display output's frame did with the interface composite
+/// ([`Fresh::take`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pairing {
+    /// Drew it with a copy in front of it; `interface`: and replayed it
+    /// for what it leaves under the interface.
+    Copied { interface: bool },
+    /// Drew it with no copy in front of it.
+    Uncopied,
+    /// Did not draw it.
+    None,
+}
 
 impl Fresh {
-    /// A list that copied `scene` is submitted; `interface`: it replayed
-    /// the interface composite for what it leaves under the interface too.
-    fn made(&mut self, scene: usize, interface: bool) {
-        if scene == 0 {
-            return;
+    /// A list is submitted that copied `scene` in front of the interface
+    /// composite (`interface`: and replayed the composite for what it leaves
+    /// under the interface), or (`drawn`) drew the composite into it with
+    /// no copy.
+    fn submitted(&mut self, scene: usize, interface: bool, drawn: usize) {
+        if scene != 0 {
+            self.put(scene, Pairing::Copied { interface });
         }
+        // A composite with no copy after a copied one of the same frame
+        // (another list's) leaves the copy standing: it is still from before
+        // the interface.
+        if drawn != 0 && drawn != scene && !self.0.iter().any(|&(s, _)| s == drawn) {
+            self.put(drawn, Pairing::Uncopied);
+        }
+    }
+
+    fn put(&mut self, scene: usize, pairing: Pairing) {
         self.0.retain(|&(s, _)| s != scene);
         if self.0.len() >= HDR_SCENES_KEPT {
             self.0.remove(0);
         }
-        self.0.push((scene, interface));
+        self.0.push((scene, pairing));
     }
 
-    /// A list whose replay read `scene` is submitted: whether a copy made
-    /// for it since the last such list was submitted before it (and with
-    /// it, whether its interface composite was replayed); used up.
-    fn take(&mut self, scene: usize) -> Option<bool> {
-        let at = self.0.iter().position(|&(s, _)| s == scene)?;
-        Some(self.0.remove(at).1)
+    /// A list whose replay read `scene` is submitted: what its frame did
+    /// with the interface composite since the last such list; used up.
+    fn take(&mut self, scene: usize) -> Pairing {
+        match self.0.iter().position(|&(s, _)| s == scene) {
+            Some(at) => self.0.remove(at).1,
+            None => Pairing::None,
+        }
     }
 
     /// A list whose display output read `scene` is submitted (replayed or
@@ -733,6 +787,31 @@ fn hdr_scene(source: &ID3D12Resource, make: bool) -> Option<ID3D12Resource> {
     Some(texture)
 }
 
+/// The layout to copy the scene out of in front of the interface
+/// composite, from the one the list's tracking gives (`tracked`): the
+/// composite renders into the scene, so where the tracking knows no layout
+/// yet (`LAYOUT_UNDEFINED`), the scene is in the render target layout.
+fn copy_layout(tracked: u32) -> u32 {
+    if tracked == crate::barriers::LAYOUT_UNDEFINED { crate::barriers::LAYOUT_RENDER_TARGET } else { tracked }
+}
+
+/// The HDR interface composite draws into the linear scene `texture` in
+/// `list` with no copy in front of it (`why`): its frame's replay is then
+/// not paired with an older frame's copy, nor taken for a frame that drew
+/// no composite ([`Fresh`]). Counted, and said once.
+fn composite_uncopied(list: &HostList, texture: &ID3D12Resource, why: &str) {
+    list.mark_hdr_drawn(texture.as_raw() as usize);
+    HUD_COUNTS[HUD_HDR_UNCOPIED].fetch_add(1, Ordering::Relaxed);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            why,
+            "frame generation: the HDR interface composite is drawn with no copy of the scene in front of it; that \
+             frame has no colour without the interface (said once)"
+        );
+    }
+}
+
 /// Before the title's HDR interface composite into its linear scene
 /// texture `target` (`texture` its host texture): mip 0 of the texture as
 /// it is now, the scene without the interface, is copied into ours for it
@@ -740,26 +819,24 @@ fn hdr_scene(source: &ID3D12Resource, make: bool) -> Option<ID3D12Resource> {
 /// replayed a display output (the replay would read the copy of a later
 /// frame).
 fn capture_hdr_scene(list: &HostList, target: This, texture: &ID3D12Resource) {
+    HUD_COUNTS[HUD_HDR_COMPOSITES].fetch_add(1, Ordering::Relaxed);
     if list.hdr_scene() != 0 || list.hdr_read() != 0 {
         HUD_COUNTS[HUD_AGAIN].fetch_add(1, Ordering::Relaxed);
         return;
     }
-    let Some(host_texture) = crate::resource::host_copy(target) else { return };
-    let Some(copy) = hdr_scene(texture, true) else {
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                "frame generation: the linear HDR scene texture cannot be copied; no colour without the \
-                 interface is made with HDR10 output (said once)"
-            );
-        }
+    let Some(host_texture) = crate::resource::host_copy(target) else {
+        composite_uncopied(list, texture, "the scene texture has no host copy");
         return;
     };
-    let layout = list.layout_now_first(&host_texture);
-    if layout == crate::barriers::LAYOUT_UNDEFINED {
-        // Taken back to no layout after the copy, the scene would be lost.
+    let Some(copy) = hdr_scene(texture, true) else {
+        composite_uncopied(list, texture, "the scene texture cannot be copied (not a plain 2D texture, or out of memory)");
         return;
-    }
+    };
+    // The composite draws into the scene as its render target: where what
+    // the lists submitted so far left says no layout (the list that takes it
+    // out of that, as the title's frame starts, is recorded but not
+    // submitted yet), it is in the render target layout here.
+    let layout = copy_layout(list.layout_now_first(&host_texture));
     let [to, back] = crate::barriers::around(texture, [0; 6], layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     let at = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
@@ -858,6 +935,7 @@ pub(crate) fn hdr_replayed(list: &HostList, replay: HdrReplay) {
         texture: replay.output,
         scene: replay.source,
         under: None,
+        shown: false,
     });
     drop(pending);
     list.mark_hudless(replay.id);
@@ -876,8 +954,8 @@ pub(crate) fn hdr_replayed(list: &HostList, replay: HdrReplay) {
 /// scene texture whose copy it recorded ([`capture_hdr_scene`], 0: none),
 /// counts from here for the replays submitted after it; call before
 /// [`submitted`] of the list's copy.
-pub(crate) fn submitted_hdr_scene(made: usize, interface: bool) {
-    lock(&HDR_FRESH).made(made, interface);
+pub(crate) fn submitted_hdr_scene(made: usize, interface: bool, drawn: usize) {
+    lock(&HDR_FRESH).submitted(made, interface, drawn);
 }
 
 /// After [`submitted`] of a host list's copy: `read`, the scene texture
@@ -886,9 +964,9 @@ pub(crate) fn submitted_hdr_read(read: usize) {
     lock(&HDR_FRESH).read(read);
 }
 
-/// Whether a list submitted since the last display output that read
-/// `scene` copied it; used up.
-fn take_fresh(scene: usize) -> Option<bool> {
+/// What lists submitted since the last display output that read `scene`
+/// did with its interface composite; used up.
+fn take_fresh(scene: usize) -> Pairing {
     lock(&HDR_FRESH).take(scene)
 }
 
@@ -1046,10 +1124,13 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Taken> {
             hdr_replays = take(HUD_HDR_REPLAYS),
             hdr_unpaired = take(HUD_HDR_UNPAIRED),
             unders = take(HUD_UNDERS),
+            hdr_composites = take(HUD_HDR_COMPOSITES),
+            hdr_uncopied = take(HUD_HDR_UNCOPIED),
+            hdr_bare = take(HUD_HDR_BARE),
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| Taken { under: c.under, texture: c.texture })
+    first.map(|c| Taken { under: c.under, texture: c.texture, shown: c.shown })
 }
 
 #[cfg(test)]
@@ -1071,47 +1152,92 @@ mod composite_hash_tests {
 
 #[cfg(test)]
 mod hdr_tests {
-    use super::{Fresh, HDR_DISPLAY_OUTPUT, HDR_INTERFACE_COMPOSITE, INTERFACE_COMPOSITE, hdr_scene_copyable};
+    use super::{Fresh, HDR_DISPLAY_OUTPUT, HDR_INTERFACE_COMPOSITE, INTERFACE_COMPOSITE, Pairing, hdr_scene_copyable};
     use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D};
 
     const SCENE: usize = 0x1000;
     const OTHER: usize = 0x2000;
 
+    /// What a frame's lists did with the interface composite.
+    #[derive(Clone, Copy)]
+    enum Composite {
+        Copied,
+        Uncopied,
+        NotDrawn,
+    }
+
     /// Submission order of one frame: the list with the interface
-    /// composite's copy, then the one with the display output's replay.
-    fn frame(fresh: &mut Fresh, copied: bool) -> bool {
-        if copied {
-            fresh.made(SCENE, false);
+    /// composite (and its copy, if any), then the one with the display
+    /// output's replay; what the replay is paired with.
+    fn frame(fresh: &mut Fresh, composite: Composite) -> Pairing {
+        match composite {
+            Composite::Copied => fresh.submitted(SCENE, false, 0),
+            Composite::Uncopied => fresh.submitted(0, false, SCENE),
+            Composite::NotDrawn => fresh.submitted(0, false, 0),
         }
-        let paired = fresh.take(SCENE).is_some();
+        let paired = fresh.take(SCENE);
         fresh.read(SCENE);
         paired
     }
 
+    const COPIED: Pairing = Pairing::Copied { interface: false };
+
     #[test]
     fn a_replay_pairs_with_the_copy_submitted_before_it() {
         let mut fresh = Fresh(Vec::new());
-        assert!(frame(&mut fresh, true));
-        assert!(frame(&mut fresh, true));
+        assert_eq!(frame(&mut fresh, Composite::Copied), COPIED);
+        assert_eq!(frame(&mut fresh, Composite::Copied), COPIED);
     }
 
     #[test]
     fn a_replay_without_a_copy_of_its_frame_is_not_tagged() {
         let mut fresh = Fresh(Vec::new());
-        assert!(!frame(&mut fresh, false));
-        assert!(frame(&mut fresh, true));
+        assert_eq!(frame(&mut fresh, Composite::Uncopied), Pairing::Uncopied);
+        assert_eq!(frame(&mut fresh, Composite::Copied), COPIED);
         // The interface composite was not copied this frame: the copy of
         // the frame before is not taken again.
-        assert!(!frame(&mut fresh, false));
+        assert_eq!(frame(&mut fresh, Composite::Uncopied), Pairing::Uncopied);
+    }
+
+    /// A frame that draws no interface composite at all (nothing of the
+    /// interface to show) is told apart from one whose composite was not
+    /// copied: it is its own colour without the interface, so its present
+    /// is tagged (and DLSS-G's options do not change for it).
+    #[test]
+    fn a_frame_without_an_interface_composite_is_its_own_colour_without_one() {
+        let mut fresh = Fresh(Vec::new());
+        assert_eq!(frame(&mut fresh, Composite::Copied), COPIED);
+        assert_eq!(frame(&mut fresh, Composite::NotDrawn), Pairing::None);
+        assert_eq!(frame(&mut fresh, Composite::Uncopied), Pairing::Uncopied);
+        assert_eq!(frame(&mut fresh, Composite::NotDrawn), Pairing::None);
+        assert_eq!(frame(&mut fresh, Composite::Copied), COPIED);
+    }
+
+    /// A composite drawn with no copy in another list after the frame's
+    /// copied one leaves the copy standing (it is from before the
+    /// interface); one drawn before a later copy gives way to it, as a
+    /// later copy always did.
+    #[test]
+    fn an_uncopied_composite_does_not_undo_its_frames_copy() {
+        let mut fresh = Fresh(Vec::new());
+        fresh.submitted(SCENE, true, 0);
+        fresh.submitted(0, false, SCENE);
+        assert_eq!(fresh.take(SCENE), Pairing::Copied { interface: true });
+        fresh.submitted(0, false, SCENE);
+        fresh.submitted(SCENE, false, 0);
+        assert_eq!(fresh.take(SCENE), COPIED);
+        // Copied and drawn in one list: the copy stands.
+        fresh.submitted(SCENE, false, SCENE);
+        assert_eq!(fresh.take(SCENE), COPIED);
     }
 
     #[test]
     fn a_display_output_not_replayed_uses_up_its_frames_copy() {
         let mut fresh = Fresh(Vec::new());
-        fresh.made(SCENE, false);
+        fresh.submitted(SCENE, false, 0);
         // No free ring texture: the output was not replayed, but read.
         fresh.read(SCENE);
-        assert!(!frame(&mut fresh, false));
+        assert_eq!(frame(&mut fresh, Composite::Uncopied), Pairing::Uncopied);
     }
 
     #[test]
@@ -1119,40 +1245,54 @@ mod hdr_tests {
         // The replay's list was recorded first (on another thread), the
         // copy's list after it; they are submitted copy first.
         let mut fresh = Fresh(Vec::new());
-        fresh.made(SCENE, false);
-        assert!(fresh.take(SCENE).is_some());
+        fresh.submitted(SCENE, false, 0);
+        assert_eq!(fresh.take(SCENE), COPIED);
         // Submitted the other way round, the replay is not paired.
         let mut fresh = Fresh(Vec::new());
-        assert!(fresh.take(SCENE).is_none());
+        assert_eq!(fresh.take(SCENE), Pairing::None);
         fresh.read(SCENE);
-        fresh.made(SCENE, false);
+        fresh.submitted(SCENE, false, 0);
         assert!(!fresh.0.is_empty());
     }
 
     #[test]
     fn scene_textures_are_paired_apart() {
         let mut fresh = Fresh(Vec::new());
-        fresh.made(OTHER, false);
-        assert!(fresh.take(SCENE).is_none());
-        fresh.made(SCENE, false);
-        assert!(fresh.take(SCENE).is_some());
-        assert!(fresh.take(OTHER).is_some());
-        fresh.made(0, false);
+        fresh.submitted(OTHER, false, 0);
+        assert_eq!(fresh.take(SCENE), Pairing::None);
+        fresh.submitted(SCENE, false, 0);
+        fresh.submitted(0, false, OTHER);
+        assert_eq!(fresh.take(SCENE), COPIED);
+        assert_eq!(fresh.take(OTHER), COPIED);
+        fresh.submitted(0, false, 0);
         assert!(fresh.0.is_empty());
     }
 
     #[test]
     fn a_replay_knows_whether_its_frames_interface_was_replayed() {
         let mut fresh = Fresh(Vec::new());
-        fresh.made(SCENE, true);
-        assert_eq!(fresh.take(SCENE), Some(true));
-        fresh.made(SCENE, false);
-        assert_eq!(fresh.take(SCENE), Some(false));
+        fresh.submitted(SCENE, true, 0);
+        assert_eq!(fresh.take(SCENE), Pairing::Copied { interface: true });
+        fresh.submitted(SCENE, false, 0);
+        assert_eq!(fresh.take(SCENE), COPIED);
         // A later copy of the same scene stands for the frame, as it is.
-        fresh.made(SCENE, true);
-        fresh.made(SCENE, false);
-        assert_eq!(fresh.take(SCENE), Some(false));
-        assert_eq!(fresh.take(SCENE), None);
+        fresh.submitted(SCENE, true, 0);
+        fresh.submitted(SCENE, false, 0);
+        assert_eq!(fresh.take(SCENE), COPIED);
+        assert_eq!(fresh.take(SCENE), Pairing::None);
+    }
+
+    /// The composite renders into the scene: where the tracking of the
+    /// lists submitted so far knows no layout for it yet, the copy in front
+    /// of the composite takes it out of the render target layout (before,
+    /// the copy was left out there); a known one stands.
+    #[test]
+    fn the_scene_is_copied_out_of_the_render_target_layout_where_none_is_known() {
+        use crate::barriers::{LAYOUT_COMMON, LAYOUT_RENDER_TARGET, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS};
+        assert_eq!(super::copy_layout(LAYOUT_UNDEFINED), LAYOUT_RENDER_TARGET);
+        assert_eq!(super::copy_layout(LAYOUT_RENDER_TARGET), LAYOUT_RENDER_TARGET);
+        assert_eq!(super::copy_layout(LAYOUT_COMMON), LAYOUT_COMMON);
+        assert_eq!(super::copy_layout(LAYOUT_UNORDERED_ACCESS), LAYOUT_UNORDERED_ACCESS);
     }
 
     #[test]
