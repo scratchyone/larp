@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use super::interp::{Record, Thread, check_dominance, run_thread, run_thread_narrow};
+use super::interp::{Record, Thread, check_dominance, run_group_as, run_thread_narrow};
 use super::opt::{MeshCounts, Request};
 use super::{Attr, Bin, Cast, Module, Term, V, pred};
 
@@ -250,46 +250,56 @@ fn template(s: Shape) -> (Module, MeshCounts) {
     (m, plan)
 }
 
-/// A group of a mesh program run thread by thread: the counts declared,
-/// each vertex's outputs in order (output, row, column, value), and each
-/// primitive slot's corners (the last emitted).
+/// A group of a mesh program run: the counts declared, each vertex's
+/// outputs in order (output, row, column, value), and each primitive slot's
+/// corners (the last emitted).
 struct MeshRun {
     counts: (u64, u64),
     vertices: HashMap<u64, Vec<[u64; 4]>>,
     slots: HashMap<u64, [u64; 3]>,
 }
 
-fn thread(group: u32, flat: u32, vertex: Option<u32>) -> Thread {
-    Thread {
-        group: [group, 0, 0],
-        flat,
-        threads: [LANES, 1, 1],
-        user: Vec::new(),
-        vertex,
+/// How the programs are run: made-up values cut to `narrow`, the group's
+/// threads, and first-lane reads as the thread's own value (`uniform`).
+#[derive(Clone, Copy)]
+struct Runs {
+    narrow: u64,
+    lanes: u32,
+    max_prims: u32,
+    uniform: bool,
+}
+
+impl Runs {
+    fn thread(&self, group: u32, flat: u32, vertex: Option<u32>) -> Thread {
+        Thread {
+            group: [group, 0, 0],
+            flat,
+            threads: [self.lanes, 1, 1],
+            vertex,
+            own_first_lane: self.uniform,
+            ..Default::default()
+        }
     }
-}
 
-fn run(m: &Module, seed: u64, narrow: Option<u64>, t: Thread) -> Record {
-    let r = match narrow {
-        Some(n) => run_thread_narrow(m, seed, LIMIT, n, t),
-        None => run_thread(m, seed, LIMIT, t),
-    };
-    assert!(r.finished, "seed {seed}: no return");
-    r
-}
+    /// The group's threads' calls with an effect (opcode first), thread by thread.
+    fn group(&self, m: &Module, seed: u64, g: u32) -> Vec<Vec<Vec<u64>>> {
+        let threads = (0..self.lanes).map(|l| self.thread(g, l, None)).collect();
+        run_group_as(m, seed, LIMIT, self.narrow, threads)
+            .into_iter()
+            .map(|r| {
+                assert!(r.finished, "seed {seed} group {g}: a thread with no return");
+                calls(r).collect()
+            })
+            .collect()
+    }
 
-fn calls(r: Record) -> impl Iterator<Item = Vec<u64>> {
-    r.effects.into_iter().filter(|e| e.0 != u64::MAX).map(|e| e.1)
-}
-
-fn run_mesh(m: &Module, seed: u64, narrow: Option<u64>, group: u32, lanes: u32) -> MeshRun {
-    let mut out = MeshRun {
-        counts: (0, 0),
-        vertices: HashMap::new(),
-        slots: HashMap::new(),
-    };
-    for l in 0..lanes {
-        for a in calls(run(m, seed, narrow, thread(group, l, None))) {
+    fn mesh(&self, m: &Module, seed: u64, g: u32) -> MeshRun {
+        let mut out = MeshRun {
+            counts: (0, 0),
+            vertices: HashMap::new(),
+            slots: HashMap::new(),
+        };
+        for a in self.group(m, seed, g).into_iter().flatten() {
             match a[0] {
                 168 => out.counts = (a[1], a[2]),
                 169 => {
@@ -300,38 +310,22 @@ fn run_mesh(m: &Module, seed: u64, narrow: Option<u64>, group: u32, lanes: u32) 
                 o => panic!("seed {seed}: mesh effect {o}"),
             }
         }
+        out
     }
-    out
-}
 
-fn has_area(t: &[u64; 3]) -> bool {
-    t[0] != t[1] && t[1] != t[2] && t[0] != t[2]
-}
-
-/// The mesh program's primitives with area in group `g`, in order, as
-/// vertex buffer indices.
-fn mesh_list(r: &MeshRun, g: u64, lanes: u64) -> Vec<[u64; 3]> {
-    (0..r.counts.1)
-        .filter_map(|p| r.slots.get(&p))
-        .filter(|t| has_area(t))
-        .map(|t| t.map(|i| g * lanes + i))
-        .collect()
-}
-
-/// The index program's slots of group `g` (all of them written, each once
-/// at most per thread, within the group's slots).
-fn index_slots(cs: &Module, seed: u64, narrow: Option<u64>, g: u32, lanes: u32, max_prims: u32) -> Vec<[u64; 3]> {
-    let mut slots: Vec<Option<[u64; 3]>> = vec![None; max_prims as usize];
-    let first = u64::from(g) * u64::from(max_prims);
-    for l in 0..lanes {
-        for a in calls(run(cs, seed, narrow, thread(g, l, None))) {
+    /// The index program's slots of group `g` (all of them written, within
+    /// the group's slots).
+    fn index_slots(&self, cs: &Module, seed: u64, g: u32) -> Vec<[u64; 3]> {
+        let mut slots: Vec<Option<[u64; 3]>> = vec![None; self.max_prims as usize];
+        let first = u64::from(g) * u64::from(self.max_prims);
+        for a in self.group(cs, seed, g).into_iter().flatten() {
             match a[0] {
                 140 => {
                     let off = a[2];
                     assert_eq!(off % 12, 0, "seed {seed}: slot offset {off}");
                     let s = off / 12;
                     assert!(
-                        (first..first + u64::from(max_prims)).contains(&s),
+                        (first..first + u64::from(self.max_prims)).contains(&s),
                         "seed {seed} group {g}: slot {s} outside the group's"
                     );
                     assert_eq!(a[8], 7, "three dwords");
@@ -341,36 +335,80 @@ fn index_slots(cs: &Module, seed: u64, narrow: Option<u64>, g: u32, lanes: u32, 
                 o => panic!("seed {seed}: index program effect {o}"),
             }
         }
+        slots
+            .into_iter()
+            .enumerate()
+            .map(|(s, t)| t.unwrap_or_else(|| panic!("seed {seed} group {g}: slot {s} never written")))
+            .collect()
     }
-    slots
-        .into_iter()
-        .enumerate()
-        .map(|(s, t)| t.unwrap_or_else(|| panic!("seed {seed} group {g}: slot {s} never written")))
-        .collect()
+
+    /// What the vertex program writes for vertex `v`.
+    fn vertex(&self, vs: &Module, seed: u64, v: u64) -> Vec<[u64; 4]> {
+        let r = run_thread_narrow(vs, seed, LIMIT, self.narrow, self.thread(0, 0, Some(v as u32)));
+        assert!(r.finished, "seed {seed} vertex {v}: no return");
+        calls(r)
+            .map(|a| {
+                assert_eq!(a[0], 5, "seed {seed}: vertex program effect {}", a[0]);
+                [a[1], a[2], a[3], a[4]]
+            })
+            .collect()
+    }
 }
 
-/// What the vertex program writes for vertex `v`.
-fn vertex_outputs(vs: &Module, seed: u64, narrow: Option<u64>, v: u64) -> Vec<[u64; 4]> {
-    calls(run(vs, seed, narrow, thread(0, 0, Some(v as u32))))
-        .map(|a| {
-            assert_eq!(a[0], 5, "seed {seed}: vertex program effect {}", a[0]);
-            [a[1], a[2], a[3], a[4]]
-        })
-        .collect()
+/// The calls with an effect (stores to memory apart: groupshared memory).
+fn calls(r: Record) -> impl Iterator<Item = Vec<u64>> {
+    r.effects.into_iter().filter(|e| !matches!(e.0, 1 | 2 | 3 | u64::MAX)).map(|e| e.1)
+}
+
+fn has_area(t: &[u64; 3]) -> bool {
+    t[0] != t[1] && t[1] != t[2] && t[0] != t[2]
+}
+
+/// The index and vertex programs `cs` and `vs` checked against the mesh
+/// programs `meshes` (the first the one they were made of) for `seeds`
+/// seeds and `groups` groups each: every slot, and the outputs of every
+/// vertex a primitive with area names. The primitives with area and the
+/// vertices checked.
+fn check_stages(meshes: &[&Module], cs: &Module, vs: &Module, runs: Runs, seeds: u64, groups: u32) -> (usize, usize) {
+    let (mut prims, mut verts) = (0, 0);
+    for seed in 0..seeds {
+        for k in 0..groups {
+            let g = (seed as u32).wrapping_mul(7919).wrapping_add(k * 13) % 4096;
+            let slots = runs.index_slots(cs, seed, g);
+            let base = u64::from(g) * u64::from(runs.lanes);
+            for (n, mesh) in meshes.iter().enumerate() {
+                let r = runs.mesh(mesh, seed, g);
+                // Slot by slot: the primitive emitted there, else degenerate.
+                for (p, t) in slots.iter().enumerate() {
+                    let p = p as u64;
+                    let want = match r.slots.get(&p) {
+                        Some(x) if p < r.counts.1 => x.map(|i| base + i),
+                        _ => [base; 3],
+                    };
+                    assert_eq!(*t, want, "seed {seed} group {g} mesh program {n}: slot {p}");
+                }
+                if n > 0 {
+                    continue;
+                }
+                let drawn: Vec<&[u64; 3]> = slots.iter().filter(|t| has_area(t)).collect();
+                prims += drawn.len();
+                let mut named: Vec<u64> = drawn.into_iter().flatten().copied().collect();
+                named.sort_unstable();
+                named.dedup();
+                for v in named {
+                    let own = r.vertices.get(&(v - base)).cloned().unwrap_or_default();
+                    assert_eq!(runs.vertex(vs, seed, v), own, "seed {seed} group {g} vertex {v}");
+                    verts += 1;
+                }
+            }
+        }
+    }
+    (prims, verts)
 }
 
 /// The split of `ms` (with the clean-up's passes `passes` over each
-/// stage), checked against `ms` and `reference` for `seeds` seeds and
-/// `groups` groups each: the primitive lists and every named vertex's
-/// outputs. The primitives with area and vertices checked.
-fn check_split(
-    ms: &Module,
-    reference: &[&Module],
-    passes: u64,
-    seeds: u64,
-    groups: u32,
-    narrow: Option<u64>,
-) -> (usize, usize) {
+/// stage), checked against `ms` and `reference` ([`check_stages`]).
+fn check_split(ms: &Module, reference: &[&Module], passes: u64, seeds: u64, groups: u32, narrow: u64) -> (usize, usize) {
     let mut cs = ms.clone();
     cs.mesh_index_program(LANES, MAX_PRIMS).expect("index program");
     let mut vs = ms.clone();
@@ -385,46 +423,9 @@ fn check_split(
         }
         let _ = m.write();
     }
-    let (mut prims, mut verts) = (0, 0);
-    for seed in 0..seeds {
-        for k in 0..groups {
-            let g = (seed as u32).wrapping_mul(7919).wrapping_add(k * 13) % 4096;
-            let slots = index_slots(&cs, seed, narrow, g, LANES, MAX_PRIMS);
-            let base = u64::from(g) * u64::from(LANES);
-            let got: Vec<[u64; 3]> = slots.iter().copied().filter(has_area).collect();
-            for (n, mesh) in std::iter::once(ms).chain(reference.iter().copied()).enumerate() {
-                let r = run_mesh(mesh, seed, narrow, g, LANES);
-                // Slot by slot: the primitive emitted there, else degenerate.
-                for (p, t) in slots.iter().enumerate() {
-                    let p = p as u64;
-                    let want = match r.slots.get(&p) {
-                        Some(x) if p < r.counts.1 => x.map(|i| base + i),
-                        _ => [base; 3],
-                    };
-                    assert_eq!(*t, want, "seed {seed} group {g} mesh program {n}: slot {p}");
-                }
-                let want = mesh_list(&r, u64::from(g), u64::from(LANES));
-                assert_eq!(got, want, "seed {seed} group {g} mesh program {n}: primitives");
-                if n > 0 {
-                    continue;
-                }
-                prims += want.len();
-                let mut named: Vec<u64> = want.iter().flatten().copied().collect();
-                named.sort_unstable();
-                named.dedup();
-                for v in named {
-                    let own = r.vertices.get(&(v - base)).cloned().unwrap_or_default();
-                    assert_eq!(
-                        vertex_outputs(&vs, seed, narrow, v),
-                        own,
-                        "seed {seed} group {g} vertex {v}"
-                    );
-                    verts += 1;
-                }
-            }
-        }
-    }
-    (prims, verts)
+    let meshes: Vec<&Module> = std::iter::once(ms).chain(reference.iter().copied()).collect();
+    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform: false };
+    check_stages(&meshes, &cs, &vs, runs, seeds, groups)
 }
 
 #[test]
@@ -433,7 +434,7 @@ fn a_meshlet_program_splits_into_the_same_primitives_and_vertices() {
     let mut counted = ms.clone();
     assert!(counted.exact_mesh_counts(&plan, LANES, MAX_PRIMS).is_some());
     for passes in [0, super::opt::MODULE] {
-        let (p, v) = check_split(&ms, &[&counted], passes, 48, 2, None);
+        let (p, v) = check_split(&ms, &[&counted], passes, 48, 2, !0);
         assert!(p > 1000 && v > 1000, "too little checked: {p} primitives, {v} vertices");
     }
 }
@@ -444,7 +445,7 @@ fn a_meshlet_program_with_its_counts_declared_splits_the_same() {
     let mut counted = ms.clone();
     assert!(counted.exact_mesh_counts(&plan, LANES, MAX_PRIMS).is_some());
     for passes in [0, super::opt::MODULE] {
-        let (p, v) = check_split(&counted, &[&ms], passes, 48, 2, None);
+        let (p, v) = check_split(&counted, &[&ms], passes, 48, 2, !0);
         assert!(p > 1000 && v > 1000, "too little checked: {p} primitives, {v} vertices");
     }
 }
@@ -454,7 +455,7 @@ fn small_values_take_every_branch_both_ways() {
     let (ms, plan) = template(Shape::default());
     let mut counted = ms.clone();
     assert!(counted.exact_mesh_counts(&plan, LANES, MAX_PRIMS).is_some());
-    let (p, v) = check_split(&ms, &[&counted], super::opt::MODULE, 48, 2, Some(0xFFFF));
+    let (p, v) = check_split(&ms, &[&counted], super::opt::MODULE, 48, 2, 0xFFFF);
     assert!(p > 100 && v > 100, "too little checked: {p} primitives, {v} vertices");
 }
 
@@ -482,11 +483,13 @@ fn programs_that_do_not_split_are_refused_with_why() {
     );
 }
 
-/// Translations of mesh programs (`LARP_SPLIT_DIR`: `<name>.ll`, as
-/// `dxc -dumpbin` prints the module, before the clean-up), each split and
-/// checked as above for `LARP_SPLIT_SEEDS` (8) seeds of `LARP_SPLIT_GROUPS`
-/// (2) groups with made-up values cut to `LARP_SPLIT_NARROW` (0xFFFF);
-/// a program that does not split prints why.
+/// Translated stages (`LARP_SPLIT_DIR`: `<name>.ms.ll`, `<name>.vs.ll` and
+/// `<name>.cs.ll`, as `dxc -dumpbin` prints the containers
+/// `translate` and `translate_mesh_split` made), checked as above for
+/// `LARP_SPLIT_SEEDS` (8) seeds of `LARP_SPLIT_GROUPS` (2) groups of 128
+/// threads and 128 primitive slots, made-up values cut to
+/// `LARP_SPLIT_NARROW` (0xFFFF), first-lane reads giving the thread's own
+/// value (the mesh program's clean-up reads values every lane holds alike so).
 #[test]
 #[ignore]
 fn translations_split_into_the_same_primitives_and_vertices() {
@@ -498,20 +501,19 @@ fn translations_split_into_the_same_primitives_and_vertices() {
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|n| n.ends_with(".ll"))
+        .filter_map(|n| n.strip_suffix(".ms.ll").map(str::to_string))
         .collect();
     names.sort();
+    let read = |n: &str, stage: &str| {
+        let text = std::fs::read_to_string(std::path::Path::new(&dir).join(format!("{n}.{stage}.ll"))).unwrap();
+        super::ll::read(&text).unwrap()
+    };
+    let runs = Runs { narrow, lanes: LANES, max_prims: MAX_PRIMS, uniform: true };
     let mut checked = 0;
     for n in &names {
-        let text = std::fs::read_to_string(std::path::Path::new(&dir).join(n)).unwrap();
-        let ms = super::ll::read(&text).unwrap();
-        let (mut vs, mut cs) = (ms.clone(), ms.clone());
-        if let Err(why) = vs.mesh_vertex_program(LANES).and(cs.mesh_index_program(LANES, MAX_PRIMS)) {
-            eprintln!("REFUSED {n}: {why}");
-            continue;
-        }
-        let (p, v) = check_split(&ms, &[], super::opt::MODULE, seeds, groups, Some(narrow));
-        eprintln!("OK {n}: {seeds} seeds x {groups} groups, {p} primitives, {v} vertices");
+        let (ms, cs, vs) = (read(n, "ms"), read(n, "cs"), read(n, "vs"));
+        let (p, v) = check_stages(&[&ms], &cs, &vs, runs, seeds, groups);
+        eprintln!("OK {n}: {seeds} seeds x {groups} groups, {p} primitives with area, {v} vertices");
         checked += 1;
     }
     assert!(checked > 0);

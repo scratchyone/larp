@@ -141,7 +141,7 @@ fn psv_threads(dxil: &[u8]) -> [u32; 3] {
 /// `user` (whether it ended within the limit, and its effects); `None` for a run that does
 /// nothing (no effect, no store).
 fn run(m: &Module, seed: u64, group: [u32; 3], flat: u32, threads: [u32; 3], user: Vec<(u32, u32)>) -> Option<(bool, Vec<(u64, Vec<u64>)>)> {
-    let r = interp::run_thread(m, seed, 20_000, interp::Thread { group, flat, threads, user, vertex: None });
+    let r = interp::run_thread(m, seed, 20_000, interp::Thread { group, flat, threads, user, ..Default::default() });
     let idle = r.finished && r.effects.len() == 1 && r.effects[0] == (u64::MAX, Vec::new());
     (!idle).then_some((r.finished, r.effects))
 }
