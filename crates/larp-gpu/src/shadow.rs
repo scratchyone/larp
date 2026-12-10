@@ -1789,6 +1789,15 @@ impl Shadow {
         self.gpu + (address - self.start)
     }
 
+    /// The byte offset of a title address inside the buffer in `buffer`:
+    /// [`Shadow::gpu`] less `buffer`'s GPU address, with no call into the
+    /// host (every copy's `gpu` is its buffer's address, asked once at its
+    /// making).
+    #[inline]
+    pub(crate) fn buffer_offset(&self, address: u64) -> u64 {
+        address - self.start
+    }
+
     /// The title memory the copy is of: its start and length.
     pub(crate) fn span(&self) -> (u64, u64) {
         (self.start, self.len)
