@@ -8797,6 +8797,19 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, old, field)
     }
 
+    /// The f32 output modifier (1 ×2, 2 ×4, 3 ÷2): a zero result scales to +0,
+    /// and a nonzero one keeps its sign through the product's rounding and flush
+    /// (RDNA2, IEEE off with f32 denormals flushed).
+    fn omod(&mut self, f: V, k: u8) -> V {
+        let c = self.cur;
+        let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
+        let kf = self.s.m.f32(factor.to_bits());
+        let r = self.s.m.bin(c, Bin::Mul, f, kf);
+        let zero = self.s.m.f32(0);
+        let is_zero = self.s.m.cmp(c, pred::OEQ, f, zero);
+        self.s.m.select(c, is_zero, zero, r)
+    }
+
     fn write_f(&mut self, inst: &Inst, f: V, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -8804,11 +8817,7 @@ impl<'a> Lower<'a> {
         let mut f = f;
         match v.omod {
             0 => {}
-            k => {
-                let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
-                let c = self.s.m.f32(factor.to_bits());
-                f = self.s.m.bin(self.cur, Bin::Mul, f, c);
-            }
+            k => f = self.omod(f, k),
         }
         if v.clamp {
             f = self.unary(7, f);
