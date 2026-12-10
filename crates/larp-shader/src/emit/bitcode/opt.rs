@@ -2405,6 +2405,9 @@ impl Module {
     /// (`SLOT_TABLES` or `SLOT_SHIFTS` in `ROOT_CBV_SPACE`, SRV class 0),
     /// returns that table's register slot.
     fn host_table_slot(&self, v: V) -> Option<u8> {
+        if self.is_table_word(v) {
+            return Some(SLOT_TABLES);
+        }
         let V::Inst(bc) = v else { return None };
         let Op::Cast(Cast::Bitcast, ext) = self.insts[bc as usize].op else {
             return None;
@@ -2450,6 +2453,65 @@ impl Module {
         } else {
             None
         }
+    }
+
+    /// Whether `v` is a user-data dword that holds a word of the stage's table lists
+    /// ([`Module::table_word_dwords`]): component `c` of a `cbufferLoadLegacy` of the
+    /// user-data buffer (`b0` in `USER_DATA_SPACE`) at row `r` or `r` plus anything (the
+    /// host's zero, `USER_ZERO`), with `4 r + c` one of those dwords.
+    fn is_table_word(&self, v: V) -> bool {
+        if self.table_word_dwords.is_empty() {
+            return false;
+        }
+        let V::Inst(ei) = v else { return false };
+        let Op::Extract(V::Inst(load), c) = self.insts[ei as usize].op else {
+            return false;
+        };
+        let Op::Call(f, args) = &self.insts[load as usize].op else {
+            return false;
+        };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy.") || args.len() != 3 {
+            return false;
+        }
+        let call = |val: V, want: &str| -> Option<&[V]> {
+            let V::Inst(a) = val else { return None };
+            let Op::Call(cf, cargs) = &self.insts[a as usize].op else {
+                return None;
+            };
+            (self.funcs[*cf as usize].name == want).then_some(&cargs[..])
+        };
+        let user = || -> Option<bool> {
+            let annotated = call(args[1], "dx.op.annotateHandle")?;
+            let made = call(*annotated.get(1)?, "dx.op.createHandleFromBinding")?;
+            let V::Const(bind) = *made.get(1)? else {
+                return None;
+            };
+            let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+                return None;
+            };
+            let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+                Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+                _ => None,
+            };
+            Some(field(0)? == 0 && field(2)? == u64::from(super::super::shader::USER_DATA_SPACE) && field(3)? == 2)
+        };
+        if user() != Some(true) {
+            return false;
+        }
+        let row = match self.int_k(args[2]) {
+            Some((32, r)) => Some(r),
+            _ => match args[2] {
+                V::Inst(ai) => match self.insts[ai as usize].op {
+                    Op::Bin(Bin::Add, x, y) => match (self.int_k(x), self.int_k(y)) {
+                        (Some((32, r)), _) | (_, Some((32, r))) => Some(r),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
+        };
+        row.is_some_and(|r| r < 1 << 20 && self.table_word_dwords.contains(&(4 * r as u32 + c)))
     }
 
     /// [`WRAP`]: the value of the comparison `p a b` where it asks whether

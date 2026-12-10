@@ -11088,7 +11088,12 @@ impl<'a> Lower<'a> {
                 return None;
             }
         }
-        Some(self.host_word(kind, rp.slot, entry))
+        let word = self.host_word(kind, rp.slot, entry);
+        let index = self.user_reads.values().find(|u| u.root == kind && u.slot == rp.slot && u.dword == entry)?.index;
+        if !self.s.m.table_word_dwords.contains(&index) {
+            self.s.m.table_word_dwords.push(index);
+        }
+        Some(word)
     }
 
     /// The heap index of the descriptor at byte `addr` of what a root

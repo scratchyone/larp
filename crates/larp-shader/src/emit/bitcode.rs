@@ -325,6 +325,10 @@ pub(crate) struct Module {
     pub(crate) is_compute: bool,
     /// True when lowering a mesh or pixel shader.
     pub(crate) is_mesh_or_pixel: bool,
+    /// The user-data dwords (`b0` in `USER_DATA_SPACE`) that hold words of the
+    /// stage's table lists the host gives (`shader.rs` `USER_TABLE_WORD`): read as
+    /// the `SLOT_TABLES` dwords they stand for, under the same host contract.
+    pub(crate) table_word_dwords: Vec<u32>,
 }
 
 impl Module {
