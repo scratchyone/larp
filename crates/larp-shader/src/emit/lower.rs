@@ -2809,6 +2809,9 @@ pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
 thread_local! {
     /// See [`with_lane_pairs`].
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_dpp_fi_guide`].
+    static DPP_FI_EXEC: std::cell::Cell<bool> =
+        std::cell::Cell::new(std::env::var("LARP_DPP_FI_GUIDE").map_or(true, |v| v == "0"));
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -2835,6 +2838,15 @@ pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
     let was = LANE_PAIRS.replace(true);
     let r = f();
     LANE_PAIRS.set(was);
+    r
+}
+
+/// Runs `f` with DPP16's FI bit read as the ISA guide has it (a source lane outside EXEC is
+/// read like any other), as before the RDNA2 measurement; also `LARP_DPP_FI_GUIDE=1`.
+pub fn with_dpp_fi_guide<R>(f: impl FnOnce() -> R) -> R {
+    let was = DPP_FI_EXEC.replace(false);
+    let r = f();
+    DPP_FI_EXEC.set(was);
     r
 }
 
@@ -11083,7 +11095,7 @@ impl<'a> Lower<'a> {
         }
         let mut guard = self.guard(b, i)?;
         if let Some(d) = v.dpp {
-            let (x, enable) = self.dpp(inst, d)?;
+            let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
                 (Some(g), Some(e)) => Some(self.s.m.bin(self.cur, Bin::And, g, e)),
                 (g, e) => g.or(e),
@@ -11106,8 +11118,8 @@ impl<'a> Lower<'a> {
     }
 
     /// DPP: src0 as read from another lane, and which lanes write their
-    /// result (none: all).
-    fn dpp(&mut self, inst: &Inst, dpp: Dpp) -> Result<(V, Option<V>), Why> {
+    /// result (none: all). `guard`: the lanes of EXEC among those here (none: all of them).
+    fn dpp(&mut self, inst: &Inst, dpp: Dpp, guard: Option<V>) -> Result<(V, Option<V>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -11147,7 +11159,16 @@ impl<'a> Lower<'a> {
                 let pick = self.s.m.bin(c, Bin::LShr, sel, sh);
                 let pick = self.s.m.bin(c, Bin::And, pick, seven);
                 let base = self.s.m.bin(c, Bin::And, lane, not7);
-                (self.s.m.bin(c, Bin::Or, base, pick), None, None, false)
+                let src = self.s.m.bin(c, Bin::Or, base, pick);
+                // DPP8 with FI clear reads 0 from a source lane outside EXEC (RDNA2,
+                // measured), as from no lane; DPP16's rule is below.
+                let fi = matches!(dpp, Dpp::Lanes { fi: true, .. });
+                if !fi && !self.s.pixel && self.s.mesh.is_none() && DPP_FI_EXEC.get() {
+                    let active = self.lane_in_exec(src, guard);
+                    (src, Some(active), None, true)
+                } else {
+                    (src, None, None, false)
+                }
             }
             Dpp::Row {
                 ctrl,
@@ -11203,6 +11224,24 @@ impl<'a> Lower<'a> {
                     _ => return Err("a DPP lane pattern"),
                 };
                 let masks = (row_mask != 0xF || bank_mask != 0xF).then_some((row_mask, bank_mask));
+                // DPP16 with FI clear: a source lane outside EXEC is not a valid source, as
+                // one outside the row is (measured on RDNA2: no write, or 0 with
+                // `bound_ctrl`; the ISA guide's "reads 0" is not what the hardware does).
+                // The source lane's EXEC bit is its bit of a ballot of this lane's: the host
+                // lanes here are those that reached the instruction, and `guard` is EXEC among
+                // them. Pixel and mesh programs are left as they were: their host lanes are
+                // not the console's (helper lanes, mesh threads), so a host ballot is not
+                // the console's EXEC there.
+                let fi = matches!(dpp, Dpp::Row { fi: true, .. });
+                let inside = if !fi && !self.s.pixel && self.s.mesh.is_none() && DPP_FI_EXEC.get() {
+                    let active = self.lane_in_exec(src, guard);
+                    Some(match inside {
+                        Some(i) => self.s.m.bin(c, Bin::And, i, active),
+                        None => active,
+                    })
+                } else {
+                    inside
+                };
                 (src, inside, masks, bound_ctrl)
             }
         };
@@ -11242,6 +11281,28 @@ impl<'a> Lower<'a> {
             });
         }
         Ok((r, enable))
+    }
+
+    /// Whether host lane `lane` of this wave runs here and is in EXEC (`guard` among the lanes
+    /// here; none: all of them): its bit of a ballot of `guard`.
+    fn lane_in_exec(&mut self, lane: V, guard: Option<V>) -> V {
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
+        let k31 = self.s.m.i32(31);
+        let k32 = self.s.m.i32(32);
+        let upper = self.s.m.cmp(c, pred::IUGE, lane, k32);
+        let word = self.s.m.select(c, upper, hi, lo);
+        let at = self.s.m.bin(c, Bin::And, lane, k31);
+        let bit = self.s.m.bin(c, Bin::LShr, word, at);
+        let one = self.s.m.i32(1);
+        let bit = self.s.m.bin(c, Bin::And, bit, one);
+        let z = self.s.m.i32(0);
+        self.s.m.cmp(c, pred::NE, bit, z)
     }
 
     fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
