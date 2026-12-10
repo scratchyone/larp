@@ -498,6 +498,7 @@ dependencies = [
 name = "rdna2-sem"
 version = "0.1.0"
 dependencies = [
+ "larp-shader",
  "rustc_apfloat",
 ]
 

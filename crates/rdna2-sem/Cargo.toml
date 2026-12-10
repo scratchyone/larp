@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+larp-shader.workspace = true
 
 [dev-dependencies]
 rustc_apfloat = "0.2"
