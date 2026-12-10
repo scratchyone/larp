@@ -1950,13 +1950,13 @@ pub fn mesh(w: &Weights, seed: u64) -> Generated {
 /// target's. Counts only; returns the summed absolute share error (in
 /// percent of instructions) over the target's opcodes, measured before the
 /// step.
-pub fn calibrate(w: &mut Weights, target: &Profile, st: &str, n: u64, first: u64, gen: &dyn Fn(&Weights, u64) -> Generated) -> f64 {
+pub fn calibrate(w: &mut Weights, target: &Profile, st: &str, n: u64, first: u64, make: &dyn Fn(&Weights, u64) -> Generated) -> f64 {
     if target.under(&format!("op/{st}")).next().is_none() {
         return 0.0;
     }
     let mut suite = Profile::default();
     for seed in first..first + n {
-        crate::profile::measure_program(&gen(w, seed).program, &mut suite);
+        crate::profile::measure_program(&make(w, seed).program, &mut suite);
     }
     let key = |p: &Profile| p.get(&format!("insts/{st}")).max(1) as f64;
     let (tn, sn) = (key(target), key(&suite));
