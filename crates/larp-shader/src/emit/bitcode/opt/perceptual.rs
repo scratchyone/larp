@@ -411,3 +411,228 @@ impl Module {
         fused.len() as u32
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{Attr, Bin, Cast, Module, Op, Term, Ty, V, pred};
+    use super::super::{DEAD, FINITE_MUL, FOLD};
+    use super::*;
+
+    struct Ps {
+        m: Module,
+        b: usize,
+        f32t: Ty,
+        i32t: Ty,
+    }
+
+    /// A pixel-like module whose signature 0 is a tolerant colour target
+    /// (all four components) and signature 1 an exact output.
+    fn ps() -> Ps {
+        let mut m = Module::default();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        m.blocks[b].term = Some(Term::Ret);
+        m.perc_outputs = vec![(0, 0b1111)];
+        Ps { m, b, f32t, i32t }
+    }
+
+    impl Ps {
+        fn read(&mut self, name: &str) -> V {
+            let ft = self.m.func_ty(self.f32t, vec![]);
+            let f = self.m.function(name, ft, Some(Attr::ReadOnly), false);
+            self.m.call(self.b, f, vec![])
+        }
+        fn unary(&mut self, code: u32, x: V) -> V {
+            let ft = self.m.func_ty(self.f32t, vec![self.i32t, self.f32t]);
+            let f = self.m.function("dx.op.unary.f32", ft, Some(Attr::ReadNone), false);
+            let k = self.m.i32(code);
+            self.m.call(self.b, f, vec![k, x])
+        }
+        fn store(&mut self, sig: u32, v: V) {
+            let void = self.m.void();
+            let i8t = self.m.int(8);
+            let ft = self.m.func_ty(void, vec![self.i32t, self.i32t, self.i32t, i8t, self.f32t]);
+            let f = self.m.function("dx.op.storeOutput.f32", ft, Some(Attr::NoUnwind), false);
+            let (k5, s, r, c) = (self.m.i32(5), self.m.i32(sig), self.m.i32(0), self.m.i8(0));
+            self.m.call(self.b, f, vec![k5, s, r, c, v]);
+        }
+        fn discard(&mut self, c: V) {
+            let void = self.m.void();
+            let i1 = self.m.int(1);
+            let ft = self.m.func_ty(void, vec![self.i32t, i1]);
+            let f = self.m.function("dx.op.discard", ft, Some(Attr::NoUnwind), false);
+            let k = self.m.i32(82);
+            self.m.call(self.b, f, vec![k, c]);
+        }
+        fn legacy(&mut self, a: V, b: V) -> V {
+            let mul = self.m.bin(self.b, Bin::Mul, a, b);
+            let zero = self.m.f32(0);
+            let az = self.m.cmp(self.b, pred::OEQ, a, zero);
+            let bz = self.m.cmp(self.b, pred::OEQ, b, zero);
+            let z = self.m.bin(self.b, Bin::Or, az, bz);
+            self.m.select(self.b, z, zero, mul)
+        }
+        fn guards(&self) -> usize {
+            self.m.live_insts().into_iter().filter(|&i| self.m.is_legacy_guard(i)).count()
+        }
+        fn exact(&self, v: V) -> bool {
+            let V::Inst(i) = v else { panic!() };
+            self.m.perceptual_classify().0[i as usize]
+        }
+    }
+
+    const PASSES: u32 = DEAD | FOLD | FINITE_MUL;
+
+    #[test]
+    fn colour_is_tolerant_and_discard_outputs_and_addresses_are_exact() {
+        let mut p = ps();
+        let (x, y, z, w) = (p.read("x"), p.read("y"), p.read("z"), p.read("w"));
+        let colour = p.m.bin(p.b, Bin::Mul, x, y);
+        p.store(0, colour);
+        let pos = p.m.bin(p.b, Bin::Add, x, z);
+        p.store(1, pos);
+        let alpha = p.m.bin(p.b, Bin::Mul, z, w);
+        let half = p.m.f32(0.5f32.to_bits());
+        let kill = p.m.cmp(p.b, pred::OLT, alpha, half);
+        p.discard(kill);
+        let idx_f = p.m.bin(p.b, Bin::Mul, y, w);
+        let idx = p.m.cast(p.b, Cast::FpToUi, idx_f, p.i32t);
+        let ft = p.m.func_ty(p.f32t, vec![p.i32t]);
+        let lut = p.m.function("dx.op.bufferLoad.f32", ft, Some(Attr::ReadOnly), false);
+        let looked = p.m.call(p.b, lut, vec![idx]);
+        let tinted = p.m.bin(p.b, Bin::Mul, looked, x);
+        p.store(0, tinted);
+        assert!(!p.exact(colour));
+        assert!(!p.exact(tinted));
+        assert!(p.exact(pos), "an output outside perc_outputs is exact");
+        assert!(p.exact(alpha), "what a discard decides on is exact");
+        assert!(p.exact(idx_f), "what becomes an address is exact");
+    }
+
+    #[test]
+    fn select_condition_follows_the_select() {
+        let mut p = ps();
+        let (x, y, z) = (p.read("x"), p.read("y"), p.read("z"));
+        let c = p.m.cmp(p.b, pred::OLT, x, y);
+        let s = p.m.select(p.b, c, y, z);
+        p.store(0, s);
+        let c2 = p.m.cmp(p.b, pred::OLT, z, y);
+        let s2 = p.m.select(p.b, c2, x, y);
+        p.store(1, s2);
+        assert!(!p.exact(c));
+        assert!(p.exact(c2));
+    }
+
+    #[test]
+    fn group_shared_values_turn_exact_when_a_load_is() {
+        let mut p = ps();
+        let x = p.read("x");
+        let arr = p.m.array(4, p.f32t);
+        let g = p.m.global("g", arr, 3);
+        let zero = p.m.i32(0);
+        let ptr = p.m.element(p.b, g, zero);
+        let v = p.m.bin(p.b, Bin::Mul, x, x);
+        p.m.store(p.b, ptr, v);
+        let back = p.m.load(p.b, ptr);
+        p.store(1, back);
+        assert!(p.exact(v), "an exact group-shared load makes every stored value exact");
+    }
+
+    #[test]
+    fn assumed_finite_reads_drop_only_tolerant_guards() {
+        for (sig, bits, left) in [(0, ASSUME_FINITE, 0), (1, ASSUME_FINITE, 1), (0, SIGN_BLIND, 1)] {
+            let mut p = ps();
+            let (x, y) = (p.read("x"), p.read("y"));
+            let g = p.legacy(x, y);
+            p.store(sig, g);
+            p.m.optimise(PASSES);
+            assert_eq!(p.guards(), 1);
+            let st = p.m.perceptual(bits, PASSES);
+            assert_eq!(st.guards, 1);
+            assert_eq!(p.guards(), left, "sig {sig} bits {bits}");
+        }
+    }
+
+    #[test]
+    fn assumed_finite_still_tracks_infinities_made_in_the_program() {
+        let mut p = ps();
+        let (x, y) = (p.read("x"), p.read("y"));
+        let one = p.m.f32(1f32.to_bits());
+        let r = p.m.bin(p.b, Bin::SDiv, one, x);
+        let g = p.legacy(r, y);
+        p.store(0, g);
+        p.m.optimise(PASSES);
+        p.m.perceptual(ASSUME_FINITE | SIGN_BLIND, PASSES);
+        assert_eq!(p.guards(), 1, "0 * (1/0) must stay +0");
+    }
+
+    #[test]
+    fn sign_blind_colour_store_drops_a_finite_guard_the_exact_tier_keeps() {
+        for (sig, left) in [(0, 0), (1, 1)] {
+            let mut p = ps();
+            let x = p.read("x");
+            let a = p.unary(7, x);
+            let neg2 = p.m.f32((-2.0f32).to_bits());
+            let g = p.legacy(a, neg2);
+            p.store(sig, g);
+            p.m.optimise(PASSES);
+            assert_eq!(p.guards(), 1, "the exact tier keeps it");
+            p.m.perceptual(SIGN_BLIND, PASSES);
+            assert_eq!(p.guards(), left, "sig {sig}");
+        }
+    }
+
+    #[test]
+    fn fmad_and_flags_touch_only_tolerant_arithmetic() {
+        let mut p = ps();
+        let (x, y, z) = (p.read("x"), p.read("y"), p.read("z"));
+        let mul = p.m.bin(p.b, Bin::Mul, x, y);
+        let pos = p.m.bin(p.b, Bin::Add, mul, z);
+        p.store(1, pos);
+        let col = p.m.bin(p.b, Bin::Add, mul, x);
+        p.store(0, col);
+        p.m.optimise(DEAD);
+        let st = p.m.perceptual(FMAD | ARCP_NSZ, DEAD);
+        assert_eq!(st.fmads, 1);
+        let (V::Inst(pi), V::Inst(ci), V::Inst(mi)) = (pos, col, mul) else { panic!() };
+        assert!(matches!(p.m.insts[pi as usize].op, Op::Bin(Bin::Add, ..)));
+        assert!(matches!(p.m.insts[mi as usize].op, Op::Bin(Bin::Mul, ..)));
+        assert!(matches!(p.m.insts[ci as usize].op, Op::Call(..)));
+        assert!(!p.m.fmf.contains_key(&pi) && !p.m.fmf.contains_key(&mi));
+        p.m.write();
+    }
+
+    #[test]
+    fn exact_slice_is_the_same_whatever_the_colour_code_around_it() {
+        // The Jason splotches class: two programs with the same position
+        // expression, one with colour code sharing its product. The
+        // position's instructions must come out identical and unflagged.
+        let shape = |with_colour: bool| {
+            let mut p = ps();
+            let (x, y, z) = (p.read("x"), p.read("y"), p.read("z"));
+            let mul = p.m.bin(p.b, Bin::Mul, x, y);
+            let pos = p.m.bin(p.b, Bin::Add, mul, z);
+            p.store(1, pos);
+            if with_colour {
+                let c = p.m.bin(p.b, Bin::Add, mul, y);
+                let g = p.legacy(c, x);
+                p.store(0, g);
+            }
+            p.m.optimise(PASSES);
+            p.m.perceptual(SIGN_BLIND | ASSUME_FINITE | FMAD | ARCP_NSZ, PASSES);
+            let (V::Inst(pi), V::Inst(mi)) = (pos, mul) else { panic!() };
+            (
+                format!("{:?}", p.m.insts[pi as usize].op).starts_with("Bin(Add"),
+                format!("{:?}", p.m.insts[mi as usize].op).starts_with("Bin(Mul"),
+                p.m.fmf.get(&pi).copied(),
+                p.m.fmf.get(&mi).copied(),
+            )
+        };
+        assert_eq!(shape(false), (true, true, None, None));
+        assert_eq!(shape(true), (true, true, None, None));
+    }
+}
